@@ -5451,7 +5451,7 @@ async fn usage_and_quota_attribution_match_the_typescript_server() {
         ))
         .await
         .expect("history.db");
-        sqlx::raw_sql(sqlx::AssertSqlSafe(USAGE_HISTORY))
+        sqlx::raw_sql(USAGE_HISTORY)
             .execute(&mut connection)
             .await
             .expect("history rows");
@@ -8504,10 +8504,12 @@ async fn focus_direct_hold_records_provenance_without_counting_or_timers() {
                 project_id: "project_sender",
                 processes: vec!["process_sender".to_owned()],
             },
-            Some("process_assistant".to_owned()),
-            "callback any".to_owned(),
-            None,
-            None,
+            patterm_server::timers::WaitOptions {
+                owner_process_id: Some("process_assistant".to_owned()),
+                body: "callback any".to_owned(),
+                max_wait_seconds: None,
+                label: None,
+            },
         )
         .await
         .expect("set_report any");
@@ -8519,10 +8521,12 @@ async fn focus_direct_hold_records_provenance_without_counting_or_timers() {
                 project_id: "project_sender",
                 processes: vec!["process_sender".to_owned()],
             },
-            Some("process_assistant".to_owned()),
-            "callback all".to_owned(),
-            None,
-            None,
+            patterm_server::timers::WaitOptions {
+                owner_process_id: Some("process_assistant".to_owned()),
+                body: "callback all".to_owned(),
+                max_wait_seconds: None,
+                label: None,
+            },
         )
         .await
         .expect("set_report all");

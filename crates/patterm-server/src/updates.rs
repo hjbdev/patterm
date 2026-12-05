@@ -1396,31 +1396,8 @@ mod tests {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn verify(
-        signer: &Signer,
-        manifest: &[u8],
-        signature: &str,
-        approved_sha256: &str,
-        archive_name: &str,
-        archive: Vec<u8>,
-        version: &str,
-        platform: &str,
-        arch: &str,
-    ) -> Result<VerifiedRelease, String> {
-        verify_local_release(
-            &signer.public_key(),
-            LocalRelease {
-                manifest,
-                signature,
-                approved_sha256,
-                archive_name,
-                archive,
-                expected_version: version,
-                platform,
-                arch,
-            },
-        )
+    fn verify(signer: &Signer, release: LocalRelease<'_>) -> Result<VerifiedRelease, String> {
+        verify_local_release(&signer.public_key(), release)
     }
 
     fn sha(bytes: &[u8]) -> String {
@@ -1455,14 +1432,16 @@ mod tests {
         let (manifest, signature) = release(&signer, "1.2.3", "linux-x64", file, archive);
         let verified = verify(
             &signer,
-            &manifest,
-            &signature,
-            &sha(archive),
-            file,
-            archive.to_vec(),
-            "1.2.3",
-            "linux",
-            "x64",
+            LocalRelease {
+                manifest: &manifest,
+                signature: &signature,
+                approved_sha256: &sha(archive),
+                archive_name: file,
+                archive: archive.to_vec(),
+                expected_version: "1.2.3",
+                platform: "linux",
+                arch: "x64",
+            },
         )
         .expect("the package verifies");
         assert_eq!(verified.version, "1.2.3");
@@ -1478,31 +1457,36 @@ mod tests {
         let approved = b"archive A";
         let reissued = b"archive B";
         let (manifest, signature) = release(&signer, "1.2.3", "linux-x64", file, reissued);
+        let approved_digest = sha(approved);
         assert_eq!(
             verify(
                 &signer,
-                &manifest,
-                &signature,
-                &sha(approved),
-                file,
-                reissued.to_vec(),
-                "1.2.3",
-                "linux",
-                "x64",
+                LocalRelease {
+                    manifest: &manifest,
+                    signature: &signature,
+                    approved_sha256: &approved_digest,
+                    archive_name: file,
+                    archive: reissued.to_vec(),
+                    expected_version: "1.2.3",
+                    platform: "linux",
+                    arch: "x64",
+                },
             )
             .expect_err("a different signed reissue is refused"),
             "The signed package digest does not match the approved SHA-256"
         );
         verify(
             &signer,
-            &manifest,
-            &signature,
-            &sha(reissued),
-            file,
-            reissued.to_vec(),
-            "1.2.3",
-            "linux",
-            "x64",
+            LocalRelease {
+                manifest: &manifest,
+                signature: &signature,
+                approved_sha256: &sha(reissued),
+                archive_name: file,
+                archive: reissued.to_vec(),
+                expected_version: "1.2.3",
+                platform: "linux",
+                arch: "x64",
+            },
         )
         .expect("the approved reissue verifies");
     }
@@ -1516,14 +1500,16 @@ mod tests {
         assert_eq!(
             verify(
                 &signer,
-                &manifest,
-                &signature,
-                &sha(archive),
-                wrong,
-                archive.to_vec(),
-                "1.2.3",
-                "linux",
-                "x64",
+                LocalRelease {
+                    manifest: &manifest,
+                    signature: &signature,
+                    approved_sha256: &sha(archive),
+                    archive_name: wrong,
+                    archive: archive.to_vec(),
+                    expected_version: "1.2.3",
+                    platform: "linux",
+                    arch: "x64",
+                },
             )
             .expect_err("a non-canonical signed name is refused"),
             "The signed linux-x64 package patterm-9.9.9-linux-arm64.tar.gz is not the canonical patterm-1.2.3-linux-x64.tar.gz"
@@ -1541,14 +1527,16 @@ mod tests {
         assert_eq!(
             verify(
                 &signer,
-                &replaced,
-                &signature,
-                &sha(archive),
-                file,
-                archive.to_vec(),
-                "1.2.3",
-                "linux",
-                "x64",
+                LocalRelease {
+                    manifest: &replaced,
+                    signature: &signature,
+                    approved_sha256: &sha(archive),
+                    archive_name: file,
+                    archive: archive.to_vec(),
+                    expected_version: "1.2.3",
+                    platform: "linux",
+                    arch: "x64",
+                },
             )
             .expect_err("a replaced manifest is refused"),
             "Signature verification failed"
@@ -1556,14 +1544,16 @@ mod tests {
         assert_eq!(
             verify(
                 &signer,
-                &manifest,
-                &signature,
-                &sha(archive),
-                file,
-                archive.to_vec(),
-                "9.9.9",
-                "linux",
-                "x64",
+                LocalRelease {
+                    manifest: &manifest,
+                    signature: &signature,
+                    approved_sha256: &sha(archive),
+                    archive_name: file,
+                    archive: archive.to_vec(),
+                    expected_version: "9.9.9",
+                    platform: "linux",
+                    arch: "x64",
+                },
             )
             .expect_err("a different owner version is refused"),
             "The manifest is for 1.2.3, not 9.9.9"
@@ -1579,14 +1569,16 @@ mod tests {
         assert_eq!(
             verify(
                 &signer,
-                &manifest,
-                &signature,
-                &sha(archive),
-                file,
-                archive.to_vec(),
-                "1.2.3",
-                "linux",
-                "arm64",
+                LocalRelease {
+                    manifest: &manifest,
+                    signature: &signature,
+                    approved_sha256: &sha(archive),
+                    archive_name: file,
+                    archive: archive.to_vec(),
+                    expected_version: "1.2.3",
+                    platform: "linux",
+                    arch: "arm64",
+                },
             )
             .expect_err("a missing arch is refused"),
             "The release has no linux-arm64 package"
@@ -1594,14 +1586,16 @@ mod tests {
         assert_eq!(
             verify(
                 &signer,
-                &manifest,
-                &signature,
-                &sha(archive),
-                "patterm-1.2.3-linux-x64-other.tar.gz",
-                archive.to_vec(),
-                "1.2.3",
-                "linux",
-                "x64",
+                LocalRelease {
+                    manifest: &manifest,
+                    signature: &signature,
+                    approved_sha256: &sha(archive),
+                    archive_name: "patterm-1.2.3-linux-x64-other.tar.gz",
+                    archive: archive.to_vec(),
+                    expected_version: "1.2.3",
+                    platform: "linux",
+                    arch: "x64",
+                },
             )
             .expect_err("a different filename is refused"),
             "The archive patterm-1.2.3-linux-x64-other.tar.gz is not the signed linux-x64 package patterm-1.2.3-linux-x64.tar.gz"
@@ -1609,14 +1603,16 @@ mod tests {
         assert_eq!(
             verify(
                 &signer,
-                &manifest,
-                &signature,
-                &sha(archive),
-                file,
-                b"tampered".to_vec(),
-                "1.2.3",
-                "linux",
-                "x64",
+                LocalRelease {
+                    manifest: &manifest,
+                    signature: &signature,
+                    approved_sha256: &sha(archive),
+                    archive_name: file,
+                    archive: b"tampered".to_vec(),
+                    expected_version: "1.2.3",
+                    platform: "linux",
+                    arch: "x64",
+                },
             )
             .expect_err("a different archive is refused"),
             "The archive's SHA-256 does not match the approved release digest"

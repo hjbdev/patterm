@@ -533,14 +533,16 @@ fn normalise_result(
         }
     }
     finish_normalise(
-        response.is_error,
-        response.structured_content,
-        texts,
-        images,
-        other,
+        NormaliseInput {
+            is_error: response.is_error,
+            structured_content: response.structured_content,
+            texts,
+            images,
+            other,
+            server_name,
+            tool_name,
+        },
         || serde_json::to_value(&response.content).unwrap_or(Value::Array(Vec::new())),
-        server_name,
-        tool_name,
     )
 }
 
@@ -581,31 +583,45 @@ pub fn normalise(
         }
     }
     finish_normalise(
-        response.get("isError").and_then(Value::as_bool),
-        response
-            .get("structuredContent")
-            .filter(|structured| !structured.is_null())
-            .cloned(),
-        texts,
-        images,
-        other,
+        NormaliseInput {
+            is_error: response.get("isError").and_then(Value::as_bool),
+            structured_content: response
+                .get("structuredContent")
+                .filter(|structured| !structured.is_null())
+                .cloned(),
+            texts,
+            images,
+            other,
+            server_name,
+            tool_name,
+        },
         || Value::Array(blocks.to_vec()),
-        server_name,
-        tool_name,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish_normalise(
+struct NormaliseInput<'a> {
     is_error: Option<bool>,
     structured_content: Option<Value>,
-    texts: Vec<&str>,
+    texts: Vec<&'a str>,
     images: Vec<ExternalImage>,
     other: usize,
+    server_name: &'a str,
+    tool_name: &'a str,
+}
+
+fn finish_normalise(
+    input: NormaliseInput<'_>,
     fallback_content: impl FnOnce() -> Value,
-    server_name: &str,
-    tool_name: &str,
 ) -> Result<CallResult, Error> {
+    let NormaliseInput {
+        is_error,
+        structured_content,
+        texts,
+        images,
+        other,
+        server_name,
+        tool_name,
+    } = input;
     if is_error == Some(true) {
         let message = texts.join("\n");
         let message = message.trim();

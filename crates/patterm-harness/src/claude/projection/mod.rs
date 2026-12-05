@@ -203,7 +203,7 @@ impl ClaudeProjection {
             .as_mut()
             .map(goal::GoalReader::read)
             .unwrap_or_default();
-        let messages = goal::with_markers(self.transcript.messages(), &markers);
+        let messages = crate::goals::place_markers(self.transcript.messages(), &markers);
         let (permissions, questions, forms) = views::pending(&driver.pending);
         Snapshot {
             revision: self.transcript.revision(),

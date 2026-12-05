@@ -37,42 +37,52 @@ fn claude(model: &str, output: &str) -> Vec<SummaryUsage> {
             let cost = raw.get("costUSD").and_then(Value::as_f64);
             push(
                 &mut rows,
-                Some(name),
-                count(raw.get("inputTokens")),
-                count(raw.get("cacheReadInputTokens")),
-                count(raw.get("cacheCreationInputTokens")),
-                if models.len() == 1 {
-                    count(usage.and_then(|usage| {
-                        usage.pointer("/cache_creation/ephemeral_1h_input_tokens")
-                    }))
-                } else {
-                    0
+                SummaryUsage {
+                    model: name.clone(),
+                    input_tokens: count(raw.get("inputTokens")),
+                    cache_read_tokens: count(raw.get("cacheReadInputTokens")),
+                    cache_write_tokens: count(raw.get("cacheCreationInputTokens")),
+                    cache_write_1h_tokens: if models.len() == 1 {
+                        count(usage.and_then(|usage| {
+                            usage.pointer("/cache_creation/ephemeral_1h_input_tokens")
+                        }))
+                    } else {
+                        0
+                    },
+                    output_tokens: count(raw.get("outputTokens")),
+                    reasoning_tokens: if models.len() == 1 {
+                        count(
+                            usage.and_then(|usage| {
+                                usage.pointer("/output_tokens_details/thinking_tokens")
+                            }),
+                        )
+                    } else {
+                        0
+                    },
+                    reported_cost: cost,
                 },
-                count(raw.get("outputTokens")),
-                if models.len() == 1 {
-                    count(
-                        usage.and_then(|usage| {
-                            usage.pointer("/output_tokens_details/thinking_tokens")
-                        }),
-                    )
-                } else {
-                    0
-                },
-                cost,
             );
         }
         return rows;
     }
     push(
         &mut rows,
-        Some(model),
-        count(usage.and_then(|usage| usage.get("input_tokens"))),
-        count(usage.and_then(|usage| usage.get("cache_read_input_tokens"))),
-        count(usage.and_then(|usage| usage.get("cache_creation_input_tokens"))),
-        count(usage.and_then(|usage| usage.pointer("/cache_creation/ephemeral_1h_input_tokens"))),
-        count(usage.and_then(|usage| usage.get("output_tokens"))),
-        count(usage.and_then(|usage| usage.pointer("/output_tokens_details/thinking_tokens"))),
-        envelope.get("total_cost_usd").and_then(Value::as_f64),
+        SummaryUsage {
+            model: model.to_owned(),
+            input_tokens: count(usage.and_then(|usage| usage.get("input_tokens"))),
+            cache_read_tokens: count(usage.and_then(|usage| usage.get("cache_read_input_tokens"))),
+            cache_write_tokens: count(
+                usage.and_then(|usage| usage.get("cache_creation_input_tokens")),
+            ),
+            cache_write_1h_tokens: count(
+                usage.and_then(|usage| usage.pointer("/cache_creation/ephemeral_1h_input_tokens")),
+            ),
+            output_tokens: count(usage.and_then(|usage| usage.get("output_tokens"))),
+            reasoning_tokens: count(
+                usage.and_then(|usage| usage.pointer("/output_tokens_details/thinking_tokens")),
+            ),
+            reported_cost: envelope.get("total_cost_usd").and_then(Value::as_f64),
+        },
     );
     rows
 }
@@ -93,47 +103,39 @@ fn codex(model: &str, output: &str) -> Vec<SummaryUsage> {
             (count(usage.and_then(|usage| usage.get("input_tokens"))) - read - write).max(0);
         push(
             &mut rows,
-            Some(model),
-            input,
-            read,
-            write,
-            0,
-            count(usage.and_then(|usage| usage.get("output_tokens"))),
-            count(usage.and_then(|usage| usage.get("reasoning_output_tokens"))),
-            None,
+            SummaryUsage {
+                model: model.to_owned(),
+                input_tokens: input,
+                cache_read_tokens: read,
+                cache_write_tokens: write,
+                cache_write_1h_tokens: 0,
+                output_tokens: count(usage.and_then(|usage| usage.get("output_tokens"))),
+                reasoning_tokens: count(usage.and_then(|usage| usage.get("reasoning_output_tokens"))),
+                reported_cost: None,
+            },
         );
     }
     rows
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push(
-    rows: &mut Vec<SummaryUsage>,
-    model: Option<&str>,
-    input: i64,
-    read: i64,
-    write: i64,
-    hour: i64,
-    output: i64,
-    reasoning: i64,
-    cost: Option<f64>,
-) {
-    if [input, read, write, hour, output, reasoning]
-        .iter()
-        .all(|count| *count <= 0)
+fn push(rows: &mut Vec<SummaryUsage>, mut row: SummaryUsage) {
+    if [
+        row.input_tokens,
+        row.cache_read_tokens,
+        row.cache_write_tokens,
+        row.cache_write_1h_tokens,
+        row.output_tokens,
+        row.reasoning_tokens,
+    ]
+    .iter()
+    .all(|count| *count <= 0)
     {
         return;
     }
-    rows.push(SummaryUsage {
-        model: model.unwrap_or_default().to_owned(),
-        input_tokens: input,
-        cache_read_tokens: read,
-        cache_write_tokens: write,
-        cache_write_1h_tokens: hour,
-        output_tokens: output,
-        reasoning_tokens: reasoning,
-        reported_cost: cost.filter(|cost| cost.is_finite() && *cost >= 0.0),
-    });
+    row.reported_cost = row
+        .reported_cost
+        .filter(|cost| cost.is_finite() && *cost >= 0.0);
+    rows.push(row);
 }
 
 fn count(value: Option<&Value>) -> i64 {

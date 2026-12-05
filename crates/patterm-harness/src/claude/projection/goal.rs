@@ -11,18 +11,10 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 use super::ClaudeSession;
-use crate::projection::{Goal, GoalStatus, Message, NoticeLevel};
+use crate::goals::{GoalLog, Marker};
+use crate::projection::{Goal, GoalStatus};
 
 const CHUNK_BYTES: usize = 1024 * 1024;
-const MARKER_LIMIT: usize = 30;
-
-#[derive(Debug, Clone)]
-pub(super) struct Marker {
-    id: String,
-    at: String,
-    text: String,
-    level: NoticeLevel,
-}
 
 pub(super) struct GoalReader {
     session: ClaudeSession,
@@ -32,14 +24,6 @@ pub(super) struct GoalReader {
     offset: u64,
     carry: Vec<u8>,
     log: GoalLog,
-}
-
-#[derive(Default)]
-struct GoalLog {
-    known: bool,
-    goal: Option<Goal>,
-    markers: Vec<Marker>,
-    sequence: u64,
 }
 
 impl GoalReader {
@@ -64,7 +48,7 @@ impl GoalReader {
         if let Err(error) = self.advance() {
             tracing::debug!(%error, "could not read Claude's session transcript for its goal");
         }
-        (self.log.goal.clone(), self.log.markers.clone())
+        (self.log.goal().cloned(), self.log.markers().to_vec())
     }
 
     // Claude names the project directory after the cwd with every other
@@ -159,7 +143,7 @@ impl GoalReader {
             && let Some(condition) = attachment.get("condition").and_then(Value::as_str)
         {
             let flag = |key: &str| attachment.get(key) == Some(&Value::Bool(true));
-            let previous = self.log.goal.as_ref();
+            let previous = self.log.goal();
             let rounds = attachment
                 .get("iterations")
                 .and_then(Value::as_u64)
@@ -207,7 +191,7 @@ impl GoalReader {
                 time_used_seconds,
                 updated_at: at.clone(),
             };
-            self.log.observe(Some(goal), at, sentinel);
+            self.log.observe_at(Some(goal), at, sentinel);
             return;
         }
         // A met goal clears itself; a later /goal clear only confirms it.
@@ -221,130 +205,10 @@ impl GoalReader {
             && clear
             && self
                 .log
-                .goal
-                .as_ref()
+                .goal()
                 .is_none_or(|goal| goal.status != GoalStatus::Complete)
         {
-            self.log.observe(None, at, false);
+            self.log.observe_at(None, at, false);
         }
     }
-}
-
-impl GoalLog {
-    // `quiet` records state that is not a change anyone saw happen.
-    fn observe(&mut self, goal: Option<Goal>, at: Option<String>, quiet: bool) {
-        let known = std::mem::replace(&mut self.known, true);
-        let previous = std::mem::replace(&mut self.goal, goal);
-        self.sequence += 1;
-        if quiet || (!known && self.goal.is_none()) {
-            return;
-        }
-        let Some((text, level)) = transition(previous.as_ref(), self.goal.as_ref()) else {
-            return;
-        };
-        self.sequence += 1;
-        self.markers.push(Marker {
-            id: format!("patterm_goal_{}", self.sequence),
-            at: at.unwrap_or_else(crate::projection::now_iso),
-            text,
-            level,
-        });
-        if self.markers.len() > MARKER_LIMIT {
-            self.markers.remove(0);
-        }
-    }
-}
-
-// The row a change from `previous` to `next` adds, or none when nothing a
-// reader would notice changed.
-fn transition(previous: Option<&Goal>, next: Option<&Goal>) -> Option<(String, NoticeLevel)> {
-    let info = |text: String| Some((text, NoticeLevel::Info));
-    let Some(next) = next else {
-        return previous.and_then(|_| info("Goal cleared".into()));
-    };
-    let because = next
-        .reason
-        .as_ref()
-        .map(|reason| format!(": {reason}"))
-        .unwrap_or_default();
-    let Some(previous) = previous.filter(|previous| previous.objective == next.objective) else {
-        return info(format!("Goal set: {}", next.objective));
-    };
-    if previous.status == next.status {
-        // A new verdict while the goal stays active is a check that found it
-        // unmet.
-        return (next.status == GoalStatus::Active
-            && next.reason.is_some()
-            && next.reason != previous.reason)
-            .then(|| (format!("Not yet{because}"), NoticeLevel::Info));
-    }
-    match next.status {
-        GoalStatus::Complete => info(format!("Goal met{because}")),
-        GoalStatus::Failed => Some((format!("Goal failed{because}"), NoticeLevel::Error)),
-        GoalStatus::Paused => info(format!("Goal paused{because}")),
-        GoalStatus::Blocked => info(format!("Goal blocked{because}")),
-        GoalStatus::Limited => info(format!("Goal stopped at a limit{because}")),
-        GoalStatus::Active => info("Goal resumed".into()),
-    }
-}
-
-/// Places goal markers among the rows by time. Rows without a time keep
-/// their place; a marker newer than every row goes last.
-pub(super) fn with_markers(rows: &[Message], markers: &[Marker]) -> Vec<Message> {
-    let mut pending: Vec<&Marker> = markers.iter().collect();
-    pending.sort_by(|left, right| millis(&left.at).total_cmp(&millis(&right.at)));
-    let mut pending = pending.into_iter().peekable();
-    let mut result = Vec::with_capacity(rows.len() + markers.len());
-    for row in rows {
-        let time = row.created_at.as_deref().map_or(f64::NAN, millis);
-        while time.is_finite()
-            && let Some(marker) = pending.next_if(|marker| millis(&marker.at) < time)
-        {
-            result.push(marker_row(marker));
-        }
-        result.push(row.clone());
-    }
-    result.extend(pending.map(marker_row));
-    result
-}
-
-fn marker_row(marker: &Marker) -> Message {
-    Message {
-        title: Some("goal".into()),
-        created_at: Some(marker.at.clone()),
-        completed_at: Some(marker.at.clone()),
-        ..Message::notice(marker.id.clone(), marker.level, marker.text.clone())
-    }
-}
-
-/// Milliseconds since the epoch of an ISO 8601 UTC time such as
-/// `2026-01-02T03:04:05.678Z`, or NaN, as `Date.parse` gives for the times
-/// Claude and Patterm write.
-fn millis(text: &str) -> f64 {
-    parse_millis(text).unwrap_or(f64::NAN)
-}
-
-fn parse_millis(text: &str) -> Option<f64> {
-    let text = text.strip_suffix('Z')?;
-    let (date, time) = text.split_once('T')?;
-    let mut date = date.split('-').map(str::parse::<i64>);
-    let (year, month, day) = (date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
-    let (clock, fraction) = time.split_once('.').unwrap_or((time, "0"));
-    let mut clock = clock.split(':').map(str::parse::<i64>);
-    let (hour, minute, second) = (
-        clock.next()?.ok()?,
-        clock.next()?.ok()?,
-        clock.next()?.ok()?,
-    );
-    let fraction: f64 = format!("0.{fraction}").parse().ok()?;
-    // Days from the civil date (Howard Hinnant's algorithm).
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = year.div_euclid(400);
-    let year_of_era = year - era * 400;
-    let day_of_year = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era - 719_468;
-    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second;
-    #[expect(clippy::cast_precision_loss, reason = "times within f64's exact range")]
-    Some(seconds as f64 * 1000.0 + (fraction * 1000.0).round())
 }

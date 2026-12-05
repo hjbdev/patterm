@@ -171,6 +171,15 @@ impl Operation {
     }
 }
 
+struct SummaryJob {
+    process_id: String,
+    target: Target,
+    batch: SummaryBatch,
+    settings: AutoSummarySettings,
+    stamp: Option<String>,
+    cancel: SummaryCancellation,
+}
+
 impl AutoSummaries {
     /// Starts the scheduler and the registered OpenCode daemon client. Safe
     /// to call once, after history and agents are available.
@@ -540,26 +549,28 @@ impl AutoSummaries {
             resume_id: thread.resume_id.clone(),
         };
         let bg_app = app.clone();
-        let process_id = thread.process_id.clone();
+        let job = SummaryJob {
+            process_id: thread.process_id.clone(),
+            target,
+            batch,
+            settings,
+            stamp,
+            cancel,
+        };
         tokio::spawn(async move {
-            bg_app
-                .auto_summaries
-                .run_job(&bg_app, process_id, target, batch, settings, stamp, cancel)
-                .await;
+            bg_app.auto_summaries.run_job(&bg_app, job).await;
         });
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn run_job(
-        &self,
-        app: &App,
-        process_id: String,
-        target: Target,
-        batch: SummaryBatch,
-        settings: AutoSummarySettings,
-        stamp: Option<String>,
-        cancel: SummaryCancellation,
-    ) {
+    async fn run_job(&self, app: &App, job: SummaryJob) {
+        let SummaryJob {
+            process_id,
+            target,
+            batch,
+            settings,
+            stamp,
+            cancel,
+        } = job;
         let interval = settings.interval_seconds;
         let result = self.invoke(app, &settings, &batch, &cancel).await;
         let output = match result {

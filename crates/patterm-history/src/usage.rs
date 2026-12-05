@@ -81,10 +81,14 @@ pub struct ThreadRow {
     pub parent_id: Option<String>,
 }
 
-const THREAD_COLUMNS: &str = "id, provider, provider_conversation_id, project_id, session_id,
+macro_rules! thread_columns {
+    () => {
+        "id, provider, provider_conversation_id, project_id, session_id,
     coalesce(session_title, title) as title,
     case provider when 'codex' then json_extract(metadata, '$.parentThreadId')
-      when 'opencode' then json_extract(metadata, '$.parentId') end as parent_id";
+      when 'opencode' then json_extract(metadata, '$.parentId') end as parent_id"
+    };
+}
 
 impl Reader {
     /// Imports replace a conversation's usage rather than editing it, so a
@@ -201,13 +205,14 @@ impl Reader {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let sql = format!(
-            "select {THREAD_COLUMNS} from conversations where id in (select value from json_each(?))"
-        );
-        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(serde_json::to_string(ids).unwrap_or_default())
-            .fetch_all(&self.pool)
-            .await?)
+        Ok(sqlx::query_as(concat!(
+            "select ",
+            thread_columns!(),
+            " from conversations where id in (select value from json_each(?))",
+        ))
+        .bind(serde_json::to_string(ids).unwrap_or_default())
+        .fetch_all(&self.pool)
+        .await?)
     }
 
     /// A conversation by its harness's own ID.
@@ -216,14 +221,15 @@ impl Reader {
         provider: &str,
         native_id: &str,
     ) -> Result<Option<ThreadRow>> {
-        let sql = format!(
-            "select {THREAD_COLUMNS} from conversations where provider = ? and provider_conversation_id = ?"
-        );
-        Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(provider)
-            .bind(native_id)
-            .fetch_optional(&self.pool)
-            .await?)
+        Ok(sqlx::query_as(concat!(
+            "select ",
+            thread_columns!(),
+            " from conversations where provider = ? and provider_conversation_id = ?",
+        ))
+        .bind(provider)
+        .bind(native_id)
+        .fetch_optional(&self.pool)
+        .await?)
     }
 
     /// The OpenCode conversation that ran a Claude Code session.

@@ -129,13 +129,15 @@ fn reference_frame(
         return Vec::new();
     }
     encode_damage_payload(
-        &id,
-        session.cols,
-        session.rows,
-        cursor,
-        session.next_frame_kind,
-        session.next_frame_seq,
-        session.epoch,
+        DamageFrame {
+            process_id: &id,
+            cols: session.cols,
+            rows: session.rows,
+            cursor,
+            frame_kind: session.next_frame_kind,
+            frame_seq: session.next_frame_seq,
+            epoch: session.epoch,
+        },
         &runs,
     )
     .unwrap()

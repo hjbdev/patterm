@@ -40,6 +40,25 @@ pub struct Listed {
     pub exit_code: Option<i64>,
 }
 
+impl Listed {
+    fn unknown(process_id: &str) -> Self {
+        Self {
+            process_id: process_id.to_owned(),
+            name: process_id.to_owned(),
+            kind: "unknown".to_owned(),
+            status: "unknown".to_owned(),
+            is_current: false,
+            parent_process_id: None,
+            activity: None,
+            waiting_for: None,
+            turn_started_at: None,
+            updated_at: None,
+            status_label: None,
+            exit_code: None,
+        }
+    }
+}
+
 /// What an agent waiting on the user asks, or the kind of wait when it
 /// didn't say.
 fn waiting_for(activity: Option<&str>, asking: Option<&str>) -> Option<String> {
@@ -129,7 +148,7 @@ impl ProcessRow {
 }
 
 /// A running agent's label, by name, while it is still configured.
-pub fn label_name(
+fn label_name(
     label_id: Option<&str>,
     running: bool,
     labels: &HashMap<String, String>,
@@ -140,7 +159,7 @@ pub fn label_name(
 }
 
 /// Label names, read only when some running agent has a label.
-pub async fn label_names(db: &Database, wanted: bool) -> AppResult<HashMap<String, String>> {
+async fn label_names(db: &Database, wanted: bool) -> AppResult<HashMap<String, String>> {
     if wanted {
         crate::status_labels::names(db).await
     } else {
@@ -257,6 +276,124 @@ pub async fn project_status(
             .map(|row| row.listed(current)),
     );
     Ok(listed)
+}
+
+/// One process, agent or not; `unknown` when neither.
+pub async fn find(db: &Database, process_id: &str) -> AppResult<Listed> {
+    let session = sqlx::query_as::<_, SessionRow>(select_sessions!(
+        "and sessions.process_id = ? order by sessions.started_at desc limit 1"
+    ))
+    .bind(Option::<&str>::None)
+    .bind(Option::<&str>::None)
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await?;
+    if let Some(session) = session {
+        let labels = label_names(db, session.status_label_id.is_some()).await?;
+        return Ok(session.listed(None, &labels));
+    }
+    let process = sqlx::query_as::<_, ProcessRow>(select_processes!("and id = ? limit 1"))
+        .bind(Option::<&str>::None)
+        .bind(Option::<&str>::None)
+        .bind(process_id)
+        .fetch_optional(db.read())
+        .await?;
+    Ok(match process {
+        Some(process) => process.listed(None),
+        None => Listed::unknown(process_id),
+    })
+}
+
+/// A page of a project's agents, then its other processes, each newest
+/// first, and how many there are in all. `running` keeps the running ones
+/// and the caller.
+pub async fn page(
+    db: &Database,
+    project_id: &str,
+    kind: Option<&str>,
+    running: bool,
+    current: Option<&str>,
+    limit: i64,
+) -> AppResult<(Vec<Listed>, i64)> {
+    let agents = kind.is_none_or(|kind| kind == "agent");
+    let others = kind.is_none_or(|kind| kind != "agent");
+    let other_kind = kind.filter(|kind| *kind != "agent");
+    let running = if running { 1 } else { 0 };
+    let mut rows = Vec::new();
+    if agents {
+        let sessions = sqlx::query_as::<_, SessionRow>(select_sessions!(
+            "and (? = 0 or ((processes.status is null or processes.status = 'running')
+                            and sessions.exited_at is null)
+                  or sessions.process_id = ?)
+             order by sessions.started_at desc limit ?"
+        ))
+        .bind(project_id)
+        .bind(project_id)
+        .bind(running)
+        .bind(current)
+        .bind(limit)
+        .fetch_all(db.read())
+        .await?;
+        let labels = label_names(
+            db,
+            sessions.iter().any(|row| row.status_label_id.is_some()),
+        )
+        .await?;
+        rows.extend(sessions.into_iter().map(|row| row.listed(current, &labels)));
+    }
+    let remaining = limit - rows.len() as i64;
+    if others && remaining > 0 {
+        let processes = sqlx::query_as::<_, ProcessRow>(select_processes!(
+            "and (? is null or kind = ?)
+               and (? = 0 or status = 'running' or id = ?)
+             order by created_at desc limit ?"
+        ))
+        .bind(project_id)
+        .bind(project_id)
+        .bind(other_kind)
+        .bind(other_kind)
+        .bind(running)
+        .bind(current)
+        .bind(remaining)
+        .fetch_all(db.read())
+        .await?;
+        rows.extend(processes.into_iter().map(|row| row.listed(current)));
+    }
+    let mut total = rows.len() as i64;
+    if total >= limit {
+        let mut counted = 0;
+        if agents {
+            counted += sqlx::query_scalar::<_, i64>(
+                "select count(*) from sessions
+                 left join processes on processes.id = sessions.process_id
+                 where sessions.process_id is not null and sessions.project_id = ?
+                   and (? = 0 or ((processes.status is null or processes.status = 'running')
+                                  and sessions.exited_at is null)
+                        or sessions.process_id = ?)",
+            )
+            .bind(project_id)
+            .bind(running)
+            .bind(current)
+            .fetch_one(db.read())
+            .await?;
+        }
+        if others {
+            counted += sqlx::query_scalar::<_, i64>(
+                "select count(*) from processes
+                 where kind != 'agent' and project_id = ? and (? is null or kind = ?)
+                   and (? = 0 or status = 'running' or id = ?)",
+            )
+            .bind(project_id)
+            .bind(other_kind)
+            .bind(other_kind)
+            .bind(running)
+            .bind(current)
+            .fetch_one(db.read())
+            .await?;
+        }
+        total = counted;
+    }
+    Ok((rows, total))
 }
 
 /// What runs in a project now, oldest first: agents, then other processes.

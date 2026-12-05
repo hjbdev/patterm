@@ -15,7 +15,7 @@ pub struct GoalLog {
 }
 
 #[derive(Debug, Clone)]
-struct Marker {
+pub struct Marker {
     id: String,
     at: String,
     text: String,
@@ -27,9 +27,22 @@ impl GoalLog {
         self.goal.is_some()
     }
 
+    pub fn goal(&self) -> Option<&Goal> {
+        self.goal.as_ref().and_then(Option::as_ref)
+    }
+
+    pub fn markers(&self) -> &[Marker] {
+        &self.markers
+    }
+
     /// Records the goal. A `quiet` observation is state read on demand, such
     /// as after a reconnect, which is not a change anyone saw happen.
     pub fn observe(&mut self, goal: Option<Goal>, quiet: bool) {
+        self.observe_at(goal, None, quiet);
+    }
+
+    /// Records the goal at an explicit timestamp when replaying historical rows.
+    pub fn observe_at(&mut self, goal: Option<Goal>, at: Option<String>, quiet: bool) {
         let previous = self.goal.replace(goal.clone());
         self.sequence += 1;
         let known = previous.is_some();
@@ -42,7 +55,7 @@ impl GoalLog {
         self.sequence += 1;
         self.markers.push(Marker {
             id: format!("patterm_goal_{}", self.sequence),
-            at: now_iso(),
+            at: at.unwrap_or_else(now_iso),
             text,
             level,
         });
@@ -58,21 +71,53 @@ impl GoalLog {
         if self.markers.is_empty() {
             return rows;
         }
-        let mut pending = self.markers.clone();
-        pending.sort_by(|left, right| left.at.cmp(&right.at));
-        let mut pending = pending.into_iter().peekable();
-        let mut placed = Vec::with_capacity(rows.len() + self.markers.len());
-        for row in rows {
-            if let Some(time) = row.created_at.as_deref() {
-                while let Some(marker) = pending.next_if(|marker| marker.at.as_str() < time) {
-                    placed.push(marker.row());
-                }
-            }
-            placed.push(row);
-        }
-        placed.extend(pending.map(|marker| marker.row()));
-        placed
+        let len = rows.len();
+        place_with(rows, len, &self.markers)
     }
+}
+
+/// Places goal markers among borrowed chronological rows.
+pub fn place_markers(rows: &[Message], markers: &[Marker]) -> Vec<Message> {
+    if markers.is_empty() {
+        return rows.to_vec();
+    }
+    place_with(rows.iter().cloned(), rows.len(), markers)
+}
+
+fn place_with<I>(rows: I, row_count: usize, markers: &[Marker]) -> Vec<Message>
+where
+    I: IntoIterator<Item = Message>,
+{
+    let mut pending: Vec<&Marker> = markers.iter().collect();
+    pending.sort_by(|left, right| {
+        match (timestamp_ms(&left.at), timestamp_ms(&right.at)) {
+            (Some(a), Some(b)) => a.cmp(&b),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+        .then_with(|| left.at.cmp(&right.at))
+    });
+    let mut pending = pending.into_iter().peekable();
+    let mut placed = Vec::with_capacity(row_count + markers.len());
+    for row in rows {
+        if let Some(time) = row.created_at.as_deref().and_then(timestamp_ms) {
+            while let Some(marker) =
+                pending.next_if(|marker| timestamp_ms(&marker.at).is_some_and(|at| at < time))
+            {
+                placed.push(marker.row());
+            }
+        }
+        placed.push(row);
+    }
+    placed.extend(pending.map(Marker::row));
+    placed
+}
+
+fn timestamp_ms(text: &str) -> Option<i64> {
+    text.parse::<jiff::Timestamp>()
+        .ok()
+        .map(jiff::Timestamp::as_millisecond)
 }
 
 impl Marker {

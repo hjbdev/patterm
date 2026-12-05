@@ -802,8 +802,7 @@ async fn labels(
         .collect())
 }
 
-/// Sessions' titles and roles, with the routine each ran for once routines
-/// exist in app.db.
+/// Sessions' titles, roles, and routine names.
 async fn session_labels(
     db: &Database,
     ids: &[String],
@@ -811,25 +810,16 @@ async fn session_labels(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let routines: Option<i64> = sqlx::query_scalar(
-        "select 1 from sqlite_master where type = 'table' and name = 'routine_runs'",
+    let found: Vec<SessionLabel> = sqlx::query_as(
+        "select id, title, session_role as role, bot_id,
+                (select routines.name from routine_runs
+                 join routines on routines.id = routine_runs.routine_id
+                 where routine_runs.session_id = sessions.id limit 1) as routine
+         from sessions where id in (select value from json_each(?))",
     )
-    .fetch_optional(db.read())
+    .bind(serde_json::to_string(ids)?)
+    .fetch_all(db.read())
     .await?;
-    let routine = if routines.is_some() {
-        "(select routines.name from routine_runs join routines on routines.id = routine_runs.routine_id
-          where routine_runs.session_id = sessions.id limit 1)"
-    } else {
-        "null"
-    };
-    let sql = format!(
-        "select id, title, session_role as role, bot_id, {routine} as routine
-         from sessions where id in (select value from json_each(?))"
-    );
-    let found: Vec<SessionLabel> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(serde_json::to_string(ids)?)
-        .fetch_all(db.read())
-        .await?;
     Ok(found
         .into_iter()
         .map(|session| (session.id.clone(), session))

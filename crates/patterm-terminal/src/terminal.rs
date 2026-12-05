@@ -1688,13 +1688,15 @@ impl TerminalSession {
             })
         });
         encode_damage_slices(
-            process_id,
-            self.cols,
-            self.rows,
-            cursor,
-            frame_kind,
-            frame_seq,
-            self.epoch,
+            DamageFrame {
+                process_id,
+                cols: self.cols,
+                rows: self.rows,
+                cursor,
+                frame_kind,
+                frame_seq,
+                epoch: self.epoch,
+            },
             &runs,
             MAX_DAMAGE_FRAME_BYTES,
         )
@@ -1923,18 +1925,18 @@ fn find_all(haystack: &str, needle: &str) -> Vec<usize> {
         .collect()
 }
 
-#[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-fn encode_damage_payload(
-    process_id: &str,
+struct DamageFrame<'a> {
+    process_id: &'a str,
     cols: u16,
     rows: u16,
     cursor: CursorPosition,
     frame_kind: TerminalFrameKind,
     frame_seq: u32,
     epoch: u32,
-    runs: &[DamageRun],
-) -> Result<Vec<u8>> {
+}
+
+#[cfg(test)]
+fn encode_damage_payload(frame: DamageFrame<'_>, runs: &[DamageRun]) -> Result<Vec<u8>> {
     let slices: Vec<DamageRunSlice<'_>> = runs
         .iter()
         .map(|run| DamageRunSlice {
@@ -1943,17 +1945,7 @@ fn encode_damage_payload(
             cells: &run.cells,
         })
         .collect();
-    encode_damage_slices(
-        process_id,
-        cols,
-        rows,
-        cursor,
-        frame_kind,
-        frame_seq,
-        epoch,
-        &slices,
-        usize::MAX,
-    )
+    encode_damage_slices(frame, &slices, usize::MAX)
 }
 
 /// A damage frame that can't be sent: past the byte limit, counted up to
@@ -1976,18 +1968,20 @@ impl std::fmt::Display for Unsendable {
 
 impl std::error::Error for Unsendable {}
 
-#[allow(clippy::too_many_arguments)]
 fn encode_damage_slices(
-    process_id: &str,
-    cols: u16,
-    rows: u16,
-    cursor: CursorPosition,
-    frame_kind: TerminalFrameKind,
-    frame_seq: u32,
-    epoch: u32,
+    frame: DamageFrame<'_>,
     runs: &[DamageRunSlice<'_>],
     limit: usize,
 ) -> Result<Vec<u8>> {
+    let DamageFrame {
+        process_id,
+        cols,
+        rows,
+        cursor,
+        frame_kind,
+        frame_seq,
+        epoch,
+    } = frame;
     let process_id_bytes = process_id.as_bytes();
     let process_id_len = u16::try_from(process_id_bytes.len())
         .map_err(|_| anyhow::anyhow!("process id too long"))?;

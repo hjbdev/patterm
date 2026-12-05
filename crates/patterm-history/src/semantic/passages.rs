@@ -7,8 +7,12 @@ use sha2::{Digest, Sha256};
 use crate::js;
 
 /// Prose a person would remember. Tool calls and results stay keyword-only.
-pub(crate) const EMBEDDED_MESSAGE_FILTER: &str =
-    "kind in ('message', 'summary') and role in ('user', 'assistant', 'system')";
+macro_rules! embedded_message_filter {
+    () => {
+        "kind in ('message', 'summary') and role in ('user', 'assistant', 'system')"
+    };
+}
+pub(crate) use embedded_message_filter;
 
 const TARGET_UNITS: usize = 1_000;
 const MAX_UNITS: usize = 1_200;

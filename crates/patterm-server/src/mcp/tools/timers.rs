@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::error::{AppError, AppResult};
 use crate::mcp::{Call, Registry};
-use crate::timers::{OutputState, ReportWatch, Timers};
+use crate::timers::{OutputState, OutputWait, ReportWatch, Timers, WaitOptions};
 
 const IDLE_NOTES_END: [&str; 3] = [
     "Prefer idle detection callbacks over elapsed timer polling for quietness/readiness; max_wait_seconds is a rescue timeout, not a progress check.",
@@ -285,10 +285,12 @@ async fn idle(call: Call, args: Watch, kind: TimerKind) -> AppResult<Value> {
             &call.app,
             kind,
             watched.clone(),
-            owner,
-            args.body,
-            args.max_wait_seconds,
-            args.label,
+            WaitOptions {
+                owner_process_id: owner,
+                body: args.body,
+                max_wait_seconds: args.max_wait_seconds,
+                label: args.label,
+            },
         )
         .await?;
     Ok(json!({ "timer_id": timer.id, "status": "pending", "waiting_on": watched }))
@@ -307,10 +309,12 @@ async fn reported(call: Call, args: Watch, kind: TimerKind) -> AppResult<Value> 
                 project_id: &call.caller.project_id,
                 processes: watched.clone(),
             },
-            owner,
-            args.body,
-            args.max_wait_seconds,
-            args.label,
+            WaitOptions {
+                owner_process_id: owner,
+                body: args.body,
+                max_wait_seconds: args.max_wait_seconds,
+                label: args.label,
+            },
         )
         .await?;
     // Answered before it was set: the result comes back now, with no callback.
@@ -395,12 +399,14 @@ async fn wait_for_pattern(call: Call, args: WaitForPattern) -> AppResult<Value> 
     let timer = timers
         .set_output(
             &call.app,
-            process_id.clone(),
-            args.pattern.clone(),
-            owner,
-            args.body,
-            timeout_seconds,
-            args.label,
+            OutputWait {
+                process_id: process_id.clone(),
+                pattern: args.pattern.clone(),
+                owner_process_id: owner,
+                body: args.body,
+                max_wait_seconds: timeout_seconds,
+                label: args.label,
+            },
         )
         .await?;
     Ok(json!({

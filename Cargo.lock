@@ -3523,6 +3523,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jiff 1.1.0",
  "libc",
  "patterm-history",
  "patterm-protocol",

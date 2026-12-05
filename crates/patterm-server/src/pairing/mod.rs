@@ -1322,7 +1322,18 @@ impl Peers {
                 let Hold::Ingress(admission) = hold else {
                     return false;
                 };
-                self.serve_request(app, link, admission, at, id, method, params, timeout_ms);
+                self.serve_request(
+                    app,
+                    link,
+                    admission,
+                    InboundRequest {
+                        at,
+                        id,
+                        method,
+                        params,
+                        timeout_ms,
+                    },
+                );
             }
             Frame::Response { id, result, error } => {
                 let Some(waiting) = lock(&link.pending).remove(&id) else {
@@ -1357,19 +1368,21 @@ impl Peers {
     }
 
     /// Runs a request admitted at receipt, once a running slot is free
-    /// and before its deadline, counted from `at`.
-    #[allow(clippy::too_many_arguments)]
+    /// and before its deadline, counted from `req.at`.
     fn serve_request(
         &self,
         app: &App,
         link: &Arc<Link>,
         admission: Admission,
-        at: Instant,
-        id: u64,
-        method: String,
-        params: Option<Value>,
-        timeout_ms: Option<u64>,
+        req: InboundRequest,
     ) {
+        let InboundRequest {
+            at,
+            id,
+            method,
+            params,
+            timeout_ms,
+        } = req;
         let Some(running) = lock(&self.inner.state).running.get(&link.host_id).cloned() else {
             link.respond(id, Err((503, BUSY.to_owned())));
             return;
@@ -1540,6 +1553,14 @@ fn shown(error: AppError) -> (u16, String) {
 }
 
 type LaneKey = (String, u64, String);
+
+struct InboundRequest {
+    at: Instant,
+    id: u64,
+    method: String,
+    params: Option<Value>,
+    timeout_ms: Option<u64>,
+}
 
 /// Closing the sender frees the next request. Only the current tail can
 /// remove the lane, since a successor may already have joined it.

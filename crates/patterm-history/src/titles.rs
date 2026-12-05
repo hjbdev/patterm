@@ -202,28 +202,34 @@ impl Writer {
         // conversation's title, once its first prompt. A candidate that only
         // repeats the native title says nothing new, so the next is used; with
         // none left the native title shows again.
-        const TITLE: &str = "coalesce(nullif(?1, title), nullif(?2, title), nullif(?3, title))";
+        macro_rules! title_expr {
+            () => {
+                "coalesce(nullif(?1, title), nullif(?2, title), nullif(?3, title))"
+            };
+        }
         let mut changed = Vec::new();
         let mut tx = self.begin().await?;
         for ((provider, resume_id), candidates) in titles {
             let candidate = |index: usize| candidates.get(index).map(String::as_str);
-            let sql = format!(
-                "select id from conversations where provider = ?4 and provider_conversation_id = ?5 and session_title is not {TITLE}"
-            );
-            let found: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-                .bind(candidate(0))
-                .bind(candidate(1))
-                .bind(candidate(2))
-                .bind(provider)
-                .bind(resume_id)
-                .fetch_optional(&mut *tx)
-                .await?;
+            let found: Option<String> = sqlx::query_scalar(concat!(
+                "select id from conversations where provider = ?4 and provider_conversation_id = ?5 and session_title is not ",
+                title_expr!(),
+            ))
+            .bind(candidate(0))
+            .bind(candidate(1))
+            .bind(candidate(2))
+            .bind(provider)
+            .bind(resume_id)
+            .fetch_optional(&mut *tx)
+            .await?;
             let Some(id) = found else { continue };
             let documents = Documents::Conversation(&id);
             documents.unindex(&mut tx).await?;
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "update conversations set session_title = {TITLE} where id = ?4"
-            )))
+            sqlx::query(concat!(
+                "update conversations set session_title = ",
+                title_expr!(),
+                " where id = ?4",
+            ))
             .bind(candidate(0))
             .bind(candidate(1))
             .bind(candidate(2))

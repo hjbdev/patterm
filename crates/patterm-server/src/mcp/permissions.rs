@@ -1,12 +1,12 @@
 //! What code mode may call without asking: the owner's saved policy for a
 //! tool, else its default.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use patterm_protocol::conversation::Permission;
 use patterm_protocol::harness_host::PermissionReply;
-use serde::Serialize;
+use patterm_protocol::mcp_servers::McpToolPolicy;
 use serde_json::Value;
 use tokio::sync::oneshot;
 
@@ -21,63 +21,137 @@ use crate::util::lock;
 /// Patterm's own tools, among the MCP servers code mode reaches.
 pub const PATTERM_SERVER: &str = "patterm";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Policy {
-    Allow,
-    Ask,
-    Deny,
+/// Parses a stored policy string from `mcp_tool_permissions`.
+pub fn parse_policy(text: &str) -> Option<McpToolPolicy> {
+    match text {
+        "allow" => Some(McpToolPolicy::Allow),
+        "ask" => Some(McpToolPolicy::Ask),
+        "deny" => Some(McpToolPolicy::Deny),
+        _ => None,
+    }
 }
 
-impl Policy {
-    fn parse(text: &str) -> Option<Self> {
-        match text {
-            "allow" => Some(Self::Allow),
-            "ask" => Some(Self::Ask),
-            "deny" => Some(Self::Deny),
-            _ => None,
-        }
+/// Serializes an [`McpToolPolicy`] for storage in `mcp_tool_permissions`.
+pub fn policy_text(policy: McpToolPolicy) -> &'static str {
+    match policy {
+        McpToolPolicy::Allow => "allow",
+        McpToolPolicy::Ask => "ask",
+        McpToolPolicy::Deny => "deny",
     }
+}
 
-    /// A Patterm tool's default: destructive tools ask, others run.
-    pub fn default_for(tool: &Tool) -> Self {
-        if tool.effect == Effect::Destructive {
-            Self::Ask
-        } else {
-            Self::Allow
+/// A Patterm tool's default policy: destructive tools ask, others run.
+pub fn default_policy(tool: &Tool) -> McpToolPolicy {
+    if tool.effect == Effect::Destructive {
+        McpToolPolicy::Ask
+    } else {
+        McpToolPolicy::Allow
+    }
+}
+
+/// Saved tool policies, by server key (a server ID, or `patterm`).
+pub async fn server_policies(
+    db: &Database,
+    server_key: &str,
+) -> AppResult<BTreeMap<String, McpToolPolicy>> {
+    #[derive(sqlx::FromRow)]
+    struct Saved {
+        tool_name: String,
+        policy: String,
+    }
+    let rows = sqlx::query_as::<_, Saved>(
+        "select tool_name, policy from mcp_tool_permissions where server_key = ?",
+    )
+    .bind(server_key)
+    .fetch_all(db.read())
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| parse_policy(&row.policy).map(|policy| (row.tool_name, policy)))
+        .collect())
+}
+
+/// How many policies each server key has saved.
+pub async fn policy_counts(db: &Database) -> AppResult<BTreeMap<String, u32>> {
+    #[derive(sqlx::FromRow)]
+    struct Count {
+        server_key: String,
+        count: i64,
+    }
+    let rows = sqlx::query_as::<_, Count>(
+        "select server_key, count(*) as count from mcp_tool_permissions group by server_key",
+    )
+    .fetch_all(db.read())
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.server_key, u32::try_from(row.count).unwrap_or(u32::MAX)))
+        .collect())
+}
+
+/// Returns a single saved policy override for `server_key` / `tool_name`.
+pub async fn tool_policy(
+    db: &Database,
+    server_key: &str,
+    tool_name: &str,
+) -> AppResult<Option<McpToolPolicy>> {
+    let saved: Option<String> = sqlx::query_scalar(
+        "select policy from mcp_tool_permissions where server_key = ? and tool_name = ?",
+    )
+    .bind(server_key)
+    .bind(tool_name)
+    .fetch_optional(db.read())
+    .await?;
+    Ok(saved.as_deref().and_then(parse_policy))
+}
+
+/// Saves a tool's policy, or clears it back to the default.
+pub async fn set_tool_policy(
+    db: &Database,
+    server_key: &str,
+    tool_name: &str,
+    policy: Option<McpToolPolicy>,
+) -> AppResult<()> {
+    match policy {
+        None => {
+            sqlx::query("delete from mcp_tool_permissions where server_key = ? and tool_name = ?")
+                .bind(server_key)
+                .bind(tool_name)
+                .execute(db.write())
+                .await?;
+        }
+        Some(policy) => {
+            sqlx::query(
+                "insert into mcp_tool_permissions (server_key, tool_name, policy, updated_at)
+                 values (?, ?, ?, ?)
+                 on conflict(server_key, tool_name) do update
+                   set policy = excluded.policy, updated_at = excluded.updated_at",
+            )
+            .bind(server_key)
+            .bind(tool_name)
+            .bind(policy_text(policy))
+            .bind(now_iso())
+            .execute(db.write())
+            .await?;
         }
     }
+    Ok(())
 }
 
 /// The saved policies for Patterm's tools, read once per `help` or
 /// `execute`.
-pub struct Policies(HashMap<String, Policy>);
+pub struct Policies(BTreeMap<String, McpToolPolicy>);
 
 impl Policies {
     pub async fn load(db: &Database) -> AppResult<Self> {
-        #[derive(sqlx::FromRow)]
-        struct Saved {
-            tool_name: String,
-            policy: String,
-        }
-        let rows = sqlx::query_as::<_, Saved>(
-            "select tool_name, policy from mcp_tool_permissions where server_key = ?",
-        )
-        .bind(PATTERM_SERVER)
-        .fetch_all(db.read())
-        .await?;
-        Ok(Self(
-            rows.into_iter()
-                .filter_map(|row| Policy::parse(&row.policy).map(|policy| (row.tool_name, policy)))
-                .collect(),
-        ))
+        Ok(Self(server_policies(db, PATTERM_SERVER).await?))
     }
 
-    pub fn effective(&self, tool: &Tool) -> Policy {
+    pub fn effective(&self, tool: &Tool) -> McpToolPolicy {
         self.0
             .get(tool.name)
             .copied()
-            .unwrap_or_else(|| Policy::default_for(tool))
+            .unwrap_or_else(|| default_policy(tool))
     }
 }
 
@@ -92,24 +166,16 @@ pub async fn authorize(
     process_id: Option<&str>,
     deadline: &Deadline,
 ) -> AppResult<Result<(), String>> {
-    let saved: Option<String> = sqlx::query_scalar(
-        "select policy from mcp_tool_permissions where server_key = ? and tool_name = ?",
-    )
-    .bind(PATTERM_SERVER)
-    .bind(tool.name)
-    .fetch_optional(app.db.read())
-    .await?;
-    let policy = saved
-        .as_deref()
-        .and_then(Policy::parse)
-        .unwrap_or_else(|| Policy::default_for(tool));
+    let policy = tool_policy(&app.db, PATTERM_SERVER, tool.name)
+        .await?
+        .unwrap_or_else(|| default_policy(tool));
     match policy {
-        Policy::Allow => Ok(Ok(())),
-        Policy::Deny => Ok(Err(format!(
+        McpToolPolicy::Allow => Ok(Ok(())),
+        McpToolPolicy::Deny => Ok(Err(format!(
             "Tool {PATTERM_SERVER}.{} is blocked by your MCP tool permission settings.",
             tool.name
         ))),
-        Policy::Ask => match process_id {
+        McpToolPolicy::Ask => match process_id {
             None => Ok(Err(format!(
                 "Tool {PATTERM_SERVER}.{} requires approval. Allow it in Settings → MCP servers first.",
                 tool.name
@@ -281,7 +347,13 @@ impl Approvals {
                     .map(str::to_owned),
             ),
             PermissionReply::Always => {
-                allow_always(&app.db, &pending.server_key, &pending.tool_name).await?;
+                set_tool_policy(
+                    &app.db,
+                    &pending.server_key,
+                    &pending.tool_name,
+                    Some(McpToolPolicy::Allow),
+                )
+                .await?;
                 Decision::Allow
             }
             PermissionReply::Once => Decision::Allow,
@@ -321,21 +393,6 @@ fn changed(app: App, process_id: String) {
     tokio::spawn(async move {
         app.agents.approvals_changed(&app, &process_id).await;
     });
-}
-
-async fn allow_always(db: &Database, server_key: &str, tool_name: &str) -> AppResult<()> {
-    sqlx::query(
-        "insert into mcp_tool_permissions (server_key, tool_name, policy, updated_at)
-         values (?, ?, 'allow', ?)
-         on conflict (server_key, tool_name) do update set policy = excluded.policy,
-           updated_at = excluded.updated_at",
-    )
-    .bind(server_key)
-    .bind(tool_name)
-    .bind(now_iso())
-    .execute(db.write())
-    .await?;
-    Ok(())
 }
 
 /// One tool call waiting on the user, for its permission card.

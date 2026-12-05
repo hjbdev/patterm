@@ -2,7 +2,6 @@
 //! Integrated agents' conversations are read and prompted from M4; paired
 //! hosts' agents are listed from M7.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -12,10 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::app::App;
-use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::hosts::HostError;
-use crate::mcp::listing::{label_name, label_names};
+use crate::mcp::listing;
 use crate::mcp::{Call, Registry};
 use crate::processes;
 use crate::time::now_iso;
@@ -273,252 +271,6 @@ struct Rename {
     name: String,
 }
 
-/// A process as the CLI tools list it.
-#[derive(Debug, Serialize)]
-pub struct CliProcess {
-    pub process_id: String,
-    pub name: String,
-    pub kind: String,
-    pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub is_current: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_process_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub activity: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub waiting_for: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub updated_at: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub status_label: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i64>,
-}
-
-/// An agent's session and its process, newest session first.
-#[derive(sqlx::FromRow)]
-struct SessionRow {
-    process_id: String,
-    title: Option<String>,
-    harness: Option<String>,
-    exited_at: Option<String>,
-    exit_code: Option<i64>,
-    parent_process_id: Option<String>,
-    process_status: Option<String>,
-    activity: Option<String>,
-    updated_at: Option<String>,
-    status_label_id: Option<String>,
-}
-
-#[derive(sqlx::FromRow)]
-struct ProcessRow {
-    id: String,
-    parent_process_id: Option<String>,
-    kind: String,
-    name: String,
-    status: String,
-}
-
-macro_rules! session_rows {
-    ($where:literal) => {
-        concat!(
-            "select sessions.process_id, sessions.title, sessions.harness, sessions.exited_at,
-                    sessions.exit_code, processes.parent_process_id,
-                    processes.status as process_status, processes.activity, processes.updated_at,
-                    processes.status_label_id
-             from sessions left join processes on processes.id = sessions.process_id
-             where sessions.process_id is not null ",
-            $where
-        )
-    };
-}
-
-/// An agent: its process's status while it runs, else whether its session
-/// ended. Its activity shows only while it runs.
-fn agent_row(
-    row: SessionRow,
-    current: Option<&str>,
-    labels: &HashMap<String, String>,
-) -> CliProcess {
-    let status = match row.process_status {
-        Some(status) if status != "running" => status,
-        _ if row.exited_at.is_some() => "exited".to_owned(),
-        _ => "running".to_owned(),
-    };
-    let running = status == "running";
-    let activity = row.activity.filter(|_| running);
-    // The question itself arrives with M4's `asking`.
-    let waiting_for = activity
-        .clone()
-        .filter(|activity| activity == "permission" || activity == "question");
-    CliProcess {
-        is_current: (Some(row.process_id.as_str()) == current).then_some(true),
-        name: row
-            .title
-            .or(row.harness)
-            .unwrap_or_else(|| "agent".to_owned()),
-        process_id: row.process_id,
-        kind: "agent".to_owned(),
-        status,
-        parent_process_id: row.parent_process_id,
-        activity,
-        waiting_for,
-        updated_at: row.updated_at.filter(|_| running),
-        status_label: label_name(row.status_label_id.as_deref(), running, labels),
-        exit_code: row.exit_code,
-    }
-}
-
-fn process_row(row: ProcessRow, current: Option<&str>) -> CliProcess {
-    CliProcess {
-        is_current: (Some(row.id.as_str()) == current).then_some(true),
-        process_id: row.id,
-        name: row.name,
-        kind: row.kind,
-        status: row.status,
-        parent_process_id: row.parent_process_id,
-        activity: None,
-        waiting_for: None,
-        updated_at: None,
-        status_label: None,
-        exit_code: None,
-    }
-}
-
-/// One process, agent or not; `unknown` when neither.
-pub async fn find(db: &Database, process_id: &str) -> AppResult<CliProcess> {
-    let session = sqlx::query_as::<_, SessionRow>(session_rows!(
-        "and sessions.process_id = ? order by sessions.started_at desc limit 1"
-    ))
-    .bind(process_id)
-    .fetch_optional(db.read())
-    .await?;
-    if let Some(session) = session {
-        let labels = label_names(db, session.status_label_id.is_some()).await?;
-        return Ok(agent_row(session, None, &labels));
-    }
-    let process = sqlx::query_as::<_, ProcessRow>(
-        "select id, parent_process_id, kind, name, status from processes
-         where id = ? and kind != 'agent' limit 1",
-    )
-    .bind(process_id)
-    .fetch_optional(db.read())
-    .await?;
-    Ok(match process {
-        Some(process) => process_row(process, None),
-        None => CliProcess {
-            process_id: process_id.to_owned(),
-            name: process_id.to_owned(),
-            kind: "unknown".to_owned(),
-            status: "unknown".to_owned(),
-            is_current: None,
-            parent_process_id: None,
-            activity: None,
-            waiting_for: None,
-            updated_at: None,
-            status_label: None,
-            exit_code: None,
-        },
-    })
-}
-
-/// A page of a project's agents, then its other processes, each newest
-/// first, and how many there are in all. `running` keeps the running ones
-/// and the caller.
-async fn page(
-    db: &Database,
-    project_id: &str,
-    kind: Option<&str>,
-    running: bool,
-    current: Option<&str>,
-    limit: i64,
-) -> AppResult<(Vec<CliProcess>, i64)> {
-    let agents = kind.is_none_or(|kind| kind == "agent");
-    let others = kind.is_none_or(|kind| kind != "agent");
-    let other_kind = kind.filter(|kind| *kind != "agent");
-    let running = if running { 1 } else { 0 };
-    let mut rows = Vec::new();
-    if agents {
-        let sessions = sqlx::query_as::<_, SessionRow>(session_rows!(
-            "and sessions.project_id = ?
-             and (? = 0 or ((processes.status is null or processes.status = 'running')
-                            and sessions.exited_at is null)
-                  or sessions.process_id = ?)
-             order by sessions.started_at desc limit ?"
-        ))
-        .bind(project_id)
-        .bind(running)
-        .bind(current)
-        .bind(limit)
-        .fetch_all(db.read())
-        .await?;
-        let labels = label_names(
-            db,
-            sessions.iter().any(|row| row.status_label_id.is_some()),
-        )
-        .await?;
-        rows.extend(
-            sessions
-                .into_iter()
-                .map(|row| agent_row(row, current, &labels)),
-        );
-    }
-    let remaining = limit - rows.len() as i64;
-    if others && remaining > 0 {
-        let processes = sqlx::query_as::<_, ProcessRow>(
-            "select id, parent_process_id, kind, name, status from processes
-             where kind != 'agent' and project_id = ? and (? is null or kind = ?)
-               and (? = 0 or status = 'running' or id = ?)
-             order by created_at desc limit ?",
-        )
-        .bind(project_id)
-        .bind(other_kind)
-        .bind(other_kind)
-        .bind(running)
-        .bind(current)
-        .bind(remaining)
-        .fetch_all(db.read())
-        .await?;
-        rows.extend(processes.into_iter().map(|row| process_row(row, current)));
-    }
-    let mut total = rows.len() as i64;
-    if total >= limit {
-        let mut counted = 0;
-        if agents {
-            counted += sqlx::query_scalar::<_, i64>(
-                "select count(*) from sessions
-                 left join processes on processes.id = sessions.process_id
-                 where sessions.process_id is not null and sessions.project_id = ?
-                   and (? = 0 or ((processes.status is null or processes.status = 'running')
-                                  and sessions.exited_at is null)
-                        or sessions.process_id = ?)",
-            )
-            .bind(project_id)
-            .bind(running)
-            .bind(current)
-            .fetch_one(db.read())
-            .await?;
-        }
-        if others {
-            counted += sqlx::query_scalar::<_, i64>(
-                "select count(*) from processes
-                 where kind != 'agent' and project_id = ? and (? is null or kind = ?)
-                   and (? = 0 or status = 'running' or id = ?)",
-            )
-            .bind(project_id)
-            .bind(other_kind)
-            .bind(other_kind)
-            .bind(running)
-            .bind(current)
-            .fetch_one(db.read())
-            .await?;
-        }
-        total = counted;
-    }
-    Ok((rows, total))
-}
-
 /// A request to the process's terminal.
 async fn request(app: &App, method: &str, process_id: &str, params: Value) -> AppResult<Value> {
     app.terminals
@@ -626,7 +378,7 @@ async fn list(call: Call, args: List) -> AppResult<Value> {
             "list_processes: pass a project_id; assistant_overview lists every project",
         ));
     };
-    let (local, total) = page(
+    let (local, total) = listing::page(
         &call.app.db,
         &project_id,
         args.kind.as_deref(),
@@ -666,7 +418,7 @@ async fn list(call: Call, args: List) -> AppResult<Value> {
 
 async fn status(call: Call, args: ProcessId) -> AppResult<Value> {
     let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
-    let mut status = serde_json::to_value(find(&call.app.db, &process_id).await?)?;
+    let mut status = serde_json::to_value(listing::find(&call.app.db, &process_id).await?)?;
     if !processes::is_integrated(&call.app.db, &process_id).await?
         && let (Value::Object(fields), Value::Object(terminal)) = (
             &mut status,

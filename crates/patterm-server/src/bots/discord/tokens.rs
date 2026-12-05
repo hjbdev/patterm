@@ -130,13 +130,10 @@ pub async fn retain(db: &Database, keep: &HashSet<String>) -> AppResult<()> {
     }
     let mut ids: Vec<&str> = keep.iter().map(String::as_str).collect();
     ids.sort_unstable();
-    let placeholders = vec!["?"; ids.len()].join(", ");
-    let sql = format!("delete from bot_discord_tokens where bot_id not in ({placeholders})");
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
-    for id in ids {
-        query = query.bind(id);
-    }
-    query.execute(db.write()).await?;
+    sqlx::query("delete from bot_discord_tokens where bot_id not in (select value from json_each(?))")
+        .bind(serde_json::to_string(&ids)?)
+        .execute(db.write())
+        .await?;
     Ok(())
 }
 

@@ -421,7 +421,7 @@ pub async fn help_code_mode(
             .list_tools(&entry.id, false)
             .await
             .map_err(client_refused)?;
-        let policies = servers::tool_policies(&call.app.db, &entry.id).await?;
+        let policies = permissions::server_policies(&call.app.db, &entry.id).await?;
         let mut listed = Vec::new();
         for tool in tools.iter() {
             if matches(&entry.name, &entry.namespace, &tool.name, &tool.description) {
@@ -475,7 +475,7 @@ pub async fn help_code_mode(
                     "tools_cached": found.len(),
                     "ok": true,
                 }));
-                let policies = servers::tool_policies(&call.app.db, &entry.id).await?;
+                let policies = permissions::server_policies(&call.app.db, &entry.id).await?;
                 for tool in found.iter() {
                     if matches(&entry.name, &entry.namespace, &tool.name, &tool.description) {
                         tools.push(external_summary(entry, tool, &policies)?);
@@ -513,7 +513,7 @@ async fn external_policy(
     server_id: &str,
     tool: &ExternalTool,
 ) -> AppResult<McpToolPolicy> {
-    Ok(servers::tool_policy(db, server_id, &tool.name)
+    Ok(permissions::tool_policy(db, server_id, &tool.name)
         .await?
         .unwrap_or_else(|| settings::default_policy(tool.annotations.as_ref())))
 }
@@ -963,7 +963,19 @@ fn external_namespace(
                     caller.clone(),
                 );
                 async move {
-                    run_external(&app, &entry, &hub, &tool, args, trace, images, &caller).await
+                    run_external(
+                        ExternalExec {
+                            app: &app,
+                            entry: &entry,
+                            hub: &hub,
+                            caller: &caller,
+                        },
+                        &tool,
+                        args,
+                        trace,
+                        images,
+                    )
+                    .await
                 }
             })
             .into()
@@ -978,19 +990,28 @@ struct ExternalCaller {
     deadline: Arc<Deadline>,
 }
 
+struct ExternalExec<'a> {
+    app: &'a App,
+    entry: &'a ExternalServer,
+    hub: &'a Hub,
+    caller: &'a ExternalCaller,
+}
+
 /// One call to an external server: checked against the owner's policy,
 /// then sent on the server's shared connection.
-#[allow(clippy::too_many_arguments)]
 async fn run_external(
-    app: &App,
-    entry: &ExternalServer,
-    hub: &Hub,
+    exec: ExternalExec<'_>,
     tool: &str,
     args: Vec<HostValue>,
     trace: Trace,
     images: Images,
-    caller: &ExternalCaller,
 ) -> psychoscript::HostResult {
+    let ExternalExec {
+        app,
+        entry,
+        hub,
+        caller,
+    } = exec;
     let label = format!("{}.{tool}", entry.namespace);
     let args = arguments(&args, &label)?;
     let started = Instant::now();

@@ -1445,9 +1445,14 @@ fn run_stdio_server(cfg: EnvConfig) -> Result<()> {
                 let inflight = Arc::clone(&inflight);
                 let cfg = cfg.clone();
                 thread::spawn(move || {
-                    handle_tool_call(
-                        req_id, &req_key, params, &sock, &catalogue, &stdout, &inflight, &cfg,
-                    );
+                    let ctx = ToolCallCtx {
+                        sock: &sock,
+                        catalogue: &catalogue,
+                        stdout: &stdout,
+                        inflight: &inflight,
+                        cfg: &cfg,
+                    };
+                    handle_tool_call(req_id, &req_key, params, &ctx);
                 });
             }
             _ => {
@@ -1473,20 +1478,22 @@ enum InflightCall {
     Running { sock_id: u64, cancelled: bool },
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "one call's request, connection and shared state, passed to its worker thread"
-)]
-fn handle_tool_call(
-    req_id: Value,
-    req_key: &str,
-    params: Value,
-    sock: &PersistentSocket,
-    catalogue: &Mutex<CatalogueState>,
-    stdout: &Arc<Mutex<io::Stdout>>,
-    inflight: &Mutex<HashMap<String, InflightCall>>,
-    cfg: &EnvConfig,
-) {
+struct ToolCallCtx<'a> {
+    sock: &'a PersistentSocket,
+    catalogue: &'a Mutex<CatalogueState>,
+    stdout: &'a Arc<Mutex<io::Stdout>>,
+    inflight: &'a Mutex<HashMap<String, InflightCall>>,
+    cfg: &'a EnvConfig,
+}
+
+fn handle_tool_call(req_id: Value, req_key: &str, params: Value, ctx: &ToolCallCtx<'_>) {
+    let ToolCallCtx {
+        sock,
+        catalogue,
+        stdout,
+        inflight,
+        cfg,
+    } = ctx;
     struct InflightGuard<'a> {
         map: &'a Mutex<HashMap<String, InflightCall>>,
         key: &'a str,

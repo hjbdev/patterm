@@ -18,7 +18,7 @@ use super::servers;
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::events::{self, DataChanged};
-use crate::mcp::permissions::PATTERM_SERVER;
+use crate::mcp::permissions::{self, PATTERM_SERVER};
 
 /// A client error as the API shows it: an unknown server is a 404, the
 /// rest are the person's to fix.
@@ -75,7 +75,7 @@ async fn view(
 }
 
 pub async fn list(app: &App) -> AppResult<McpServerList> {
-    let counts = servers::policy_counts(&app.db).await?;
+    let counts = permissions::policy_counts(&app.db).await?;
     let mut views = Vec::new();
     for row in servers::list(app).await? {
         views.push(view(app, &row, &counts).await?);
@@ -103,7 +103,7 @@ pub async fn save(app: &App, input: SaveMcpServer) -> AppResult<McpServerView> {
     }
     external.hub.invalidate(&row.id);
     changed(app).await?;
-    view(app, &row, &servers::policy_counts(&app.db).await?).await
+    view(app, &row, &permissions::policy_counts(&app.db).await?).await
 }
 
 pub async fn delete(app: &App, id: &str) -> AppResult<McpServerDeleted> {
@@ -241,7 +241,7 @@ pub async fn tool_permissions(
     server_key: &str,
     refresh: bool,
 ) -> AppResult<McpToolPermissions> {
-    let mut overrides = servers::tool_policies(&app.db, server_key).await?;
+    let mut overrides = permissions::server_policies(&app.db, server_key).await?;
     if server_key == PATTERM_SERVER {
         let entries = app
             .mcp_tools
@@ -342,6 +342,6 @@ pub async fn set_tool_permission(
     if server_key != PATTERM_SERVER {
         servers::get(app, server_key).await?;
     }
-    servers::set_tool_policy(&app.db, server_key, tool_name, policy).await?;
+    permissions::set_tool_policy(&app.db, server_key, tool_name, policy).await?;
     changed(app).await
 }

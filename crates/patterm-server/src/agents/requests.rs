@@ -28,6 +28,14 @@ use tokio::sync::Mutex;
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
+
+struct SettleTarget<'a> {
+    offer_id: &'a str,
+    process_id: &'a str,
+    key: &'a str,
+    native: &'a Native,
+    parent_id: &'a str,
+}
 use crate::notifications::{self, Dedupe, Raise, Selection};
 
 /// How long a parent has to answer an offer before it moves up.
@@ -370,7 +378,17 @@ impl ParentRequests {
             )
         };
         let result = self
-            .settle(app, offer_id, &process_id, &key, &native, &parent_id, reply)
+            .settle(
+                app,
+                SettleTarget {
+                    offer_id,
+                    process_id: &process_id,
+                    key: &key,
+                    native: &native,
+                    parent_id: &parent_id,
+                },
+                reply,
+            )
             .await;
         let mut state = self.state.lock().await;
         if let Some(request) = state
@@ -383,17 +401,19 @@ impl ParentRequests {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn settle(
         &self,
         app: &App,
-        offer_id: &str,
-        process_id: &str,
-        key: &str,
-        native: &Native,
-        parent_id: &str,
+        target: SettleTarget<'_>,
         reply: ParentReply,
     ) -> AppResult<Value> {
+        let SettleTarget {
+            offer_id,
+            process_id,
+            key,
+            native,
+            parent_id,
+        } = target;
         let stale = || conflict("This request offer is no longer pending for you");
         if !self.is_current(&app.db, offer_id).await? {
             return Err(stale());

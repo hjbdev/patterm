@@ -71,6 +71,16 @@ struct Cache {
 /// A window's history with the signature and time it was computed at.
 type CachedWindow = (String, i64, Option<QuotaWindowHistory>);
 
+struct WindowHistoryRequest<'a> {
+    limit: &'a Observation,
+    expired: bool,
+    readings: Vec<(f64, String)>,
+    marker: i64,
+    now: i64,
+    detail: bool,
+    generation: u64,
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// Completed observations per window, so a repeated snapshot skips the
@@ -710,13 +720,15 @@ impl Usage {
                 .window_history(
                     db,
                     reader,
-                    &limit,
-                    expired,
-                    window_readings,
-                    marker,
-                    now,
-                    detail,
-                    generation,
+                    WindowHistoryRequest {
+                        limit: &limit,
+                        expired,
+                        readings: window_readings,
+                        marker,
+                        now,
+                        detail,
+                        generation,
+                    },
                 )
                 .await?;
             limits.push(UsageLimit {
@@ -740,22 +752,21 @@ impl Usage {
         Ok(limits)
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the window, its readings and how to read them"
-    )]
     async fn window_history(
         &self,
         db: &Database,
         reader: Option<&Reader>,
-        limit: &Observation,
-        expired: bool,
-        mut readings: Vec<(f64, String)>,
-        marker: i64,
-        now: i64,
-        detail: bool,
-        generation: u64,
+        req: WindowHistoryRequest<'_>,
     ) -> AppResult<Option<QuotaWindowHistory>> {
+        let WindowHistoryRequest {
+            limit,
+            expired,
+            mut readings,
+            marker,
+            now,
+            detail,
+            generation,
+        } = req;
         let key = (limit.harness.clone(), limit.label.clone(), detail);
         let latest = readings
             .iter()

@@ -26,6 +26,15 @@ const READING_RETENTION_MS: f64 = 35.0 * 24.0 * 60.0 * 60_000.0;
 const PREFIX_CACHE_LIMIT: usize = 256;
 const UNSTABLE_WARNING: &str = "source changed during import; queued retry will re-read";
 
+struct FileRecord<'a> {
+    path: &'a str,
+    parser_version: &'a str,
+    fingerprint: &'a Fingerprint,
+    warnings: &'a [String],
+    error: Option<&'a str>,
+    status: &'a str,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Trigger {
@@ -463,12 +472,14 @@ impl Run<'_, '_> {
         if is_unchanged(previous.as_ref(), adapter.parser_version(), &before) {
             self.upsert_file(
                 source,
-                path,
-                adapter.parser_version(),
-                &before,
-                &[],
-                None,
-                "skipped",
+                FileRecord {
+                    path,
+                    parser_version: adapter.parser_version(),
+                    fingerprint: &before,
+                    warnings: &[],
+                    error: None,
+                    status: "skipped",
+                },
             )
             .await?;
             self.totals.skipped_count += 1;
@@ -497,12 +508,14 @@ impl Run<'_, '_> {
         let file_id = self
             .upsert_file(
                 source,
-                path,
-                parsed.parser_version,
-                &before,
-                &parsed.warnings,
-                None,
-                "importing",
+                FileRecord {
+                    path,
+                    parser_version: parsed.parser_version,
+                    fingerprint: &before,
+                    warnings: &parsed.warnings,
+                    error: None,
+                    status: "importing",
+                },
             )
             .await?;
         let mut imported = false;
@@ -809,17 +822,7 @@ impl Run<'_, '_> {
         }))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn upsert_file(
-        &self,
-        source: &Source,
-        path: &str,
-        parser_version: &str,
-        fingerprint: &Fingerprint,
-        warnings: &[String],
-        error: Option<&str>,
-        status: &str,
-    ) -> Result<String> {
+    async fn upsert_file(&self, source: &Source, file: FileRecord<'_>) -> Result<String> {
         Ok(sqlx::query_scalar(
             "insert into conversation_import_files (id, source_id, batch_id, provider, path, source_kind, size_bytes, mtime_ms, content_hash, parser_version, status, warning, error, last_imported_at, metadata)
             values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -832,17 +835,17 @@ impl Run<'_, '_> {
         .bind(&source.id)
         .bind(&self.batch_id)
         .bind(source.provider.as_str())
-        .bind(path)
+        .bind(file.path)
         .bind(source.kind.as_str())
-        .bind(fingerprint.size_bytes)
-        .bind(fingerprint.mtime_ms)
-        .bind(&fingerprint.digest)
-        .bind(parser_version)
-        .bind(status)
-        .bind(joined(warnings))
-        .bind(error)
+        .bind(file.fingerprint.size_bytes)
+        .bind(file.fingerprint.mtime_ms)
+        .bind(&file.fingerprint.digest)
+        .bind(file.parser_version)
+        .bind(file.status)
+        .bind(joined(file.warnings))
+        .bind(file.error)
         .bind(js::now_iso())
-        .bind(js::stringify(&json!({ "fingerprint": fingerprint.metadata })))
+        .bind(js::stringify(&json!({ "fingerprint": file.fingerprint.metadata })))
         .fetch_one(self.pool())
         .await?)
     }
@@ -888,12 +891,14 @@ impl Run<'_, '_> {
         };
         self.upsert_file(
             source,
-            path,
-            adapter.parser_version(),
-            &fingerprint,
-            &[],
-            Some(error),
-            "error",
+            FileRecord {
+                path,
+                parser_version: adapter.parser_version(),
+                fingerprint: &fingerprint,
+                warnings: &[],
+                error: Some(error),
+                status: "error",
+            },
         )
         .await?;
         Ok(())

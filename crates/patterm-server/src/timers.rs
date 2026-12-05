@@ -204,6 +204,22 @@ pub struct ReportWatch<'a> {
     pub processes: Vec<String>,
 }
 
+pub struct WaitOptions {
+    pub owner_process_id: Option<String>,
+    pub body: String,
+    pub max_wait_seconds: Option<f64>,
+    pub label: Option<String>,
+}
+
+pub struct OutputWait {
+    pub process_id: String,
+    pub pattern: String,
+    pub owner_process_id: String,
+    pub body: String,
+    pub max_wait_seconds: Option<f64>,
+    pub label: Option<String>,
+}
+
 impl Timers {
     /// Loads saved timers. They start with [`Timers::activate`].
     pub async fn restore(&self, db: &Database) -> AppResult<()> {
@@ -293,25 +309,21 @@ impl Timers {
     }
 
     /// `idle_any` or `idle_all`.
-    #[allow(clippy::too_many_arguments)]
     pub async fn set_idle(
         &self,
         app: &App,
         kind: TimerKind,
         watched: Vec<String>,
-        owner_process_id: Option<String>,
-        body: String,
-        max_wait_seconds: Option<f64>,
-        label: Option<String>,
+        options: WaitOptions,
     ) -> AppResult<Timer> {
         let now = now_ms();
         let saved = new_timer(
             kind,
-            owner_process_id,
+            options.owner_process_id,
             watched,
-            body,
-            label,
-            deadline(now, max_wait_seconds),
+            options.body,
+            options.label,
+            deadline(now, options.max_wait_seconds),
             now,
         );
         self.register(app, saved, None).await?.ok_or_else(owner_gone)
@@ -321,16 +333,12 @@ impl Timers {
     /// already answered, such as by a fast child that reported before its
     /// parent set it, isn't set: its callback text comes back instead, so
     /// the caller reads the result now rather than in a later wake.
-    #[allow(clippy::too_many_arguments)]
     pub async fn set_report(
         &self,
         app: &App,
         kind: TimerKind,
         watch: ReportWatch<'_>,
-        owner_process_id: Option<String>,
-        body: String,
-        max_wait_seconds: Option<f64>,
-        label: Option<String>,
+        options: WaitOptions,
     ) -> AppResult<(Timer, Option<String>)> {
         let ReportWatch {
             project_id,
@@ -340,17 +348,17 @@ impl Timers {
         let mut report_since = HashMap::new();
         for process_id in watched.iter().filter(|watched| !watched.contains(':')) {
             let cutoff = self
-                .report_cutoff(&app.db, owner_process_id.as_deref(), process_id, now)
+                .report_cutoff(&app.db, options.owner_process_id.as_deref(), process_id, now)
                 .await?;
             report_since.insert(process_id.clone(), cutoff);
         }
         let mut saved = new_timer(
             kind,
-            owner_process_id,
+            options.owner_process_id,
             watched,
-            body,
-            label,
-            deadline(now, max_wait_seconds),
+            options.body,
+            options.label,
+            deadline(now, options.max_wait_seconds),
             now,
         );
         saved.report_since = Some(report_since);
@@ -370,28 +378,18 @@ impl Timers {
 
     /// Waits for literal text in a process's output, or for it to end
     /// without printing it. The owner gets one callback either way.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn set_output(
-        &self,
-        app: &App,
-        process_id: String,
-        pattern: String,
-        owner_process_id: String,
-        body: String,
-        max_wait_seconds: Option<f64>,
-        label: Option<String>,
-    ) -> AppResult<Timer> {
+    pub async fn set_output(&self, app: &App, wait: OutputWait) -> AppResult<Timer> {
         let now = now_ms();
         let mut saved = new_timer(
             TimerKind::Output,
-            Some(owner_process_id),
-            vec![process_id],
-            body,
-            label,
-            deadline(now, max_wait_seconds),
+            Some(wait.owner_process_id),
+            vec![wait.process_id],
+            wait.body,
+            wait.label,
+            deadline(now, wait.max_wait_seconds),
             now,
         );
-        saved.timer.pattern = Some(pattern);
+        saved.timer.pattern = Some(wait.pattern);
         self.register(app, saved, None).await?.ok_or_else(owner_gone)
     }
 

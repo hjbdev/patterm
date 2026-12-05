@@ -77,19 +77,35 @@ pub async fn enable_defaults(db: &Database, sources: &[Source]) -> AppResult<()>
     Ok(())
 }
 
-async fn rows(db: &Database, filter: &str) -> AppResult<Vec<Row>> {
-    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "select id, provider, source_kind, path, enabled, watch_enabled
-         from conversation_import_sources {filter} order by provider, path"
-    )))
-    .fetch_all(db.read())
-    .await?;
-    Ok(rows)
+enum Scope {
+    All,
+    Enabled,
+    Watched,
+}
+
+macro_rules! select_sources {
+    ($filter:literal) => {
+        concat!(
+            "select id, provider, source_kind, path, enabled, watch_enabled
+             from conversation_import_sources ",
+            $filter,
+            " order by provider, path"
+        )
+    };
+}
+
+async fn rows(db: &Database, scope: Scope) -> AppResult<Vec<Row>> {
+    let sql = match scope {
+        Scope::All => select_sources!(""),
+        Scope::Enabled => select_sources!("where enabled = 1"),
+        Scope::Watched => select_sources!("where enabled = 1 and watch_enabled = 1"),
+    };
+    Ok(sqlx::query_as(sql).fetch_all(db.read()).await?)
 }
 
 /// Sources enabled for import.
 pub async fn enabled(db: &Database) -> AppResult<Vec<Source>> {
-    Ok(rows(db, "where enabled = 1")
+    Ok(rows(db, Scope::Enabled)
         .await?
         .iter()
         .filter_map(Row::source)
@@ -98,7 +114,7 @@ pub async fn enabled(db: &Database) -> AppResult<Vec<Source>> {
 
 /// Sources enabled for import and watching.
 pub async fn watched(db: &Database) -> AppResult<Vec<Source>> {
-    Ok(rows(db, "where enabled = 1 and watch_enabled = 1")
+    Ok(rows(db, Scope::Watched)
         .await?
         .iter()
         .filter_map(Row::source)
@@ -107,7 +123,7 @@ pub async fn watched(db: &Database) -> AppResult<Vec<Source>> {
 
 /// Every configured source, for the history settings.
 pub async fn list(db: &Database) -> AppResult<Vec<Listed>> {
-    Ok(rows(db, "")
+    Ok(rows(db, Scope::All)
         .await?
         .into_iter()
         .filter_map(|row| {

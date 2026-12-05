@@ -13,7 +13,7 @@ use sqlx::{FromRow, QueryBuilder, Sqlite};
 
 use super::embedder::Embedder;
 use super::model::{MODEL_KEY, to_blob};
-use super::passages::{EMBEDDED_MESSAGE_FILTER, Passage, message_passages};
+use super::passages::{Passage, embedded_message_filter, message_passages};
 use crate::read::{IMPORT_STALE_MS, Reader};
 use crate::{Error, History, Result, Writer, js};
 
@@ -163,14 +163,16 @@ impl Reader {
     }
 
     async fn passages(&self, conversation_id: &str) -> Result<Vec<Passage>> {
-        let sql = format!(
-            "select id, seq, substr(history_text(text, dict_id), 1, {MAX_MESSAGE_CHARS}) from conversation_messages
-            where conversation_id = ? and {EMBEDDED_MESSAGE_FILTER} order by seq"
-        );
-        let messages: Vec<(String, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(conversation_id)
-            .fetch_all(&self.pool)
-            .await?;
+        let messages: Vec<(String, i64, String)> = sqlx::query_as(concat!(
+            "select id, seq, substr(history_text(text, dict_id), 1, ?) from conversation_messages
+            where conversation_id = ? and ",
+            embedded_message_filter!(),
+            " order by seq",
+        ))
+        .bind(MAX_MESSAGE_CHARS)
+        .bind(conversation_id)
+        .fetch_all(&self.pool)
+        .await?;
         Ok(messages
             .iter()
             .flat_map(|(id, seq, text)| message_passages(id, *seq, text))
@@ -184,17 +186,15 @@ impl Writer {
     /// model keys' vectors. Returns how many conversations it queued.
     pub async fn reconcile_embeddings(&self) -> Result<u64> {
         let mut tx = self.begin().await?;
-        for table in [
-            "history_embedding_passages",
-            "history_embedding_state",
-            "history_embedding_vectors",
+        for stmt in [
+            "delete from history_embedding_passages where model_key != ?",
+            "delete from history_embedding_state where model_key != ?",
+            "delete from history_embedding_vectors where model_key != ?",
         ] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "delete from {table} where model_key != ?"
-            )))
-            .bind(MODEL_KEY)
-            .execute(&mut *tx)
-            .await?;
+            sqlx::query(stmt)
+                .bind(MODEL_KEY)
+                .execute(&mut *tx)
+                .await?;
         }
         sqlx::query(
             "delete from history_embedding_queue where conversation_id not in (select id from conversations)",
@@ -406,14 +406,12 @@ impl Writer {
 }
 
 async fn delete_embeddings(tx: &mut sqlx::Transaction<'static, Sqlite>) -> Result<()> {
-    for table in [
-        "history_embedding_passages",
-        "history_embedding_state",
-        "history_embedding_vectors",
+    for stmt in [
+        "delete from history_embedding_passages",
+        "delete from history_embedding_state",
+        "delete from history_embedding_vectors",
     ] {
-        sqlx::query(sqlx::AssertSqlSafe(format!("delete from {table}")))
-            .execute(&mut **tx)
-            .await?;
+        sqlx::query(stmt).execute(&mut **tx).await?;
     }
     Ok(())
 }

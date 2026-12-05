@@ -11,8 +11,8 @@ use std::sync::LazyLock;
 
 use patterm_mcp_client::{Auth, Delivery, ServerConfig, Transport};
 use patterm_protocol::mcp_servers::{
-    McpAuth, McpDelivery, McpServerView, McpSignInState, McpToolPolicy, McpTransport,
-    SaveMcpServer, SaveMcpTransport,
+    McpAuth, McpDelivery, McpServerView, McpSignInState, McpTransport, SaveMcpServer,
+    SaveMcpTransport,
 };
 use regex::Regex;
 use sqlx::SqliteConnection;
@@ -558,109 +558,4 @@ pub async fn delete(db: &Database, id: &str) -> AppResult<bool> {
         .rows_affected();
     tx.commit().await?;
     Ok(deleted > 0)
-}
-
-/// Saved tool policies, by server key (a server ID, or `patterm`).
-pub async fn tool_policies(
-    db: &Database,
-    server_key: &str,
-) -> AppResult<BTreeMap<String, McpToolPolicy>> {
-    #[derive(sqlx::FromRow)]
-    struct Saved {
-        tool_name: String,
-        policy: String,
-    }
-    let rows = sqlx::query_as::<_, Saved>(
-        "select tool_name, policy from mcp_tool_permissions where server_key = ?",
-    )
-    .bind(server_key)
-    .fetch_all(db.read())
-    .await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|row| policy(&row.policy).map(|policy| (row.tool_name, policy)))
-        .collect())
-}
-
-/// How many policies each server key has saved.
-pub async fn policy_counts(db: &Database) -> AppResult<BTreeMap<String, u32>> {
-    #[derive(sqlx::FromRow)]
-    struct Count {
-        server_key: String,
-        count: i64,
-    }
-    let rows = sqlx::query_as::<_, Count>(
-        "select server_key, count(*) as count from mcp_tool_permissions group by server_key",
-    )
-    .fetch_all(db.read())
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| (row.server_key, u32::try_from(row.count).unwrap_or(u32::MAX)))
-        .collect())
-}
-
-pub async fn tool_policy(
-    db: &Database,
-    server_key: &str,
-    tool: &str,
-) -> AppResult<Option<McpToolPolicy>> {
-    let saved: Option<String> = sqlx::query_scalar(
-        "select policy from mcp_tool_permissions where server_key = ? and tool_name = ?",
-    )
-    .bind(server_key)
-    .bind(tool)
-    .fetch_optional(db.read())
-    .await?;
-    Ok(saved.as_deref().and_then(policy))
-}
-
-/// Saves a tool's policy, or clears it back to the default.
-pub async fn set_tool_policy(
-    db: &Database,
-    server_key: &str,
-    tool: &str,
-    policy: Option<McpToolPolicy>,
-) -> AppResult<()> {
-    match policy {
-        None => {
-            sqlx::query("delete from mcp_tool_permissions where server_key = ? and tool_name = ?")
-                .bind(server_key)
-                .bind(tool)
-                .execute(db.write())
-                .await?;
-        }
-        Some(policy) => {
-            sqlx::query(
-                "insert into mcp_tool_permissions (server_key, tool_name, policy, updated_at)
-                 values (?, ?, ?, ?)
-                 on conflict(server_key, tool_name) do update
-                   set policy = excluded.policy, updated_at = excluded.updated_at",
-            )
-            .bind(server_key)
-            .bind(tool)
-            .bind(policy_text(policy))
-            .bind(crate::time::now_iso())
-            .execute(db.write())
-            .await?;
-        }
-    }
-    Ok(())
-}
-
-pub fn policy(text: &str) -> Option<McpToolPolicy> {
-    match text {
-        "allow" => Some(McpToolPolicy::Allow),
-        "ask" => Some(McpToolPolicy::Ask),
-        "deny" => Some(McpToolPolicy::Deny),
-        _ => None,
-    }
-}
-
-pub fn policy_text(policy: McpToolPolicy) -> &'static str {
-    match policy {
-        McpToolPolicy::Allow => "allow",
-        McpToolPolicy::Ask => "ask",
-        McpToolPolicy::Deny => "deny",
-    }
 }

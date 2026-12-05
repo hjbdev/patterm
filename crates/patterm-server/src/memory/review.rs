@@ -297,29 +297,22 @@ impl MemoryReview {
 }
 
 /// A review never reads its own conversations, or earlier runs of the same
-/// routine. Routine runs arrive in M7; until then only its own session.
+/// routine.
 async fn own_sessions(db: &Database, caller: &Reviewer) -> AppResult<HashSet<String>> {
     let mut sessions = HashSet::from([caller.session_id.clone()]);
     let Some(process_id) = &caller.process_id else {
         return Ok(sessions);
     };
-    let routines: Option<i64> = sqlx::query_scalar(
-        "select 1 from sqlite_master where type = 'table' and name = 'routine_runs'",
+    let rows: Vec<String> = sqlx::query_scalar(
+        "select sessions.id from routine_runs mine
+         join routine_runs runs on runs.routine_id = mine.routine_id
+         join sessions on sessions.process_id = runs.process_id
+         where mine.process_id = ?",
     )
-    .fetch_optional(db.read())
+    .bind(process_id)
+    .fetch_all(db.read())
     .await?;
-    if routines.is_some() {
-        let rows: Vec<String> = sqlx::query_scalar(
-            "select sessions.id from routine_runs mine
-             join routine_runs runs on runs.routine_id = mine.routine_id
-             join sessions on sessions.process_id = runs.process_id
-             where mine.process_id = ?",
-        )
-        .bind(process_id)
-        .fetch_all(db.read())
-        .await?;
-        sessions.extend(rows);
-    }
+    sessions.extend(rows);
     Ok(sessions)
 }
 

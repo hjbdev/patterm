@@ -59,6 +59,15 @@ fn is_version(version: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || byte == b'.')
 }
 
+struct InstallSpec<'a> {
+    url: &'a str,
+    version: &'a str,
+    platform: &'a str,
+    archive: &'a Path,
+    staging: &'a Path,
+    target: &'a Path,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Marker {
@@ -246,7 +255,16 @@ impl ChromeInstaller {
         let staging = self.directory.join(format!("{version}.partial"));
         let installed = self
             .fetch_and_install(
-                http, &url, &version, platform, &archive, &staging, &target, changed,
+                http,
+                &InstallSpec {
+                    url: &url,
+                    version: &version,
+                    platform,
+                    archive: &archive,
+                    staging: &staging,
+                    target: &target,
+                },
+                changed,
             )
             .await;
         let _ = tokio::fs::remove_file(&archive).await;
@@ -254,18 +272,20 @@ impl ChromeInstaller {
         installed
     }
 
-    #[allow(clippy::too_many_arguments, reason = "the paths of one install")]
     async fn fetch_and_install(
         &self,
         http: &OutboundHttp,
-        url: &str,
-        version: &str,
-        platform: &str,
-        archive: &Path,
-        staging: &Path,
-        target: &Path,
+        spec: &InstallSpec<'_>,
         changed: &(dyn Fn() + Send + Sync),
     ) -> Result<InstalledChrome, String> {
+        let InstallSpec {
+            url,
+            version,
+            platform,
+            archive,
+            staging,
+            target,
+        } = *spec;
         let response = http
             .get(url)
             .stream()

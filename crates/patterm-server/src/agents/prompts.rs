@@ -246,9 +246,12 @@ struct Held {
     created_at: String,
 }
 
-const HELD_SELECT: &str =
-    "select seq, message_id, payload, payload_hash, turn_kind, error, state, created_at
-     from integrated_held_prompts";
+macro_rules! held_select {
+    () => {
+        "select seq, message_id, payload, payload_hash, turn_kind, error, state, created_at
+         from integrated_held_prompts"
+    };
+}
 
 impl Agents {
     /// The agent's send chain: prompts and turn commands go one at a time.
@@ -1243,13 +1246,17 @@ impl Agents {
         session_id: &str,
         process_id: &str,
     ) -> AppResult<()> {
-        const EARLIER: &str = "select earlier.process_id from sessions earlier
-             join sessions latest on latest.id = ? and latest.process_id = ?
-             where earlier.harness = latest.harness and earlier.resume_id = latest.resume_id
-               and earlier.project_id = latest.project_id
-               and earlier.session_role = latest.session_role
-               and earlier.bot_id is latest.bot_id
-               and earlier.process_id != latest.process_id and earlier.exited_at is not null";
+        macro_rules! earlier {
+            () => {
+                "select earlier.process_id from sessions earlier
+                 join sessions latest on latest.id = ? and latest.process_id = ?
+                 where earlier.harness = latest.harness and earlier.resume_id = latest.resume_id
+                   and earlier.project_id = latest.project_id
+                   and earlier.session_role = latest.session_role
+                   and earlier.bot_id is latest.bot_id
+                   and earlier.process_id != latest.process_id and earlier.exited_at is not null"
+            };
+        }
         let mut tx = app.db.begin().await?;
         let target: Option<i64> = sqlx::query_scalar(
             "select 1 from sessions join processes on processes.id = sessions.process_id
@@ -1264,30 +1271,32 @@ impl Agents {
         if target.is_none() {
             return Ok(());
         }
-        let insert_sql = format!(
+        sqlx::query(concat!(
             "insert or ignore into integrated_submissions
                (process_id, message_id, payload_hash, state, result, error, created_at)
              select ?, submission.message_id, submission.payload_hash, submission.state,
                submission.result, submission.error, submission.created_at
              from integrated_submissions submission join integrated_held_prompts held
                on held.process_id = submission.process_id and held.message_id = submission.message_id
-             where held.process_id in ({EARLIER})"
-        );
-        sqlx::query(sqlx::AssertSqlSafe(insert_sql))
-            .bind(process_id)
-            .bind(session_id)
-            .bind(process_id)
-            .execute(&mut *tx)
-            .await?;
-        let update_sql = format!(
-            "update or ignore integrated_held_prompts set process_id = ? where process_id in ({EARLIER})"
-        );
-        sqlx::query(sqlx::AssertSqlSafe(update_sql))
-            .bind(process_id)
-            .bind(session_id)
-            .bind(process_id)
-            .execute(&mut *tx)
-            .await?;
+             where held.process_id in (",
+            earlier!(),
+            ")",
+        ))
+        .bind(process_id)
+        .bind(session_id)
+        .bind(process_id)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(concat!(
+            "update or ignore integrated_held_prompts set process_id = ? where process_id in (",
+            earlier!(),
+            ")",
+        ))
+        .bind(process_id)
+        .bind(session_id)
+        .bind(process_id)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -1322,11 +1331,11 @@ impl Agents {
         db: &Database,
         process_id: &str,
     ) -> AppResult<Vec<QueuedMessage>> {
-        let sql = format!("{HELD_SELECT} where process_id = ? order by seq");
-        let rows: Vec<Held> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-            .bind(process_id)
-            .fetch_all(db.read())
-            .await?;
+        let rows: Vec<Held> =
+            sqlx::query_as(concat!(held_select!(), " where process_id = ? order by seq"))
+                .bind(process_id)
+                .fetch_all(db.read())
+                .await?;
         Ok(rows
             .into_iter()
             .map(|row| {
@@ -1458,20 +1467,24 @@ fn focus_message(dispatch: &Dispatch) -> String {
 }
 
 async fn next_held(db: &Database, process_id: &str) -> AppResult<Option<Held>> {
-    let sql = format!("{HELD_SELECT} where process_id = ? and state = 'held' order by seq limit 1");
-    Ok(sqlx::query_as::<_, Held>(sqlx::AssertSqlSafe(sql))
-        .bind(process_id)
-        .fetch_optional(db.read())
-        .await?)
+    Ok(sqlx::query_as::<_, Held>(concat!(
+        held_select!(),
+        " where process_id = ? and state = 'held' order by seq limit 1",
+    ))
+    .bind(process_id)
+    .fetch_optional(db.read())
+    .await?)
 }
 
 async fn held(db: &Database, process_id: &str, message_id: &str) -> AppResult<Option<Held>> {
-    let sql = format!("{HELD_SELECT} where process_id = ? and message_id = ?");
-    Ok(sqlx::query_as::<_, Held>(sqlx::AssertSqlSafe(sql))
-        .bind(process_id)
-        .bind(message_id)
-        .fetch_optional(db.read())
-        .await?)
+    Ok(sqlx::query_as::<_, Held>(concat!(
+        held_select!(),
+        " where process_id = ? and message_id = ?",
+    ))
+    .bind(process_id)
+    .bind(message_id)
+    .fetch_optional(db.read())
+    .await?)
 }
 
 async fn submission(
@@ -2126,10 +2139,12 @@ mod focus_tests {
                     &app,
                     patterm_protocol::timers::TimerKind::IdleAny,
                     vec!["process_a".to_owned(), "process_b".to_owned()],
-                    Some("process_assistant".to_owned()),
-                    "watch both".to_owned(),
-                    None,
-                    None,
+                    crate::timers::WaitOptions {
+                        owner_process_id: Some("process_assistant".to_owned()),
+                        body: "watch both".to_owned(),
+                        max_wait_seconds: None,
+                        label: None,
+                    },
                 )
                 .await?;
             app.timers.fire_due_now(&app).await?;

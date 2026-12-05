@@ -97,36 +97,19 @@ async fn run_at(
     events: mpsc::UnboundedSender<Event>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let mut session: Option<Session> = None;
-    let mut sequence: Option<i64> = None;
-    let mut attempts = 0usize;
-    let mut self_user: Option<DiscordUser> = None;
-    let mut application: Option<DiscordApplication> = None;
+    let mut state = SessionState::default();
     loop {
         if stopping(&mut stop) {
             let _ = events.send(Event::Status(GatewayStatus::Stopped));
             return;
         }
         let _ = events.send(Event::Status(GatewayStatus::Connecting));
-        let url = session.as_ref().map_or_else(
+        let url = state.session.as_ref().map_or_else(
             || gateway_url.clone(),
             |session| format!("{}/?v=10&encoding=json", session.resume_url),
         );
         let outcome = match connect(&url).await {
-            Ok(mut socket) => {
-                session_loop(
-                    &mut socket,
-                    &token,
-                    &mut stop,
-                    &mut session,
-                    &mut sequence,
-                    &mut self_user,
-                    &mut application,
-                    &mut attempts,
-                    &events,
-                )
-                .await
-            }
+            Ok(mut socket) => session_loop(&mut socket, &token, &mut stop, &mut state, &events).await,
             Err(message) => {
                 if stopping(&mut stop) {
                     let _ = events.send(Event::Status(GatewayStatus::Stopped));
@@ -149,16 +132,16 @@ async fn run_at(
                     return;
                 }
                 if matches!(code, 4007 | 4009) {
-                    session = None;
-                    sequence = None;
+                    state.session = None;
+                    state.sequence = None;
                 }
                 format!("Disconnected from Discord ({code})")
             }
             End::Failed(message) => message,
         };
-        let delay = RECONNECT_DELAYS_MS[attempts.min(RECONNECT_DELAYS_MS.len() - 1)];
-        attempts += 1;
-        if attempts > 1 {
+        let delay = RECONNECT_DELAYS_MS[state.attempts.min(RECONNECT_DELAYS_MS.len() - 1)];
+        state.attempts += 1;
+        if state.attempts > 1 {
             let _ = events.send(Event::Status(GatewayStatus::Error {
                 message: reason,
                 retrying: true,
@@ -176,16 +159,20 @@ async fn run_at(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct SessionState {
+    session: Option<Session>,
+    sequence: Option<i64>,
+    self_user: Option<DiscordUser>,
+    application: Option<DiscordApplication>,
+    attempts: usize,
+}
+
 async fn session_loop(
     socket: &mut Socket,
     token: &str,
     stop: &mut watch::Receiver<bool>,
-    session: &mut Option<Session>,
-    sequence: &mut Option<i64>,
-    self_user: &mut Option<DiscordUser>,
-    application: &mut Option<DiscordApplication>,
-    attempts: &mut usize,
+    state: &mut SessionState,
     events: &mpsc::UnboundedSender<Event>,
 ) -> End {
     let mut heartbeat: Option<Duration> = None;
@@ -212,7 +199,7 @@ async fn session_loop(
                     return End::Closed(4000);
                 }
                 acked = false;
-                if write(socket, json!({"op": 1, "d": sequence})).await.is_err() {
+                if write(socket, json!({"op": 1, "d": state.sequence})).await.is_err() {
                     return End::Closed(4000);
                 }
                 next_beat = heartbeat.map(|interval| tokio::time::Instant::now() + interval);
@@ -237,7 +224,7 @@ async fn session_loop(
                     Err(_) => continue,
                 };
                 if let Some(seq) = payload.s {
-                    *sequence = Some(seq);
+                    state.sequence = Some(seq);
                 }
                 match payload.op {
                     10 => {
@@ -255,10 +242,10 @@ async fn session_loop(
                         next_beat = Some(
                             tokio::time::Instant::now() + Duration::from_millis(jitter),
                         );
-                        let identify = match session {
+                        let identify = match &state.session {
                             Some(session) => json!({
                                 "op": 6,
-                                "d": {"token": token, "session_id": session.id, "seq": *sequence}
+                                "d": {"token": token, "session_id": session.id, "seq": state.sequence}
                             }),
                             None => json!({
                                 "op": 2,
@@ -279,7 +266,7 @@ async fn session_loop(
                     }
                     11 => acked = true,
                     1 => {
-                        if write(socket, json!({"op": 1, "d": sequence})).await.is_err() {
+                        if write(socket, json!({"op": 1, "d": state.sequence})).await.is_err() {
                             return End::Closed(4000);
                         }
                     }
@@ -289,8 +276,8 @@ async fn session_loop(
                     }
                     9 => {
                         if payload.d.as_bool() != Some(true) {
-                            *session = None;
-                            *sequence = None;
+                            state.session = None;
+                            state.sequence = None;
                         }
                         close(socket, 4000).await;
                         return End::Closed(4000);
@@ -300,13 +287,13 @@ async fn session_loop(
                         if kind == "READY" {
                             if let Ok(ready) = serde_json::from_value::<Ready>(payload.d) {
                                 if let (Some(id), Some(url)) = (ready.session_id, ready.resume_gateway_url) {
-                                    *session = Some(Session {
+                                    state.session = Some(Session {
                                         id,
                                         resume_url: url.trim_end_matches('/').to_owned(),
                                     });
                                 }
                                 if let Some(user) = ready.user {
-                                    *self_user = Some(DiscordUser {
+                                    state.self_user = Some(DiscordUser {
                                         id: user.id,
                                         username: user.username,
                                         global_name: None,
@@ -314,19 +301,19 @@ async fn session_loop(
                                     });
                                 }
                                 if let Some(ready_application) = ready.application {
-                                    *application = Some(DiscordApplication {
+                                    state.application = Some(DiscordApplication {
                                         id: ready_application.id,
                                     });
                                 }
                             }
-                            *attempts = 0;
-                            connected(events, self_user, application);
+                            state.attempts = 0;
+                            connected(events, &state.self_user, &state.application);
                         } else if kind == "RESUMED" {
-                            *attempts = 0;
-                            connected(events, self_user, application);
+                            state.attempts = 0;
+                            connected(events, &state.self_user, &state.application);
                         } else if kind == "MESSAGE_CREATE"
                             && let (Some(user), Ok(message)) = (
-                                self_user.clone(),
+                                state.self_user.clone(),
                                 serde_json::from_value::<DiscordMessage>(payload.d),
                             )
                         {

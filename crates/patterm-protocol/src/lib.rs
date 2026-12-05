@@ -42,6 +42,7 @@ pub mod tab_layouts;
 pub mod telemetry;
 pub mod terminals;
 pub mod timers;
+pub mod tool_family;
 pub mod updates;
 pub mod uploads;
 pub mod usage;

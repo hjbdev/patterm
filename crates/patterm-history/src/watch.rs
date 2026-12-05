@@ -231,14 +231,11 @@ impl State {
         };
         let installed = RecommendedWatcher::new(handler, notify::Config::default())
             .and_then(|mut watcher| watcher.watch(&root, mode).map(|()| watcher));
-        match installed {
-            Ok(watcher) => {
-                watched.watcher = Some(watcher);
-                watched.root = Some(root);
-                watched.recursive = recursive;
-            }
-            // Watching is best effort; manual and startup imports still run.
-            Err(_) => {}
+        // Watching is best effort; manual and startup imports still run.
+        if let Ok(watcher) = installed {
+            watched.watcher = Some(watcher);
+            watched.root = Some(root);
+            watched.recursive = recursive;
         }
     }
 }

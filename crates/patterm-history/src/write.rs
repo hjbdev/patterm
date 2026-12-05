@@ -393,18 +393,16 @@ impl Writer {
         )
         .execute(&mut *tx)
         .await?;
-        for table in [
-            "conversations",
-            "conversation_deletions",
-            "conversation_import_watermarks",
-            "conversation_import_files",
-            "conversation_import_batches",
-            "provider_rate_limits",
-            "provider_rate_limit_readings",
+        for stmt in [
+            "delete from conversations",
+            "delete from conversation_deletions",
+            "delete from conversation_import_watermarks",
+            "delete from conversation_import_files",
+            "delete from conversation_import_batches",
+            "delete from provider_rate_limits",
+            "delete from provider_rate_limit_readings",
         ] {
-            sqlx::query(sqlx::AssertSqlSafe(format!("delete from {table}")))
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(stmt).execute(&mut *tx).await?;
         }
         tx.commit().await?;
         Ok(count as u64)

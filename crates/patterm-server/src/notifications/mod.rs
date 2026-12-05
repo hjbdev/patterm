@@ -168,35 +168,50 @@ async fn process_context(
     process_context_in(&mut conn, process_id, lookup).await
 }
 
+macro_rules! process_context_sql {
+    ($scope:literal) => {
+        concat!(
+            "select processes.id, processes.project_id, processes.parent_process_id, processes.kind,
+                processes.status, processes.close_requested_at, processes.close_request_summary,
+                coalesce(sessions.title, processes.name) as name, sessions.id as session_id,
+                exists(select 1 from processes parent where parent.id = processes.parent_process_id
+                  and parent.status = 'running') as parent_running,
+                exists(select 1 from sessions parent_session
+                  where parent_session.process_id = processes.parent_process_id
+                    and parent_session.session_role in ('bot', 'assistant')
+                    and parent_session.bot_id is not null) as parent_is_bot
+             from processes
+             left join sessions on sessions.process_id = processes.id
+             where ",
+            $scope,
+            " order by processes.status = 'running' desc, sessions.started_at desc limit 1"
+        )
+    };
+}
+
 async fn process_context_in(
     conn: &mut sqlx::SqliteConnection,
     process_id: &str,
     lookup: ProcessLookup,
 ) -> AppResult<Option<ProcessContext>> {
-    let scope = match lookup {
-        ProcessLookup::IdOrPty => "processes.id = ? or processes.pty_process_id = ?",
-        ProcessLookup::Id => "processes.id = ?",
+    let row = match lookup {
+        ProcessLookup::IdOrPty => {
+            sqlx::query_as(process_context_sql!(
+                "(processes.id = ? or processes.pty_process_id = ?)"
+            ))
+            .bind(process_id)
+            .bind(process_id)
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+        ProcessLookup::Id => {
+            sqlx::query_as(process_context_sql!("processes.id = ?"))
+                .bind(process_id)
+                .fetch_optional(&mut *conn)
+                .await?
+        }
     };
-    let sql = format!(
-        "select processes.id, processes.project_id, processes.parent_process_id, processes.kind,
-            processes.status, processes.close_requested_at, processes.close_request_summary,
-            coalesce(sessions.title, processes.name) as name, sessions.id as session_id,
-            exists(select 1 from processes parent where parent.id = processes.parent_process_id
-              and parent.status = 'running') as parent_running,
-            exists(select 1 from sessions parent_session
-              where parent_session.process_id = processes.parent_process_id
-                and parent_session.session_role in ('bot', 'assistant')
-                and parent_session.bot_id is not null) as parent_is_bot
-         from processes
-         left join sessions on sessions.process_id = processes.id
-         where {scope}
-         order by processes.status = 'running' desc, sessions.started_at desc limit 1"
-    );
-    let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(process_id);
-    if matches!(lookup, ProcessLookup::IdOrPty) {
-        query = query.bind(process_id);
-    }
-    Ok(query.fetch_optional(&mut *conn).await?)
+    Ok(row)
 }
 
 /// Raises a notice: records it for the user, folds it into an open one, or
@@ -728,8 +743,9 @@ struct RecordRow {
     session_role: Option<String>,
 }
 
-const RECORD_SELECT: &str =
-    "select notifications.id, notifications.project_id, notifications.process_id,
+macro_rules! record_select {
+    () => {
+        "select notifications.id, notifications.project_id, notifications.process_id,
     notifications.session_id, notifications.source, notifications.kind, notifications.urgency,
     notifications.delivery, notifications.held, notifications.audience,
     notifications.routed_to_process_id, notifications.title, notifications.body,
@@ -740,7 +756,9 @@ const RECORD_SELECT: &str =
   from notifications
   left join projects on projects.id = notifications.project_id
   left join processes on processes.id = notifications.process_id
-  left join sessions on sessions.id = notifications.session_id";
+  left join sessions on sessions.id = notifications.session_id"
+    };
+}
 
 impl RecordRow {
     fn into_record(self) -> AppResult<NotificationRecord> {
@@ -796,8 +814,7 @@ pub fn checked_ids(ids: Option<&[String]>) -> AppResult<&[String]> {
 }
 
 pub async fn get(db: &Database, id: &str) -> AppResult<Option<NotificationRecord>> {
-    let sql = format!("{RECORD_SELECT} where notifications.id = ?");
-    sqlx::query_as::<_, RecordRow>(sqlx::AssertSqlSafe(sql))
+    sqlx::query_as::<_, RecordRow>(concat!(record_select!(), " where notifications.id = ?"))
         .bind(id)
         .fetch_optional(db.read())
         .await?
@@ -840,7 +857,8 @@ pub async fn list(db: &Database, query: &NotificationListQuery) -> AppResult<Not
         i64::from(query.offset.unwrap_or(0))
     };
     let rows_sql = format!(
-        "{RECORD_SELECT} {} order by notifications.updated_at desc, notifications.id desc limit ? offset ?",
+        "{} {} order by notifications.updated_at desc, notifications.id desc limit ? offset ?",
+        record_select!(),
         where_clause(&page)
     );
     let mut rows = sqlx::query_as::<_, RecordRow>(sqlx::AssertSqlSafe(rows_sql));
@@ -1219,20 +1237,18 @@ pub async fn transfer_unread_replies_in(
     if from.is_empty() {
         return Ok(0);
     }
-    let sql = format!(
+    let result = sqlx::query(
         "update notifications set process_id = ?1, session_id = ?2
-         where process_id in ({}) and kind = 'turn_finished' and read_at is null and resolved_at is null
+         where process_id in (select value from json_each(?3))
+           and kind = 'turn_finished' and read_at is null and resolved_at is null
            and exists (select 1 from processes where processes.id = ?1)",
-        (0..from.len())
-            .map(|index| format!("?{}", index + 3))
-            .collect::<Vec<_>>()
-            .join(", ")
-    );
-    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql)).bind(to).bind(session_id);
-    for process_id in from {
-        query = query.bind(process_id);
-    }
-    Ok(query.execute(tx).await?.rows_affected())
+    )
+    .bind(to)
+    .bind(session_id)
+    .bind(serde_json::to_string(from)?)
+    .execute(tx)
+    .await?;
+    Ok(result.rows_affected())
 }
 
 /// Tells clients notification counts changed.

@@ -9,6 +9,7 @@
 //! with its status when it is not plainly done.
 
 use patterm_protocol::conversation::{Message, MessageKind, NoticeLevel, Role, Snapshot, Tool};
+use patterm_protocol::tool_family::{ToolFamily, normalize_tool_key, opencode_bridge_tool};
 use serde_json::{Map, Value};
 
 const TOOL_DETAIL_CHARS: usize = 200;
@@ -262,72 +263,6 @@ fn with_attachments(text: &str, attachments: &[Map<String, Value>]) -> String {
         .join(" ")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Family {
-    Shell,
-    Read,
-    List,
-    Glob,
-    Grep,
-    Edit,
-    Write,
-    Patch,
-    Web,
-    Task,
-    Todo,
-    Handoff,
-    Skill,
-    Mcp,
-    Generic,
-}
-
-impl Family {
-    fn title(self) -> &'static str {
-        match self {
-            Self::Shell => "Bash",
-            Self::Read => "Read",
-            Self::List => "List",
-            Self::Glob => "Glob",
-            Self::Grep => "Search",
-            Self::Edit => "Edit",
-            Self::Write => "Write",
-            Self::Patch => "File changes",
-            Self::Web => "Fetch",
-            Self::Task => "Task",
-            Self::Todo => "Todos",
-            Self::Handoff => "Handoff",
-            Self::Skill => "Skill",
-            Self::Mcp => "MCP",
-            Self::Generic => "Tool",
-        }
-    }
-
-    fn by_name(key: &str) -> Option<Self> {
-        Some(match key {
-            "commandexecution" | "bash" | "shell" | "exec" | "command" | "run" | "runcommand"
-            | "terminal" | "shellcommand" => Self::Shell,
-            "read" | "readfile" | "fileread" | "cat" | "view" => Self::Read,
-            "list" | "ls" | "listdir" | "listfiles" | "listdirectory" => Self::List,
-            "glob" | "findfiles" | "fileglob" => Self::Glob,
-            "grep" | "ripgrep" | "search" | "searchfiles" => Self::Grep,
-            "edit" | "editfile" | "strreplace" | "multiedit" | "replace" => Self::Edit,
-            "write" | "writefile" | "createfile" | "create" | "save" => Self::Write,
-            "patch" | "applypatch" | "filechange" | "diff" => Self::Patch,
-            "webfetch" | "websearch" | "searchweb" | "fetch" | "browse" | "readwebpage" => {
-                Self::Web
-            }
-            "task" | "agent" | "subagent" | "invokesubagent" | "runworkflow" | "workflow"
-            | "swarm" | "delegate" | "subagentactivity" => Self::Task,
-            "todowrite" | "todoread" | "todo" | "updateplan" | "updatesteps" | "taskcreate"
-            | "taskupdate" | "tasklist" | "taskget" => Self::Todo,
-            "enterplanmode" | "exitplanmode" => Self::Handoff,
-            "skill" | "useskill" => Self::Skill,
-            "mcptoolcall" | "dynamictoolcall" | "callmcptool" => Self::Mcp,
-            _ => return None,
-        })
-    }
-}
-
 /// What a tool row's summary needs of the projected tool.
 struct ToolSummary {
     title: &'static str,
@@ -348,17 +283,20 @@ impl ToolSummary {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let family = family(tool, &input);
-        let handoff = (family == Family::Handoff).then(|| handoff(tool, &input));
+        let family = ToolFamily::classify(
+            &tool.name,
+            tool.server.is_some() || input.get("server").is_some_and(Value::is_string),
+        );
+        let handoff = (family == ToolFamily::Handoff).then(|| handoff(tool, &input));
         let target = handoff
             .as_ref()
             .and_then(|(_, target)| target.clone())
             .or_else(|| target(family, tool, &input));
         let target = match family {
-            Family::Todo => checklist_summary(&input).or(target),
+            ToolFamily::Todo => checklist_summary(&input).or(target),
             _ => target,
         };
-        let command = (family == Family::Shell)
+        let command = (family == ToolFamily::Shell)
             .then(|| {
                 first_string(&[
                     input.get("command"),
@@ -378,38 +316,6 @@ impl ToolSummary {
             status: status(state, has_output),
         }
     }
-}
-
-fn key(name: &str) -> String {
-    name.chars()
-        .filter(char::is_ascii_alphanumeric)
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
-}
-
-fn opencode_bridge(name: &str) -> Option<&str> {
-    let rest = name.strip_prefix("patterm_")?;
-    let (hash, tool) = rest.split_at_checked(12)?;
-    let tool = tool.strip_prefix('_')?;
-    (hash
-        .bytes()
-        .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        && !tool.is_empty())
-    .then_some(tool)
-}
-
-fn family(tool: &Tool, input: &Map<String, Value>) -> Family {
-    let key = key(&tool.name);
-    if key.starts_with("mcp") || tool.name.contains("__") || opencode_bridge(&tool.name).is_some() {
-        return Family::Mcp;
-    }
-    if let Some(family) = Family::by_name(&key) {
-        return family;
-    }
-    if tool.server.is_some() || input.get("server").is_some_and(Value::is_string) {
-        return Family::Mcp;
-    }
-    Family::Generic
 }
 
 fn status(state: Option<&Value>, has_output: bool) -> &'static str {
@@ -459,7 +365,7 @@ fn field<'a>(input: &'a Map<String, Value>, names: &[&str]) -> Vec<Option<&'a Va
 }
 
 fn handoff(tool: &Tool, input: &Map<String, Value>) -> (&'static str, Option<String>) {
-    let entering = key(&tool.name) == "enterplanmode";
+    let entering = normalize_tool_key(&tool.name) == "enterplanmode";
     let title = if entering {
         "Enter plan mode"
     } else {
@@ -494,11 +400,15 @@ fn first_handoff_line(value: &str) -> Option<String> {
     })
 }
 
-fn target(family: Family, tool: &Tool, input: &Map<String, Value>) -> Option<String> {
+fn target(family: ToolFamily, tool: &Tool, input: &Map<String, Value>) -> Option<String> {
     let result = tool.result.as_ref();
     match family {
-        Family::Shell => first_string(&field(input, &["command", "cmd", "CommandLine"])),
-        Family::Read | Family::List | Family::Edit | Family::Write | Family::Patch => {
+        ToolFamily::Shell => first_string(&field(input, &["command", "cmd", "CommandLine"])),
+        ToolFamily::Read
+        | ToolFamily::List
+        | ToolFamily::Edit
+        | ToolFamily::Write
+        | ToolFamily::Patch => {
             let mut values = field(
                 input,
                 &[
@@ -513,11 +423,11 @@ fn target(family: Family, tool: &Tool, input: &Map<String, Value>) -> Option<Str
             values.push(result.and_then(|result| result.get("filePath")));
             first_string(&values)
         }
-        Family::Glob | Family::Grep => {
+        ToolFamily::Glob | ToolFamily::Grep => {
             first_string(&field(input, &["pattern", "query", "glob", "regex"]))
         }
-        Family::Web => first_string(&field(input, &["url", "query"])),
-        Family::Task => first_string(&field(
+        ToolFamily::Web => first_string(&field(input, &["url", "query"])),
+        ToolFamily::Task => first_string(&field(
             input,
             &[
                 "description",
@@ -535,8 +445,8 @@ fn target(family: Family, tool: &Tool, input: &Map<String, Value>) -> Option<Str
                 "action",
             ],
         )),
-        Family::Skill => first_string(&field(input, &["skill", "name", "id"])),
-        Family::Mcp => {
+        ToolFamily::Skill => first_string(&field(input, &["skill", "name", "id"])),
+        ToolFamily::Mcp => {
             let (server, name) = mcp_call(tool, input);
             let joined = [server, name]
                 .into_iter()
@@ -545,7 +455,7 @@ fn target(family: Family, tool: &Tool, input: &Map<String, Value>) -> Option<Str
                 .join(": ");
             (!joined.is_empty()).then_some(joined)
         }
-        Family::Todo | Family::Handoff | Family::Generic => first_string(&field(
+        ToolFamily::Todo | ToolFamily::Handoff | ToolFamily::Generic => first_string(&field(
             input,
             &[
                 "path",
@@ -654,7 +564,7 @@ fn mcp_name_parts(name: &str) -> (Option<String>, Option<String>) {
     if let Some(tool) = name.strip_prefix("mcp_").filter(|tool| !tool.is_empty()) {
         return (None, Some(tool.to_owned()));
     }
-    if let Some(tool) = opencode_bridge(name) {
+    if let Some(tool) = opencode_bridge_tool(name) {
         return (Some("patterm".to_owned()), Some(tool.to_owned()));
     }
     // `patterm: tool` or `patterm.tool`.

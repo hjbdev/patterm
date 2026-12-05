@@ -438,30 +438,32 @@ pub async fn search(
     input: SearchQuery,
 ) -> AppResult<SearchResult> {
     require_enabled(db, caller).await?;
-    let history = if input.history {
-        ""
-    } else {
-        " and status = 'active'"
-    };
-    let scope = if input.project_id.is_some() {
-        " and project_id is ?"
-    } else {
-        ""
-    };
     let rows: Vec<Note> = if let Some(ids) = &input.ids {
-        let marks = vec!["?"; ids.len()].join(",");
-        let sql = format!(
-            "select * from assistant_memory where id in ({marks}){history}{scope} order by recorded_at desc, id limit ?"
-        );
-        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
-        for id in ids {
-            query = query.bind(id);
-        }
-        if let Some(project) = &input.project_id {
-            query = query.bind(project.as_deref());
-        }
-        query.bind(input.limit).fetch_all(db.read()).await?
+        sqlx::query_as(
+            "select * from assistant_memory
+             where id in (select value from json_each(?))
+               and (? = 1 or status = 'active')
+               and (? = 0 or project_id is ?)
+             order by recorded_at desc, id limit ?",
+        )
+        .bind(serde_json::to_string(ids)?)
+        .bind(i32::from(input.history))
+        .bind(i32::from(input.project_id.is_some()))
+        .bind(input.project_id.as_ref().and_then(Option::as_deref))
+        .bind(input.limit)
+        .fetch_all(db.read())
+        .await?
     } else {
+        let history = if input.history {
+            ""
+        } else {
+            " and status = 'active'"
+        };
+        let scope = if input.project_id.is_some() {
+            " and project_id is ?"
+        } else {
+            ""
+        };
         let words = search_terms(input.query.as_deref().unwrap_or_default());
         let score = vec!["(instr(lower(text), ?) > 0)"; words.len()].join(" + ");
         let sql = format!(

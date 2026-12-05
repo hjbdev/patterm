@@ -55,7 +55,11 @@ impl Row {
     }
 }
 
-const COLUMNS: &str = "name, version, description, html, schema_json, example_json, sha256, published_by_role, published_by_name, published_at";
+macro_rules! template_columns {
+    () => {
+        "name, version, description, html, schema_json, example_json, sha256, published_by_role, published_by_name, published_at"
+    };
+}
 
 #[derive(Serialize)]
 pub struct Published {
@@ -231,9 +235,11 @@ pub async fn list(db: &Database) -> AppResult<Vec<Listed>> {
 
 /// Every version, newest first within each name, for Settings.
 pub async fn history(db: &Database) -> AppResult<Vec<TemplateVersion>> {
-    let rows = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(format!(
-        "select {COLUMNS} from figure_templates order by name, version desc"
-    )))
+    let rows = sqlx::query_as::<_, Row>(concat!(
+        "select ",
+        template_columns!(),
+        " from figure_templates order by name, version desc",
+    ))
     .fetch_all(db.read())
     .await?;
     Ok(rows.iter().map(Row::version).collect())
@@ -300,17 +306,30 @@ async fn row_in(
     name: &str,
     version: Option<i64>,
 ) -> AppResult<Option<Row>> {
-    let query = match version {
-        None => format!(
-            "select {COLUMNS} from figure_templates where name = ? order by version desc limit 1"
-        ),
-        Some(_) => format!("select {COLUMNS} from figure_templates where name = ? and version = ?"),
+    let row = match version {
+        None => {
+            sqlx::query_as::<_, Row>(concat!(
+                "select ",
+                template_columns!(),
+                " from figure_templates where name = ? order by version desc limit 1",
+            ))
+            .bind(name)
+            .fetch_optional(conn)
+            .await?
+        }
+        Some(version) => {
+            sqlx::query_as::<_, Row>(concat!(
+                "select ",
+                template_columns!(),
+                " from figure_templates where name = ? and version = ?",
+            ))
+            .bind(name)
+            .bind(version)
+            .fetch_optional(conn)
+            .await?
+        }
     };
-    let mut query = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(query)).bind(name);
-    if let Some(version) = version {
-        query = query.bind(version);
-    }
-    Ok(query.fetch_optional(conn).await?)
+    Ok(row)
 }
 
 fn missing(name: &str, version: Option<i64>) -> String {
