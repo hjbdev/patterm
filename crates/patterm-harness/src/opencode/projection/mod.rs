@@ -373,14 +373,7 @@ impl OpenCodeProjection {
                 self.replace(*message);
             }
             Update::Append { id, delta, kind } => {
-                self.transcript
-                    .patch(&id, false, |row| row.text.push_str(&delta));
-                self.transcript.publish(Change::Append {
-                    id,
-                    delta,
-                    message_kind: Some(kind),
-                    parent_id: parent,
-                });
+                self.transcript.append_part(id, delta, Some(kind), parent);
             }
             Update::Unplaced => self.transcript.publish(Change::Pending),
             Update::None => {}

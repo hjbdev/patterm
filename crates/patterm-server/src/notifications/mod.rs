@@ -164,6 +164,15 @@ async fn process_context(
     process_id: &str,
     lookup: ProcessLookup,
 ) -> AppResult<Option<ProcessContext>> {
+    let mut conn = db.read().acquire().await?;
+    process_context_in(&mut conn, process_id, lookup).await
+}
+
+async fn process_context_in(
+    conn: &mut sqlx::SqliteConnection,
+    process_id: &str,
+    lookup: ProcessLookup,
+) -> AppResult<Option<ProcessContext>> {
     let scope = match lookup {
         ProcessLookup::IdOrPty => "processes.id = ? or processes.pty_process_id = ?",
         ProcessLookup::Id => "processes.id = ?",
@@ -187,7 +196,7 @@ async fn process_context(
     if matches!(lookup, ProcessLookup::IdOrPty) {
         query = query.bind(process_id);
     }
-    Ok(query.fetch_optional(db.read()).await?)
+    Ok(query.fetch_optional(&mut *conn).await?)
 }
 
 /// Raises a notice: records it for the user, folds it into an open one, or

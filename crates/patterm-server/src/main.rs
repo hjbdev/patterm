@@ -680,7 +680,6 @@ fn api_channels() -> Vec<String> {
         "GET /api/agents/{process}/older",
         "GET /api/agents/{process}/tasks/{task}/output",
         "GET /api/bots/state",
-        "POST /api/bots/voice/start",
         "POST /api/bots/voice/stop",
         "GET /api/bots/{bot}/discord",
         "PUT /api/bots/{bot}/discord/token",

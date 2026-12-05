@@ -1275,6 +1275,8 @@ async fn request_bounded(
     accept: Option<&str>,
     limit: usize,
 ) -> Result<Vec<u8>, String> {
+    use futures_util::StreamExt as _;
+
     let mut pending = http
         .get(url)
         .header("user-agent", "Patterm updater")
@@ -1282,17 +1284,29 @@ async fn request_bounded(
     if let Some(accept) = accept {
         pending = pending.accept(accept);
     }
-    let response = pending.send().await.map_err(|error| error.to_string())?;
+    let response = pending.stream().await.map_err(|error| error.to_string())?;
     if !response.successful() {
         let path =
             url::Url::parse(url).map_or_else(|_| url.to_owned(), |url| url.path().to_owned());
         return Err(format!("{path} returned {}", response.status().as_u16()));
     }
-    let bytes = response.bytes().to_vec();
-    if bytes.len() > limit {
+    if response
+        .header("content-length")
+        .and_then(|value| value.parse::<usize>().ok())
+        .is_some_and(|len| len > limit)
+    {
         return Err(format!("{url} is larger than {limit} bytes"));
     }
-    Ok(bytes)
+    let mut body = Vec::new();
+    let mut chunks = response.chunks();
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|error| error.to_string())?;
+        if chunk.len() > limit - body.len() {
+            return Err(format!("{url} is larger than {limit} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 async fn start_installer(plan: &InstallerPlan) -> Result<(), String> {

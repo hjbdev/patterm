@@ -13,8 +13,8 @@ use sqlx::SqliteConnection;
 use uuid::Uuid;
 
 use super::{
-    ContextActor, Deleted, Paging, Table, check_revision, not_found, now_ms, require_in,
-    text_enum,
+    ContextActor, Deleted, Paging, Table, check_revision, check_revision_write, not_found, now_ms,
+    require_in, text_enum,
 };
 use crate::database::Database;
 use crate::error::AppResult;
@@ -224,11 +224,11 @@ pub async fn update(
     let priority = text(&changes.priority.unwrap_or(row.priority));
     let status_text = text(&status);
     let completed_at = completed.then(|| row.completed_at.unwrap_or_else(|| now.clone()));
-    sqlx::query(
+    let updated = sqlx::query(
         "update todos set title = ?, notes = ?, status = ?,
            priority = ?, completed_at = ?,
            revision = revision + 1, updated_at = ?
-         where id = ?",
+         where id = ? and project_id = ? and revision = ?",
     )
     .bind(&title)
     .bind(&notes)
@@ -237,7 +237,19 @@ pub async fn update(
     .bind(&completed_at)
     .bind(&now)
     .bind(id)
+    .bind(&actor.project_id)
+    .bind(changes.revision)
     .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    check_revision_write(
+        tx,
+        Table::Todos,
+        id,
+        actor,
+        updated,
+        Some(changes.revision),
+    )
     .await?;
     if completed {
         sqlx::query("delete from todo_leases where todo_id = ?")
@@ -269,10 +281,14 @@ pub async fn delete(
             "Remove dependencies on this todo before deleting it",
         ));
     }
-    sqlx::query("delete from todos where id = ?")
+    let deleted = sqlx::query("delete from todos where id = ? and project_id = ? and revision = ?")
         .bind(id)
+        .bind(&actor.project_id)
+        .bind(revision)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+    check_revision_write(tx, Table::Todos, id, actor, deleted, Some(revision)).await?;
     actor
         .event_in(tx, "todo.deleted", json!({ "todo_id": id }))
         .await?;

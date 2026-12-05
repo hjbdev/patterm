@@ -796,7 +796,9 @@ impl Agents {
                     return;
                 };
                 let Some(title) = title
-                    .as_str()
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| title.as_str())
                     .map(str::trim)
                     .filter(|title| !title.is_empty())
                 else {
@@ -1055,7 +1057,17 @@ impl Agents {
         // step (notably OpenCode steering); that later step is outside this
         // fence. The separate FocusPrompt op is the deliberate non-mirroring
         // path for that reason, not a generic prompt with an ignored field.
-        let command = if dispatch.harness == "opencode" {
+        let command = if app
+            .bots
+            .active_voice_session(process_id, &dispatch.session_id)
+        {
+            Command::RealtimeAppendText {
+                text: format!(
+                    "[System notification, not from the user. Focus mode ended; briefly tell the user what arrived while they were focused.]\n{}",
+                    prompt.text
+                ),
+            }
+        } else if dispatch.harness == "opencode" {
             Command::FocusPrompt(prompt)
         } else {
             Command::Prompt(prompt)
@@ -1341,9 +1353,12 @@ impl Agents {
 /// otherwise the driver's own answer.
 fn outcome(value: serde_json::Value) -> Result<serde_json::Value, Failed> {
     match serde_json::from_value::<PromptOutcome>(value.clone()) {
-        Ok(PromptOutcome::Accepted { .. }) | Err(_) => Ok(value),
+        Ok(PromptOutcome::Accepted { .. }) => Ok(value),
         Ok(PromptOutcome::Uncertain { error }) => Err(Failed::Uncertain(error)),
         Ok(PromptOutcome::Busy { turn_kind, .. }) => Err(Failed::Busy(turn_kind)),
+        Err(error) => Err(Failed::Uncertain(format!(
+            "unrecognised native acknowledgement: {error}"
+        ))),
     }
 }
 
@@ -2717,5 +2732,13 @@ mod focus_tests {
         }
         .await
         .expect("crash recovery");
+    }
+
+    #[test]
+    fn malformed_native_outcome_is_uncertain() {
+        assert!(matches!(
+            outcome(json!({ "delivery": "nonsense" })),
+            Err(Failed::Uncertain(_))
+        ));
     }
 }

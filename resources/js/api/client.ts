@@ -302,23 +302,8 @@ export const botsApi = {
   setFocus: (botId: string, enabled: boolean) => apiRequest<BotRelayState>('PUT', `/api/bots/${id(botId)}/focus`, { enabled }),
   discordStatus: (botId: string) => apiRequest<DiscordBotStatus>('GET', `/api/bots/${id(botId)}/discord`),
   setDiscordToken: (botId: string, token: string | null) => apiRequest<DiscordBotStatus>('PUT', `/api/bots/${id(botId)}/discord/token`, { token }),
-  // A host-qualified bot ID names the paired host in the query, while the
-  // body keeps the host's own bot ID.
-  voiceStart: (botId: string, sdp: string, callId: string) => {
-    const [host, local] = qualifiedBot(botId);
-    return apiRequest<{ sdp: string | null; call_id: string }>('POST', on('/api/bots/voice/start', host), {
-      bot_id: local,
-      sdp,
-      call_id: callId
-    });
-  },
   voiceStop: (callId: string, host?: Host) => apiRequest<{ ok: true }>('POST', on('/api/bots/voice/stop', host), { call_id: callId })
 };
-
-function qualifiedBot(botId: string): [string | null, string] {
-  const at = botId.indexOf(':');
-  return at > 0 ? [botId.slice(0, at), botId.slice(at + 1)] : [null, botId];
-}
 
 export const routinesApi = {
   list: (host?: Host) => apiRequest<RoutineList>('GET', on('/api/routines', host)),

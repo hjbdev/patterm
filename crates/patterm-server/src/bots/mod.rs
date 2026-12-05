@@ -953,8 +953,8 @@ async fn state(db: &Database, bot_id: &str) -> AppResult<BotState> {
     })
 }
 
-/// Focus mode as stored (`bot.focus.v1:<bot>`), shown but not yet allowed:
-/// the relay brings it.
+/// Focus mode as stored (`bot.focus.v1:<bot>`) alongside whether the bot
+/// is allowed to enter it.
 async fn relay_state(
     db: &Database,
     bot_id: &str,
@@ -1000,7 +1000,7 @@ async fn base_context(db: &Database, bot: &Bot) -> AppResult<String> {
         name: &bot.name,
         instructions: &bot.instructions,
         digests: bot.digests,
-        focus: false,
+        focus: bot.focus,
         discord: bot.discord.enabled,
     };
     if bot.id == ASSISTANT_BOT_ID {

@@ -85,14 +85,14 @@ async fn list(
 }
 
 /// Subagent threads sit under the conversation of the agent that started
-/// them once sessions record their native conversations (M4); until then
-/// only the threads CLIs record themselves nest.
+/// them, combined with the threads CLIs record themselves.
 async fn families(
     State(app): State<App>,
     Path(project_id): Path<String>,
     ApiQuery(query): ApiQuery<HistoryFamiliesQuery>,
 ) -> AppResult<Json<Families>> {
     let history = app.history.get()?;
+    let links = sources::parent_links(&app.db, &project_id).await?;
     let families = history
         .history
         .reader()
@@ -103,7 +103,7 @@ async fn families(
                 limit: query.limit.unwrap_or(40).clamp(1, 100) as usize,
                 offset: query.offset.unwrap_or(0) as usize,
             },
-            &[],
+            &links,
         )
         .await
         .map_err(failed)?;
@@ -127,6 +127,7 @@ async fn search(
     } else {
         Vec::new()
     };
+    let links = sources::parent_links(&app.db, &project_id).await?;
     let semantic = history.semantic.query(&app.db, &query.query).await;
     let found = history
         .history
@@ -145,7 +146,7 @@ async fn search(
             semantic
                 .as_ref()
                 .map(|(vector, deadline)| history.semantic.semantic_query(vector, *deadline)),
-            &[],
+            &links,
         )
         .await
         .map_err(failed)?;
@@ -194,8 +195,7 @@ async fn conversation(
     Ok(Json(page))
 }
 
-/// A session's images include those of the conversation it resumes, once
-/// sessions record it (M4).
+/// A session's images include those of the conversation it resumes.
 async fn media(
     State(app): State<App>,
     Path(project_id): Path<String>,
@@ -203,10 +203,7 @@ async fn media(
 ) -> AppResult<Json<MediaList>> {
     let history = app.history.get()?;
     let resumed = match &query.session_id {
-        Some(session_id) => ResumedConversation {
-            provider: sources::session_harness(&app.db, &project_id, session_id).await?,
-            resume_id: None,
-        },
+        Some(session_id) => sources::resumed_conversation(&app.db, &project_id, session_id).await?,
         None => ResumedConversation::default(),
     };
     let list = history

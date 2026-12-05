@@ -527,16 +527,6 @@ async fn request(app: &App, method: &str, process_id: &str, params: Value) -> Ap
         .map_err(HostError::into_http)
 }
 
-async fn refuse_integrated(db: &Database, process_id: &str) -> AppResult<()> {
-    if processes::is_integrated(db, process_id).await? {
-        return Err(AppError::http(
-            StatusCode::CONFLICT,
-            "Integrated conversations are unavailable",
-        ));
-    }
-    Ok(())
-}
-
 async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
     let caller = &call.caller;
     if caller.is_bot()
@@ -949,9 +939,11 @@ async fn send_input(call: Call, args: SendInput) -> AppResult<Value> {
         call.caller.process_id.is_none() || parent.flatten() == call.caller.process_id;
     let mut uncertain = false;
     if args.kind == InputKind::Key {
-        refuse_integrated(&call.app.db, &process_id)
-            .await
-            .map_err(|_| refused("Key input is not supported for Integrated conversations"))?;
+        if processes::is_integrated(&call.app.db, &process_id).await? {
+            return Err(refused(
+                "Key input is not supported for Integrated conversations",
+            ));
+        }
         let text = key_text(args.key.as_deref().unwrap_or_default());
         request(
             &call.app,
@@ -971,7 +963,7 @@ async fn send_input(call: Call, args: SendInput) -> AppResult<Value> {
             "text"
         };
         let text = args.text.as_deref().unwrap_or_default();
-        if refuse_integrated(&call.app.db, &process_id).await.is_err() {
+        if processes::is_integrated(&call.app.db, &process_id).await? {
             // An agent takes it as a prompt; another agent's input leaves
             // the user's open requests alone.
             uncertain =

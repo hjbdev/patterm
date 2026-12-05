@@ -283,9 +283,10 @@ impl Workbench {
             }
         }
         let mut workbench = Vec::new();
+        let mut status_labels = None;
         for project in projects::list(&app.db).await? {
             let project_sessions =
-                sessions::for_workbench(&app.db, &project.id, &since).await?;
+                sessions::for_workbench(&app.db, &project.id, &since, &mut status_labels).await?;
             workbench.push(ProjectWorkbench {
                 worktrees: worktrees.remove(&project.id).unwrap_or_default(),
                 timers: timers.remove(&project.id).unwrap_or_default(),

@@ -49,10 +49,11 @@ pub async fn turn_activity(
     activity: &str,
     snapshot: bool,
 ) -> AppResult<bool> {
+    let mut tx = db.begin().await?;
     let started: Option<Option<String>> =
         sqlx::query_scalar("select turn_started_at from processes where id = ?")
             .bind(process_id)
-            .fetch_optional(db.write())
+            .fetch_optional(&mut *tx)
             .await?;
     let Some(started) = started else {
         return Ok(false);
@@ -62,8 +63,9 @@ pub async fn turn_activity(
             sqlx::query("update processes set turn_started_at = ? where id = ?")
                 .bind(now_iso())
                 .bind(process_id)
-                .execute(db.write())
+                .execute(&mut *tx)
                 .await?;
+            tx.commit().await?;
         }
         return Ok(false);
     }
@@ -73,7 +75,7 @@ pub async fn turn_activity(
     };
     sqlx::query("update processes set turn_started_at = null where id = ?")
         .bind(process_id)
-        .execute(db.write())
+        .execute(&mut *tx)
         .await?;
     let reported: Option<i64> = sqlx::query_scalar(
         "select 1 from timeline_events
@@ -81,25 +83,21 @@ pub async fn turn_activity(
     )
     .bind(process_id)
     .bind(&started)
-    .fetch_optional(db.read())
+    .fetch_optional(&mut *tx)
     .await?;
-    if reported.is_some() {
-        return Ok(true);
-    }
-    Ok(latest_quiet_mark(db, process_id, &started).await?.as_deref() == Some("bot.stayed_quiet"))
+    let quiet = if reported.is_some() {
+        true
+    } else {
+        quiet_mark_in(&mut tx, process_id, &started)
+            .await?
+            .is_some_and(|(kind, _)| kind == "bot.stayed_quiet")
+    };
+    tx.commit().await?;
+    Ok(quiet)
 }
 
-/// The newest `bot.stayed_quiet` or `bot.quiet_cleared` this turn, with when.
-async fn latest_quiet_mark(
-    db: &Database,
-    process_id: &str,
-    since: &str,
-) -> AppResult<Option<String>> {
-    Ok(quiet_mark(db, process_id, since).await?.map(|(kind, _)| kind))
-}
-
-async fn quiet_mark(
-    db: &Database,
+async fn quiet_mark_in(
+    conn: &mut sqlx::SqliteConnection,
     process_id: &str,
     since: &str,
 ) -> AppResult<Option<(String, String)>> {
@@ -111,7 +109,7 @@ async fn quiet_mark(
     )
     .bind(process_id)
     .bind(since)
-    .fetch_optional(db.read())
+    .fetch_optional(&mut *conn)
     .await?)
 }
 
@@ -126,17 +124,18 @@ pub async fn turn_boundary(db: &Database, process_id: &str, at: Option<&str>) ->
         project_id: Option<String>,
         turn_started_at: Option<String>,
     }
+    let mut tx = db.begin().await?;
     let Some(Turn {
         project_id,
         turn_started_at: Some(started),
     }) = sqlx::query_as("select project_id, turn_started_at from processes where id = ?")
         .bind(process_id)
-        .fetch_optional(db.read())
+        .fetch_optional(&mut *tx)
         .await?
     else {
         return Ok(());
     };
-    let Some((kind, marked_at)) = quiet_mark(db, process_id, &started).await? else {
+    let Some((kind, marked_at)) = quiet_mark_in(&mut tx, process_id, &started).await? else {
         return Ok(());
     };
     if kind != "bot.stayed_quiet" {
@@ -164,8 +163,9 @@ pub async fn turn_boundary(db: &Database, process_id: &str, at: Option<&str>) ->
     .bind(project_id.as_deref())
     .bind(process_id)
     .bind(created_at)
-    .execute(db.write())
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(())
 }
 

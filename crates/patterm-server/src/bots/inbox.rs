@@ -359,20 +359,41 @@ impl Input {
 /// insert share one writer transaction.
 pub async fn hold_for(db: &Database, bot_id: &str, input: Input) -> AppResult<bool> {
     let mut tx = db.begin().await?;
-    let bot = super::settings::bot_in(&mut tx, bot_id).await?;
-    if !hold_allowed(&mut tx, bot_id, bot.as_ref()).await? {
+    let held = hold_for_in(&mut tx, bot_id, input).await?;
+    if held {
+        tx.commit().await?;
+    }
+    Ok(held)
+}
+
+/// Transactional variant sharing an open writer transaction with its caller.
+pub(crate) async fn hold_for_in(
+    tx: &mut SqliteConnection,
+    bot_id: &str,
+    input: Input,
+) -> AppResult<bool> {
+    if !hold_allowed_in(tx, bot_id).await? {
         return Ok(false);
     }
     for scope in input.scopes() {
-        if !scope_exists(&mut tx, scope).await? {
+        if !scope_is_live_in(tx, scope).await? {
             return Err(crate::mcp::refused(
                 "Focus items need a workspace or existing project:<id> source scope",
             ));
         }
     }
-    enqueue_in(&mut tx, bot_id, input).await?;
-    tx.commit().await?;
+    enqueue_in(tx, bot_id, input).await?;
     Ok(true)
+}
+
+/// Whether the bot may hold now inside `tx`, reading its config in the same
+/// transaction as any backlog check.
+pub(crate) async fn hold_allowed_in(
+    tx: &mut SqliteConnection,
+    bot_id: &str,
+) -> AppResult<bool> {
+    let bot = super::settings::bot_in(tx, bot_id).await?;
+    hold_allowed(tx, bot_id, bot.as_ref()).await
 }
 
 /// Whether the bot may hold now: its Focus capability is on and the stored
@@ -597,22 +618,6 @@ async fn direct_source(
     })
 }
 
-async fn scope_exists(tx: &mut SqliteConnection, scope: &str) -> AppResult<bool> {
-    if scope == "workspace" {
-        return Ok(true);
-    }
-    let Some(project_id) = scope.strip_prefix("project:").filter(|id| !id.is_empty()) else {
-        return Ok(false);
-    };
-    Ok(sqlx::query_scalar::<_, i64>(
-        "select 1 from projects where id = ? and kind in ('workspace', 'personal')",
-    )
-    .bind(project_id)
-    .fetch_optional(tx)
-    .await?
-    .is_some())
-}
-
 /// The immutable scope a producer stores for a project, as the TypeScript
 /// relay did: none for a workspace-wide item, `project:<id>` for a user
 /// project, and none for a bot's own hidden project.
@@ -620,10 +625,21 @@ pub async fn scope_for_project(
     db: &Database,
     project_id: Option<&str>,
 ) -> AppResult<Option<String>> {
+    let mut conn = db.read().acquire().await?;
+    scope_for_project_in(&mut conn, project_id).await
+}
+
+pub(crate) async fn scope_for_project_in(
+    conn: &mut SqliteConnection,
+    project_id: Option<&str>,
+) -> AppResult<Option<String>> {
     let Some(project_id) = project_id else {
         return Ok(Some("workspace".to_owned()));
     };
-    let kind = project_kind(db, project_id).await?;
+    let kind: Option<String> = sqlx::query_scalar("select kind from projects where id = ?")
+        .bind(project_id)
+        .fetch_optional(&mut *conn)
+        .await?;
     Ok(match kind.as_deref() {
         Some("assistant") => Some("workspace".to_owned()),
         Some("workspace" | "personal") => Some(format!("project:{project_id}")),
@@ -638,24 +654,30 @@ pub async fn project_kind(db: &Database, project_id: &str) -> AppResult<Option<S
         .await?)
 }
 
-/// Whether any item would be held for this bot now: Focus is on, or an
-/// earlier backlog still waits.
+/// Whether any item would be held for this bot now: Focus is allowed and on,
+/// or an earlier backlog still waits. Evaluated inside a single transaction.
 pub async fn holds_now(db: &Database, bot_id: &str) -> AppResult<bool> {
-    if focus(db, bot_id).await?.enabled {
-        return Ok(true);
-    }
-    Ok(list(db, bot_id, None, 0, 0).await?.total > 0)
+    let mut tx = db.begin().await?;
+    hold_allowed_in(&mut tx, bot_id).await
 }
 
 /// The bot whose session, live or stopped, ran in `process_id`.
 pub async fn bot_for(db: &Database, process_id: &str) -> AppResult<Option<String>> {
+    let mut conn = db.read().acquire().await?;
+    bot_for_in(&mut conn, process_id).await
+}
+
+pub(crate) async fn bot_for_in(
+    conn: &mut SqliteConnection,
+    process_id: &str,
+) -> AppResult<Option<String>> {
     Ok(sqlx::query_scalar(
         "select bot_id from sessions
          where process_id = ? and session_role in ('assistant', 'bot') and bot_id is not null
          order by started_at desc limit 1",
     )
     .bind(process_id)
-    .fetch_optional(db.read())
+    .fetch_optional(&mut *conn)
     .await?)
 }
 
@@ -666,13 +688,21 @@ pub async fn scope_for_process(
     db: &Database,
     process_id: &str,
 ) -> AppResult<Option<String>> {
+    let mut conn = db.read().acquire().await?;
+    scope_for_process_in(&mut conn, process_id).await
+}
+
+pub(crate) async fn scope_for_process_in(
+    conn: &mut SqliteConnection,
+    process_id: &str,
+) -> AppResult<Option<String>> {
     let project_id: Option<String> =
         sqlx::query_scalar("select project_id from processes where id = ?")
             .bind(process_id)
-            .fetch_optional(db.read())
+            .fetch_optional(&mut *conn)
             .await?;
     match project_id {
-        Some(project_id) => scope_for_project(db, Some(&project_id)).await,
+        Some(project_id) => scope_for_project_in(conn, Some(&project_id)).await,
         None => Ok(Some("workspace".to_owned())),
     }
 }
@@ -680,6 +710,14 @@ pub async fn scope_for_process(
 /// Whether `scope` still names this server's workspace or a live user
 /// project. A report from a removed project falls back to the user instead.
 pub async fn scope_is_live(db: &Database, scope: &str) -> AppResult<bool> {
+    let mut conn = db.read().acquire().await?;
+    scope_is_live_in(&mut conn, scope).await
+}
+
+pub(crate) async fn scope_is_live_in(
+    conn: &mut SqliteConnection,
+    scope: &str,
+) -> AppResult<bool> {
     if scope == "workspace" {
         return Ok(true);
     }
@@ -690,19 +728,28 @@ pub async fn scope_is_live(db: &Database, scope: &str) -> AppResult<bool> {
         "select 1 from projects where id = ? and kind in ('workspace', 'personal')",
     )
     .bind(project_id)
-    .fetch_optional(db.read())
+    .fetch_optional(&mut *conn)
     .await?
     .is_some())
 }
 
 /// Whether every `scope` is still live and inside `bot`'s current purview.
-pub async fn scopes_allowed(
+pub async fn scopes_allowed<S: AsRef<str>>(
     db: &Database,
     bot: &Bot,
-    scopes: &[&str],
+    scopes: &[S],
+) -> AppResult<bool> {
+    let mut conn = db.read().acquire().await?;
+    scopes_allowed_in(&mut conn, bot, scopes).await
+}
+
+pub(crate) async fn scopes_allowed_in<S: AsRef<str>>(
+    conn: &mut SqliteConnection,
+    bot: &Bot,
+    scopes: &[S],
 ) -> AppResult<bool> {
     for scope in scopes {
-        if !scope_allowed(db, bot, scope).await? {
+        if !scope_allowed_in(conn, bot, scope.as_ref()).await? {
             return Ok(false);
         }
     }
@@ -711,6 +758,15 @@ pub async fn scopes_allowed(
 
 /// Whether `scope` is still live and inside `bot`'s current purview.
 pub async fn scope_allowed(db: &Database, bot: &Bot, scope: &str) -> AppResult<bool> {
+    let mut conn = db.read().acquire().await?;
+    scope_allowed_in(&mut conn, bot, scope).await
+}
+
+pub(crate) async fn scope_allowed_in(
+    conn: &mut SqliteConnection,
+    bot: &Bot,
+    scope: &str,
+) -> AppResult<bool> {
     if scope == "workspace" {
         return Ok(bot.purview == BotPurview::All);
     }
@@ -724,7 +780,7 @@ pub async fn scope_allowed(db: &Database, bot: &Bot, scope: &str) -> AppResult<b
         "select 1 from projects where id = ? and kind in ('workspace', 'personal')",
     )
     .bind(project_id)
-    .fetch_optional(db.read())
+    .fetch_optional(&mut *conn)
     .await?
     .is_some())
 }
@@ -1096,39 +1152,49 @@ async fn release_in(
     .bind(digest_id)
     .fetch_all(&mut *tx)
     .await?;
+    #[derive(sqlx::FromRow)]
+    struct NewerRow {
+        seq: i64,
+        source_process_id: Option<String>,
+        source_scopes: Option<String>,
+        title: String,
+        body: String,
+        occurrences: i64,
+        updated_at: String,
+    }
     for (seq, dedupe_key, source_scope) in &rows {
-        let newer: Option<(i64, Option<String>, String, String, i64, String)> =
-            if let Some(dedupe_key) = dedupe_key {
-                sqlx::query_as(
-                    "select seq, source_process_id, title, body, occurrences, updated_at
-                     from assistant_inbox
-                     where bot_id = ? and source_scope is ? and dedupe_key = ?
-                       and digest_id is null",
-                )
-                .bind(bot_id)
-                .bind(source_scope)
-                .bind(dedupe_key)
-                .fetch_optional(&mut *tx)
-                .await?
-            } else {
-                None
-            };
-        if let Some((newer_seq, source_process_id, title, body, occurrences, updated_at)) = newer {
+        let newer: Option<NewerRow> = if let Some(dedupe_key) = dedupe_key {
+            sqlx::query_as(
+                "select seq, source_process_id, source_scopes, title, body, occurrences, updated_at
+                 from assistant_inbox
+                 where bot_id = ? and source_scope is ? and dedupe_key = ?
+                   and digest_id is null",
+            )
+            .bind(bot_id)
+            .bind(source_scope)
+            .bind(dedupe_key)
+            .fetch_optional(&mut *tx)
+            .await?
+        } else {
+            None
+        };
+        if let Some(newer) = newer {
             sqlx::query("delete from assistant_inbox where seq = ?")
-                .bind(newer_seq)
+                .bind(newer.seq)
                 .execute(&mut *tx)
                 .await?;
             sqlx::query(
                 "update assistant_inbox set digest_id = null, dispatch_started_at = null,
-                   delivery = null, source_process_id = ?, title = ?, body = ?,
+                   delivery = null, source_process_id = ?, source_scopes = ?, title = ?, body = ?,
                    occurrences = occurrences + ?, updated_at = ?
                  where seq = ?",
             )
-            .bind(source_process_id)
-            .bind(title)
-            .bind(body)
-            .bind(occurrences)
-            .bind(updated_at)
+            .bind(newer.source_process_id)
+            .bind(newer.source_scopes)
+            .bind(newer.title)
+            .bind(newer.body)
+            .bind(newer.occurrences)
+            .bind(newer.updated_at)
             .bind(seq)
             .execute(&mut *tx)
             .await?;
@@ -1225,5 +1291,49 @@ mod tests {
             Some(Delivery::Uncertain)
         );
         assert_eq!(Delivery::parse(None), None);
+    }
+
+    #[tokio::test]
+    async fn release_in_folds_newer_source_scopes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = crate::database::Database::open(&dir.path().join("app.db"))
+            .await
+            .unwrap_or_else(|e| panic!("db open: {e}"));
+        db.migrate().await.expect("migrate");
+        let mut tx = db.begin().await.expect("tx");
+        sqlx::query(
+            "insert into assistant_inbox
+               (id, bot_id, kind, source_process_id, source_scope, source_scopes, dedupe_key,
+                title, body, occurrences, digest_id, dispatch_started_at, created_at, updated_at)
+             values
+               ('old_row', 'assistant', 'timer', null, 'project:p1', '[\"project:p1\"]',
+                'timer:t1', 'T1', 'old body', 1, 'digest_1', null,
+                '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z'),
+               ('new_row', 'assistant', 'timer', null, 'project:p1', '[\"project:p1\",\"project:p2\"]',
+                'timer:t1', 'T1', 'new body', 2, null, null,
+                '2026-12-01T00:00:01.000Z', '2026-12-01T00:00:01.000Z')",
+        )
+        .execute(&mut *tx)
+        .await
+        .expect("seed inbox rows");
+        let released = release_in(&mut tx, "assistant", "digest_1")
+            .await
+            .expect("release");
+        assert_eq!(released, 1);
+        let (body, scopes, occurrences): (String, Option<String>, i64) = sqlx::query_as(
+            "select body, source_scopes, occurrences from assistant_inbox where id = 'old_row'",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .expect("fetch folded");
+        assert_eq!(body, "new body");
+        assert_eq!(scopes.as_deref(), Some("[\"project:p1\",\"project:p2\"]"));
+        assert_eq!(occurrences, 3);
+        let gone: Option<String> =
+            sqlx::query_scalar("select id from assistant_inbox where id = 'new_row'")
+                .fetch_optional(&mut *tx)
+                .await
+                .expect("check deleted");
+        assert!(gone.is_none());
     }
 }

@@ -18,12 +18,20 @@ pub use patterm_protocol::conversation::*;
 /// first, so subscribers see one order.
 pub const APPEND_FLUSH: Duration = Duration::from_millis(50);
 
+#[derive(Debug)]
+struct PendingAppend {
+    id: String,
+    delta: String,
+    message_kind: Option<MessageKind>,
+    parent_id: Option<String>,
+}
+
 /// The live window and its revisioned events.
 #[derive(Debug)]
 pub struct Transcript {
     messages: Vec<Message>,
     revision: u64,
-    appends: Vec<(String, String)>,
+    appends: Vec<PendingAppend>,
     events: Vec<Event>,
     limits: Limits,
 }
@@ -140,9 +148,48 @@ impl Transcript {
             return;
         };
         self.messages[index].text.push_str(delta);
+        self.push_append(id.to_owned(), delta.to_owned(), None, None);
+    }
+
+    /// Streams text onto an OpenCode part, preserving its kind and parent even
+    /// when the row itself is outside the in-memory message window.
+    pub fn append_part(
+        &mut self,
+        id: String,
+        delta: String,
+        message_kind: Option<MessageKind>,
+        parent_id: Option<String>,
+    ) {
+        if delta.is_empty() {
+            return;
+        }
+        if let Some(index) = self.index(&id) {
+            self.messages[index].text.push_str(&delta);
+        }
+        self.push_append(id, delta, message_kind, parent_id);
+    }
+
+    fn push_append(
+        &mut self,
+        id: String,
+        delta: String,
+        message_kind: Option<MessageKind>,
+        parent_id: Option<String>,
+    ) {
         match self.appends.last_mut() {
-            Some((last, text)) if last == id => text.push_str(delta),
-            _ => self.appends.push((id.to_owned(), delta.to_owned())),
+            Some(last)
+                if last.id == id
+                    && last.message_kind == message_kind
+                    && last.parent_id == parent_id =>
+            {
+                last.delta.push_str(&delta);
+            }
+            _ => self.appends.push(PendingAppend {
+                id,
+                delta,
+                message_kind,
+                parent_id,
+            }),
         }
     }
 
@@ -153,12 +200,12 @@ impl Transcript {
     }
 
     pub fn flush_appends(&mut self) {
-        for (id, delta) in std::mem::take(&mut self.appends) {
+        for pending in std::mem::take(&mut self.appends) {
             self.send(Change::Append {
-                id,
-                delta,
-                message_kind: None,
-                parent_id: None,
+                id: pending.id,
+                delta: pending.delta,
+                message_kind: pending.message_kind,
+                parent_id: pending.parent_id,
             });
         }
     }

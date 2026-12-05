@@ -2,8 +2,8 @@
 //! rest of what an import needs from app.db.
 
 use patterm_history::{
-    ImportInputs, LinkContext, LinkProject, LinkSession, LinkWorktree, Provider, SessionState,
-    Source, SourceKind,
+    ImportInputs, LinkContext, LinkProject, LinkSession, LinkWorktree, ParentLink, Provider,
+    ResumedConversation, SessionState, Source, SourceKind,
 };
 use serde::Serialize;
 
@@ -216,17 +216,50 @@ pub async fn session_states(db: &Database, project_id: &str) -> AppResult<Vec<Se
         .collect())
 }
 
-/// The CLI a project's session runs, for its images.
-pub async fn session_harness(
+/// Parent/child native conversation links in `project_id`, for family nesting.
+pub async fn parent_links(db: &Database, project_id: &str) -> AppResult<Vec<ParentLink>> {
+    let rows: Vec<(String, String, String, String)> = sqlx::query_as(
+        "select child.harness, child.resume_id, parent.harness, parent.resume_id
+         from sessions child
+         join processes on processes.id = child.process_id
+         join sessions parent on parent.process_id = processes.parent_process_id
+         where child.project_id = ?
+           and child.harness is not null and child.resume_id is not null
+           and parent.harness is not null and parent.resume_id is not null",
+    )
+    .bind(project_id)
+    .fetch_all(db.read())
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(provider, resume_id, parent_provider, parent_resume_id)| ParentLink {
+                provider,
+                resume_id,
+                parent_provider,
+                parent_resume_id,
+            },
+        )
+        .collect())
+}
+
+/// The CLI and native conversation ID a project's session resumed, for its images.
+pub async fn resumed_conversation(
     db: &Database,
     project_id: &str,
     session_id: &str,
-) -> AppResult<Option<String>> {
-    let harness: Option<Option<String>> =
-        sqlx::query_scalar("select harness from sessions where id = ? and project_id = ?")
+) -> AppResult<ResumedConversation> {
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("select harness, resume_id from sessions where id = ? and project_id = ?")
             .bind(session_id)
             .bind(project_id)
             .fetch_optional(db.read())
             .await?;
-    Ok(harness.flatten())
+    Ok(match row {
+        Some((provider, resume_id)) => ResumedConversation {
+            provider,
+            resume_id,
+        },
+        None => ResumedConversation::default(),
+    })
 }

@@ -26,6 +26,18 @@ pub fn register(operations: &mut Operations) {
         Lane::Ordered,
         Access::Any,
         async |caller: Caller, request: VoiceStart| -> AppResult<serde_json::Value> {
+            if request.call_id.trim().is_empty() {
+                return Err(crate::mcp::refused("A voice call ID is required"));
+            }
+            let transport = match request.sdp {
+                Some(sdp) => {
+                    if sdp.trim().is_empty() {
+                        return Err(crate::mcp::refused("A WebRTC offer is required"));
+                    }
+                    RealtimeTransport::Webrtc { sdp }
+                }
+                None => RealtimeTransport::Websocket,
+            };
             caller
                 .app
                 .bots
@@ -37,7 +49,7 @@ pub fn register(operations: &mut Operations) {
                 .start_voice_for_client(
                     &caller.app,
                     &request.bot_id,
-                    RealtimeTransport::Websocket,
+                    transport,
                     request.call_id,
                     caller.client,
                 )
@@ -73,6 +85,11 @@ pub fn register(operations: &mut Operations) {
 struct VoiceStart {
     bot_id: String,
     call_id: String,
+    #[serde(default)]
+    sdp: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)] // Used by peer relay control check before unqualification.
+    process_id: Option<String>,
 }
 
 #[derive(Deserialize)]

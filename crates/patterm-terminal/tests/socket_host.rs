@@ -61,7 +61,7 @@ impl Host {
         host
     }
 
-    fn command(socket: &PathBuf) -> Command {
+    fn command(socket: &std::path::Path) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_patterm-terminal-core"));
         command.args(["--socket", socket.to_str().unwrap(), "--host-id", "test"]);
         command
@@ -73,7 +73,21 @@ impl Host {
 
     #[cfg(unix)]
     fn connect(&self) -> Stream {
-        let stream = UnixStream::connect(&self.socket).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let stream = loop {
+            match UnixStream::connect(&self.socket) {
+                Ok(stream) => break stream,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                    ) && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => panic!("connect {:?}: {error}", self.socket),
+            }
+        };
         stream
             .set_read_timeout(Some(Duration::from_secs(3)))
             .unwrap();

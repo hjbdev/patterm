@@ -88,6 +88,7 @@ pub async fn for_workbench(
     db: &Database,
     project_id: &str,
     since: &str,
+    cached_labels: &mut Option<HashMap<String, StatusLabel>>,
 ) -> AppResult<Vec<SessionDto>> {
     let rows = sqlx::query_as::<_, Row>(concat!(
         "with recursive ancestors(id) as (
@@ -109,7 +110,15 @@ pub async fn for_workbench(
     .bind(since)
     .fetch_all(db.read())
     .await?;
-    Ok(map(rows, &labels(db).await?))
+    let needs_labels = rows
+        .iter()
+        .any(|row| row.exited_at.is_none() && row.status_label_id.is_some());
+    if needs_labels && cached_labels.is_none() {
+        *cached_labels = Some(labels(db).await?);
+    }
+    let empty = HashMap::new();
+    let labels = cached_labels.as_ref().unwrap_or(&empty);
+    Ok(map(rows, labels))
 }
 
 /// One session, whether or not the snapshot still lists it. An agent's
@@ -143,10 +152,15 @@ pub async fn record(
         }
         (None, None) => None,
     };
-    let labels = labels(db).await?;
-    Ok(row
-        .map(|row| map(vec![row], &labels))
-        .and_then(|mut sessions| sessions.pop()))
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let labels = if row.exited_at.is_none() && row.status_label_id.is_some() {
+        labels(db).await?
+    } else {
+        HashMap::new()
+    };
+    Ok(map(vec![row], &labels).pop())
 }
 
 /// Each session's parent session comes through the process tree: session,

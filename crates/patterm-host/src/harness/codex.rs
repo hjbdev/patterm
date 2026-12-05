@@ -619,7 +619,14 @@ impl Live for Codex {
                     done(self.driver.get()?.realtime_append_audio(chunk).await)
                 }
                 Command::RealtimeAppendText { text } => {
-                    done(self.driver.get()?.realtime_append_text(&text).await)
+                    match self.driver.get()?.realtime_append_text(&text).await {
+                        Ok(()) => outcome(PromptOutcome::Accepted {
+                            message_id: None,
+                            turn_id: None,
+                            queued: false,
+                        }),
+                        Err(error) => refused(error),
+                    }
                 }
                 Command::UpdateQueued { .. } => {
                     Err("Codex has no prompt queue".into())

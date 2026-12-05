@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::text::{BODY_LIMIT, clean, display_name};
-use super::{Dedupe, ProcessLookup, Raise, Selection, process_context};
+use super::{Dedupe, ProcessLookup, Raise, Selection, process_context, process_context_in};
 use crate::app::App;
 use crate::database::Database;
 use crate::error::AppResult;
@@ -162,14 +162,28 @@ pub async fn answer(
             "feedback must be at most {BODY_LIMIT} characters"
         )));
     }
-    let process = process_context(&app.db, process_id, ProcessLookup::Id)
-        .await?
-        .filter(|process| process.close_requested_at.is_some())
-        .ok_or_else(|| crate::mcp::refused("This agent has no pending close request"))?;
     let decision = match answer.decision {
         CloseRequestDecision::Close => "close",
         CloseRequestDecision::KeepOpen => "keep_open",
     };
+    let mut tx = app.db.begin().await?;
+    let process = process_context_in(&mut tx, process_id, ProcessLookup::Id)
+        .await?
+        .filter(|process| process.close_requested_at.is_some())
+        .ok_or_else(|| crate::mcp::refused("This agent has no pending close request"))?;
+    let claimed = sqlx::query(
+        "update processes set close_requested_at = null, close_request_summary = null
+         where id = ? and close_requested_at is not null",
+    )
+    .bind(&process.id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if claimed == 0 {
+        return Err(crate::mcp::refused(
+            "This agent has no pending close request",
+        ));
+    }
     TimelineEvent {
         event_type: "agent.close_answered",
         project_id: Some(&process.project_id),
@@ -178,8 +192,11 @@ pub async fn answer(
         actor: &Actor::user(),
         metadata: json!({ "decision": decision, "feedback": feedback }),
     }
-    .append(&app.db)
+    .append_in(&mut tx)
     .await?;
+    tx.commit().await?;
+
+    changed(app).await;
     if answer.decision == CloseRequestDecision::Close {
         let closed = crate::processes::close(app, &process.id).await?;
         return Ok(CloseRequestAnswered::Closed {
@@ -187,7 +204,6 @@ pub async fn answer(
         });
     }
 
-    clear(app, &process.id).await?;
     super::resolve(
         app,
         Selection {

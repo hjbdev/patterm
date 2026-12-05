@@ -113,28 +113,39 @@ pub async fn routes(
     }
     ids::prefixes(&Value::Object(query.clone()), &mut found);
     let host = query.get("host").and_then(Value::as_str).map(str::to_owned);
+    let names = names(&app).await?;
+    if names.peers.is_empty() {
+        let _ = target(&names, &[], host.as_deref())?;
+        let mut request = request;
+        if host.as_deref() == Some(names.me.as_str()) {
+            strip_host(request.uri_mut());
+        }
+        return Ok(next.run(request).await);
+    }
     // Only a request that names a paired host needs its body here.
     let (mut parts, body) = request.into_parts();
-    let bytes = axum::body::to_bytes(body, MAX_BODY)
-        .await
-        .map_err(|_| {
+    let (body, forward_body) = if matches!(parts.method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+        (None, body)
+    } else {
+        let bytes = axum::body::to_bytes(body, MAX_BODY).await.map_err(|_| {
             AppError::http(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large")
         })?;
-    let body: Option<Value> = if bytes.is_empty() {
-        None
-    } else {
-        serde_json::from_slice(&bytes).ok()
+        let parsed = if bytes.is_empty() {
+            None
+        } else {
+            serde_json::from_slice(&bytes).ok()
+        };
+        if let Some(parsed) = &parsed {
+            ids::prefixes(parsed, &mut found);
+        }
+        (parsed, Body::from(bytes))
     };
-    if let Some(body) = &body {
-        ids::prefixes(body, &mut found);
-    }
-    let names = names(&app).await?;
     let Some((name, host_id)) = target(&names, &found, host.as_deref())? else {
         if host.as_deref() == Some(names.me.as_str()) {
             // `host` naming this host is this host.
             strip_host(&mut parts.uri);
         }
-        let request = Request::from_parts(parts, Body::from(bytes));
+        let request = Request::from_parts(parts, forward_body);
         return Ok(next.run(request).await);
     };
     let view = view(&app.db, name, host_id, &names.me).await?;
@@ -229,7 +240,11 @@ pub async fn socket(caller: &Caller, channel: &str, args: &Value) -> Option<Resu
     }
     // A controller-gated operation goes only from the browser here that
     // controls the process; the other host checks its own control again.
-    if let Some((_, crate::socket::Access::Controller)) = caller.sockets.operation(channel) {
+    let needs_control = matches!(
+        caller.sockets.operation(channel),
+        Some((_, crate::socket::Access::Controller))
+    ) || channel == "patterm:voice:start";
+    if needs_control {
         let Some(process_id) = args["process_id"].as_str() else {
             return Some(Err("process_id is required".to_owned()));
         };

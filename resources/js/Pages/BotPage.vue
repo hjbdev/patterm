@@ -77,7 +77,7 @@
               @transcript="onTranscript"
             />
           </div>
-          <AssistantVoice v-if="live && mode === 'voice'" :key="`voice-${row.bot.id}`" :transcript="transcript" :stream-status="streamStatus" :bot-id="row.bot.id" :bot-name="row.bot.name" wide @end="mode = 'chat'" />
+          <AssistantVoice v-if="live && mode === 'voice'" :key="`voice-${row.bot.id}`" :transcript="transcript" :stream-status="streamStatus" :bot-id="row.bot.id" :bot-name="row.bot.name" :process-id="row.session?.processId ?? undefined" wide @end="mode = 'chat'" />
           <div v-if="!row.session?.processId" class="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
             <BotAvatar :avatar="row.bot.avatar" :size="72" motion />
             <p class="text-sm text-muted-foreground">{{ busy || !row.session ? `Starting ${row.bot.name}…` : `${row.bot.name} has stopped.` }}</p>

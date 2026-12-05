@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use patterm_protocol::agents::DeliveryOutcome;
 use patterm_protocol::bots::{ASSISTANT_BOT_ID, Bot};
+use patterm_protocol::harness_host::{Command, PromptOutcome};
 use patterm_protocol::notifications::{
     NotificationChange, NotificationKind, NotificationRecord, NotificationSource,
     NotificationUrgency,
@@ -242,14 +243,25 @@ impl Relay {
         } else {
             format!("{text}\n\n{}", taken.texts.join("\n\n"))
         };
-        let outcome = match send_scoped_prompt(
+        let sent = if let Some(voice) = send_voice_text(
             app,
             &process_id,
-            &body,
-            source_scope.clone().into_iter().collect(),
-            None,
+            &format!("[System notification, not from the user. Briefly tell the user what this agent says.]\n{body}"),
         )
         .await
+        {
+            voice
+        } else {
+            send_scoped_prompt(
+                app,
+                &process_id,
+                &body,
+                source_scope.clone().into_iter().collect(),
+                None,
+            )
+            .await
+        };
+        let outcome = match sent
         {
             Ok(Typed::Sent) => Outcome::Delivered,
             Ok(Typed::Queued(detail)) => Outcome::Queued(detail),
@@ -329,15 +341,28 @@ impl Relay {
             return Ok(crate::routines::launch::Handoff::Delivered);
         }
         let body = format!("{}\n{text}", heading(&app.db, process_id).await?);
-        match send_scoped_prompt(
-            app,
-            &bot_process,
-            &body,
-            source_scope.clone().into_iter().collect(),
-            Some(fallback),
-        )
-        .await?
-        {
+        let scopes: Vec<String> = source_scope.into_iter().collect();
+        let sent = if app.bots.active_voice(&bot_process).is_some() {
+            if !scopes.is_empty() && !allow_bot_scopes(app, bot_id, &scopes, Some(&fallback)).await?
+            {
+                return Err(refused(
+                    "the target bot is no longer accepting reports from this project",
+                ));
+            }
+            match send_voice_text(
+                app,
+                &bot_process,
+                &format!("[System notification, not from the user. Briefly tell the user what this agent says.]\n{body}"),
+            )
+            .await
+            {
+                Some(result) => result?,
+                None => send_scoped_prompt(app, &bot_process, &body, scopes, Some(fallback)).await?,
+            }
+        } else {
+            send_scoped_prompt(app, &bot_process, &body, scopes, Some(fallback)).await?
+        };
+        match sent {
             Typed::Uncertain => Ok(crate::routines::launch::Handoff::Uncertain),
             Typed::Sent | Typed::Queued(_) => Ok(crate::routines::launch::Handoff::Delivered),
             Typed::Dropped => Err(refused(
@@ -355,42 +380,64 @@ impl Relay {
         text: &str,
         from_process_id: &str,
     ) -> AppResult<Typed> {
-        let scope = inbox::scope_for_process(&app.db, from_process_id).await?;
-        let bot = inbox::bot_for(&app.db, target_process_id).await?;
-        if let Some(bot_id) = &bot {
-            if let Some(primary) = scope.clone() {
-                let (heading, body) = text.split_once('\n').unwrap_or((text, ""));
-                let held = inbox::hold_for(
-                    &app.db,
-                    bot_id,
-                    Input {
-                        kind: Kind::AgentNotice,
-                        source_process_id: Some(from_process_id.to_owned()),
-                        source_scope: primary,
-                        source_scopes: Vec::new(),
-                        title: heading.trim_matches(['[', ']']).to_owned(),
-                        body: body.to_owned(),
-                        dedupe_key: Some(format!("notice:{from_process_id}:{text}")),
-                    },
-                )
-                .await?;
-                if held {
-                    app.bots_relay.launched(app, bot_id);
-                    return Ok(Typed::Queued(focus_detail(bot_id)));
+        enum Gate {
+            Held(String),
+            Dropped,
+            SendScoped(String),
+            Plain,
+        }
+        let gate = {
+            let mut tx = app.db.begin().await?;
+            let scope = inbox::scope_for_process_in(&mut tx, from_process_id).await?;
+            let bot = inbox::bot_for_in(&mut tx, target_process_id).await?;
+            let decision = match (bot, scope) {
+                (Some(bot_id), Some(primary)) => {
+                    let (heading, body) = text.split_once('\n').unwrap_or((text, ""));
+                    let held = inbox::hold_for_in(
+                        &mut tx,
+                        &bot_id,
+                        Input {
+                            kind: Kind::AgentNotice,
+                            source_process_id: Some(from_process_id.to_owned()),
+                            source_scope: primary.clone(),
+                            source_scopes: Vec::new(),
+                            title: heading.trim_matches(['[', ']']).to_owned(),
+                            body: body.to_owned(),
+                            dedupe_key: Some(format!("notice:{from_process_id}:{text}")),
+                        },
+                    )
+                    .await?;
+                    if held {
+                        Gate::Held(bot_id)
+                    } else {
+                        Gate::SendScoped(primary)
+                    }
                 }
-                if inbox::holds_now(&app.db, bot_id).await? {
-                    return Ok(Typed::Dropped);
+                (Some(bot_id), None) => {
+                    if inbox::hold_allowed_in(&mut tx, &bot_id).await? {
+                        Gate::Dropped
+                    } else {
+                        Gate::Plain
+                    }
                 }
-            } else if inbox::holds_now(&app.db, bot_id).await? {
-                return Ok(Typed::Dropped);
+                (None, _) => Gate::Plain,
+            };
+            if matches!(decision, Gate::Held(_)) {
+                tx.commit().await?;
             }
+            decision
+        };
+        match gate {
+            Gate::Held(bot_id) => {
+                app.bots_relay.launched(app, &bot_id);
+                Ok(Typed::Queued(focus_detail(&bot_id)))
+            }
+            Gate::Dropped => Ok(Typed::Dropped),
+            Gate::SendScoped(scope) => {
+                send_scoped_prompt(app, target_process_id, text, vec![scope], None).await
+            }
+            Gate::Plain => type_into(app, target_process_id, text, false).await,
         }
-        if bot.is_some()
-            && let Some(scope) = scope
-        {
-            return send_scoped_prompt(app, target_process_id, text, vec![scope], None).await;
-        }
-        type_into(app, target_process_id, text, false).await
     }
 
     /// A timer callback for its owner. A focused bot holds it as a scoped
@@ -403,36 +450,61 @@ impl Relay {
         timer_id: &str,
         watched: &[String],
     ) -> AppResult<Typed> {
-        if let Some(bot_id) = inbox::bot_for(&app.db, owner_process_id).await? {
-            let scopes = timer_scopes(&app.db, &bot_id, watched).await?;
-            if let Some(primary) = scopes.first().cloned() {
-                let held = inbox::hold_for(
-                    &app.db,
-                    &bot_id,
-                    Input {
-                        kind: Kind::Timer,
-                        source_process_id: None,
-                        source_scope: primary,
-                        source_scopes: scopes.clone(),
-                        title: format!("Timer {timer_id} fired"),
-                        body: text.to_owned(),
-                        dedupe_key: Some(format!("timer:{timer_id}")),
-                    },
-                )
-                .await?;
-                if held {
-                    self.launched(app, &bot_id);
-                    return Ok(Typed::Queued(focus_detail(&bot_id)));
-                }
-                if inbox::holds_now(&app.db, &bot_id).await? {
-                    return Ok(Typed::Dropped);
-                }
-                return send_scoped_prompt(app, owner_process_id, text, scopes, None).await;
-            } else if inbox::holds_now(&app.db, &bot_id).await? {
-                return Ok(Typed::Dropped);
-            }
+        enum Gate {
+            Held(String),
+            Dropped,
+            SendScoped(Vec<String>),
+            Plain,
         }
-        type_into(app, owner_process_id, text, false).await
+        let gate = {
+            let mut tx = app.db.begin().await?;
+            let decision = if let Some(bot_id) = inbox::bot_for_in(&mut tx, owner_process_id).await?
+            {
+                let scopes = timer_scopes_in(&mut tx, &bot_id, watched).await?;
+                if let Some(primary) = scopes.first().cloned() {
+                    let held = inbox::hold_for_in(
+                        &mut tx,
+                        &bot_id,
+                        Input {
+                            kind: Kind::Timer,
+                            source_process_id: None,
+                            source_scope: primary,
+                            source_scopes: scopes.clone(),
+                            title: format!("Timer {timer_id} fired"),
+                            body: text.to_owned(),
+                            dedupe_key: Some(format!("timer:{timer_id}")),
+                        },
+                    )
+                    .await?;
+                    if held {
+                        Gate::Held(bot_id)
+                    } else {
+                        Gate::SendScoped(scopes)
+                    }
+                } else if inbox::hold_allowed_in(&mut tx, &bot_id).await? {
+                    Gate::Dropped
+                } else {
+                    Gate::Plain
+                }
+            } else {
+                Gate::Plain
+            };
+            if matches!(decision, Gate::Held(_)) {
+                tx.commit().await?;
+            }
+            decision
+        };
+        match gate {
+            Gate::Held(bot_id) => {
+                self.launched(app, &bot_id);
+                Ok(Typed::Queued(focus_detail(&bot_id)))
+            }
+            Gate::Dropped => Ok(Typed::Dropped),
+            Gate::SendScoped(scopes) => {
+                send_scoped_prompt(app, owner_process_id, text, scopes, None).await
+            }
+            Gate::Plain => type_into(app, owner_process_id, text, false).await,
+        }
     }
 
     /// The latest admission check for a bot-bound prompt: the bot is still on
@@ -443,32 +515,25 @@ impl Relay {
         process_id: &str,
         resolved: &crate::agents::prompts::Resolved,
     ) -> AppResult<bool> {
-        let Some(bot_id) = inbox::bot_for(&app.db, process_id).await? else {
-            return Ok(true);
-        };
         let scopes = resolved.scope_set();
-        if scopes.is_empty() {
-            return Ok(true);
-        }
-        let Some(bot) = super::settings::bot(&app.db, &bot_id).await? else {
-            return Ok(false);
+        let (allowed, fallback_live) = {
+            let mut conn = app.db.read().begin().await?;
+            let Some(bot_id) = inbox::bot_for_in(&mut conn, process_id).await? else {
+                return Ok(true);
+            };
+            if scopes.is_empty() {
+                return Ok(true);
+            }
+            check_bot_scopes_in(&mut conn, &bot_id, &scopes, resolved.routine_fallback.is_some())
+                .await?
         };
-        if bot.enabled && inbox::scopes_allowed(&app.db, &bot, &scopes).await? {
-            return Ok(true);
+        if !allowed
+            && fallback_live
+            && let Some(fallback) = &resolved.routine_fallback
+        {
+            notify_fallback_run(app, fallback).await?;
         }
-        if let Some(fallback) = &resolved.routine_fallback {
-            let mut live = true;
-            for scope in &scopes {
-                if !inbox::scope_is_live(&app.db, scope).await? {
-                    live = false;
-                    break;
-                }
-            }
-            if live {
-                notify_fallback_run(app, fallback).await?;
-            }
-        }
-        Ok(false)
+        Ok(allowed)
     }
 
     fn reserve(&self, bot_id: &str, from_process_id: &str) -> AppResult<u64> {
@@ -739,18 +804,31 @@ impl Relay {
             return;
         }
         let mut lines = digest_lines(&items);
-        if items
-            .iter()
-            .any(|item| item.kind == NotificationKind::Permission)
+        let outcome = if let Some(voice) = send_voice_text(
+            app,
+            &process_id,
+            &format!(
+                "[System notification, not from the user. Briefly tell the user what needs their attention.]\n{lines}"
+            ),
+        )
+        .await
         {
-            lines.push_str(if bot.requests {
-                "\n- To see what an agent waits on, read pending_requests with get_conversation_output. You may answer within your limits with agent_request_reply, or leave it for the user."
-            } else {
-                "\n- To see what an agent waits on, read pending_requests with get_conversation_output. The user answers these."
-            });
-        }
-        let text = format!("[Patterm notifications]\n{lines}");
-        match send_scoped_prompt(app, &process_id, &text, scopes, None).await {
+            voice
+        } else {
+            if items
+                .iter()
+                .any(|item| item.kind == NotificationKind::Permission)
+            {
+                lines.push_str(if bot.requests {
+                    "\n- To see what an agent waits on, read pending_requests with get_conversation_output. You may answer within your limits with agent_request_reply, or leave it for the user."
+                } else {
+                    "\n- To see what an agent waits on, read pending_requests with get_conversation_output. The user answers these."
+                });
+            }
+            let text = format!("[Patterm notifications]\n{lines}");
+            send_scoped_prompt(app, &process_id, &text, scopes, None).await
+        };
+        match outcome {
             Ok(Typed::Dropped) => {
                 tracing::info!(
                     bot = bot_id,
@@ -895,6 +973,73 @@ pub async fn notification_changed(app: &App, event: &NotificationsChanged) {
     }
 }
 
+/// Sends text to an active voice session instead of starting a turn on its
+/// thread. Returns `None` when no live voice session is active for `process_id`.
+async fn send_voice_text(app: &App, process_id: &str, text: &str) -> Option<AppResult<Typed>> {
+    let session_id = app.bots.active_voice(process_id)?;
+    let result = app
+        .harnesses
+        .command(
+            &session_id,
+            Command::RealtimeAppendText {
+                text: text.to_owned(),
+            },
+        )
+        .await;
+    Some(match result {
+        Ok(value) => match serde_json::from_value::<PromptOutcome>(value) {
+            Ok(PromptOutcome::Accepted { .. }) => Ok(Typed::Sent),
+            Ok(PromptOutcome::Uncertain { .. }) | Err(_) => Ok(Typed::Uncertain),
+            Ok(PromptOutcome::Busy { error, .. }) => Err(refused(error)),
+        },
+        Err(crate::hosts::HostError::Refused(message)) => Err(refused(message)),
+        Err(_) => Ok(Typed::Uncertain),
+    })
+}
+
+async fn allow_bot_scopes<S: AsRef<str>>(
+    app: &App,
+    bot_id: &str,
+    scopes: &[S],
+    routine_fallback: Option<&Fallback>,
+) -> AppResult<bool> {
+    let (allowed, fallback_live) = {
+        let mut conn = app.db.read().begin().await?;
+        check_bot_scopes_in(&mut conn, bot_id, scopes, routine_fallback.is_some()).await?
+    };
+    if !allowed
+        && fallback_live
+        && let Some(fallback) = routine_fallback
+    {
+        notify_fallback_run(app, fallback).await?;
+    }
+    Ok(allowed)
+}
+
+async fn check_bot_scopes_in<S: AsRef<str>>(
+    conn: &mut sqlx::SqliteConnection,
+    bot_id: &str,
+    scopes: &[S],
+    check_fallback: bool,
+) -> AppResult<(bool, bool)> {
+    let Some(bot) = super::settings::bot_in(conn, bot_id).await? else {
+        return Ok((false, false));
+    };
+    if bot.enabled && inbox::scopes_allowed_in(conn, &bot, scopes).await? {
+        return Ok((true, false));
+    }
+    let mut live = check_fallback;
+    if live {
+        for scope in scopes {
+            if !inbox::scope_is_live_in(conn, scope.as_ref()).await? {
+                live = false;
+                break;
+            }
+        }
+    }
+    Ok((false, live))
+}
+
 /// Sends a bot-bound prompt with its immutable scope, so a held one is
 /// rechecked after wake, memory or a compaction before native handoff.
 async fn send_scoped_prompt(
@@ -922,12 +1067,12 @@ async fn send_scoped_prompt(
 /// A timer's source scopes: every project it watched, all of which must stay
 /// inside the bot's current purview. No watched process means an
 /// owner-level reminder.
-async fn timer_scopes(
-    db: &Database,
+async fn timer_scopes_in(
+    conn: &mut sqlx::SqliteConnection,
     bot_id: &str,
     watched: &[String],
 ) -> AppResult<Vec<String>> {
-    let Some(bot) = super::settings::bot(db, bot_id).await? else {
+    let Some(bot) = super::settings::bot_in(conn, bot_id).await? else {
         return Ok(Vec::new());
     };
     if watched.is_empty() {
@@ -936,7 +1081,7 @@ async fn timer_scopes(
             patterm_protocol::bots::BotPurview::Projects { project_ids } => {
                 for project_id in project_ids {
                     let scope = format!("project:{project_id}");
-                    if inbox::scope_allowed(db, &bot, &scope).await? {
+                    if inbox::scope_allowed_in(conn, &bot, &scope).await? {
                         return Ok(vec![scope]);
                     }
                 }
@@ -951,10 +1096,10 @@ async fn timer_scopes(
         if process_id.contains(':') {
             continue;
         }
-        let Some(scope) = inbox::scope_for_process(db, process_id).await? else {
+        let Some(scope) = inbox::scope_for_process_in(conn, process_id).await? else {
             return Ok(Vec::new());
         };
-        if !inbox::scope_allowed(db, &bot, &scope).await? {
+        if !inbox::scope_allowed_in(conn, &bot, &scope).await? {
             return Ok(Vec::new());
         }
         if !scopes.contains(&scope) {

@@ -34,7 +34,7 @@ export class AssistantVoiceSession {
 
   constructor(
     // The bot the call is with, and its name for the call controls.
-    private readonly bot: { id: string; name: string },
+    private readonly bot: { id: string; name: string; processId?: string | undefined },
     private readonly onStatus: (status: VoiceStatus, detail?: string) => void,
     private readonly controls: { hangUp(): void; toggleMute(): void } = { hangUp() {}, toggleMute() {} }
   ) {
@@ -85,7 +85,12 @@ export class AssistantVoiceSession {
     peer.createDataChannel('oai-events');
     await peer.setLocalDescription(await peer.createOffer());
     const answer = (typedApi()
-      ? await botsApi.voiceStart(this.bot.id, peer.localDescription?.sdp ?? '', this.callId)
+      ? await window.patterm.socketCall!('patterm:voice:start', {
+          bot_id: this.bot.id,
+          call_id: this.callId,
+          sdp: peer.localDescription?.sdp ?? '',
+          ...(this.bot.processId ? { process_id: this.bot.processId } : {})
+        })
       : await window.patterm.call('bot_voice_start', { bot_id: this.bot.id, sdp: peer.localDescription?.sdp ?? '', call_id: this.callId })) as { sdp?: unknown };
     if (this.stopped) return this.hangUp();
     if (typeof answer?.sdp !== 'string') throw new Error(`${this.bot.name} did not answer the voice call`);
@@ -106,7 +111,8 @@ export class AssistantVoiceSession {
     // server binds the call to this browser's actual ClientId.
     const answer = await window.patterm.socketCall('patterm:voice:start', {
       bot_id: this.bot.id,
-      call_id: this.callId
+      call_id: this.callId,
+      ...(this.bot.processId ? { process_id: this.bot.processId } : {})
     }) as { sdp?: unknown };
     if (this.stopped) return this.hangUp();
     if (!answer || (typeof answer === 'object' && 'sdp' in answer && answer.sdp === undefined)) {

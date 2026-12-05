@@ -13,6 +13,7 @@ pub mod references;
 pub mod scratchpads;
 pub mod todos;
 
+use axum::http::StatusCode;
 use jiff::Timestamp;
 use serde::Serialize;
 use serde_json::Value;
@@ -201,9 +202,48 @@ fn check_revision(actual: i64, expected: i64) -> AppResult<()> {
     if actual == expected {
         Ok(())
     } else {
-        Err(refused(format!(
+        Err(conflict_revision(actual))
+    }
+}
+
+fn conflict_revision(actual: i64) -> AppError {
+    AppError::http(
+        StatusCode::CONFLICT,
+        format!(
             "Revision conflict: latest revision is {actual}; reload and preserve your draft before retrying"
-        )))
+        ),
+    )
+}
+
+/// Verifies an atomic `where id = ? and project_id = ? and revision = ?` mutation
+/// updated its target row, or surfaces whether the record disappeared or drifted.
+async fn check_revision_write(
+    tx: &mut SqliteConnection,
+    table: Table,
+    id: &str,
+    actor: &ContextActor,
+    rows_affected: u64,
+    expected: Option<i64>,
+) -> AppResult<()> {
+    if rows_affected > 0 {
+        return Ok(());
+    }
+    let query = match table {
+        Table::Todos => "select revision from todos where id = ? and project_id = ?",
+        Table::Scratchpads => "select revision from scratchpads where id = ? and project_id = ?",
+        Table::References => {
+            "select revision from external_references where id = ? and project_id = ?"
+        }
+        Table::Decisions | Table::Sessions => return Err(not_found(table)),
+    };
+    let actual: Option<i64> = sqlx::query_scalar(query)
+        .bind(id)
+        .bind(&actor.project_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    match (actual, expected) {
+        (Some(actual), Some(expected)) if actual != expected => Err(conflict_revision(actual)),
+        _ => Err(not_found(table)),
     }
 }
 

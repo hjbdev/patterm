@@ -307,8 +307,8 @@ pub const ROUTES: &[Route] = &[
         "/api/settings/auto-summaries/control",
         "auto_summary_control",
     ),
-    // BROWSER_TOOLS: bot voice, reached by `?host=`.
-    route("POST", "/api/bots/voice/start", "bot_voice_start"),
+    // BROWSER_TOOLS: bot voice stop, reached by `?host=`. Voice start goes
+    // over the signed-in socket (`patterm:voice:start`) with control checks.
     route("POST", "/api/bots/voice/stop", "bot_voice_stop"),
     // BROWSER_TOOLS: notification settings and the test notice, reached by
     // `?host=`. Phone push subscriptions stay on their own host.

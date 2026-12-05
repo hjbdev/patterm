@@ -7,8 +7,8 @@ use sqlx::SqliteConnection;
 use uuid::Uuid;
 
 use super::{
-    Attached, ContextActor, Deleted, Paging, Table, check_revision, not_found, require,
-    require_in, text_enum,
+    Attached, ContextActor, Deleted, Paging, Table, check_revision, check_revision_write,
+    not_found, require, require_in, text_enum,
 };
 use crate::database::Database;
 use crate::error::AppResult;
@@ -233,17 +233,49 @@ pub async fn update(
     };
     let title = changes.title.unwrap_or(row.title);
     let updated_at = now_iso();
-    sqlx::query(
-        "update scratchpads set title = ?, body = ?, status = ?,
-           revision = revision + 1, updated_at = ?
-         where id = ?",
+    let updated = match changes.revision {
+        Some(revision) => {
+            sqlx::query(
+                "update scratchpads set title = ?, body = ?, status = ?,
+                   revision = revision + 1, updated_at = ?
+                 where id = ? and project_id = ? and revision = ?",
+            )
+            .bind(&title)
+            .bind(&body)
+            .bind(&status)
+            .bind(&updated_at)
+            .bind(id)
+            .bind(&actor.project_id)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+        }
+        None => {
+            sqlx::query(
+                "update scratchpads set title = ?, body = ?, status = ?,
+                   revision = revision + 1, updated_at = ?
+                 where id = ? and project_id = ?",
+            )
+            .bind(&title)
+            .bind(&body)
+            .bind(&status)
+            .bind(&updated_at)
+            .bind(id)
+            .bind(&actor.project_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+        }
+    };
+    check_revision_write(
+        tx,
+        Table::Scratchpads,
+        id,
+        actor,
+        updated,
+        changes.revision,
     )
-    .bind(&title)
-    .bind(&body)
-    .bind(&status)
-    .bind(&updated_at)
-    .bind(id)
-    .execute(&mut *tx)
     .await?;
     let event = if append {
         "scratchpad.appended"
@@ -264,10 +296,15 @@ pub async fn delete(
     revision: i64,
 ) -> AppResult<Deleted> {
     check_revision(row_in(tx, actor, id).await?.revision, revision)?;
-    sqlx::query("delete from scratchpads where id = ?")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    let deleted =
+        sqlx::query("delete from scratchpads where id = ? and project_id = ? and revision = ?")
+            .bind(id)
+            .bind(&actor.project_id)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+    check_revision_write(tx, Table::Scratchpads, id, actor, deleted, Some(revision)).await?;
     actor
         .event_in(tx, "scratchpad.deleted", json!({ "scratchpad_id": id }))
         .await?;

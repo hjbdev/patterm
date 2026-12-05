@@ -42,6 +42,9 @@ const ID_KEYS: &[&str] = &[
     "replaced_process_id",
     // A paired host's bot, and write-only session secrets.
     "bot_id",
+    "botId",
+    "owner_bot_id",
+    "ownerBotId",
     "secret_id",
 ];
 const PROJECT_KEYS: &[&str] = &["project_id", "projectId"];
@@ -448,5 +451,25 @@ mod tests {
         assert!(routes_onward(&json!({
             "conversation_id": "other:conversation_1"
         })));
+    }
+
+    #[test]
+    fn camel_case_bot_ids_qualify_and_unqualify() {
+        let view = view();
+        let qualified = view.qualify(json!({
+            "projectSessions": [{
+                "id": "session_1",
+                "botId": "assistant",
+                "ownerBotId": "planner"
+            }]
+        }));
+        assert_eq!(qualified["projectSessions"][0]["botId"], "workstation:assistant");
+        assert_eq!(
+            qualified["projectSessions"][0]["ownerBotId"],
+            "workstation:planner"
+        );
+        let round_tripped = view.unqualify(qualified);
+        assert_eq!(round_tripped["projectSessions"][0]["botId"], "assistant");
+        assert_eq!(round_tripped["projectSessions"][0]["ownerBotId"], "planner");
     }
 }

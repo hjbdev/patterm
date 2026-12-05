@@ -9,7 +9,10 @@ use serde_json::json;
 use sqlx::SqliteConnection;
 use uuid::Uuid;
 
-use super::{ContextActor, Paging, Table, check_revision, not_found, require, require_in};
+use super::{
+    ContextActor, Paging, Table, check_revision, check_revision_write, not_found, require,
+    require_in,
+};
 use crate::database::Database;
 use crate::error::AppResult;
 use crate::mcp::refused;
@@ -243,10 +246,10 @@ pub async fn update(
             ));
         }
     }
-    sqlx::query(
+    let updated = sqlx::query(
         "update external_references set url = ?, resource_type = ?, title = ?, identifier = ?,
            external_id = ?, revision = revision + 1, updated_at = ?
-         where id = ?",
+         where id = ? and project_id = ? and revision = ?",
     )
     .bind(&url)
     .bind(changes.resource_type.unwrap_or(current.resource_type))
@@ -255,7 +258,19 @@ pub async fn update(
     .bind(changes.external_id.or(current.external_id))
     .bind(now_iso())
     .bind(id)
+    .bind(&actor.project_id)
+    .bind(changes.revision)
     .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    check_revision_write(
+        tx,
+        Table::References,
+        id,
+        actor,
+        updated,
+        Some(changes.revision),
+    )
     .await?;
     actor
         .event_in(tx, "reference.updated", json!({ "reference_id": id }))

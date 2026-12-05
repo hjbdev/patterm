@@ -193,20 +193,25 @@ impl Bots {
             && session.and_then(|session| session.harness.as_deref()) == Some("codex")
     }
 
-    /// Answers one WebRTC offer on the bot's running Codex thread.
-    pub async fn start_voice(
-        &self,
-        app: &App,
-        bot_id: &str,
-        transport: RealtimeTransport,
-        call_id: String,
-    ) -> AppResult<Value> {
-        self.start_voice_within(app, bot_id, transport, call_id, None)
-            .await
+    pub fn active_voice(&self, process_id: &str) -> Option<String> {
+        let state = self
+            .voice
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .active
+            .as_ref()
+            .filter(|call| call.process_id == process_id)
+            .map(|call| call.session_id.clone())
     }
 
-    /// A shell start from its signed-in socket: the browser's own `Caller`
-    /// client must be the bot's current controller.
+    pub fn active_voice_session(&self, process_id: &str, session_id: &str) -> bool {
+        self.active_voice(process_id).as_deref() == Some(session_id)
+    }
+
+    /// Starts a voice call from a signed-in browser's socket: that client
+    /// must be the bot's current controller.
     pub async fn start_voice_for_client(
         &self,
         app: &App,
@@ -214,18 +219,6 @@ impl Bots {
         transport: RealtimeTransport,
         call_id: String,
         client: crate::socket::ClientId,
-    ) -> AppResult<Value> {
-        self.start_voice_within(app, bot_id, transport, call_id, Some(client))
-            .await
-    }
-
-    async fn start_voice_within(
-        &self,
-        app: &App,
-        bot_id: &str,
-        transport: RealtimeTransport,
-        call_id: String,
-        bound_client: Option<crate::socket::ClientId>,
     ) -> AppResult<Value> {
         self.voice_ready().await;
         let bot = settings::bot(&app.db, bot_id)
@@ -252,12 +245,6 @@ impl Bots {
                 bot.name
             )));
         }
-        let client = match bound_client {
-            Some(client) => client,
-            None => app.sockets.controller(&session.process_id).ok_or_else(|| {
-                refused("Open this bot in the browser making the call before starting voice")
-            })?,
-        };
         require_voice_controller(&app.sockets, client, &session.process_id)?;
         // The user has one microphone: a newer call ends the old one first,
         // and a call that is still ending must settle its native close and

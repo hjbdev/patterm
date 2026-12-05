@@ -8236,9 +8236,9 @@ async fn bots_round_trip() {
     app.post("/api/bots/voice/start")
         .header("host", HOST)
         .header("origin", ORIGIN)
-        .json(json!({"bot_id": "assistant", "transport": "websocket"}))
+        .json(json!({}))
         .await
-        .assert_status(422);
+        .assert_status(404);
 
     let initial_revision = overview["revision"].clone();
     let initial_bots = overview["bots"].clone();
@@ -8317,6 +8317,92 @@ async fn bots_round_trip() {
             "voice": { "available": false, "active": false },
             "focus": { "enabled": false, "since": null, "pending": 0, "allowed": false },
         }));
+}
+
+#[tokio::test]
+async fn voice_start_over_socket_requires_the_controlling_client() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let server = server_with(port, None, None).await;
+    let app = &server.app;
+    app.0.bots.ready(&app.0);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    run_sql(
+        &app.db,
+        "insert or replace into settings (key, value, updated_at) values
+           ('bots.v1', json('{\"userName\":null,\"bots\":[{\"id\":\"assistant\",\"name\":\"Assistant\",\"enabled\":true,\"harness\":\"codex\",\"voice\":{\"enabled\":true},\"focus\":false,\"digests\":false,\"requests\":false,\"purview\":{\"kind\":\"all\"}}]}'), '2026-12-01T00:00:00.000Z');
+         insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_assistant', 'Assistant', '/tmp/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
+         insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+           ('process_assistant', 'project_assistant', 'agent', 'Assistant', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at) values
+           ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z');",
+    )
+    .await
+    .expect("seed voice session");
+    let router = app.clone().into_router();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+
+    let mut controller = Client::connect(port, Some(&origin))
+        .await
+        .expect("controller");
+    let mut onlooker = Client::connect(port, Some(&origin))
+        .await
+        .expect("onlooker");
+    assert_eq!(
+        controller
+            .call(
+                "patterm:agent:subscribe",
+                json!({ "process_id": "process_assistant", "subscribed": true }),
+            )
+            .await["result"]["controlling"],
+        true
+    );
+    assert_eq!(
+        onlooker
+            .call(
+                "patterm:agent:subscribe",
+                json!({ "process_id": "process_assistant", "subscribed": true }),
+            )
+            .await["result"]["controlling"],
+        false
+    );
+
+    let reply = onlooker
+        .call(
+            "patterm:voice:start",
+            json!({ "bot_id": "assistant", "call_id": "call_1", "sdp": "v=0" }),
+        )
+        .await;
+    assert_eq!(
+        reply["error"],
+        "This browser does not control the bot making the call"
+    );
+
+    let missing_call = controller
+        .call(
+            "patterm:voice:start",
+            json!({ "bot_id": "assistant", "call_id": "" }),
+        )
+        .await;
+    assert_eq!(missing_call["error"], "A voice call ID is required");
+
+    let empty_sdp = controller
+        .call(
+            "patterm:voice:start",
+            json!({ "bot_id": "assistant", "call_id": "call_1", "sdp": "   " }),
+        )
+        .await;
+    assert_eq!(empty_sdp["error"], "A WebRTC offer is required");
 }
 
 /// Direct assistant holds are internal: the caller/process/project tuple is

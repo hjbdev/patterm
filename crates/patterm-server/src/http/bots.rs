@@ -18,15 +18,6 @@ use crate::error::AppResult;
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct VoiceStart {
-    bot_id: String,
-    sdp: String,
-    #[serde(default)]
-    call_id: Option<String>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
 struct VoiceStop {
     call_id: String,
 }
@@ -40,7 +31,6 @@ pub fn routes() -> Router<App> {
         .route("/api/bots/{bot}/focus", put(set_focus))
         .route("/api/bots/{bot}/discord", get(discord_status))
         .route("/api/bots/{bot}/discord/token", put(discord_token))
-        .route("/api/bots/voice/start", post(voice_start))
         .route("/api/bots/voice/stop", post(voice_stop))
 }
 
@@ -136,23 +126,6 @@ async fn discord_token(
     Ok(Json(
         app.discord
             .set_token(&app, &bot_id, input.token.as_deref())
-            .await?,
-    ))
-}
-
-async fn voice_start(
-    State(app): State<App>,
-    ApiJson(input): ApiJson<VoiceStart>,
-) -> AppResult<Json<Value>> {
-    app.bots.ensure(&app, &input.bot_id, false).await?;
-    let call_id = input
-        .call_id
-        .filter(|call_id| !call_id.is_empty())
-        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let transport = patterm_protocol::harness_host::RealtimeTransport::Webrtc { sdp: input.sdp };
-    Ok(Json(
-        app.bots
-            .start_voice(&app, &input.bot_id, transport, call_id)
             .await?,
     ))
 }
