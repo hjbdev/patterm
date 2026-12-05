@@ -282,6 +282,30 @@ test('a live window past every shown row starts again from its own cursor', asyn
   harness.scope.stop();
 });
 
+test('an expired archive cursor resets to a fresh snapshot without retrying', async () => {
+  const harness = createHarness({ processId: 'expired-archive' });
+  await mountSettled(harness, {
+    ...emptyConversation(), provider: 'claude', history_truncated: true,
+    history_cursor: { next: 'archive:old' },
+    messages: { data: [{ id: 'live', role: 'assistant', kind: 'text', text: 'live' }] }
+  });
+  void harness.pane.loadOlder();
+  await flush();
+  pending(harness, 'integrated_history').at(-1).reject(new Error('get_conversation_output: cursor expired; read again without before'));
+  await flush();
+  assert.equal(harness.pane.historyError.value, '');
+  assert.equal(harness.pane.historyCursor.value, null);
+  assert.equal(pending(harness, 'integrated_history').length, 0, 'the expired cursor is not retried');
+  await resolveGets(harness, {
+    ...emptyConversation(), provider: 'claude', history_truncated: true,
+    history_cursor: { next: 'archive:fresh' },
+    messages: { data: [{ id: 'live', role: 'assistant', kind: 'text', text: 'live' }] }
+  });
+  assert.equal(harness.pane.historyCursor.value, 'archive:fresh');
+  assert.equal(pending(harness, 'integrated_history').length, 0, 'a fresh cursor does not auto-load in the same refresh');
+  harness.scope.stop();
+});
+
 test('a resumed conversation loads its imported turns without a scroll', async () => {
   const harness = createHarness({ processId: 'resumed' });
   await mountSettled(harness, { ...emptyConversation(), provider: 'claude', history_truncated: true, history_cursor: { next: 'archive:page' } });

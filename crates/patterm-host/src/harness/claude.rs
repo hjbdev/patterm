@@ -336,6 +336,7 @@ impl Live for Claude {
             Ok(OlderPage {
                 messages: Vec::new(),
                 cursor: None,
+                archived_messages: Vec::new(),
             })
         })
     }

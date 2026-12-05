@@ -5596,6 +5596,91 @@ async fn ended_agent_output_reads_scoped_history() {
         .sum();
     assert!(bytes <= 40, "{bytes} bytes in a 40-byte page");
 
+    // A hibernated agent has no usable host window. Its imported archive is
+    // read through the same scoped output path, without waking it.
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "update processes set status = 'running', exited_at = null,
+                   updated_at = '2026-12-01T05:00:00.000Z' where id = 'process_11';
+                 update sessions set exited_at = null,
+                   runtime_state = json_set(coalesce(runtime_state, '{}'),
+                     '$.hibernatedAt', '2026-12-02T00:00:00.000Z')
+                 where id = 'session_child'",
+            )
+            .await
+        })
+        .await
+        .expect("hibernated child");
+    let hibernated = call_conversation_output(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_11", "limit": 2 }),
+    )
+    .await;
+    assert_eq!(hibernated["sources"], json!(["archive"]));
+    assert_eq!(hibernated["conversation_id"], json!(null));
+    let hibernated_messages = hibernated["messages"].as_array().expect("messages");
+    assert_eq!(hibernated_messages.len(), 2);
+    assert_eq!(
+        hibernated_messages[0]["text"],
+        json!("Also log each retry with the invoice number")
+    );
+    assert_eq!(
+        hibernated_messages[1]["text"],
+        json!("Done: every retry now logs the invoice number and the attempt.")
+    );
+    let hibernated_cursor = hibernated["next_before"]
+        .as_str()
+        .expect("next_before")
+        .to_owned();
+    let older = call_conversation_output(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_11", "limit": 2, "before": hibernated_cursor }),
+    )
+    .await;
+    let older_messages = older["messages"].as_array().expect("messages");
+    assert_eq!(older_messages.len(), 2, "{older}");
+    assert_eq!(
+        older_messages[0]["text"],
+        json!("Refactor the billing service so invoice retries back off")
+    );
+    assert_eq!(older["sources"], json!(["archive"]));
+
+    // A native cursor from before hibernation cannot resume the archive.
+    let native_cursor =
+        BASE64URL.encode(r#"{"k":"live","b":"native-cursor","id":null}"#.as_bytes());
+    let expired = call_conversation_output_result(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_11", "limit": 2, "before": native_cursor }),
+    )
+    .await
+    .expect_err("a native cursor expired when the agent hibernated");
+    assert!(
+        expired.contains("cursor expired; read again without before"),
+        "{expired}"
+    );
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z',
+                   updated_at = '2026-12-01T05:00:00.000Z' where id = 'process_11';
+                 update sessions set exited_at = '2026-12-01T05:00:00.000Z',
+                   runtime_state = json_remove(runtime_state, '$.hibernatedAt')
+                 where id = 'session_child'",
+            )
+            .await
+        })
+        .await
+        .expect("restore ended child");
+
     // A matching cwd is not a session identity, so this ended agent has no
     // history even though its cwd is the alpha project's.
     server
@@ -5671,6 +5756,47 @@ async fn ended_agent_output_reads_scoped_history() {
     assert_eq!(wrong["messages"], json!([]));
     assert_eq!(wrong["sources"], json!([]));
     assert_eq!(wrong["stale"], json!(true));
+
+    // The archive fallback keeps the same owner scope: a hibernated session
+    // whose native ID belongs to another project reads no archive.
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "update processes set status = 'running', exited_at = null where id = 'process_15';
+                 update sessions set exited_at = null,
+                   runtime_state = json_set(coalesce(runtime_state, '{}'),
+                     '$.hibernatedAt', '2026-12-02T00:00:00.000Z')
+                 where id = 'session_15'",
+            )
+            .await
+        })
+        .await
+        .expect("hibernated wrong-project process");
+    let wrong_hibernated = call_conversation_output(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_15", "limit": 5 }),
+    )
+    .await;
+    assert_eq!(wrong_hibernated["conversation_id"], json!(null));
+    assert_eq!(wrong_hibernated["messages"], json!([]));
+    assert_eq!(wrong_hibernated["sources"], json!([]));
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z'
+                   where id = 'process_15';
+                 update sessions set exited_at = '2026-12-01T05:00:00.000Z',
+                   runtime_state = json_remove(runtime_state, '$.hibernatedAt')
+                 where id = 'session_15'",
+            )
+            .await
+        })
+        .await
+        .expect("restore wrong-project process");
 
     // A relink between the first page and an older page must fail closed, not
     // read the other project's prose through the pinned conversation ID. Fill
@@ -5764,6 +5890,109 @@ async fn ended_agent_output_reads_scoped_history() {
             .is_some_and(|error| error.contains("cursor expired")),
         "{relinked:?}"
     );
+
+    // A batch-boundary archive cursor is anchored to its archive row. The
+    // same archive continues; another project's transcript expires it.
+    {
+        use laravel::db::sqlx::Connection as _;
+        let mut history_db = laravel::db::sqlx::SqliteConnection::connect(&format!(
+            "sqlite://{}",
+            data_dir.join("history.db").display()
+        ))
+        .await
+        .expect("history.db");
+        laravel::db::sqlx::query(
+            "update conversations set project_id = 'project_alpha' where id = ?",
+        )
+        .bind(&conversation_id)
+        .execute(&mut history_db)
+        .await
+        .expect("restore the alpha conversation");
+        history_db.close().await.expect("close history.db");
+    }
+    server
+        .app
+        .scope(async || {
+            run_sql(&format!(
+                "insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, exited_at, created_at, updated_at)
+                   values ('process_16', 'project_alpha', null, 'agent', 'Exact native', 'exited', '{root}/alpha',
+                     '2026-12-01T05:00:00.000Z', '2026-12-01T01:00:00.000Z', '2026-12-01T05:00:00.000Z');
+                 insert into sessions (id, project_id, process_id, harness, session_role, resume_id, started_at, cwd, exited_at, display_name)
+                   values ('session_16', 'project_alpha', 'process_16', 'claude', 'orchestrator',
+                     'aaaaaaaa-0000-4000-8000-000000000001', '2026-12-01T01:00:00.000Z',
+                     '{root}/alpha', '2026-12-01T05:00:00.000Z', 'Exact native')"
+            ))
+            .await
+        })
+        .await
+        .expect("second exact process");
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "update processes set status = 'running', exited_at = null
+                   where id in ('process_11', 'process_15', 'process_16');
+                 update sessions set exited_at = null,
+                   runtime_state = json_set(coalesce(runtime_state, '{}'),
+                     '$.hibernatedAt', '2026-12-02T00:00:00.000Z')
+                 where id in ('session_child', 'session_15', 'session_16')",
+            )
+            .await
+        })
+        .await
+        .expect("hibernated boundary processes");
+    let boundary_page = call_conversation_output(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_11", "limit": 80, "include": ["tools"] }),
+    )
+    .await;
+    assert_eq!(boundary_page["sources"], json!(["archive"]));
+    let boundary = boundary_page["next_before"]
+        .as_str()
+        .expect("a batch-boundary cursor")
+        .to_owned();
+    let continued = call_conversation_output(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_16", "limit": 5, "before": boundary }),
+    )
+    .await;
+    assert_eq!(continued["sources"], json!(["archive"]));
+    assert!(
+        !continued["messages"]
+            .as_array()
+            .expect("messages")
+            .is_empty()
+    );
+    let wrong_boundary = call_conversation_output_result(
+        &server,
+        &tools,
+        &caller,
+        json!({ "process_id": "process_15", "limit": 5, "before": boundary }),
+    )
+    .await
+    .expect_err("a cursor for another archive expires");
+    assert!(
+        wrong_boundary.contains("cursor expired; read again without before"),
+        "{wrong_boundary}"
+    );
+    server
+        .app
+        .scope(async || {
+            run_sql(
+                "update processes set status = 'exited', exited_at = '2026-12-01T05:00:00.000Z'
+                   where id in ('process_11', 'process_15', 'process_16');
+                 update sessions set exited_at = '2026-12-01T05:00:00.000Z',
+                   runtime_state = json_remove(runtime_state, '$.hibernatedAt')
+                 where id in ('session_child', 'session_15', 'session_16')",
+            )
+            .await
+        })
+        .await
+        .expect("restore boundary processes");
 
     running.stop().await;
 }

@@ -103,7 +103,11 @@ export type NoticeLevel = "info" | "warning" | "error";
 /**
  * A page of rows before a cursor.
  */
-export type OlderPage = { messages: Array<Message>, cursor?: string, };
+export type OlderPage = { messages: Array<Message>, cursor?: string,
+/**
+ * Imported rows before the live window, in the renderer's history shape.
+ */
+archived_messages?: Array<Record<string, unknown>>, };
 
 /**
  * A request to use a tool.
@@ -172,7 +176,12 @@ historyCursor?: string, permissions: Array<Permission>, questions: Array<Questio
  * reported them, so a subscriber that missed those events still hears
  * of them. Codex reports these.
  */
-mcpFailures?: Array<McpFailure>, };
+mcpFailures?: Array<McpFailure>,
+/**
+ * The runtime cannot read its own older history; an imported archive
+ * may carry those turns instead. Absent from older hosts.
+ */
+history_unavailable?: boolean, };
 
 /**
  * Work beside or after a turn: background shells, workflows, monitors and

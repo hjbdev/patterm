@@ -38,6 +38,7 @@ use patterm_protocol::socket::ServerEvent;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+use crate::conversations::archive;
 use crate::database::{APP, APP_READ};
 use crate::events::{ActivityChanged, DataChanged, PendingChanged};
 use crate::harness::{Harnesses, Update};
@@ -45,7 +46,6 @@ use crate::hosts::{Frame, HostError};
 use crate::mcp::permissions::Approvals;
 use crate::socket::Sockets;
 use crate::time::now_iso;
-
 /// One live session the server follows.
 #[derive(Debug, Clone)]
 struct Followed {
@@ -669,12 +669,86 @@ impl Agents {
             .map_err(host_error)
     }
 
+    /// The conversation as its host holds it now, with an imported archive
+    /// when the runtime cannot read back its own older turns.
+    pub async fn conversation_snapshot(&self, process_id: &str) -> laravel::Result<Subscribed> {
+        let mut subscribed = self.snapshot(process_id).await?;
+        if !self.is_hibernated(process_id) {
+            self.add_archive_fallback(process_id, &mut subscribed.snapshot)
+                .await?;
+        }
+        Ok(subscribed)
+    }
+
+    /// Claude always reaches its imported archive; Codex only when its own
+    /// projection says its history is unavailable. The cursor starts at the
+    /// earliest live row, or the session start when the host has no times.
+    async fn add_archive_fallback(
+        &self,
+        process_id: &str,
+        snapshot: &mut Snapshot,
+    ) -> laravel::Result<()> {
+        let Some(session_id) = self.session_of(process_id) else {
+            return Ok(());
+        };
+        let Some(harness) = self.harness_of(process_id) else {
+            return Ok(());
+        };
+        match archive::Fallback::of(&harness) {
+            archive::Fallback::Never => return Ok(()),
+            archive::Fallback::WhenUnavailable if snapshot.history_unavailable != Some(true) => {
+                return Ok(());
+            }
+            _ => {}
+        }
+        let row: Option<(String, Option<String>, String)> = db::connection(APP_READ)?
+            .query("select project_id, resume_id, started_at from sessions where id = ?")
+            .bind(&session_id)
+            .select_one_as::<(String, Option<String>, String)>()
+            .await?;
+        let Some((project_id, Some(resume_id), started_at)) = row else {
+            return Ok(());
+        };
+        let history = laravel::resolve::<crate::history::HistoryService>()
+            .await
+            .ok()
+            .and_then(|service| service.get().ok())
+            .map(|running| running.history.clone());
+        let Some(history) = history else {
+            return Ok(());
+        };
+        let before = archive::boundary(snapshot, &started_at);
+        let count = archive::count(&history, &harness, &resume_id, &project_id, &before).await?;
+        if count == 0 {
+            return Ok(());
+        }
+        let page = archive::read(
+            &history,
+            &harness,
+            &resume_id,
+            &project_id,
+            &before,
+            count,
+            None,
+        )
+        .await?;
+        let Some(opened) = page.opened else {
+            return Ok(());
+        };
+        snapshot.history_cursor = Some(opened);
+        snapshot.history_unavailable = Some(false);
+        Ok(())
+    }
+
     pub async fn older(
         &self,
         process_id: &str,
         cursor: &str,
     ) -> laravel::Result<patterm_protocol::conversation::OlderPage> {
         let session_id = self.live(process_id)?;
+        if cursor.starts_with(archive::PREFIX) {
+            return self.archive_older(process_id, &session_id, cursor).await;
+        }
         if let Some(page) = self.hibernated_older(process_id) {
             return Ok(page);
         }
@@ -683,6 +757,54 @@ impl Agents {
             .older(&session_id, cursor)
             .await
             .map_err(host_error)
+    }
+
+    async fn archive_older(
+        &self,
+        process_id: &str,
+        session_id: &str,
+        cursor: &str,
+    ) -> laravel::Result<patterm_protocol::conversation::OlderPage> {
+        let empty = || patterm_protocol::conversation::OlderPage {
+            messages: Vec::new(),
+            cursor: None,
+            archived_messages: Vec::new(),
+        };
+        let Some(harness) = self.harness_of(process_id) else {
+            return Ok(empty());
+        };
+        let row: Option<(String, Option<String>)> = db::connection(APP_READ)?
+            .query("select project_id, resume_id from sessions where id = ?")
+            .bind(session_id)
+            .select_one_as::<(String, Option<String>)>()
+            .await?;
+        let Some((project_id, Some(resume_id))) = row else {
+            return Ok(empty());
+        };
+        let history = laravel::resolve::<crate::history::HistoryService>()
+            .await
+            .ok()
+            .and_then(|service| service.get().ok())
+            .map(|running| running.history.clone());
+        let Some(history) = history else {
+            return Ok(empty());
+        };
+        let position = archive::decode(cursor)?;
+        let page = archive::read(
+            &history,
+            &harness,
+            &resume_id,
+            &project_id,
+            &position.before,
+            position.end,
+            Some(&position.anchor),
+        )
+        .await?;
+        Ok(patterm_protocol::conversation::OlderPage {
+            messages: Vec::new(),
+            cursor: page.older,
+            archived_messages: archive::values(&page.messages)?,
+        })
     }
 
     /// One driver call on a live agent. A hibernated agent wakes for it,

@@ -1527,6 +1527,7 @@ mod focus_tests {
             controls: Default::default(),
             last_turn_boundary_at: None,
             mcp_failures: Vec::new(),
+            history_unavailable: None,
         }
     }
 

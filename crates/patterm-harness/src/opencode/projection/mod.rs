@@ -211,6 +211,7 @@ impl OpenCodeProjection {
             controls: self.controls.clone(),
             last_turn_boundary_at: self.last_turn_boundary_at.clone(),
             mcp_failures: Vec::new(),
+            history_unavailable: None,
         }
     }
 
@@ -224,6 +225,7 @@ impl OpenCodeProjection {
         Ok(OlderPage {
             messages: rows::project(&self.stored(page.rows)),
             cursor: page.cursor,
+            archived_messages: Vec::new(),
         })
     }
 

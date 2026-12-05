@@ -330,6 +330,7 @@ impl CodexProjection {
                     error: error.clone(),
                 })
                 .collect(),
+            history_unavailable: self.history_unavailable.then_some(true),
         }
     }
 
@@ -345,6 +346,7 @@ impl CodexProjection {
                 .filter_map(|entry| self.entry(entry))
                 .collect(),
             cursor: page.cursor,
+            archived_messages: Vec::new(),
         })
     }
 

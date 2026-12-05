@@ -1,6 +1,7 @@
 //! Agents' conversations as text for other agents: rows, pages and the
 //! terminal-style text that output reads and searches use.
 
+pub mod archive;
 pub mod output;
 pub mod text;
 
