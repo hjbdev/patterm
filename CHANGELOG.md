@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Settings › Telemetry and the About update prompt on Rust-served pages now show Laravel's field-level validation errors next to the field, instead of one generic failure; JSON bodies keep the same typed limits and MCP callers keep their action-level checks.
 - Settings › About's update approval now carries the exact signed package digest as well as the version. The Rust server downloads that package, verifies it against the signed manifest and approved digest, stages the exact bytes privately, and only then runs the release installer; a reissued package with another digest needs a fresh review.
 - On desktop, the far-left project dock is now a rail of three modes that the sidebar follows. **Threads** lists every shown project's agents (formerly All agents) and badges how many need you. **Bots** lists the bots with their latest line. **Projects** shows the project you're in: its name opens a searchable project switcher, then its pages (Worktrees, History, Todos, Scratchpads, Media) and its threads. Projects without logos are now named in the switcher rather than shown as bare letter icons. The chosen mode is remembered on each device.
 - Background processes (such as dev servers) no longer mark an idle agent or process as working in the sidebar, status icons, or project overview.

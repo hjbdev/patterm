@@ -94,6 +94,11 @@ and stop in reverse.
   `database::APP_READ`, read-only readers with `query_only`. Reads use the
   readers; anything that writes uses the writer. Laravel's own read/write
   split is not used: it shares one `max_connections` between both.
+- Prefer `db::query!` for static SQL: `{name}` placeholders become binds and
+  the statement stays clear. Pass the connection explicitly
+  (`db::connection(APP)` or `APP_READ`) or a `&mut` transaction, so the
+  writer/reader choice stays visible at the call. A dynamic `in (…)` list
+  still uses the builder, with every value bound.
 - **Decide where you write.** TS ran its read-decide-write sequences
   synchronously on one connection, so they couldn't interleave; here they can.
   A read that decides a write (a quota, a hold or snooze flag, a deadline, a
@@ -186,10 +191,18 @@ as a `blob` column.
 - Request bodies are `ApiJson<T>`: JSON only (415 otherwise), at most 1 MiB
   (413), and a body that doesn't fit `T` is a 422 whose message names the
   problem.
-- Validation happens while deserialising, in `patterm-protocol`: a type that
-  can only hold valid values (`Bounded<MIN, MAX>`, `FontFamily`) has its own
-  `Deserialize`. Missing fields take defaults with `#[serde(default)]`;
-  unknown fields are ignored. Numbers must be JSON numbers.
+- Validation happens at the boundary that owns it. A type that can only hold
+  valid values (`Bounded<MIN, MAX>`, `FontFamily`) has its own `Deserialize`
+  in `patterm-protocol`. Missing fields take defaults with
+  `#[serde(default)]`; unknown fields are ignored. Numbers must be JSON
+  numbers.
+- Browser-only form input can be a local `#[derive(Deserialize, Validate)]`
+  struct read by `ApiJson`, so JSON-only, the 1 MiB body limit and Serde
+  shape checks still apply; `input.validate().await?` then applies Laravel's
+  typed field rules (`regex`, `one_of`, `accepted`, `required`) before the
+  handler turns it into the wire type. Keep `Validate` off shared protocol
+  types: MCP callers validate the action's inputs, so the browser and MCP
+  paths can't drift.
 - A stored value that no longer reads gives the type's defaults and a
   warning in the log, never an error.
 
