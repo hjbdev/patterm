@@ -476,6 +476,10 @@ async fn serve() -> anyhow::Result<u8> {
         .await
         .map_err(failed("telemetry could not start"))?;
     let tools = application.resolve::<mcp::Tools>().await;
+    application
+        .scope(async || tools.refresh_availability().await)
+        .await
+        .map_err(failed("tool availability could not be read"))?;
     let mcp_path = config.mcp_socket();
     let mcp_socket = application
         .scope(async || Ok::<_, laravel::Error>(McpSocket::start(&mcp_path, Tools::clone(&tools))))

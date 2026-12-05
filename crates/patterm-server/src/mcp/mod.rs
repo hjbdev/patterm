@@ -5,6 +5,7 @@
 //! caller may use and runs its calls; harnesses without their own code mode
 //! reach the rest through `help` and `execute`.
 
+pub mod availability;
 pub mod callers;
 pub mod code_mode;
 pub mod external;
@@ -18,6 +19,7 @@ pub mod tools;
 
 use std::sync::Arc;
 
+pub use availability::Availability;
 pub use callers::Caller;
 pub use registry::{Effect, Registry, Tools, refused};
 pub use socket::McpSocket;

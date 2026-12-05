@@ -7,8 +7,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::mcp::callers::Caller;
-use crate::mcp::{Call, Registry};
+use crate::mcp::{Availability, Call, Caller, Registry};
 use crate::usage::{Usage, time::now_ms};
 
 pub fn register(registry: &mut Registry) {
@@ -29,7 +28,7 @@ pub fn register(registry: &mut Registry) {
         .handle(summary);
 }
 
-fn unavailable(caller: Option<&Caller>) -> Option<String> {
+fn unavailable(caller: Option<&Caller>, _availability: &Availability) -> Option<String> {
     caller.filter(|caller| caller.has_workspace_scope()).map_or_else(
         || {
             Some(

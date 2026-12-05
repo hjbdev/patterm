@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use crate::agents::requests::{DirectReply, ParentReply, ParentRequests};
 use crate::database::APP_READ;
-use crate::mcp::{Call, Caller, Registry, refused};
+use crate::mcp::{Availability, Call, Caller, Registry, refused};
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
 pub fn register(registry: &mut Registry) {
@@ -43,7 +43,7 @@ pub fn register(registry: &mut Registry) {
             "Requests still with an agent's parent are answered with parent_request_reply by that parent.",
         ])
         .changes(&[])
-        .unavailable(|caller: Option<&Caller>| {
+        .unavailable(|caller: Option<&Caller>, _availability: &Availability| {
             let role = caller.map(|caller| caller.session_role.as_str());
             if matches!(role, Some("bot" | "assistant")) {
                 None

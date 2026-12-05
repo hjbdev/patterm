@@ -42,6 +42,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `discord_reply` is listed only when Discord is on for the calling bot, and for an identity-free catalogue only while some bot has it on; the handler still checks the live setting before sending.
 - Stopping a paired Integrated agent no longer waits behind a prompt still awaiting its native acknowledgement, and leaving that agent's tab while the host is offline no longer restores a hidden subscription or control when the host returns. A remaining local observer is never given control the owning host did not grant.
 - Launching an agent into a linked paired project from the Rust browser names that host explicitly on the typed launch route, so the agent starts there and opens in the initiating project's merged agent tab. Desktop and TypeScript launches keep their existing path.
 - A conversation whose archive cursor expired after a history reimport now reloads one fresh snapshot and does not retry the dead cursor; the pane resumes paging from the new snapshot.

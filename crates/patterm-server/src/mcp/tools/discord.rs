@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::bots::{discord, settings};
-use crate::mcp::{Call, Caller, Registry, refused};
+use crate::mcp::{Availability, Call, Caller, Registry, refused};
 
 pub fn register(registry: &mut Registry) {
     registry
@@ -28,14 +28,22 @@ pub fn register(registry: &mut Registry) {
         .handle(reply);
 }
 
-fn unavailable(caller: Option<&Caller>) -> Option<String> {
-    let listed = caller.is_none_or(|caller| {
-        caller.is_bot()
-            || caller.is_assistant()
-            // OpenCode's shared bridge lists without an identity; its calls
-            // resolve the real session and are checked again.
-            || caller.session_id.is_empty() && caller.harness.as_deref() == Some("opencode")
-    });
+fn unavailable(caller: Option<&Caller>, availability: &Availability) -> Option<String> {
+    let listed = match caller {
+        // An identity-free catalogue, such as OpenCode's shared bridge before
+        // a call resolves the real session, lists it if any bot has Discord on.
+        None => !availability.discord_bots.is_empty(),
+        Some(caller) if caller.session_id.is_empty() => !availability.discord_bots.is_empty(),
+        Some(caller) if caller.is_assistant() => {
+            let bot_id = caller.bot_id.as_deref().unwrap_or(ASSISTANT_BOT_ID);
+            availability.discord_bots.contains(bot_id)
+        }
+        Some(caller) if caller.is_bot() => caller
+            .bot_id
+            .as_deref()
+            .is_some_and(|bot_id| availability.discord_bots.contains(bot_id)),
+        Some(_) => false,
+    };
     (!listed).then(|| "Only bots with Discord turned on can call discord_reply".to_owned())
 }
 

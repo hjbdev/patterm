@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 
 use crate::browser::preview;
 use crate::figures::{self, MAX_HTML_CHARS, TEMPLATE_NAME, TEMPLATE_NAME_MESSAGE, page, templates};
-use crate::mcp::{Call, Caller, Registry, refused};
+use crate::mcp::{Availability, Call, Caller, Registry, refused};
 
 const LAYOUT_GUIDE: &str = "The page sits inside the reply, on the transcript background: no page background, no outer padding, no card or title banner (the title is shown for you), and fluid width (the column is 320 to 900 px). The frame grows to fit the page, so give charts a fixed pixel height and never size anything to the viewport: no vh units, window.innerHeight, or height:100% on html or body. Never set preserveAspectRatio=\"none\": it stretches text. Size SVG to its width (redraw on resize) and keep labels inside it. Boxes that need their own surface use var(--muted) or a 1px var(--border) with border-radius var(--radius) and 16px padding. Keep text 13 to 14 px; use muted text, not colour, for secondary detail.";
 const THEME_GUIDE: &str = "Theme variables are set on :root: --background, --foreground, --card, --popover, --muted, --muted-foreground, --border, --primary, --primary-foreground, --accent, --success, --warning, --destructive, --chart-1, --chart-2, --chart-3, --chart-4, --chart-5, --chart-6, --radius, --font-sans, --font-mono. Use --chart-1..6 for series in order, --success/--warning/--destructive only for good/warn/bad meaning, --accent for one highlight. Tables, links and code already follow the theme.";
@@ -37,7 +37,7 @@ pub fn register(registry: &mut Registry) {
             "Or fill a saved template: send template and data instead of html.",
         ])
         .changes(&[])
-        .unavailable(|caller| off(caller, "html_render"))
+        .unavailable(|caller, availability| off(caller, availability, "html_render"))
         .handle(async |call: Call, args: RenderArgs| {
             switched_on("html_render").await?;
             figures::render(&call.caller, &args.0).await
@@ -50,7 +50,7 @@ pub fn register(registry: &mut Registry) {
         )
         .usage(&["Check a new or changed page once before html_render: fix console errors, overflow, and clipped text. Try width 360 for phones."])
         .changes(&[])
-        .unavailable(|caller| off(caller, "html_preview"))
+        .unavailable(|caller, availability| off(caller, availability, "html_preview"))
         .handle(async |call: Call, args: PreviewArgs| {
             switched_on("html_preview").await?;
             preview(&call.caller, &args.0).await
@@ -63,7 +63,7 @@ pub fn register(registry: &mut Registry) {
         )
         .usage(&["Read one with template_get, then call html_render with template and data instead of html."])
         .reads()
-        .unavailable(|caller| off(caller, "template_list"))
+        .unavailable(|caller, availability| off(caller, availability, "template_list"))
         .handle(async |_call: Call, ListArgs(_ignored): ListArgs| {
             switched_on("template_list").await?;
             Ok(json!({ "templates": templates::list().await? }))
@@ -75,7 +75,7 @@ pub fn register(registry: &mut Registry) {
             "Read a saved html_render template's JSON Schema and example data, to fill it with html_render's template and data. The page itself is not returned.",
         )
         .reads()
-        .unavailable(|caller| off(caller, "template_get"))
+        .unavailable(|caller, availability| off(caller, availability, "template_get"))
         .handle(async |_call: Call, args: GetArgs| {
             switched_on("template_get").await?;
             let args = Fields::new("template_get", args.0, &["name", "version"])?;
@@ -114,7 +114,7 @@ pub fn register(registry: &mut Registry) {
 /// Why a figure tool is off for an agent: the owner turned figures off.
 /// A catalogue listed without an identity still shows it, as in
 /// TypeScript.
-fn off(caller: Option<&Caller>, tool: &str) -> Option<String> {
+fn off(caller: Option<&Caller>, _availability: &Availability, tool: &str) -> Option<String> {
     (caller.is_some() && figures::switched_off()).then(|| turned_off(tool))
 }
 

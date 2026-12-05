@@ -5304,7 +5304,8 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
                     run_sql(setup).await?;
                     // A setting changed behind the server's back, as at
                     // start-up, which reads the figures switch.
-                    patterm_server::figures::enabled().await.map(drop)
+                    patterm_server::figures::enabled().await.map(drop)?;
+                    tools.refresh_availability().await
                 })
                 .await
                 .expect("setup");
@@ -5443,6 +5444,78 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
     );
     mcp.stop();
     running.stop().await;
+}
+
+/// `discord_reply` is listed only for a bot with Discord on: an assistant's
+/// own bot, a bot's own id, or, without an identity, when any bot has it on.
+/// The runtime handler still decides whether a reply may be sent.
+#[tokio::test]
+async fn mcp_catalogue_lists_discord_reply_only_for_enabled_bots() {
+    use patterm_server::mcp::{Caller, Tools};
+
+    let server = server_with(48020, None, None).await;
+    let tools = server.app.resolve::<Tools>().await;
+    let caller = |role: &str, bot_id: Option<&str>| Caller {
+        session_id: "session".to_owned(),
+        project_id: "project".to_owned(),
+        process_id: None,
+        session_role: role.to_owned(),
+        bot_id: bot_id.map(str::to_owned),
+        harness: Some("codex".to_owned()),
+        cwd: None,
+        worktree_id: None,
+        title: None,
+        parent_process_id: None,
+        project_path: None,
+    };
+    let listed = |caller: Option<&Caller>| -> Vec<&'static str> {
+        tools.listed(caller).map(|tool| tool.name).collect()
+    };
+    let helper = caller("bot", Some("helper"));
+    let assistant = caller("assistant", Some("helper"));
+    let assistant_default = caller("assistant", None);
+    let orchestrator = caller("orchestrator", None);
+
+    // No bot has Discord on.
+    assert!(!listed(None).contains(&"discord_reply"));
+    assert!(!listed(Some(&Caller::opencode_bridge())).contains(&"discord_reply"));
+    assert!(!listed(Some(&helper)).contains(&"discord_reply"));
+
+    let avatars = r#"{"kind":"mark","look":{"color":"graphite","shape":"circle","finish":"soft","marking":"none","eyes":"sparkle","mouth":"smile","cheeks":false,"hat":"none","accent":"violet","idle":"blink"}}"#;
+    let enable = |enabled: bool| {
+        format!(
+            "insert into settings (key, value, updated_at) values ('bots.v1', '{{\"bots\":[{{\"id\":\"helper\",\"name\":\"Helper\",\"avatar\":{avatars},\"purview\":{{\"kind\":\"all\"}},\"discord\":{{\"enabled\":{enabled}}}}}]}}', '2026-12-01T00:00:00.000Z') on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at"
+        )
+    };
+    server
+        .app
+        .scope(async || {
+            run_sql(&enable(true)).await?;
+            tools.refresh_availability().await
+        })
+        .await
+        .expect("enable Discord");
+
+    assert!(listed(None).contains(&"discord_reply"));
+    assert!(listed(Some(&Caller::opencode_bridge())).contains(&"discord_reply"));
+    assert!(listed(Some(&helper)).contains(&"discord_reply"));
+    assert!(listed(Some(&assistant)).contains(&"discord_reply"));
+    let other = caller("bot", Some("other"));
+    assert!(!listed(Some(&other)).contains(&"discord_reply"));
+    assert!(!listed(Some(&assistant_default)).contains(&"discord_reply"));
+    assert!(!listed(Some(&orchestrator)).contains(&"discord_reply"));
+
+    server
+        .app
+        .scope(async || {
+            run_sql(&enable(false)).await?;
+            tools.refresh_availability().await
+        })
+        .await
+        .expect("disable Discord");
+
+    assert!(!listed(None).contains(&"discord_reply"));
+    assert!(!listed(Some(&helper)).contains(&"discord_reply"));
 }
 
 /// An ended agent reads its linked imported history through the real MCP

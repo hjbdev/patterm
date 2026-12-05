@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
 use axum::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
@@ -14,7 +14,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 
 use super::schema;
-use super::{Call, Caller};
+use super::{Availability, Call, Caller};
 use crate::events::DataChanged;
 
 type Handler = Arc<
@@ -38,7 +38,7 @@ pub enum Effect {
 /// Why a tool is off for a caller, or `None` while it's on. An unavailable
 /// tool leaves that caller's catalogue and refuses its calls. The caller is
 /// `None` for a catalogue listed without an identity.
-pub type Unavailable = fn(Option<&Caller>) -> Option<String>;
+pub type Unavailable = fn(Option<&Caller>, &Availability) -> Option<String>;
 
 /// A description that depends on the caller, such as `help`'s in code mode.
 pub type Describe = fn(Option<&Caller>) -> &'static str;
@@ -79,8 +79,13 @@ impl Tool {
     }
 
     /// Why the tool is off for this caller, if it is.
-    pub fn unavailable(&self, caller: Option<&Caller>) -> Option<String> {
-        self.unavailable.and_then(|unavailable| unavailable(caller))
+    pub fn unavailable(
+        &self,
+        caller: Option<&Caller>,
+        availability: &Availability,
+    ) -> Option<String> {
+        self.unavailable
+            .and_then(|unavailable| unavailable(caller, availability))
     }
 
     /// The catalogue entry, described for `caller`.
@@ -145,6 +150,7 @@ struct Hints {
 #[derive(Clone, Default)]
 pub struct Tools {
     tools: Arc<BTreeMap<&'static str, Tool>>,
+    availability: Arc<RwLock<Availability>>,
 }
 
 impl Tools {
@@ -153,7 +159,30 @@ impl Tools {
         register(&mut registry);
         Self {
             tools: Arc::new(registry.tools),
+            availability: Arc::default(),
         }
+    }
+
+    /// The settings a catalogue needs beyond the caller, as last read.
+    pub fn availability(&self) -> RwLockReadGuard<'_, Availability> {
+        self.availability
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replaces the settings a catalogue needs beyond the caller.
+    pub fn set_availability(&self, availability: Availability) {
+        *self
+            .availability
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = availability;
+    }
+
+    /// Re-reads the settings a catalogue needs beyond the caller. Call it at
+    /// start-up and after the owner saves them.
+    pub async fn refresh_availability(&self) -> laravel::Result<()> {
+        self.set_availability(Availability::read().await?);
+        Ok(())
     }
 
     /// Any tool, hidden ones included: for Patterm's own calls.
@@ -168,7 +197,7 @@ impl Tools {
             .get(name)
             .filter(|tool| !tool.hidden)
             .ok_or_else(|| refused(format!("unknown MCP tool {name}")))?;
-        match tool.unavailable(Some(caller)) {
+        match tool.unavailable(Some(caller), &self.availability()) {
             Some(reason) => Err(refused(reason)),
             None => Ok(tool),
         }
@@ -177,9 +206,10 @@ impl Tools {
     /// The tools listed to `caller`, by name. Without one, as for
     /// OpenCode's shared helper, the tools on for no caller.
     pub fn listed<'a>(&'a self, caller: Option<&'a Caller>) -> impl Iterator<Item = &'a Tool> + 'a {
+        let availability = self.availability();
         self.tools
             .values()
-            .filter(move |tool| !tool.hidden && tool.unavailable(caller).is_none())
+            .filter(move |tool| !tool.hidden && tool.unavailable(caller, &availability).is_none())
     }
 
     /// Every tool, hidden ones included, by name.

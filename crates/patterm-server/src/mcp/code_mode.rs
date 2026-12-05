@@ -27,7 +27,7 @@ use super::external::{servers, settings};
 use super::permissions::{self, PATTERM_SERVER, Policies};
 use super::registry::{Descriptor, Tool, refused};
 use super::schema::signature;
-use super::{Call, Caller, Tools};
+use super::{Availability, Call, Caller, Tools};
 
 /// The harnesses that use Patterm's code mode; OpenCode has its own.
 pub const CODE_MODE_HARNESSES: [&str; 3] = ["claude", "codex", "agy"];
@@ -53,7 +53,10 @@ pub fn lists_code_mode(caller: Option<&Caller>) -> bool {
 }
 
 /// Why `execute` is off for a caller.
-pub fn execute_unavailable(caller: Option<&Caller>) -> Option<String> {
+pub fn execute_unavailable(
+    caller: Option<&Caller>,
+    _availability: &Availability,
+) -> Option<String> {
     match caller {
         None => Some("Code mode requires a Patterm agent identity.".to_owned()),
         Some(caller) if !uses_code_mode(caller) => {

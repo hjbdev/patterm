@@ -6,7 +6,7 @@
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Deserialize;
 
-use crate::mcp::{Call, Caller, Registry, refused};
+use crate::mcp::{Availability, Call, Caller, Registry, refused};
 use crate::memory::review::{MemoryReview, Reviewer};
 use crate::memory::{self, Line, MemoryCaller, SearchQuery, WriteInput, WriteMode};
 
@@ -89,11 +89,11 @@ pub fn register(registry: &mut Registry) {
 
 /// Every local agent session has memory. Paired hosts and Patterm's own UI
 /// don't.
-fn memory_unavailable(caller: Option<&Caller>) -> Option<String> {
+fn memory_unavailable(caller: Option<&Caller>, _availability: &Availability) -> Option<String> {
     caller.is_none().then(|| DENIED.to_owned())
 }
 
-fn review_unavailable(caller: Option<&Caller>) -> Option<String> {
+fn review_unavailable(caller: Option<&Caller>, _availability: &Availability) -> Option<String> {
     (!caller.is_some_and(Caller::has_workspace_scope)).then(|| REVIEW_DENIED.to_owned())
 }
 

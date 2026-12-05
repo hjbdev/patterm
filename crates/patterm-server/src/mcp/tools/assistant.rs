@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::project::workspace_overview;
-use crate::mcp::{Call, Caller, Registry, refused};
+use crate::mcp::{Availability, Call, Caller, Registry, refused};
 use crate::timeline::{Actor, ActorKind};
 
 const NOT_ASSISTANT: &str = "Only the assistant session can manage projects.";
@@ -61,7 +61,7 @@ pub fn register(registry: &mut Registry) {
         .handle(rename);
 }
 
-fn not_assistant(caller: Option<&Caller>) -> Option<String> {
+fn not_assistant(caller: Option<&Caller>, _availability: &Availability) -> Option<String> {
     (!caller.is_some_and(Caller::is_assistant)).then(|| NOT_ASSISTANT.to_owned())
 }
 

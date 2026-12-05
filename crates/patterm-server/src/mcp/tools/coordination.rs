@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use crate::agent_messages::{Typed, type_into};
 use crate::database::APP_READ;
 use crate::mcp::callers::bot_purview;
-use crate::mcp::{Call, Caller, Registry, refused};
+use crate::mcp::{Availability, Call, Caller, Registry, refused};
 use crate::notifications;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 use crate::timers::Timers;
@@ -79,7 +79,7 @@ pub fn register(registry: &mut Registry) {
         .handle(stay_quiet);
 }
 
-fn not_local(caller: Option<&Caller>) -> Option<String> {
+fn not_local(caller: Option<&Caller>, _availability: &Availability) -> Option<String> {
     // The shared OpenCode helper lists without an identity yet; its calls
     // resolve the real session. Only a paired host's agent is known remote.
     caller

@@ -56,10 +56,12 @@ async fn show(
 async fn update(
     bots: Inject<Bots>,
     discord: Inject<discord::Discord>,
+    tools: Inject<crate::mcp::Tools>,
     ApiJson(input): ApiJson<Value>,
 ) -> laravel::Result<Json<SavedBots>> {
     let saved = settings::update(&input).await?;
     if saved.changed {
+        tools.refresh_availability().await?;
         bots.reconcile();
         if let Err(error) = discord.reconcile().await {
             tracing::warn!(%error, "reconciling Discord connections failed");
