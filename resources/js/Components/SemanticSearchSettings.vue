@@ -4,7 +4,7 @@
       <template #description>{{ modelDescription }}</template>
       <Button v-if="install?.status === 'downloading'" type="button" size="sm" variant="outline" :disabled="busy" @click="run(() => cancelEmbeddingModelInstall(host))">Cancel</Button>
       <Button v-else-if="install?.status === 'installed'" type="button" size="sm" variant="outline" class="text-destructive hover:text-destructive" :disabled="busy" @click="remove">Remove…</Button>
-      <Button v-else-if="install?.status !== 'installed'" type="button" size="sm" variant="outline" :disabled="busy || !state || install?.status === 'verifying'" @click="run(() => installEmbeddingModel(host))">{{ install?.status === 'error' ? 'Retry' : 'Install' }}</Button>
+      <Button v-else type="button" size="sm" variant="outline" :disabled="busy || !state || install?.status === 'verifying'" @click="run(() => installEmbeddingModel(host))">{{ install?.status === 'error' ? 'Retry' : 'Install' }}</Button>
       <template v-if="install?.status === 'downloading' || install?.status === 'error'" #below>
         <div v-if="install.status === 'downloading'" class="h-1 overflow-hidden rounded-full bg-muted" role="progressbar" :aria-valuenow="percent" aria-valuemin="0" aria-valuemax="100" aria-label="Model download">
           <div class="h-full bg-foreground/60 transition-[width] duration-300" :style="{ width: `${percent}%` }" />
