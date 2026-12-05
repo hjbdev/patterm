@@ -33,7 +33,10 @@ import { RefreshCw } from 'lucide-vue-next';
 import { Button } from './ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from './ui/dialog';
 import { contextCall } from '../lib/projectContext';
+import { settingsApi, typedApi } from '../api/client';
 const props = defineProps<{ projectId: string; sessionId: string }>();
+const hostOf = (id: string) => id.includes(':') ? id.slice(0, id.indexOf(':')) : undefined;
+const localId = (id: string, host: string | undefined) => host && id.startsWith(`${host}:`) ? id.slice(host.length + 1) : id;
 const open = ref(false), busy = ref(false), error = ref('');
 const details = ref<{ coverage: string; processedMessages: number; totalMessages: number; estimatedCalls: number;
   rebuilding: boolean; paused: boolean; enabled: boolean } | null>(null);
@@ -41,7 +44,12 @@ const canRebuild = computed(() => Boolean(details.value?.enabled && details.valu
   (!details.value.rebuilding || details.value.coverage === 'stale')));
 async function control(operation: 'inspect' | 'rebuild' | 'cancel' | 'resume') {
   busy.value = true; error.value = '';
-  try { details.value = await contextCall('auto_summary_control', props.projectId, { session_id: props.sessionId, operation }); }
+  try {
+    const host = hostOf(props.projectId);
+    details.value = typedApi()
+      ? await settingsApi.controlAutoSummaries(localId(props.sessionId, host), localId(props.projectId, host), operation, host)
+      : await contextCall('auto_summary_control', props.projectId, { session_id: props.sessionId, operation });
+  }
   catch (caught) { error.value = caught instanceof Error ? caught.message : 'Could not update the summary. Please try again.'; }
   finally { busy.value = false; }
 }

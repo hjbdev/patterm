@@ -183,6 +183,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(memory::review::MemoryReview::default());
             app.instance(memory::push::MemoryPush::default());
             app.instance(history::HistoryService::default());
+            app.instance(auto_summaries::AutoSummaries::default());
             app.instance(usage::Usage::default());
             app.instance(telemetry::Telemetry::default());
             // Each milestone's socket operations are added here.
@@ -206,6 +207,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             events.listen(notifications::peer_message_bounced);
             events.listen(notifications::peer_refused);
             events.listen(notifications::activity::activity_changed);
+            events.listen(auto_summaries::service::activity_changed);
             // After the notifications, which read a compaction's notice.
             events.listen(agents::compaction::activity_changed);
             events.listen(history::checkpoints::activity_changed);

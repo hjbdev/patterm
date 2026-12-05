@@ -134,6 +134,12 @@ impl SummaryBatch {
     pub fn cursor(&self) -> &SummaryCursor {
         &self.cursor
     }
+
+    /// The history revision this batch was prepared from. A change while the
+    /// provider runs makes the batch wait for a settled slice.
+    pub fn source_revision(&self) -> i64 {
+        self.thread.source.revision
+    }
 }
 
 /// A source and its app cursor resolved together for one thread. Only a
@@ -401,16 +407,29 @@ impl<'a> AutoSummaryHistory<'a> {
         context: SummaryContext,
         mask: &SummaryMask,
     ) -> laravel::Result<Option<SummaryBatch>> {
+        Ok(self.prepare_with_coverage(identity, context, mask).await?.0)
+    }
+
+    /// [`prepare`](Self::prepare) with the coverage observed in the same
+    /// snapshot, so a thread with no batch can still report a stale cursor
+    /// without a second history read.
+    pub async fn prepare_with_coverage(
+        &self,
+        identity: &SummaryIdentity<'_>,
+        context: SummaryContext,
+        mask: &SummaryMask,
+    ) -> laravel::Result<(Option<SummaryBatch>, Option<Coverage>)> {
         let mut snapshot = self.snapshot().await?;
         let Some(thread) = snapshot.load(identity).await? else {
-            return Ok(None);
+            return Ok((None, None));
         };
+        let coverage = thread.coverage();
         let Some(mut batch) = snapshot.batch(&thread, context, mask).await? else {
-            return Ok(None);
+            return Ok((None, Some(coverage)));
         };
         batch.prepared_session = identity.session_id.to_owned();
         batch.prepared_resume = identity.resume_id.map(str::to_owned);
-        Ok(Some(batch))
+        Ok((Some(batch), Some(coverage)))
     }
 
     /// Final result shape before persistence: clean, clip and mask every
@@ -522,7 +541,7 @@ impl SummarySnapshot<'_> {
         self.history.as_mut().ok_or_else(snapshot_released)
     }
 
-    async fn source(
+    pub async fn source(
         &mut self,
         identity: &SummaryIdentity<'_>,
     ) -> laravel::Result<Option<SummarySource>> {
@@ -549,7 +568,7 @@ impl SummarySnapshot<'_> {
     /// The stored cursor, seeded on first sight and marked stale if the
     /// history under it changed. None when this snapshot was superseded;
     /// reopen one and resolve the source again before using it.
-    async fn state(
+    pub async fn state(
         &mut self,
         identity: &SummaryIdentity<'_>,
         source: &SummarySource,
@@ -726,44 +745,58 @@ impl SummarySnapshot<'_> {
             return Err(laravel::Error::msg("Summary context exceeded the limit."));
         }
 
-        let Some(page) = self
-            .history()?
-            .page(source, &state.cursor(), end, budget, mask)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let coverage = Coverage::at(
-            source,
-            page.cursor.position,
-            page.cursor.byte_offset,
-            &state.origin,
-        );
-        context.coverage = coverage.context();
-        let text = mask.redact(&page.text);
-        let escaped = serde_json::to_string(&text)
-            .map_err(|_| laravel::Error::msg("Summary text could not be encoded."))?
-            .len() as i64
-            - 2;
-        if escaped > budget {
-            return Err(laravel::Error::msg(
-                "Summary text exceeded the limit after redaction.",
-            ));
+        // Masking can grow a page (a marker may be longer than the value it
+        // replaces) and JSON escaping can grow it again. Retry a bounded
+        // number of times with a smaller page rather than failing a thread
+        // whose prose would fit in a shorter slice.
+        let mut page_budget = budget;
+        let mut text_overflow = false;
+        for attempt in 0..=4 {
+            let Some(page) = self
+                .history()?
+                .page(source, &state.cursor(), end, page_budget, mask)
+                .await?
+            else {
+                return Ok(None);
+            };
+            let coverage = Coverage::at(
+                source,
+                page.cursor.position,
+                page.cursor.byte_offset,
+                &state.origin,
+            );
+            context.coverage = coverage.context();
+            let text = mask.redact(&page.text);
+            let escaped = serde_json::to_string(&text)
+                .map_err(|_| laravel::Error::msg("Summary text could not be encoded."))?
+                .len() as i64
+                - 2;
+            let input = input_envelope(&context, &text)?;
+            if escaped > page_budget {
+                text_overflow = true;
+            }
+            if escaped <= page_budget
+                && input.len() + SUMMARY_SYSTEM_PROMPT.len() <= SUMMARY_INPUT_BYTES
+            {
+                return Ok(Some(SummaryBatch {
+                    thread: thread.clone(),
+                    prepared_session: String::new(),
+                    prepared_resume: None,
+                    context,
+                    text,
+                    cursor: page.cursor,
+                    coverage,
+                }));
+            }
+            if attempt == 4 || page_budget <= 128 {
+                break;
+            }
+            page_budget = (page_budget / 2).max(128);
         }
-        let input = input_envelope(&context, &text)?;
-        if input.len() + SUMMARY_SYSTEM_PROMPT.len() > SUMMARY_INPUT_BYTES {
-            return Err(laravel::Error::msg(
-                "Summary input exceeded the limit after redaction.",
-            ));
-        }
-        Ok(Some(SummaryBatch {
-            thread: thread.clone(),
-            prepared_session: String::new(),
-            prepared_resume: None,
-            context,
-            text,
-            cursor: page.cursor,
-            coverage,
+        Err(laravel::Error::msg(if text_overflow {
+            "Summary text exceeded the limit after redaction."
+        } else {
+            "Summary input exceeded the limit after redaction."
         }))
     }
 
