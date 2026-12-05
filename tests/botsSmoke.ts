@@ -6,7 +6,7 @@ import { defaultAgentCapabilities } from '../app/Agents/AgentProtocol';
 import { isSingleEmoji } from '../app/Bots/BotAvatar';
 import { ASSISTANT_BOT_ID, botInput, botSettingsInput, parseBotSettings, purviewAllows, readBotSettings, type Bot } from '../app/Bots/BotSettings';
 import type { HarnessPreset } from '../app/Harness/HarnessPresets';
-import { restartBotFromSettings, restartNeed } from '../resources/js/lib/bots';
+import { restartBotFromSettings, restartNeed, readBots, saveBots, startBot, botProcess, restartBot } from '../resources/js/lib/bots';
 import { WorkbenchRepository } from '../app/Repositories/WorkbenchRepository';
 import { AgentContextService, BOT_CONTEXT_BYTES } from '../app/Services/AgentContextService';
 import { BotService, botProjectId } from '../app/Services/BotService';
@@ -109,6 +109,42 @@ async function main(): Promise<void> {
   globals.window = { patterm: { call: async (tool: string) => { calls.push(tool); } } };
   await restartBotFromSettings('proc-1');
   assert.deepEqual(calls, ['bot_restart']);
+  delete globals.window;
+
+  // The Rust browser reads, saves, starts, states and restarts a paired bot
+  // by its qualified ID through the typed routes and socket, not the tools.
+  const typedCalls: Array<{ url: string; method: string | undefined; body?: unknown }> = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: { method?: string; body?: unknown }) => {
+    typedCalls.push({ url, method: init?.method, body: init?.body });
+    const value = url.includes('/state')
+      ? { bot_id: 'gpu:assistant', enabled: true, process_id: 'gpu:process_7', voice: { available: false, active: false }, focus: { enabled: false, since: null, pending: 0, allowed: false } }
+      : url.includes('/start')
+        ? { bot_id: 'gpu:assistant', process_id: 'gpu:process_7', session_id: 'gpu:session_1' }
+        : { bots: [], userName: null, states: [], voices: [], remote: [], revision: 'r' };
+    return { ok: true, status: 200, json: async () => value } as Response;
+  }) as typeof fetch;
+  globals.window = { patterm: {
+    typedApi: true,
+    socketCall: async (channel: string, args: unknown) => { typedCalls.push({ url: channel, method: undefined, body: args }); return { bot_id: 'gpu:assistant' }; }
+  } };
+  const paired = await readBots('gpu');
+  assert.deepEqual(paired.remote, []);
+  await saveBots({ bots: [], userName: null }, 'gpu');
+  assert.equal(await botProcess('gpu:assistant'), 'gpu:process_7');
+  await startBot('gpu:assistant', true);
+  await restartBot('gpu:process_7', true);
+  assert.deepEqual(typedCalls.map(call => [call.url, call.method]), [
+    ['/api/settings/bots?host=gpu', 'GET'],
+    ['/api/settings/bots?host=gpu', 'PUT'],
+    ['/api/bots/gpu%3Aassistant/state', 'GET'],
+    ['/api/bots/gpu%3Aassistant/start', 'POST'],
+    ['patterm:bot:restart', undefined]
+  ]);
+  assert.deepEqual(typedCalls[1]!.body, JSON.stringify({ bots: [], userName: null }));
+  assert.deepEqual(typedCalls[3]!.body, JSON.stringify({ fresh: true }));
+  assert.deepEqual(typedCalls[4]!.body, { process_id: 'gpu:process_7', fresh: true });
+  globalThis.fetch = realFetch;
   delete globals.window;
   // Bots saved before these options read with them off.
   const older = readBotSettings({ bots: [{ id: 'b1', name: 'Fable', presetId: 'preset_default_claude', avatar: { kind: 'face', look, emoji: null, picture: null }, purview: { kind: 'none' }, instructions: '', memory: true }] }).bots[1]!;

@@ -81,6 +81,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router';
 import { useBots } from '../Composables/useBots';
 import { useWorkbench } from '../Composables/useWorkbench';
+import { harnessApi, projectsApi, typedApi } from '../api/client';
 import { botProcess, isAssistantBot, plainBot, readBots, restartBotFromSettings, restartNeed, saveBots, type Bot, type BotPurview, type BotSettings } from '../lib/bots';
 import { autosave } from '../Composables/useSettingsAutosave';
 import { randomLook } from '../lib/faces';
@@ -166,12 +167,13 @@ onBeforeUnmount(flushName);
 onMounted(async () => {
   try {
     if (host) {
+      const typed = typedApi();
       const [botData, presetData, modelData, harnessResult, projectResult] = await Promise.all([
         readBots(host),
-        window.patterm.call('harness_presets', {}, host).catch(() => null) as Promise<ProfileSettings | null>,
-        window.patterm.call('harness_models', {}, host).catch(() => emptyModelCatalog()) as Promise<ModelCatalog>,
-        window.patterm.call('harness_list', {}, host).catch(() => []) as Promise<{ harnesses?: HarnessInstallationRecord[] } | HarnessInstallationRecord[]>,
-        window.patterm.call('project_list', {}, host).catch(() => ({ projects: [] })) as Promise<{ projects?: Array<{ id: string; name: string; kind?: string }> } | Array<{ id: string; name: string; kind?: string }>>
+        typed ? harnessApi.presets(host).catch(() => null) : window.patterm.call('harness_presets', {}, host).catch(() => null) as Promise<ProfileSettings | null>,
+        typed ? harnessApi.models(host).catch(() => emptyModelCatalog()) : window.patterm.call('harness_models', {}, host).catch(() => emptyModelCatalog()) as Promise<ModelCatalog>,
+        typed ? harnessApi.list(host).catch(() => []) : window.patterm.call('harness_list', {}, host).catch(() => []) as Promise<{ harnesses?: HarnessInstallationRecord[] } | HarnessInstallationRecord[]>,
+        typed ? projectsApi.list(host).catch(() => []) : window.patterm.call('project_list', {}, host).catch(() => ({ projects: [] })) as Promise<{ projects?: Array<{ id: string; name: string; kind?: string }> } | Array<{ id: string; name: string; kind?: string }>>
       ]);
       remoteSettings.value = { bots: botData.bots ?? [], userName: botData.userName ?? null };
       remoteVoices.value = botData.voices ?? [];

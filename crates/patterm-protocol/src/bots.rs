@@ -148,6 +148,10 @@ pub struct BotDiscord {
 pub struct Bot {
     pub id: String,
     pub name: String,
+    /// The paired host that owns it; absent for this host's own bots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host: Option<String>,
     /// The CLI the bot runs and its model settings, its own copy of a
     /// profile's. Null keeps the CLI's own configuration.
     #[serde(default = "codex")]

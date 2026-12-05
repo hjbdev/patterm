@@ -114,6 +114,7 @@ export const semanticApi = {
 const project = (id: string) => `/api/projects/${encodeURIComponent(id)}`;
 
 export const projectsApi = {
+  list: (host?: Host) => apiRequest<Project[]>('GET', on('/api/projects', host)),
   create: (input: NewProject) => apiRequest<CreatedProject>('POST', '/api/projects', input),
   rename: (id: string, name: string) => apiRequest<Project>('PUT', `${project(id)}/name`, { name }),
   remove: (id: string) => apiRequest<null>('DELETE', project(id)),
@@ -277,8 +278,8 @@ export const contextApi = {
 
 // The Scheduled page's routines, in every project.
 export const botsApi = {
-  settings: () => apiRequest<BotsOverview>('GET', '/api/settings/bots'),
-  saveSettings: (settings: BotSettings & { revision?: string }) => apiRequest<SavedBots>('PUT', '/api/settings/bots', settings),
+  settings: (host?: Host) => apiRequest<BotsOverview>('GET', on('/api/settings/bots', host)),
+  saveSettings: (settings: BotSettings & { revision?: string }, host?: Host) => apiRequest<SavedBots>('PUT', on('/api/settings/bots', host), settings),
   states: () => apiRequest<BotStates>('GET', '/api/bots/state'),
   state: (botId: string) => apiRequest<BotRelayState>('GET', `/api/bots/${id(botId)}/state`),
   start: (botId: string, input: BotStart) => apiRequest<BotState>('POST', `/api/bots/${id(botId)}/start`, input),

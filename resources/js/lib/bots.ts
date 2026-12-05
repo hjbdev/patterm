@@ -78,7 +78,9 @@ export interface BotState { bot_id: string; process_id: string | null; session_i
 
 // `remote` holds paired hosts' bots, which list here but are saved there.
 export function readBots(host?: string | null): Promise<BotSettings & { states: BotState[]; voices?: string[]; remote?: Bot[] }> {
-  if (host) return window.patterm.call('settings_bots_get', {}, host) as Promise<BotSettings & { states: BotState[]; voices?: string[]; remote?: Bot[] }>;
+  if (host) return typedApi()
+    ? botsApi.settings(host) as Promise<BotSettings & { states: BotState[]; voices?: string[]; remote?: Bot[] }>
+    : window.patterm.call('settings_bots_get', {}, host) as Promise<BotSettings & { states: BotState[]; voices?: string[]; remote?: Bot[] }>;
   return topicRead('settings', ['bots'], async () => await botsApi.settings() as BotSettings & { states: BotState[]; voices?: string[]; remote?: Bot[] });
 }
 
@@ -100,7 +102,9 @@ export function isAssistantBot(bot: Pick<Bot, 'id'> | null | undefined): boolean
 
 export async function saveBots(settings: BotSettings, host?: string | null): Promise<BotSettings> {
   const saved = host
-    ? await window.patterm.call('settings_bots_update', settings, host) as BotSettings
+    ? typedApi()
+      ? await botsApi.saveSettings(settings as WireBotSettings, host) as BotSettings
+      : await window.patterm.call('settings_bots_update', settings, host) as BotSettings
     : await botsApi.saveSettings(settings as WireBotSettings) as BotSettings;
   if (!host) topicChanged('settings');
   return saved;
@@ -131,12 +135,14 @@ function isRemoteBot(botId: string): boolean {
 
 // Starts a bot that isn't running, on a new conversation when `fresh`.
 export async function startBot(botId: string, fresh = false): Promise<void> {
-  if (isRemoteBot(botId)) await window.patterm.call('bot_start', { bot_id: botId, fresh });
+  if (typedApi()) await botsApi.start(botId, { fresh });
+  else if (isRemoteBot(botId)) await window.patterm.call('bot_start', { bot_id: botId, fresh });
   else await botsApi.start(botId, { fresh });
 }
 
 // The bot's running process, if it is running.
 export async function botProcess(botId: string): Promise<string | null> {
+  if (typedApi()) return (await botsApi.state(botId)).process_id;
   if (!isRemoteBot(botId)) return (await botsApi.state(botId)).process_id;
   const state = await window.patterm.call('bot_state', { bot_id: botId }) as { process_id?: string | null };
   return state.process_id ?? null;
@@ -157,9 +163,8 @@ export function restartNeed(before: Bot, after: Bot): 'harness' | 'settings' | n
 // bot is restarted through that host's tools.
 export async function restartBot(processId: string, fresh = false): Promise<void> {
   const args = { process_id: processId, fresh };
-  const local = !processId.includes(':') && window.patterm.socketCall;
-  await (local
-    ? local('patterm:bot:restart', args)
+  await (window.patterm.socketCall
+    ? window.patterm.socketCall('patterm:bot:restart', args)
     : window.patterm.integratedCall ? window.patterm.integratedCall('bot_restart', args) : window.patterm.call('bot_restart', args));
 }
 

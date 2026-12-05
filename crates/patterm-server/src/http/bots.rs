@@ -12,7 +12,9 @@ use patterm_protocol::bots::{
 use serde_json::Value;
 
 use super::ApiJson;
+use super::PeerRelayed;
 use crate::bots::{Bots, discord, settings};
+use crate::pairing::Peers;
 
 pub fn routes(route: &mut Router) {
     route.get("/settings/bots", show);
@@ -24,13 +26,26 @@ pub fn routes(route: &mut Router) {
     route.put("/bots/{bot}/discord/token", discord_token);
 }
 
-async fn show(bots: Inject<Bots>) -> laravel::Result<Json<BotsOverview>> {
+async fn show(
+    PeerRelayed(relayed): PeerRelayed,
+    bots: Inject<Bots>,
+    peers: Inject<Peers>,
+) -> laravel::Result<Json<BotsOverview>> {
     let (settings, revision) = settings::snapshot().await?;
+    let remote = if relayed {
+        Vec::new()
+    } else {
+        crate::relay::workbench::remote_bots(&peers)
+            .await?
+            .into_iter()
+            .filter_map(|bot| serde_json::from_value(bot).ok())
+            .collect()
+    };
     Ok(Json(BotsOverview {
         settings,
         states: bots.list().await?,
         voices: BotVoiceName::ALL.to_vec(),
-        remote: Vec::new(),
+        remote,
         revision,
     }))
 }
