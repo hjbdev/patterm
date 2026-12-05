@@ -616,7 +616,27 @@ mod tests {
             assert_eq!(resume["d"]["seq"], 7);
             second
                 .send(Message::Text(
-                    json!({"op": 0, "s": 8, "t": "RESUMED", "d": {}})
+                    json!({
+                        "op": 0,
+                        "s": 8,
+                        "t": "MESSAGE_CREATE",
+                        "d": {
+                            "id": "100000000000000002",
+                            "channel_id": "channel-1",
+                            "author": {"id": "user-1", "username": "Ada"},
+                            "content": "replayed",
+                            "mentions": [],
+                            "attachments": []
+                        }
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .expect("replayed message");
+            second
+                .send(Message::Text(
+                    json!({"op": 0, "s": 9, "t": "RESUMED", "d": {}})
                         .to_string()
                         .into(),
                 ))
@@ -625,13 +645,22 @@ mod tests {
             let _ = second.next().await;
         });
         let mut connected = 0;
-        while connected < 2 {
+        let mut replayed = false;
+        while connected < 2 || !replayed {
             let event = tokio::time::timeout(Duration::from_secs(5), received.recv())
                 .await
                 .expect("an event")
                 .expect("the gateway stays open");
-            if matches!(event, Event::Status(GatewayStatus::Connected { .. })) {
-                connected += 1;
+            match event {
+                Event::Status(GatewayStatus::Connected { .. }) => connected += 1,
+                Event::Message(message, _) => {
+                    assert_eq!(
+                        (message.id.as_str(), message.content.as_str()),
+                        ("100000000000000002", "replayed")
+                    );
+                    replayed = true;
+                }
+                Event::Status(_) => {}
             }
         }
         stop.send(true).expect("stop");

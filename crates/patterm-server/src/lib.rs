@@ -122,7 +122,7 @@ fn log_filter() -> String {
 
 fn log_filter_from(chosen: &str) -> String {
     format!(
-        "{chosen},rmcp::transport::worker=off,rmcp::transport::streamable_http_client=off,tungstenite::protocol=off"
+        "{chosen},rmcp::transport::worker=off,rmcp::transport::streamable_http_client=off,tungstenite::protocol=off,tungstenite::protocol::frame=off"
     )
 }
 
@@ -246,14 +246,46 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+    use tracing::Subscriber;
+    use tracing_subscriber::filter::EnvFilter;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    struct Capture(Arc<AtomicUsize>);
+
+    impl<S: Subscriber> tracing_subscriber::Layer<S> for Capture {
+        fn on_event(
+            &self,
+            _event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     #[test]
     fn transport_payload_logs_stay_off_under_trace() {
-        let filter = log_filter_from("trace");
-        assert!(filter.starts_with("trace,"));
-        assert!(filter.contains("tungstenite::protocol=off"));
-        assert!(filter.contains("rmcp::transport::worker=off"));
-        assert!(filter.contains("rmcp::transport::streamable_http_client=off"));
+        for chosen in ["trace", "trace,tungstenite::protocol::frame=trace"] {
+            let filter = EnvFilter::try_new(log_filter_from(chosen)).expect("filter");
+            assert!(log_filter_from(chosen).starts_with(chosen));
+            let captured = Arc::new(AtomicUsize::new(0));
+            let subscriber = tracing_subscriber::registry()
+                .with(filter)
+                .with(Capture(Arc::clone(&captured)));
+            tracing::subscriber::with_default(subscriber, || {
+                // Stand-ins for tungstenite's two payload log targets.
+                tracing::event!(target: "tungstenite::protocol", tracing::Level::TRACE, "synthetic Identify token");
+                tracing::event!(target: "tungstenite::protocol::frame", tracing::Level::TRACE, "synthetic Resume payload");
+                tracing::event!(target: "patterm_test", tracing::Level::TRACE, "ordinary trace");
+            });
+            assert_eq!(
+                captured.load(Ordering::SeqCst),
+                1,
+                "{chosen} keeps ordinary TRACE and drops both payload targets"
+            );
+        }
     }
 }

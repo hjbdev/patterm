@@ -503,7 +503,21 @@ impl Discord {
             *lock(&connection.status) = status;
             return;
         }
-        connection.admitted.store(false, Ordering::SeqCst);
+        match &status {
+            // Discord replays missed events before RESUMED. A connection that
+            // already won keeps its claim across the reconnect, so those
+            // replayed messages can still be delivered. A fresh connection
+            // never becomes admitted here; a rejected or replaced one was
+            // already cleared.
+            GatewayStatus::Connecting | GatewayStatus::Error { retrying: true, .. } => {}
+            GatewayStatus::Error {
+                retrying: false, ..
+            }
+            | GatewayStatus::Stopped => {
+                connection.admitted.store(false, Ordering::SeqCst);
+            }
+            GatewayStatus::Connected { .. } => unreachable!(),
+        }
         let state = match &status {
             GatewayStatus::Connecting => "connecting",
             GatewayStatus::Error { .. } => "error",
@@ -1025,7 +1039,9 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)] // ring is the provider Laravel installs and the workspace enables.
     fn only_one_connection_wins_a_shared_application() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let discord = Discord::new();
         let connection = || {
             let (stop, _) = watch::channel(false);
@@ -1071,6 +1087,31 @@ mod tests {
                 ..
             }
         ));
+        // A reconnect keeps the winner's claim so Discord's replayed events
+        // before RESUMED are admitted; a connection that never won stays
+        // rejected.
+        discord.status_changed("bot_a", &first, GatewayStatus::Connecting);
+        discord.status_changed("bot_b", &second, GatewayStatus::Connecting);
+        assert!(first.admitted.load(Ordering::SeqCst));
+        assert!(!second.admitted.load(Ordering::SeqCst));
+        discord.status_changed(
+            "bot_a",
+            &first,
+            GatewayStatus::Error {
+                message: "reconnecting".into(),
+                retrying: true,
+            },
+        );
+        assert!(first.admitted.load(Ordering::SeqCst));
+        discord.status_changed(
+            "bot_a",
+            &first,
+            GatewayStatus::Error {
+                message: "token rejected".into(),
+                retrying: false,
+            },
+        );
+        assert!(!first.admitted.load(Ordering::SeqCst));
     }
 
     #[test]
