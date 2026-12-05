@@ -117,7 +117,7 @@ async function main(): Promise<void> {
   // The Rust browser reads, saves, starts, states and restarts a paired bot
   // by its qualified ID through the typed routes and socket, not the tools.
   const typedCalls: Array<{ url: string; method: string | undefined; body?: unknown }> = [];
-  const realFetch = globalThis.fetch;
+  const fetchBeforePairedBots = globalThis.fetch;
   globalThis.fetch = (async (url: string, init?: { method?: string; body?: unknown }) => {
     typedCalls.push({ url, method: init?.method, body: init?.body });
     const value = url.includes('/state')
@@ -147,7 +147,7 @@ async function main(): Promise<void> {
   assert.deepEqual(typedCalls[1]!.body, JSON.stringify({ bots: [], userName: null }));
   assert.deepEqual(typedCalls[3]!.body, JSON.stringify({ fresh: true }));
   assert.deepEqual(typedCalls[4]!.body, { process_id: 'gpu:process_7', fresh: true });
-  globalThis.fetch = realFetch;
+  globalThis.fetch = fetchBeforePairedBots;
   delete globals.window;
   // Bots saved before these options read with them off.
   const older = readBotSettings({ bots: [{ id: 'b1', name: 'Fable', presetId: 'preset_default_claude', avatar: { kind: 'face', look, emoji: null, picture: null }, purview: { kind: 'none' }, instructions: '', memory: true }] }).bots[1]!;
