@@ -94,6 +94,14 @@ impl Snapshot {
                         root.join(path).display()
                     );
                 }
+                if matches!(plan, File::DiscordTokens)
+                    && !fs::symlink_metadata(root.join(path))?.file_type().is_file()
+                {
+                    bail!(
+                        "{} must be a regular legacy Discord token file, not a symlink",
+                        root.join(path).display()
+                    );
+                }
                 if (database && !empty_wal)
                     || matches!(plan, File::Copy | File::Seam(_) | File::DiscordTokens)
                 {

@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
 use crate::agent_messages::Typed;
+use crate::database::APP;
 use crate::secrets::Secrets;
 use crate::{agent_messages, bots::settings, settings as stored_settings};
 
@@ -48,6 +49,9 @@ const MAX_RATE_LIMIT_WAIT: Duration = Duration::from_secs(10);
 struct Connection {
     token: String,
     status: Mutex<GatewayStatus>,
+    /// True only after this connection won its Discord application. A loser
+    /// that is already handling READY must not dispatch queued messages.
+    admitted: AtomicBool,
     stop: watch::Sender<bool>,
 }
 
@@ -162,6 +166,9 @@ enum RepliedTo {
 pub struct Discord {
     client: reqwest::Client,
     connections: Mutex<HashMap<String, Arc<Connection>>>,
+    /// The bot that won each Discord application (its bot user ID), so two
+    /// saved bots sharing one application can't both deliver.
+    applications: Mutex<HashMap<String, String>>,
     /// Serialises starts and stops so two reconciles can't open or replace
     /// the same bot's connection twice.
     reconciling: tokio::sync::Mutex<()>,
@@ -178,6 +185,7 @@ impl Discord {
         Self {
             client,
             connections: Mutex::default(),
+            applications: Mutex::default(),
             reconciling: tokio::sync::Mutex::default(),
             stopped: AtomicBool::new(false),
         }
@@ -252,7 +260,9 @@ impl Discord {
 
     pub fn stop_all(&self) {
         let connections = std::mem::take(&mut *lock(&self.connections));
+        lock(&self.applications).clear();
         for connection in connections.into_values() {
+            connection.admitted.store(false, Ordering::SeqCst);
             let _ = connection.stop.send(true);
         }
     }
@@ -340,8 +350,7 @@ impl Discord {
             ));
         }
         let vault = laravel::resolve::<Secrets>().await?.vault();
-        tokens::set(&vault, bot_id, value).await?;
-        self.forget(bot_id).await?;
+        tokens::rotate(&vault, bot_id, value, &state_key(bot_id)).await?;
         self.reconcile().await?;
         self.status(bot_id).await
     }
@@ -410,6 +419,7 @@ impl Discord {
         let connection = Arc::new(Connection {
             token: token.clone(),
             status: Mutex::new(GatewayStatus::Connecting),
+            admitted: AtomicBool::new(false),
             stop,
         });
         lock(&self.connections).insert(bot_id.clone(), Arc::clone(&connection));
@@ -430,6 +440,8 @@ impl Discord {
         let Some(connection) = lock(&self.connections).remove(bot_id) else {
             return;
         };
+        connection.admitted.store(false, Ordering::SeqCst);
+        lock(&self.applications).retain(|_, owner| owner != bot_id);
         let _ = connection.stop.send(true);
     }
 
@@ -468,14 +480,17 @@ impl Discord {
             return;
         }
         if let GatewayStatus::Connected { user, .. } = &status {
-            let shared = lock(&self.connections).iter().any(|(other_id, other)| {
-                other_id != bot_id
-                    && matches!(
-                        &*lock(&other.status),
-                        GatewayStatus::Connected { user: theirs, .. } if theirs.id == user.id
-                    )
-            });
-            if shared {
+            // Reserve the application and publish the admission under one
+            // lock, so a second bot starting at the same time can't also win.
+            let mut applications = lock(&self.applications);
+            if !self.is_current(bot_id, connection) {
+                return;
+            }
+            if let Some(owner) = applications.get(&user.id)
+                && owner != bot_id
+            {
+                drop(applications);
+                connection.admitted.store(false, Ordering::SeqCst);
                 let _ = connection.stop.send(true);
                 *lock(&connection.status) = GatewayStatus::Error {
                     message: "Another bot already uses this Discord application".to_owned(),
@@ -483,12 +498,17 @@ impl Discord {
                 };
                 return;
             }
+            applications.insert(user.id.clone(), bot_id.to_owned());
+            connection.admitted.store(true, Ordering::SeqCst);
+            *lock(&connection.status) = status;
+            return;
         }
+        connection.admitted.store(false, Ordering::SeqCst);
         let state = match &status {
             GatewayStatus::Connecting => "connecting",
-            GatewayStatus::Connected { .. } => "connected",
             GatewayStatus::Error { .. } => "error",
             GatewayStatus::Stopped => return,
+            GatewayStatus::Connected { .. } => unreachable!(),
         };
         *lock(&connection.status) = status;
         tracing::info!(bot = bot_id, state, "Discord status");
@@ -502,6 +522,9 @@ impl Discord {
         self_user: DiscordUser,
     ) -> laravel::Result<()> {
         if !self.is_current(bot_id, connection) {
+            return Ok(());
+        }
+        if !connection.admitted.load(Ordering::SeqCst) {
             return Ok(());
         }
         let Some(bot) = settings::bot(bot_id).await? else {
@@ -558,6 +581,7 @@ impl Discord {
         }
         self.remember(
             bot_id,
+            connection,
             Recent {
                 id: message.id.clone(),
                 channel_id: message.channel_id.clone(),
@@ -684,21 +708,39 @@ impl Discord {
             .unwrap_or_default())
     }
 
-    async fn remember(&self, bot_id: &str, message: Recent) -> laravel::Result<()> {
-        let mut recent = self.recent(bot_id).await?;
-        recent.retain(|entry| entry.id != message.id);
-        recent.push(message);
-        let start = recent.len().saturating_sub(RECENT_LIMIT);
-        recent.drain(..start);
-        stored_settings::store(
-            &state_key(bot_id),
-            &serde_json::to_string(&StoredState { recent })?,
-        )
-        .await
-    }
-
-    async fn forget(&self, bot_id: &str) -> laravel::Result<()> {
-        stored_settings::remove_raw(&state_key(bot_id)).await
+    async fn remember(
+        &self,
+        bot_id: &str,
+        connection: &Arc<Connection>,
+        message: Recent,
+    ) -> laravel::Result<()> {
+        let vault = laravel::resolve::<Secrets>().await?.vault();
+        let key = state_key(bot_id);
+        let token = connection.token.clone();
+        laravel::db::connection(APP)?
+            .transaction(async |tx| {
+                if !tokens::current_in(tx, &vault, bot_id, &token).await? {
+                    return Ok(());
+                }
+                let mut recent = match stored_settings::read_raw_in(tx, &key).await? {
+                    Some(json) => serde_json::from_str::<StoredState>(&json)
+                        .map(|state| state.recent)
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                recent.retain(|entry| entry.id != message.id);
+                recent.push(message);
+                let start = recent.len().saturating_sub(RECENT_LIMIT);
+                recent.drain(..start);
+                stored_settings::write_raw_in(
+                    tx,
+                    &key,
+                    &serde_json::to_string(&StoredState { recent })?,
+                )
+                .await?;
+                Ok(())
+            })
+            .await
     }
 
     async fn send(&self, token: &str, channel: &str, body: Value) -> Result<String, String> {
@@ -980,6 +1022,55 @@ mod tests {
             matches!(deleted.referenced_message, Some(None)),
             "null means the original was deleted"
         );
+    }
+
+    #[test]
+    fn only_one_connection_wins_a_shared_application() {
+        let discord = Discord::new();
+        let connection = || {
+            let (stop, _) = watch::channel(false);
+            Arc::new(Connection {
+                token: "token".into(),
+                status: Mutex::new(GatewayStatus::Connecting),
+                admitted: AtomicBool::new(false),
+                stop,
+            })
+        };
+        let first = connection();
+        let second = connection();
+        lock(&discord.connections).insert("bot_a".into(), Arc::clone(&first));
+        lock(&discord.connections).insert("bot_b".into(), Arc::clone(&second));
+        let shared = DiscordUser {
+            id: "discord-user".into(),
+            username: "Patterm".into(),
+            global_name: None,
+            bot: Some(true),
+        };
+        discord.status_changed(
+            "bot_a",
+            &first,
+            GatewayStatus::Connected {
+                user: shared.clone(),
+                application: None,
+            },
+        );
+        discord.status_changed(
+            "bot_b",
+            &second,
+            GatewayStatus::Connected {
+                user: shared,
+                application: None,
+            },
+        );
+        assert!(first.admitted.load(Ordering::SeqCst));
+        assert!(!second.admitted.load(Ordering::SeqCst));
+        assert!(matches!(
+            *lock(&second.status),
+            GatewayStatus::Error {
+                retrying: false,
+                ..
+            }
+        ));
     }
 
     #[test]

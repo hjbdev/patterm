@@ -59,29 +59,62 @@ pub async fn has(bot_id: &str) -> laravel::Result<bool> {
         .is_some())
 }
 
-/// Saves a sealed token, or removes it when `token` is none. The caller
-/// validates the value first.
-pub async fn set(vault: &Vault, bot_id: &str, token: Option<&str>) -> laravel::Result<()> {
-    let Some(token) = token else {
-        db::connection(APP)?
-            .query("delete from bot_discord_tokens where bot_id = ?")
-            .bind(bot_id)
-            .statement()
-            .await?;
-        return Ok(());
-    };
-    let sealed = seal(vault, bot_id, token).map_err(vault_error)?;
-    db::connection(APP)?
-        .query(
-            "insert into bot_discord_tokens (bot_id, token, updated_at) values (?, ?, ?)
-             on conflict(bot_id) do update set token = excluded.token, updated_at = excluded.updated_at",
-        )
+/// Whether the saved token for `bot_id` is still `token`, read in the
+/// caller's writer transaction. A rotation between a handler's read and its
+/// write makes this false, so an old connection cannot repopulate reply
+/// targets for its replacement.
+pub async fn current_in(
+    tx: &mut laravel::db::AnyTransaction<'_>,
+    vault: &Vault,
+    bot_id: &str,
+    token: &str,
+) -> laravel::Result<bool> {
+    let sealed = tx
+        .query("select token from bot_discord_tokens where bot_id = ?")
         .bind(bot_id)
-        .bind(sealed)
-        .bind(crate::time::now_iso())
-        .statement()
+        .scalar::<Vec<u8>>()
         .await?;
-    Ok(())
+    Ok(sealed
+        .and_then(|sealed| open(vault, bot_id, &sealed).ok())
+        .is_some_and(|current| current == token))
+}
+
+/// Saves or removes a token and clears the old application's reply targets in
+/// one transaction, so a reply can never cross a rotation.
+pub async fn rotate(
+    vault: &Vault,
+    bot_id: &str,
+    token: Option<&str>,
+    state_key: &str,
+) -> laravel::Result<()> {
+    let sealed = token
+        .map(|token| seal(vault, bot_id, token).map_err(vault_error))
+        .transpose()?;
+    db::connection(APP)?
+        .transaction(async |tx| {
+            if let Some(sealed) = sealed {
+                tx.query(
+                    "insert into bot_discord_tokens (bot_id, token, updated_at) values (?, ?, ?)
+                     on conflict(bot_id) do update set token = excluded.token, updated_at = excluded.updated_at",
+                )
+                .bind(bot_id)
+                .bind(sealed)
+                .bind(crate::time::now_iso())
+                .statement()
+                .await?;
+            } else {
+                tx.query("delete from bot_discord_tokens where bot_id = ?")
+                    .bind(bot_id)
+                    .statement()
+                    .await?;
+            }
+            tx.query("delete from settings where key = ?")
+                .bind(state_key)
+                .statement()
+                .await?;
+            Ok(())
+        })
+        .await
 }
 
 /// Drops tokens of bots that no longer exist, as the TypeScript store did.
@@ -111,11 +144,15 @@ pub async fn retain(keep: &HashSet<String>) -> laravel::Result<()> {
 /// message.
 pub fn read_file(path: &Path) -> anyhow::Result<BTreeMap<String, String>> {
     use anyhow::Context as _;
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
         Err(error) => return Err(error).with_context(|| "reading discord-tokens.json"),
     };
+    if !metadata.file_type().is_file() {
+        anyhow::bail!("discord-tokens.json must be a regular file, not a symlink or directory");
+    }
+    let text = std::fs::read_to_string(path).with_context(|| "reading discord-tokens.json")?;
     let tokens: BTreeMap<String, String> =
         serde_json::from_str(&text).context("discord-tokens.json isn't a bot-to-token object")?;
     for (bot_id, token) in &tokens {
@@ -160,6 +197,21 @@ mod tests {
         let error = read_file(&path).expect_err("an empty token is refused");
         assert!(error.to_string().contains("bot_1"));
         assert!(!error.to_string().contains('"'));
+    }
+
+    #[test]
+    fn the_import_file_must_be_a_regular_file() {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let real = dir.path().join("real.json");
+        std::fs::write(&real, r#"{"bot_1":"token"}"#).expect("real file");
+        let link = dir.path().join("discord-tokens.json");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        assert!(
+            read_file(&link).is_err(),
+            "a symlink is refused, even to a file"
+        );
+        std::fs::remove_file(&real).expect("remove real file");
+        assert!(read_file(&link).is_err(), "a dangling symlink is refused");
     }
 
     #[test]

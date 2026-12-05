@@ -1764,6 +1764,47 @@ mod focus_tests {
         Ok(inbox::claim("assistant").await?.expect("claim").digest_id)
     }
 
+    #[tokio::test]
+    async fn discord_token_rotation_clears_reply_targets_and_rejects_old_writes() {
+        let (app, data, _) = test_app().await;
+        let vault = crate::secrets::vault::Vault::new(data.path().join("secrets.key"));
+        let key = "bot.discord.v1:assistant";
+        let old = "a".repeat(50);
+        let new = "b".repeat(50);
+        app.scope(async || {
+            crate::settings::write_raw(
+                key,
+                r#"{"recent":[{"id":"1","channel_id":"c","author_id":"u"}]}"#,
+                &[],
+            )
+            .await?;
+            crate::bots::discord::tokens::rotate(&vault, "assistant", Some(&old), key).await?;
+            crate::bots::discord::tokens::rotate(&vault, "assistant", Some(&new), key).await?;
+            assert!(
+                crate::settings::read_raw(key).await?.is_none(),
+                "rotation clears the old target"
+            );
+            let current_old = db::connection(APP)?
+                .transaction(async |tx| {
+                    crate::bots::discord::tokens::current_in(tx, &vault, "assistant", &old).await
+                })
+                .await?;
+            assert!(
+                !current_old,
+                "an old connection cannot write after rotation"
+            );
+            let current_new = db::connection(APP)?
+                .transaction(async |tx| {
+                    crate::bots::discord::tokens::current_in(tx, &vault, "assistant", &new).await
+                })
+                .await?;
+            assert!(current_new, "the replacement token owns the target");
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("rotation");
+    }
+
     fn count_op(script: &Script, op: &str) -> usize {
         script
             .log

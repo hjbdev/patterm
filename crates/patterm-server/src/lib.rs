@@ -102,11 +102,12 @@ fn laravel_env(config: &ServerConfig) -> Env {
 }
 
 /// `RUST_LOG`, else `LOG_LEVEL`, else `info`, as Laravel would choose, with
-/// two rmcp targets silenced. Its transport worker logs a server's failed
-/// start at `error` with the reply's body, and its Streamable HTTP client
-/// logs failed requests (a session's DELETE, a stream's GET) with
-/// reqwest's error, which holds the full URL and any credential in its
-/// query. Patterm reports those failures in its own words.
+/// transport targets silenced. rmcp's worker logs a server's failed start at
+/// `error` with the reply's body, and its Streamable HTTP client logs failed
+/// requests with reqwest's error, which holds the full URL and any credential
+/// in its query. Tungstenite's protocol target logs outgoing frames before
+/// they are masked, and Discord's Identify/Resume frames carry the bot token.
+/// Patterm reports those failures in its own words.
 fn log_filter() -> String {
     let set = |name| {
         std::env::var(name)
@@ -116,7 +117,13 @@ fn log_filter() -> String {
     let chosen = set("RUST_LOG")
         .or_else(|| set("LOG_LEVEL"))
         .unwrap_or_else(|| "info".to_owned());
-    format!("{chosen},rmcp::transport::worker=off,rmcp::transport::streamable_http_client=off")
+    log_filter_from(&chosen)
+}
+
+fn log_filter_from(chosen: &str) -> String {
+    format!(
+        "{chosen},rmcp::transport::worker=off,rmcp::transport::streamable_http_client=off,tungstenite::protocol=off"
+    )
 }
 
 pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuilder {
@@ -235,4 +242,18 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             routing.routes(http::routes);
             routing.api(http::api_routes);
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transport_payload_logs_stay_off_under_trace() {
+        let filter = log_filter_from("trace");
+        assert!(filter.starts_with("trace,"));
+        assert!(filter.contains("tungstenite::protocol=off"));
+        assert!(filter.contains("rmcp::transport::worker=off"));
+        assert!(filter.contains("rmcp::transport::streamable_http_client=off"));
+    }
 }
