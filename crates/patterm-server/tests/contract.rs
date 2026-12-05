@@ -7960,7 +7960,7 @@ async fn bots_round_trip() {
     app.post("/api/bots/voice/start")
         .header("host", HOST)
         .header("origin", ORIGIN)
-        .json(&json!({"bot_id": "assistant", "transport": "websocket"}))
+        .json(json!({"bot_id": "assistant", "transport": "websocket"}))
         .await
         .assert_status(422);
 
