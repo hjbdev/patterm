@@ -469,11 +469,19 @@ struct State {
     memory_stale: bool,
     models: Option<Value>,
     realtime_wait: Option<RealtimeWait>,
+    realtime_stop_wait: Option<oneshot::Sender<()>>,
 }
 
 struct RealtimeWait {
     thread_id: String,
+    wait_for: RealtimeWaitFor,
     sender: oneshot::Sender<Result<Value, String>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RealtimeWaitFor {
+    Sdp,
+    Started,
 }
 
 /// Clears the one SDP waiter on every exit path, including a dropped start
@@ -535,6 +543,11 @@ impl CodexDriver {
     pub async fn realtime_start(&self, start: RealtimeStart) -> Result<Value, CodexError> {
         let thread_id = self.thread_id();
         let webrtc = matches!(&start.transport, RealtimeTransport::Webrtc { .. });
+        let wait_for = if webrtc {
+            RealtimeWaitFor::Sdp
+        } else {
+            RealtimeWaitFor::Started
+        };
         let (sender, receiver) = oneshot::channel();
         {
             let mut state = lock(&self.state);
@@ -543,17 +556,16 @@ impl CodexDriver {
                     "A voice call is already starting".to_owned(),
                 ));
             }
-            if webrtc {
-                state.realtime_wait = Some(RealtimeWait {
-                    thread_id: thread_id.clone(),
-                    sender,
-                });
-            }
+            state.realtime_wait = Some(RealtimeWait {
+                thread_id: thread_id.clone(),
+                wait_for,
+                sender,
+            });
         }
         let mut guard = RealtimeGuard {
             state: Arc::clone(&self.state),
             thread_id: thread_id.clone(),
-            armed: webrtc,
+            armed: true,
         };
         let transport = match start.transport {
             RealtimeTransport::Websocket => json!({ "type": "websocket" }),
@@ -590,10 +602,9 @@ impl CodexDriver {
                 return Err(failure.into_error());
             }
         };
-        if !webrtc {
-            return Ok(answer);
-        }
-        if let Some(sdp) = answer["sdp"].as_str().map(str::to_owned) {
+        if wait_for == RealtimeWaitFor::Sdp
+            && let Some(sdp) = answer["sdp"].as_str().map(str::to_owned)
+        {
             guard.armed = false;
             return Ok(json!({ "sdp": sdp }));
         }
@@ -601,7 +612,7 @@ impl CodexDriver {
             Ok(Ok(Ok(answer))) => Ok(answer),
             Ok(Ok(Err(message))) => Err(CodexError::Voice(message)),
             Ok(Err(_)) | Err(_) => Err(CodexError::Voice(
-                "Codex did not answer the voice call".to_owned(),
+                "Codex did not confirm the voice call".to_owned(),
             )),
         };
         if answer.is_ok() {
@@ -613,9 +624,18 @@ impl CodexDriver {
     pub async fn realtime_stop(&self) -> Result<(), CodexError> {
         let thread_id = self.thread_id();
         clear_realtime_wait(&self.state, &thread_id);
-        self.thread_call("thread/realtime/stop", json!({}))
-            .await
-            .map(drop)
+        let (sender, receiver) = oneshot::channel();
+        lock(&self.state).realtime_stop_wait = Some(sender);
+        let result = self.thread_call("thread/realtime/stop", json!({})).await;
+        if result.is_err() {
+            lock(&self.state).realtime_stop_wait = None;
+            return result.map(drop);
+        }
+        // The stop request is only a submission. Wait for the native close so
+        // a replacement cannot start while the old call is still finishing.
+        let _ = tokio::time::timeout(REALTIME_ANSWER, receiver).await;
+        lock(&self.state).realtime_stop_wait = None;
+        Ok(())
     }
 
     pub async fn realtime_append_text(&self, text: &str) -> Result<(), CodexError> {

@@ -8,7 +8,7 @@ import { botsApi, typedApi } from '../api/client';
 // way, audio never passes through a provider API in Patterm.
 export type VoiceStatus = 'connecting' | 'connected' | 'ended' | 'failed';
 
-const PCM_RATE = 16_000;
+const PCM_RATE = 24_000;
 const AUDIO_QUEUE = 8;
 
 export class AssistantVoiceSession {
@@ -42,6 +42,9 @@ export class AssistantVoiceSession {
   }
 
   async start(): Promise<void> {
+    if (this.host && typeof RTCPeerConnection !== 'function') {
+      throw new Error('The Patterm shell cannot carry voice for a paired host yet. Use a WebRTC browser for this bot.');
+    }
     if (!navigator.mediaDevices?.getUserMedia) {
       throw new Error('Voice needs microphone access, which browsers only allow over HTTPS or on localhost.');
     }
@@ -92,6 +95,9 @@ export class AssistantVoiceSession {
   // Codex returns. Patterm's signed-in socket carries both and the server
   // bridges to the native Codex realtime call.
   private async startSocketAudio(): Promise<void> {
+    if (this.host) {
+      throw new Error('The Patterm shell cannot carry voice for a paired host yet. Use a WebRTC browser for this bot.');
+    }
     if (!window.patterm.voiceAudio || !window.patterm.onVoiceAudio) {
       throw new Error('This Patterm shell does not support voice audio. Update Patterm.');
     }

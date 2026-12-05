@@ -65,6 +65,9 @@ fn main() -> ExitCode {
             ("realtime_dropped_start_releases_the_waiter", || {
                 Box::pin(realtime_dropped_start_releases_the_waiter())
             }),
+            ("realtime_socket_start_error_releases_the_waiter", || {
+                Box::pin(realtime_socket_start_error_releases_the_waiter())
+            }),
         ],
     )
 }
@@ -178,7 +181,7 @@ async fn realtime_bridges_offer_answer_and_notifications() {
         })
         .await
         .unwrap();
-    assert_eq!(websocket, json!({}));
+    assert_eq!(websocket["threadId"], "thread-1");
     driver
         .realtime_append_audio(patterm_protocol::harness_host::RealtimeAudioChunk {
             data: "c3ludGhldGlj".into(),
@@ -231,6 +234,35 @@ async fn realtime_dropped_start_releases_the_waiter() {
         .await
         .unwrap();
     assert_eq!(answer["sdp"], "answer-sdp");
+    driver.realtime_stop().await.unwrap();
+    driver.stop().await;
+}
+
+async fn realtime_socket_start_error_releases_the_waiter() {
+    use patterm_protocol::harness_host::{RealtimeStart, RealtimeTransport};
+
+    let scratch = Scratch::new("codex-realtime-error");
+    let (driver, _events) = start(&scratch).await;
+    let error = driver
+        .realtime_start(RealtimeStart {
+            transport: RealtimeTransport::Websocket,
+            voice: Some("fail".into()),
+            options: None,
+            initial_items: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "synthetic startup failed");
+    let answer = driver
+        .realtime_start(RealtimeStart {
+            transport: RealtimeTransport::Websocket,
+            voice: None,
+            options: None,
+            initial_items: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer["threadId"], "thread-1");
     driver.realtime_stop().await.unwrap();
     driver.stop().await;
 }
@@ -652,6 +684,19 @@ mod fake {
                     || params["transport"]["sdp"] == "no-answer"
                 {
                     reply(json!({}));
+                    if params["voice"] == "fail" {
+                        notify(
+                            out,
+                            "thread/realtime/error",
+                            json!({ "threadId": "thread-1", "message": "{\"error\":{\"message\":\"synthetic startup failed\"}}" }),
+                        );
+                    } else if params["transport"]["type"] == "websocket" {
+                        notify(
+                            out,
+                            "thread/realtime/started",
+                            json!({ "threadId": "thread-1", "version": "v3" }),
+                        );
+                    }
                 } else if params["transport"]["sdp"] == "retry-sdp" {
                     reply(json!({}));
                     notify(
@@ -684,7 +729,14 @@ mod fake {
                     }}),
                 );
             }
-            "thread/realtime/stop" => reply(json!({})),
+            "thread/realtime/stop" => {
+                reply(json!({}));
+                notify(
+                    out,
+                    "thread/realtime/closed",
+                    json!({ "threadId": "thread-1", "reason": "synthetic stop" }),
+                );
+            }
             "thread/realtime/appendText" => {
                 let text = params["text"].as_str().unwrap_or_default();
                 reply(json!({}));

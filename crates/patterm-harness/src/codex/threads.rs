@@ -132,18 +132,21 @@ impl State {
         let mut derived = Vec::new();
         let thread = params["threadId"].as_str().map(str::to_owned);
         let own = thread.as_deref() == Some(self.thread_id.as_str());
-        if own
-            && self
-                .realtime_wait
-                .as_ref()
-                .is_some_and(|wait| wait.thread_id == self.thread_id)
-        {
+        if own {
             match method.as_str() {
                 "thread/realtime/sdp" => {
                     if let Some(sdp) = params["sdp"].as_str()
                         && let Some(wait) = self.realtime_wait.take()
+                        && wait.wait_for == RealtimeWaitFor::Sdp
                     {
                         let _ = wait.sender.send(Ok(serde_json::json!({ "sdp": sdp })));
+                    }
+                }
+                "thread/realtime/started" => {
+                    if let Some(wait) = self.realtime_wait.take()
+                        && wait.wait_for == RealtimeWaitFor::Started
+                    {
+                        let _ = wait.sender.send(Ok(params.clone()));
                     }
                 }
                 "thread/realtime/error" => {
@@ -157,6 +160,9 @@ impl State {
                         let _ = wait
                             .sender
                             .send(Err("The voice call closed before it connected".to_owned()));
+                    }
+                    if let Some(waiter) = self.realtime_stop_wait.take() {
+                        let _ = waiter.send(());
                     }
                 }
                 _ => {}

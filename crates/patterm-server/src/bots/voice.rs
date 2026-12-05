@@ -43,9 +43,18 @@ static BACKGROUND_MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 /// One live call, one still connecting, and one stopping.
-#[derive(Default)]
 pub struct Voice {
     state: std::sync::Arc<Mutex<State>>,
+    stop_changed: std::sync::Arc<tokio::sync::Notify>,
+}
+
+impl Default for Voice {
+    fn default() -> Self {
+        Self {
+            state: std::sync::Arc::default(),
+            stop_changed: std::sync::Arc::new(tokio::sync::Notify::new()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -61,6 +70,7 @@ struct Call {
     process_id: String,
     session_id: String,
     call_id: String,
+    client: crate::socket::ClientId,
     audio: mpsc::Sender<RealtimeAudioChunk>,
 }
 
@@ -175,6 +185,12 @@ impl Bots {
             )));
         }
         let harnesses = laravel::resolve::<crate::harness::Harnesses>().await?;
+        let sockets = laravel::resolve::<crate::socket::Sockets>().await?;
+        let Some(client) = sockets.controller(&session.process_id) else {
+            return Err(refused(
+                "Open this bot in the browser making the call before starting voice",
+            ));
+        };
         {
             let state = self
                 .voice
@@ -251,6 +267,7 @@ impl Bots {
                                 process_id: session.process_id.clone(),
                                 session_id: session.session_id.clone(),
                                 call_id: call_id.clone(),
+                                client,
                                 audio,
                             });
                             true
@@ -264,11 +281,18 @@ impl Bots {
                     return Err(refused("The voice call was cancelled"));
                 }
                 laravel::task::spawn(audio_pump(session.session_id.clone(), chunks));
+                laravel::task::spawn(voice_guard(
+                    self.voice.state.clone(),
+                    call_id.clone(),
+                    client,
+                    session.process_id.clone(),
+                ));
                 emit(bot_id).await;
                 Ok(json!({ "sdp": sdp, "call_id": call_id }))
             }
             Err(error) => {
                 clear_starting(&self.voice, &call_id);
+                self.command_realtime_stop(&session.session_id).await;
                 Err(error)
             }
         }
@@ -311,14 +335,8 @@ impl Bots {
         };
         if let Some(call) = call {
             self.command_realtime_stop(&call.session_id).await;
-            {
-                let mut state = self
-                    .voice
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.stopping = None;
-            }
+            self.wait_stopping(&call.process_id).await;
+            self.notify_closed(&call).await;
             emit(&call.bot_id).await;
         }
         Ok(json!({ "ok": true }))
@@ -390,9 +408,9 @@ impl Bots {
             let Some(call) = state.active.as_ref().filter(|call| call.call_id == call_id) else {
                 return Err(refused("That voice call is not active"));
             };
-            if !caller.sockets.controls(caller.client, &call.process_id) {
+            if caller.client != call.client {
                 return Err(refused(
-                    "Voice audio belongs to the client controlling the call",
+                    "Voice audio belongs to the client that started the call",
                 ));
             }
             call.audio.clone()
@@ -431,14 +449,8 @@ impl Bots {
         };
         if let Some(call) = call {
             self.command_realtime_stop(&call.session_id).await;
-            {
-                let mut state = self
-                    .voice
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.stopping = None;
-            }
+            self.wait_stopping(&call.process_id).await;
+            self.notify_closed(&call).await;
             emit(&call.bot_id).await;
         }
     }
@@ -458,15 +470,53 @@ impl Bots {
         };
         if let Some(call) = call {
             self.command_realtime_stop(&call.session_id).await;
-            {
-                let mut state = self
+            self.wait_stopping(&call.process_id).await;
+            self.notify_closed(&call).await;
+            emit(&call.bot_id).await;
+        }
+    }
+
+    async fn wait_stopping(&self, process_id: &str) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let notified = self.voice.stop_changed.notified();
+            let stopping = {
+                let state = self
                     .voice
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state.stopping = None;
+                state.stopping.as_deref() == Some(process_id)
+            };
+            if !stopping {
+                return;
             }
-            emit(&call.bot_id).await;
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                break;
+            }
+        }
+        let mut state = self
+            .voice
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.stopping.as_deref() == Some(process_id) {
+            state.stopping = None;
+        }
+    }
+
+    async fn notify_closed(&self, call: &Call) {
+        if let Ok(sockets) = laravel::resolve::<crate::socket::Sockets>().await {
+            sockets.send(
+                call.client,
+                &patterm_protocol::socket::ServerEvent::AssistantEvent(
+                    patterm_protocol::bots::BotEvent::Realtime {
+                        bot_id: call.bot_id.clone(),
+                        method: "thread/realtime/closed".to_owned(),
+                        params: serde_json::Map::new(),
+                    },
+                ),
+            );
         }
     }
 
@@ -533,12 +583,15 @@ impl Bots {
         method: String,
         params: Map<String, Value>,
     ) -> laravel::Result<()> {
-        let bot_id: Option<String> = laravel::db::connection(crate::database::APP_READ)?
-            .query("select bot_id from sessions where id = ? and bot_id is not null")
-            .bind(session_id)
-            .scalar()
-            .await?;
-        let Some(bot_id) = bot_id else {
+        let row: Option<(String, Option<String>)> =
+            laravel::db::connection(crate::database::APP_READ)?
+                .query(
+                    "select bot_id, process_id from sessions where id = ? and bot_id is not null",
+                )
+                .bind(session_id)
+                .select_one_as()
+                .await?;
+        let Some((bot_id, process_id)) = row else {
             return Ok(());
         };
         if method == "thread/realtime/outputAudio/delta" {
@@ -556,13 +609,13 @@ impl Bots {
                     .active
                     .as_ref()
                     .filter(|call| call.session_id == session_id)
-                    .map(|call| (call.call_id.clone(), call.process_id.clone()))
+                    .map(|call| (call.call_id.clone(), call.client))
             };
-            if let (Some(audio), Some((call_id, process_id))) = (audio, target)
+            if let (Some(audio), Some((call_id, client))) = (audio, target)
                 && let Ok(sockets) = laravel::resolve::<crate::socket::Sockets>().await
             {
-                sockets.send_to_controller(
-                    &process_id,
+                sockets.send(
+                    client,
                     &patterm_protocol::socket::ServerEvent::VoiceAudio(
                         patterm_protocol::socket::VoiceAudio {
                             call_id,
@@ -583,16 +636,26 @@ impl Bots {
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let closing = state
-                    .active
-                    .as_ref()
-                    .is_some_and(|call| call.session_id == session_id);
+                let stopping = process_id
+                    .as_deref()
+                    .is_some_and(|process| state.stopping.as_deref() == Some(process));
+                if stopping {
+                    state.stopping = None;
+                }
+                let closing = state.starting.is_none()
+                    && state
+                        .active
+                        .as_ref()
+                        .is_some_and(|call| call.session_id == session_id);
                 if closing {
                     state.active = None;
                 }
-                closing
+                (closing, stopping)
             };
-            if changed {
+            if changed.1 {
+                self.voice.stop_changed.notify_waiters();
+            }
+            if changed.0 {
                 emit(&bot_id).await;
             }
         }
@@ -606,6 +669,41 @@ impl Bots {
                 },
             ));
         Ok(())
+    }
+}
+
+/// A call lives only as long as the browser that started it still controls
+/// the bot. A later controller never inherits an old call.
+async fn voice_guard(
+    state: std::sync::Arc<Mutex<State>>,
+    call_id: String,
+    client: crate::socket::ClientId,
+    process_id: String,
+) {
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let active = {
+            let state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state
+                .active
+                .as_ref()
+                .is_some_and(|call| call.call_id == call_id)
+        };
+        if !active {
+            return;
+        }
+        let Ok(sockets) = laravel::resolve::<crate::socket::Sockets>().await else {
+            return;
+        };
+        if sockets.connected(client) && sockets.controls(client, &process_id) {
+            continue;
+        }
+        if let Ok(bots) = laravel::resolve::<Bots>().await {
+            let _ = bots.stop_voice(&call_id).await;
+        }
+        return;
     }
 }
 

@@ -751,12 +751,26 @@ async function main(): Promise<void> {
       await session.start();
       processor!.onaudioprocess!({ inputBuffer: { getChannelData: () => new Float32Array([0, 0.5, -0.5]) } });
       assert.equal(audio.length, 1);
-      assert.equal(audio[0]!.sample_rate, 16_000);
+      assert.equal(audio[0]!.sample_rate, 24_000);
       assert.equal(audio[0]!.num_channels, 1);
-      voiceHandler!({ callId: audio[0]!.call_id, data: audio[0]!.data, sampleRate: 16_000, numChannels: 1 });
+      // Three 48 kHz samples become two 24 kHz samples, four PCM16 bytes.
+      assert.equal(audio[0]!.samples_per_channel, 2);
+      assert.equal(atob(audio[0]!.data).length, 4);
+      voiceHandler!({ callId: audio[0]!.call_id, data: audio[0]!.data, sampleRate: 24_000, numChannels: 1 });
       assert.equal(buffers, 1);
       await session.stop();
       assert.equal(requests.at(-1)?.url, '/api/bots/voice/stop');
+      const goodFetch = globalThis.fetch;
+      globalThis.fetch = (async () => new Response(JSON.stringify({ message: 'synthetic startup failed' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' }
+      })) as typeof fetch;
+      try {
+        const failed = new AssistantVoiceSession({ id: 'assistant', name: 'Assistant' }, () => {});
+        await assert.rejects(failed.start(), /synthetic startup failed/);
+      } finally {
+        globalThis.fetch = goodFetch;
+      }
     } finally {
       if (savedNavigator) Object.defineProperty(globalThis, 'navigator', savedNavigator);
       if (savedAudioContext === undefined) delete (globalThis as { AudioContext?: unknown }).AudioContext;
