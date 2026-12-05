@@ -453,33 +453,43 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
     };
     // A parent bot in Focus mode holds the report before any report timer is
     // taken: a held report is not delivery credit and owns no callbacks.
-    if let Some(bot_id) = bot_of(parent).await?
-        && let Some(scope) = inbox::scope_for_project(Some(&sender.project_id)).await?
-        && inbox::hold_for(
-            &bot_id,
-            Input {
-                kind: Kind::Report,
-                source_process_id: Some(process_id.to_owned()),
-                source_scope: scope,
-                title: format!(
-                    "Report from {process_id}: {status}{}",
-                    title.map(|title| format!(" — {title}")).unwrap_or_default()
-                ),
-                body: args.body.clone(),
-                dedupe_key: Some(format!("report:{event_id}")),
-            },
-        )
-        .await?
-    {
-        if let Ok(relay) = laravel::resolve::<crate::bots::relay::Relay>().await {
-            relay.launched(&bot_id);
+    if let Some(bot_id) = bot_of(parent).await? {
+        let scope = inbox::scope_for_project(Some(&sender.project_id)).await?;
+        if let Some(scope) = scope {
+            if inbox::hold_for(
+                &bot_id,
+                Input {
+                    kind: Kind::Report,
+                    source_process_id: Some(process_id.to_owned()),
+                    source_scope: scope,
+                    title: format!(
+                        "Report from {process_id}: {status}{}",
+                        title.map(|title| format!(" — {title}")).unwrap_or_default()
+                    ),
+                    body: args.body.clone(),
+                    dedupe_key: Some(format!("report:{event_id}")),
+                },
+            )
+            .await?
+            {
+                if let Ok(relay) = laravel::resolve::<crate::bots::relay::Relay>().await {
+                    relay.launched(&bot_id);
+                }
+                return Ok(json!({
+                    "ok": true,
+                    "event_id": event_id,
+                    "delivery": "queued",
+                    "detail": "Your parent is in Focus mode. The report is saved and reaches it when focus ends; do not resend it.",
+                }));
+            }
+        } else if inbox::holds_now(&bot_id).await? {
+            return Ok(json!({
+                "ok": true,
+                "event_id": event_id,
+                "delivery": "dropped",
+                "detail": "Your parent is in Focus mode, but this project is no longer in its purview. The report is saved for watchers.",
+            }));
         }
-        return Ok(json!({
-            "ok": true,
-            "event_id": event_id,
-            "delivery": "queued",
-            "detail": "Your parent is in Focus mode. The report is saved and reaches it when focus ends; do not resend it.",
-        }));
     }
     let timers = laravel::resolve::<Timers>().await?;
     let taken = timers.take_report_callbacks(parent, None).await?;
@@ -507,6 +517,15 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
                 "event_id": event_id,
                 "delivery": "uncertain",
                 "detail": "Your report is saved, but your parent may or may not have received it. Do not resend it blindly.",
+            })
+        }
+        Typed::Dropped => {
+            timers.restore_taken(taken).await?;
+            json!({
+                "ok": true,
+                "event_id": event_id,
+                "delivery": "dropped",
+                "detail": "Your report is saved for watchers, but your parent is no longer accepting messages from this project.",
             })
         }
         Typed::Sent => json!({ "ok": true, "event_id": event_id }),

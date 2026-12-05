@@ -606,6 +606,79 @@ pub async fn project_kind(project_id: &str) -> laravel::Result<Option<String>> {
         .await
 }
 
+/// Whether any item would be held for this bot now: Focus is on, or an
+/// earlier backlog still waits.
+pub async fn holds_now(bot_id: &str) -> laravel::Result<bool> {
+    if focus(bot_id).await?.enabled {
+        return Ok(true);
+    }
+    Ok(list(bot_id, None, 0, 0).await?.total > 0)
+}
+
+/// The bot whose session, live or stopped, ran in `process_id`.
+pub async fn bot_for(process_id: &str) -> laravel::Result<Option<String>> {
+    db::connection(APP_READ)?
+        .query(
+            "select bot_id from sessions
+             where process_id = ? and session_role in ('assistant', 'bot') and bot_id is not null
+             order by started_at desc limit 1",
+        )
+        .bind(process_id)
+        .scalar()
+        .await
+}
+
+/// The immutable scope of the project a process works in: `workspace` for the
+/// assistant, `project:<id>` for a user project, and none for a hidden bot
+/// project or one that no longer exists.
+pub async fn scope_for_process(process_id: &str) -> laravel::Result<Option<String>> {
+    let project_id: Option<String> = db::connection(APP_READ)?
+        .query("select project_id from processes where id = ?")
+        .bind(process_id)
+        .scalar()
+        .await?;
+    match project_id {
+        Some(project_id) => scope_for_project(Some(&project_id)).await,
+        None => Ok(Some("workspace".to_owned())),
+    }
+}
+
+/// Whether `scope` still names this server's workspace or a live user
+/// project. A report from a removed project falls back to the user instead.
+pub async fn scope_is_live(scope: &str) -> laravel::Result<bool> {
+    if scope == "workspace" {
+        return Ok(true);
+    }
+    let Some(project_id) = scope.strip_prefix("project:").filter(|id| !id.is_empty()) else {
+        return Ok(false);
+    };
+    Ok(db::connection(APP_READ)?
+        .query("select 1 from projects where id = ? and kind in ('workspace', 'personal')")
+        .bind(project_id)
+        .scalar::<i64>()
+        .await?
+        .is_some())
+}
+
+/// Whether `scope` is still live and inside `bot`'s current purview.
+pub async fn scope_allowed(bot: &Bot, scope: &str) -> laravel::Result<bool> {
+    if scope == "workspace" {
+        return Ok(bot.purview == BotPurview::All);
+    }
+    let Some(project_id) = scope.strip_prefix("project:").filter(|id| !id.is_empty()) else {
+        return Ok(false);
+    };
+    if !bot.purview.allows(project_id) {
+        return Ok(false);
+    }
+    Ok(db::connection(APP_READ)?
+        .query("select 1 from projects where id = ? and kind in ('workspace', 'personal')")
+        .bind(project_id)
+        .scalar::<i64>()
+        .await?
+        .is_some())
+}
+
 async fn enqueue_in(
     tx: &mut AnyTransaction<'_>,
     bot_id: &str,

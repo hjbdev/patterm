@@ -101,6 +101,18 @@ pub struct Report {
     pub report: String,
 }
 
+/// How a routine report reaches its owner when a bot can no longer take it.
+/// It rides with a scoped prompt so a held or woken prompt can still fall
+/// back after the source project is revoked.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Fallback {
+    pub run_id: String,
+    pub process_id: String,
+    pub title: String,
+    pub body: String,
+}
+
 /// Gives a run's report to a bot, or the assistant, as an agent message
 /// from the run's agent. A Focus hold returns [`Handoff::Queued`]; a bot
 /// that isn't running errs so the caller falls back to the user.

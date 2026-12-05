@@ -68,6 +68,14 @@ pub struct Resolved {
     /// starts leaves the agent's open notices alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub preserve_attention: bool,
+    /// A bot-bound prompt's immutable source scope, rechecked after wake,
+    /// memory and on held-queue replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_scope: Option<String>,
+    /// A routine report's user fallback if its project is revoked before
+    /// native acceptance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routine_fallback: Option<crate::routines::launch::Fallback>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -163,6 +171,8 @@ enum Failed {
     Uncertain(String),
     Busy(String),
     Rejected(laravel::Error),
+    /// The source scope or bot purview was revoked before native handoff.
+    Dropped,
 }
 
 /// What the internal Focus dispatch seam did. No producer calls it yet.
@@ -414,6 +424,18 @@ impl Agents {
                 }
                 Err(error)
             }
+            Err(Failed::Dropped) => {
+                if hash.is_some() {
+                    remove_submission(process_id, message_id).await?;
+                }
+                Ok(AgentSent {
+                    delivery: DeliveryOutcome::Dropped,
+                    message_id: Some(message_id.to_owned()),
+                    error: Some(
+                        "The source project is no longer in this bot's purview.".to_owned(),
+                    ),
+                })
+            }
         }
     }
 
@@ -444,6 +466,15 @@ impl Agents {
                     .await
                     .map_err(Failed::Rejected)?;
                 self.push_memory(&harnesses, process_id, &session_id).await;
+                // The source scope is checked again after waking and memory,
+                // immediately before the native handoff.
+                if resolved.source_scope.is_some()
+                    && !crate::bots::relay::Relay::allow_held_prompt(process_id, resolved)
+                        .await
+                        .map_err(Failed::Rejected)?
+                {
+                    return Err(Failed::Dropped);
+                }
                 harnesses
                     .command(&session_id, Command::Prompt(resolved.prompt(message_id)))
                     .await
@@ -517,6 +548,27 @@ impl Agents {
         .await
     }
 
+    /// A bot-bound prompt with its immutable source scope and, for a routine
+    /// report, the user fallback a revoked project needs.
+    pub async fn send_scoped(
+        self: &Arc<Self>,
+        process_id: &str,
+        text: &str,
+        source_scope: Option<String>,
+        routine_fallback: Option<crate::routines::launch::Fallback>,
+    ) -> laravel::Result<AgentSent> {
+        self.send(
+            process_id,
+            Resolved {
+                text: text.to_owned(),
+                source_scope,
+                routine_fallback,
+                ..Resolved::default()
+            },
+        )
+        .await
+    }
+
     /// A parent's review of a child's request. Offers expire, so one is
     /// never held: it goes now, or the request moves on.
     pub async fn review_prompt(
@@ -558,6 +610,7 @@ impl Agents {
                 "Parent cannot review this offer now: it is running a {turn_kind} turn"
             ))),
             Err(Failed::Rejected(error)) => Err(error),
+            Err(Failed::Dropped) => Err(conflict("Parent cannot review this offer now")),
         }
     }
 
@@ -631,6 +684,7 @@ impl Agents {
                 "The agent is running a {turn_kind} turn and cannot take this yet; try again when it ends."
             ))),
             Err(Failed::Rejected(error)) => Err(error),
+            Err(Failed::Dropped) => Err(conflict("The agent is no longer accepting this prompt")),
         }
     }
 
@@ -865,6 +919,10 @@ impl Agents {
                     release_held(process_id, &row, &hash, Some(&error.to_string()), "held").await?;
                     self.queue_changed(process_id).await;
                     return Ok(());
+                }
+                Err(Failed::Dropped) => {
+                    remove_submission(process_id, &row.message_id).await?;
+                    self.queue_changed(process_id).await;
                 }
             }
         }
@@ -1837,6 +1895,74 @@ mod focus_tests {
         assert!(
             script.log.lock().expect("log").is_empty(),
             "a held notification reaches no native host"
+        );
+    }
+
+    #[tokio::test]
+    async fn timer_callback_to_focused_bot_holds_before_native_delivery() {
+        let (app, _data, script) = test_app().await;
+        app.scope(async || {
+            seed_wake(&app).await?;
+            inbox::set_focus("assistant", true).await?;
+            let timers = laravel::resolve::<crate::timers::Timers>().await?;
+            timers.activate();
+            timers
+                .set_delay(
+                    0.0,
+                    Some("process_assistant".to_owned()),
+                    "timer body".to_owned(),
+                    None,
+                )
+                .await?;
+            timers.fire_due_now().await?;
+            let listed = inbox::list("assistant", None, 100, 0).await?;
+            assert_eq!(listed.total, 1);
+            assert_eq!(listed.items[0].kind, inbox::Kind::Timer);
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("timer hold");
+        assert!(
+            script.log.lock().expect("log").is_empty(),
+            "a held timer callback reaches no native host"
+        );
+    }
+
+    #[tokio::test]
+    async fn child_notice_to_focused_bot_holds_before_native_delivery() {
+        let (app, _data, script) = test_app().await;
+        app.scope(async || {
+            seed_wake(&app).await?;
+            db::connection(APP)?
+                .query(
+                    "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+                       ('process_child', 'project_a', 'agent', 'Child', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+                )
+                .statement()
+                .await?;
+            inbox::set_focus("assistant", true).await?;
+            let messages = laravel::resolve::<crate::agent_messages::AgentMessages>().await?;
+            let typed = messages
+                .deliver(
+                    "process_assistant",
+                    "[report from process_child: completed]\nfound it",
+                    "process_child",
+                )
+                .await?;
+            assert!(matches!(
+                typed,
+                crate::agent_messages::Typed::Queued(_)
+            ));
+            let listed = inbox::list("assistant", None, 100, 0).await?;
+            assert_eq!(listed.total, 1);
+            assert_eq!(listed.items[0].kind, inbox::Kind::AgentNotice);
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("notice hold");
+        assert!(
+            script.log.lock().expect("log").is_empty(),
+            "a held child notice reaches no native host"
         );
     }
 

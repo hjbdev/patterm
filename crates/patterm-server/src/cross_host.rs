@@ -330,6 +330,7 @@ pub fn local_deliver() -> Deliver {
             Ok(
                 match crate::agent_messages::type_into(&process_id, &text, false).await? {
                     crate::agent_messages::Typed::Uncertain => Delivery::Uncertain,
+                    crate::agent_messages::Typed::Dropped => Delivery::Uncertain,
                     crate::agent_messages::Typed::Sent
                     | crate::agent_messages::Typed::Queued(_) => Delivery::Delivered,
                 },

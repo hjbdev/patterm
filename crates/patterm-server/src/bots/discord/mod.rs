@@ -595,6 +595,12 @@ impl Discord {
             Ok(Typed::Sent | Typed::Queued(_) | Typed::Uncertain) => {
                 tracing::info!(bot = bot_id, "Discord message delivered");
             }
+            Ok(Typed::Dropped) => {
+                tracing::info!(
+                    bot = bot_id,
+                    "Discord message dropped: the project is outside the bot's purview"
+                );
+            }
             Err(error) => {
                 tracing::warn!(bot = bot_id, %error, "a Discord message could not be delivered");
                 let _ = self

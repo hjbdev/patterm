@@ -15,9 +15,11 @@ use std::time::{Duration, Instant};
 
 use laravel::db;
 use laravel::event::Event;
+use patterm_protocol::agents::DeliveryOutcome;
 use patterm_protocol::bots::{ASSISTANT_BOT_ID, Bot};
 use patterm_protocol::notifications::{
-    NotificationChange, NotificationKind, NotificationRecord, NotificationUrgency,
+    NotificationChange, NotificationKind, NotificationRecord, NotificationSource,
+    NotificationUrgency,
 };
 use serde_json::json;
 
@@ -28,7 +30,8 @@ use crate::agents::{self, Agents};
 use crate::database::APP_READ;
 use crate::mcp::Caller;
 use crate::mcp::refused;
-use crate::notifications::NotificationsChanged;
+use crate::notifications::{Dedupe, NotificationsChanged, Raise};
+use crate::routines::launch::Fallback;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 use crate::timers::{Message, Timers};
 
@@ -207,6 +210,7 @@ impl Relay {
         // Built before the slot is taken, so a failed read has nothing to
         // refund.
         let text = format!("{}\n{message}", heading(&from_process_id).await?);
+        let source_scope = inbox::scope_for_project(Some(&sender.project_id)).await?;
         let timers = laravel::resolve::<Timers>().await?;
         let taken = match timers
             .take_report_callbacks(
@@ -229,19 +233,28 @@ impl Relay {
         } else {
             format!("{text}\n\n{}", taken.texts.join("\n\n"))
         };
-        let outcome = match type_into(&process_id, &body, false).await {
-            Ok(Typed::Sent) => Outcome::Delivered,
-            Ok(Typed::Queued(detail)) => Outcome::Queued(detail),
-            Ok(Typed::Uncertain) => {
-                timers.restore_taken(taken).await?;
-                Outcome::Uncertain
-            }
-            Err(error) => {
-                timers.restore_taken(taken).await?;
-                self.release(bot_id, &from_process_id, slot);
-                return Err(error);
-            }
-        };
+        let outcome =
+            match send_scoped_prompt(&process_id, &body, source_scope.as_deref(), None).await {
+                Ok(Typed::Sent) => Outcome::Delivered,
+                Ok(Typed::Queued(detail)) => Outcome::Queued(detail),
+                Ok(Typed::Uncertain) => {
+                    timers.restore_taken(taken).await?;
+                    Outcome::Uncertain
+                }
+                Ok(Typed::Dropped) => {
+                    timers.restore_taken(taken).await?;
+                    self.release(bot_id, &from_process_id, slot);
+                    return Err(refused(format!(
+                        "send_message: {} is no longer accepting messages from this project",
+                        bot_name(&bot)
+                    )));
+                }
+                Err(error) => {
+                    timers.restore_taken(taken).await?;
+                    self.release(bot_id, &from_process_id, slot);
+                    return Err(error);
+                }
+            };
         let event_id = record_message_sent(
             sender,
             &process_id,
@@ -262,7 +275,8 @@ impl Relay {
         process_id: &str,
         text: &str,
     ) -> laravel::Result<crate::routines::launch::Handoff> {
-        if let Some(scope) = inbox::scope_for_project(run.project_id.as_deref()).await?
+        let source_scope = inbox::scope_for_project(run.project_id.as_deref()).await?;
+        if let Some(scope) = source_scope.clone()
             && inbox::hold_for(
                 bot_id,
                 Input {
@@ -286,12 +300,126 @@ impl Relay {
         else {
             return Err(refused("the target bot is not running"));
         };
-        let body = format!("{}\n{text}", heading(process_id).await?);
-        match type_into(&bot_process, &body, false).await {
-            Ok(Typed::Uncertain) => Ok(crate::routines::launch::Handoff::Uncertain),
-            Ok(Typed::Sent | Typed::Queued(_)) => Ok(crate::routines::launch::Handoff::Delivered),
-            Err(error) => Err(error),
+        let fallback = Fallback {
+            run_id: run.run_id.clone(),
+            process_id: process_id.to_owned(),
+            title: format!("{}: done", run.routine_name),
+            body: run.report.clone(),
+        };
+        // A bot in Focus mode must not take an unscoped report directly.
+        if source_scope.is_none() && inbox::holds_now(bot_id).await? {
+            notify_fallback_run(&fallback).await?;
+            return Ok(crate::routines::launch::Handoff::Delivered);
         }
+        let body = format!("{}\n{text}", heading(process_id).await?);
+        match send_scoped_prompt(&bot_process, &body, source_scope.as_deref(), Some(fallback))
+            .await?
+        {
+            Typed::Uncertain => Ok(crate::routines::launch::Handoff::Uncertain),
+            Typed::Sent | Typed::Queued(_) => Ok(crate::routines::launch::Handoff::Delivered),
+            Typed::Dropped => Err(refused(
+                "the target bot is no longer accepting reports from this project",
+            )),
+        }
+    }
+
+    /// A child's attention or failure notice routed to its parent. A focused
+    /// bot holds it before any native prompt; a revoked source project drops
+    /// it rather than leaking into focus.
+    pub async fn deliver_notice(
+        target_process_id: &str,
+        text: &str,
+        from_process_id: &str,
+    ) -> laravel::Result<Typed> {
+        if let Some(bot_id) = inbox::bot_for(target_process_id).await? {
+            let scope = inbox::scope_for_process(from_process_id).await?;
+            if let Some(scope) = scope.clone() {
+                let (heading, body) = text.split_once('\n').unwrap_or((text, ""));
+                if inbox::hold_for(
+                    &bot_id,
+                    Input {
+                        kind: Kind::AgentNotice,
+                        source_process_id: Some(from_process_id.to_owned()),
+                        source_scope: scope,
+                        title: heading.trim_matches(['[', ']']).to_owned(),
+                        body: body.to_owned(),
+                        dedupe_key: Some(format!("notice:{from_process_id}:{text}")),
+                    },
+                )
+                .await?
+                {
+                    if let Ok(relay) = laravel::resolve::<Relay>().await {
+                        relay.launched(&bot_id);
+                    }
+                    return Ok(Typed::Queued(focus_detail(&bot_id)));
+                }
+            } else if inbox::holds_now(&bot_id).await? {
+                return Ok(Typed::Dropped);
+            }
+        }
+        type_into(target_process_id, text, false).await
+    }
+
+    /// A timer callback for its owner. A focused bot holds it as a scoped
+    /// item; other owners take it as ordinary Patterm input.
+    pub(crate) async fn deliver_timer(
+        owner_process_id: &str,
+        text: &str,
+        timer_id: &str,
+        watched: &[String],
+    ) -> laravel::Result<Typed> {
+        if let Some(bot_id) = inbox::bot_for(owner_process_id).await? {
+            if let Some(scope) = timer_scope(&bot_id, watched).await? {
+                if inbox::hold_for(
+                    &bot_id,
+                    Input {
+                        kind: Kind::Timer,
+                        source_process_id: None,
+                        source_scope: scope,
+                        title: format!("Timer {timer_id} fired"),
+                        body: text.to_owned(),
+                        dedupe_key: Some(format!("timer:{timer_id}")),
+                    },
+                )
+                .await?
+                {
+                    if let Ok(relay) = laravel::resolve::<Relay>().await {
+                        relay.launched(&bot_id);
+                    }
+                    return Ok(Typed::Queued(focus_detail(&bot_id)));
+                }
+            } else if inbox::holds_now(&bot_id).await? {
+                return Ok(Typed::Dropped);
+            }
+        }
+        type_into(owner_process_id, text, false).await
+    }
+
+    /// The latest admission check for a bot-bound prompt: the bot is still on
+    /// and its project still exists in the bot's purview. A revoked routine
+    /// report falls back to the user once, without re-sending to the bot.
+    pub(crate) async fn allow_held_prompt(
+        process_id: &str,
+        resolved: &crate::agents::prompts::Resolved,
+    ) -> laravel::Result<bool> {
+        let Some(bot_id) = inbox::bot_for(process_id).await? else {
+            return Ok(true);
+        };
+        let Some(scope) = resolved.source_scope.as_deref() else {
+            return Ok(true);
+        };
+        let Some(bot) = super::settings::bot(&bot_id).await? else {
+            return Ok(false);
+        };
+        if bot.enabled && inbox::scope_allowed(&bot, scope).await? {
+            return Ok(true);
+        }
+        if let Some(fallback) = &resolved.routine_fallback
+            && inbox::scope_is_live(scope).await?
+        {
+            notify_fallback_run(fallback).await?;
+        }
+        Ok(false)
     }
 
     fn reserve(&self, bot_id: &str, from_process_id: &str) -> laravel::Result<u64> {
@@ -511,6 +639,25 @@ impl Relay {
         if !bot.enabled {
             return;
         }
+        // The batch gathered up to five seconds ago: recheck each source
+        // against the bot's current purview and drop revoked projects.
+        let mut allowed = Vec::new();
+        for notification in items {
+            let scope = match notification_scope(&notification).await {
+                Ok(scope) => scope,
+                Err(error) => {
+                    tracing::warn!(%error, bot = bot_id, "a notification digest's scope could not be read");
+                    continue;
+                }
+            };
+            if notification_allowed(&bot, scope.as_deref()) {
+                allowed.push(notification);
+            }
+        }
+        if allowed.is_empty() {
+            return;
+        }
+        let items = allowed;
         if bot.focus
             && (inbox::focus(bot_id)
                 .await
@@ -522,9 +669,7 @@ impl Relay {
                     .is_some_and(|listed| listed.total > 0))
         {
             for notification in items {
-                if let Ok(Some(scope)) =
-                    inbox::scope_for_project(notification.project_id.as_deref()).await
-                {
+                if let Some(scope) = notification_scope(&notification).await.ok().flatten() {
                     let _ =
                         inbox::hold_for(bot_id, notification_input(&notification, &scope)).await;
                 }
@@ -676,6 +821,150 @@ pub async fn notification_changed(event: Event<NotificationsChanged>) {
     if let Err(error) = relay.handle_notification(notification.clone()).await {
         tracing::warn!(%error, "a bot notification digest failed");
     }
+}
+
+/// Sends a bot-bound prompt with its immutable scope, so a held one is
+/// rechecked after wake, memory or a compaction before native handoff.
+async fn send_scoped_prompt(
+    process_id: &str,
+    text: &str,
+    source_scope: Option<&str>,
+    routine_fallback: Option<Fallback>,
+) -> laravel::Result<Typed> {
+    let agents: Arc<Agents> = laravel::resolve::<Agents>().await?.into();
+    let sent = agents
+        .send_scoped(
+            process_id,
+            text,
+            source_scope.map(str::to_owned),
+            routine_fallback,
+        )
+        .await?;
+    Ok(match sent.delivery {
+        DeliveryOutcome::Accepted => Typed::Sent,
+        DeliveryOutcome::Held => match sent.error {
+            Some(detail) => Typed::Queued(detail),
+            None => Typed::Sent,
+        },
+        DeliveryOutcome::Uncertain => Typed::Uncertain,
+        DeliveryOutcome::Dropped => Typed::Dropped,
+    })
+}
+
+/// A timer's source scope: the projects it watched, checked against the
+/// bot's current purview. No watched process means an owner-level reminder.
+async fn timer_scope(bot_id: &str, watched: &[String]) -> laravel::Result<Option<String>> {
+    let Some(bot) = super::settings::bot(bot_id).await? else {
+        return Ok(None);
+    };
+    if watched.is_empty() {
+        return Ok(match &bot.purview {
+            patterm_protocol::bots::BotPurview::All => Some("workspace".to_owned()),
+            patterm_protocol::bots::BotPurview::Projects { project_ids } => {
+                for project_id in project_ids {
+                    let scope = format!("project:{project_id}");
+                    if inbox::scope_allowed(&bot, &scope).await? {
+                        return Ok(Some(scope));
+                    }
+                }
+                None
+            }
+            patterm_protocol::bots::BotPurview::None => None,
+        });
+    }
+    let mut scopes: Vec<String> = Vec::new();
+    for process_id in watched {
+        // A paired host's process has no local project scope.
+        if process_id.contains(':') {
+            continue;
+        }
+        let Some(scope) = inbox::scope_for_process(process_id).await? else {
+            return Ok(None);
+        };
+        if !inbox::scope_allowed(&bot, &scope).await? {
+            return Ok(None);
+        }
+        if !scopes.contains(&scope) {
+            scopes.push(scope);
+        }
+    }
+    Ok(scopes.into_iter().next())
+}
+
+/// A routine report that could not reach its bot reaches the user instead,
+/// once, unless the run later reported a problem or no findings.
+async fn notify_fallback_run(fallback: &Fallback) -> laravel::Result<()> {
+    #[derive(db::FromRow)]
+    struct Run {
+        process_id: Option<String>,
+        report_status: Option<String>,
+        name: String,
+        report: Option<String>,
+        excerpt: Option<String>,
+    }
+    let run: Option<Run> = db::connection(APP_READ)?
+        .query(
+            "select routine_runs.process_id, routine_runs.report_status, routines.name,
+               routine_runs.report, routine_runs.excerpt
+             from routine_runs join routines on routines.id = routine_runs.routine_id
+             where routine_runs.id = ?",
+        )
+        .bind(&fallback.run_id)
+        .select_one_as()
+        .await?;
+    if run.as_ref().is_some_and(|run| {
+        run.report_status
+            .as_deref()
+            .is_some_and(|status| status != "completed")
+    }) {
+        return Ok(());
+    }
+    let process_id = run
+        .as_ref()
+        .and_then(|run| run.process_id.clone())
+        .unwrap_or_else(|| fallback.process_id.clone());
+    let title = run
+        .as_ref()
+        .map(|run| format!("{}: done", run.name))
+        .unwrap_or_else(|| fallback.title.clone());
+    let body = run
+        .as_ref()
+        .and_then(|run| run.report.clone().or_else(|| run.excerpt.clone()))
+        .unwrap_or_else(|| fallback.body.clone());
+    let messages = laravel::resolve::<crate::agent_messages::AgentMessages>().await?;
+    crate::notifications::raise(
+        &messages,
+        Raise {
+            process_id: Some(&process_id),
+            title: Some(&title),
+            body: Some(&body),
+            dedupe: Dedupe::Key(format!("routine-report:{}", fallback.run_id)),
+            ..Raise::new(NotificationSource::Runtime, NotificationKind::Message)
+        },
+    )
+    .await?;
+    Ok(())
+}
+
+/// A notification's immutable source scope, or none if its project is gone
+/// or not user-facing.
+async fn notification_scope(notification: &NotificationRecord) -> laravel::Result<Option<String>> {
+    match notification.project_id.as_deref() {
+        Some(project_id) => inbox::scope_for_project(Some(project_id)).await,
+        None => Ok(Some("workspace".to_owned())),
+    }
+}
+
+fn notification_allowed(bot: &Bot, scope: Option<&str>) -> bool {
+    let Some(scope) = scope else {
+        return false;
+    };
+    if scope == "workspace" {
+        return bot.purview == patterm_protocol::bots::BotPurview::All;
+    }
+    scope
+        .strip_prefix("project:")
+        .is_some_and(|project_id| bot.purview.allows(project_id))
 }
 
 /// The message's sender, as a bot reads it. Never phrased as the user.
