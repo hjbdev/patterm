@@ -91,6 +91,10 @@ struct Pending {
     retry_at: Instant,
     failures: u32,
     cancel: Option<Cancel>,
+    /// The result waiting for or occupying its FIFO admission slot. It
+    /// shares its cancellation with the provider call, so an activity
+    /// change can still stop it after the provider returned.
+    admission: Option<SummaryAdmission>,
     batch_started: Option<Instant>,
     source_revision: Option<i64>,
 }
@@ -103,6 +107,7 @@ impl Pending {
             retry_at: now,
             failures: 0,
             cancel: None,
+            admission: None,
             batch_started: None,
             source_revision: None,
         }
@@ -148,6 +153,17 @@ impl Cancel {
                 return;
             }
         }
+    }
+}
+
+/// Stops one thread's provider call and any result already queued for
+/// admission.
+fn stop_pending(pending: &mut Pending) {
+    if let Some(cancel) = pending.cancel.take() {
+        cancel.cancel();
+    }
+    if let Some(admission) = pending.admission.take() {
+        admission.cancel();
     }
 }
 
@@ -296,13 +312,18 @@ impl AutoSummaries {
         self.wake.notify_one();
     }
 
+    fn mark_dirty(&self) {
+        let mut state = self.state();
+        state.dirty = true;
+        drop(state);
+        self.wake.notify_one();
+    }
+
     /// A setting save or cancellation invalidates every prepared result.
     pub fn settings_changed(&self) {
         let mut state = self.state();
         for pending in state.pending.values_mut() {
-            if let Some(cancel) = pending.cancel.take() {
-                cancel.cancel();
-            }
+            stop_pending(pending);
         }
         state.pending.clear();
         state.last_error = None;
@@ -404,7 +425,13 @@ impl AutoSummaries {
                 earliest = earliest.min(at);
                 continue;
             }
-            let Some(batch) = self.prepare(&thread).await else {
+            let Some((batch, coverage)) = self.prepare(&thread).await else {
+                continue;
+            };
+            if let Some(coverage) = coverage {
+                self.publish_coverage(&thread.process_id, coverage).await;
+            }
+            let Some(batch) = batch else {
                 continue;
             };
             let now = Instant::now();
@@ -476,14 +503,12 @@ impl AutoSummaries {
             if live.contains_key(process_id.as_str()) {
                 return true;
             }
-            if let Some(cancel) = pending.cancel.take() {
-                cancel.cancel();
-            }
+            stop_pending(pending);
             false
         });
     }
 
-    async fn prepare(&self, thread: &Thread) -> Option<SummaryBatch> {
+    async fn prepare(&self, thread: &Thread) -> Option<(Option<SummaryBatch>, Option<Coverage>)> {
         let running = laravel::resolve::<HistoryService>()
             .await
             .ok()?
@@ -494,14 +519,53 @@ impl AutoSummaries {
         let mask = SummaryMask::new(&known);
         let context = context(thread).await.ok()?;
         match AutoSummaryHistory::new(&running.history)
-            .prepare(&thread.identity(), context, &mask)
+            .prepare_with_coverage(&thread.identity(), context, &mask)
             .await
         {
-            Ok(batch) => batch,
+            Ok(prepared) => Some(prepared),
             Err(error) => {
                 tracing::debug!(process = %thread.process_id, %error, "an auto-summary batch could not be prepared");
                 None
             }
+        }
+    }
+
+    /// Publishes a guarded coverage change, such as a rewritten history
+    /// marking the cursor stale, without touching the visible recap or
+    /// title.
+    async fn publish_coverage(&self, process_id: &str, coverage: Coverage) {
+        if coverage != Coverage::Stale {
+            return;
+        }
+        let changed = async {
+            Ok::<_, laravel::Error>(
+                db::connection(APP)?
+                    .query(
+                        "update processes set auto_summary_coverage = ?
+                         where id = ? and auto_summary_coverage is not ?",
+                    )
+                    .bind(coverage.as_str())
+                    .bind(process_id)
+                    .bind(coverage.as_str())
+                    .statement()
+                    .await?
+                    .rows_affected(),
+            )
+        }
+        .await;
+        match changed {
+            Ok(rows) if rows > 0 => {
+                if let Err(error) = (crate::events::DataChanged {
+                    topics: vec![patterm_protocol::changes::ChangeTopic::Workbench],
+                })
+                .dispatch()
+                .await
+                {
+                    tracing::warn!(%error, "a stale summary coverage event failed");
+                }
+            }
+            Ok(_) => {}
+            Err(error) => tracing::debug!(%error, "summary coverage could not be published"),
         }
     }
 
@@ -620,6 +684,29 @@ impl AutoSummaries {
             self.finish(&process_id, &cancel);
             return;
         };
+        // Publish the same cancellation to the queued admission before it
+        // enters the FIFO. A permission/question transition can then stop a
+        // result that has not reached its commit fence yet.
+        let published = {
+            let mut state = self.state();
+            match state.pending.get_mut(&process_id) {
+                Some(pending)
+                    if pending
+                        .cancel
+                        .as_ref()
+                        .is_some_and(|current| current.same(&cancel)) =>
+                {
+                    pending.admission = Some(admission.clone());
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !published || cancel.is_cancelled() {
+            admission.cancel();
+            self.finish(&process_id, &cancel);
+            return;
+        }
         let queue = match laravel::resolve::<HistoryService>().await {
             Ok(history) => match history.get() {
                 Ok(running) => Some(running.queue.clone()),
@@ -695,6 +782,7 @@ impl AutoSummaries {
                 .is_some_and(|current| current.same(cancel))
         {
             pending.cancel = None;
+            pending.admission = None;
         }
         state.dirty = true;
         drop(state);
@@ -720,16 +808,22 @@ impl AutoSummaries {
         self.wake.notify_one();
     }
 
-    fn cancel_thread(&self, process_id: &str) {
+    fn cancel_thread(&self, process_id: &str) -> bool {
         let mut state = self.state();
-        if let Some(pending) = state.pending.remove(process_id)
-            && let Some(cancel) = pending.cancel
-        {
-            cancel.cancel();
+        let stopped = state
+            .pending
+            .get(process_id)
+            .is_some_and(|pending| pending.cancel.is_some() || pending.admission.is_some());
+        if !stopped {
+            return false;
+        }
+        if let Some(mut pending) = state.pending.remove(process_id) {
+            stop_pending(&mut pending);
         }
         state.dirty = true;
         drop(state);
         self.wake.notify_one();
+        true
     }
 
     /// Runs the Settings test with the setting the panel is about to save.
@@ -853,8 +947,10 @@ impl AutoSummaries {
             }
             Operation::Cancel => summary.cancel(&identity).await?,
         }
-        if operation.changes() {
-            self.cancel_thread(&thread.process_id);
+        if operation.changes() && !self.cancel_thread(&thread.process_id) {
+            // The control changed what the scheduler should do even when no
+            // call was running, such as a pause or a rebuild.
+            self.mark_dirty();
         }
 
         let mut snapshot = summary.snapshot().await?;
@@ -914,15 +1010,24 @@ pub fn history_changed() {
 /// An activity change can end a turn or leave an agent waiting on the owner.
 #[laravel::event::listener]
 pub async fn activity_changed(event: laravel::event::Event<crate::events::ActivityChanged>) {
+    let waiting = matches!(event.activity.as_str(), "permission" | "question");
     if !matches!(
         event.previous.as_str(),
         "permission" | "question" | "working" | "thinking"
-    ) && !matches!(event.activity.as_str(), "permission" | "question")
+    ) && !waiting
     {
         return;
     }
     if let Ok(service) = laravel::resolve::<AutoSummaries>().await {
-        service.touch(&event.process_id);
+        if waiting {
+            // The owner must answer before this thread can be summarised.
+            // Cancel now rather than waiting for the next sweep, which may
+            // be at its job limit or not due.
+            service.cancel_thread(&event.process_id);
+        } else {
+            // Moving off a request lets the thread be prepared again.
+            service.touch(&event.process_id);
+        }
     }
 }
 
@@ -958,11 +1063,6 @@ async fn threads() -> laravel::Result<Vec<Thread>> {
 }
 
 async fn context(thread: &Thread) -> laravel::Result<SummaryContext> {
-    let clean = |text: &str, max: usize| {
-        crate::conversations::text::head_utf8(text, max)
-            .0
-            .to_owned()
-    };
     let references: Vec<(Option<String>, Option<String>)> = db::connection(APP_READ)?
         .query(
             "select r.title, r.identifier from session_references sr
@@ -983,27 +1083,27 @@ async fn context(thread: &Thread) -> laravel::Result<SummaryContext> {
     let references = references
         .into_iter()
         .map(|(title, identifier)| {
-            clean(
-                &[identifier, title]
-                    .into_iter()
-                    .flatten()
-                    .collect::<Vec<_>>()
-                    .join(": "),
-                160,
-            )
+            [identifier, title]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(": ")
         })
         .collect();
     let todos = todos
         .into_iter()
-        .map(|(title, status)| clean(&format!("{title} ({status})"), 160))
+        .map(|(title, status)| format!("{title} ({status})"))
         .collect();
     let name = thread
         .display_name
         .as_deref()
         .filter(|name| !name.is_empty())
         .unwrap_or(&thread.name);
+    // The history batch masks each field and then caps it. Clipping here
+    // first could cut through a known vault value and leave its prefix
+    // unmatchable.
     Ok(SummaryContext {
-        thread_name: Some(Some(clean(name, 160))),
+        thread_name: Some(Some(name.to_owned())),
         references: Some(references),
         todos: Some(todos),
         previous_summary: Some(
@@ -1011,21 +1111,21 @@ async fn context(thread: &Thread) -> laravel::Result<SummaryContext> {
                 .auto_summary
                 .as_deref()
                 .filter(|text| !text.is_empty())
-                .map(|text| clean(text, 600)),
+                .map(str::to_owned),
         ),
         previous_title: Some(
             thread
                 .auto_title
                 .as_deref()
                 .filter(|text| !text.is_empty())
-                .map(|text| clean(text, 160)),
+                .map(str::to_owned),
         ),
         native_title: Some(
             thread
                 .last_title
                 .as_deref()
                 .filter(|text| !text.is_empty())
-                .map(|text| clean(text, 160)),
+                .map(str::to_owned),
         ),
         ..SummaryContext::default()
     })

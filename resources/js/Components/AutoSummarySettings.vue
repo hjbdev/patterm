@@ -56,6 +56,7 @@ import SettingsSection from './settings/SettingsSection.vue';
 import { useSettingsHost } from './settings/settingsHost';
 import { autosave } from '../Composables/useSettingsAutosave';
 import { harnessModels } from '../lib/serverQuery';
+import { settingsApi, typedApi } from '../api/client';
 
 interface CatalogModel { id: string; label: string; reasoning: string[]; defaultReasoning: string | null; }
 interface ProviderCatalog { error: string | null; models: CatalogModel[]; }
@@ -178,9 +179,11 @@ watch(() => JSON.stringify(draft.value), () => { testPassed.value = false; });
 onMounted(async () => {
   try {
     const [result, models] = await Promise.all([
-      (host
-        ? window.patterm.call('settings_summaries_get', {}, host)
-        : window.patterm.autoSummarySettings()) as Promise<{ settings: unknown; providers: typeof providers.value; lastError: string | null }>,
+      (typedApi()
+        ? settingsApi.autoSummaries(host ?? undefined)
+        : host
+          ? window.patterm.call('settings_summaries_get', {}, host)
+          : window.patterm.autoSummarySettings()) as Promise<{ settings: unknown; providers: typeof providers.value; lastError: string | null }>,
       // The model list is optional; the model can still be typed without it.
       Promise.resolve().then(() => host
         ? window.patterm.call('harness_models', {}, host) as Promise<{ providers?: typeof catalog.value }>
@@ -230,9 +233,11 @@ function createBatch(): SaveBatch {
 // settings before showing success or computing the next field patch, keeping
 // this panel's raw edits over the fields it actually touched.
 async function reconcile(attempt: Settings | null): Promise<void> {
-  const result = await (host
-    ? window.patterm.call('settings_summaries_get', {}, host)
-    : window.patterm.autoSummarySettings()) as { settings: unknown };
+  const result = await (typedApi()
+    ? settingsApi.autoSummaries(host ?? undefined)
+    : host
+      ? window.patterm.call('settings_summaries_get', {}, host)
+      : window.patterm.autoSummarySettings()) as { settings: unknown };
   const actual = autoSummarySettingsInput.parse(result.settings);
   const before = autoSummarySettingsInput.parse(JSON.parse(saved));
   saved = JSON.stringify(actual);
@@ -267,10 +272,14 @@ async function run(first: SaveBatch): Promise<void> {
       current.payload = payload;
       if (JSON.stringify(payload) !== saved) {
         const changed = changedFields(autoSummarySettingsInput.parse(JSON.parse(saved)), payload);
-        // A paired host may replace the whole value, so it gets all of it.
-        const response = autoSummarySettingsInput.parse(await (host
-          ? window.patterm.call('settings_summaries_update', payload, host)
-          : window.patterm.autoSummarySettingsUpdate(payload, changed)));
+        // A typed Rust host merges the changed fields. The TypeScript server
+        // and Electron keep their legacy whole-value call, including a paired
+        // TypeScript host.
+        const response = autoSummarySettingsInput.parse(await (typedApi()
+          ? settingsApi.updateAutoSummaries(changed, host ?? undefined)
+          : host
+            ? window.patterm.call('settings_summaries_update', payload, host)
+            : window.patterm.autoSummarySettingsUpdate(payload, changed)));
         saved = JSON.stringify(response);
         // Keep raw edits made while this request was in flight on top of the reply.
         draft.value = applyChanges(response, changedFields(payload, draft.value));
@@ -336,7 +345,11 @@ async function test() {
   testPassed.value = false;
   try {
     const payload = autoSummarySettingsInput.parse(draft.value);
-    await (host ? window.patterm.call('settings_summaries_test', payload, host) : window.patterm.autoSummaryTest(payload));
+    await (typedApi()
+      ? settingsApi.testAutoSummaries(payload, host ?? undefined)
+      : host
+        ? window.patterm.call('settings_summaries_test', payload, host)
+        : window.patterm.autoSummaryTest(payload));
     testPassed.value = true;
   }
   catch (caught) { error.value = caught instanceof Error ? caught.message : 'Summariser test failed.'; }

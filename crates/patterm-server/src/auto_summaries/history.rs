@@ -407,16 +407,29 @@ impl<'a> AutoSummaryHistory<'a> {
         context: SummaryContext,
         mask: &SummaryMask,
     ) -> laravel::Result<Option<SummaryBatch>> {
+        Ok(self.prepare_with_coverage(identity, context, mask).await?.0)
+    }
+
+    /// [`prepare`](Self::prepare) with the coverage observed in the same
+    /// snapshot, so a thread with no batch can still report a stale cursor
+    /// without a second history read.
+    pub async fn prepare_with_coverage(
+        &self,
+        identity: &SummaryIdentity<'_>,
+        context: SummaryContext,
+        mask: &SummaryMask,
+    ) -> laravel::Result<(Option<SummaryBatch>, Option<Coverage>)> {
         let mut snapshot = self.snapshot().await?;
         let Some(thread) = snapshot.load(identity).await? else {
-            return Ok(None);
+            return Ok((None, None));
         };
+        let coverage = thread.coverage();
         let Some(mut batch) = snapshot.batch(&thread, context, mask).await? else {
-            return Ok(None);
+            return Ok((None, Some(coverage)));
         };
         batch.prepared_session = identity.session_id.to_owned();
         batch.prepared_resume = identity.resume_id.map(str::to_owned);
-        Ok(Some(batch))
+        Ok((Some(batch), Some(coverage)))
     }
 
     /// Final result shape before persistence: clean, clip and mask every

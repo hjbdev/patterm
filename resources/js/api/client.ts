@@ -90,9 +90,16 @@ export const settingsApi = {
   layout: () => apiRequest<WorkspaceLayout>('GET', '/api/settings/layout'),
   idleCompaction: (host?: Host) => apiRequest<IdleCompaction>('GET', on('/api/settings/idle-compaction', host)),
   updateIdleCompaction: (value: IdleCompactionSettings, host?: Host) => apiRequest<IdleCompactionSettings>('PUT', on('/api/settings/idle-compaction', host), value),
-  autoSummaries: () => apiRequest<AutoSummaryStatus>('GET', '/api/settings/auto-summaries'),
+  autoSummaries: (host?: Host) => apiRequest<AutoSummaryStatus>('GET', on('/api/settings/auto-summaries', host)),
   // Changes only the fields it names, keeping the rest as stored.
-  updateAutoSummaries: (changed: AutoSummarySettingsPatch) => apiRequest<AutoSummarySettings>('PUT', '/api/settings/auto-summaries', changed)
+  updateAutoSummaries: (changed: AutoSummarySettingsPatch, host?: Host) => apiRequest<AutoSummarySettings>('PUT', on('/api/settings/auto-summaries', host), changed),
+  testAutoSummaries: (value: AutoSummarySettingsPatch, host?: Host) => apiRequest<{ ok: true }>('POST', on('/api/settings/auto-summaries/test', host), value),
+  controlAutoSummaries: (sessionId: string, projectId: string, operation: 'inspect' | 'rebuild' | 'cancel' | 'resume', host?: Host) =>
+    apiRequest<{ coverage: string; processedMessages: number; totalMessages: number; estimatedCalls: number; rebuilding: boolean; paused: boolean; enabled: boolean }>(
+      'POST',
+      on('/api/settings/auto-summaries/control', host),
+      { session_id: sessionId, project_id: projectId, operation }
+    )
 };
 
 // Owner-local semantic search: the model and index never leave this host, so
