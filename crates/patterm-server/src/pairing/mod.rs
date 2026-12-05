@@ -15,19 +15,20 @@ pub mod methods;
 pub mod projects;
 mod transport;
 
+mod dial;
+mod link;
+
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::hosts::{PeerDirection, PeerLinkState, PeerLinkStatus};
-use serde::Deserialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::app::App;
@@ -37,18 +38,18 @@ use crate::time::now_iso;
 use crate::util::lock;
 pub use hosts::Codes;
 pub use transport::MAX_FRAME_BYTES;
-use transport::{Hold, Incoming, Outgoing, Received, Transport};
+use transport::{Hold, Outgoing, Received};
 
 /// Hosts upgrade together, so v3 talks only to v3.
 pub const PROTOCOL_VERSION: i64 = 3;
 pub const PEER_LINK_PATH: &str = "/api/peer/link";
 pub const PEER_PAIR_PATH: &str = "/api/peer/pair";
 
-const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
-const HEARTBEAT: Duration = Duration::from_secs(15);
-const BACKOFF_MS: [u64; 6] = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000];
+pub(super) const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const HEARTBEAT: Duration = Duration::from_secs(15);
+pub(super) const BACKOFF_MS: [u64; 6] = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000];
 /// How long a closing link waits for the other side's close frame.
-const CLOSE_GRACE: Duration = Duration::from_secs(2);
+pub(super) const CLOSE_GRACE: Duration = Duration::from_secs(2);
 
 pub const CLOSE_PROTOCOL: u16 = 4000;
 pub const CLOSE_INCOMPATIBLE: u16 = 4001;
@@ -57,7 +58,7 @@ pub const CLOSE_UNPAIRED: u16 = 4003;
 
 /// Ingress: a request's frame bytes count from receipt until its reply is
 /// sent, waiting or running.
-const PEER_RUNNING: usize = 16;
+pub(super) const PEER_RUNNING: usize = 16;
 const PEER_REQUESTS: usize = 64;
 const PEER_BYTES: usize = 32 * 1024 * 1024;
 const SERVER_REQUESTS: usize = 256;
@@ -67,11 +68,11 @@ const EGRESS_REQUESTS: usize = 64;
 const EGRESS_BYTES: usize = 32 * 1024 * 1024;
 
 /// A request's deadline when it names none, and the bounds on one it names.
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
-const MAX_TIMEOUT: Duration = Duration::from_secs(120);
+pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
+pub(super) const MAX_TIMEOUT: Duration = Duration::from_secs(120);
 
-const BUSY: &str = "Too many requests are waiting; try again.";
-const WAITED: &str = "The request waited too long; try again.";
+pub(super) const BUSY: &str = "Too many requests are waiting; try again.";
+pub(super) const WAITED: &str = "The request waited too long; try again.";
 
 /// The host a request came from, taken from its authenticated link, never
 /// from its params.
@@ -159,162 +160,8 @@ pub struct PeerRefused {
     pub reason: String,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
-enum Frame {
-    Hello {
-        protocol_version: f64,
-        host_id: String,
-        name: String,
-    },
-    Request {
-        id: u64,
-        method: String,
-        #[serde(default)]
-        params: Option<Value>,
-        #[serde(default)]
-        timeout_ms: Option<u64>,
-    },
-    Response {
-        id: u64,
-        #[serde(default)]
-        result: Option<Value>,
-        #[serde(default)]
-        error: Option<RemoteError>,
-    },
-    Event {
-        event: String,
-        #[serde(default)]
-        payload: Option<Value>,
-    },
-}
-
-#[derive(Deserialize)]
-struct RemoteError {
-    status: u16,
-    message: String,
-}
-
-type Reply = Result<Value, PeerError>;
-
-/// One installed link: a generation.
-struct Link {
-    host_id: String,
-    generation: u64,
-    /// The host that opened the socket. When both dial, both keep the link
-    /// the lower host ID opened.
-    dialed_by: String,
-    outgoing: mpsc::UnboundedSender<Outgoing>,
-    buffered: Arc<AtomicUsize>,
-    stop: watch::Sender<bool>,
-    /// Set when the generation is retired or ends.
-    closed: watch::Sender<bool>,
-    pending: transport::Pending,
-    next_id: AtomicU64,
-}
-
-impl Link {
-    /// Queues a text frame; past the egress bound the link closes instead.
-    fn send(&self, frame: String) -> bool {
-        if *self.closed.borrow() {
-            return false;
-        }
-        let bytes = frame.len();
-        if self.buffered.fetch_add(bytes, Ordering::Relaxed) + bytes > EGRESS_BYTES {
-            self.buffered.fetch_sub(bytes, Ordering::Relaxed);
-            tracing::warn!(host = %self.host_id, "a peer link fell behind; closing it");
-            self.terminate();
-            return false;
-        }
-        if self.outgoing.send(Outgoing::Text(frame, bytes)).is_err() {
-            self.buffered.fetch_sub(bytes, Ordering::Relaxed);
-            return false;
-        }
-        true
-    }
-
-    /// Queues a binary frame under the same egress bound as text.
-    fn send_binary(&self, frame: axum::body::Bytes) -> bool {
-        if *self.closed.borrow() {
-            return false;
-        }
-        let bytes = frame.len();
-        if self.buffered.fetch_add(bytes, Ordering::Relaxed) + bytes > EGRESS_BYTES {
-            self.buffered.fetch_sub(bytes, Ordering::Relaxed);
-            tracing::warn!(host = %self.host_id, "a peer link fell behind; closing it");
-            self.terminate();
-            return false;
-        }
-        if self.outgoing.send(Outgoing::Binary(frame)).is_err() {
-            self.buffered.fetch_sub(bytes, Ordering::Relaxed);
-            return false;
-        }
-        true
-    }
-
-    fn close(&self, code: u16, reason: &str) {
-        let _ = self.outgoing.send(Outgoing::Close(code, reason.to_owned()));
-        self.end();
-    }
-
-    fn terminate(&self) {
-        let _ = self.stop.send(true);
-        self.end();
-    }
-
-    /// Marks the generation closed and fails its own pending calls.
-    fn end(&self) {
-        self.closed.send_replace(true);
-        let pending: Vec<_> = lock(&self.pending).drain().collect();
-        for (_, waiting) in pending {
-            let _ = waiting.send(Err(PeerError::Closed));
-        }
-    }
-
-    fn respond(&self, id: u64, reply: Result<Value, (u16, String)>) {
-        let frame = match reply {
-            Ok(result) => json!({ "type": "response", "id": id, "result": result }),
-            Err((status, message)) => json!({
-                "type": "response",
-                "id": id,
-                "error": { "status": status, "message": message },
-            }),
-        };
-        self.send(frame.to_string());
-    }
-}
-
-/// What the other end of a socket must turn out to be.
-enum Expected {
-    /// Another host dialled with this grant's credential.
-    Inbound(hosts::Grant),
-    /// This host dialled the row whose sealed credential is `sealed`.
-    Outbound { host_id: String, sealed: Vec<u8> },
-}
-
-impl Expected {
-    fn host_id(&self) -> &str {
-        match self {
-            Self::Inbound(grant) => &grant.host_id,
-            Self::Outbound { host_id, .. } => host_id,
-        }
-    }
-}
-
-/// How a link ended.
-#[derive(Debug, Default)]
-struct LinkEnd {
-    code: Option<u16>,
-    reason: String,
-    installed: bool,
-    /// The version the other host's hello named, if one arrived.
-    peer_version: Option<f64>,
-}
-
-struct Dialer {
-    wake: Notify,
-    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
-}
+use dial::Dialer;
+use link::{Expected, Frame, Link, Reply};
 
 #[derive(Default)]
 struct Counts {
@@ -329,7 +176,7 @@ struct Ingress {
 }
 
 /// A request's place in the ingress bounds, given back on drop.
-struct Admission {
+pub(super) struct Admission {
     inner: Arc<Inner>,
     host_id: String,
     bytes: usize,
@@ -460,7 +307,7 @@ impl Peers {
         }
     }
 
-    fn stopping(&self) -> bool {
+    pub(super) fn stopping(&self) -> bool {
         self.inner.stopping.load(Ordering::Relaxed)
     }
 
@@ -797,7 +644,7 @@ impl Peers {
             .is_some_and(|current| current.generation == link.generation)
     }
 
-    async fn set_status(
+    pub(super) async fn set_status(
         &self,
         app: &App,
         host_id: &str,
@@ -826,7 +673,7 @@ impl Peers {
     }
 
     /// Tells the owner once per reason that a host refused this one.
-    async fn refused(&self, app: &App, host_id: &str, reason: &str) {
+    pub(super) async fn refused(&self, app: &App, host_id: &str, reason: &str) {
         {
             let mut state = lock(&self.inner.state);
             if state.refusals.get(host_id).map(String::as_str) == Some(reason) {
@@ -876,423 +723,8 @@ impl Peers {
         }
     }
 
-    fn has_dialer(&self, host_id: &str) -> bool {
+    pub(super) fn has_dialer(&self, host_id: &str) -> bool {
         lock(&self.inner.state).dialers.contains_key(host_id)
-    }
-
-    /// Dials an outbound peer until it's no longer paired, with backoff.
-    async fn dial_loop(&self, app: App, host_id: String, dialer: Arc<Dialer>) {
-        let mut attempt = 0usize;
-        let mut error: Option<String> = None;
-        loop {
-            if self.stopping() {
-                return;
-            }
-            match pairing_blocked(&app).await {
-                Ok(None) => {}
-                Ok(Some(_)) => {
-                    dialer.wake.notified().await;
-                    continue;
-                }
-                Err(failure) => {
-                    tracing::error!(%failure, "pairing admission check failed");
-                    tokio::time::sleep(Duration::from_millis(BACKOFF_MS[5])).await;
-                    continue;
-                }
-            }
-            if self.connected(&host_id) {
-                // The peer dialled this host; look again later in case it
-                // stops.
-                wait(&dialer, Duration::from_millis(BACKOFF_MS[5])).await;
-                continue;
-            }
-            self.set_status(&app, &host_id, PeerLinkState::Connecting, error.clone())
-                .await;
-            let outcome = self.dial_once(&app, &host_id).await;
-            let (failure, refused, jump) = match outcome {
-                Dialled::Unpaired => return,
-                Dialled::Refused(401) => {
-                    let name = peer_name(&app.db, &host_id).await;
-                    (
-                        Some(format!("{name} no longer accepts this host. Pair again.")),
-                        true,
-                        false,
-                    )
-                }
-                Dialled::Refused(status) => (
-                    Some(format!("The host answered HTTP {status}.")),
-                    false,
-                    false,
-                ),
-                Dialled::Failed(message) => (Some(message), false, false),
-                Dialled::Linked(end) => {
-                    if end.installed {
-                        attempt = 0;
-                    }
-                    match end.code {
-                        Some(CLOSE_INCOMPATIBLE) => (
-                            Some(incompatible_reason(&app.db, &host_id, end.peer_version).await),
-                            true,
-                            true,
-                        ),
-                        Some(CLOSE_UNPAIRED) => (
-                            Some(
-                                "The other host no longer has this host paired. Pair again."
-                                    .to_owned(),
-                            ),
-                            true,
-                            false,
-                        ),
-                        Some(CLOSE_PROTOCOL) => (
-                            Some(format!(
-                                "The link failed: {}.",
-                                if end.reason.is_empty() {
-                                    "protocol error"
-                                } else {
-                                    &end.reason
-                                }
-                            )),
-                            false,
-                            false,
-                        ),
-                        _ if end.installed => (None, false, false),
-                        _ => (Some("Could not connect.".to_owned()), false, false),
-                    }
-                }
-            };
-            error = failure;
-            if let Some(failure) = &error {
-                if let Err(problem) = hosts::record_connection(&app.db, &host_id, Some(failure)).await
-                {
-                    tracing::error!(%problem, "recording peer connection failure failed");
-                }
-                if refused {
-                    self.refused(&app, &host_id, failure).await;
-                }
-            }
-            if jump {
-                attempt = attempt.max(BACKOFF_MS.len() - 1);
-            }
-            let step = BACKOFF_MS[attempt.min(BACKOFF_MS.len() - 1)];
-            attempt += 1;
-            let jitter = 0.8 + rand::random::<f64>() * 0.4;
-            if !self.connected(&host_id) {
-                self.set_status(&app, &host_id, PeerLinkState::Connecting, error.clone())
-                    .await;
-            }
-            wait(
-                &dialer,
-                Duration::from_millis((step as f64 * jitter) as u64),
-            )
-            .await;
-        }
-    }
-
-    async fn dial_once(&self, app: &App, host_id: &str) -> Dialled {
-        let target = match hosts::dial_target(&app.db, &app.secrets, host_id).await {
-            Ok(Some(target)) => target,
-            Ok(None) => return Dialled::Unpaired,
-            Err(error) => return Dialled::Failed(error.to_string()),
-        };
-        match tokio::time::timeout(
-            HELLO_TIMEOUT,
-            connect(&target.url, &target.credential, self.charges(host_id)),
-        )
-        .await
-        {
-            Err(_) => Dialled::Failed("Could not connect.".to_owned()),
-            Ok(Err(dial)) => dial,
-            Ok(Ok(transport)) => Dialled::Linked(
-                self.serve(
-                    app,
-                    transport,
-                    Expected::Outbound {
-                        host_id: host_id.to_owned(),
-                        sealed: target.sealed,
-                    },
-                )
-                .await,
-            ),
-        }
-    }
-
-    /// Exchanges hellos, installs the link under the fence, then serves
-    /// frames until the socket closes.
-    async fn serve(&self, app: &App, mut transport: Transport, expected: Expected) -> LinkEnd {
-        let mut end = LinkEnd::default();
-        let me = match hosts::identity(&app.db).await {
-            Ok(me) => me,
-            Err(error) => {
-                tracing::error!(%error, "reading host identity failed");
-                return finish(transport, CLOSE_PROTOCOL, "Server error", end).await;
-            }
-        };
-        let hello = json!({
-            "type": "hello",
-            "protocol_version": PROTOCOL_VERSION,
-            "host_id": me.host_id,
-            "name": me.name,
-        })
-        .to_string();
-        let bytes = hello.len();
-        transport.buffered.fetch_add(bytes, Ordering::Relaxed);
-        let _ = transport.outgoing.send(Outgoing::Text(hello, bytes));
-        let deadline = tokio::time::sleep(HELLO_TIMEOUT);
-        tokio::pin!(deadline);
-        let (version, host_id, name) = loop {
-            let incoming = tokio::select! {
-                () = &mut deadline => {
-                    return finish(transport, CLOSE_PROTOCOL, "No hello", end).await;
-                }
-                incoming = transport.incoming.recv() => incoming,
-            };
-            match incoming {
-                None | Some(Incoming::Closed(None)) => return end,
-                Some(Incoming::Closed(Some((code, reason)))) => {
-                    end.code = Some(code);
-                    end.reason = reason;
-                    return end;
-                }
-                Some(Incoming::Pong) => {}
-                Some(Incoming::Binary(..)) => {
-                    return finish(transport, CLOSE_PROTOCOL, "Expected hello", end).await;
-                }
-                Some(Incoming::Refused(_) | Incoming::Invalid) => {
-                    return finish(transport, CLOSE_PROTOCOL, "Expected hello", end).await;
-                }
-                Some(Incoming::Text(received)) => {
-                    match serde_json::from_str::<Frame>(&received.text) {
-                        Ok(Frame::Hello {
-                            protocol_version,
-                            host_id,
-                            name,
-                        }) => break (protocol_version, host_id, name),
-                        Ok(_) => {
-                            return finish(transport, CLOSE_PROTOCOL, "Expected hello", end).await;
-                        }
-                        Err(_) => {
-                            return finish(transport, CLOSE_PROTOCOL, "Invalid frame", end).await;
-                        }
-                    }
-                }
-            }
-        };
-        end.peer_version = Some(version);
-        if version != PROTOCOL_VERSION as f64 {
-            return finish(
-                transport,
-                CLOSE_INCOMPATIBLE,
-                "Incompatible Patterm version",
-                end,
-            )
-            .await;
-        }
-        if host_id != expected.host_id() {
-            return finish(transport, CLOSE_UNPAIRED, "Not paired", end).await;
-        }
-        let Some(link) = self.install(app, &transport, &expected, &me.host_id).await else {
-            return finish(transport, CLOSE_UNPAIRED, "Unpaired", end).await;
-        };
-        let link = match link {
-            Installed::Link(link) => link,
-            Installed::Lost => {
-                return finish(transport, CLOSE_REPLACED, "Replaced", end).await;
-            }
-            Installed::Blocked => {
-                return finish(transport, CLOSE_PROTOCOL, "Pairing is off", end).await;
-            }
-        };
-        end.installed = true;
-        self.connected_now(app, &link, &name).await;
-
-        let mut closed = link.closed.subscribe();
-        let mut heartbeat = tokio::time::interval_at(Instant::now() + HEARTBEAT, HEARTBEAT);
-        let mut alive = true;
-        loop {
-            tokio::select! {
-                _ = heartbeat.tick() => {
-                    if !alive {
-                        link.terminate();
-                        break;
-                    }
-                    alive = false;
-                    let _ = link.outgoing.send(Outgoing::Ping);
-                }
-                () = until(&mut closed) => {
-                    // Retired: its close frame is queued; wait for the reply.
-                    let grace = tokio::time::sleep(CLOSE_GRACE);
-                    tokio::pin!(grace);
-                    loop {
-                        tokio::select! {
-                            () = &mut grace => break,
-                            incoming = transport.incoming.recv() => match incoming {
-                                None | Some(Incoming::Closed(_)) => break,
-                                Some(_) => {}
-                            },
-                        }
-                    }
-                    break;
-                }
-                incoming = transport.incoming.recv() => match incoming {
-                    None | Some(Incoming::Closed(None)) => break,
-                    Some(Incoming::Closed(Some((code, reason)))) => {
-                        end.code = Some(code);
-                        end.reason = reason;
-                        break;
-                    }
-                    Some(Incoming::Pong) => alive = true,
-                    // A terminal frame (Part B), charged until handled.
-                    Some(Incoming::Binary(frame, _admission)) => {
-                        if self.is_current(&link) {
-                            crate::relay::receive_frame(self, &link.host_id, link.generation, frame);
-                        }
-                    }
-                    Some(Incoming::Refused(id)) => link.respond(id, Err((503, BUSY.to_owned()))),
-                    Some(Incoming::Invalid) => {
-                        end.code = Some(CLOSE_PROTOCOL);
-                        end.reason = "Invalid frame".to_owned();
-                        link.close(CLOSE_PROTOCOL, "Invalid frame");
-                    }
-                    // Unpairing commits before anything after it on this
-                    // socket, such as the close that follows it, is read.
-                    Some(Incoming::Text(received)) if matches!(received.hold, Hold::Control) => {
-                        if let Err(error) = unpaired(app.clone(), &link).await {
-                            tracing::error!(%error, "handling peer.unpaired failed");
-                        }
-                    }
-                    Some(Incoming::Text(received)) => {
-                        if !self.receive(app, &link, received) {
-                            end.code = Some(CLOSE_PROTOCOL);
-                            end.reason = "Invalid frame".to_owned();
-                            link.close(CLOSE_PROTOCOL, "Invalid frame");
-                        }
-                    }
-                },
-            }
-        }
-        let _ = transport.stop.send(true);
-        self.uninstall(app, &link).await;
-        end
-    }
-
-    /// Re-checks under the fence that the grant or the dialled row is
-    /// still current, then installs the link, keeping the one the lower
-    /// host ID opened when both hosts dialled.
-    async fn install(
-        &self,
-        app: &App,
-        transport: &Transport,
-        expected: &Expected,
-        own_host_id: &str,
-    ) -> Option<Installed> {
-        let _fence = self.fence().await;
-        let current = match expected {
-            Expected::Inbound(grant) => hosts::grant_current(&app.db, &grant.grant_id).await,
-            Expected::Outbound { host_id, sealed } => hosts::sealed_credential(&app.db, host_id)
-                .await
-                .map(|stored| stored.as_deref() == Some(sealed.as_slice())),
-        };
-        match current {
-            Ok(true) => {}
-            Ok(false) => return None,
-            Err(error) => {
-                tracing::error!(%error, "verifying peer credential failed");
-                return None;
-            }
-        }
-        if self.stopping() {
-            return None;
-        }
-        // The password may have been removed since the upgrade was admitted.
-        match pairing_blocked(app).await {
-            Ok(None) => {}
-            Ok(Some(_)) => return Some(Installed::Blocked),
-            Err(error) => {
-                tracing::error!(%error, "pairing admission check failed");
-                return None;
-            }
-        }
-        let host_id = expected.host_id().to_owned();
-        let dialed_by = match expected {
-            Expected::Inbound(_) => host_id.clone(),
-            Expected::Outbound { .. } => own_host_id.to_owned(),
-        };
-        let mut state = lock(&self.inner.state);
-        if let Some(existing) = state.links.get(&host_id)
-            && existing.dialed_by != dialed_by
-            && existing.dialed_by < dialed_by
-        {
-            return Some(Installed::Lost);
-        }
-        let link = Arc::new(Link {
-            host_id: host_id.clone(),
-            generation: self.inner.generation.fetch_add(1, Ordering::Relaxed) + 1,
-            dialed_by,
-            outgoing: transport.outgoing.clone(),
-            buffered: Arc::clone(&transport.buffered),
-            stop: transport.stop.clone(),
-            closed: watch::channel(false).0,
-            pending: Arc::clone(&transport.pending),
-            next_id: AtomicU64::new(0),
-        });
-        let replaced = state.links.insert(host_id.clone(), Arc::clone(&link));
-        state.refusals.remove(&host_id);
-        state
-            .running
-            .entry(host_id)
-            .or_insert_with(|| Arc::new(Semaphore::new(PEER_RUNNING)));
-        drop(state);
-        if let Some(replaced) = replaced {
-            replaced.close(CLOSE_REPLACED, "Replaced");
-            self.release_relay(&replaced);
-        }
-        Some(Installed::Link(link))
-    }
-
-    /// Records the hello's name and publishes the link, unless it was
-    /// retired since it was installed.
-    async fn connected_now(&self, app: &App, link: &Arc<Link>, name: &str) {
-        let Some(_fence) = self.commit(&link.host_id, link.generation).await else {
-            return;
-        };
-        if let Err(error) = hosts::update_peer_name(&app.db, &link.host_id, name).await {
-            tracing::error!(%error, "updating peer name failed");
-        }
-        if let Err(error) = hosts::record_connection(&app.db, &link.host_id, None).await {
-            tracing::error!(%error, "recording peer connection failed");
-        }
-        self.set_status(app, &link.host_id, PeerLinkState::Connected, None)
-            .await;
-        crate::cross_host::wake(app, &link.host_id);
-        match hosts::peer(&app.db, &link.host_id).await {
-            Ok(Some(peer)) => {
-                crate::relay::connected(app, &link.host_id, &peer.name, link.generation);
-            }
-            Ok(None) => {}
-            Err(error) => tracing::error!(%error, "reading connected peer failed"),
-        }
-    }
-
-    async fn uninstall(&self, app: &App, link: &Arc<Link>) {
-        let fence = self.fence().await;
-        let current = {
-            let mut state = lock(&self.inner.state);
-            let current = state
-                .links
-                .get(&link.host_id)
-                .is_some_and(|installed| installed.generation == link.generation);
-            if current {
-                state.links.remove(&link.host_id);
-            }
-            current
-        };
-        link.end();
-        self.release_relay(link);
-        drop(fence);
-        if current && !self.has_dialer(&link.host_id) {
-            self.set_status(app, &link.host_id, PeerLinkState::Offline, None)
-                .await;
-        }
     }
 
     fn release_relay(&self, link: &Link) {
@@ -1491,7 +923,7 @@ impl Peers {
     }
 
     /// Charges one received frame to the host's link, for its transport.
-    fn charges(&self, host_id: &str) -> transport::Charge {
+    pub(super) fn charges(&self, host_id: &str) -> transport::Charge {
         let peers = self.clone();
         let host_id = host_id.to_owned();
         Arc::new(move |bytes| peers.admit(&host_id, bytes))
@@ -1523,26 +955,7 @@ impl Peers {
     }
 }
 
-enum Installed {
-    Link(Arc<Link>),
-    /// Pairing became blocked after the socket was admitted.
-    Blocked,
-    /// A link the lower host ID opened is already installed.
-    Lost,
-}
-
-enum Dialled {
-    Unpaired,
-    /// The other host answered the upgrade with this HTTP status.
-    Refused(u16),
-    Failed(String),
-    Linked(LinkEnd),
-}
-
-/// What a peer sees of a failed request: the message of one it caused, or
-/// of a deliberate 503; any other failure is reported and shows "Server
-/// Error".
-fn shown(error: AppError) -> (u16, String) {
+pub(super) fn shown(error: AppError) -> (u16, String) {
     let status = error.status_code();
     if status.is_client_error() || status == StatusCode::SERVICE_UNAVAILABLE {
         (status.as_u16(), error.client_message())
@@ -1594,52 +1007,11 @@ impl Drop for Slot {
     }
 }
 
-/// Applies a peer's `peer.unpaired` from `link`'s generation. A plain
-/// function returning a boxed future: unpairing refreshes the dialers,
-/// which serve links in turn, so `serve` can't name its type.
-fn unpaired(
-    app: App,
-    link: &Link,
-) -> futures_util::future::BoxFuture<'static, AppResult<()>> {
-    let host_id = link.host_id.clone();
-    let generation = link.generation;
-    Box::pin(
-        async move { methods::event(&app, &host_id, generation, "peer.unpaired", None).await },
-    )
-}
-
-/// Closes a link that never installed, giving the close frame a moment.
-async fn finish(mut transport: Transport, code: u16, reason: &str, mut end: LinkEnd) -> LinkEnd {
-    end.code = Some(code);
-    end.reason = reason.to_owned();
-    let _ = transport
-        .outgoing
-        .send(Outgoing::Close(code, reason.to_owned()));
-    let _ = tokio::time::timeout(CLOSE_GRACE, async {
-        while let Some(incoming) = transport.incoming.recv().await {
-            if matches!(incoming, Incoming::Closed(_)) {
-                break;
-            }
-        }
-    })
-    .await;
-    let _ = transport.stop.send(true);
-    end
-}
-
-/// Waits until a flag is set, or its sender is gone.
 pub(crate) async fn until(flag: &mut watch::Receiver<bool>) {
     let _ = flag.wait_for(|set| *set).await;
 }
 
-async fn wait(dialer: &Dialer, delay: Duration) {
-    tokio::select! {
-        () = tokio::time::sleep(delay) => {}
-        () = dialer.wake.notified() => {}
-    }
-}
-
-async fn peer_name(db: &crate::database::Database, host_id: &str) -> String {
+pub(super) async fn peer_name(db: &crate::database::Database, host_id: &str) -> String {
     match hosts::peer(db, host_id).await {
         Ok(Some(peer)) => peer.name,
         _ => "The host".to_owned(),
@@ -1647,7 +1019,7 @@ async fn peer_name(db: &crate::database::Database, host_id: &str) -> String {
 }
 
 /// Why a link to a host on another protocol version closed.
-async fn incompatible_reason(
+pub(super) async fn incompatible_reason(
     db: &crate::database::Database,
     host_id: &str,
     version: Option<f64>,
@@ -1673,70 +1045,6 @@ pub async fn pairing_blocked(app: &App) -> AppResult<Option<String>> {
     }))
 }
 
-async fn changed(app: &App) {
+pub(super) async fn changed(app: &App) {
     events::data_changed(app, &[ChangeTopic::Settings]).await;
-}
-
-trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
-
-/// Opens the WebSocket to a stored address, following no redirects.
-async fn connect(
-    url: &str,
-    credential: &str,
-    charges: transport::Charge,
-) -> Result<Transport, Dialled> {
-    use tokio_tungstenite::tungstenite::Error as WsError;
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
-    use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-
-    let parsed =
-        url::Url::parse(url).map_err(|_| Dialled::Failed("Could not connect.".to_owned()))?;
-    let secure = parsed.scheme() == "https";
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| Dialled::Failed("Could not connect.".to_owned()))?
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_owned();
-    let port = parsed.port_or_known_default().unwrap_or(443);
-    let socket = format!(
-        "{}{}",
-        url.replacen("http", "ws", 1).trim_end_matches('/'),
-        PEER_LINK_PATH
-    );
-    let mut request = socket
-        .into_client_request()
-        .map_err(|error| Dialled::Failed(error.to_string()))?;
-    let bearer = axum::http::HeaderValue::from_str(&format!("Bearer {credential}"))
-        .map_err(|_| Dialled::Failed("Could not connect.".to_owned()))?;
-    request
-        .headers_mut()
-        .insert(axum::http::header::AUTHORIZATION, bearer);
-    let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
-        .await
-        .map_err(|error| Dialled::Failed(error.to_string()))?;
-    let stream: Box<dyn Io> = if secure {
-        use rustls_platform_verifier::ConfigVerifierExt as _;
-        let config = rustls::ClientConfig::with_platform_verifier()
-            .map_err(|error| Dialled::Failed(error.to_string()))?;
-        let name = rustls::pki_types::ServerName::try_from(host.clone())
-            .map_err(|error| Dialled::Failed(error.to_string()))?;
-        Box::new(
-            tokio_rustls::TlsConnector::from(Arc::new(config))
-                .connect(name, tcp)
-                .await
-                .map_err(|error| Dialled::Failed(error.to_string()))?,
-        )
-    } else {
-        Box::new(tcp)
-    };
-    let config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_FRAME_BYTES))
-        .max_frame_size(Some(MAX_FRAME_BYTES));
-    match tokio_tungstenite::client_async_with_config(request, stream, Some(config)).await {
-        Ok((socket, _)) => Ok(transport::split(socket, charges)),
-        Err(WsError::Http(response)) => Err(Dialled::Refused(response.status().as_u16())),
-        Err(error) => Err(Dialled::Failed(error.to_string())),
-    }
 }
