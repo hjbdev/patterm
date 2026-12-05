@@ -213,6 +213,12 @@ export class AssistantVoiceSession {
     source.start(bounded);
   }
 
+  // Whether a settled server event names this call. Servers that predate
+  // call IDs send none, which still ends the current call.
+  owns(callId: unknown): boolean {
+    return typeof callId !== 'string' || callId === this.callId;
+  }
+
   setMuted(muted: boolean): void {
     for (const track of this.microphone?.getAudioTracks() ?? []) track.enabled = !muted;
     void (navigator.mediaSession as CallMediaSession | undefined)?.setMicrophoneActive?.(!muted)?.catch?.(() => undefined);

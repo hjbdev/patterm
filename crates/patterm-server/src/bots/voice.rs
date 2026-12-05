@@ -64,7 +64,7 @@ impl Default for Voice {
 struct State {
     active: Option<Call>,
     starting: Option<Starting>,
-    stopping: Option<String>,
+    stopping: Option<Stopping>,
 }
 
 struct Call {
@@ -84,6 +84,13 @@ struct Starting {
     process_id: String,
     call_id: String,
     cancelled: bool,
+}
+
+/// The call being stopped. It keeps its ID so a native close can be tagged
+/// with the call it settled, and a replacement keeps waiting until then.
+struct Stopping {
+    process_id: String,
+    call_id: String,
 }
 
 /// Settles a start reservation when its HTTP/MCP caller goes away, and asks
@@ -113,12 +120,16 @@ impl Drop for StartingGuard {
         state.starting = None;
         // The native start may already be live; a replacement waits for the
         // stop below, not just for this reservation to disappear.
-        state.stopping = Some(self.process_id.clone());
+        state.stopping = Some(Stopping {
+            process_id: self.process_id.clone(),
+            call_id: self.call_id.clone(),
+        });
         drop(state);
         self.changed.notify_waiters();
         let harnesses = self.harnesses.clone();
         let session_id = self.session_id.clone();
         let process_id = self.process_id.clone();
+        let call_id = self.call_id.clone();
         let state = self.state.clone();
         let changed = self.changed.clone();
         tokio::spawn(async move {
@@ -126,7 +137,9 @@ impl Drop for StartingGuard {
             let mut state = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.stopping.as_deref() == Some(process_id.as_str()) {
+            if state.stopping.as_ref().is_some_and(|stopping| {
+                stopping.process_id == process_id && stopping.call_id == call_id
+            }) {
                 state.stopping = None;
             }
             drop(state);
@@ -161,8 +174,8 @@ impl Bots {
                     .is_some_and(|call| active(&call.process_id))
                 || state
                     .stopping
-                    .as_deref()
-                    .is_some_and(|process| process_id == Some(process)),
+                    .as_ref()
+                    .is_some_and(|stopping| process_id == Some(stopping.process_id.as_str())),
         }
     }
 
@@ -332,7 +345,7 @@ impl Bots {
                 if !accepted {
                     finish_starting(&self.voice, &call_id, &session.process_id);
                     self.command_realtime_stop(&session.session_id).await;
-                    self.settle_stopping(&session.process_id);
+                    self.settle_stopping(&session.process_id, &call_id);
                     return Err(refused("The voice call was cancelled"));
                 }
                 laravel::task::spawn(voice_guard(
@@ -347,7 +360,7 @@ impl Bots {
             Err(error) => {
                 finish_starting(&self.voice, &call_id, &session.process_id);
                 self.command_realtime_stop(&session.session_id).await;
-                self.settle_stopping(&session.process_id);
+                self.settle_stopping(&session.process_id, &call_id);
                 Err(error)
             }
         }
@@ -381,7 +394,10 @@ impl Bots {
             {
                 let call = state.active.take();
                 if let Some(call) = &call {
-                    state.stopping = Some(call.process_id.clone());
+                    state.stopping = Some(Stopping {
+                        process_id: call.process_id.clone(),
+                        call_id: call.call_id.clone(),
+                    });
                 }
                 call
             } else {
@@ -492,7 +508,10 @@ impl Bots {
             {
                 let call = state.active.take();
                 if let Some(call) = &call {
-                    state.stopping = Some(call.process_id.clone());
+                    state.stopping = Some(Stopping {
+                        process_id: call.process_id.clone(),
+                        call_id: call.call_id.clone(),
+                    });
                 }
                 call
             } else {
@@ -513,7 +532,10 @@ impl Bots {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let call = state.active.take();
             if let Some(call) = &call {
-                state.stopping = Some(call.process_id.clone());
+                state.stopping = Some(Stopping {
+                    process_id: call.process_id.clone(),
+                    call_id: call.call_id.clone(),
+                });
             }
             call
         };
@@ -529,12 +551,13 @@ impl Bots {
         let bot_id = call.bot_id.clone();
         let process_id = call.process_id.clone();
         let session_id = call.session_id.clone();
+        let call_id = call.call_id.clone();
         let client = call.client;
         let _ = call.cancel.send(());
         let _ = call.pump.await;
         self.command_realtime_stop(&session_id).await;
-        self.settle_stopping(&process_id);
-        self.notify_closed(&bot_id, client).await;
+        self.settle_stopping(&process_id, &call_id);
+        self.notify_closed(&bot_id, &call_id, client).await;
         emit(&bot_id).await;
     }
 
@@ -563,20 +586,22 @@ impl Bots {
 
     /// Releases the `stopping` slot once the native close and its pump have
     /// settled, waking any fresh start that is waiting.
-    fn settle_stopping(&self, process_id: &str) {
+    fn settle_stopping(&self, process_id: &str, call_id: &str) {
         let mut state = self
             .voice
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.stopping.as_deref() == Some(process_id) {
+        if state.stopping.as_ref().is_some_and(|stopping| {
+            stopping.process_id == process_id && stopping.call_id == call_id
+        }) {
             state.stopping = None;
         }
         drop(state);
         self.voice.stop_changed.notify_waiters();
     }
 
-    async fn notify_closed(&self, bot_id: &str, client: crate::socket::ClientId) {
+    async fn notify_closed(&self, bot_id: &str, call_id: &str, client: crate::socket::ClientId) {
         if let Ok(sockets) = laravel::resolve::<crate::socket::Sockets>().await {
             sockets.send(
                 client,
@@ -584,7 +609,7 @@ impl Bots {
                     patterm_protocol::bots::BotEvent::Realtime {
                         bot_id: bot_id.to_owned(),
                         method: "thread/realtime/closed".to_owned(),
-                        params: serde_json::Map::new(),
+                        params: closed_params(call_id),
                     },
                 ),
             );
@@ -652,7 +677,7 @@ impl Bots {
         &self,
         session_id: &str,
         method: String,
-        params: Map<String, Value>,
+        mut params: Map<String, Value>,
     ) -> laravel::Result<()> {
         let row: Option<(String, Option<String>)> =
             laravel::db::connection(crate::database::APP_READ)?
@@ -701,36 +726,64 @@ impl Bots {
             return Ok(());
         }
         if method == "thread/realtime/closed" {
-            let (closed, stopping) = {
+            let (closed, released) = {
                 let mut state = self
                     .voice
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let stopping = process_id
-                    .as_deref()
-                    .is_some_and(|process| state.stopping.as_deref() == Some(process));
-                if stopping {
-                    state.stopping = None;
-                }
+                let ours = state.stopping.as_ref().is_some_and(|stopping| {
+                    process_id.as_deref() == Some(stopping.process_id.as_str())
+                });
+                let released = if ours {
+                    state.stopping.take().map(|stopping| stopping.call_id)
+                } else {
+                    None
+                };
                 let closing = state.starting.is_none()
                     && state
                         .active
                         .as_ref()
                         .is_some_and(|call| call.session_id == session_id);
-                let closed = if closing { state.active.take() } else { None };
-                (closed, stopping)
+                let closed = if closing {
+                    let call = state.active.take();
+                    if let Some(call) = &call {
+                        // A native close settles this call exactly like an
+                        // explicit stop: keep the reservation until its pump
+                        // is done before a replacement may start.
+                        state.stopping = Some(Stopping {
+                            process_id: call.process_id.clone(),
+                            call_id: call.call_id.clone(),
+                        });
+                    }
+                    call
+                } else {
+                    None
+                };
+                (closed, released)
             };
-            if stopping {
-                self.voice.stop_changed.notify_waiters();
-            }
-            if let Some(call) = closed {
-                // The call ended natively: stop its pump, and wait for any
-                // append already in flight, before a replacement can start.
-                let _ = call.cancel.send(());
-                let _ = call.pump.await;
-                emit(&bot_id).await;
-            }
+            let settled = match closed {
+                Some(call) => {
+                    let call_id = call.call_id.clone();
+                    let _ = call.cancel.send(());
+                    let _ = call.pump.await;
+                    self.settle_stopping(&call.process_id, &call.call_id);
+                    emit(&bot_id).await;
+                    Some(call_id)
+                }
+                None => {
+                    if released.is_some() {
+                        self.voice.stop_changed.notify_waiters();
+                    }
+                    released
+                }
+            };
+            let Some(settled) = settled else {
+                // An unidentified close names no call, so it must not end
+                // whichever call is mounted now.
+                return Ok(());
+            };
+            params.insert("call_id".to_owned(), Value::String(settled));
         }
         laravel::resolve::<crate::socket::Sockets>()
             .await?
@@ -822,6 +875,10 @@ fn require_voice_controller(
     }
 }
 
+fn closed_params(call_id: &str) -> Map<String, Value> {
+    Map::from_iter([("call_id".to_owned(), Value::String(call_id.to_owned()))])
+}
+
 /// Clears a reserved start and marks its native stop, atomically, so a
 /// waiting replacement cannot slip between the two.
 fn finish_starting(voice: &Voice, call_id: &str, process_id: &str) {
@@ -836,7 +893,10 @@ fn finish_starting(voice: &Voice, call_id: &str, process_id: &str) {
     {
         state.starting = None;
     }
-    state.stopping = Some(process_id.to_owned());
+    state.stopping = Some(Stopping {
+        process_id: process_id.to_owned(),
+        call_id: call_id.to_owned(),
+    });
     drop(state);
     voice.stop_changed.notify_waiters();
 }

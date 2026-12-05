@@ -768,8 +768,28 @@ async function main(): Promise<void> {
       assert.equal(atob(audio[0]!.data).length, 4);
       voiceHandler!({ callId: audio[0]!.call_id, data: audio[0]!.data, sampleRate: 24_000, numChannels: 1 });
       assert.equal(buffers, 1);
+      // A settled close for an older call must not end this session; the
+      // close that names its own call does.
+      const settledClose = async (callId: unknown) => {
+        if (session.owns(callId)) await session.stop();
+      };
+      await settledClose('call-from-the-older-session');
+      assert.equal(statuses.at(-1), 'connected');
+      assert.equal(stoppedTracks, 0);
+      await settledClose(audio[0]!.call_id);
+      assert.equal(statuses.at(-1), 'ended');
+      assert.equal(stoppedTracks, 1);
+      assert.equal(voiceHandler, null);
+      assert.equal(requests.at(-1)?.url, '/api/bots/voice/stop');
+
       // A dropped shell socket cannot receive a server close, so the session
       // releases its own microphone and playback and offers a retry.
+      stoppedTracks = 0;
+      const dropped = new AssistantVoiceSession(
+        { id: 'assistant', name: 'Assistant' },
+        (status) => statuses.push(status)
+      );
+      await dropped.start();
       connectionHandler!('disconnected');
       assert.equal(statuses.at(-1), 'failed');
       assert.equal(stoppedTracks, 1);
