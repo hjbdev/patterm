@@ -477,6 +477,7 @@ fn default_assistant(legacy: Option<&Legacy>, presets: &HarnessPresetSettings) -
     Bot {
         id: ASSISTANT_BOT_ID.to_owned(),
         name: "Assistant".to_owned(),
+        host: None,
         harness: profile.harness,
         model: profile.model,
         reasoning: profile.reasoning,

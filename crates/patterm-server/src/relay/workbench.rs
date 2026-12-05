@@ -581,6 +581,9 @@ pub async fn remote_bots(peers: &Peers) -> laravel::Result<Vec<Value>> {
                 }
             }
             bot["host"] = Value::String(name.clone());
+            // A paired host's instructions stay there, as `bots.read` sent
+            // them only so this list could keep the other fields.
+            bot["instructions"] = Value::String(String::new());
             listed.push(bot);
         }
     }

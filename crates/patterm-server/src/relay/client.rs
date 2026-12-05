@@ -173,7 +173,7 @@ pub async fn routes(
 fn is_record_segment(name: &str) -> bool {
     matches!(
         name,
-        "process" | "project" | "worktree" | "conversation" | "sha256"
+        "process" | "project" | "worktree" | "conversation" | "sha256" | "bot"
     )
 }
 
@@ -568,5 +568,11 @@ mod tests {
         };
         let found = ["workstation".to_owned(), "server".to_owned()];
         assert!(target(&names, &found, None).is_err());
+    }
+
+    #[test]
+    fn a_paired_bot_path_names_its_host() {
+        assert!(is_record_segment("bot"));
+        assert!(!is_record_segment("bots"));
     }
 }

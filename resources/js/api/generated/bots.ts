@@ -3,6 +3,10 @@ import type { HarnessId, ProfileLook } from "./harnesses";
 
 export type Bot = { id: string, name: string,
 /**
+ * The paired host that owns it; absent for this host's own bots.
+ */
+host?: string,
+/**
  * The CLI the bot runs and its model settings, its own copy of a
  * profile's. Null keeps the CLI's own configuration.
  */

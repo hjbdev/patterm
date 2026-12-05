@@ -202,6 +202,11 @@ pub const ROUTES: &[Route] = &[
         "/api/settings/idle-compaction",
         "settings_idle_compaction_update",
     ),
+    // BROWSER_TOOLS: bots.
+    route("GET", "/api/settings/bots", "settings_bots_get"),
+    route("PUT", "/api/settings/bots", "settings_bots_update"),
+    route("GET", "/api/bots/{bot}/state", "bot_state"),
+    route("POST", "/api/bots/{bot}/start", "bot_start"),
     // BROWSER_TOOLS: DISCORD_TOOLS. A paired host's bot saves and reads its
     // own token there; the token never crosses.
     route("GET", "/api/bots/{bot}/discord", "bot_discord_status"),
@@ -368,6 +373,8 @@ pub const OPERATIONS: &[Operation] = &[
     operation("patterm:agent:restart", "integrated_restart"),
     operation("patterm:agent:new", "integrated_new"),
     operation("patterm:agent:close-answer", "close_request_answer"),
+    // allowedTools extras: bots restart over the socket under control.
+    operation("patterm:bot:restart", "bot_restart"),
     // allowedTools extras: SECRET_CONTROL_TOOLS.
     operation("patterm:secrets:save", "secret_save"),
     operation("patterm:secrets:remove", "secret_remove"),
@@ -627,10 +634,10 @@ pub const TOOLS: &[Tool] = &[
         "/api/processes/{process}/status-label",
     ),
     // BROWSER_TOOLS: bots.
-    later("settings_bots_get", "M7"),
-    later("settings_bots_update", "M7"),
-    later("bot_start", "M7"),
-    later("bot_state", "M7"),
+    api("settings_bots_get", "GET", "/api/settings/bots"),
+    api("settings_bots_update", "PUT", "/api/settings/bots"),
+    api("bot_start", "POST", "/api/bots/{bot}/start"),
+    api("bot_state", "GET", "/api/bots/{bot}/state"),
     later("bot_voice_start", "M7"),
     later("bot_voice_stop", "M7"),
     later("bot_set_focus_mode", "M7"),
@@ -768,7 +775,7 @@ pub const TOOLS: &[Tool] = &[
     ),
     // allowedTools extras: socket-only for browsers.
     socket("integrated_restart", "patterm:agent:restart"),
-    later("bot_restart", "M7"),
+    socket("bot_restart", "patterm:bot:restart"),
     socket("secret_save", "patterm:secrets:save"),
     socket("secret_remove", "patterm:secrets:remove"),
 ];
@@ -893,6 +900,39 @@ pub fn encode_segment(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paired_bots_use_their_typed_routes_and_restart_socket() {
+        for (method, path) in [
+            ("GET", "/api/settings/bots"),
+            ("PUT", "/api/settings/bots"),
+            ("GET", "/api/bots/assistant/state"),
+            ("POST", "/api/bots/assistant/start"),
+        ] {
+            assert!(
+                route_for(method, path).is_some(),
+                "{method} {path} should be relayed"
+            );
+        }
+        for (name, method, path) in [
+            ("settings_bots_get", "GET", "/api/settings/bots"),
+            ("settings_bots_update", "PUT", "/api/settings/bots"),
+            ("bot_state", "GET", "/api/bots/{bot}/state"),
+            ("bot_start", "POST", "/api/bots/{bot}/start"),
+        ] {
+            let entry = tool(name).expect("the tool is relayed");
+            assert!(
+                matches!(entry.replacement, Replacement::Route(actual_method, actual_path)
+                    if actual_method == method && actual_path == path),
+                "{name}"
+            );
+        }
+        assert!(operation_allowed("patterm:bot:restart"));
+        assert!(matches!(
+            tool("bot_restart").expect("restart is relayed").replacement,
+            Replacement::Socket("patterm:bot:restart")
+        ));
+    }
 
     #[test]
     fn notification_settings_relay_maps_to_the_typed_routes() {
