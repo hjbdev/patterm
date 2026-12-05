@@ -166,13 +166,40 @@ async fn an_imported_password_signs_in_through_a_laravel_session() {
     let server = server(Some(node_access())).await;
     let app = &server.app;
 
-    app.post("/api/login")
+    let stored_sessions = || async {
+        app.scope(async || {
+            let count: i64 = laravel::db::connection(database::APP)?
+                .query("select count(*) from owner_sessions")
+                .scalar()
+                .await?
+                .expect("count");
+            Ok::<_, laravel::Error>(count)
+        })
+        .await
+        .expect("session count")
+    };
+    assert_eq!(stored_sessions().await, 0);
+
+    // A refused login is checked before Laravel starts a session: no row and
+    // no reissued cookie.
+    let refused = app
+        .post("/api/login")
         .header("host", HOST)
         .header("origin", ORIGIN)
         .json(json!({ "password": "correct horse" }))
-        .await
+        .await;
+    refused
         .assert_status(401)
         .assert_exact_json(json!({ "message": "Wrong password" }));
+    assert!(
+        refused.header("set-cookie").is_none(),
+        "a refused login must not set a cookie"
+    );
+    assert_eq!(
+        stored_sessions().await,
+        0,
+        "a refused login must not persist an anonymous session"
+    );
 
     // The TypeScript cookie is not a session ID; a browser with it is refused
     // and reads as signed out.
@@ -201,16 +228,27 @@ async fn an_imported_password_signs_in_through_a_laravel_session() {
     let header = format!("other=1; patterm_session={cookie}");
 
     // The real protected route now answers, and the page carries the state.
-    app.get("/api/settings/layout")
+    // An ordinary request validates the session but never reissues its cookie.
+    let protected = app
+        .get("/api/settings/layout")
         .header("host", HOST)
         .header("cookie", &header)
-        .await
-        .assert_ok();
-    app.get("/api/session")
+        .await;
+    protected.assert_ok();
+    assert!(
+        protected.header("set-cookie").is_none(),
+        "an ordinary request must not reissue the session cookie"
+    );
+    let session = app
+        .get("/api/session")
         .header("host", HOST)
         .header("cookie", &header)
-        .await
-        .assert_exact_json(json!({ "password_set": true, "signed_in": true, "tailnet": false }));
+        .await;
+    session.assert_exact_json(json!({ "password_set": true, "signed_in": true, "tailnet": false }));
+    assert!(
+        session.header("set-cookie").is_none(),
+        "a session read must not reissue the session cookie"
+    );
 
     // The page carries the same state, so it starts signed in without asking.
     let renderer = server._data.path().join("renderer");
@@ -230,6 +268,10 @@ async fn an_imported_password_signs_in_through_a_laravel_session() {
         page.text().contains(r#"&quot;signed_in&quot;:true"#),
         "{}",
         page.text()
+    );
+    assert!(
+        page.header("set-cookie").is_none(),
+        "a page load must not reissue the session cookie"
     );
     let page = app.get("/").header("host", HOST).await;
     page.assert_ok();
@@ -263,14 +305,21 @@ async fn an_imported_password_signs_in_through_a_laravel_session() {
     assert_ne!(cookie, second_cookie);
 
     // Logging out invalidates the first session only. A copy of its cookie no
-    // longer works; the second browser stays signed in.
-    app.post("/api/logout")
+    // longer works; the second browser stays signed in. Logout is a lifecycle
+    // change, so it does send the browser its new empty cookie.
+    let logged_out = app
+        .post("/api/logout")
         .header("host", HOST)
         .header("origin", ORIGIN)
         .header("cookie", &header)
-        .await
+        .await;
+    logged_out
         .assert_ok()
         .assert_exact_json(json!({ "signed_in": false }));
+    assert!(
+        logged_out.header("set-cookie").is_some(),
+        "logout must send the fresh session cookie"
+    );
     app.get("/api/settings/layout")
         .header("host", HOST)
         .header("cookie", &header)
@@ -281,6 +330,49 @@ async fn an_imported_password_signs_in_through_a_laravel_session() {
         .header("cookie", format!("patterm_session={second_cookie}"))
         .await
         .assert_ok();
+
+    // The old absolute one-year limit still applies, even though Laravel
+    // refreshes an active session's row on every request.
+    let payload: Option<String> = app
+        .scope(async || {
+            laravel::db::connection(database::APP)?
+                .query("select payload from owner_sessions where id = ?")
+                .bind(&second_cookie)
+                .scalar()
+                .await
+        })
+        .await
+        .expect("session payload");
+    let mut payload: serde_json::Value =
+        serde_json::from_str(&payload.expect("the second session's row")).expect("payload");
+    let issued = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_secs()
+        - 366 * 24 * 60 * 60;
+    payload["patterm"]["owner"]["issued_at"] = json!(issued);
+    let payload = payload.to_string();
+    app.scope(async || {
+        laravel::db::connection(database::APP)?
+            .query("update owner_sessions set payload = ? where id = ?")
+            .bind(&payload)
+            .bind(&second_cookie)
+            .statement()
+            .await?;
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+    .expect("age the session");
+    app.get("/api/settings/layout")
+        .header("host", HOST)
+        .header("cookie", format!("patterm_session={second_cookie}"))
+        .await
+        .assert_status(401);
+    app.get("/api/session")
+        .header("host", HOST)
+        .header("cookie", format!("patterm_session={second_cookie}"))
+        .await
+        .assert_exact_json(json!({ "password_set": true, "signed_in": false, "tailnet": false }));
 }
 
 #[tokio::test]
@@ -387,6 +479,26 @@ async fn rotating_the_password_closes_sockets_and_revokes_other_sessions() {
     assert_eq!(
         reconnected.call("nope", json!({})).await["error"],
         "Unknown operation"
+    );
+
+    // A refused password change leaves the browser's cookie alone: only a
+    // successful lifecycle change may reissue it.
+    let refused = app
+        .post("/api/access/password")
+        .header("host", &host)
+        .header("origin", &origin)
+        .header("cookie", format!("patterm_session={rotated_cookie}"))
+        .json(json!({
+            "current": "not the password",
+            "password": "another password"
+        }))
+        .await;
+    refused
+        .assert_status(422)
+        .assert_exact_json(json!({ "message": "The current password is wrong" }));
+    assert!(
+        refused.header("set-cookie").is_none(),
+        "a refused password change must not reissue the cookie"
     );
 
     // The new password signs in a fresh browser.

@@ -117,6 +117,15 @@ impl Inbox {
     }
 }
 
+/// What opening a browser socket did.
+enum Admission {
+    Accepted(ClientId, Inbox),
+    /// The server is stopping or has no room.
+    Busy,
+    /// The password generation changed after the upgrade was authorised.
+    Refused,
+}
+
 /// What [`Sockets::grant_remote`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteGrant {
@@ -539,18 +548,30 @@ impl Sockets {
         ))
     }
 
-    fn connect(&self) -> Option<(ClientId, Inbox)> {
-        {
-            let clients = lock(&self.0.clients);
-            if self.0.stopping.load(Ordering::Relaxed) || browsers(&clients) >= MAX_CLIENTS {
-                return None;
-            }
+    /// Opens a browser socket only while the password generation the upgrade
+    /// checked is still current. The client is inserted before the check, so
+    /// `close_all` either sees it or the check refuses it; both happen under
+    /// the same registry lock.
+    fn connect_browser(&self, still_valid: impl FnOnce() -> bool) -> Admission {
+        let mut clients = lock(&self.0.clients);
+        if self.0.stopping.load(Ordering::Relaxed) || browsers(&clients) >= MAX_CLIENTS {
+            return Admission::Busy;
         }
-        Some(self.open(false))
+        let (id, inbox) = self.insert(&mut clients, false);
+        if !still_valid() {
+            // Dropping the outbox closes its receiver.
+            clients.remove(&id);
+            return Admission::Refused;
+        }
+        Admission::Accepted(id, inbox)
     }
 
     fn open(&self, peer: bool) -> (ClientId, Inbox) {
         let mut clients = lock(&self.0.clients);
+        self.insert(&mut clients, peer)
+    }
+
+    fn insert(&self, clients: &mut HashMap<ClientId, Outbox>, peer: bool) -> (ClientId, Inbox) {
         let id = ClientId(self.0.next_id.fetch_add(1, Ordering::Relaxed));
         let (messages, receiver) = mpsc::channel(MAX_QUEUED_MESSAGES);
         let (shutdown, watching) = watch::channel(None);
@@ -761,4 +782,31 @@ fn encode(value: &impl serde::Serialize) -> Option<Utf8Bytes> {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_socket_is_removed_and_a_live_one_is_closed() {
+        let sockets = Sockets::new(Operations::default());
+        assert!(matches!(
+            sockets.connect_browser(|| false),
+            Admission::Refused
+        ));
+        assert_eq!(browsers(&lock(&sockets.0.clients)), 0);
+
+        let Admission::Accepted(id, _inbox) = sockets.connect_browser(|| true) else {
+            panic!("a valid socket is accepted");
+        };
+        assert_eq!(browsers(&lock(&sockets.0.clients)), 1);
+        sockets.close_all(PASSWORD_CHANGED, "Password changed");
+        let clients = lock(&sockets.0.clients);
+        let shutdown = clients.get(&id).expect("registered").shutdown.borrow();
+        assert_eq!(
+            *shutdown,
+            Some(Shutdown::Close(PASSWORD_CHANGED, "Password changed"))
+        );
+    }
 }

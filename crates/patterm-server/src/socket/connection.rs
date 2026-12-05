@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::ws::{Message, Utf8Bytes, WebSocket};
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
 use laravel::context::Context;
 use patterm_protocol::socket::{SocketReply, SocketRequest};
 use serde_json::Value;
@@ -13,7 +13,10 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use super::operations::{Access, Caller, Lane, Operation};
-use super::{ClientId, Inbox, MAX_QUEUED_BYTES, Shutdown, Sockets, lock, message_size};
+use super::{
+    Admission, ClientId, Inbox, MAX_QUEUED_BYTES, PASSWORD_CHANGED, Shutdown, Sockets, lock,
+    message_size,
+};
 
 /// Requests one client may have waiting or running.
 const MAX_PENDING: usize = 128;
@@ -26,9 +29,26 @@ type Job = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Serves one client until it leaves or the server drops it. `context` is the
 /// upgrade request's, so operations can use `laravel::db` (#462).
-pub async fn serve(mut socket: WebSocket, sockets: Sockets, context: Context) {
-    let Some((client, mut inbox)) = sockets.connect() else {
-        return;
+pub async fn serve(
+    mut socket: WebSocket,
+    sockets: Sockets,
+    context: Context,
+    still_valid: impl FnOnce() -> bool + Send + 'static,
+) {
+    let (client, mut inbox) = match sockets.connect_browser(still_valid) {
+        Admission::Accepted(client, inbox) => (client, inbox),
+        Admission::Busy => return,
+        Admission::Refused => {
+            let _ = tokio::time::timeout(
+                HEARTBEAT,
+                socket.send(Message::Close(Some(CloseFrame {
+                    code: PASSWORD_CHANGED,
+                    reason: "Sign in again".into(),
+                }))),
+            )
+            .await;
+            return;
+        }
     };
     let (lane, queue) = mpsc::unbounded_channel();
     let ordered = tokio::spawn(run_lane(queue, context.clone()));

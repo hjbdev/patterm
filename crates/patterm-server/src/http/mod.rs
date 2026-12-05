@@ -78,16 +78,18 @@ pub fn api_routes(route: &mut Router) {
     route
         .get("/session", session::show)
         .middleware(owner_session);
+    // The password is checked before a session starts, so a refused login
+    // writes no session row and sends no cookie.
     route
         .post("/login", session::login)
-        .middleware(StartSession);
+        .middleware(session::login_session);
     route
         .post("/logout", session::logout)
         .middleware(owner_session);
     // Changing a password changes the session too, and may be the first one.
     route
         .post("/access/password", session::change_password)
-        .middleware(StartSession)
+        .middleware(session::change_password_session)
         .middleware(require_sign_in)
         .middleware(telemetry::count_route);
     // Peer pairing and links authenticate as a host, never as a browser.
@@ -152,12 +154,22 @@ pub async fn owner_session(
             .is_none()
         && request
             .cookie(SESSION_COOKIE)
-            .is_some_and(|value| !value.is_empty())
+            .is_some_and(|value| session::plausible_session_id(&value))
         && (app_path || frontend::is_page(request.path()));
     if !uses_session {
         return Ok(next.run(request).await);
     }
-    StartSession.handle(request, next).await
+    let mut response = StartSession.handle(request, next).await?;
+    // An ordinary request must not refresh or replace the browser's cookie:
+    // a slow one could overwrite the new cookie a password change just sent.
+    if response
+        .extensions()
+        .get::<session::KeepSessionCookie>()
+        .is_none()
+    {
+        session::strip_session_cookie(&mut response);
+    }
+    Ok(response)
 }
 
 /// Requests in flight, against [`MAX_API_REQUESTS`] and [`MAX_FILE_REQUESTS`].
@@ -253,7 +265,7 @@ pub async fn guard(
 #[middleware]
 pub async fn require_sign_in(
     access: Inject<ServerAccess>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> laravel::Result<Response> {
     // `client.api` from a paired host, which its link authenticated. The
@@ -261,14 +273,16 @@ pub async fn require_sign_in(
     let relayed = request
         .extension::<crate::relay::serve::Relayed>()
         .is_some();
-    let signed_in = request
-        .extension::<Session>()
-        .is_some_and(|session| session::is_signed_in(&access, session));
-    if !relayed && !access.allows(signed_in) {
+    let auth = session::validated_owner(&access, request.extension::<Session>());
+    if !relayed && !access.allows(auth.signed_in) {
         return Err(laravel::abort_with(
             StatusCode::UNAUTHORIZED,
             "Sign in to Patterm",
         ));
+    }
+    if !relayed {
+        // The exact generation checked here, for a WebSocket's admission.
+        request.extensions_mut().insert(auth);
     }
     Ok(next.run(request).await)
 }

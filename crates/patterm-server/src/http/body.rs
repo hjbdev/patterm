@@ -4,7 +4,7 @@ use axum::http::{StatusCode, header};
 use serde::de::DeserializeOwned;
 
 /// The largest request body the API reads, as the TypeScript server's.
-const MAX_BODY_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// A JSON request body read into a `patterm-protocol` type.
 ///

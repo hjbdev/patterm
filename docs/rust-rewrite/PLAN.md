@@ -208,9 +208,15 @@ Build notes (M0.6, M0.8):
   revocation: each session carries the password generation it signed in
   under, so even a password written by the installer while the server is
   stopped signs old browsers out, and the driver's `UPDATE`-only write means
-  an in-flight request cannot revive a deleted session. The peer link stays a
-  separate, non-browser authentication. WebSocket writers sit on a bounded
-  `mpsc`; a full queue disconnects the client.
+  an in-flight request cannot revive a deleted session. Sessions also carry
+  their issue time, keeping the old absolute one-year limit, and only login,
+  logout and password changes reissue the cookie, so a slow ordinary response
+  cannot overwrite a newer one. A WebSocket is admitted only while the
+  generation that authorised the upgrade is current; one that loses the race
+  closes with 4001. Refused sign-ins are checked before Laravel starts a
+  session, so they persist nothing. The peer link stays a separate,
+  non-browser authentication. WebSocket writers sit on a bounded `mpsc`; a
+  full queue disconnects the client.
 - Shell: a persistent `WebContext` directory (wry keeps cookies in memory by
   default), a theme-matched window background (white flash otherwise), a
   permission handler scoped to the server origin (media, notifications,
