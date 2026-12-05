@@ -20,9 +20,13 @@ pub mod inbox;
 pub mod relay;
 pub mod settings;
 pub mod socket;
+pub mod voice;
+
+pub use voice::realtime;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use laravel::db;
@@ -108,6 +112,10 @@ pub struct Bots {
     /// them, and pending output watches kept while a failed launch waits to
     /// be retried or explicitly stopped.
     held: Mutex<HashMap<String, Vec<String>>>,
+    voice: voice::Voice,
+    /// Fresh calls wait until startup's orphan-voice sweep settles.
+    voice_ready: AtomicBool,
+    voice_ready_changed: tokio::sync::Notify,
 }
 
 /// Why bots may or may not launch. Each closer sets and clears only its own
@@ -129,6 +137,9 @@ impl Bots {
             gate: Arc::default(),
             state: Mutex::default(),
             held: Mutex::default(),
+            voice: voice::Voice::default(),
+            voice_ready: AtomicBool::new(false),
+            voice_ready_changed: tokio::sync::Notify::new(),
         }
     }
 
@@ -165,6 +176,77 @@ impl Bots {
     pub fn ready(&self) {
         lock(&self.state).ready = true;
         self.reconcile();
+        // A server restart loses the in-memory call record while a native
+        // Codex call can outlive it. Stop voice only; the agent sessions and
+        // their conversations continue untouched. Fresh calls wait for this.
+        self.voice_ready.store(false, Ordering::SeqCst);
+        laravel::task::spawn(async {
+            // Admission opens only once every tracked stop has settled. The
+            // driver waits up to its own close window for `realtime/closed`,
+            // so a shorter outer timeout would admit a call while the old
+            // native one is still closing.
+            match laravel::resolve::<Self>().await {
+                Ok(bots) => {
+                    if let Err(error) = bots.stop_orphan_voice().await {
+                        tracing::debug!(%error, "orphan voice calls could not be stopped");
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "orphan voice sweep could not start");
+                }
+            }
+            if let Ok(bots) = laravel::resolve::<Self>().await {
+                bots.voice_ready.store(true, Ordering::SeqCst);
+                bots.voice_ready_changed.notify_waiters();
+            }
+        });
+    }
+
+    pub(super) async fn voice_ready(&self) {
+        loop {
+            let notified = self.voice_ready_changed.notified();
+            if self.voice_ready.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    async fn stop_orphan_voice(&self) -> laravel::Result<()> {
+        let sessions: Vec<String> = db::connection(APP_READ)?
+            .query(
+                "select sessions.id from sessions
+                 join processes on processes.id = sessions.process_id
+                 where sessions.session_role in ('assistant', 'bot')
+                   and sessions.harness = 'codex' and sessions.exited_at is null
+                   and processes.status = 'running'",
+            )
+            .select_as()
+            .await?;
+        let Ok(harnesses) = laravel::resolve::<crate::harness::Harnesses>().await else {
+            return Ok(());
+        };
+        // Concurrently, so the sweep is bounded by one native close (the
+        // driver's window), not one per session.
+        let mut stops = Vec::with_capacity(sessions.len());
+        for session_id in sessions {
+            let harnesses = harnesses.clone();
+            stops.push(laravel::task::spawn(async move {
+                if let Err(error) = harnesses
+                    .command(
+                        &session_id,
+                        patterm_protocol::harness_host::Command::RealtimeStop,
+                    )
+                    .await
+                {
+                    tracing::debug!(%error, session = %session_id, "an orphan voice call was not stopped");
+                }
+            }));
+        }
+        for stop in stops {
+            let _ = stop.await;
+        }
+        Ok(())
     }
 
     /// Quit: no bot launches from now on, and this returns once launches
@@ -213,13 +295,27 @@ impl Bots {
     /// What clients show for `bot_id`.
     pub async fn relay_state(&self, bot_id: &str) -> laravel::Result<BotRelayState> {
         let bot = settings::bot(bot_id).await?;
-        relay_state(bot_id, bot.as_ref()).await
+        let session = current(bot_id).await?;
+        let voice = self.voice_state(session.as_ref().map(|session| session.process_id.as_str()));
+        let voice = BotVoiceState {
+            available: self.voice_available_for(bot.as_ref(), session.as_ref()),
+            active: voice.active,
+        };
+        relay_state(bot_id, bot.as_ref(), session.as_ref(), voice).await
     }
 
     pub async fn relay_states(&self) -> laravel::Result<Vec<BotRelayState>> {
         let mut states = Vec::new();
-        for bot in settings::read().await?.bots {
-            states.push(relay_state(&bot.id, Some(&bot)).await?);
+        let settings = settings::read().await?;
+        for bot in &settings.bots {
+            let session = current(&bot.id).await?;
+            let voice =
+                self.voice_state(session.as_ref().map(|session| session.process_id.as_str()));
+            let voice = BotVoiceState {
+                available: self.voice_available_for(Some(bot), session.as_ref()),
+                active: voice.active,
+            };
+            states.push(relay_state(&bot.id, Some(bot), session.as_ref(), voice).await?);
         }
         Ok(states)
     }
@@ -314,6 +410,7 @@ impl Bots {
     }
 
     async fn reconcile_now(&self) -> laravel::Result<()> {
+        self.reconcile_voice().await;
         let configured = settings::read().await?;
         let enabled: Vec<String> = configured
             .bots
@@ -531,6 +628,9 @@ impl Bots {
         let _gate = self.open().await?;
         let timers = laravel::resolve::<Timers>().await?;
         let mut held = hold_timers(&timers, bot_id).await?;
+        if let Some(running) = &running {
+            self.stop_voice_process(&running.process_id).await;
+        }
         if let Some(running) = &running
             && let Err(error) = stop(&running.process_id).await
         {
@@ -634,6 +734,7 @@ impl Bots {
             .select_as()
             .await?;
         for (process_id,) in running {
+            self.stop_voice_process(&process_id).await;
             stop(&process_id).await?;
         }
         // Turning the bot off ends its replacement attempt, regardless of
@@ -838,16 +939,18 @@ async fn state(bot_id: &str) -> laravel::Result<BotState> {
 
 /// Focus mode as stored (`bot.focus.v1:<bot>`), shown but not yet allowed:
 /// the relay brings it.
-async fn relay_state(bot_id: &str, bot: Option<&Bot>) -> laravel::Result<BotRelayState> {
+async fn relay_state(
+    bot_id: &str,
+    bot: Option<&Bot>,
+    session: Option<&CurrentSession>,
+    voice: BotVoiceState,
+) -> laravel::Result<BotRelayState> {
     let focus = inbox::focus(bot_id).await?;
     Ok(BotRelayState {
         bot_id: bot_id.to_owned(),
         enabled: bot.is_some_and(|bot| bot.enabled),
-        process_id: current(bot_id).await?.map(|session| session.process_id),
-        voice: BotVoiceState {
-            available: false,
-            active: false,
-        },
+        process_id: session.map(|session| session.process_id.clone()),
+        voice,
         focus: BotFocusState {
             enabled: focus.enabled,
             since: focus.since,
@@ -861,7 +964,10 @@ async fn relay_state(bot_id: &str, bot: Option<&Bot>) -> laravel::Result<BotRela
 /// the live update; clients read it again on their next refresh.
 async fn emit(bot_id: &str) {
     let sent = async {
-        let state = relay_state(bot_id, settings::bot(bot_id).await?.as_ref()).await?;
+        let state = laravel::resolve::<Bots>()
+            .await?
+            .relay_state(bot_id)
+            .await?;
         laravel::resolve::<crate::socket::Sockets>()
             .await?
             .broadcast(&ServerEvent::AssistantEvent(BotEvent::State { state }));

@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex, Weak};
 
 use patterm_harness::projection::{APPEND_FLUSH, DeliveryStatus, Event, OlderPage, Snapshot};
 use patterm_protocol::harness_host::{
-    Command, EventBatch, Harness, SessionInfo, Start, Subscribed,
+    Command, EventBatch, Harness, RealtimeEvent, SessionInfo, Start, Subscribed,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use tokio::sync::{Notify, mpsc, oneshot};
 
 use super::StartRefusal;
@@ -69,6 +69,13 @@ impl Sink {
         if let Some(registry) = self.registry.upgrade() {
             let epoch = lock(&self.epoch).clone();
             registry.forward(&self.session_id, &epoch, events);
+        }
+    }
+
+    /// Passes one native voice notification to the controller.
+    pub fn realtime(&self, method: &str, params: &Map<String, Value>) {
+        if let Some(registry) = self.registry.upgrade() {
+            registry.forward_realtime(&self.session_id, method, params.clone());
         }
     }
 
@@ -544,6 +551,22 @@ impl Registry {
         };
         if let Some(outbox) = lock(&self.outbox).as_ref() {
             outbox.events(&batch);
+        }
+    }
+
+    fn forward_realtime(&self, session_id: &str, method: &str, params: Map<String, Value>) {
+        let subscribed = lock(&self.sessions)
+            .get(session_id)
+            .is_some_and(|entry| entry.subscribed.load(Ordering::SeqCst));
+        if !subscribed {
+            return;
+        }
+        if let Some(outbox) = lock(&self.outbox).as_ref() {
+            outbox.realtime(&RealtimeEvent {
+                session_id: session_id.to_owned(),
+                method: method.to_owned(),
+                params,
+            });
         }
     }
 }

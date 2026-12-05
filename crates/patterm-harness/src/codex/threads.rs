@@ -132,6 +132,50 @@ impl State {
         let mut derived = Vec::new();
         let thread = params["threadId"].as_str().map(str::to_owned);
         let own = thread.as_deref() == Some(self.thread_id.as_str());
+        if own {
+            match method.as_str() {
+                // v0.169 announces `started` before WebRTC's SDP answer, so
+                // check which event this call is waiting for before taking it.
+                "thread/realtime/sdp" => {
+                    if self
+                        .realtime_wait
+                        .as_ref()
+                        .is_some_and(|wait| wait.wait_for == RealtimeWaitFor::Sdp)
+                        && let Some(sdp) = params["sdp"].as_str()
+                        && let Some(wait) = self.realtime_wait.take()
+                    {
+                        let _ = wait.sender.send(Ok(serde_json::json!({ "sdp": sdp })));
+                    }
+                }
+                "thread/realtime/started" => {
+                    if self
+                        .realtime_wait
+                        .as_ref()
+                        .is_some_and(|wait| wait.wait_for == RealtimeWaitFor::Started)
+                        && let Some(wait) = self.realtime_wait.take()
+                    {
+                        let _ = wait.sender.send(Ok(params.clone()));
+                    }
+                }
+                "thread/realtime/error" => {
+                    if let Some(wait) = self.realtime_wait.take() {
+                        let message = params.get("message").cloned().unwrap_or(Value::Null);
+                        let _ = wait.sender.send(Err(realtime_error(&message)));
+                    }
+                }
+                "thread/realtime/closed" => {
+                    if let Some(wait) = self.realtime_wait.take() {
+                        let _ = wait
+                            .sender
+                            .send(Err("The voice call closed before it connected".to_owned()));
+                    }
+                    if let Some(waiter) = self.realtime_stop_wait.take() {
+                        let _ = waiter.send(());
+                    }
+                }
+                _ => {}
+            }
+        }
         match (method.as_str(), thread.as_deref()) {
             ("turn/started", Some(thread)) => {
                 self.drop_thread_requests(thread, &mut derived);

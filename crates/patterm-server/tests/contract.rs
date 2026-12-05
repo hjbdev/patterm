@@ -7957,6 +7957,12 @@ async fn bots_round_trip() {
     assert_eq!(overview["voices"].as_array().map(Vec::len), Some(9));
     assert_eq!(overview["remote"], json!([]));
     assert_eq!(overview["states"][0]["bot_id"], json!("assistant"));
+    app.post("/api/bots/voice/start")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(&json!({"bot_id": "assistant", "transport": "websocket"}))
+        .await
+        .assert_status(422);
 
     let initial_revision = overview["revision"].clone();
     let initial_bots = overview["bots"].clone();

@@ -50,6 +50,8 @@ impl CodexDriver {
                 reported_mcp: BoundedSet::default(),
                 memory_stale: false,
                 models: None,
+                realtime_wait: None,
+                realtime_stop_wait: None,
             })
         });
         // Dropping the driver on any failure below ends app-server.

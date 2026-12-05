@@ -59,6 +59,15 @@ fn main() -> ExitCode {
             ("compaction_marks_memory_stale", || {
                 Box::pin(compaction_marks_memory_stale())
             }),
+            ("realtime_bridges_offer_answer_and_notifications", || {
+                Box::pin(realtime_bridges_offer_answer_and_notifications())
+            }),
+            ("realtime_dropped_start_releases_the_waiter", || {
+                Box::pin(realtime_dropped_start_releases_the_waiter())
+            }),
+            ("realtime_socket_start_error_releases_the_waiter", || {
+                Box::pin(realtime_socket_start_error_releases_the_waiter())
+            }),
         ],
     )
 }
@@ -126,6 +135,136 @@ fn prompt(text: &str) -> CodexPrompt {
         text: text.into(),
         ..CodexPrompt::default()
     }
+}
+
+async fn realtime_bridges_offer_answer_and_notifications() {
+    use patterm_protocol::harness_host::{
+        RealtimeInitialItem, RealtimeStart, RealtimeTransport, RealtimeVoiceOptions,
+    };
+
+    let scratch = Scratch::new("codex-realtime");
+    let (driver, mut events) = start(&scratch).await;
+    let answer = driver
+        .realtime_start(RealtimeStart {
+            transport: RealtimeTransport::Webrtc {
+                sdp: "offer-sdp".into(),
+            },
+            voice: Some("cove".into()),
+            options: Some(RealtimeVoiceOptions {
+                prompt: Some("synthetic prompt".into()),
+                ..RealtimeVoiceOptions::default()
+            }),
+            initial_items: vec![RealtimeInitialItem {
+                role: "developer".into(),
+                text: "synthetic brief".into(),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer["sdp"], "answer-sdp");
+    driver.realtime_append_text("synthetic text").await.unwrap();
+    let event = next(&mut events, |event| {
+        notification(event, "thread/realtime/transcript/done").is_some()
+    })
+    .await;
+    assert_eq!(
+        notification(&event, "thread/realtime/transcript/done").unwrap()["text"],
+        "synthetic text"
+    );
+    driver.realtime_stop().await.unwrap();
+    let websocket = driver
+        .realtime_start(RealtimeStart {
+            transport: RealtimeTransport::Websocket,
+            voice: None,
+            options: None,
+            initial_items: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(websocket["threadId"], "thread-1");
+    driver
+        .realtime_append_audio(patterm_protocol::harness_host::RealtimeAudioChunk {
+            data: "c3ludGhldGlj".into(),
+            sample_rate: 16_000,
+            num_channels: 1,
+            samples_per_channel: Some(4),
+            item_id: None,
+        })
+        .await
+        .unwrap();
+    let event = next(&mut events, |event| {
+        notification(event, "thread/realtime/outputAudio/delta").is_some()
+    })
+    .await;
+    assert_eq!(
+        notification(&event, "thread/realtime/outputAudio/delta").unwrap()["audio"]["data"],
+        "c3ludGhldGlj"
+    );
+    driver.realtime_stop().await.unwrap();
+    driver.stop().await;
+}
+
+async fn realtime_dropped_start_releases_the_waiter() {
+    use patterm_protocol::harness_host::{RealtimeStart, RealtimeTransport};
+
+    let scratch = Scratch::new("codex-realtime-drop");
+    let (driver, _events) = start(&scratch).await;
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(150),
+        driver.realtime_start(RealtimeStart {
+            transport: RealtimeTransport::Webrtc {
+                sdp: "no-answer".into(),
+            },
+            voice: None,
+            options: None,
+            initial_items: Vec::new(),
+        }),
+    )
+    .await;
+    assert!(dropped.is_err(), "the unanswered start should be dropped");
+    let answer = driver
+        .realtime_start(RealtimeStart {
+            transport: RealtimeTransport::Webrtc {
+                sdp: "retry-sdp".into(),
+            },
+            voice: None,
+            options: None,
+            initial_items: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer["sdp"], "answer-sdp");
+    driver.realtime_stop().await.unwrap();
+    driver.stop().await;
+}
+
+async fn realtime_socket_start_error_releases_the_waiter() {
+    use patterm_protocol::harness_host::{RealtimeStart, RealtimeTransport};
+
+    let scratch = Scratch::new("codex-realtime-error");
+    let (driver, _events) = start(&scratch).await;
+    let error = driver
+        .realtime_start(RealtimeStart {
+            transport: RealtimeTransport::Websocket,
+            voice: Some("fail".into()),
+            options: None,
+            initial_items: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.to_string(), "synthetic startup failed");
+    let answer = driver
+        .realtime_start(RealtimeStart {
+            transport: RealtimeTransport::Websocket,
+            voice: None,
+            options: None,
+            initial_items: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer["threadId"], "thread-1");
+    driver.realtime_stop().await.unwrap();
+    driver.stop().await;
 }
 
 async fn starts_and_keeps_identity_off_argv() {
@@ -537,6 +676,68 @@ mod fake {
                     .map(|id| json!({ "item": { "type": "userMessage", "clientId": id } }))
                     .collect();
                 reply(json!({ "data": data, "nextCursor": null }));
+            }
+            "thread/realtime/start" => {
+                assert_eq!(params["outputModality"], "audio");
+                assert_eq!(params["version"], "v3");
+                let websocket = params["transport"]["type"] == "websocket";
+                let sdp = params["transport"]["sdp"].as_str().unwrap_or_default();
+                if sdp == "offer-sdp" {
+                    assert_eq!(params["voice"], "cove");
+                    assert_eq!(params["initialItems"][0]["role"], "developer");
+                    assert_eq!(params["initialItems"][0]["text"], "synthetic brief");
+                }
+                reply(json!({}));
+                if params["voice"] == "fail" {
+                    notify(
+                        out,
+                        "thread/realtime/error",
+                        json!({ "threadId": "thread-1", "message": "{\"error\":{\"message\":\"synthetic startup failed\"}}" }),
+                    );
+                } else {
+                    // v0.169 announces the call before WebRTC's SDP answer.
+                    notify(
+                        out,
+                        "thread/realtime/started",
+                        json!({ "threadId": "thread-1", "version": "v3" }),
+                    );
+                    if !websocket && sdp != "no-answer" {
+                        notify(
+                            out,
+                            "thread/realtime/sdp",
+                            json!({ "threadId": "thread-1", "sdp": "answer-sdp" }),
+                        );
+                    }
+                }
+            }
+            "thread/realtime/appendAudio" => {
+                let data = params["audio"]["data"].as_str().unwrap_or_default();
+                reply(json!({}));
+                notify(
+                    out,
+                    "thread/realtime/outputAudio/delta",
+                    json!({ "threadId": "thread-1", "audio": {
+                        "data": data, "sampleRate": 16000, "numChannels": 1,
+                        "samplesPerChannel": 4
+                    }}),
+                );
+            }
+            "thread/realtime/stop" => {
+                reply(json!({}));
+                notify(
+                    out,
+                    "thread/realtime/closed",
+                    json!({ "threadId": "thread-1", "reason": "synthetic stop" }),
+                );
+            }
+            "thread/realtime/appendText" => {
+                let text = params["text"].as_str().unwrap_or_default();
+                reply(json!({}));
+                notify(
+                    out,
+                    "thread/realtime/transcript/done",
+                    json!({ "threadId": "thread-1", "text": text }),
+                );
             }
             "turn/interrupt" => {
                 let turn = params["turnId"].as_str().unwrap().to_owned();

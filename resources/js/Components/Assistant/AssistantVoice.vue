@@ -243,7 +243,16 @@ onMounted(async () => {
   releaseRealtime = onBotRealtime(props.botId, ({ method, params }) => {
     if (method === 'thread/realtime/transcript/done' && typeof params.text === 'string') caption.value = params.text.trim();
     else if (method === 'thread/realtime/error' && typeof params.message === 'string') failure.value = params.message;
-    else if (method === 'thread/realtime/closed' && Date.now() - startedAt > 1_000) status.value = 'ended';
+    else if (method === 'thread/realtime/closed') {
+      // A close for an older call must not end a replacement that is already
+      // mounted. Older servers send no call ID and keep the old behaviour.
+      if (!session.owns(params.call_id)) return;
+      const failed = status.value === 'failed';
+      if (Date.now() - startedAt > 1_000) status.value = 'ended';
+      // The server ended this call, such as after control moved or the
+      // native session failed: release the microphone and show Retry.
+      void session.stop().then(() => { if (failed) status.value = 'failed'; });
+    }
   });
   frame = requestAnimationFrame(animate);
   await connect();

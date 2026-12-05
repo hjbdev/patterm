@@ -15,7 +15,7 @@ export type MouseReporting = { click: boolean, drag: boolean, motion: boolean, s
 /**
  * Something that happened on the server, sent to every client it concerns.
  */
-export type ServerEvent = { "event": "data-changed", "payload": { topics: Array<ChangeTopic>, } } | { "event": "application-stopped" } | { "event": "workbench-patch", "payload": WorkbenchPatch } | { "event": "terminal-control", "payload": ControlChange } | { "event": "terminal-lifecycle", "payload": TerminalMouseMode } | { "event": "terminal-lifecycle", "payload": TerminalStreamFailed } | { "event": "terminal-client-request", "payload": TerminalClipboard } | { "event": "conversation-events", "payload": ConversationEvents } | { "event": "notifications-changed", "payload": NotificationChange } | { "event": "assistant-event", "payload": BotEvent };
+export type ServerEvent = { "event": "data-changed", "payload": { topics: Array<ChangeTopic>, } } | { "event": "application-stopped" } | { "event": "workbench-patch", "payload": WorkbenchPatch } | { "event": "terminal-control", "payload": ControlChange } | { "event": "terminal-lifecycle", "payload": TerminalMouseMode } | { "event": "terminal-lifecycle", "payload": TerminalStreamFailed } | { "event": "terminal-client-request", "payload": TerminalClipboard } | { "event": "conversation-events", "payload": ConversationEvents } | { "event": "notifications-changed", "payload": NotificationChange } | { "event": "assistant-event", "payload": BotEvent } | { "event": "voice-audio", "payload": VoiceAudio };
 
 /**
  * The reply to one request: its result, or an error to show.
@@ -44,3 +44,12 @@ export type TerminalStreamFailed = { processId: string,
  * Always `stream_failed`.
  */
 event: string, message: string, };
+
+/**
+ * One PCM chunk returned to the shell's voice call.
+ */
+export type VoiceAudio = { callId: string,
+/**
+ * Base64 PCM16.
+ */
+data: string, sampleRate: number, numChannels: number, samplesPerChannel?: number, };

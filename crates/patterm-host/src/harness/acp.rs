@@ -395,6 +395,12 @@ impl Live for Agy {
                 // agy has no memory hook; its agents read memory with tools.
                 Command::Memory { .. } => Ok(json!({})),
                 Command::Goal { .. } => Err("Antigravity has no native goals".into()),
+                Command::RealtimeStart(_)
+                | Command::RealtimeStop
+                | Command::RealtimeAppendAudio(_)
+                | Command::RealtimeAppendText { .. } => {
+                    Err("Voice is only supported on Codex".into())
+                }
                 Command::UpdateQueued { .. } | Command::Tracked => {
                     Err("Antigravity has no prompt queue".into())
                 }

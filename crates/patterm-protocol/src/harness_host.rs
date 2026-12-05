@@ -41,6 +41,73 @@ pub const ROLE: &str = "harness";
 pub const FRAME_CONTROL: u8 = 0x01;
 pub const FRAME_EVENTS: u8 = 0x20;
 pub const FRAME_SESSION: u8 = 0x21;
+/// A `thread/realtime/*` notification for one subscribed session.
+pub const FRAME_REALTIME: u8 = 0x22;
+
+/// A native voice notification, passed through as Codex sent it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RealtimeEvent {
+    pub session_id: String,
+    pub method: String,
+    pub params: Map<String, Value>,
+}
+
+/// Optional `thread/realtime/start` parameters a voice profile sets.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RealtimeVoiceOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegation_ack_filler: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend_reasoning_status: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realtime_start_instructions: Option<String>,
+}
+
+/// Context the voice model starts with. Realtime v3 only.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RealtimeInitialItem {
+    pub role: String,
+    pub text: String,
+}
+
+/// How the host reaches the realtime session. WebRTC browsers carry audio
+/// themselves; the desktop shell sends PCM over Patterm's own socket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum RealtimeTransport {
+    Websocket,
+    Webrtc { sdp: String },
+}
+
+/// A realtime session the host starts on the Codex thread.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RealtimeStart {
+    pub transport: RealtimeTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<RealtimeVoiceOptions>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub initial_items: Vec<RealtimeInitialItem>,
+}
+
+/// One PCM chunk, as Codex's `thread/realtime/appendAudio` and output
+/// notifications carry it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RealtimeAudioChunk {
+    /// Base64 PCM16.
+    pub data: String,
+    pub sample_rate: u32,
+    pub num_channels: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub samples_per_channel: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+}
 
 /// A `harness.start` refusal whose cause the server needs to tell apart:
 /// the resumed Codex thread was never saved, so it can only start fresh.
@@ -427,6 +494,17 @@ pub enum Command {
     /// A native slash command.
     Command {
         name: String,
+        text: String,
+    },
+    /// Answers a WebRTC offer on the Codex thread and returns its SDP.
+    RealtimeStart(RealtimeStart),
+    /// Ends the Codex realtime call on this thread.
+    RealtimeStop,
+    /// PCM input for the shell's WebSocket voice transport.
+    RealtimeAppendAudio(RealtimeAudioChunk),
+    /// Text the voice model hears as context, such as a notification to
+    /// announce.
+    RealtimeAppendText {
         text: String,
     },
 }

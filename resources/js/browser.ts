@@ -103,6 +103,7 @@ function createBrowserApi(): Window['patterm'] {
   const controlListeners = new Set<(state: ControlState) => void>();
   const notificationListeners = new Set<(change: unknown) => void>();
   const assistantListeners = new Set<(event: unknown) => void>();
+  const voiceAudioListeners = new Set<(event: unknown) => void>();
   let presence: unknown = null;
 
   function setState(next: ConnectionState): void {
@@ -163,6 +164,8 @@ function createBrowserApi(): Window['patterm'] {
         for (const handler of notificationListeners) handler(message.payload);
       } else if (message.event === 'assistant-event') {
         for (const handler of assistantListeners) handler(message.payload);
+      } else if (message.event === 'voice-audio') {
+        for (const handler of voiceAudioListeners) handler(message.payload);
       } else if (message.event === 'conversation-events') {
         for (const handler of agentEvents) handler(message.payload as ConversationEvents);
       }
@@ -359,6 +362,8 @@ function createBrowserApi(): Window['patterm'] {
     },
     onNotificationsChanged: (handler) => listen(notificationListeners, handler),
     onAssistantEvent: (handler) => listen(assistantListeners, handler),
+    onVoiceAudio: (handler) => listen(voiceAudioListeners, handler),
+    voiceAudio: (args) => socketRequest('patterm:voice:audio', args),
     ...(window.pattermShell ? { onNavigate: window.pattermShell.onNavigate } : {}),
     pushKey: () => api(pushApi.key()),
     pushSubscribe: (subscription) => api(pushApi.subscribe(subscription as PushSubscribe)),

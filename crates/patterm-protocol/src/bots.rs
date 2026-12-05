@@ -87,6 +87,20 @@ pub enum BotVoiceName {
 }
 
 impl BotVoiceName {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cove => "cove",
+            Self::Juniper => "juniper",
+            Self::Maple => "maple",
+            Self::Spruce => "spruce",
+            Self::Ember => "ember",
+            Self::Vale => "vale",
+            Self::Breeze => "breeze",
+            Self::Arbor => "arbor",
+            Self::Sol => "sol",
+        }
+    }
+
     pub const ALL: [Self; 9] = [
         Self::Cove,
         Self::Juniper,
@@ -390,5 +404,13 @@ pub struct BotFocusUpdate {
 #[serde(tag = "type", rename_all = "lowercase")]
 #[ts(export_to = "bots.ts")]
 pub enum BotEvent {
-    State { state: BotRelayState },
+    State {
+        state: BotRelayState,
+    },
+    Realtime {
+        bot_id: String,
+        method: String,
+        #[ts(type = "Record<string, unknown>")]
+        params: serde_json::Map<String, serde_json::Value>,
+    },
 }

@@ -420,6 +420,12 @@ impl Live for Claude {
                 // Claude Code's built-in /compact wins over custom commands.
                 Command::Compact => self.slash("compact", "").await,
                 Command::Command { name, text } => self.slash(&name, text.trim()).await,
+                Command::RealtimeStart(_)
+                | Command::RealtimeStop
+                | Command::RealtimeAppendAudio(_)
+                | Command::RealtimeAppendText { .. } => {
+                    Err("Voice is only supported on Codex".into())
+                }
                 Command::UpdateQueued { .. } | Command::Tracked => {
                     Err("Claude Code has no prompt queue".into())
                 }

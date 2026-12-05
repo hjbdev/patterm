@@ -98,6 +98,9 @@ declare global {
       presenceUpdate(state: unknown): Promise<unknown>;
       onNotificationsChanged(handler: (change: unknown) => void): () => void;
       onAssistantEvent(handler: (event: unknown) => void): () => void;
+      // Shell voice transport: PCM over the signed-in Patterm socket.
+      onVoiceAudio?(handler: (event: unknown) => void): () => void;
+      voiceAudio?(args: { call_id: string; data: string; sample_rate: number; num_channels: number; samples_per_channel?: number }): Promise<unknown>;
       // Desktop app and shell: a native notification was clicked.
       onNavigate?(handler: (url: string) => void): () => void;
       // Desktop only: the window was closed; confirm quitting in the app.

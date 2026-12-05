@@ -2,6 +2,8 @@
 //! the bot's session, so only the client controlling it may ask.
 
 use patterm_protocol::bots::{BotRestart, BotState};
+use patterm_protocol::harness_host::{RealtimeAudioChunk, RealtimeTransport};
+use serde::Deserialize;
 
 use super::Bots;
 use crate::socket::{Access, Caller, Lane, Operations};
@@ -18,4 +20,58 @@ pub fn register(operations: &mut Operations) {
                 .await
         },
     );
+    operations.add(
+        "patterm:voice:start",
+        Lane::Ordered,
+        Access::Any,
+        async |caller: Caller, request: VoiceStart| -> laravel::Result<serde_json::Value> {
+            let bots = laravel::resolve::<Bots>().await?;
+            bots.ensure(&request.bot_id, false).await?;
+            bots.start_voice_for_client(
+                &request.bot_id,
+                RealtimeTransport::Websocket,
+                request.call_id,
+                caller.client,
+            )
+            .await
+        },
+    );
+    operations.add(
+        "patterm:voice:audio",
+        Lane::Ordered,
+        Access::Any,
+        async |caller: Caller, request: VoiceAudio| -> laravel::Result<serde_json::Value> {
+            laravel::resolve::<Bots>()
+                .await?
+                .append_voice_audio(
+                    &caller,
+                    &request.call_id,
+                    RealtimeAudioChunk {
+                        data: request.data,
+                        sample_rate: request.sample_rate,
+                        num_channels: request.num_channels,
+                        samples_per_channel: request.samples_per_channel,
+                        item_id: None,
+                    },
+                )
+                .await?;
+            Ok(serde_json::json!({ "ok": true }))
+        },
+    );
+}
+
+#[derive(Deserialize)]
+struct VoiceStart {
+    bot_id: String,
+    call_id: String,
+}
+
+#[derive(Deserialize)]
+struct VoiceAudio {
+    call_id: String,
+    data: String,
+    sample_rate: u32,
+    num_channels: u16,
+    #[serde(default)]
+    samples_per_channel: Option<u32>,
 }

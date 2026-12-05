@@ -15,6 +15,21 @@ use super::{ApiJson, PeerRelayed};
 use crate::bots::{Bots, discord, relay, settings};
 use crate::pairing::Peers;
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceStart {
+    bot_id: String,
+    sdp: String,
+    #[serde(default)]
+    call_id: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VoiceStop {
+    call_id: String,
+}
+
 pub fn routes(route: &mut Router) {
     route.get("/settings/bots", show);
     route.put("/settings/bots", update);
@@ -24,6 +39,8 @@ pub fn routes(route: &mut Router) {
     route.put("/bots/{bot}/focus", set_focus);
     route.get("/bots/{bot}/discord", discord_status);
     route.put("/bots/{bot}/discord/token", discord_token);
+    route.post("/bots/voice/start", voice_start);
+    route.post("/bots/voice/stop", voice_stop);
 }
 
 async fn show(
@@ -120,5 +137,27 @@ async fn discord_token(
 ) -> laravel::Result<Json<DiscordBotStatus>> {
     Ok(Json(
         discord.set_token(&bot_id, input.token.as_deref()).await?,
+    ))
+}
+
+async fn voice_start(ApiJson(input): ApiJson<VoiceStart>) -> laravel::Result<Json<Value>> {
+    let bots = laravel::resolve::<Bots>().await?;
+    bots.ensure(&input.bot_id, false).await?;
+    let call_id = input
+        .call_id
+        .filter(|call_id| !call_id.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let transport = patterm_protocol::harness_host::RealtimeTransport::Webrtc { sdp: input.sdp };
+    Ok(Json(
+        bots.start_voice(&input.bot_id, transport, call_id).await?,
+    ))
+}
+
+async fn voice_stop(ApiJson(input): ApiJson<VoiceStop>) -> laravel::Result<Json<Value>> {
+    Ok(Json(
+        laravel::resolve::<Bots>()
+            .await?
+            .stop_voice(&input.call_id)
+            .await?,
     ))
 }

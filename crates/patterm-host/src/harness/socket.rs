@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result, bail};
 use patterm_protocol::harness_host::{
-    self, Command, CommandRequest, EventBatch, FRAME_CONTROL, FRAME_EVENTS, FRAME_SESSION,
-    Handshake, OlderRequest, SessionInfo, SessionRef, Sessions,
+    self, Command, CommandRequest, EventBatch, FRAME_CONTROL, FRAME_EVENTS, FRAME_REALTIME,
+    FRAME_SESSION, Handshake, OlderRequest, RealtimeEvent, SessionInfo, SessionRef, Sessions,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -335,6 +335,10 @@ impl Outbox {
 
     pub fn session(&self, info: &SessionInfo) {
         self.json(FRAME_SESSION, info);
+    }
+
+    pub fn realtime(&self, event: &RealtimeEvent) {
+        self.json(FRAME_REALTIME, event);
     }
 
     fn respond(&self, id: Option<u64>, result: Result<Value, String>) {

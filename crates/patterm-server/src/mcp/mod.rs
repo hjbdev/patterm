@@ -49,6 +49,7 @@ pub fn register(registry: &mut Registry) {
     tools::conversation::register(registry);
     tools::requests::register(registry);
     tools::agents::register(registry);
+    tools::bots::register(registry);
     tools::coordination::register(registry);
     tools::discord::register(registry);
     tools::memory::register(registry);

@@ -306,6 +306,9 @@ pub const ROUTES: &[Route] = &[
         "/api/settings/auto-summaries/control",
         "auto_summary_control",
     ),
+    // BROWSER_TOOLS: bot voice, reached by `?host=`.
+    route("POST", "/api/bots/voice/start", "bot_voice_start"),
+    route("POST", "/api/bots/voice/stop", "bot_voice_stop"),
     // BROWSER_TOOLS: notification settings and the test notice, reached by
     // `?host=`. Phone push subscriptions stay on their own host.
     route(
@@ -378,6 +381,9 @@ pub const OPERATIONS: &[Operation] = &[
     // allowedTools extras: SECRET_CONTROL_TOOLS.
     operation("patterm:secrets:save", "secret_save"),
     operation("patterm:secrets:remove", "secret_remove"),
+    // Shell voice, from the controlling browser's signed-in socket.
+    operation("patterm:voice:start", "bot_voice_start"),
+    operation("patterm:voice:audio", "bot_voice_audio"),
 ];
 
 /// What a TypeScript tool became on the Rust server.
@@ -638,8 +644,8 @@ pub const TOOLS: &[Tool] = &[
     api("settings_bots_update", "PUT", "/api/settings/bots"),
     api("bot_start", "POST", "/api/bots/{bot}/start"),
     api("bot_state", "GET", "/api/bots/{bot}/state"),
-    later("bot_voice_start", "M7"),
-    later("bot_voice_stop", "M7"),
+    api("bot_voice_start", "POST", "/api/bots/voice/start"),
+    api("bot_voice_stop", "POST", "/api/bots/voice/stop"),
     later("bot_set_focus_mode", "M7"),
     // BROWSER_TOOLS: MCP_SERVER_TOOLS.
     api("mcp_servers_list", "GET", "/api/mcp-servers"),
