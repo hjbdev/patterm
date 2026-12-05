@@ -42,11 +42,25 @@ import type { UsagePlanSettings, UsageSummary } from './generated/usage';
 import type { AbandonedWorktree, CreateWorktree, CreatedWorktree, LinkWorktree, WorktreeList } from './generated/worktrees';
 import type { WorkbenchRead, WorkbenchRecord, WorkbenchRecordQuery, WorkbenchSince } from './generated/workbench';
 
+export type FieldErrors = Record<string, string[]>;
+
 export class ApiRequestError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly errors: FieldErrors = {}) {
     super(message);
     this.name = 'ApiRequestError';
   }
+}
+
+// Laravel's validation responses carry a message per field. Other errors
+// carry only their message.
+function fieldErrors(payload: unknown): FieldErrors {
+  const errors = (payload as { errors?: unknown } | null)?.errors;
+  if (!errors || typeof errors !== 'object' || Array.isArray(errors)) return {};
+  const parsed: FieldErrors = {};
+  for (const [field, messages] of Object.entries(errors)) {
+    if (Array.isArray(messages)) parsed[field] = messages.filter((message): message is string => typeof message === 'string');
+  }
+  return parsed;
 }
 
 // The Rust server's page advertises its typed API. A TypeScript-served page
@@ -74,7 +88,7 @@ export async function apiRequest<T>(method: 'GET' | 'PUT' | 'POST' | 'DELETE', p
     signal: AbortSignal.timeout(60_000)
   });
   const payload: unknown = await response.json().catch(() => null);
-  if (!response.ok) throw new ApiRequestError(errorMessage(payload, response.status), response.status);
+  if (!response.ok) throw new ApiRequestError(errorMessage(payload, response.status), response.status, fieldErrors(payload));
   return payload as T;
 }
 

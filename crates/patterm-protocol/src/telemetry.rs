@@ -41,33 +41,15 @@ pub struct TelemetrySettings {
     pub epoch: Option<String>,
 }
 
-/// Turns telemetry on or off.
-#[derive(Clone, Debug, PartialEq, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
+/// Turns telemetry on or off. The browser route validates the project key
+/// before it becomes this.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export_to = "telemetry.ts")]
 pub struct TelemetrySettingsUpdate {
     pub enabled: bool,
     pub api_key: String,
     pub host: TelemetryHost,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct UncheckedUpdate {
-    enabled: bool,
-    api_key: String,
-    host: TelemetryHost,
-}
-
-impl<'de> Deserialize<'de> for TelemetrySettingsUpdate {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = UncheckedUpdate::deserialize(deserializer)?;
-        Ok(Self {
-            enabled: raw.enabled,
-            api_key: project_key(&raw.api_key).map_err(D::Error::custom)?,
-            host: raw.host,
-        })
-    }
 }
 
 /// A PostHog project key, trimmed, or empty.

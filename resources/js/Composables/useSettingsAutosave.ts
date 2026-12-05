@@ -1,8 +1,9 @@
 import { reactive } from 'vue';
+import { ApiRequestError, type FieldErrors } from '../api/client';
 
 export type SettingsSaveState = 'idle' | 'saving' | 'saved' | 'error';
 
-interface SaveEntry { state: Exclude<SettingsSaveState, 'idle'>; error: string }
+interface SaveEntry { state: Exclude<SettingsSaveState, 'idle'>; error: string; fields?: FieldErrors }
 
 // Keyed by setting, such as `appearance.terminal.font`. A saved entry fades
 // after a moment; a failed one stays until that setting saves.
@@ -19,15 +20,19 @@ export async function autosave(key: string, task: () => Promise<unknown>): Promi
   clearTimeout(fadeTimers.get(key));
   saves.set(key, { state: 'saving', error: '' });
   let error = '';
+  let fields: FieldErrors | undefined;
   try {
     await task();
   } catch (caught) {
     error = caught instanceof Error ? caught.message : String(caught);
+    if (caught instanceof ApiRequestError) fields = caught.errors;
   }
   if (newest.get(key) !== id) return !error;
   newest.delete(key);
   if (error) {
-    saves.set(key, { state: 'error', error });
+    const entry: SaveEntry = { state: 'error', error };
+    if (fields) entry.fields = fields;
+    saves.set(key, entry);
     return false;
   }
   saves.set(key, { state: 'saved', error: '' });

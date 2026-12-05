@@ -2,7 +2,6 @@
 //! what the last check found. Field names are camelCase, as the TypeScript
 //! server sent them.
 
-use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
 
@@ -136,48 +135,15 @@ pub struct UpdateState {
 }
 
 /// Installs the version the owner confirmed, which must still be the latest.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+/// The browser route checks the confirmation before it becomes this.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 #[ts(export_to = "updates.ts")]
 pub struct UpdateApply {
     #[ts(type = "true")]
     pub confirmed: bool,
     pub version: String,
     pub sha256: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct UncheckedApply {
-    confirmed: bool,
-    version: String,
-    sha256: String,
-}
-
-impl<'de> Deserialize<'de> for UpdateApply {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let raw = UncheckedApply::deserialize(deserializer)?;
-        if !raw.confirmed {
-            return Err(D::Error::custom("confirmed must be true"));
-        }
-        if raw.version.is_empty() {
-            return Err(D::Error::custom("version must not be empty"));
-        }
-        if raw.sha256.len() != 64
-            || !raw
-                .sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err(D::Error::custom(
-                "sha256 must be a lowercase SHA-256 digest",
-            ));
-        }
-        Ok(Self {
-            confirmed: true,
-            version: raw.version,
-            sha256: raw.sha256,
-        })
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]

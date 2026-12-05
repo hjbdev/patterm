@@ -459,9 +459,15 @@ async fn settings_round_trip() {
         post("/api/telemetry/record", report(stray))
             .await
             .assert_exact_json(json!({ "accepted": false }));
-        put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": "not-a-key", "host": "eu" }))
-            .await
-            .assert_status(422);
+        let refused = put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": "not-a-key", "host": "eu" })).await;
+        refused.assert_status(422);
+        assert!(
+            refused.json()["errors"]["apiKey"]
+                .as_array()
+                .is_some_and(|messages| !messages.is_empty()),
+            "the validation error names apiKey: {}",
+            refused.json()
+        );
         // Without a key, turning it on leaves it off.
         put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": "", "host": "eu" }))
             .await
@@ -1833,8 +1839,22 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
             .await
             .assert_status(422)
             .assert_exact_json(json!({ "message": "Patterm 1.3.0 is now the latest release. Review it, then update again." }));
-        for refused in [json!({ "confirmed": false, "version": "1.3.0", "sha256": "a".repeat(64) }), json!({ "confirmed": true, "version": "", "sha256": "a".repeat(64) }), json!({ "confirmed": true, "sha256": "a".repeat(64) }), json!({ "confirmed": true, "version": "1.3.0" }), json!({ "confirmed": true, "version": "1.3.0", "sha256": "A".repeat(64) })] {
-            send("POST", "/api/updates/apply", Some(refused)).await.assert_status(422);
+        for (refused, field) in [
+            (json!({ "confirmed": false, "version": "1.3.0", "sha256": "a".repeat(64) }), "confirmed"),
+            (json!({ "confirmed": true, "version": "", "sha256": "a".repeat(64) }), "version"),
+            (json!({ "confirmed": true, "sha256": "a".repeat(64) }), "version"),
+            (json!({ "confirmed": true, "version": "1.3.0" }), "sha256"),
+            (json!({ "confirmed": true, "version": "1.3.0", "sha256": "A".repeat(64) }), "sha256"),
+        ] {
+            let refused = send("POST", "/api/updates/apply", Some(refused)).await;
+            refused.assert_status(422);
+            assert!(
+                refused.json()["errors"][field]
+                    .as_array()
+                    .is_some_and(|messages| !messages.is_empty()),
+                "the validation error names {field}: {}",
+                refused.json()
+            );
         }
 
         // A tampered manifest, or one signed for another version.

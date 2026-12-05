@@ -7,14 +7,32 @@ use std::time::Instant;
 use laravel::container::Inject;
 use laravel::http::{Json, Next, Request, Response, middleware};
 use laravel::routing::Router;
+use laravel::validation::Validate;
 use patterm_protocol::telemetry::{
-    TelemetryAccepted, TelemetryFeedback, TelemetryRecord, TelemetrySettings,
+    TelemetryAccepted, TelemetryFeedback, TelemetryHost, TelemetryRecord, TelemetrySettings,
     TelemetrySettingsUpdate,
 };
+use serde::Deserialize;
 use serde_json::{Map, json};
 
 use super::ApiJson;
 use crate::telemetry::Telemetry;
+
+/// Browser form input for [`TelemetrySettingsUpdate`]. The wire type stays
+/// the generated one; these rules check the project key before it becomes
+/// one.
+#[derive(Debug, Deserialize, Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TelemetryForm {
+    enabled: bool,
+    #[validate(
+        regex(r"^\s*(?:phc_[A-Za-z0-9_-]{1,196})?\s*$"),
+        label = "project API key"
+    )]
+    api_key: String,
+    #[validate(one_of("us", "eu"), label = "region")]
+    host: String,
+}
 
 pub fn routes(route: &mut Router) {
     route.get("/settings/telemetry", settings);
@@ -29,9 +47,21 @@ async fn settings(telemetry: Inject<Telemetry>) -> laravel::Result<Json<Telemetr
 
 async fn update(
     telemetry: Inject<Telemetry>,
-    ApiJson(input): ApiJson<TelemetrySettingsUpdate>,
+    ApiJson(input): ApiJson<TelemetryForm>,
 ) -> laravel::Result<Json<TelemetrySettings>> {
-    Ok(Json(telemetry.update(input).await?))
+    input.validate().await?;
+    Ok(Json(
+        telemetry
+            .update(TelemetrySettingsUpdate {
+                enabled: input.enabled,
+                api_key: input.api_key.trim().to_owned(),
+                host: match input.host.as_str() {
+                    "eu" => TelemetryHost::Eu,
+                    _ => TelemetryHost::Us,
+                },
+            })
+            .await?,
+    ))
 }
 
 async fn record(

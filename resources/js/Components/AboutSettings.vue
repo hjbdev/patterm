@@ -44,6 +44,9 @@
         <Button type="button" size="sm" variant="ghost" class="h-7 px-2" @click="refreshConfirm">Use the latest package</Button>
       </p>
       <p v-if="applyError" role="alert" class="text-sm text-destructive">{{ applyError }}</p>
+      <ul v-else-if="applyFieldErrors.length" role="alert" class="space-y-1 text-sm text-destructive">
+        <li v-for="message in applyFieldErrors" :key="message">{{ message }}</li>
+      </ul>
       <DialogFooter>
         <Button variant="secondary" :disabled="applying" @click="confirmOpen = false">Cancel</Button>
         <Button :disabled="applying || confirmationStale" @click="apply">{{ applying ? 'Restarting…' : 'Restart and update' }}</Button>
@@ -54,6 +57,7 @@
 
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue';
+import { ApiRequestError } from '../api/client';
 import { autosave } from '../Composables/useSettingsAutosave';
 import { relativeTime } from '../lib/format';
 import { applyUpdate, checkForUpdates, saveUpdateSettings, useUpdates, type UpdateState } from '../lib/updates';
@@ -74,6 +78,7 @@ const checking = ref(false);
 const confirmOpen = ref(false);
 const applying = ref(false);
 const applyError = ref('');
+const applyFieldErrors = ref<string[]>([]);
 // Pinned when the dialog opens, so a newer release or a reissued package
 // found meanwhile is never installed without its own confirmation.
 const confirmVersion = ref('');
@@ -153,6 +158,7 @@ function openConfirm(): void {
   confirmVersion.value = latest?.version ?? '';
   confirmSha256.value = latest?.sha256 ?? '';
   applyError.value = '';
+  applyFieldErrors.value = [];
   confirmOpen.value = true;
 }
 
@@ -162,11 +168,13 @@ function refreshConfirm(): void {
   confirmVersion.value = latest.version;
   confirmSha256.value = latest.sha256 ?? '';
   applyError.value = '';
+  applyFieldErrors.value = [];
 }
 
 async function apply(): Promise<void> {
   applying.value = true;
   applyError.value = '';
+  applyFieldErrors.value = [];
   try {
     const { quit, state } = await applyUpdate(confirmVersion.value, confirmSha256.value, host);
     if (host) updates.value = state;
@@ -180,7 +188,9 @@ async function apply(): Promise<void> {
     confirmOpen.value = false;
     applying.value = false;
   } catch (caught) {
-    applyError.value = caught instanceof Error ? caught.message : String(caught);
+    const messages = caught instanceof ApiRequestError ? Object.values(caught.errors).flat() : [];
+    if (messages.length) applyFieldErrors.value = messages;
+    else applyError.value = caught instanceof Error ? caught.message : String(caught);
     applying.value = false;
   }
 }

@@ -20,12 +20,14 @@ import { useSettingsSearch } from './settingsSearch';
 
 // `toggle` marks a switch row. `inset` indents a setting that depends on the
 // one above it. `keywords` are extra words search should find it by.
-const props = defineProps<{ label: string; description?: string; keywords?: string; htmlFor?: string; saveKey?: string; toggle?: boolean; inset?: boolean; disabled?: boolean }>();
+const props = defineProps<{ label: string; description?: string; keywords?: string; htmlFor?: string; saveKey?: string; field?: string; toggle?: boolean; inset?: boolean; disabled?: boolean }>();
 
 const { visible } = useSettingsSearch(() => [props.label, props.description, props.keywords], { row: true });
 
 const error = computed(() => {
   const saved = props.saveKey ? settingSaveStatus(props.saveKey) : null;
-  return saved?.state === 'error' ? saved.error : '';
+  if (saved?.state !== 'error') return '';
+  const messages = props.field ? saved.fields?.[props.field] : undefined;
+  return messages?.length ? messages.join(' ') : saved.error;
 });
 </script>
