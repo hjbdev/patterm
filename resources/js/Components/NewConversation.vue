@@ -61,6 +61,7 @@ import { emptyModelCatalog, modelsFor, type ModelCatalog, type ProfileHarness } 
 import { profileName, type ProfileSettings } from '../lib/profiles';
 import { harnessModels, harnessPresets } from '../lib/serverQuery';
 import { defaultReasoningLevelsFor } from '../../../app/Agents/AgentCapabilitiesDto';
+import { harnessApi, typedApi } from '../api/client';
 import type { HarnessInstallationRecord, WorktreeRecord } from '../types';
 
 // `chooseProject`: the All agents view, which lists every shown project.
@@ -108,21 +109,27 @@ watch(() => target.value?.host, async (host) => {
   if (!host || !projectId) return;
   if (!hostHarnesses.value[host]) {
     try {
-      const result = await window.patterm.call('harness_list', { project_id: projectId }) as { harnesses?: HarnessInstallationRecord[] } | HarnessInstallationRecord[];
+      const result = (typedApi()
+        ? await harnessApi.list(host)
+        : await window.patterm.call('harness_list', { project_id: projectId })) as { harnesses?: HarnessInstallationRecord[] } | HarnessInstallationRecord[];
       hostHarnesses.value = { ...hostHarnesses.value, [host]: launchableHarnesses(Array.isArray(result) ? result : result.harnesses ?? []) };
     } catch (caught) {
       toast.error(caught instanceof Error ? caught.message : `Could not list ${host}’s agents`);
     }
   }
   if (!hostPresets.value[host]) {
-    void window.patterm.call('harness_presets', {}, host).then((result) => {
+    void (typedApi()
+      ? harnessApi.presets(host)
+      : window.patterm.call('harness_presets', {}, host)).then((result) => {
       if (result && typeof result === 'object' && 'presets' in result) {
         hostPresets.value = { ...hostPresets.value, [host]: result as ProfileSettings };
       }
     }).catch(() => {});
   }
   if (!hostCatalogs.value[host]) {
-    void window.patterm.call('harness_models', {}, host).then((result) => {
+    void (typedApi()
+      ? harnessApi.models(host)
+      : window.patterm.call('harness_models', {}, host)).then((result) => {
       if (result && typeof result === 'object' && 'providers' in result) {
         hostCatalogs.value = { ...hostCatalogs.value, [host]: result as ModelCatalog };
       }

@@ -62,7 +62,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
 import type { ProjectWorkbench } from '../types';
 import { useWorkbench } from '../Composables/useWorkbench';
 import { pickServerDirectory } from '../lib/directoryPicker';
-import { processesApi, worktreesApi } from '../api/client';
+import { processesApi, typedApi, worktreesApi } from '../api/client';
 import EmptyState from './EmptyState.vue';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -103,9 +103,7 @@ async function submit(): Promise<void> {
   await run(async () => {
     const projectId = props.project.project.id;
     const worktreePath = path.value.trim();
-    // A paired host's worktrees go through that host's tools until pairing
-    // moves to the typed API.
-    if (remoteHost.value) {
+    if (remoteHost.value && !typedApi()) {
       await window.patterm.call(`worktree_${formMode.value}`, {
         project_id: projectId,
         ...(formMode.value === 'create' ? { name: name.value.trim() } : {}),
@@ -124,7 +122,7 @@ async function submit(): Promise<void> {
 async function openShell(worktreeId: string): Promise<void> {
   await run(async () => {
     const input = { project_id: props.project.project.id, worktree_id: worktreeId };
-    const result = remoteHost.value
+    const result = remoteHost.value && !typedApi()
       ? await window.patterm.call('process_create', input) as { pty_process_id?: string }
       : await processesApi.create(input);
     await refresh();
@@ -134,7 +132,7 @@ async function openShell(worktreeId: string): Promise<void> {
 
 async function unlink(worktreeId: string): Promise<void> {
   await run(async () => {
-    if (remoteHost.value) await window.patterm.call('worktree_abandon', { worktree_id: worktreeId });
+    if (remoteHost.value && !typedApi()) await window.patterm.call('worktree_abandon', { worktree_id: worktreeId });
     else await worktreesApi.abandon(worktreeId);
     await refresh();
   });

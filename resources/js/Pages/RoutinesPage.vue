@@ -145,6 +145,7 @@ import { useWorkbench } from '../Composables/useWorkbench';
 import { harnessLabel } from '../lib/harnesses';
 import { readHosts, type PeerHost } from '../lib/hosts';
 import { harnessModels, harnessPresets, useTopicRefresh } from '../lib/serverQuery';
+import { harnessApi, typedApi } from '../api/client';
 import type { HarnessInstallationRecord } from '../types';
 import {
   createRoutine, describeLaunch, describeSchedule, formatRunDay, formatRunTime, listRoutines, nextRunLabel, nextRuns, onceDone, routineLog, routineRun, runTime, ROUTINE_HARNESSES,
@@ -280,10 +281,11 @@ async function loadLaunchOptions(): Promise<void> {
   const token = ++optionsGeneration;
   try {
     if (host) {
+      const typed = typedApi();
       const [harnessResult, presetSettings, catalog] = await Promise.all([
-        window.patterm.call('harness_list', {}, host) as Promise<{ harnesses?: HarnessInstallationRecord[] } | HarnessInstallationRecord[]>,
-        window.patterm.call('harness_presets', {}, host).catch(() => ({ presets: [] })) as Promise<{ presets?: RoutinePresetOption[] } | null>,
-        window.patterm.call('harness_models', {}, host).catch(() => ({ providers: {} })) as Promise<{ providers?: Record<string, { models: RoutineModelOption[] } | null> } | null>
+        (typed ? harnessApi.list(host) : window.patterm.call('harness_list', {}, host)) as Promise<{ harnesses?: HarnessInstallationRecord[] } | HarnessInstallationRecord[]>,
+        (typed ? harnessApi.presets(host) : window.patterm.call('harness_presets', {}, host)).catch(() => ({ presets: [] })) as Promise<{ presets?: RoutinePresetOption[] } | null>,
+        (typed ? harnessApi.models(host) : window.patterm.call('harness_models', {}, host)).catch(() => ({ providers: {} })) as Promise<{ providers?: Record<string, { models: RoutineModelOption[] } | null> } | null>
       ]);
       if (token !== optionsGeneration) return;
       remoteHarnesses.value = Array.isArray(harnessResult) ? harnessResult : harnessResult?.harnesses ?? [];

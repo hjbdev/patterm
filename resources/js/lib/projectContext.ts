@@ -2,7 +2,7 @@ import { onScopeDispose, ref, watch } from 'vue';
 import { useWorkbench } from '../Composables/useWorkbench';
 import { latestQueryData, queryClient } from './serverQuery';
 
-import { contextApi } from '../api/client';
+import { contextApi, typedApi } from '../api/client';
 import type { Page, Reference, Scratchpad, SessionContext, SessionWorktree, Todo } from '../api/generated/context';
 
 export type { Page, Reference, Scratchpad, SessionContext, SessionWorktree, Todo };
@@ -17,11 +17,10 @@ const CONTEXT_OPERATIONS = new Set([
   'worktree_attach', 'worktree_detach', 'session_context', 'store_decision', 'list_decisions'
 ]);
 
-// A context operation in a project. A paired host's project, whose ID
-// names its host, still goes through the generic call until hosts are
-// ported.
+// A context operation in a project. Paired-host projects keep generic tool
+// calls only on legacy backends without typed API routing.
 export function contextCall<T>(name: string, projectId: string, args: Record<string, unknown> = {}): Promise<T> {
-  if (CONTEXT_OPERATIONS.has(name) && !projectId.includes(':')) return contextApi.run<T>(projectId, name, args);
+  if (CONTEXT_OPERATIONS.has(name) && (!projectId.includes(':') || typedApi())) return contextApi.run<T>(projectId, name, args);
   return window.patterm.call(name, { project_id: projectId, ...args }) as Promise<T>;
 }
 

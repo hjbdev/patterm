@@ -1,5 +1,5 @@
 import { pickServerDirectory } from './lib/directoryPicker';
-import { agentsApi, ApiRequestError, commandsApi, errorMessage, harnessApi, notificationsApi, pushApi, settingsApi, timersApi, workbenchApi } from './api/client';
+import { agentsApi, commandsApi, errorMessage, harnessApi, notificationsApi, pushApi, setUnauthorizedHandler, settingsApi, timersApi, workbenchApi } from './api/client';
 import type { AgentSubscribed, ConversationEvents } from './api/generated/agents';
 import type { HarnessPresetSettings } from './api/generated/harnesses';
 import type { NotificationListQuery, NotificationRead, NotificationResolve, NotificationSettings } from './api/generated/notifications';
@@ -64,15 +64,8 @@ async function postJson(url: string, body: unknown): Promise<unknown> {
   return payload;
 }
 
-// A request to the typed API. A 401 means the session ended.
-async function api<T>(request: Promise<T>): Promise<T> {
-  try {
-    return await request;
-  } catch (error) {
-    if (error instanceof ApiRequestError && error.status === 401) void reloadIfSignedOut();
-    throw error;
-  }
-}
+// A session expiry (401) from any typed API call reloads to show sign-in.
+setUnauthorizedHandler(() => { void reloadIfSignedOut(); });
 
 if (window.patterm.runtime === 'browser' && import.meta.env.PROD && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -309,51 +302,51 @@ function createBrowserApi(): Window['patterm'] {
     // The sidebar layout belongs to this browser, so the server's copy is
     // replaced in snapshots and dropped from patches.
     workbench: async (since) => {
-      const result = await api(workbenchApi.read(since)) as Record<string, unknown>;
+      const result = await workbenchApi.read(since) as Record<string, unknown>;
       if ('projects' in result) {
         const sidebarState = localRead('sidebar');
         return sidebarState ? { ...result, sidebarState } : result;
       }
       return Array.isArray(result.patches) ? { ...result, patches: result.patches.map(withoutSidebarState) } : result;
     },
-    workbenchRecord: (args) => api(workbenchApi.record(args)),
+    workbenchRecord: (args) => workbenchApi.record(args),
     sidebarStateUpdate: (value) => localWrite('sidebar', value),
-    timerSet: (args) => api(timersApi.set(args as SetTimer)),
-    appearanceSettings: () => api(settingsApi.appearance()),
-    autoSummarySettings: () => api(settingsApi.autoSummaries()),
-    autoSummarySettingsUpdate: (value, changed) => api(settingsApi.updateAutoSummaries((changed ?? value) as AutoSummarySettingsPatch)),
-    autoSummaryTest: (value) => rpc('patterm:settings:summaries:test', value),
-    appearanceSettingsUpdate: (value) => api(settingsApi.updateAppearance(value as AppearanceSettings)),
-    idleCompactionSettings: () => api(settingsApi.idleCompaction()),
-    idleCompactionSettingsUpdate: (value) => api(settingsApi.updateIdleCompaction(value)),
-    harnessPresets: () => api(harnessApi.presets()),
-    harnessPresetsUpdate: (value) => api(harnessApi.updatePresets(value as HarnessPresetSettings)),
-    harnessModels: () => api(harnessApi.models()),
-    harnessModelsRefresh: () => api(harnessApi.refreshModels()),
-    transcriptImage: (sha256) => api(harnessApi.transcriptImage(sha256)),
-    workspaceLayout: async () => localRead('layout') ?? await api(settingsApi.layout()),
+    timerSet: (args) => timersApi.set(args as SetTimer),
+    appearanceSettings: () => settingsApi.appearance(),
+    autoSummarySettings: () => settingsApi.autoSummaries(),
+    autoSummarySettingsUpdate: (value, changed) => settingsApi.updateAutoSummaries((changed ?? value) as AutoSummarySettingsPatch),
+    autoSummaryTest: (value) => settingsApi.testAutoSummaries(value as AutoSummarySettingsPatch),
+    appearanceSettingsUpdate: (value) => settingsApi.updateAppearance(value as AppearanceSettings),
+    idleCompactionSettings: () => settingsApi.idleCompaction(),
+    idleCompactionSettingsUpdate: (value) => settingsApi.updateIdleCompaction(value),
+    harnessPresets: () => harnessApi.presets(),
+    harnessPresetsUpdate: (value) => harnessApi.updatePresets(value as HarnessPresetSettings),
+    harnessModels: () => harnessApi.models(),
+    harnessModelsRefresh: () => harnessApi.refreshModels(),
+    transcriptImage: (sha256) => harnessApi.transcriptImage(sha256),
+    workspaceLayout: async () => localRead('layout') ?? await settingsApi.layout(),
     workspaceLayoutUpdate: (value) => localWrite('layout', value),
     // One transport per backend: the typed route on a Rust page, the
     // TypeScript server's command RPC elsewhere.
     commandsList: (context) => typedApi
-      ? api(commandsApi.list(context as CommandContext))
+      ? commandsApi.list(context as CommandContext)
       : rpc('patterm:commands:list', context),
     commandsRun: async (payload) => {
       const result = typedApi
-        ? await api(commandsApi.run(payload as RunCommand))
+        ? await commandsApi.run(payload as RunCommand)
         : await rpc('patterm:commands:run', payload) as { rendererAction?: string };
       if (result.rendererAction === 'quit') finishQuit();
       return result;
     },
     onWorkbenchPatch: (handler) => listen(workbenchPatches, handler),
     onDataChanged: (handler) => listen(dataChanges, handler),
-    notificationState: () => api(notificationsApi.state()),
-    notificationsList: (args) => api(notificationsApi.list((args ?? {}) as NotificationListQuery)),
-    notificationsRead: (args) => api(notificationsApi.read(args as NotificationRead)),
-    notificationsResolve: (args) => api(notificationsApi.resolve(args as NotificationResolve)),
-    notificationTest: () => api(notificationsApi.test()),
-    notificationSettings: () => api(notificationsApi.settings()),
-    notificationSettingsUpdate: (value) => api(notificationsApi.updateSettings(value as NotificationSettings)),
+    notificationState: () => notificationsApi.state(),
+    notificationsList: (args) => notificationsApi.list((args ?? {}) as NotificationListQuery),
+    notificationsRead: (args) => notificationsApi.read(args as NotificationRead),
+    notificationsResolve: (args) => notificationsApi.resolve(args as NotificationResolve),
+    notificationTest: () => notificationsApi.test(),
+    notificationSettings: () => notificationsApi.settings(),
+    notificationSettingsUpdate: (value) => notificationsApi.updateSettings(value as NotificationSettings),
     // Presence is tied to this socket, so it is resent after a reconnect.
     presenceUpdate: async (state) => {
       presence = state;
@@ -365,10 +358,10 @@ function createBrowserApi(): Window['patterm'] {
     onVoiceAudio: (handler) => listen(voiceAudioListeners, handler),
     voiceAudio: (args) => socketRequest('patterm:voice:audio', args),
     ...(window.pattermShell ? { onNavigate: window.pattermShell.onNavigate } : {}),
-    pushKey: () => api(pushApi.key()),
-    pushSubscribe: (subscription) => api(pushApi.subscribe(subscription as PushSubscribe)),
-    pushUnsubscribe: (args) => api(pushApi.unsubscribe(args as PushUnsubscribe)),
-    pushSubscriptions: () => api(pushApi.subscriptions()),
+    pushKey: () => pushApi.key(),
+    pushSubscribe: (subscription) => pushApi.subscribe(subscription as PushSubscribe),
+    pushUnsubscribe: (args) => pushApi.unsubscribe(args as PushUnsubscribe),
+    pushSubscriptions: () => pushApi.subscriptions(),
     serverAccess: async () => (await readSession()) ?? Promise.reject(new Error('Patterm is unreachable')),
     serverPasswordUpdate: (args) => postJson('/api/access/password', args) as Promise<{ password_set: boolean }>,
     signIn: async (password) => { await postJson('/api/login', { password }); },
@@ -385,10 +378,10 @@ function createBrowserApi(): Window['patterm'] {
       if (state !== 'connected') return Promise.resolve({ ok: false, disconnected: true });
       return terminalRequest('subscribe', args);
     },
-    agentConversation: (processId) => api(agentsApi.conversation(processId)),
-    agentOlder: (processId, cursor) => api(agentsApi.older(processId, cursor)),
-    agentDelivery: (processId, messageId) => api(agentsApi.delivery(processId, messageId)),
-    agentTaskOutput: (processId, taskId, input) => api(agentsApi.taskOutput(processId, taskId, input)),
+    agentConversation: (processId) => agentsApi.conversation(processId),
+    agentOlder: (processId, cursor) => agentsApi.older(processId, cursor),
+    agentDelivery: (processId, messageId) => agentsApi.delivery(processId, messageId),
+    agentTaskOutput: (processId, taskId, input) => agentsApi.taskOutput(processId, taskId, input),
     // One server subscription serves both reasons, so it ends only when the
     // last one does. A reconnect subscribes again; the pane re-reads itself.
     agentSubscribe: async (args, reason) => {

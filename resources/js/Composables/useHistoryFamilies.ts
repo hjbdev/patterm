@@ -123,9 +123,7 @@ function runSearch(): void {
         include_approval_reviews: searchReviews.value,
         limit: 40
       };
-      const result: { conversations?: HistorySearchHit[] } = projectId.includes(':') && !typedApi()
-        ? await window.patterm.call('history_search', { ...input, project_id: projectId }) as { conversations?: HistorySearchHit[] }
-        : await historyApi.search(projectId, input);
+      const result: { conversations?: HistorySearchHit[] } = await historyApi.search(projectId, input);
       if (read === searchGeneration) hits.value = result.conversations ?? [];
     } catch {
       if (read === searchGeneration) hits.value = [];
@@ -183,11 +181,7 @@ export function useHistoryFamilies(projectId: () => string | null, readProjectId
     resuming.value = thread.id;
     try {
       const args = { conversation_id: thread.id, project_id: projectId };
-      // A paired host's conversation resumes on that host; this host's
-      // resumes over whichever transport its page advertises.
-      const result = projectId.includes(':') && !typedApi()
-        ? await window.patterm.call('history_resume', args) as { session_id?: unknown }
-        : await historyApi.resume(args);
+      const result = await historyApi.resume(args);
       if (typeof result?.session_id === 'string') await selectLaunchedAgent(result.session_id);
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);

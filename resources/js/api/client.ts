@@ -51,7 +51,7 @@ export class ApiRequestError extends Error {
   }
 }
 
-// Laravel's validation responses carry a message per field. Other errors
+// Validation responses may carry a message per field. Other errors
 // carry only their message.
 function fieldErrors(payload: unknown): FieldErrors {
   const errors = (payload as { errors?: unknown } | null)?.errors;
@@ -65,7 +65,13 @@ function fieldErrors(payload: unknown): FieldErrors {
 
 // The Rust server's page advertises its typed API. A TypeScript-served page
 // or Electron has no marker, so its calls keep the MCP tool path.
-export const typedApi = (): boolean => window.patterm.typedApi === true;
+export const typedApi = (): boolean => window.patterm?.typedApi === true;
+
+let unauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: () => void): void {
+  unauthorizedHandler = handler;
+}
 
 // One transport per backend: the typed route on a Rust page, the legacy MCP
 // tool elsewhere. A failed call is never retried on the other transport.
@@ -88,7 +94,10 @@ export async function apiRequest<T>(method: 'GET' | 'PUT' | 'POST' | 'DELETE', p
     signal: AbortSignal.timeout(60_000)
   });
   const payload: unknown = await response.json().catch(() => null);
-  if (!response.ok) throw new ApiRequestError(errorMessage(payload, response.status), response.status, fieldErrors(payload));
+  if (!response.ok) {
+    if (response.status === 401) unauthorizedHandler?.();
+    throw new ApiRequestError(errorMessage(payload, response.status), response.status, fieldErrors(payload));
+  }
   return payload as T;
 }
 
@@ -131,7 +140,7 @@ const project = (id: string) => `/api/projects/${encodeURIComponent(id)}`;
 
 export const projectsApi = {
   list: (host?: Host) => apiRequest<Project[]>('GET', on('/api/projects', host)),
-  create: (input: NewProject) => apiRequest<CreatedProject>('POST', '/api/projects', input),
+  create: (input: NewProject, host?: Host) => apiRequest<CreatedProject>('POST', on('/api/projects', host), input),
   rename: (id: string, name: string) => apiRequest<Project>('PUT', `${project(id)}/name`, { name }),
   remove: (id: string) => apiRequest<null>('DELETE', project(id)),
   logoCandidates: (id: string) => apiRequest<LogoCandidates>('GET', `${project(id)}/logo-candidates`),
@@ -139,12 +148,13 @@ export const projectsApi = {
   // Holds its notifications until `until`, an ISO date-time in the future.
   snooze: (id: string, until: string) => apiRequest<ProjectSnoozed>('PUT', `${project(id)}/snooze`, { until }),
   wake: (id: string) => apiRequest<ProjectWoke>('DELETE', `${project(id)}/snooze`),
-  directories: (query: DirectoryQuery) => {
+  directories: (query: DirectoryQuery, host?: Host) => {
     const params = new URLSearchParams();
     if (query.path) params.set('path', query.path);
     if (query.filter) params.set('filter', query.filter);
     if (query.showHidden) params.set('showHidden', 'true');
-    return apiRequest<DirectoryListing>('GET', `/api/directories?${params}`);
+    const suffix = params.toString();
+    return apiRequest<DirectoryListing>('GET', on(suffix ? `/api/directories?${suffix}` : '/api/directories', host));
   }
 };
 
@@ -193,17 +203,6 @@ export const notificationsApi = {
   settings: (host?: Host) => apiRequest<NotificationSettings>('GET', on('/api/settings/notifications', host)),
   // Saved whole, as Settings edits them.
   updateSettings: (value: NotificationSettings, host?: Host) => apiRequest<NotificationSettings>('PUT', on('/api/settings/notifications', host), value)
-};
-
-// A paired host's notification settings: typed routes only on a renderer
-// that advertises them; TypeScript and Electron keep the MCP tool call.
-export const pairedNotificationSettings = {
-  get: (host: string, typedApi: boolean): Promise<unknown> =>
-    typedApi ? notificationsApi.settings(host) : window.patterm.call('settings_notifications_get', {}, host),
-  save: (value: NotificationSettings, host: string, typedApi: boolean): Promise<unknown> =>
-    typedApi ? notificationsApi.updateSettings(value, host) : window.patterm.call('settings_notifications_update', value, host),
-  test: (host: string, typedApi: boolean): Promise<unknown> =>
-    typedApi ? notificationsApi.test(host) : window.patterm.call('notifications_test', {}, host)
 };
 
 // Web Push to the owner's devices.

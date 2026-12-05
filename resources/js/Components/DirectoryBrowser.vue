@@ -58,7 +58,7 @@ import { CornerLeftUp, Folder } from 'lucide-vue-next';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { focusElement } from '../Composables/useAutofocus';
-import { projectsApi } from '../api/client';
+import { projectsApi, typedApi } from '../api/client';
 import { DRIVES_PATH, directoryPlaceholder, displayServerPath, splitDirectoryQuery, withTrailingSlash, type DirectoryListing } from '../lib/directoryPicker';
 
 const props = defineProps<{ initial?: string; host?: string | undefined }>();
@@ -100,10 +100,9 @@ async function load(directory: string, typed: string): Promise<void> {
   requested = key;
   try {
     const showHidden = typed.startsWith('.');
-    // A paired host's folders are still listed through its tools.
-    const result = props.host
+    const result = props.host && !typedApi()
       ? await window.patterm.call('fs_directories', { path: directory, filter: typed, show_hidden: showHidden }, props.host) as DirectoryListing
-      : await projectsApi.directories({ path: directory, filter: typed, showHidden });
+      : await projectsApi.directories({ path: directory, filter: typed, showHidden }, props.host);
     if (requested !== key) return;
     listing.value = result;
     loadedDirectory.value = directoryKey(directory, typed);

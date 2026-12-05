@@ -135,17 +135,17 @@ function isRemoteBot(botId: string): boolean {
 
 // Starts a bot that isn't running, on a new conversation when `fresh`.
 export async function startBot(botId: string, fresh = false): Promise<void> {
-  if (typedApi()) await botsApi.start(botId, { fresh });
-  else if (isRemoteBot(botId)) await window.patterm.call('bot_start', { bot_id: botId, fresh });
+  if (!typedApi() && isRemoteBot(botId)) await window.patterm.call('bot_start', { bot_id: botId, fresh });
   else await botsApi.start(botId, { fresh });
 }
 
 // The bot's running process, if it is running.
 export async function botProcess(botId: string): Promise<string | null> {
-  if (typedApi()) return (await botsApi.state(botId)).process_id;
-  if (!isRemoteBot(botId)) return (await botsApi.state(botId)).process_id;
-  const state = await window.patterm.call('bot_state', { bot_id: botId }) as { process_id?: string | null };
-  return state.process_id ?? null;
+  if (!typedApi() && isRemoteBot(botId)) {
+    const state = await window.patterm.call('bot_state', { bot_id: botId }) as { process_id?: string | null };
+    return state.process_id ?? null;
+  }
+  return (await botsApi.state(botId)).process_id;
 }
 
 // What a running bot needs a restart for after its settings change: a new

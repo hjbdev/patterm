@@ -98,9 +98,7 @@ async function reload(): Promise<void> {
   }
   try {
     if (text) {
-      const result: { conversations?: ConversationResult[] } = projectId.includes(':') && !typedApi()
-        ? await window.patterm.call('history_search', { query: text, project_id: projectId, provider: props.provider, resumable: true, limit: SEARCH_LIMIT }) as { conversations?: ConversationResult[] }
-        : await historyApi.search(projectId, { query: text, provider: props.provider as HistoryProvider, resumable: true, limit: SEARCH_LIMIT });
+      const result: { conversations?: ConversationResult[] } = await historyApi.search(projectId, { query: text, provider: props.provider as HistoryProvider, resumable: true, limit: SEARCH_LIMIT });
       if (token !== loadToken) return;
       results.value = result.conversations ?? [];
       hasMore.value = false;
@@ -212,9 +210,6 @@ async function resume(conversation: ConversationRecord | undefined): Promise<voi
     };
     let result: { session_id?: unknown };
     if (ownConversation) result = await agentWrite('restart', { process_id: processId, project_id: startProjectId });
-    // A qualified project on a TypeScript page resumes through its host's
-    // tools; a Rust page relays the typed route.
-    else if (projectId.includes(':') && !typedApi()) result = await window.patterm.call('history_resume', args) as { session_id?: unknown };
     else result = await historyApi.resume(args);
     open.value = false;
     if (typeof result?.session_id === 'string') props.onLaunched?.(result.session_id);
