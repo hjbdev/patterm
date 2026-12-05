@@ -656,26 +656,12 @@ impl Relay {
         {
             return Ok(());
         }
-        if let Some(project_id) = notification.project_id.as_deref()
-            && matches!(
-                inbox::project_kind(&app.db, project_id).await?.as_deref(),
-                Some("assistant" | "bots")
-            )
-        {
-            return Ok(());
-        }
-        let scope =
-            inbox::scope_for_project(&app.db, notification.project_id.as_deref()).await?;
-        let Some(scope) = scope else {
+        let Some(scope) = notification_scope(&app.db, &notification).await? else {
             return Ok(());
         };
         let settings = super::settings::read(&app.db).await?;
         for bot in settings.bots {
-            let in_purview = match notification.project_id.as_deref() {
-                Some(project_id) => bot.purview.allows(project_id),
-                None => bot.purview == patterm_protocol::bots::BotPurview::All,
-            };
-            if !bot.enabled || !bot.digests || !in_purview {
+            if !bot.enabled || !bot.digests || !notification_allowed(&bot, Some(&scope)) {
                 continue;
             }
             if app
@@ -753,7 +739,7 @@ impl Relay {
         }
         // The batch gathered up to five seconds ago: recheck each source
         // against the bot's current purview and drop revoked projects.
-        let mut allowed = Vec::new();
+        let mut allowed: Vec<(NotificationRecord, String)> = Vec::new();
         let mut scopes: Vec<String> = Vec::new();
         for notification in items {
             let scope = match notification_scope(&app.db, &notification).await {
@@ -763,19 +749,18 @@ impl Relay {
                     continue;
                 }
             };
-            if notification_allowed(&bot, scope.as_deref()) {
-                if let Some(scope) = &scope
-                    && !scopes.contains(scope)
-                {
+            if notification_allowed(&bot, scope.as_deref())
+                && let Some(scope) = scope
+            {
+                if !scopes.contains(&scope) {
                     scopes.push(scope.clone());
                 }
-                allowed.push(notification);
+                allowed.push((notification, scope));
             }
         }
         if allowed.is_empty() {
             return;
         }
-        let items = allowed;
         if bot.focus
             && (inbox::focus(&app.db, bot_id)
                 .await
@@ -786,23 +771,21 @@ impl Relay {
                     .ok()
                     .is_some_and(|listed| listed.total > 0))
         {
-            for notification in items {
-                if let Some(scope) = notification_scope(&app.db, &notification)
-                    .await
-                    .ok()
-                    .flatten()
-                {
-                    let _ = inbox::hold_for(
-                        &app.db,
-                        bot_id,
-                        notification_input(&notification, &scope),
-                    )
-                    .await;
-                }
+            for (notification, scope) in allowed {
+                let _ = inbox::hold_for(
+                    &app.db,
+                    bot_id,
+                    notification_input(&notification, &scope),
+                )
+                .await;
             }
             self.schedule_flush(app, bot_id);
             return;
         }
+        let items: Vec<NotificationRecord> = allowed
+            .into_iter()
+            .map(|(notification, _)| notification)
+            .collect();
         let mut lines = digest_lines(&items);
         let outcome = if let Some(voice) = send_voice_text(
             app,
@@ -1168,10 +1151,16 @@ async fn notification_scope(
     db: &Database,
     notification: &NotificationRecord,
 ) -> AppResult<Option<String>> {
-    match notification.project_id.as_deref() {
-        Some(project_id) => inbox::scope_for_project(db, Some(project_id)).await,
-        None => Ok(Some("workspace".to_owned())),
-    }
+    let Some(project_id) = notification.project_id.as_deref() else {
+        return Ok(Some("workspace".to_owned()));
+    };
+    let live_user_project: Option<i64> = sqlx::query_scalar(
+        "select 1 from projects where id = ? and kind in ('workspace', 'personal')",
+    )
+    .bind(project_id)
+    .fetch_optional(db.read())
+    .await?;
+    Ok(live_user_project.map(|_| format!("project:{project_id}")))
 }
 
 fn notification_allowed(bot: &Bot, scope: Option<&str>) -> bool {

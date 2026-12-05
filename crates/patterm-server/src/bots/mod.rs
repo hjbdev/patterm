@@ -1082,29 +1082,41 @@ fn conversation_saved(harness: HarnessId, cwd: &str, resume_id: &str) -> bool {
 }
 
 #[derive(sqlx::FromRow)]
-struct CurrentSession {
-    process_id: String,
-    harness: Option<String>,
-    session_id: String,
-    instructions: Option<String>,
+pub(super) struct CurrentSession {
+    pub process_id: String,
+    pub harness: Option<String>,
+    pub session_id: String,
+    pub instructions: Option<String>,
+    pub is_harness: bool,
+    pub hibernated: bool,
 }
 
 const CURRENT_SESSION: &str =
     "select sessions.process_id, sessions.id as session_id, sessions.harness,
        json_extract(sessions.runtime_state,
          case sessions.harness when 'codex' then '$.codexInstructions' else '$.botInstructions' end
-       ) as instructions
+       ) as instructions,
+       coalesce(json_extract(sessions.runtime_state, '$.hostKind') = 'harness', 0) as is_harness,
+       (json_extract(sessions.runtime_state, '$.hibernatedAt') is not null) as hibernated
      from sessions join processes on processes.id = sessions.process_id
      where sessions.session_role = ? and sessions.bot_id = ?
        and sessions.exited_at is null and processes.status = 'running'
      order by sessions.started_at desc, sessions.rowid desc limit 1";
 
-async fn current(db: &Database, bot_id: &str) -> AppResult<Option<CurrentSession>> {
+pub(super) async fn current_in(
+    conn: &mut sqlx::SqliteConnection,
+    bot_id: &str,
+) -> AppResult<Option<CurrentSession>> {
     Ok(sqlx::query_as(CURRENT_SESSION)
         .bind(role(bot_id))
         .bind(bot_id)
-        .fetch_optional(db.read())
+        .fetch_optional(&mut *conn)
         .await?)
+}
+
+async fn current(db: &Database, bot_id: &str) -> AppResult<Option<CurrentSession>> {
+    let mut conn = db.read().acquire().await?;
+    current_in(&mut conn, bot_id).await
 }
 
 async fn previous(

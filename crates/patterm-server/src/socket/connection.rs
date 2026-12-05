@@ -62,6 +62,7 @@ pub async fn serve(
     };
     let ended = connection.pump(&mut socket, &mut inbox).await;
     drop(inbox);
+    sockets.notify_closing();
     if let Some(frame) = ended.and_then(Shutdown::close_frame) {
         let _ = tokio::time::timeout(HEARTBEAT, socket.send(frame)).await;
     }

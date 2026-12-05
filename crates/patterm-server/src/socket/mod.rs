@@ -62,6 +62,7 @@ struct Shared {
     /// Notified whenever a client leaves, for [`Sockets::stop`].
     left: Notify,
     control: Mutex<Control>,
+    control_rev: watch::Sender<u64>,
     /// Told which processes a leaving client was the last to subscribe to.
     released: OnceLock<Box<dyn Fn(Vec<String>) + Send + Sync>>,
 }
@@ -150,8 +151,23 @@ impl Sockets {
             clients: Mutex::default(),
             left: Notify::new(),
             control: Mutex::default(),
+            control_rev: watch::channel(0).0,
             released: OnceLock::new(),
         }))
+    }
+
+    pub fn watch_control(&self) -> watch::Receiver<u64> {
+        self.0.control_rev.subscribe()
+    }
+
+    pub(crate) fn notify_closing(&self) {
+        self.bump_control_rev();
+    }
+
+    fn bump_control_rev(&self) {
+        self.0
+            .control_rev
+            .send_modify(|rev| *rev = rev.wrapping_add(1));
     }
 
     /// Sets what to do when a client leaves: `hook` gets the processes it
@@ -262,6 +278,7 @@ impl Sockets {
             (owner == client, control.changes(process_id))
         };
         self.fenced(client, process_id)?;
+        self.bump_control_rev();
         self.deliver(changes);
         Ok(controlling)
     }
@@ -301,6 +318,7 @@ impl Sockets {
         if released && let Some(hook) = self.0.released.get() {
             hook(vec![process_id.to_owned()]);
         }
+        self.bump_control_rev();
         Err(AppError::http(StatusCode::CONFLICT, "The link closed."))
     }
 
@@ -352,6 +370,7 @@ impl Sockets {
             control.owners.insert(process_id.to_owned(), client);
             control.changes(process_id)
         };
+        self.bump_control_rev();
         self.deliver(changes);
         RemoteGrant::Granted
     }
@@ -386,6 +405,7 @@ impl Sockets {
             }
             control.changes(process_id)
         };
+        self.bump_control_rev();
         self.deliver(changes);
     }
 
@@ -428,6 +448,9 @@ impl Sockets {
             }
             (aliases, changes)
         };
+        if !changes.is_empty() {
+            self.bump_control_rev();
+        }
         self.deliver(changes);
         aliases.into_iter().collect()
     }
@@ -483,16 +506,22 @@ impl Sockets {
     }
 
     pub fn unsubscribe(&self, client: ClientId, process_id: &str) {
-        let changes = {
+        let (changes, owner_removed) = {
             let mut control = lock(&self.0.control);
             if let Some(subscriptions) = control.subscriptions.get_mut(&client) {
                 subscriptions.remove(process_id);
             }
-            if control.owners.get(process_id) == Some(&client) {
+            let owner_removed = if control.owners.get(process_id) == Some(&client) {
                 control.owners.remove(process_id);
-            }
-            control.changes(process_id)
+                true
+            } else {
+                false
+            };
+            (control.changes(process_id), owner_removed)
         };
+        if owner_removed {
+            self.bump_control_rev();
+        }
         self.deliver(changes);
     }
 
@@ -518,6 +547,7 @@ impl Sockets {
             control.owners.insert(process_id.to_owned(), client);
             control.changes(process_id)
         };
+        self.bump_control_rev();
         self.deliver(changes);
         Ok(())
     }
@@ -610,6 +640,7 @@ impl Sockets {
                 .collect::<Vec<_>>();
             (changes, released)
         };
+        self.bump_control_rev();
         self.deliver(changes);
         if let Some(hook) = self.0.released.get()
             && !released.is_empty()

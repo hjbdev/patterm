@@ -1,9 +1,10 @@
 //! Codex GPT-Live voice calls on a bot's native thread (TypeScript
 //! `BotRelay`'s voice half, `AssistantVoiceProfile` and `AssistantVoiceBrief`).
 //!
-//! The browser owns the microphone and the WebRTC peer. Patterm only answers
-//! the offer on the bot's Codex thread and passes `thread/realtime/*`
-//! notifications back to the client. Audio never crosses Patterm.
+//! Patterm answers WebRTC SDP offers on the bot's Codex thread and passes
+//! `thread/realtime/*` events to clients, or relays shell PCM audio over
+//! `patterm:voice:audio` / `VoiceAudio` through a bounded queue without storing
+//! audio.
 
 use std::sync::Mutex;
 
@@ -47,26 +48,28 @@ static BACKGROUND_MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("the voice background-message pattern is valid")
 });
 
-/// One live call, one still connecting, and one stopping.
+/// At most one call exists at a time: starting, active, or stopping.
 pub struct Voice {
-    state: std::sync::Arc<Mutex<State>>,
-    stop_changed: std::sync::Arc<tokio::sync::Notify>,
+    phase: std::sync::Arc<Mutex<Phase>>,
+    phase_changed: std::sync::Arc<tokio::sync::Notify>,
 }
 
 impl Default for Voice {
     fn default() -> Self {
         Self {
-            state: std::sync::Arc::default(),
-            stop_changed: std::sync::Arc::new(tokio::sync::Notify::new()),
+            phase: std::sync::Arc::default(),
+            phase_changed: std::sync::Arc::new(tokio::sync::Notify::new()),
         }
     }
 }
 
 #[derive(Default)]
-struct State {
-    active: Option<Call>,
-    starting: Option<Starting>,
-    stopping: Option<Stopping>,
+enum Phase {
+    #[default]
+    Idle,
+    Starting(Starting),
+    Active(Call),
+    Stopping(Stopping),
 }
 
 struct Call {
@@ -95,61 +98,24 @@ struct Stopping {
     call_id: String,
 }
 
-/// Settles a start reservation when its HTTP/MCP caller goes away, and asks
-/// the native thread to stop the call it may have answered.
-struct StartingGuard {
-    state: std::sync::Arc<Mutex<State>>,
+/// Resets `Phase::Starting` to `Idle` if the spawned start task panics.
+struct PanicReset {
+    phase: std::sync::Arc<Mutex<Phase>>,
     changed: std::sync::Arc<tokio::sync::Notify>,
     call_id: String,
-    process_id: String,
-    session_id: String,
-    app: App,
 }
 
-impl Drop for StartingGuard {
+impl Drop for PanicReset {
     fn drop(&mut self) {
-        let mut state = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let matching = state
-            .starting
-            .as_ref()
-            .is_some_and(|starting| starting.call_id == self.call_id);
-        if !matching {
+        if !std::thread::panicking() {
             return;
         }
-        state.starting = None;
-        // The native start may already be live; a replacement waits for the
-        // stop below, not just for this reservation to disappear.
-        state.stopping = Some(Stopping {
-            process_id: self.process_id.clone(),
-            call_id: self.call_id.clone(),
-        });
-        drop(state);
-        self.changed.notify_waiters();
-        let app = self.app.clone();
-        let session_id = self.session_id.clone();
-        let process_id = self.process_id.clone();
-        let call_id = self.call_id.clone();
-        let state = self.state.clone();
-        let changed = self.changed.clone();
-        tokio::spawn(async move {
-            let _ = app
-                .harnesses
-                .command(&session_id, Command::RealtimeStop)
-                .await;
-            let mut state = state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.stopping.as_ref().is_some_and(|stopping| {
-                stopping.process_id == process_id && stopping.call_id == call_id
-            }) {
-                state.stopping = None;
-            }
-            drop(state);
-            changed.notify_waiters();
-        });
+        let mut phase = super::lock(&self.phase);
+        if matches!(&*phase, Phase::Starting(starting) if starting.call_id == self.call_id) {
+            *phase = Phase::Idle;
+            drop(phase);
+            self.changed.notify_waiters();
+        }
     }
 }
 
@@ -161,26 +127,16 @@ impl std::fmt::Debug for Voice {
 
 impl Bots {
     pub(crate) fn voice_state(&self, process_id: Option<&str>) -> BotVoiceState {
-        let state = self
-            .voice
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let active = |call: &str| process_id.is_some_and(|process| process == call);
+        let phase = super::lock(&self.voice.phase);
+        let active_process = match &*phase {
+            Phase::Idle => None,
+            Phase::Starting(starting) => Some(starting.process_id.as_str()),
+            Phase::Active(call) => Some(call.process_id.as_str()),
+            Phase::Stopping(stopping) => Some(stopping.process_id.as_str()),
+        };
         BotVoiceState {
             available: false,
-            active: state
-                .active
-                .as_ref()
-                .is_some_and(|call| active(&call.process_id))
-                || state
-                    .starting
-                    .as_ref()
-                    .is_some_and(|call| active(&call.process_id))
-                || state
-                    .stopping
-                    .as_ref()
-                    .is_some_and(|stopping| process_id == Some(stopping.process_id.as_str())),
+            active: process_id.is_some() && active_process == process_id,
         }
     }
 
@@ -194,16 +150,11 @@ impl Bots {
     }
 
     pub fn active_voice(&self, process_id: &str) -> Option<String> {
-        let state = self
-            .voice
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state
-            .active
-            .as_ref()
-            .filter(|call| call.process_id == process_id)
-            .map(|call| call.session_id.clone())
+        let phase = super::lock(&self.voice.phase);
+        match &*phase {
+            Phase::Active(call) if call.process_id == process_id => Some(call.session_id.clone()),
+            _ => None,
+        }
     }
 
     pub fn active_voice_session(&self, process_id: &str, session_id: &str) -> bool {
@@ -245,165 +196,244 @@ impl Bots {
                 bot.name
             )));
         }
-        require_voice_controller(&app.sockets, client, &session.process_id)?;
-        // The user has one microphone: a newer call ends the old one first,
-        // and a call that is still ending must settle its native close and
-        // pump before a replacement can start.
-        self.stop_active_voice(app).await;
-        self.await_idle().await?;
-        {
-            let mut state = self
-                .voice
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.starting.is_some() {
-                return Err(refused("Voice is already starting"));
+        // The user has one microphone: end any active call, wait until no call
+        // is starting or stopping, and claim `Phase::Starting` atomically.
+        let deadline = tokio::time::Instant::now() + VOICE_STOP_SETTLE;
+        loop {
+            require_voice_controller(&app.sockets, client, &session.process_id)?;
+            let action = {
+                let mut phase = super::lock(&self.voice.phase);
+                match std::mem::replace(&mut *phase, Phase::Idle) {
+                    Phase::Idle => {
+                        *phase = Phase::Starting(Starting {
+                            process_id: session.process_id.clone(),
+                            call_id: call_id.clone(),
+                            cancelled: false,
+                        });
+                        None
+                    }
+                    Phase::Active(call) => {
+                        *phase = Phase::Stopping(Stopping {
+                            process_id: call.process_id.clone(),
+                            call_id: call.call_id.clone(),
+                        });
+                        Some(Err(call))
+                    }
+                    other @ (Phase::Starting(_) | Phase::Stopping(_)) => {
+                        *phase = other;
+                        Some(Ok(self.voice.phase_changed.notified()))
+                    }
+                }
+            };
+            match action {
+                None => {
+                    self.voice.phase_changed.notify_waiters();
+                    break;
+                }
+                Some(Err(call)) => {
+                    self.voice.phase_changed.notify_waiters();
+                    self.end_call(app, call).await;
+                }
+                Some(Ok(notified)) => {
+                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                        return Err(refused(
+                            "The previous voice call is still ending; try again in a moment",
+                        ));
+                    }
+                }
             }
-            state.starting = Some(Starting {
-                process_id: session.process_id.clone(),
+        }
+
+        let (mut reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let task_app = app.clone();
+        let bot_id = bot_id.to_owned();
+        let voice = self.voice.phase.clone();
+        let changed = self.voice.phase_changed.clone();
+        tokio::spawn(async move {
+            let _panic = PanicReset {
+                phase: voice,
+                changed,
                 call_id: call_id.clone(),
-                cancelled: false,
-            });
-        }
-        let _guard = StartingGuard {
-            state: self.voice.state.clone(),
-            changed: self.voice.stop_changed.clone(),
-            call_id: call_id.clone(),
-            process_id: session.process_id.clone(),
-            session_id: session.session_id.clone(),
-            app: app.clone(),
-        };
+            };
+            let outcome = tokio::select! {
+                biased;
+                _ = reply_tx.closed() => Err(refused("The voice call was cancelled")),
+                started = async {
+                    let brief = task_app.bots.voice_brief(&task_app, &bot, &session).await;
+                    let options = voice_options(
+                        &bot,
+                        settings::read(&task_app.db).await?.user_name.as_deref(),
+                    );
+                    let initial_items = brief
+                        .map(|text| RealtimeInitialItem {
+                            role: "developer".to_owned(),
+                            text,
+                        })
+                        .into_iter()
+                        .collect();
+                    let answer = task_app
+                        .harnesses
+                        .command(
+                            &session.session_id,
+                            Command::RealtimeStart(RealtimeStart {
+                                transport,
+                                voice: bot.voice.voice.map(|voice| voice.as_str().to_owned()),
+                                options: Some(options),
+                                initial_items,
+                            }),
+                        )
+                        .await
+                        .map_err(|error| {
+                            AppError::http(StatusCode::BAD_GATEWAY, error.to_string())
+                        })?;
+                    Ok::<_, AppError>(answer["sdp"].as_str().map(str::to_owned))
+                } => started,
+            };
 
-        let result = async {
-            let brief = self.voice_brief(app, &bot, &session).await;
-            let options = voice_options(&bot, settings::read(&app.db).await?.user_name.as_deref());
-            let initial_items = brief
-                .map(|text| RealtimeInitialItem {
-                    role: "developer".to_owned(),
-                    text,
-                })
-                .into_iter()
-                .collect();
-            let answer = app
-                .harnesses
-                .command(
-                    &session.session_id,
-                    Command::RealtimeStart(RealtimeStart {
-                        transport,
-                        voice: bot.voice.voice.map(|voice| voice.as_str().to_owned()),
-                        options: Some(options),
-                        initial_items,
-                    }),
-                )
-                .await
-                .map_err(|error| AppError::http(StatusCode::BAD_GATEWAY, error.to_string()))?;
-            Ok::<_, AppError>(answer["sdp"].as_str().map(str::to_owned))
-        }
-        .await;
-
-        match result {
-            Ok(sdp) => {
-                let (audio, chunks) = mpsc::channel(AUDIO_QUEUE);
-                let (cancel, cancelled) = tokio::sync::watch::channel(());
-                let pump = tokio::spawn(audio_pump(
-                    app.clone(),
-                    session.session_id.clone(),
-                    chunks,
-                    cancelled,
-                ));
-                let accepted =
-                    {
-                        let mut state = self
-                            .voice
-                            .state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if state.starting.as_ref().is_some_and(|starting| {
-                            starting.call_id == call_id && !starting.cancelled
-                        }) {
-                            state.starting = None;
-                            state.active = Some(Call {
-                                bot_id: bot_id.to_owned(),
-                                process_id: session.process_id.clone(),
-                                session_id: session.session_id.clone(),
-                                call_id: call_id.clone(),
-                                client,
-                                audio,
-                                cancel,
-                                pump,
-                            });
-                            true
+            match outcome {
+                Ok(sdp) => {
+                    let controller_ok = task_app.sockets.connected(client)
+                        && task_app.sockets.controls(client, &session.process_id);
+                    let caller_alive = !reply_tx.is_closed();
+                    let still_reserved = {
+                        let phase = super::lock(&task_app.bots.voice.phase);
+                        matches!(
+                            &*phase,
+                            Phase::Starting(starting)
+                                if starting.call_id == call_id && !starting.cancelled
+                        )
+                    };
+                    if !caller_alive || !controller_ok || !still_reserved {
+                        if mark_starting_stopping(&task_app.bots.voice, &call_id, &session.process_id)
+                        {
+                            task_app
+                                .bots
+                                .command_realtime_stop(&task_app, &session.session_id)
+                                .await;
+                            task_app
+                                .bots
+                                .settle_stopping(&session.process_id, &call_id);
+                        }
+                        let error = if !controller_ok {
+                            refused("This browser does not control the bot making the call")
                         } else {
-                            state.starting = None;
-                            false
+                            refused("The voice call was cancelled")
+                        };
+                        let _ = reply_tx.send(Err(error));
+                        return;
+                    }
+
+                    let (audio, chunks) = mpsc::channel(AUDIO_QUEUE);
+                    let (cancel, cancelled) = tokio::sync::watch::channel(());
+                    let guard_cancel = cancel.subscribe();
+                    let mounted = {
+                        let mut phase = super::lock(&task_app.bots.voice.phase);
+                        match std::mem::replace(&mut *phase, Phase::Idle) {
+                            Phase::Starting(starting)
+                                if starting.call_id == call_id && !starting.cancelled =>
+                            {
+                                let pump = tokio::spawn(audio_pump(
+                                    task_app.clone(),
+                                    session.session_id.clone(),
+                                    chunks,
+                                    cancelled,
+                                ));
+                                *phase = Phase::Active(Call {
+                                    bot_id: bot_id.clone(),
+                                    process_id: session.process_id.clone(),
+                                    session_id: session.session_id.clone(),
+                                    call_id: call_id.clone(),
+                                    client,
+                                    audio,
+                                    cancel,
+                                    pump,
+                                });
+                                true
+                            }
+                            other => {
+                                *phase = other;
+                                false
+                            }
                         }
                     };
-                self.voice.stop_changed.notify_waiters();
-                if !accepted {
-                    finish_starting(&self.voice, &call_id, &session.process_id);
-                    self.command_realtime_stop(app, &session.session_id).await;
-                    self.settle_stopping(&session.process_id, &call_id);
-                    return Err(refused("The voice call was cancelled"));
+                    if !mounted {
+                        if mark_starting_stopping(
+                            &task_app.bots.voice,
+                            &call_id,
+                            &session.process_id,
+                        ) {
+                            task_app
+                                .bots
+                                .command_realtime_stop(&task_app, &session.session_id)
+                                .await;
+                            task_app
+                                .bots
+                                .settle_stopping(&session.process_id, &call_id);
+                        }
+                        let _ = reply_tx.send(Err(refused("The voice call was cancelled")));
+                        return;
+                    }
+                    task_app.bots.voice.phase_changed.notify_waiters();
+                    tokio::spawn(voice_guard(
+                        task_app.clone(),
+                        guard_cancel,
+                        call_id.clone(),
+                        client,
+                        session.process_id.clone(),
+                    ));
+                    emit(&task_app, &bot_id).await;
+                    if reply_tx
+                        .send(Ok(json!({ "sdp": sdp, "call_id": call_id })))
+                        .is_err()
+                    {
+                        let _ = task_app.bots.stop_voice(&task_app, &call_id).await;
+                    }
                 }
-                tokio::spawn(voice_guard(
-                    app.clone(),
-                    self.voice.state.clone(),
-                    call_id.clone(),
-                    client,
-                    session.process_id.clone(),
-                ));
-                emit(app, bot_id).await;
-                Ok(json!({ "sdp": sdp, "call_id": call_id }))
+                Err(error) => {
+                    if mark_starting_stopping(&task_app.bots.voice, &call_id, &session.process_id) {
+                        task_app
+                            .bots
+                            .command_realtime_stop(&task_app, &session.session_id)
+                            .await;
+                        task_app
+                            .bots
+                            .settle_stopping(&session.process_id, &call_id);
+                    }
+                    let _ = reply_tx.send(Err(error));
+                }
             }
-            Err(error) => {
-                finish_starting(&self.voice, &call_id, &session.process_id);
-                self.command_realtime_stop(app, &session.session_id).await;
-                self.settle_stopping(&session.process_id, &call_id);
-                Err(error)
-            }
-        }
+        });
+
+        reply_rx
+            .await
+            .map_err(|_| AppError::msg("voice start stopped unexpectedly"))?
     }
 
     /// Hangs up one call, or cancels it while it connects.
     pub async fn stop_voice(&self, app: &App, call_id: &str) -> AppResult<Value> {
-        {
-            let mut state = self
-                .voice
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(starting) = state.starting.as_mut()
-                && starting.call_id == call_id
-            {
-                starting.cancelled = true;
-                return Ok(json!({ "ok": true }));
-            }
-        }
         let call = {
-            let mut state = self
-                .voice
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state
-                .active
-                .as_ref()
-                .is_some_and(|call| call.call_id == call_id)
-            {
-                let call = state.active.take();
-                if let Some(call) = &call {
-                    state.stopping = Some(Stopping {
+            let mut phase = super::lock(&self.voice.phase);
+            match std::mem::replace(&mut *phase, Phase::Idle) {
+                Phase::Starting(mut starting) if starting.call_id == call_id => {
+                    starting.cancelled = true;
+                    *phase = Phase::Starting(starting);
+                    None
+                }
+                Phase::Active(call) if call.call_id == call_id => {
+                    *phase = Phase::Stopping(Stopping {
                         process_id: call.process_id.clone(),
                         call_id: call.call_id.clone(),
                     });
+                    Some(call)
                 }
-                call
-            } else {
-                None
+                other => {
+                    *phase = other;
+                    None
+                }
             }
         };
         if let Some(call) = call {
+            self.voice.phase_changed.notify_waiters();
             self.end_call(app, call).await;
         }
         Ok(json!({ "ok": true }))
@@ -411,40 +441,31 @@ impl Bots {
 
     /// Ends calls whose bot lost voice, stopped, or moved to another session.
     pub(super) async fn reconcile_voice(&self, app: &App) {
-        let processes: Vec<String> = {
-            let state = self
-                .voice
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state
-                .active
-                .iter()
-                .map(|call| call.process_id.clone())
-                .chain(
-                    state
-                        .starting
-                        .iter()
-                        .map(|starting| starting.process_id.clone()),
-                )
-                .collect()
-        };
-        for process_id in processes {
-            let Ok(Some(bot_id)) = self.bot_for(&app.db, &process_id).await else {
-                continue;
-            };
-            let Ok(bot) = settings::bot(&app.db, &bot_id).await else {
-                continue;
-            };
-            let Ok(session) = current(&app.db, &bot_id).await else {
-                continue;
-            };
-            let same = session
-                .as_ref()
-                .is_some_and(|session| session.process_id == process_id);
-            if !same || !self.voice_available_for(bot.as_ref(), session.as_ref()) {
-                self.stop_voice_process(app, &process_id).await;
+        let process_id = {
+            let phase = super::lock(&self.voice.phase);
+            match &*phase {
+                Phase::Active(call) => Some(call.process_id.clone()),
+                Phase::Starting(starting) => Some(starting.process_id.clone()),
+                Phase::Idle | Phase::Stopping(_) => None,
             }
+        };
+        let Some(process_id) = process_id else {
+            return;
+        };
+        let Ok(Some(bot_id)) = self.bot_for(&app.db, &process_id).await else {
+            return;
+        };
+        let Ok(bot) = settings::bot(&app.db, &bot_id).await else {
+            return;
+        };
+        let Ok(session) = current(&app.db, &bot_id).await else {
+            return;
+        };
+        let same = session
+            .as_ref()
+            .is_some_and(|session| session.process_id == process_id);
+        if !same || !self.voice_available_for(bot.as_ref(), session.as_ref()) {
+            self.stop_voice_process(app, &process_id).await;
         }
     }
 
@@ -467,14 +488,13 @@ impl Bots {
             return Err(refused("Voice audio chunk is invalid"));
         }
         let sender = {
-            let state = self
-                .voice
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let Some(call) = state.active.as_ref().filter(|call| call.call_id == call_id) else {
+            let phase = super::lock(&self.voice.phase);
+            let Phase::Active(call) = &*phase else {
                 return Err(refused("That voice call is not active"));
             };
+            if call.call_id != call_id {
+                return Err(refused("That voice call is not active"));
+            }
             if caller.client != call.client {
                 return Err(refused(
                     "Voice audio belongs to the client that started the call",
@@ -490,62 +510,35 @@ impl Bots {
     /// Ends the call on a process before its session stops or restarts.
     pub(super) async fn stop_voice_process(&self, app: &App, process_id: &str) {
         let call = {
-            let mut state = self
-                .voice
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(starting) = state.starting.as_mut()
-                && starting.process_id == process_id
-            {
-                starting.cancelled = true;
-            }
-            if state
-                .active
-                .as_ref()
-                .is_some_and(|call| call.process_id == process_id)
-            {
-                let call = state.active.take();
-                if let Some(call) = &call {
-                    state.stopping = Some(Stopping {
+            let mut phase = super::lock(&self.voice.phase);
+            match std::mem::replace(&mut *phase, Phase::Idle) {
+                Phase::Starting(mut starting) if starting.process_id == process_id => {
+                    starting.cancelled = true;
+                    *phase = Phase::Starting(starting);
+                    None
+                }
+                Phase::Active(call) if call.process_id == process_id => {
+                    *phase = Phase::Stopping(Stopping {
                         process_id: call.process_id.clone(),
                         call_id: call.call_id.clone(),
                     });
+                    Some(call)
                 }
-                call
-            } else {
-                None
+                other => {
+                    *phase = other;
+                    None
+                }
             }
         };
         if let Some(call) = call {
-            self.end_call(app, call).await;
-        }
-    }
-
-    async fn stop_active_voice(&self, app: &App) {
-        let call = {
-            let mut state = self
-                .voice
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let call = state.active.take();
-            if let Some(call) = &call {
-                state.stopping = Some(Stopping {
-                    process_id: call.process_id.clone(),
-                    call_id: call.call_id.clone(),
-                });
-            }
-            call
-        };
-        if let Some(call) = call {
+            self.voice.phase_changed.notify_waiters();
             self.end_call(app, call).await;
         }
     }
 
     /// Ends one call completely: discard its queued input, wait for the
     /// pump's last append, then let the driver see the native close. Only
-    /// then is the shared `stopping` slot released for a replacement.
+    /// then is the shared `Stopping` phase released for a replacement.
     async fn end_call(&self, app: &App, call: Call) {
         let bot_id = call.bot_id.clone();
         let process_id = call.process_id.clone();
@@ -560,44 +553,25 @@ impl Bots {
         emit(app, &bot_id).await;
     }
 
-    /// A fresh call waits until no other call is starting or finishing.
-    async fn await_idle(&self) -> AppResult<()> {
-        let deadline = tokio::time::Instant::now() + VOICE_STOP_SETTLE;
-        loop {
-            let notified = self.voice.stop_changed.notified();
-            {
-                let state = self
-                    .voice
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if state.starting.is_none() && state.stopping.is_none() {
-                    return Ok(());
-                }
-            }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return Err(refused(
-                    "The previous voice call is still ending; try again in a moment",
-                ));
-            }
-        }
-    }
-
-    /// Releases the `stopping` slot once the native close and its pump have
+    /// Releases `Phase::Stopping` once the native close and its pump have
     /// settled, waking any fresh start that is waiting.
     fn settle_stopping(&self, process_id: &str, call_id: &str) {
-        let mut state = self
-            .voice
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if state.stopping.as_ref().is_some_and(|stopping| {
-            stopping.process_id == process_id && stopping.call_id == call_id
-        }) {
-            state.stopping = None;
+        let settled = {
+            let mut phase = super::lock(&self.voice.phase);
+            if matches!(
+                &*phase,
+                Phase::Stopping(stopping)
+                    if stopping.process_id == process_id && stopping.call_id == call_id
+            ) {
+                *phase = Phase::Idle;
+                true
+            } else {
+                false
+            }
+        };
+        if settled {
+            self.voice.phase_changed.notify_waiters();
         }
-        drop(state);
-        self.voice.stop_changed.notify_waiters();
     }
 
     async fn notify_closed(
@@ -696,16 +670,13 @@ impl Bots {
                 .cloned()
                 .and_then(|audio| serde_json::from_value::<RealtimeAudioChunk>(audio).ok());
             let target = {
-                let state = self
-                    .voice
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                state
-                    .active
-                    .as_ref()
-                    .filter(|call| call.session_id == session_id)
-                    .map(|call| (call.call_id.clone(), call.client))
+                let phase = super::lock(&self.voice.phase);
+                match &*phase {
+                    Phase::Active(call) if call.session_id == session_id => {
+                        Some((call.call_id.clone(), call.client))
+                    }
+                    _ => None,
+                }
             };
             if let (Some(audio), Some((call_id, client))) = (audio, target) {
                 app.sockets.send(
@@ -725,41 +696,32 @@ impl Bots {
         }
         if method == "thread/realtime/closed" {
             let (closed, released) = {
-                let mut state = self
-                    .voice
-                    .state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let ours = state.stopping.as_ref().is_some_and(|stopping| {
-                    process_id.as_deref() == Some(stopping.process_id.as_str())
-                });
-                let released = if ours {
-                    state.stopping.take().map(|stopping| stopping.call_id)
-                } else {
-                    None
-                };
-                let closing = state.starting.is_none()
-                    && state
-                        .active
-                        .as_ref()
-                        .is_some_and(|call| call.session_id == session_id);
-                let closed = if closing {
-                    let call = state.active.take();
-                    if let Some(call) = &call {
+                let mut phase = super::lock(&self.voice.phase);
+                match std::mem::replace(&mut *phase, Phase::Idle) {
+                    Phase::Stopping(stopping)
+                        if process_id.as_deref() == Some(stopping.process_id.as_str()) =>
+                    {
+                        (None, Some(stopping.call_id))
+                    }
+                    Phase::Active(call) if call.session_id == session_id => {
                         // A native close settles this call exactly like an
-                        // explicit stop: keep the reservation until its pump
+                        // explicit stop: keep `Phase::Stopping` until its pump
                         // is done before a replacement may start.
-                        state.stopping = Some(Stopping {
+                        *phase = Phase::Stopping(Stopping {
                             process_id: call.process_id.clone(),
                             call_id: call.call_id.clone(),
                         });
+                        (Some(call), None)
                     }
-                    call
-                } else {
-                    None
-                };
-                (closed, released)
+                    other => {
+                        *phase = other;
+                        (None, None)
+                    }
+                }
             };
+            if closed.is_some() || released.is_some() {
+                self.voice.phase_changed.notify_waiters();
+            }
             let settled = match closed {
                 Some(call) => {
                     let call_id = call.call_id.clone();
@@ -769,12 +731,7 @@ impl Bots {
                     emit(app, &bot_id).await;
                     Some(call_id)
                 }
-                None => {
-                    if released.is_some() {
-                        self.voice.stop_changed.notify_waiters();
-                    }
-                    released
-                }
+                None => released,
             };
             let Some(settled) = settled else {
                 // An unidentified close names no call, so it must not end
@@ -799,30 +756,27 @@ impl Bots {
 /// the bot. A later controller never inherits an old call.
 async fn voice_guard(
     app: App,
-    state: std::sync::Arc<Mutex<State>>,
+    mut cancelled: tokio::sync::watch::Receiver<()>,
     call_id: String,
     client: crate::socket::ClientId,
     process_id: String,
 ) {
+    let mut control_rev = app.sockets.watch_control();
     loop {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let active = {
-            let state = state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state
-                .active
-                .as_ref()
-                .is_some_and(|call| call.call_id == call_id)
-        };
-        if !active {
+        if !app.sockets.connected(client) || !app.sockets.controls(client, &process_id) {
+            let _ = app.bots.stop_voice(&app, &call_id).await;
             return;
         }
-        if app.sockets.connected(client) && app.sockets.controls(client, &process_id) {
-            continue;
+        tokio::select! {
+            biased;
+            _ = cancelled.changed() => return,
+            changed = control_rev.changed() => {
+                if changed.is_err() {
+                    let _ = app.bots.stop_voice(&app, &call_id).await;
+                    return;
+                }
+            }
         }
-        let _ = app.bots.stop_voice(&app, &call_id).await;
-        return;
     }
 }
 
@@ -871,31 +825,28 @@ fn closed_params(call_id: &str) -> Map<String, Value> {
     Map::from_iter([("call_id".to_owned(), Value::String(call_id.to_owned()))])
 }
 
-/// Clears a reserved start and marks its native stop, atomically, so a
-/// waiting replacement cannot slip between the two.
-fn finish_starting(voice: &Voice, call_id: &str, process_id: &str) {
-    let mut state = voice
-        .state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if state
-        .starting
-        .as_ref()
-        .is_some_and(|starting| starting.call_id == call_id)
-    {
-        state.starting = None;
+/// Moves a matching `Phase::Starting` reservation into `Phase::Stopping` so
+/// any waiting replacement stays blocked until the native close finishes.
+fn mark_starting_stopping(voice: &Voice, call_id: &str, process_id: &str) -> bool {
+    let transitioned = {
+        let mut phase = super::lock(&voice.phase);
+        if matches!(
+            &*phase,
+            Phase::Starting(starting) if starting.call_id == call_id
+        ) {
+            *phase = Phase::Stopping(Stopping {
+                process_id: process_id.to_owned(),
+                call_id: call_id.to_owned(),
+            });
+            true
+        } else {
+            false
+        }
+    };
+    if transitioned {
+        voice.phase_changed.notify_waiters();
     }
-    state.stopping = Some(Stopping {
-        process_id: process_id.to_owned(),
-        call_id: call_id.to_owned(),
-    });
-    drop(state);
-    voice.stop_changed.notify_waiters();
-}
-
-/// Whether a live voice call keeps this process awake and uncompacted.
-pub async fn voice_active(app: &App, process_id: &str) -> bool {
-    app.bots.voice_state(Some(process_id)).active
+    transitioned
 }
 
 /// The scheduler's entry point for one host frame.

@@ -7,6 +7,8 @@
 //! one as uncertain instead of sending it again. Scope is stored with each item and
 //! checked before counting, paging or rendering.
 
+use std::collections::HashSet;
+
 use patterm_protocol::bots::{Bot, BotPurview};
 use serde::Deserialize;
 use serde_json::json;
@@ -21,11 +23,6 @@ use crate::time::now_iso;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
 const BODY_LIMIT: usize = 64 * 1024;
-const RETENTION: &str = "julianday('now', '-30 days')";
-const SELECT: &str =
-    "select id, kind, source_process_id, source_scope, source_scopes, dedupe_key, title, body,
-       occurrences, created_at, updated_at, digest_id, dispatch_started_at, delivered_at, delivery
-     from assistant_inbox";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -178,6 +175,7 @@ pub struct Listed {
 
 #[derive(sqlx::FromRow)]
 struct Row {
+    seq: i64,
     id: String,
     kind: String,
     source_process_id: Option<String>,
@@ -526,15 +524,9 @@ async fn bot_route(
     tx: &mut SqliteConnection,
     bot_id: &str,
 ) -> AppResult<Option<(String, String)>> {
-    let sql = format!(
-        "select process_id, session_id from ({}) current_route limit 1",
-        super::CURRENT_SESSION
-    );
-    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(super::role(bot_id))
-        .bind(bot_id)
-        .fetch_optional(tx)
-        .await?)
+    Ok(super::current_in(tx, bot_id)
+        .await?
+        .map(|session| (session.process_id, session.session_id)))
 }
 
 struct DirectSource {
@@ -647,24 +639,11 @@ pub(crate) async fn scope_for_project_in(
     })
 }
 
-pub async fn project_kind(db: &Database, project_id: &str) -> AppResult<Option<String>> {
-    Ok(sqlx::query_scalar("select kind from projects where id = ?")
-        .bind(project_id)
-        .fetch_optional(db.read())
-        .await?)
-}
-
 /// Whether any item would be held for this bot now: Focus is allowed and on,
 /// or an earlier backlog still waits. Evaluated inside a single transaction.
 pub async fn holds_now(db: &Database, bot_id: &str) -> AppResult<bool> {
     let mut tx = db.begin().await?;
     hold_allowed_in(&mut tx, bot_id).await
-}
-
-/// The bot whose session, live or stopped, ran in `process_id`.
-pub async fn bot_for(db: &Database, process_id: &str) -> AppResult<Option<String>> {
-    let mut conn = db.read().acquire().await?;
-    bot_for_in(&mut conn, process_id).await
 }
 
 pub(crate) async fn bot_for_in(
@@ -681,17 +660,6 @@ pub(crate) async fn bot_for_in(
     .await?)
 }
 
-/// The immutable scope of the project a process works in: `workspace` for the
-/// assistant, `project:<id>` for a user project, and none for a hidden bot
-/// project or one that no longer exists.
-pub async fn scope_for_process(
-    db: &Database,
-    process_id: &str,
-) -> AppResult<Option<String>> {
-    let mut conn = db.read().acquire().await?;
-    scope_for_process_in(&mut conn, process_id).await
-}
-
 pub(crate) async fn scope_for_process_in(
     conn: &mut SqliteConnection,
     process_id: &str,
@@ -705,13 +673,6 @@ pub(crate) async fn scope_for_process_in(
         Some(project_id) => scope_for_project_in(conn, Some(&project_id)).await,
         None => Ok(Some("workspace".to_owned())),
     }
-}
-
-/// Whether `scope` still names this server's workspace or a live user
-/// project. A report from a removed project falls back to the user instead.
-pub async fn scope_is_live(db: &Database, scope: &str) -> AppResult<bool> {
-    let mut conn = db.read().acquire().await?;
-    scope_is_live_in(&mut conn, scope).await
 }
 
 pub(crate) async fn scope_is_live_in(
@@ -733,16 +694,6 @@ pub(crate) async fn scope_is_live_in(
     .is_some())
 }
 
-/// Whether every `scope` is still live and inside `bot`'s current purview.
-pub async fn scopes_allowed<S: AsRef<str>>(
-    db: &Database,
-    bot: &Bot,
-    scopes: &[S],
-) -> AppResult<bool> {
-    let mut conn = db.read().acquire().await?;
-    scopes_allowed_in(&mut conn, bot, scopes).await
-}
-
 pub(crate) async fn scopes_allowed_in<S: AsRef<str>>(
     conn: &mut SqliteConnection,
     bot: &Bot,
@@ -754,12 +705,6 @@ pub(crate) async fn scopes_allowed_in<S: AsRef<str>>(
         }
     }
     Ok(true)
-}
-
-/// Whether `scope` is still live and inside `bot`'s current purview.
-pub async fn scope_allowed(db: &Database, bot: &Bot, scope: &str) -> AppResult<bool> {
-    let mut conn = db.read().acquire().await?;
-    scope_allowed_in(&mut conn, bot, scope).await
 }
 
 pub(crate) async fn scope_allowed_in(
@@ -829,33 +774,46 @@ async fn enqueue_in(
     persisted.ok_or_else(|| crate::mcp::refused("the held item was not persisted"))
 }
 
-fn scope_predicate(bot: &Bot) -> (String, i64, i64, String) {
-    let all = i64::from(bot.purview == BotPurview::All);
-    let visible = match &bot.purview {
-        BotPurview::Projects { project_ids } => {
-            serde_json::to_string(project_ids).unwrap_or_else(|_| "[]".to_owned())
-        }
-        _ => "[]".to_owned(),
+async fn live_user_projects_in(conn: &mut SqliteConnection) -> AppResult<HashSet<String>> {
+    let ids: Vec<String> =
+        sqlx::query_scalar("select id from projects where kind in ('workspace', 'personal')")
+            .fetch_all(&mut *conn)
+            .await?;
+    Ok(ids.into_iter().collect())
+}
+
+fn scope_permitted(bot: &Bot, live_projects: &HashSet<String>, scope: &str) -> bool {
+    if scope == "workspace" {
+        return bot.purview == BotPurview::All;
+    }
+    let Some(project_id) = scope.strip_prefix("project:").filter(|id| !id.is_empty()) else {
+        return false;
     };
-    (
-        "not exists (
-           select 1 from json_each(
-             coalesce(source_scopes, json_array(source_scope))
-           ) scope
-           where not coalesce(
-             (scope.value = 'workspace' and ?)
-             or scope.value in (
-               select 'project:' || id from projects
-               where kind in ('workspace', 'personal')
-                 and (? or id in (select value from json_each(?)))
-             ), 0
-           )
-         )"
-        .to_owned(),
-        all,
-        all,
-        visible,
-    )
+    bot.purview.allows(project_id) && live_projects.contains(project_id)
+}
+
+fn item_scopes_allowed(
+    bot: &Bot,
+    live_projects: &HashSet<String>,
+    source_scope: Option<&str>,
+    source_scopes: Option<&str>,
+) -> bool {
+    let mut scopes = match source_scopes {
+        Some(raw) => match serde_json::from_str::<Vec<String>>(raw) {
+            Ok(list) => list,
+            Err(_) => return false,
+        },
+        None => Vec::new(),
+    };
+    if scopes.is_empty()
+        && let Some(scope) = source_scope
+    {
+        scopes.push(scope.to_owned());
+    }
+    !scopes.is_empty()
+        && scopes
+            .iter()
+            .all(|scope| scope_permitted(bot, live_projects, scope))
 }
 
 /// The bot's current trusted live route for `process_id`, as Bots selects
@@ -867,25 +825,17 @@ pub async fn current_route(
     bot_id: &str,
     process_id: &str,
 ) -> AppResult<Option<String>> {
-    let sql = format!(
-        "select current_route.session_id from ({}) current_route
-         join sessions current on current.id = current_route.session_id
-         where current_route.process_id = ?
-           and json_extract(current.runtime_state, '$.hostKind') = 'harness'
-         limit 1",
-        super::CURRENT_SESSION
-    );
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(super::role(bot_id))
-        .bind(bot_id)
-        .bind(process_id)
-        .fetch_optional(db.read())
-        .await?)
+    let mut conn = db.read().acquire().await?;
+    Ok(super::current_in(&mut conn, bot_id)
+        .await?
+        .and_then(|session| {
+            (session.process_id == process_id && session.is_harness).then_some(session.session_id)
+        }))
 }
 
 /// A purview-filtered page: one read transaction snapshots the policy,
-/// count and page, the count and page are filtered in SQL before offset, and
-/// only the page's bodies are loaded. A zero limit runs the count only.
+/// live user projects, count, and page; only the requested page's bodies
+/// are loaded. A zero limit runs the count only.
 pub async fn list(
     db: &Database,
     bot_id: &str,
@@ -900,44 +850,67 @@ pub async fn list(
             total: 0,
         });
     };
-    let (scope, workspace, all, visible) = scope_predicate(&bot);
-    let mut filter = format!("bot_id = ? and {scope}");
-    if digest_id.is_some() {
-        filter.push_str(" and digest_id = ?");
-    } else {
-        filter.push_str(" and delivered_at is null");
+    let live_projects = live_user_projects_in(&mut tx).await?;
+    #[derive(sqlx::FromRow)]
+    struct ScopeRow {
+        seq: i64,
+        source_scope: Option<String>,
+        source_scopes: Option<String>,
     }
-    let count_sql = format!("select count(*) from assistant_inbox where {filter}");
-    let mut count = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql))
+    let candidates: Vec<ScopeRow> = if let Some(digest_id) = digest_id {
+        sqlx::query_as(
+            "select seq, source_scope, source_scopes from assistant_inbox
+             where bot_id = ? and digest_id = ?
+             order by seq",
+        )
         .bind(bot_id)
-        .bind(workspace)
-        .bind(all)
-        .bind(visible.clone());
-    if let Some(digest_id) = digest_id {
-        count = count.bind(digest_id);
-    }
-    let total = count.fetch_one(&mut *tx).await?;
-    let total = usize::try_from(total).unwrap_or(0);
-    if limit == 0 {
+        .bind(digest_id)
+        .fetch_all(&mut *tx)
+        .await?
+    } else {
+        sqlx::query_as(
+            "select seq, source_scope, source_scopes from assistant_inbox
+             where bot_id = ? and delivered_at is null
+             order by seq",
+        )
+        .bind(bot_id)
+        .fetch_all(&mut *tx)
+        .await?
+    };
+    let allowed_seqs: Vec<i64> = candidates
+        .into_iter()
+        .filter(|row| {
+            item_scopes_allowed(
+                &bot,
+                &live_projects,
+                row.source_scope.as_deref(),
+                row.source_scopes.as_deref(),
+            )
+        })
+        .map(|row| row.seq)
+        .collect();
+    let total = allowed_seqs.len();
+    let cap = limit.min(100);
+    if cap == 0 || offset >= total {
         tx.commit().await?;
         return Ok(Listed {
             items: Vec::new(),
             total,
         });
     }
-    let page_sql = format!("{SELECT} where {filter} order by seq limit ? offset ?");
-    let mut page = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(page_sql))
-        .bind(bot_id)
-        .bind(workspace)
-        .bind(all)
-        .bind(visible);
-    if let Some(digest_id) = digest_id {
-        page = page.bind(digest_id);
-    }
-    page = page
-        .bind(i64::try_from(limit.min(100)).unwrap_or(100))
-        .bind(i64::try_from(offset).unwrap_or(i64::MAX));
-    let rows = page.fetch_all(&mut *tx).await?;
+    let end = offset.saturating_add(cap).min(total);
+    let page_seqs = serde_json::to_string(&allowed_seqs[offset..end])?;
+    let rows: Vec<Row> = sqlx::query_as(
+        "select seq, id, kind, source_process_id, source_scope, source_scopes, dedupe_key,
+           title, body, occurrences, created_at, updated_at, digest_id, dispatch_started_at,
+           delivered_at, delivery
+         from assistant_inbox
+         where seq in (select value from json_each(?))
+         order by seq",
+    )
+    .bind(page_seqs)
+    .fetch_all(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Listed {
         items: rows.into_iter().map(Row::item).collect(),
@@ -978,22 +951,14 @@ async fn target_in(
     process_id: &str,
     session_id: &str,
 ) -> AppResult<Option<String>> {
-    let sql = format!(
-        "select current_route.harness from ({}) current_route
-         join sessions current on current.id = current_route.session_id
-         where current_route.session_id = ? and current_route.process_id = ?
-           and json_extract(current.runtime_state, '$.hostKind') = 'harness'
-           and json_extract(current.runtime_state, '$.hibernatedAt') is null
-         limit 1",
-        super::CURRENT_SESSION
-    );
-    Ok(sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-        .bind(super::role(bot_id))
-        .bind(bot_id)
-        .bind(session_id)
-        .bind(process_id)
-        .fetch_optional(tx)
-        .await?)
+    Ok(super::current_in(tx, bot_id).await?.and_then(|session| {
+        (session.session_id == session_id
+            && session.process_id == process_id
+            && session.is_harness
+            && !session.hibernated)
+            .then_some(session.harness)
+            .flatten()
+    }))
 }
 
 /// Admits one active digest for one exact live target and returns only the
@@ -1054,58 +1019,78 @@ pub async fn begin_dispatch(
     if active.is_none() {
         return Ok(None);
     }
-    let (scope, workspace, all, visible) = scope_predicate(&bot);
-    let delete_sql = format!(
-        "delete from assistant_inbox
+    let live_projects = live_user_projects_in(&mut tx).await?;
+    let rows: Vec<Row> = sqlx::query_as(
+        "select seq, id, kind, source_process_id, source_scope, source_scopes, dedupe_key,
+           title, body, occurrences, created_at, updated_at, digest_id, dispatch_started_at,
+           delivered_at, delivery
+         from assistant_inbox
          where bot_id = ? and digest_id = ? and delivered_at is null
-           and dispatch_started_at is null and ({scope}) = 0"
-    );
-    sqlx::query(sqlx::AssertSqlSafe(delete_sql))
+           and dispatch_started_at is null and delivery is null
+         order by seq",
+    )
+    .bind(bot_id)
+    .bind(digest_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut allowed_rows = Vec::with_capacity(rows.len());
+    let mut disallowed_seqs = Vec::new();
+    for row in rows {
+        if item_scopes_allowed(
+            &bot,
+            &live_projects,
+            row.source_scope.as_deref(),
+            row.source_scopes.as_deref(),
+        ) {
+            allowed_rows.push(row);
+        } else {
+            disallowed_seqs.push(row.seq);
+        }
+    }
+    if !disallowed_seqs.is_empty() {
+        sqlx::query(
+            "delete from assistant_inbox
+             where bot_id = ? and digest_id = ? and delivered_at is null
+               and dispatch_started_at is null and seq in (select value from json_each(?))",
+        )
         .bind(bot_id)
         .bind(digest_id)
-        .bind(workspace)
-        .bind(all)
-        .bind(visible.clone())
+        .bind(serde_json::to_string(&disallowed_seqs)?)
         .execute(&mut *tx)
         .await?;
-    let fence_sql = format!(
+    }
+    if allowed_rows.is_empty() {
+        tx.commit().await?;
+        return Ok(None);
+    }
+    let at = now_iso();
+    let allowed_seqs: Vec<i64> = allowed_rows.iter().map(|row| row.seq).collect();
+    let fenced = sqlx::query(
         "update assistant_inbox set dispatch_started_at = ?
          where bot_id = ? and digest_id = ? and delivered_at is null
-           and dispatch_started_at is null and delivery is null and ({scope}) = 1"
-    );
-    let fenced = sqlx::query(sqlx::AssertSqlSafe(fence_sql))
-        .bind(now_iso())
-        .bind(bot_id)
-        .bind(digest_id)
-        .bind(workspace)
-        .bind(all)
-        .bind(visible.clone())
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+           and dispatch_started_at is null and delivery is null
+           and seq in (select value from json_each(?))",
+    )
+    .bind(&at)
+    .bind(bot_id)
+    .bind(digest_id)
+    .bind(serde_json::to_string(&allowed_seqs)?)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
     if fenced == 0 {
         tx.commit().await?;
         return Ok(None);
     }
-    let payload_sql = format!(
-        "{SELECT} where bot_id = ? and digest_id = ?
-         and dispatch_started_at is not null and delivered_at is null
-         and delivery is null and ({scope}) = 1 order by seq"
-    );
-    let rows: Vec<Row> = sqlx::query_as(sqlx::AssertSqlSafe(payload_sql))
-        .bind(bot_id)
-        .bind(digest_id)
-        .bind(workspace)
-        .bind(all)
-        .bind(visible)
-        .fetch_all(&mut *tx)
-        .await?;
+    for row in &mut allowed_rows {
+        row.dispatch_started_at = Some(at.clone());
+    }
     tx.commit().await?;
     Ok(Some(Dispatch {
         digest_id: digest_id.to_owned(),
         session_id: target.session_id.clone(),
         harness,
-        items: rows.into_iter().map(Row::item).collect(),
+        items: allowed_rows.into_iter().map(Row::item).collect(),
     }))
 }
 
@@ -1237,32 +1222,19 @@ pub async fn recover(db: &Database) -> AppResult<Recovery> {
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    let pruned_sql = format!(
+    let pruned = sqlx::query(
         "delete from assistant_inbox
-         where delivered_at is not null and julianday(delivered_at) < {RETENTION}"
-    );
-    let pruned = sqlx::query(sqlx::AssertSqlSafe(pruned_sql))
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+         where delivered_at is not null and julianday(delivered_at) < julianday('now', '-30 days')",
+    )
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
     tx.commit().await?;
     Ok(Recovery {
         released,
         uncertain,
         pruned,
     })
-}
-
-pub async fn drop_items(db: &Database, ids: &[String]) -> AppResult<u64> {
-    let mut dropped = 0;
-    for id in ids {
-        dropped += sqlx::query("delete from assistant_inbox where id = ?")
-            .bind(id)
-            .execute(db.write())
-            .await?
-            .rows_affected();
-    }
-    Ok(dropped)
 }
 
 /// New items always carry an explicit workspace or project scope. Legacy
