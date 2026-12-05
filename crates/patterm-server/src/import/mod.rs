@@ -431,15 +431,22 @@ fn check_flags(options: &Options, source: &Path, target: &Path, live: &Path) -> 
 }
 
 fn read_key_override(path: Option<&Path>, source: &Path) -> anyhow::Result<Option<KeyOverride>> {
+    let source_key = source.join("secrets.key");
     let Some(path) = path else {
+        if crate::secrets::vault::is_wrapped(&source_key)? == Some(true) {
+            bail!(
+                "SOURCE has an Electron-wrapped secrets.key; export it with \
+                 scripts/release/export-secrets-key.cjs and pass --secrets-key FILE"
+            );
+        }
         return Ok(None);
     };
-    match crate::secrets::vault::is_wrapped(&source.join("secrets.key"))? {
+    match crate::secrets::vault::is_wrapped(&source_key)? {
         Some(true) => {}
         Some(false) => bail!("SOURCE already has a plain secrets.key; omit --secrets-key"),
         None => bail!("SOURCE has no secrets.key for an exported key to replace"),
     }
-    let path = std::path::absolute(path)?;
+    let path = resolve(path)?;
     ensure!(
         !path.starts_with(source),
         "keep the exported key outside SOURCE"
@@ -685,6 +692,7 @@ async fn stage(
         import.report.files.key_override = true;
     }
     import.copy(&plan).await?;
+    import.authenticate_carried().await?;
     let artifacts = application
         .scope(async || crate::search::rebuild_index_in_batches(SEARCH_BATCH).await)
         .await
@@ -861,6 +869,10 @@ mod tests {
         std::fs::set_permissions(&exported, std::fs::Permissions::from_mode(0o600))
             .expect("private export");
 
+        let error = read_key_override(None, &source)
+            .err()
+            .expect("a wrapped source needs an export");
+        assert!(error.to_string().contains("Electron-wrapped"));
         let key = read_key_override(Some(&exported), &source)
             .expect("override")
             .expect("key");
@@ -879,6 +891,43 @@ mod tests {
             "carried secret"
         );
         assert_eq!(key.pin.digest, <[u8; 32]>::from(Sha256::digest(&key.bytes)));
+    }
+
+    // The MCP contract fixture's TypeScript-sealed session secret and the
+    // synthetic key that sealed it. No real key or database is used.
+    #[test]
+    fn a_wrong_export_fails_on_existing_carried_ciphertext() {
+        let root = tempfile::tempdir().expect("root");
+        let mut right_key = [0u8; 32];
+        for (index, byte) in right_key.iter_mut().enumerate() {
+            *byte = index as u8 + 1;
+        }
+        let right = root.path().join("right.secrets.key");
+        std::fs::write(&right, key_file(false, right_key)).expect("right key");
+        let wrong = root.path().join("wrong.secrets.key");
+        std::fs::write(&wrong, key_file(false, [9; 32])).expect("wrong key");
+        std::fs::set_permissions(&right, std::fs::Permissions::from_mode(0o600))
+            .expect("private right key");
+        std::fs::set_permissions(&wrong, std::fs::Permissions::from_mode(0o600))
+            .expect("private wrong key");
+        let hex = "d0e390658994f972bc9e7264e986d3edaeeba6bfc5292324ede5bb7851819e0a\
+                   cfbed86db5d3197cdcc906cb956d437c221393598cde713615f6c044";
+        let ciphertext: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("hex"))
+            .collect();
+        let carried = [(
+            "secret_00000000-0000-4000-8000-000000000001".to_owned(),
+            ciphertext,
+        )];
+        app::authenticate_carried_values(&Vault::new(&right), &carried).expect("right key opens");
+        app::authenticate_carried_values(&Vault::new(&wrong), &[]).expect("no carried ciphertext");
+        let error = app::authenticate_carried_values(&Vault::new(&wrong), &carried)
+            .expect_err("a wrong key is refused");
+        assert_eq!(
+            error.to_string(),
+            "the staged secrets.key does not open the carried session secrets"
+        );
     }
 
     #[test]
