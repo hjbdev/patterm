@@ -1,5 +1,6 @@
 //! The tools agents call over MCP, and what each tells the catalogue.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -43,7 +44,7 @@ pub enum Effect {
 pub type Unavailable = fn(Option<&Caller>, &Availability) -> Option<String>;
 
 /// A description that depends on the caller, such as `help`'s in code mode.
-pub type Describe = fn(Option<&Caller>) -> &'static str;
+pub type Describe = fn(Option<&Caller>) -> Cow<'static, str>;
 
 /// A refusal for arguments, given before they're checked against the
 /// schema, such as `routine_run_now`'s for a `host` it doesn't advertise.
@@ -97,7 +98,7 @@ impl Tool {
             namespace: self.namespace,
             description: self
                 .describe
-                .map_or(self.description, |describe| describe(caller)),
+                .map_or(Cow::Borrowed(self.description), |describe| describe(caller)),
             input_schema: self.input_schema.clone(),
             usage_notes: self.usage_notes,
             annotations: Annotations {
@@ -122,7 +123,7 @@ impl Tool {
 pub struct Descriptor {
     pub name: &'static str,
     pub namespace: &'static str,
-    pub description: &'static str,
+    pub description: Cow<'static, str>,
     pub input_schema: Value,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     pub usage_notes: &'static [&'static str],

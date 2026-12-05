@@ -1,5 +1,7 @@
 //! Tools about the caller itself, and the tools it can call.
 
+use std::borrow::Cow;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -28,9 +30,9 @@ pub fn register(registry: &mut Registry) {
         .tool("help", "meta", DIRECT_HELP)
         .describe(|caller| {
             if code_mode::lists_code_mode(caller) {
-                CODE_MODE_HELP
+                Cow::Borrowed(CODE_MODE_HELP)
             } else {
-                DIRECT_HELP
+                Cow::Borrowed(DIRECT_HELP)
             }
         })
         .usage(&["Pass tool for one tool's full schema, or query to narrow the list. In code-mode harnesses, pass server or \"server.tool\" to inspect external MCP servers."])

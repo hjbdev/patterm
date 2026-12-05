@@ -13,11 +13,11 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use patterm_history::{Reader, UsageGroup};
+use patterm_protocol::conversation::UsageLimit as SnapshotLimit;
 use patterm_protocol::usage::{
     QuotaWindowHistory, UsageDay, UsageLimit, UsageModel, UsagePlanSettings, UsageProject,
     UsageSkill, UsageSummary, UsageTokens,
 };
-use serde_json::Value;
 use tokio::sync::mpsc;
 
 use crate::app::App;
@@ -179,14 +179,16 @@ fn failed(error: patterm_history::Error) -> AppError {
 
 /// A window's fields as the usage store reads them. Hosts started before
 /// observation times existed cannot date their windows.
-fn parse_window(window: &Value) -> Option<Window> {
+fn parse_window(limit: &SnapshotLimit) -> Option<Window> {
+    if !limit.used_percent.is_finite() {
+        return None;
+    }
+    let observed_at = iso_ms(limit.observed_at.as_deref().and_then(parse_ms)?);
     Some(Window {
-        label: window["label"].as_str()?.to_owned(),
-        used_percent: window["usedPercent"]
-            .as_f64()
-            .filter(|value| value.is_finite())?,
-        resets_at: window["resetsAt"].as_str().map(str::to_owned),
-        observed_at: iso_ms(window["observedAt"].as_str().and_then(parse_ms)?),
+        label: limit.label.clone(),
+        used_percent: limit.used_percent,
+        resets_at: limit.resets_at.clone(),
+        observed_at,
     })
 }
 
@@ -208,10 +210,7 @@ impl Usage {
     /// replaces the stored one. A changed figure is also kept as a reading.
     /// The critical paths only parse and filter here; a full queue drops
     /// optional observations and the next snapshot repeats them.
-    pub async fn record_limits(&self, harness: &str, limits: &Value) -> AppResult<()> {
-        let Some(limits) = limits.as_array() else {
-            return Ok(());
-        };
+    pub async fn record_limits(&self, harness: &str, limits: &[SnapshotLimit]) -> AppResult<()> {
         let windows: Vec<Window> = limits
             .iter()
             .filter_map(parse_window)

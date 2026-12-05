@@ -344,9 +344,7 @@ impl State {
             tool.name.clone_from(&update.name);
         }
         if let Some(kind) = update.kind {
-            tool.kind = serde_json::to_value(kind)
-                .ok()
-                .and_then(|kind| kind.as_str().map(str::to_owned));
+            tool.kind = Some(crate::acp::tool_kind_str(kind).to_owned());
         }
         if update.raw_input.is_some() {
             tool.input.clone_from(&update.raw_input);

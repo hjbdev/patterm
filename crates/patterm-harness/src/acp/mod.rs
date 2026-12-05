@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 pub use agent_client_protocol_schema::v1::ContentBlock;
 use agent_client_protocol_schema::v1::{
     PermissionOptionKind, RequestPermissionRequest, SessionNotification, SessionUpdate,
-    ToolCallContent, ToolCallStatus,
+    ToolCallContent, ToolCallStatus, ToolKind,
 };
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
@@ -825,6 +825,32 @@ impl State {
         self.cancel_pending();
         let params = json!({ "sessionId": self.session_id });
         Some(self.request("session/close", params, Some(CLOSE_TIMEOUT)))
+    }
+}
+
+pub(crate) fn tool_kind_str(kind: ToolKind) -> &'static str {
+    match kind {
+        ToolKind::Read => "read",
+        ToolKind::Edit => "edit",
+        ToolKind::Delete => "delete",
+        ToolKind::Move => "move",
+        ToolKind::Search => "search",
+        ToolKind::Execute => "execute",
+        ToolKind::Think => "think",
+        ToolKind::Fetch => "fetch",
+        ToolKind::SwitchMode => "switch_mode",
+        ToolKind::Other => "other",
+        _ => "other",
+    }
+}
+
+pub(crate) fn tool_status_str(status: ToolCallStatus) -> &'static str {
+    match status {
+        ToolCallStatus::Pending => "pending",
+        ToolCallStatus::InProgress => "in_progress",
+        ToolCallStatus::Completed => "completed",
+        ToolCallStatus::Failed => "failed",
+        _ => "pending",
     }
 }
 

@@ -9,6 +9,7 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::ApiJson;
 use crate::app::App;
@@ -24,7 +25,7 @@ async fn run(
     State(app): State<App>,
     Path((project_id, operation)): Path<(String, String)>,
     ApiJson(args): ApiJson<Value>,
-) -> AppResult<Json<Value>> {
+) -> AppResult<Json<Box<RawValue>>> {
     let mut args = match args {
         Value::Null => Value::Object(Default::default()),
         args => args,

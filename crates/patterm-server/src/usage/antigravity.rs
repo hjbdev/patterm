@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use patterm_protocol::conversation::UsageLimit;
 use patterm_protocol::harnesses::HarnessId;
-use serde_json::{Map, Value, json};
+use serde::Deserialize;
 
 use super::time::{iso_ms, now_ms, parse_ms};
 use crate::app::App;
@@ -95,9 +96,7 @@ impl AntigravityQuota {
         if windows.is_empty() {
             return Ok(());
         }
-        app.usage
-            .record_limits("agy", &Value::Array(windows))
-            .await
+        app.usage.record_limits("agy", &windows).await
     }
 
     /// The active/idle cadence: ten minutes while an Antigravity session is
@@ -150,7 +149,7 @@ async fn fetch(
     executable: &Path,
     environment: &HashMap<String, String>,
     now: i64,
-) -> Option<Vec<Value>> {
+) -> Option<Vec<UsageLimit>> {
     let home = std::env::home_dir();
     let output = run::capture_in_group(Run {
         executable,
@@ -170,75 +169,93 @@ async fn fetch(
     parse_report(&output.stdout, now).ok()
 }
 
+#[derive(Deserialize)]
+struct Report {
+    status: String,
+    num_turns: f64,
+    command: Command,
+}
+
+#[derive(Deserialize)]
+struct Command {
+    name: String,
+    data: ReportData,
+}
+
+#[derive(Deserialize)]
+struct ReportData {
+    groups: Vec<Group>,
+}
+
+#[derive(Deserialize)]
+struct Group {
+    name: String,
+    buckets: Vec<Bucket>,
+}
+
+#[derive(Deserialize)]
+struct Bucket {
+    id: String,
+    name: String,
+    window: Option<String>,
+    remaining_fraction: Option<f64>,
+    reset_time: Option<String>,
+    #[serde(default)]
+    disabled: bool,
+}
+
 /// The pinned subset of `agy`'s report. Unknown fields are ignored, as the
 /// TypeScript schema ignored them.
-fn parse_report(bytes: &[u8], now: i64) -> Result<Vec<Value>, ()> {
-    let report: Value = serde_json::from_slice(bytes).map_err(|_| ())?;
-    if report["status"].as_str() != Some("SUCCESS") || report["num_turns"].as_f64() != Some(0.0) {
+fn parse_report(bytes: &[u8], now: i64) -> Result<Vec<UsageLimit>, ()> {
+    let report: Report = serde_json::from_slice(bytes).map_err(|_| ())?;
+    if report.status != "SUCCESS" || report.num_turns != 0.0 || report.command.name != "usage" {
         return Err(());
     }
-    if report["command"]["name"].as_str() != Some("usage") {
-        return Err(());
-    }
-    let groups = report["command"]["data"]["groups"].as_array().ok_or(())?;
     let observed_at = iso_ms(now);
     let mut windows = Vec::new();
-    for group in groups {
-        let name = group["name"].as_str().map(str::trim).ok_or(())?;
+    for group in report.command.data.groups {
+        let name = group.name.trim();
         if !(1..=120).contains(&name.chars().count()) {
             return Err(());
         }
-        let buckets = group["buckets"].as_array().ok_or(())?;
-        for bucket in buckets {
-            let id = bucket["id"].as_str().ok_or(())?;
-            if !(1..=120).contains(&id.chars().count()) {
+        for bucket in group.buckets {
+            if !(1..=120).contains(&bucket.id.chars().count()) {
                 return Err(());
             }
-            let bucket_name = bucket["name"].as_str().map(str::trim).ok_or(())?;
+            let bucket_name = bucket.name.trim();
             if !(1..=120).contains(&bucket_name.chars().count()) {
                 return Err(());
             }
-            let window = match bucket.get("window") {
+            let remaining = match bucket.remaining_fraction {
                 None => None,
-                Some(value) => Some(value.as_str().ok_or(())?),
-            };
-            let remaining = match bucket.get("remaining_fraction") {
-                None => None,
-                Some(value) => {
-                    let fraction = value.as_f64().ok_or(())?;
+                Some(fraction) => {
                     if !fraction.is_finite() || !(0.0..=1.0).contains(&fraction) {
                         return Err(());
                     }
                     Some(fraction)
                 }
             };
-            let resets_at = match bucket.get("reset_time") {
+            let resets_at = match bucket.reset_time.as_deref() {
                 None => None,
-                Some(value) => Some(parse_offset(value.as_str().ok_or(())?).ok_or(())?),
+                Some(text) => Some(parse_offset(text).ok_or(())?),
             };
-            let disabled = match bucket.get("disabled") {
-                None => false,
-                Some(value) => value.as_bool().ok_or(())?,
-            };
-            if disabled {
+            if bucket.disabled {
                 continue;
             }
             let Some(remaining) = remaining else {
                 continue;
             };
-            let window = match window {
+            let window = match bucket.window.as_deref() {
                 Some("5h") => "5h limit",
                 Some("weekly") => "Weekly limit",
                 _ => bucket_name,
             };
-            let mut entry = Map::new();
-            entry.insert("label".into(), json!(format!("{name} · {window}")));
-            entry.insert("usedPercent".into(), json!((1.0 - remaining) * 100.0));
-            entry.insert("observedAt".into(), json!(observed_at));
-            if let Some(resets_at) = resets_at {
-                entry.insert("resetsAt".into(), json!(iso_ms(resets_at)));
-            }
-            windows.push(Value::Object(entry));
+            windows.push(UsageLimit {
+                label: format!("{name} · {window}"),
+                used_percent: (1.0 - remaining) * 100.0,
+                observed_at: Some(observed_at.clone()),
+                resets_at: resets_at.map(iso_ms),
+            });
         }
     }
     Ok(windows)
@@ -260,6 +277,7 @@ fn parse_offset(text: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
     use std::os::unix::fs::PermissionsExt as _;
 
     fn report() -> Value {
@@ -287,9 +305,24 @@ mod tests {
         assert_eq!(
             windows,
             vec![
-                json!({ "label": "Gemini Models · Weekly limit", "usedPercent": 50.0, "observedAt": "2027-01-15T08:00:00.000Z", "resetsAt": "2026-12-12T12:00:00.000Z" }),
-                json!({ "label": "Gemini Models · 5h limit", "usedPercent": 25.0, "observedAt": "2027-01-15T08:00:00.000Z", "resetsAt": "2026-12-05T13:00:00.000Z" }),
-                json!({ "label": "Claude and GPT models · Weekly limit", "usedPercent": 0.0, "observedAt": "2027-01-15T08:00:00.000Z", "resetsAt": "2026-12-12T12:00:00.000Z" })
+                UsageLimit {
+                    label: "Gemini Models · Weekly limit".into(),
+                    used_percent: 50.0,
+                    observed_at: Some("2027-01-15T08:00:00.000Z".into()),
+                    resets_at: Some("2026-12-12T12:00:00.000Z".into()),
+                },
+                UsageLimit {
+                    label: "Gemini Models · 5h limit".into(),
+                    used_percent: 25.0,
+                    observed_at: Some("2027-01-15T08:00:00.000Z".into()),
+                    resets_at: Some("2026-12-05T13:00:00.000Z".into()),
+                },
+                UsageLimit {
+                    label: "Claude and GPT models · Weekly limit".into(),
+                    used_percent: 0.0,
+                    observed_at: Some("2027-01-15T08:00:00.000Z".into()),
+                    resets_at: Some("2026-12-12T12:00:00.000Z".into()),
+                },
             ]
         );
     }
@@ -324,6 +357,6 @@ mod tests {
             .await
             .expect("windows");
         assert_eq!(windows.len(), 3);
-        assert_eq!(windows[0]["usedPercent"], json!(50.0));
+        assert_eq!(windows[0].used_percent, 50.0);
     }
 }

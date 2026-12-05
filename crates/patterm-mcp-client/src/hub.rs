@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use rmcp::ClientHandler;
 use rmcp::model::{
-    CallToolRequestParams, ClientCapabilities, ClientConfig, ClientRequest, Implementation,
-    JsonObject, ListToolsRequest, PaginatedRequestParams, ServerResult,
+    CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ClientRequest,
+    ContentBlock, Implementation, JsonObject, ListToolsRequest, PaginatedRequestParams,
+    ServerResult, Tool as McpTool,
 };
 use rmcp::service::{
     NotificationContext, Peer, RoleClient, RunningServiceCancellationToken, ServiceError,
@@ -311,10 +312,7 @@ impl Hub {
         connection.touch();
         let params = CallToolRequestParams::new(tool_name.to_owned()).with_arguments(arguments);
         match connection.peer.call_tool(params).await {
-            Ok(result) => {
-                let value = serde_json::to_value(result).unwrap_or(Value::Null);
-                normalise(&value, name, tool_name)
-            }
+            Ok(result) => normalise_result(result, name, tool_name),
             Err(error) => {
                 if connection.closed.load(Ordering::SeqCst) || transport_closed(&error) {
                     close(&self.inner, &connection.server.id, connection);
@@ -453,9 +451,7 @@ impl Hub {
                 }
             };
             for tool in &page.tools {
-                tools.push(external_tool(
-                    &serde_json::to_value(tool).unwrap_or(Value::Null),
-                ));
+                tools.push(external_tool(tool));
             }
             cursor = page.next_cursor.clone().filter(|cursor| !cursor.is_empty());
             if cursor.is_none() || tools.len() >= MAX_TOOLS_PER_SERVER {
@@ -502,36 +498,50 @@ fn transport_closed(error: &ServiceError) -> bool {
     ) || CLOSED.is_match(&error.to_string())
 }
 
-fn external_tool(tool: &Value) -> ExternalTool {
-    let text = |key: &str| {
-        tool.get(key)
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    };
-    let input_schema = tool
-        .get("inputSchema")
-        .filter(|schema| schema.is_object())
-        .cloned()
-        .unwrap_or_else(|| json!({ "type": "object" }));
-    let annotations = tool
-        .get("annotations")
-        .and_then(Value::as_object)
-        .map(|raw| {
-            let hint = |key: &str| raw.get(key).and_then(Value::as_bool);
-            ToolAnnotations {
-                read_only_hint: hint("readOnlyHint"),
-                destructive_hint: hint("destructiveHint"),
-                idempotent_hint: hint("idempotentHint"),
-                open_world_hint: hint("openWorldHint"),
-            }
-        });
+fn external_tool(tool: &McpTool) -> ExternalTool {
+    let input_schema = Value::Object(tool.input_schema.as_ref().clone());
+    let annotations = tool.annotations.as_ref().map(|raw| ToolAnnotations {
+        read_only_hint: raw.read_only_hint,
+        destructive_hint: raw.destructive_hint,
+        idempotent_hint: raw.idempotent_hint,
+        open_world_hint: raw.open_world_hint,
+    });
     ExternalTool {
-        name: text("name"),
-        description: text("description"),
+        name: tool.name.as_ref().to_owned(),
+        description: tool.description.as_deref().unwrap_or_default().to_owned(),
         input_schema,
         annotations,
     }
+}
+
+fn normalise_result(
+    response: CallToolResult,
+    server_name: &str,
+    tool_name: &str,
+) -> Result<CallResult, Error> {
+    let mut texts: Vec<&str> = Vec::new();
+    let mut images = Vec::new();
+    let mut other = 0usize;
+    for block in &response.content {
+        match block {
+            ContentBlock::Text(text) => texts.push(&text.text),
+            ContentBlock::Image(image) => images.push(ExternalImage {
+                data: image.data.clone(),
+                mime_type: image.mime_type.clone(),
+            }),
+            _ => other += 1,
+        }
+    }
+    finish_normalise(
+        response.is_error,
+        response.structured_content,
+        texts,
+        images,
+        other,
+        || serde_json::to_value(&response.content).unwrap_or(Value::Array(Vec::new())),
+        server_name,
+        tool_name,
+    )
 }
 
 /// TypeScript's `parseCallToolResponse`, over the result's JSON.
@@ -570,7 +580,33 @@ pub fn normalise(
             _ => other += 1,
         }
     }
-    if response.get("isError").and_then(Value::as_bool) == Some(true) {
+    finish_normalise(
+        response.get("isError").and_then(Value::as_bool),
+        response
+            .get("structuredContent")
+            .filter(|structured| !structured.is_null())
+            .cloned(),
+        texts,
+        images,
+        other,
+        || Value::Array(blocks.to_vec()),
+        server_name,
+        tool_name,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_normalise(
+    is_error: Option<bool>,
+    structured_content: Option<Value>,
+    texts: Vec<&str>,
+    images: Vec<ExternalImage>,
+    other: usize,
+    fallback_content: impl FnOnce() -> Value,
+    server_name: &str,
+    tool_name: &str,
+) -> Result<CallResult, Error> {
+    if is_error == Some(true) {
         let message = texts.join("\n");
         let message = message.trim();
         return Err(Error::Tool(if message.is_empty() {
@@ -579,11 +615,11 @@ pub fn normalise(
             message.to_owned()
         }));
     }
-    if let Some(structured) = response.get("structuredContent")
+    if let Some(structured) = structured_content
         && !structured.is_null()
     {
         return Ok(CallResult {
-            value: structured.clone(),
+            value: structured,
             images,
         });
     }
@@ -613,7 +649,7 @@ pub fn normalise(
         });
     }
     Ok(CallResult {
-        value: Value::Array(blocks.to_vec()),
+        value: fallback_content(),
         images,
     })
 }

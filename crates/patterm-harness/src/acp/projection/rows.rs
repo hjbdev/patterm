@@ -1,10 +1,13 @@
 //! Text, reasoning, image and tool rows from session updates, and the user's
 //! prompt once agy confirms it.
 
+use agent_client_protocol_schema::v1::{
+    ContentBlock, SessionUpdate, ToolCallContent, ToolCallStatus, ToolKind,
+};
 use serde_json::{Map, Value, json};
 
 use super::{AcpProjection, Echo, diff};
-use crate::acp::ToolEnd;
+use crate::acp::{ToolEnd, tool_kind_str, tool_status_str};
 use crate::projection::{Change, Message, MessageKind, Role, Tool, now_iso};
 
 // Tool inputs, outputs and text past this many bytes are cut, so one tool
@@ -12,48 +15,72 @@ use crate::projection::{Change, Message, MessageKind, Role, Tool, now_iso};
 const TOOL_FIELD_BYTES: usize = 96 * 1024;
 const TRUNCATED_TOOL: &str = "\n[Antigravity tool data truncated in Patterm]";
 
+struct ToolPatch<'a> {
+    kind: Option<ToolKind>,
+    status: Option<ToolCallStatus>,
+    name: Option<&'a str>,
+    content: Option<&'a [ToolCallContent]>,
+    raw_input: Option<&'a Value>,
+    raw_output: Option<&'a Value>,
+}
+
 impl AcpProjection {
-    pub(super) fn update(&mut self, update: &Value) {
-        let field = |key: &str| update.get(key).and_then(Value::as_str);
-        match field("sessionUpdate") {
-            Some(kind @ ("agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk")) => {
-                let message_kind = if kind == "agent_thought_chunk" {
-                    MessageKind::Reasoning
-                } else {
-                    MessageKind::Text
-                };
-                let role = if kind == "user_message_chunk" {
-                    Role::User
-                } else {
-                    Role::Assistant
-                };
-                self.content_chunk(
-                    update.get("content").unwrap_or(&Value::Null),
-                    message_kind,
-                    role,
-                    field("messageId"),
-                );
-            }
-            Some("tool_call" | "tool_call_update") => self.tool_update(update),
+    pub(super) fn update(&mut self, update: &SessionUpdate) {
+        match update {
+            SessionUpdate::AgentMessageChunk(chunk) => self.content_chunk(
+                &chunk.content,
+                MessageKind::Text,
+                Role::Assistant,
+                chunk.message_id.as_ref().map(|id| id.0.as_ref()),
+            ),
+            SessionUpdate::AgentThoughtChunk(chunk) => self.content_chunk(
+                &chunk.content,
+                MessageKind::Reasoning,
+                Role::Assistant,
+                chunk.message_id.as_ref().map(|id| id.0.as_ref()),
+            ),
+            SessionUpdate::UserMessageChunk(chunk) => self.content_chunk(
+                &chunk.content,
+                MessageKind::Text,
+                Role::User,
+                chunk.message_id.as_ref().map(|id| id.0.as_ref()),
+            ),
+            SessionUpdate::ToolCall(call) => self.tool_update(
+                call.tool_call_id.0.as_ref(),
+                ToolPatch {
+                    kind: (call.kind != ToolKind::default()).then_some(call.kind),
+                    status: (call.status != ToolCallStatus::default()).then_some(call.status),
+                    name: call.name.as_deref(),
+                    content: (!call.content.is_empty()).then_some(call.content.as_slice()),
+                    raw_input: call.raw_input.as_ref(),
+                    raw_output: call.raw_output.as_ref(),
+                },
+            ),
+            SessionUpdate::ToolCallUpdate(update) => self.tool_update(
+                update.tool_call_id.0.as_ref(),
+                ToolPatch {
+                    kind: update.fields.kind,
+                    status: update.fields.status,
+                    name: update.fields.name.as_deref(),
+                    content: update.fields.content.as_deref(),
+                    raw_input: update.fields.raw_input.as_ref(),
+                    raw_output: update.fields.raw_output.as_ref(),
+                },
+            ),
             _ => {}
         }
     }
 
     fn content_chunk(
         &mut self,
-        content: &Value,
+        content: &ContentBlock,
         kind: MessageKind,
         role: Role,
         native_id: Option<&str>,
     ) {
-        let key =
-            native_id.map(|id| serde_json::to_string(&json!([role, kind, id])).unwrap_or_default());
-        match content.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                let text = content
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
+        let key = native_id.map(|id| (role, kind, id.to_owned()));
+        match content {
+            ContentBlock::Text(text) => {
                 let current = match &key {
                     Some(key) => self.native_blocks.get(key).cloned(),
                     None => self.block.clone(),
@@ -75,16 +102,13 @@ impl AcpProjection {
                     }
                 };
                 self.block = key.is_none().then(|| id.clone());
-                self.transcript.append(&id, text);
+                self.transcript.append(&id, &text.text);
             }
-            Some("image") => {
-                let Some(data) = content.get("data").and_then(Value::as_str) else {
-                    return;
-                };
+            ContentBlock::Image(image) => {
                 let stored = self
                     .images
                     .as_mut()
-                    .and_then(|images| images.from_base64(data, None));
+                    .and_then(|images| images.from_base64(&image.data, None));
                 let existing = key
                     .as_ref()
                     .and_then(|key| self.native_blocks.get(key))
@@ -95,9 +119,7 @@ impl AcpProjection {
                 });
                 let mut attachment = Map::new();
                 attachment.insert("type".into(), json!("image"));
-                if let Some(mime) = content.get("mimeType") {
-                    attachment.insert("mime".into(), mime.clone());
-                }
+                attachment.insert("mime".into(), json!(image.mime_type));
                 if let Some(stored) = stored {
                     attachment.insert("sha256".into(), json!(stored.sha256));
                 }
@@ -114,26 +136,23 @@ impl AcpProjection {
 
     // A tool row's input keeps the patch of its latest diff, its output is
     // the text of its content, and its state follows agy's status.
-    fn tool_update(&mut self, update: &Value) {
+    fn tool_update(&mut self, call_id: &str, patch: ToolPatch<'_>) {
         self.block = None;
-        let Some(call_id) = update.get("toolCallId").and_then(Value::as_str) else {
-            return;
-        };
         let id = format!("tool:{call_id}");
         let previous = self.transcript.get(&id).cloned();
         let previous_tool = previous.as_ref().and_then(|row| row.tool.as_ref());
-        let content = update.get("content").and_then(Value::as_array);
         // A diff part is shown through input.patch; its full file text stays out.
-        let output = content
+        let output = patch
+            .content
             .map(|parts| {
                 parts
                     .iter()
-                    .filter_map(|part| match part.get("type").and_then(Value::as_str) {
-                        Some("content") => part
-                            .pointer("/content/text")
-                            .and_then(Value::as_str)
-                            .filter(|_| part.pointer("/content/type") == Some(&json!("text"))),
-                        Some("diff") => part.get("path").and_then(Value::as_str),
+                    .filter_map(|part| match part {
+                        ToolCallContent::Content(part) => match &part.content {
+                            ContentBlock::Text(text) => Some(text.text.as_str()),
+                            _ => None,
+                        },
+                        ToolCallContent::Diff(diff) => diff.path.to_str(),
                         _ => None,
                     })
                     .filter(|text| !text.is_empty())
@@ -147,10 +166,10 @@ impl AcpProjection {
             .cloned()
             .unwrap_or_default();
         let prior_patch = prior.shift_remove("patch");
-        let raw_input = update.get("rawInput").filter(|value| !value.is_null());
+        let raw_input = patch.raw_input.filter(|value| !value.is_null());
         let empty = Map::new();
         let raw = raw_input.and_then(Value::as_object).unwrap_or(&empty);
-        let patch = match content {
+        let diff_patch = match patch.content {
             Some(content) => diff::preview(content).map(Value::String),
             None => prior_patch,
         };
@@ -178,7 +197,7 @@ impl AcpProjection {
         if let Some(path) = raw.get("Path").and_then(Value::as_str) {
             input.insert("path".into(), json!(tool_preview(path)));
         }
-        if let Some(patch) = patch {
+        if let Some(patch) = diff_patch {
             input.insert("patch".into(), patch);
         }
         let mut state = previous_tool
@@ -186,22 +205,23 @@ impl AcpProjection {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
-        let status = update
-            .get("status")
-            .cloned()
-            .or_else(|| state.get("status").cloned())
-            .unwrap_or_else(|| json!("pending"));
-        state.insert("status".into(), status.clone());
-        if let Some(raw_output) = update.get("rawOutput") {
+        let status_str = patch
+            .status
+            .map(tool_status_str)
+            .or_else(|| state.get("status").and_then(Value::as_str))
+            .unwrap_or("pending")
+            .to_owned();
+        state.insert("status".into(), Value::String(status_str.clone()));
+        if let Some(raw_output) = patch.raw_output {
             state.insert("output".into(), tool_output(raw_output));
         }
-        let terminal = matches!(status.as_str(), Some("completed" | "failed"));
-        let replaces_content = content.is_some();
+        let terminal = matches!(status_str.as_str(), "completed" | "failed");
+        let replaces_content = patch.content.is_some();
         let previous_text = previous
             .as_ref()
             .map(|row| row.text.as_str())
             .unwrap_or_default();
-        let raw_text = match update.get("rawOutput") {
+        let raw_text = match patch.raw_output {
             Some(raw_output)
                 if output.is_empty() && (replaces_content || previous_text.is_empty()) =>
             {
@@ -224,17 +244,11 @@ impl AcpProjection {
         } else {
             String::new()
         };
-        let name = update
-            .get("name")
-            .and_then(Value::as_str)
+        let name = patch
+            .name
             .map(str::to_owned)
             .or_else(|| previous_tool.map(|tool| tool.name.clone()))
-            .or_else(|| {
-                update
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
+            .or_else(|| patch.kind.map(|kind| tool_kind_str(kind).to_owned()))
             .unwrap_or_else(|| "Tool".into());
         let mcp = self.mcp_parts(&name);
         let mut row = Message::new(id, Role::Assistant, MessageKind::Tool, text);

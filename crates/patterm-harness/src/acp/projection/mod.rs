@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use super::{AcpEvent, AcpNotice, AcpSnapshot, AcpStatus, AcpUpdate};
 use crate::projection::{
-    Change, ImageStore, Limits, Message, OlderPage, Snapshot, Transcript, iso,
+    Change, ImageStore, Limits, Message, MessageKind, OlderPage, Role, Snapshot, Transcript, iso,
 };
 
 const MAX_MESSAGES: usize = 1000;
@@ -50,8 +50,8 @@ pub struct AcpProjection {
     // The row a chunk without a native message id continues.
     block: Option<String>,
     // Rows by native message, so a message's chunks share one row.
-    native_blocks: HashMap<String, String>,
-    native_order: VecDeque<String>,
+    native_blocks: HashMap<(Role, MessageKind, String), String>,
+    native_order: VecDeque<(Role, MessageKind, String)>,
     echoes: HashMap<String, Echo>,
     // Main rows trimmed from the front, so cursors keep naming the same row.
     dropped: usize,
@@ -107,9 +107,7 @@ impl AcpProjection {
     pub fn apply(&mut self, event: &AcpEvent, driver: &AcpSnapshot) {
         match event {
             AcpEvent::Native(AcpUpdate::Typed(notification)) => {
-                if let Ok(Value::Object(notification)) = serde_json::to_value(notification) {
-                    self.update(notification.get("update").unwrap_or(&Value::Null));
-                }
+                self.update(&notification.update);
             }
             AcpEvent::Native(AcpUpdate::Unknown(_)) => {}
             AcpEvent::Status(status) => {
@@ -239,7 +237,7 @@ impl AcpProjection {
         self.replace(Message::notice(id, level, text), false);
     }
 
-    fn remember_block(&mut self, key: String, row: String) {
+    fn remember_block(&mut self, key: (Role, MessageKind, String), row: String) {
         if self.native_blocks.insert(key.clone(), row).is_none() {
             self.native_order.push_back(key);
             if self.native_order.len() > MAX_TRACKED_IDS

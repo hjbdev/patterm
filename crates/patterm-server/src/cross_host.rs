@@ -1663,7 +1663,8 @@ async fn context_read(
     })?;
     checked.map_err(|problem| refused(format!("invalid arguments for {tool}: {problem}")))?;
     let actor = ContextActor::user(&app.db, project_id).await?;
-    operations::run_as_user(app, tool, &actor, arguments).await
+    let raw = operations::run_as_user(app, tool, &actor, arguments).await?;
+    Ok(serde_json::from_str(raw.get())?)
 }
 
 /// The caller another host's agents read as: scoped to one project, with

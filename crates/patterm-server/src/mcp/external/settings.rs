@@ -257,7 +257,7 @@ pub async fn tool_permissions(
                 };
                 entry(
                     tool.name.to_owned(),
-                    descriptor.description.to_owned(),
+                    descriptor.description.into_owned(),
                     Some(McpToolAnnotations {
                         read_only_hint: Some(descriptor.annotations.read_only_hint),
                         destructive_hint: Some(descriptor.annotations.destructive_hint),

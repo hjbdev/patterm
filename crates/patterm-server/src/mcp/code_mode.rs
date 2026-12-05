@@ -5,6 +5,7 @@
 //! Patterm's own tools are under `patterm`; each enabled external MCP
 //! server delivered through code mode is another namespace beside it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -222,17 +223,19 @@ async fn external_servers(app: &App) -> AppResult<Vec<ExternalServer>> {
 }
 
 const EXECUTE_BASE: &str = "Run plain JavaScript in Patterm's confined sandbox to call peripheral Patterm tools (patterm.<tool>(args)) and external MCP servers (<server>.<tool>(args)), chaining or filtering results in one turn. Call help first to inspect available servers and tool signatures.";
+const EXECUTE_DEFAULT: &str = "Run plain JavaScript in Patterm's confined sandbox to call peripheral Patterm tools (patterm.<tool>(args)) and external MCP servers (<server>.<tool>(args)), chaining or filtering results in one turn. Call help first to inspect available servers and tool signatures. Available namespaces: patterm.";
 
-/// `execute`'s description, naming the namespaces. Descriptions are static
-/// text, so each change leaks one short string; servers change rarely.
-static EXECUTE_DESCRIPTION: RwLock<&'static str> = RwLock::new(
-    "Run plain JavaScript in Patterm's confined sandbox to call peripheral Patterm tools (patterm.<tool>(args)) and external MCP servers (<server>.<tool>(args)), chaining or filtering results in one turn. Call help first to inspect available servers and tool signatures. Available namespaces: patterm.",
-);
+/// `execute`'s dynamically updated description when external servers change.
+static EXECUTE_DESCRIPTION: RwLock<Option<String>> = RwLock::new(None);
 
-pub fn execute_description(_caller: Option<&Caller>) -> &'static str {
-    *EXECUTE_DESCRIPTION
+pub fn execute_description(_caller: Option<&Caller>) -> Cow<'static, str> {
+    EXECUTE_DESCRIPTION
         .read()
         .unwrap_or_else(PoisonError::into_inner)
+        .as_deref()
+        .map_or(Cow::Borrowed(EXECUTE_DEFAULT), |text| {
+            Cow::Owned(text.to_owned())
+        })
 }
 
 /// Refreshes `execute`'s namespace list after the servers change.
@@ -251,8 +254,8 @@ pub async fn refresh_execute_description(app: &App) -> AppResult<()> {
     let mut current = EXECUTE_DESCRIPTION
         .write()
         .unwrap_or_else(PoisonError::into_inner);
-    if *current != text {
-        *current = Box::leak(text.into_boxed_str());
+    if current.as_deref() != Some(text.as_str()) {
+        *current = Some(text);
     }
     Ok(())
 }
@@ -311,7 +314,7 @@ pub fn help_direct(
             let haystack = format!("{} {}", tool.name, tool.description).to_lowercase();
             words.iter().all(|word| haystack.contains(word.as_str()))
         })
-        .map(|tool| json!({ "name": tool.name, "description": first_sentence(tool.description) }))
+        .map(|tool| json!({ "name": tool.name, "description": first_sentence(&tool.description) }))
         .collect();
     Ok(json!({ "tools": tools }))
 }
@@ -401,7 +404,7 @@ pub async fn help_code_mode(
                 PATTERM_SERVER,
                 PATTERM_SERVER,
                 tool.name,
-                tool.descriptor(Some(&call.caller)).description,
+                &tool.descriptor(Some(&call.caller)).description,
             )
         })
         .map(|tool| summary(tool, &call.caller, &policies))
@@ -589,7 +592,7 @@ fn summary(tool: &Tool, caller: &Caller, policies: &Policies) -> AppResult<Value
         "namespace": PATTERM_SERVER,
         "name": tool.name,
         "signature": signature(PATTERM_SERVER, tool.name, &tool.input_schema),
-        "description": first_sentence(descriptor.description),
+        "description": first_sentence(&descriptor.description),
         "policy": policies.effective(tool),
         "annotations": descriptor.annotations,
     }))

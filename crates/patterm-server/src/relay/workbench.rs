@@ -10,6 +10,7 @@
 //! shows on its own.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::socket::ServerEvent;
@@ -34,8 +35,10 @@ pub struct Remotes {
 struct Remote {
     epoch: String,
     version: u64,
-    /// The host's projects as it sent them, unqualified.
-    projects: Vec<Value>,
+    /// The host's projects as it sent them, unqualified, kept for
+    /// incremental patches.
+    raw_projects: Vec<Value>,
+    projects: Arc<Vec<ProjectWorkbench>>,
 }
 
 enum Applied {
@@ -196,12 +199,15 @@ fn apply(peers: &Peers, host_id: &str, generation: u64, read: &Value) -> Applied
         return Applied::Unchanged;
     }
     if let Some(projects) = read["projects"].as_array() {
+        let raw_projects = projects.clone();
+        let parsed = parse_projects(host_id, &raw_projects);
         hosts.insert(
             host_id.to_owned(),
             Remote {
                 epoch: epoch.to_owned(),
                 version,
-                projects: projects.clone(),
+                raw_projects,
+                projects: parsed,
             },
         );
         return Applied::Changed;
@@ -216,15 +222,15 @@ fn apply(peers: &Peers, host_id: &str, generation: u64, read: &Value) -> Applied
         return Applied::Resync;
     }
     let mut current = remote.version;
-    let mut projects = remote.projects.clone();
+    let mut raw_projects = remote.raw_projects.clone();
     for patch in patches {
         if patch["epoch"].as_str() != Some(epoch) || patch["from"].as_u64() != Some(current) {
             return Applied::Resync;
         }
-        let Some(next) = apply_projects(projects, &patch["changes"]["projects"]) else {
+        let Some(next) = apply_projects(raw_projects, &patch["changes"]["projects"]) else {
             return Applied::Resync;
         };
-        projects = next;
+        raw_projects = next;
         let Some(to) = patch["to"].as_u64() else {
             return Applied::Resync;
         };
@@ -233,15 +239,33 @@ fn apply(peers: &Peers, host_id: &str, generation: u64, read: &Value) -> Applied
     if current != version {
         return Applied::Resync;
     }
+    let parsed = parse_projects(host_id, &raw_projects);
     hosts.insert(
         host_id.to_owned(),
         Remote {
             epoch: epoch.to_owned(),
             version,
-            projects,
+            raw_projects,
+            projects: parsed,
         },
     );
     Applied::Changed
+}
+
+fn parse_projects(host_id: &str, raw: &[Value]) -> Arc<Vec<ProjectWorkbench>> {
+    let parsed = raw
+        .iter()
+        .filter_map(
+            |project| match serde_json::from_value::<ProjectWorkbench>(project.clone()) {
+                Ok(parsed) => Some(parsed),
+                Err(error) => {
+                    tracing::debug!(host = host_id, %error, "a paired host's project could not be read");
+                    None
+                }
+            },
+        )
+        .collect();
+    Arc::new(parsed)
 }
 
 /// A `projects` patch applied, as the client applies it
@@ -377,14 +401,14 @@ pub async fn merge(
 ) -> AppResult<WorkbenchSnapshot> {
     let peers = &app.peers;
     peers.relay().bind_app(app);
-    let remotes: Vec<(String, Vec<Value>)> = {
+    let remotes: Vec<(String, Arc<Vec<ProjectWorkbench>>)> = {
         let state = peers.relay();
         let inner = state.lock();
         inner
             .workbenches
             .hosts
             .iter()
-            .map(|(host_id, remote)| (host_id.clone(), remote.projects.clone()))
+            .map(|(host_id, remote)| (host_id.clone(), Arc::clone(&remote.projects)))
             .collect()
     };
     if remotes.is_empty() {
@@ -399,22 +423,14 @@ pub async fn merge(
             continue;
         };
         let view = view(&app.db, name, host_id, &names.me).await?;
-        for project in projects {
-            let Some(remote_id) = project["project"]["id"].as_str() else {
-                continue;
-            };
+        for project in projects.iter() {
+            let remote_id = project.project.project.id.as_str();
             let linked = view
                 .links
                 .iter()
                 .find(|(_, remote)| remote == remote_id)
                 .map(|(local, _)| local.clone());
-            let qualified = match qualify_project(&view, project) {
-                Ok(qualified) => qualified,
-                Err(error) => {
-                    tracing::debug!(host = name, %error, "a paired host's project could not be read");
-                    continue;
-                }
-            };
+            let qualified = qualify_project(&view, project.clone());
             match linked {
                 Some(local_id) => {
                     let Some(local) = snapshot
@@ -459,46 +475,48 @@ pub async fn merge(
     Ok(snapshot)
 }
 
+fn qualify_opt(view: &View, id: &mut Option<String>) {
+    if let Some(value) = id.as_deref() {
+        *id = Some(view.qualify_id(value));
+    }
+}
+
 /// One of the peer's projects with its IDs as this host shows them.
-fn qualify_project(view: &View, project: &Value) -> Result<ProjectWorkbench, serde_json::Error> {
-    let host = Value::String(view.peer.clone());
-    let q = |value: &Value| match value.as_str() {
-        Some(id) => Value::String(view.qualify_id(id)),
-        None => value.clone(),
-    };
-    let mut out = project.clone();
-    let id = out["project"]["id"].as_str().unwrap_or_default().to_owned();
-    out["project"]["id"] = Value::String(format!("{}:{id}", view.peer));
-    out["project"]["host"] = host.clone();
-    if let Some(object) = out["project"].as_object_mut() {
-        object.remove("remotes");
+fn qualify_project(view: &View, mut project: ProjectWorkbench) -> ProjectWorkbench {
+    project.project.project.id = format!("{}:{}", view.peer, project.project.project.id);
+    project.project.project.host = Some(view.peer.clone());
+    project.project.remotes.clear();
+    for process in &mut project.processes {
+        process.id = view.qualify_id(&process.id);
+        qualify_opt(view, &mut process.parent_process_id);
+        qualify_opt(view, &mut process.pty_process_id);
+        qualify_opt(view, &mut process.worktree_id);
+        process.host = Some(view.peer.clone());
     }
-    for process in out["processes"].as_array_mut().into_iter().flatten() {
-        for key in ["id", "parentProcessId", "ptyProcessId", "worktreeId"] {
-            process[key] = q(&process[key]);
-        }
-        process["host"] = host.clone();
+    for worktree in &mut project.worktrees {
+        worktree.id = view.qualify_id(&worktree.id);
+        worktree.host = Some(view.peer.clone());
     }
-    for worktree in out["worktrees"].as_array_mut().into_iter().flatten() {
-        worktree["id"] = q(&worktree["id"]);
-        worktree["host"] = host.clone();
-    }
-    for timer in out["timers"].as_array_mut().into_iter().flatten() {
-        timer["id"] = q(&timer["id"]);
-        timer["ownerProcessId"] = q(&timer["ownerProcessId"]);
-        if let Some(watched) = timer["watched"].as_array_mut() {
-            for id in watched.iter_mut() {
-                *id = q(id);
-            }
+    for timer in &mut project.timers {
+        timer.id = view.qualify_id(&timer.id);
+        qualify_opt(view, &mut timer.owner_process_id);
+        for id in &mut timer.watched {
+            *id = view.qualify_id(id);
         }
     }
-    if let Some(sessions) = out["projectSessions"].as_array_mut() {
-        for session in sessions.iter_mut() {
-            *session = view.qualify(session.take());
-            session["host"] = host.clone();
+    for session in &mut project.project_sessions {
+        if super::ids::is_record_id(&session.id) {
+            session.id = view.qualify_id(&session.id);
         }
+        qualify_opt(view, &mut session.parent_id);
+        qualify_opt(view, &mut session.parent_process_id);
+        qualify_opt(view, &mut session.process_id);
+        qualify_opt(view, &mut session.worktree_id);
+        qualify_opt(view, &mut session.bot_id);
+        qualify_opt(view, &mut session.owner_bot_id);
+        session.host = Some(view.peer.clone());
     }
-    serde_json::from_value(out)
+    project
 }
 
 /// `workbench.read {bots, since}`: this host's own records. The Rust

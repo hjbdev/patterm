@@ -80,7 +80,7 @@ pub fn is_project_key(key: &str) -> bool {
 }
 
 /// `^(?:todo|…|secret)_[A-Za-z0-9-]+$`.
-fn is_record_id(value: &str) -> bool {
+pub(super) fn is_record_id(value: &str) -> bool {
     RECORD_KINDS.iter().any(|kind| {
         value
             .strip_prefix(kind)

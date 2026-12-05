@@ -1,12 +1,13 @@
 //! What the composer shows besides rows: status, pending permissions and
 //! forms, usage, tasks, controls and the notices the driver reports.
 
+use agent_client_protocol_schema::v1::{PermissionOptionKind, RequestPermissionRequest};
 use serde_json::{Value, json};
 
 use super::activity;
 use crate::acp::{
     AcpControls, AcpNotice, AcpPending, AcpStatus, AcpTask, AcpUsage, AgentTask, McpPolicy,
-    StopScope, SubagentDetail, TaskStatus as AgentStatus, WorkingDetail,
+    StopScope, SubagentDetail, TaskStatus as AgentStatus, WorkingDetail, tool_kind_str,
 };
 use crate::elicitation::{self, Elicitation};
 use crate::projection::{
@@ -46,10 +47,7 @@ pub(super) fn pending(items: &[AcpPending]) -> (Vec<Permission>, Vec<FormRequest
                 request_id,
                 request,
             } => {
-                permissions.push(permission(
-                    request_id,
-                    &serde_json::to_value(request).unwrap_or_default(),
-                ));
+                permissions.push(permission(request_id, request));
             }
             AcpPending::Form {
                 request_id,
@@ -79,31 +77,22 @@ pub(super) fn form(
     })
 }
 
-fn permission(id: &str, params: &Value) -> Permission {
-    let tool = params.get("toolCall").unwrap_or(&Value::Null);
-    let input = tool.get("rawInput").unwrap_or(&Value::Null);
+fn permission(id: &str, request: &RequestPermissionRequest) -> Permission {
+    let fields = &request.tool_call.fields;
+    let input = fields.raw_input.as_ref().unwrap_or(&Value::Null);
     let text = |value: Option<&Value>| {
         value
             .and_then(Value::as_str)
             .filter(|text| !text.is_empty())
             .map(str::to_owned)
     };
-    let mut resources: Vec<String> = tool
-        .get("locations")
-        .and_then(Value::as_array)
-        .map(|locations| {
-            locations
-                .iter()
-                .map(|location| {
-                    location
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut resources: Vec<String> = fields
+        .locations
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|location| location.path.to_string_lossy().into_owned())
+        .collect();
     if let Some(target) = input
         .get("Path")
         .or_else(|| input.get("path"))
@@ -112,32 +101,30 @@ fn permission(id: &str, params: &Value) -> Permission {
     {
         resources.push(target.to_owned());
     }
-    let kind = tool.get("kind").and_then(Value::as_str);
-    let name = tool.get("name").and_then(Value::as_str);
+    let kind = fields.kind.map(tool_kind_str);
+    let name = fields.name.as_deref();
     let reads = kind == Some("read")
         || (kind.is_none_or(|kind| kind == "other")
             && matches!(name, Some("view_file" | "read_file")));
-    let options = params
-        .get("options")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let option = |wanted: &str| {
-        options
-            .iter()
-            .find(|option| option.get("kind").and_then(Value::as_str) == Some(wanted))
+    let option = |wanted: PermissionOptionKind| {
+        request.options.iter().find(|option| option.kind == wanted)
     };
     let (once, always, reject) = (
-        option("allow_once"),
-        option("allow_always"),
-        option("reject_once"),
+        option(PermissionOptionKind::AllowOnce),
+        option(PermissionOptionKind::AllowAlways),
+        option(PermissionOptionKind::RejectOnce),
     );
-    let label = |option: Option<&Value>| text(option.and_then(|option| option.get("name")));
+    let label = |option: Option<&agent_client_protocol_schema::v1::PermissionOption>| {
+        option
+            .map(|option| option.name.as_str())
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+    };
     Permission {
         id: id.to_owned(),
-        action: tool
-            .get("title")
-            .and_then(Value::as_str)
+        action: fields
+            .title
+            .as_deref()
             .unwrap_or("Tool permission")
             .to_owned(),
         tool_kind: if reads {
@@ -155,10 +142,7 @@ fn permission(id: &str, params: &Value) -> Permission {
         reject_label: label(reject),
         detail: text(input.get("Reason")),
         command: text(input.get("command").or_else(|| input.get("CommandLine"))),
-        patch: tool
-            .get("content")
-            .and_then(Value::as_array)
-            .and_then(|content| super::diff::preview(content)),
+        patch: fields.content.as_deref().and_then(super::diff::preview),
         ..Permission::default()
     }
 }

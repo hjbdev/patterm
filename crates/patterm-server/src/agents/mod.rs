@@ -401,10 +401,7 @@ impl Agents {
         else {
             return;
         };
-        let Ok(limits) = serde_json::to_value(limits) else {
-            return;
-        };
-        if let Err(error) = app.usage.record_limits(&harness, &limits).await {
+        if let Err(error) = app.usage.record_limits(&harness, limits).await {
             tracing::warn!(%error, harness, "an agent's live quota windows could not be recorded");
         }
     }

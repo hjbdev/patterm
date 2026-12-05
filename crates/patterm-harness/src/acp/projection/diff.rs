@@ -2,7 +2,7 @@
 //! transcript that stores every edited file in full grows past what the pane
 //! can load.
 
-use serde_json::Value;
+use agent_client_protocol_schema::v1::ToolCallContent;
 
 const CONTEXT: usize = 3;
 // Marks a last line without its newline, which differs from the same line
@@ -16,24 +16,29 @@ const MAX_HUNKS_LENGTH: usize = 128_000;
 type Edit<'a> = (char, &'a str);
 
 /// The unified diff of every `diff` part, or none.
-pub(super) fn preview(content: &[Value]) -> Option<String> {
+pub(super) fn preview(content: &[ToolCallContent]) -> Option<String> {
     let parts: Vec<String> = content
         .iter()
-        .filter(|part| part.get("type").and_then(Value::as_str) == Some("diff"))
-        .filter_map(|part| {
-            let after = part.get("newText")?.as_str()?;
-            let path = part.get("path")?.as_str()?;
-            let old = part.get("oldText").and_then(Value::as_str);
-            let (before, after) = (lines(old.unwrap_or_default()), lines(after));
-            let before: Vec<&str> = before.iter().map(String::as_str).collect();
-            let after: Vec<&str> = after.iter().map(String::as_str).collect();
-            let hunks = hunks(&before, &after)?;
-            // An oversized change stays identified by path; a cut patch
-            // would pretend to describe the whole edit.
-            (hunks.encode_utf16().count() <= MAX_HUNKS_LENGTH).then(|| {
-                let from = if old.is_none() { "/dev/null" } else { path };
-                format!("--- {from}\n+++ {path}\n{hunks}")
-            })
+        .filter_map(|part| match part {
+            ToolCallContent::Diff(diff) => {
+                let path = diff.path.to_string_lossy();
+                let old = diff.old_text.as_deref();
+                let (before, after) = (lines(old.unwrap_or_default()), lines(&diff.new_text));
+                let before: Vec<&str> = before.iter().map(String::as_str).collect();
+                let after: Vec<&str> = after.iter().map(String::as_str).collect();
+                let hunks = hunks(&before, &after)?;
+                // An oversized change stays identified by path; a cut patch
+                // would pretend to describe the whole edit.
+                (hunks.encode_utf16().count() <= MAX_HUNKS_LENGTH).then(|| {
+                    let from = if old.is_none() {
+                        "/dev/null"
+                    } else {
+                        path.as_ref()
+                    };
+                    format!("--- {from}\n+++ {path}\n{hunks}")
+                })
+            }
+            _ => None,
         })
         .collect();
     (!parts.is_empty()).then(|| parts.join("\n"))

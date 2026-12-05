@@ -16,6 +16,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use super::references::{NewReference, ReferenceChanges, TargetType};
 use super::scratchpads::{ReadMode, ScratchpadChanges};
@@ -75,7 +76,7 @@ macro_rules! operations {
             operation: &str,
             actor: &ContextActor,
             args: Value,
-        ) -> AppResult<Value> {
+        ) -> AppResult<Box<RawValue>> {
             match operation {
                 $($name => {
                     let args: $args = parse($name, args)?;
@@ -83,7 +84,7 @@ macro_rules! operations {
                     if let Some(topics) = changes($name) {
                         events::dispatch(app, DataChanged { topics: topics.to_vec() }).await;
                     }
-                    Ok(serde_json::to_value(result)?)
+                    Ok(serde_json::value::to_raw_value(&result)?)
                 })+
                 _ => Err(AppError::http(
                     axum::http::StatusCode::NOT_FOUND,
@@ -201,8 +202,8 @@ fn changes(operation: &str) -> Option<&'static [ChangeTopic]> {
     }
 }
 
-/// Runs a write operation inside a transaction and serialises its result.
-macro_rules! tx_json {
+/// Runs a write operation inside a transaction.
+macro_rules! tx_run {
     ($app:expr, $tx:ident, $body:expr) => {{
         let mut tx = $app.db.begin().await?;
         let value = {
@@ -210,7 +211,7 @@ macro_rules! tx_json {
             $body
         };
         tx.commit().await?;
-        Ok(serde_json::to_value(value)?)
+        Ok(value)
     }};
 }
 
@@ -668,7 +669,7 @@ fn token<'a>(operation: &str, token: &'a str) -> AppResult<&'a str> {
     }
 }
 
-async fn todo_create(app: &App, actor: &ContextActor, args: TodoCreate) -> AppResult<Value> {
+async fn todo_create(app: &App, actor: &ContextActor, args: TodoCreate) -> AppResult<impl Serialize + use<>> {
     let new_todo = NewTodo {
         title: trimmed("todo_create", "title", args.title)?,
         notes: args.notes,
@@ -676,10 +677,10 @@ async fn todo_create(app: &App, actor: &ContextActor, args: TodoCreate) -> AppRe
         priority: args.priority,
         assignee_id: args.assignee_id,
     };
-    tx_json!(app, tx, todos::create(tx, actor, new_todo).await?)
+    tx_run!(app, tx, todos::create(tx, actor, new_todo).await?)
 }
 
-async fn todo_list(app: &App, actor: &ContextActor, args: TodoList) -> AppResult<Value> {
+async fn todo_list(app: &App, actor: &ContextActor, args: TodoList) -> AppResult<impl Serialize + use<>> {
     let filter = todos::ListFilter {
         status: args.status,
         priority: args.priority,
@@ -687,18 +688,14 @@ async fn todo_list(app: &App, actor: &ContextActor, args: TodoList) -> AppResult
         blocked: args.blocked,
         query: args.query.filter(|query| !query.is_empty()),
     };
-    Ok(serde_json::to_value(
-        todos::list(&app.db, actor, &filter, paging(args.limit, args.offset)).await?,
-    )?)
+    todos::list(&app.db, actor, &filter, paging(args.limit, args.offset)).await
 }
 
-async fn todo_get(app: &App, actor: &ContextActor, args: TodoGet) -> AppResult<Value> {
-    Ok(serde_json::to_value(
-        todos::get(&app.db, actor, &args.todo_id).await?,
-    )?)
+async fn todo_get(app: &App, actor: &ContextActor, args: TodoGet) -> AppResult<impl Serialize + use<>> {
+    todos::get(&app.db, actor, &args.todo_id).await
 }
 
-async fn todo_update(app: &App, actor: &ContextActor, args: TodoUpdate) -> AppResult<Value> {
+async fn todo_update(app: &App, actor: &ContextActor, args: TodoUpdate) -> AppResult<impl Serialize + use<>> {
     let changes = TodoChanges {
         revision: args.revision,
         title: trimmed_option("todo_update", "title", args.title)?,
@@ -706,29 +703,29 @@ async fn todo_update(app: &App, actor: &ContextActor, args: TodoUpdate) -> AppRe
         status: args.status,
         priority: args.priority,
     };
-    tx_json!(app, tx, todos::update(tx, actor, &args.todo_id, changes).await?)
+    tx_run!(app, tx, todos::update(tx, actor, &args.todo_id, changes).await?)
 }
 
-async fn todo_delete(app: &App, actor: &ContextActor, args: TodoDelete) -> AppResult<Value> {
-    tx_json!(app, tx, todos::delete(tx, actor, &args.todo_id, args.revision).await?)
+async fn todo_delete(app: &App, actor: &ContextActor, args: TodoDelete) -> AppResult<impl Serialize + use<>> {
+    tx_run!(app, tx, todos::delete(tx, actor, &args.todo_id, args.revision).await?)
 }
 
-async fn todo_assign(app: &App, actor: &ContextActor, args: TodoAssign) -> AppResult<Value> {
+async fn todo_assign(app: &App, actor: &ContextActor, args: TodoAssign) -> AppResult<impl Serialize + use<>> {
     let assignee = args.assignee_id.unwrap_or_else(|| actor.actor_id.clone());
-    tx_json!(app, tx, todos::assign(tx, actor, &args.todo_id, &assignee, false).await?)
+    tx_run!(app, tx, todos::assign(tx, actor, &args.todo_id, &assignee, false).await?)
 }
 
-async fn todo_unassign(app: &App, actor: &ContextActor, args: TodoAssign) -> AppResult<Value> {
+async fn todo_unassign(app: &App, actor: &ContextActor, args: TodoAssign) -> AppResult<impl Serialize + use<>> {
     let assignee = args.assignee_id.unwrap_or_else(|| actor.actor_id.clone());
-    tx_json!(app, tx, todos::assign(tx, actor, &args.todo_id, &assignee, true).await?)
+    tx_run!(app, tx, todos::assign(tx, actor, &args.todo_id, &assignee, true).await?)
 }
 
 async fn todo_dependency_add(
     app: &App,
     actor: &ContextActor,
     args: TodoDependency,
-) -> AppResult<Value> {
-    tx_json!(
+) -> AppResult<impl Serialize + use<>> {
+    tx_run!(
         app,
         tx,
         todos::dependency(tx, actor, &args.todo_id, &args.blocker_id, false).await?
@@ -739,8 +736,8 @@ async fn todo_dependency_remove(
     app: &App,
     actor: &ContextActor,
     args: TodoDependency,
-) -> AppResult<Value> {
-    tx_json!(
+) -> AppResult<impl Serialize + use<>> {
+    tx_run!(
         app,
         tx,
         todos::dependency(tx, actor, &args.todo_id, &args.blocker_id, true).await?
@@ -751,8 +748,8 @@ async fn todo_lease_acquire(
     app: &App,
     actor: &ContextActor,
     args: LeaseAcquire,
-) -> AppResult<Value> {
-    tx_json!(
+) -> AppResult<impl Serialize + use<>> {
+    tx_run!(
         app,
         tx,
         todos::lease(
@@ -767,9 +764,9 @@ async fn todo_lease_acquire(
     )
 }
 
-async fn todo_lease_renew(app: &App, actor: &ContextActor, args: LeaseRenew) -> AppResult<Value> {
+async fn todo_lease_renew(app: &App, actor: &ContextActor, args: LeaseRenew) -> AppResult<impl Serialize + use<>> {
     let token = token("todo_lease_renew", &args.token)?;
-    tx_json!(
+    tx_run!(
         app,
         tx,
         todos::lease(
@@ -788,9 +785,9 @@ async fn todo_lease_release(
     app: &App,
     actor: &ContextActor,
     args: LeaseRelease,
-) -> AppResult<Value> {
+) -> AppResult<impl Serialize + use<>> {
     let token = token("todo_lease_release", &args.token)?;
-    tx_json!(
+    tx_run!(
         app,
         tx,
         todos::lease(
@@ -805,8 +802,8 @@ async fn todo_lease_release(
     )
 }
 
-async fn todo_lease_revoke(app: &App, actor: &ContextActor, args: TodoGet) -> AppResult<Value> {
-    tx_json!(
+async fn todo_lease_revoke(app: &App, actor: &ContextActor, args: TodoGet) -> AppResult<impl Serialize + use<>> {
+    tx_run!(
         app,
         tx,
         todos::lease(tx, actor, &args.todo_id, LeaseOperation::Revoke, 300, None).await?
@@ -817,9 +814,9 @@ async fn scratchpad_create(
     app: &App,
     actor: &ContextActor,
     args: ScratchpadCreate,
-) -> AppResult<Value> {
+) -> AppResult<impl Serialize + use<>> {
     let title = trimmed("scratchpad_create", "title", args.title)?;
-    tx_json!(
+    tx_run!(
         app,
         tx,
         scratchpads::create(tx, actor, &title, &args.body, args.session_id.as_deref()).await?
@@ -830,42 +827,38 @@ async fn scratchpad_list(
     app: &App,
     actor: &ContextActor,
     args: ScratchpadList,
-) -> AppResult<Value> {
+) -> AppResult<impl Serialize + use<>> {
     let filter = scratchpads::ListFilter {
         status: args.status,
         query: args.query.filter(|query| !query.is_empty()),
         session_id: None,
     };
-    Ok(serde_json::to_value(
-        scratchpads::list(&app.db, actor, &filter, paging(args.limit, args.offset)).await?,
-    )?)
+    scratchpads::list(&app.db, actor, &filter, paging(args.limit, args.offset)).await
 }
 
-async fn scratchpad_get(app: &App, actor: &ContextActor, args: ScratchpadGet) -> AppResult<Value> {
-    Ok(serde_json::to_value(
-        scratchpads::get(
-            &app.db,
-            actor,
-            &args.scratchpad_id,
-            args.mode,
-            paging(args.limit, args.offset),
-        )
-        .await?,
-    )?)
+async fn scratchpad_get(app: &App, actor: &ContextActor, args: ScratchpadGet) -> AppResult<impl Serialize + use<>> {
+    scratchpads::get(
+        &app.db,
+        actor,
+        &args.scratchpad_id,
+        args.mode,
+        paging(args.limit, args.offset),
+    )
+    .await
 }
 
 async fn scratchpad_update(
     app: &App,
     actor: &ContextActor,
     args: ScratchpadUpdate,
-) -> AppResult<Value> {
+) -> AppResult<impl Serialize + use<>> {
     let changes = ScratchpadChanges {
         revision: Some(args.revision),
         title: trimmed_option("scratchpad_update", "title", args.title)?,
         body: args.body,
         status: args.status,
     };
-    tx_json!(
+    tx_run!(
         app,
         tx,
         scratchpads::update(tx, actor, &args.scratchpad_id, changes, false).await?
@@ -876,14 +869,14 @@ async fn scratchpad_append(
     app: &App,
     actor: &ContextActor,
     args: ScratchpadAppend,
-) -> AppResult<Value> {
+) -> AppResult<impl Serialize + use<>> {
     let changes = ScratchpadChanges {
         revision: args.revision,
         title: None,
         body: Some(args.body),
         status: None,
     };
-    tx_json!(
+    tx_run!(
         app,
         tx,
         scratchpads::update(tx, actor, &args.scratchpad_id, changes, true).await?
@@ -894,8 +887,8 @@ async fn scratchpad_delete(
     app: &App,
     actor: &ContextActor,
     args: ScratchpadDelete,
-) -> AppResult<Value> {
-    tx_json!(
+) -> AppResult<impl Serialize + use<>> {
+    tx_run!(
         app,
         tx,
         scratchpads::delete(tx, actor, &args.scratchpad_id, args.revision).await?
@@ -906,9 +899,9 @@ async fn scratchpad_attach(
     app: &App,
     actor: &ContextActor,
     args: ScratchpadAttach,
-) -> AppResult<Value> {
+) -> AppResult<impl Serialize + use<>> {
     let session_id = session(actor, args.session_id)?;
-    tx_json!(
+    tx_run!(
         app,
         tx,
         scratchpads::attach(tx, actor, &args.scratchpad_id, &session_id, false).await?
@@ -919,9 +912,9 @@ async fn scratchpad_detach(
     app: &App,
     actor: &ContextActor,
     args: ScratchpadAttach,
-) -> AppResult<Value> {
+) -> AppResult<impl Serialize + use<>> {
     let session_id = session(actor, args.session_id)?;
-    tx_json!(
+    tx_run!(
         app,
         tx,
         scratchpads::attach(tx, actor, &args.scratchpad_id, &session_id, true).await?
@@ -957,7 +950,7 @@ async fn reference_attach(
     app: &App,
     actor: &ContextActor,
     args: ReferenceAttach,
-) -> AppResult<Value> {
+) -> AppResult<impl Serialize + use<>> {
     parses("reference_attach", &args.url)?;
     let target_id = target(actor, args.target_type, args.target_id)?;
     let reference = NewReference {
@@ -968,14 +961,14 @@ async fn reference_attach(
         identifier: args.identifier,
         title: trimmed_option("reference_attach", "title", args.title)?,
     };
-    tx_json!(
+    tx_run!(
         app,
         tx,
         references::attach(tx, actor, args.target_type, &target_id, reference).await?
     )
 }
 
-async fn reference_list(app: &App, actor: &ContextActor, args: ReferenceList) -> AppResult<Value> {
+async fn reference_list(app: &App, actor: &ContextActor, args: ReferenceList) -> AppResult<impl Serialize + use<>> {
     let target_id = target(actor, args.target_type, args.target_id)?;
     let page: Page<Reference> = references::list(
         &app.db,
@@ -985,14 +978,14 @@ async fn reference_list(app: &App, actor: &ContextActor, args: ReferenceList) ->
         paging(args.limit, args.offset),
     )
     .await?;
-    Ok(serde_json::to_value(page)?)
+    Ok(page)
 }
 
 async fn reference_update(
     app: &App,
     actor: &ContextActor,
     args: ReferenceUpdate,
-) -> AppResult<Value> {
+) -> AppResult<impl Serialize + use<>> {
     if let Some(url) = &args.url {
         parses("reference_update", url)?;
     }
@@ -1004,7 +997,7 @@ async fn reference_update(
         identifier: args.identifier,
         external_id: args.external_id,
     };
-    tx_json!(
+    tx_run!(
         app,
         tx,
         references::update(tx, actor, &args.reference_id, changes).await?
@@ -1015,9 +1008,9 @@ async fn reference_detach(
     app: &App,
     actor: &ContextActor,
     args: ReferenceDetach,
-) -> AppResult<Value> {
+) -> AppResult<impl Serialize + use<>> {
     let target_id = target(actor, args.target_type, args.target_id)?;
-    tx_json!(
+    tx_run!(
         app,
         tx,
         references::detach(tx, actor, args.target_type, &target_id, &args.reference_id).await?
@@ -1028,29 +1021,25 @@ async fn worktree_attach(
     app: &App,
     actor: &ContextActor,
     args: WorktreeAttach,
-) -> AppResult<Value> {
+) -> AppResult<impl Serialize + use<>> {
     let session_id = session(actor, args.session_id)?;
-    Ok(serde_json::to_value(
-        session_worktrees::attach(&app.db, actor, &args.worktree_id, &session_id).await?,
-    )?)
+    session_worktrees::attach(&app.db, actor, &args.worktree_id, &session_id).await
 }
 
 async fn worktree_detach(
     app: &App,
     actor: &ContextActor,
     args: WorktreeAttach,
-) -> AppResult<Value> {
+) -> AppResult<impl Serialize + use<>> {
     let session_id = session(actor, args.session_id)?;
-    Ok(serde_json::to_value(
-        session_worktrees::detach(&app.db, actor, &args.worktree_id, &session_id).await?,
-    )?)
+    session_worktrees::detach(&app.db, actor, &args.worktree_id, &session_id).await
 }
 
 async fn session_context(
     app: &App,
     actor: &ContextActor,
     args: SessionContextArgs,
-) -> AppResult<Value> {
+) -> AppResult<impl Serialize + use<>> {
     let session_id = session(actor, args.session_id)?;
     super::require(&app.db, super::Table::Sessions, &session_id, actor).await?;
     let page = paging(args.limit, args.offset);
@@ -1082,7 +1071,7 @@ async fn session_context(
         .into_iter()
         .map(Into::into)
         .collect();
-    Ok(serde_json::to_value(SessionContext {
+    Ok(SessionContext {
         session_id,
         todos,
         scratchpads,
@@ -1091,10 +1080,10 @@ async fn session_context(
             total: worktrees.len() as i64,
             items: worktrees,
         },
-    })?)
+    })
 }
 
-async fn store_decision(app: &App, actor: &ContextActor, args: StoreDecision) -> AppResult<Value> {
+async fn store_decision(app: &App, actor: &ContextActor, args: StoreDecision) -> AppResult<impl Serialize + use<>> {
     let entry = decisions::NewDecision {
         phase: trimmed("store_decision", "phase", args.phase)?,
         decision: trimmed("store_decision", "decision", args.decision)?,
@@ -1104,10 +1093,10 @@ async fn store_decision(app: &App, actor: &ContextActor, args: StoreDecision) ->
         supersedes_id: args.supersedes_id,
         session_id: args.session_id,
     };
-    tx_json!(app, tx, decisions::store(tx, actor, entry).await?)
+    tx_run!(app, tx, decisions::store(tx, actor, entry).await?)
 }
 
-async fn list_decisions(app: &App, actor: &ContextActor, args: ListDecisions) -> AppResult<Value> {
+async fn list_decisions(app: &App, actor: &ContextActor, args: ListDecisions) -> AppResult<impl Serialize + use<>> {
     // A named project lists its whole trail; otherwise the caller's
     // session's.
     let session_id = args.session_id.or(if args.project_id.is_some() {
@@ -1115,13 +1104,11 @@ async fn list_decisions(app: &App, actor: &ContextActor, args: ListDecisions) ->
     } else {
         actor.session_id.clone()
     });
-    Ok(serde_json::to_value(
-        decisions::list(
-            &app.db,
-            actor,
-            session_id.as_deref(),
-            paging(args.limit, args.offset),
-        )
-        .await?,
-    )?)
+    decisions::list(
+        &app.db,
+        actor,
+        session_id.as_deref(),
+        paging(args.limit, args.offset),
+    )
+    .await
 }
