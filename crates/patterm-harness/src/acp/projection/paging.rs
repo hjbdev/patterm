@@ -48,6 +48,7 @@ impl AcpProjection {
         Ok(OlderPage {
             messages: self.with_children(&main[start..end]),
             cursor: self.cursor(start),
+            archived_messages: Vec::new(),
         })
     }
 

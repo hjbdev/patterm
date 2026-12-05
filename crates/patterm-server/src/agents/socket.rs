@@ -303,7 +303,7 @@ async fn subscribe(caller: Caller, request: AgentSubscribe) -> laravel::Result<A
 impl Agents {
     /// The conversation with Patterm's held prompts in its queue.
     pub async fn conversation(&self, process_id: &str) -> laravel::Result<AgentConversation> {
-        let subscribed = self.snapshot(process_id).await?;
+        let subscribed = self.conversation_snapshot(process_id).await?;
         // A hibernated agent's saved snapshot would repeat old windows; its
         // future live snapshots record them.
         if !self.is_hibernated(process_id)

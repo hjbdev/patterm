@@ -198,6 +198,7 @@ impl Agents {
         self.is_hibernated(process_id).then(|| OlderPage {
             messages: Vec::new(),
             cursor: None,
+            archived_messages: Vec::new(),
         })
     }
 
@@ -471,6 +472,7 @@ fn empty_snapshot() -> Snapshot {
         controls: Default::default(),
         last_turn_boundary_at: None,
         mcp_failures: Vec::new(),
+        history_unavailable: None,
     }
 }
 

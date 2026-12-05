@@ -14,9 +14,10 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use laravel::db;
 use patterm_history::History;
 use patterm_protocol::conversation::{DeliveryStatus, Snapshot};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
+use super::archive;
 use super::text::{self, Row};
 use crate::agents::{Agents, requests};
 use crate::database::APP_READ;
@@ -26,13 +27,6 @@ use crate::mcp::refused;
 const MAX_BATCHES: usize = 4;
 const MAX_SCANNED: usize = 1_000;
 const HISTORY_BATCH: i64 = 200;
-/// Archived rows come newest first in pages this size, as TS's archive
-/// reader did.
-const ARCHIVE_PAGE: i64 = 80;
-const ARCHIVE_PREFIX: &str = "archive:";
-/// Read every imported row before this when a hibernated agent has no live
-/// window to bound them.
-const ARCHIVE_END: &str = "9999-12-31T23:59:59.999Z";
 /// Reports have no size limit of their own; readers get the start of one.
 const REPORT_BYTES: usize = 4_000;
 const TITLE_BYTES: usize = 200;
@@ -128,7 +122,10 @@ impl Loader<'_> {
             } else {
                 match (self.live, key) {
                     (Some(agents), None) => {
-                        let mut snapshot = agents.snapshot(self.process_id).await?.snapshot;
+                        let mut snapshot = agents
+                            .conversation_snapshot(self.process_id)
+                            .await?
+                            .snapshot;
                         // Patterm's approvals are among what it waits on.
                         agents.with_approvals(self.process_id, &mut snapshot).await;
                         let batch = Batch {
@@ -140,7 +137,7 @@ impl Loader<'_> {
                         batch
                     }
                     (Some(agents), Some(cursor)) => {
-                        if cursor.starts_with(ARCHIVE_PREFIX) {
+                        if cursor.starts_with(archive::PREFIX) {
                             self.load_archive(Some(cursor)).await?
                         } else {
                             let page = agents.older(self.process_id, cursor).await?;
@@ -175,32 +172,34 @@ impl Loader<'_> {
         else {
             return Ok(batch);
         };
-        let (before, end) = match key {
+        let (before, end, anchor) = match key {
             None => {
-                let count = history
-                    .reader()
-                    .archive(&patterm_history::ArchiveQuery {
-                        provider: provider.to_owned(),
-                        resume_id: resume_id.to_owned(),
-                        project_id: self.project_id.to_owned(),
-                        before: ARCHIVE_END.to_owned(),
-                        offset: 0,
-                        limit: 0,
-                    })
-                    .await?
-                    .count;
-                (ARCHIVE_END.to_owned(), count)
+                let count =
+                    archive::count(history, provider, resume_id, self.project_id, archive::END)
+                        .await?;
+                (archive::END.to_owned(), count, None)
             }
             Some(cursor) => {
-                let position = decode_archive_cursor(cursor)?;
-                (position.before, position.end)
+                if !cursor.starts_with(archive::PREFIX) {
+                    return Err(refused(EXPIRED));
+                }
+                let position = archive::decode(cursor)?;
+                (position.before, position.end, Some(position.anchor))
             }
         };
         if end <= 0 {
             return Ok(batch);
         }
-        let page =
-            read_archive(history, provider, resume_id, self.project_id, &before, end).await?;
+        let page = archive::read(
+            history,
+            provider,
+            resume_id,
+            self.project_id,
+            &before,
+            end,
+            anchor.as_deref(),
+        )
+        .await?;
         batch.rows = text::history_rows(&page.messages);
         batch.older = page.older;
         Ok(batch)
@@ -481,6 +480,9 @@ pub async fn read(agents: &Agents, input: Read<'_>) -> laravel::Result<Value> {
     );
     result.insert("has_more".into(), json!(next.is_some()));
     result.insert("sources".into(), json!(sources));
+    if snapshot.is_some_and(|snapshot| snapshot.history_unavailable == Some(true)) {
+        result.insert("history_unavailable".into(), json!(true));
+    }
     if !live {
         let stale = match imported_at.as_deref() {
             None => true,
@@ -494,85 +496,6 @@ pub async fn read(agents: &Agents, input: Read<'_>) -> laravel::Result<Value> {
         result.insert("stale".into(), json!(stale));
     }
     Ok(Value::Object(result))
-}
-
-#[derive(Deserialize)]
-struct ArchiveCursor {
-    before: String,
-    end: i64,
-}
-
-struct ArchivePage {
-    messages: Vec<patterm_history::Message>,
-    older: Option<String>,
-}
-
-fn archive_cursor(before: &str, end: i64) -> String {
-    format!(
-        "{ARCHIVE_PREFIX}{}",
-        json!({ "before": before, "end": end })
-    )
-}
-
-fn decode_archive_cursor(cursor: &str) -> laravel::Result<ArchiveCursor> {
-    let raw = cursor
-        .strip_prefix(ARCHIVE_PREFIX)
-        .ok_or_else(|| refused(INVALID))?;
-    let value: Value = serde_json::from_str(raw).map_err(|_| refused(INVALID))?;
-    let before = value["before"]
-        .as_str()
-        .filter(|before| !before.is_empty())
-        .ok_or_else(|| refused(INVALID))?;
-    let end = value["end"]
-        .as_i64()
-        .filter(|end| *end >= 0)
-        .ok_or_else(|| refused(INVALID))?;
-    Ok(ArchiveCursor {
-        before: before.to_owned(),
-        end,
-    })
-}
-
-/// TS's `readArchivePage`: the last page before `end`, moved on to a user
-/// row when a cut would otherwise start with a reply.
-async fn read_archive(
-    history: &History,
-    provider: &str,
-    resume_id: &str,
-    project_id: &str,
-    before: &str,
-    end: i64,
-) -> laravel::Result<ArchivePage> {
-    let mut offset = (end - ARCHIVE_PAGE).max(0);
-    let mut archive = history
-        .reader()
-        .archive(&patterm_history::ArchiveQuery {
-            provider: provider.to_owned(),
-            resume_id: resume_id.to_owned(),
-            project_id: project_id.to_owned(),
-            before: before.to_owned(),
-            offset,
-            limit: end - offset,
-        })
-        .await?;
-    if offset > 0
-        && archive
-            .messages
-            .first()
-            .is_some_and(|message| message.role != "user")
-        && let Some(index) = archive
-            .messages
-            .iter()
-            .position(|message| message.role == "user")
-        && index > 0
-    {
-        offset += index as i64;
-        archive.messages.drain(..index);
-    }
-    Ok(ArchivePage {
-        older: (offset > 0).then(|| archive_cursor(before, offset)),
-        messages: archive.messages,
-    })
 }
 
 /// The last assistant text since the latest user prompt, searched newest

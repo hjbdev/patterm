@@ -647,6 +647,15 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<Vec<McpFailure>>")]
     pub mcp_failures: Vec<McpFailure>,
+    /// The runtime cannot read its own older history; an imported archive
+    /// may carry those turns instead. Absent from older hosts.
+    #[serde(
+        rename = "history_unavailable",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[ts(optional)]
+    pub history_unavailable: Option<bool>,
 }
 
 /// An MCP server the harness couldn't start, named as the harness knows it.
@@ -666,6 +675,14 @@ pub struct OlderPage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub cursor: Option<String>,
+    /// Imported rows before the live window, in the renderer's history shape.
+    #[serde(
+        rename = "archived_messages",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    #[ts(optional, type = "Array<Record<string, unknown>>")]
+    pub archived_messages: Vec<Value>,
 }
 
 /// What the task drawer reads for one background task. `version` lets a
