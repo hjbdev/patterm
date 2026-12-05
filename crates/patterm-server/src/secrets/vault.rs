@@ -59,6 +59,27 @@ pub fn field(table: &str, id: &str, column: &str) -> String {
     format!("{table}/{id}/{column}")
 }
 
+/// Whether an existing key file is Electron-wrapped, without unwrapping or
+/// returning its key. A missing file is `None`.
+pub fn is_wrapped(path: &Path) -> Result<Option<bool>, VaultError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(Some(parse_key_file(&text)?.wrapped))
+}
+
+/// Checks an exported plain key file without returning its key bytes.
+pub fn check_plain_key_file(bytes: &[u8]) -> Result<(), VaultError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| VaultError::InvalidKeyFile)?;
+    let file = parse_key_file(text)?;
+    if file.wrapped {
+        return Err(VaultError::InvalidKeyFile);
+    }
+    decode_plain_key(&file).map(|_| ())
+}
+
 pub struct Vault {
     path: PathBuf,
     key: Mutex<Option<[u8; KEY_BYTES]>>,
@@ -177,19 +198,25 @@ fn read(path: &Path) -> Result<Option<[u8; KEY_BYTES]>, VaultError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    let file: KeyFile = serde_json::from_str(&text).map_err(|_| VaultError::InvalidKeyFile)?;
+    decode_plain_key(&parse_key_file(&text)?).map(Some)
+}
+
+fn parse_key_file(text: &str) -> Result<KeyFile, VaultError> {
+    let file: KeyFile = serde_json::from_str(text).map_err(|_| VaultError::InvalidKeyFile)?;
     if file.version != 1 {
         return Err(VaultError::InvalidKeyFile);
     }
+    Ok(file)
+}
+
+fn decode_plain_key(file: &KeyFile) -> Result<[u8; KEY_BYTES], VaultError> {
     if file.wrapped {
         return Err(VaultError::KeyringUnavailable);
     }
     let raw = BASE64
         .decode(file.key.trim())
         .map_err(|_| VaultError::InvalidKeyFile)?;
-    <[u8; KEY_BYTES]>::try_from(raw.as_slice())
-        .map(Some)
-        .map_err(|_| VaultError::InvalidKeyFile)
+    <[u8; KEY_BYTES]>::try_from(raw.as_slice()).map_err(|_| VaultError::InvalidKeyFile)
 }
 
 fn create(path: &Path) -> Result<[u8; KEY_BYTES], VaultError> {

@@ -470,3 +470,43 @@ test('the Rust packager stages an installer and no bundled runtime', { skip: lin
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('the vault exporter unwraps a synthetic wrapped key into a new private file', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-vault-export-'));
+  try {
+    const source = path.join(root, 'data', 'secrets.key');
+    const output = path.join(root, 'export', 'secrets.key');
+    fs.mkdirSync(path.dirname(source), { recursive: true });
+    const plain = crypto.randomBytes(32);
+    const wrapped = JSON.stringify({ version: 1, wrapped: true, key: crypto.randomBytes(48).toString('base64') });
+    fs.writeFileSync(source, wrapped, { mode: 0o600 });
+    const module = await import('../scripts/release/export-secrets-key.cjs');
+    const exporter = module.exportWrappedKey ?? module.default?.exportWrappedKey;
+    assert.equal(typeof exporter, 'function');
+    assert.equal(
+      exporter({ source, output, decryptString: () => plain.toString('base64') }),
+      output
+    );
+    assert.deepEqual(JSON.parse(fs.readFileSync(output, 'utf8')), {
+      version: 1,
+      wrapped: false,
+      key: plain.toString('base64')
+    });
+    assert.equal(fs.statSync(output).mode & 0o777, 0o600);
+    assert.equal(fs.readFileSync(source, 'utf8'), wrapped, 'the wrapped source is unchanged');
+    assert.throws(
+      () => exporter({ source, output, decryptString: () => plain.toString('base64') }),
+      /already exists/
+    );
+    assert.throws(
+      () => exporter({ source, output: source, decryptString: () => plain.toString('base64') }),
+      /must not be the wrapped/
+    );
+    assert.throws(
+      () => exporter({ source, output: path.join(path.dirname(source), 'new.secrets.key'), decryptString: () => plain.toString('base64') }),
+      /outside the data directory/
+    );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

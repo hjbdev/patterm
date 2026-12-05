@@ -137,6 +137,9 @@ pub struct Files {
     pub symlinks: u64,
     /// Sockets and pipes inside copied directories, which aren't copied.
     pub special_skipped: u64,
+    /// The wrapped `secrets.key` was replaced in staging by an exported key.
+    #[serde(default)]
+    pub key_override: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
