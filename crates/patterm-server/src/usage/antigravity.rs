@@ -152,7 +152,7 @@ async fn fetch(
     now: i64,
 ) -> Option<Vec<Value>> {
     let home = std::env::home_dir();
-    let output = run::capture(Run {
+    let output = run::capture_in_group(Run {
         executable,
         args: &["--print", "/usage", "--output-format", "json"],
         environment,

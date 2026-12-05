@@ -49,14 +49,26 @@ impl Output {
 /// Runs the CLI with no input and waits for it to exit. `None` when it
 /// couldn't start or ran past the timeout, when it's killed.
 pub async fn capture(run: Run<'_>) -> Option<Output> {
+    capture_with(run, false).await
+}
+
+/// A one-shot quota probe gets its own process group, so a deadline can kill
+/// helpers the CLI left behind. Generic probes keep the caller's group;
+/// a foreground Bash `-ic` needs its controlling terminal and stops with
+/// SIGTTIN in a new background group.
+pub async fn capture_in_group(run: Run<'_>) -> Option<Output> {
+    capture_with(run, true).await
+}
+
+async fn capture_with(run: Run<'_>, process_group: bool) -> Option<Output> {
     let mut command = Command::new(run.executable);
     if let Some(cwd) = run.cwd {
         command.current_dir(cwd);
     }
-    // A probe owns no work: its own group lets a deadline kill everything the
-    // CLI left behind, as the TypeScript one-shot helpers did.
     #[cfg(unix)]
-    command.process_group(0);
+    if process_group {
+        command.process_group(0);
+    }
     let mut child = command
         .args(run.args)
         .env_clear()
@@ -67,7 +79,7 @@ pub async fn capture(run: Run<'_>) -> Option<Output> {
         .kill_on_drop(true)
         .spawn()
         .ok()?;
-    let group = child.id();
+    let group = process_group.then(|| child.id()).flatten();
     let stdout = child.stdout.take()?;
     let stderr = child.stderr.take()?;
     let finished = tokio::time::timeout(run.timeout, async {
