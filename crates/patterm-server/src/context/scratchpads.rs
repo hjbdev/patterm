@@ -72,13 +72,13 @@ pub struct ScratchpadChanges {
 }
 
 async fn row(actor: &ContextActor, id: &str) -> laravel::Result<Row> {
-    db::connection(APP)?
-        .query("select * from scratchpads where id = ? and project_id = ?")
-        .bind(id)
-        .bind(&actor.project_id)
-        .select_one_as::<Row>()
-        .await?
-        .ok_or_else(|| not_found(Table::Scratchpads))
+    db::query!(
+        db::connection(APP)?,
+        "select * from scratchpads where id = {id} and project_id = {actor.project_id}",
+    )
+    .select_one_as::<Row>()
+    .await?
+    .ok_or_else(|| not_found(Table::Scratchpads))
 }
 
 /// The most recently changed first, without bodies.
@@ -178,20 +178,13 @@ pub async fn create(
 ) -> laravel::Result<Scratchpad> {
     let id = format!("scratchpad_{}", laravel::str::uuid());
     let now = now_iso();
-    db::connection(APP)?
-        .query(
-            "insert into scratchpads (id, project_id, title, body, created_at, updated_at, created_by_actor)
-             values (?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&id)
-        .bind(&actor.project_id)
-        .bind(title)
-        .bind(body)
-        .bind(&now)
-        .bind(&now)
-        .bind(&actor.actor_id)
-        .statement()
-        .await?;
+    db::query!(
+        db::connection(APP)?,
+        "insert into scratchpads (id, project_id, title, body, created_at, updated_at, created_by_actor)
+         values ({id}, {actor.project_id}, {title}, {body}, {now}, {now}, {actor.actor_id})",
+    )
+    .statement()
+    .await?;
     actor
         .event("scratchpad.created", json!({ "scratchpad_id": id }))
         .await?;
@@ -228,19 +221,16 @@ pub async fn update(
         Some(ScratchpadStatus::Archived) => "archived".to_owned(),
         None => row.status,
     };
-    db::connection(APP)?
-        .query(
-            "update scratchpads set title = ?, body = ?, status = ?, revision = revision + 1,
-               updated_at = ?
-             where id = ?",
-        )
-        .bind(changes.title.unwrap_or(row.title))
-        .bind(&body)
-        .bind(&status)
-        .bind(now_iso())
-        .bind(id)
-        .statement()
-        .await?;
+    let title = changes.title.unwrap_or(row.title);
+    let updated_at = now_iso();
+    db::query!(
+        db::connection(APP)?,
+        "update scratchpads set title = {title}, body = {body}, status = {status},
+           revision = revision + 1, updated_at = {updated_at}
+         where id = {id}",
+    )
+    .statement()
+    .await?;
     let event = if append {
         "scratchpad.appended"
     } else {
@@ -253,11 +243,12 @@ pub async fn update(
 /// Deletes a scratchpad read at `revision`.
 pub async fn delete(actor: &ContextActor, id: &str, revision: i64) -> laravel::Result<Deleted> {
     check_revision(row(actor, id).await?.revision, revision)?;
-    db::connection(APP)?
-        .query("delete from scratchpads where id = ?")
-        .bind(id)
-        .statement()
-        .await?;
+    db::query!(
+        db::connection(APP)?,
+        "delete from scratchpads where id = {id}"
+    )
+    .statement()
+    .await?;
     actor
         .event("scratchpad.deleted", json!({ "scratchpad_id": id }))
         .await?;
@@ -275,21 +266,20 @@ pub async fn attach(
     require(Table::Scratchpads, id, actor).await?;
     require(Table::Sessions, session_id, actor).await?;
     let changed = if remove {
-        db::connection(APP)?
-            .query("delete from session_scratchpads where session_id = ? and scratchpad_id = ?")
-            .bind(session_id)
-            .bind(id)
-            .update()
-            .await?
+        db::query!(
+            db::connection(APP)?,
+            "delete from session_scratchpads where session_id = {session_id} and scratchpad_id = {id}",
+        )
+        .update()
+        .await?
     } else {
-        db::connection(APP)?
-            .query(
-                "insert or ignore into session_scratchpads (session_id, scratchpad_id) values (?, ?)",
-            )
-            .bind(session_id)
-            .bind(id)
-            .update()
-            .await?
+        db::query!(
+            db::connection(APP)?,
+            "insert or ignore into session_scratchpads (session_id, scratchpad_id)
+             values ({session_id}, {id})",
+        )
+        .update()
+        .await?
     };
     if changed > 0 {
         actor

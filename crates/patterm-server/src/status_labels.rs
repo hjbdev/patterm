@@ -105,11 +105,12 @@ pub async fn settings() -> laravel::Result<StatusLabelSettings> {
 }
 
 async fn read(connection: &str) -> laravel::Result<StatusLabelSettings> {
-    let stored: Option<String> = db::connection(connection)?
-        .query("select value from settings where key = ?")
-        .bind(KEY)
-        .scalar()
-        .await?;
+    let stored: Option<String> = db::query!(
+        db::connection(connection)?,
+        "select value from settings where key = {KEY}",
+    )
+    .scalar()
+    .await?;
     let Some(json) = stored else {
         return Ok(defaults());
     };
@@ -311,14 +312,13 @@ pub async fn delete(id: &str) -> laravel::Result<StatusLabelSettings> {
         let mut settings = read(APP).await?;
         settings.labels.retain(|label| label.id != id);
         write(&settings).await?;
-        db::connection(APP)?
-            .query(
-                "update processes set status_label_id = null, status_label_set_at = null,
-                 status_label_set_by = null where status_label_id = ?",
-            )
-            .bind(&id)
-            .statement()
-            .await?;
+        db::query!(
+            db::connection(APP)?,
+            "update processes set status_label_id = null, status_label_set_at = null,
+             status_label_set_by = null where status_label_id = {id}",
+        )
+        .statement()
+        .await?;
         Ok(settings)
     })
     .await?;
@@ -376,19 +376,18 @@ struct AgentProcess {
 }
 
 async fn agent_process(process_id: &str) -> laravel::Result<Option<AgentProcess>> {
-    db::connection(APP)?
-        .query(
-            "select processes.id, processes.project_id, processes.status,
-                    processes.status_label_id, processes.status_label_set_by,
-                    sessions.id as session_id
-             from processes
-             left join sessions on sessions.process_id = processes.id
-             where processes.id = ?
-             order by processes.status = 'running' desc, sessions.started_at desc limit 1",
-        )
-        .bind(process_id)
-        .select_one_as()
-        .await
+    db::query!(
+        db::connection(APP)?,
+        "select processes.id, processes.project_id, processes.status,
+                processes.status_label_id, processes.status_label_set_by,
+                sessions.id as session_id
+         from processes
+         left join sessions on sessions.process_id = processes.id
+         where processes.id = {process_id}
+         order by processes.status = 'running' desc, sessions.started_at desc limit 1",
+    )
+    .select_one_as()
+    .await
 }
 
 /// Pins a label, by ID or name, on a running agent, or clears it with
@@ -424,18 +423,17 @@ pub async fn set(
                 ))
             })?),
         };
-        let now = label.as_ref().map(|_| crate::time::now_iso());
-        db::connection(APP)?
-            .query(
-                "update processes set status_label_id = ?, status_label_set_at = ?,
-                 status_label_set_by = ? where id = ?",
-            )
-            .bind(label.as_ref().map(|label| label.id.as_str()))
-            .bind(now.as_deref())
-            .bind(label.as_ref().map(|_| source.as_str()))
-            .bind(&process.id)
-            .statement()
-            .await?;
+        let label_id = label.as_ref().map(|label| label.id.as_str());
+        let label_source = label.as_ref().map(|_| source.as_str());
+        let set_at = label.as_ref().map(|_| crate::time::now_iso());
+        let set_at = set_at.as_deref();
+        db::query!(
+            db::connection(APP)?,
+            "update processes set status_label_id = {label_id}, status_label_set_at = {set_at},
+             status_label_set_by = {label_source} where id = {process.id}",
+        )
+        .statement()
+        .await?;
         TimelineEvent {
             event_type: if label.is_some() {
                 "agent.status_set"
@@ -478,14 +476,13 @@ pub async fn user_input(process_id: &str) -> laravel::Result<()> {
         {
             return Ok(false);
         }
-        db::connection(APP)?
-            .query(
-                "update processes set status_label_id = null, status_label_set_at = null,
-                 status_label_set_by = null where id = ?",
-            )
-            .bind(&process.id)
-            .statement()
-            .await?;
+        db::query!(
+            db::connection(APP)?,
+            "update processes set status_label_id = null, status_label_set_at = null,
+             status_label_set_by = null where id = {process.id}",
+        )
+        .statement()
+        .await?;
         TimelineEvent {
             event_type: "agent.status_cleared",
             project_id: Some(&process.project_id),

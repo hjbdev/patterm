@@ -106,11 +106,12 @@ pub async fn read_raw(key: &str) -> laravel::Result<Option<String>> {
 }
 
 async fn read_raw_on(connection: &str, key: &str) -> laravel::Result<Option<String>> {
-    db::connection(connection)?
-        .query("select value from settings where key = ?")
-        .bind(key)
-        .scalar()
-        .await
+    db::query!(
+        db::connection(connection)?,
+        "select value from settings where key = {key}",
+    )
+    .scalar()
+    .await
 }
 
 /// The stored JSON text for `key`, read in the writer's transaction that
@@ -119,8 +120,7 @@ pub async fn read_raw_in(
     tx: &mut AnyTransaction<'_>,
     key: &str,
 ) -> laravel::Result<Option<String>> {
-    tx.query("select value from settings where key = ?")
-        .bind(key)
+    db::query!(tx, "select value from settings where key = {key}")
         .scalar()
         .await
 }
@@ -149,11 +149,12 @@ pub async fn write_raw_in(
 
 /// Forgets the value for `key`.
 pub async fn remove_raw(key: &str) -> laravel::Result<()> {
-    db::connection(APP)?
-        .query("delete from settings where key = ?")
-        .bind(key)
-        .statement()
-        .await?;
+    db::query!(
+        db::connection(APP)?,
+        "delete from settings where key = {key}"
+    )
+    .statement()
+    .await?;
     Ok(())
 }
 

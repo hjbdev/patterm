@@ -84,19 +84,18 @@ pub async fn list() -> laravel::Result<Vec<Project>> {
     let show_personal = crate::settings::read::<AppearanceSettings>()
         .await?
         .personal_project;
-    let rows = db::connection(APP_READ)?
-        .query(
-            "select id, name, path, logo, kind, snoozed_until from projects
-             where kind in ('workspace', 'personal')
-               and (kind <> 'personal' or ?
-                    or not exists (select 1 from projects workspaces where workspaces.kind = 'workspace')
-                    or exists (select 1 from processes where processes.project_id = projects.id
-                                 and processes.status = 'running'))
-             order by kind = 'personal' desc, created_at asc",
-        )
-        .bind(show_personal)
-        .select_as::<Row>()
-        .await?;
+    let rows = db::query!(
+        db::connection(APP_READ)?,
+        "select id, name, path, logo, kind, snoozed_until from projects
+         where kind in ('workspace', 'personal')
+           and (kind <> 'personal' or {show_personal}
+                or not exists (select 1 from projects workspaces where workspaces.kind = 'workspace')
+                or exists (select 1 from processes where processes.project_id = projects.id
+                             and processes.status = 'running'))
+         order by kind = 'personal' desc, created_at asc",
+    )
+    .select_as::<Row>()
+    .await?;
     Ok(rows.into_iter().map(Project::from).collect())
 }
 
@@ -111,16 +110,15 @@ pub async fn context_revisions() -> laravel::Result<std::collections::HashMap<St
 
 /// One of the owner's projects, or 404.
 pub async fn find(project_id: &str) -> laravel::Result<Project> {
-    db::connection(APP_READ)?
-        .query(
-            "select id, name, path, logo, kind, snoozed_until from projects
-             where id = ? and kind in ('workspace', 'personal')",
-        )
-        .bind(project_id)
-        .select_one_as::<Row>()
-        .await?
-        .map(Project::from)
-        .ok_or_else(|| unknown(project_id))
+    db::query!(
+        db::connection(APP_READ)?,
+        "select id, name, path, logo, kind, snoozed_until from projects
+         where id = {project_id} and kind in ('workspace', 'personal')",
+    )
+    .select_one_as::<Row>()
+    .await?
+    .map(Project::from)
+    .ok_or_else(|| unknown(project_id))
 }
 
 /// Adds a folder as a project. A folder that is already a project returns
@@ -155,11 +153,12 @@ pub async fn create(input: NewProject, actor: &Actor) -> laravel::Result<Created
 
     let created = db::transaction(async |_| {
         let connection = db::connection(APP)?;
-        let existing = connection
-            .query("select id, name, path, logo, kind, snoozed_until from projects where path = ?")
-            .bind(&path)
-            .select_one_as::<Row>()
-            .await?;
+        let existing = db::query!(
+            connection,
+            "select id, name, path, logo, kind, snoozed_until from projects where path = {path}",
+        )
+        .select_one_as::<Row>()
+        .await?;
         let internal = match &existing {
             Some(row) => !matches!(row.kind.as_str(), "workspace" | "personal"),
             None => is_internal_folder(&folder).await?,
@@ -178,17 +177,13 @@ pub async fn create(input: NewProject, actor: &Actor) -> laravel::Result<Created
         }
         let id = format!("project_{}", laravel::str::uuid());
         let now = crate::time::now_iso();
-        connection
-            .query(
-                "insert into projects (id, name, path, created_at, updated_at) values (?, ?, ?, ?, ?)",
-            )
-            .bind(&id)
-            .bind(&name)
-            .bind(&path)
-            .bind(&now)
-            .bind(&now)
-            .statement()
-            .await?;
+        db::query!(
+            connection,
+            "insert into projects (id, name, path, created_at, updated_at)
+             values ({id}, {name}, {path}, {now}, {now})",
+        )
+        .statement()
+        .await?;
         TimelineEvent {
             event_type: "project.created",
             project_id: Some(&id),
@@ -229,13 +224,15 @@ pub async fn rename(
         if project.name == name.as_str() {
             return Ok(project);
         }
-        db::connection(APP)?
-            .query("update projects set name = ?, updated_at = ? where id = ?")
-            .bind(name.as_str())
-            .bind(crate::time::now_iso())
-            .bind(project_id)
-            .statement()
-            .await?;
+        let new_name = name.as_str();
+        let updated_at = crate::time::now_iso();
+        db::query!(
+            db::connection(APP)?,
+            "update projects set name = {new_name}, updated_at = {updated_at}
+             where id = {project_id}",
+        )
+        .statement()
+        .await?;
         TimelineEvent {
             event_type: "project.renamed",
             project_id: Some(project_id),
@@ -355,16 +352,15 @@ pub(crate) async fn delete_records(
 /// The project inside a write transaction, so what's read can't change
 /// before the write.
 async fn find_for_update(project_id: &str) -> laravel::Result<Project> {
-    db::connection(APP)?
-        .query(
-            "select id, name, path, logo, kind, snoozed_until from projects
-             where id = ? and kind in ('workspace', 'personal')",
-        )
-        .bind(project_id)
-        .select_one_as::<Row>()
-        .await?
-        .map(Project::from)
-        .ok_or_else(|| unknown(project_id))
+    db::query!(
+        db::connection(APP)?,
+        "select id, name, path, logo, kind, snoozed_until from projects
+         where id = {project_id} and kind in ('workspace', 'personal')",
+    )
+    .select_one_as::<Row>()
+    .await?
+    .map(Project::from)
+    .ok_or_else(|| unknown(project_id))
 }
 
 async fn changed() -> laravel::Result<()> {

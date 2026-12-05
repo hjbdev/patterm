@@ -104,13 +104,13 @@ pub enum LeaseResult {
 
 /// One todo, with its notes.
 pub async fn get(actor: &ContextActor, id: &str) -> laravel::Result<Todo> {
-    let row = db::connection(APP)?
-        .query("select * from todos where id = ? and project_id = ?")
-        .bind(id)
-        .bind(&actor.project_id)
-        .select_one_as::<Row>()
-        .await?
-        .ok_or_else(|| not_found(Table::Todos))?;
+    let row = db::query!(
+        db::connection(APP)?,
+        "select * from todos where id = {id} and project_id = {actor.project_id}",
+    )
+    .select_one_as::<Row>()
+    .await?
+    .ok_or_else(|| not_found(Table::Todos))?;
     Ok(decorate(vec![row]).await?.remove(0))
 }
 
@@ -163,24 +163,18 @@ pub async fn list(
 pub async fn create(actor: &ContextActor, todo: NewTodo) -> laravel::Result<Todo> {
     let id = format!("todo_{}", laravel::str::uuid());
     let now = now_iso();
-    db::connection(APP)?
-        .query(
-            "insert into todos (id, project_id, title, notes, status, priority, created_at,
-               updated_at, completed_at, created_by_actor)
-             values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&id)
-        .bind(&actor.project_id)
-        .bind(&todo.title)
-        .bind(&todo.notes)
-        .bind(text(&todo.status))
-        .bind(text(&todo.priority))
-        .bind(&now)
-        .bind(&now)
-        .bind((todo.status == TodoStatus::Completed).then_some(&now))
-        .bind(&actor.actor_id)
-        .statement()
-        .await?;
+    let completed_at = (todo.status == TodoStatus::Completed).then_some(&now);
+    let status = text(&todo.status);
+    let priority = text(&todo.priority);
+    db::query!(
+        db::connection(APP)?,
+        "insert into todos (id, project_id, title, notes, status, priority, created_at,
+           updated_at, completed_at, created_by_actor)
+         values ({id}, {actor.project_id}, {todo.title}, {todo.notes}, {status},
+           {priority}, {now}, {now}, {completed_at}, {actor.actor_id})",
+    )
+    .statement()
+    .await?;
     actor
         .event("todo.created", json!({ "todo_id": id }))
         .await?;
@@ -198,27 +192,27 @@ pub async fn update(actor: &ContextActor, id: &str, changes: TodoChanges) -> lar
     let now = now_iso();
     let status = changes.status.unwrap_or(row.status);
     let completed = status == TodoStatus::Completed;
-    db::connection(APP)?
-        .query(
-            "update todos set title = ?, notes = ?, status = ?, priority = ?, completed_at = ?,
-               revision = revision + 1, updated_at = ?
-             where id = ?",
+    let title = changes.title.unwrap_or(row.title);
+    let notes = changes.notes.or(row.notes).unwrap_or_default();
+    let priority = text(&changes.priority.unwrap_or(row.priority));
+    let status_text = text(&status);
+    let completed_at = completed.then(|| row.completed_at.unwrap_or_else(|| now.clone()));
+    db::query!(
+        db::connection(APP)?,
+        "update todos set title = {title}, notes = {notes}, status = {status_text},
+           priority = {priority}, completed_at = {completed_at},
+           revision = revision + 1, updated_at = {now}
+         where id = {id}",
+    )
+    .statement()
+    .await?;
+    if completed {
+        db::query!(
+            db::connection(APP)?,
+            "delete from todo_leases where todo_id = {id}"
         )
-        .bind(changes.title.unwrap_or(row.title))
-        .bind(changes.notes.or(row.notes).unwrap_or_default())
-        .bind(text(&status))
-        .bind(text(&changes.priority.unwrap_or(row.priority)))
-        .bind(completed.then(|| row.completed_at.unwrap_or_else(|| now.clone())))
-        .bind(&now)
-        .bind(id)
         .statement()
         .await?;
-    if completed {
-        db::connection(APP)?
-            .query("delete from todo_leases where todo_id = ?")
-            .bind(id)
-            .statement()
-            .await?;
     }
     actor
         .event("todo.updated", json!({ "todo_id": id, "status": status }))
@@ -229,19 +223,18 @@ pub async fn update(actor: &ContextActor, id: &str, changes: TodoChanges) -> lar
 /// Deletes a todo read at `revision`, unless another todo waits on it.
 pub async fn delete(actor: &ContextActor, id: &str, revision: i64) -> laravel::Result<Deleted> {
     check_revision(get(actor, id).await?.revision, revision)?;
-    let blocking: Option<i64> = db::connection(APP)?
-        .query("select 1 from todo_dependencies where blocker_id = ? limit 1")
-        .bind(id)
-        .scalar()
-        .await?;
+    let blocking: Option<i64> = db::query!(
+        db::connection(APP)?,
+        "select 1 from todo_dependencies where blocker_id = {id} limit 1",
+    )
+    .scalar()
+    .await?;
     if blocking.is_some() {
         return Err(refused(
             "Remove dependencies on this todo before deleting it",
         ));
     }
-    db::connection(APP)?
-        .query("delete from todos where id = ?")
-        .bind(id)
+    db::query!(db::connection(APP)?, "delete from todos where id = {id}")
         .statement()
         .await?;
     actor
@@ -262,24 +255,22 @@ pub async fn assign(
     if assignee != "user" {
         require(Table::Sessions, assignee, actor).await?;
     }
+    let session_id = (assignee != "user").then_some(assignee);
     let changed = if remove {
-        db::connection(APP)?
-            .query("delete from todo_assignments where todo_id = ? and assignee_id = ?")
-            .bind(id)
-            .bind(assignee)
-            .update()
-            .await?
+        db::query!(
+            db::connection(APP)?,
+            "delete from todo_assignments where todo_id = {id} and assignee_id = {assignee}",
+        )
+        .update()
+        .await?
     } else {
-        db::connection(APP)?
-            .query(
-                "insert or ignore into todo_assignments (todo_id, assignee_id, session_id)
-                 values (?, ?, ?)",
-            )
-            .bind(id)
-            .bind(assignee)
-            .bind((assignee != "user").then_some(assignee))
-            .update()
-            .await?
+        db::query!(
+            db::connection(APP)?,
+            "insert or ignore into todo_assignments (todo_id, assignee_id, session_id)
+             values ({id}, {assignee}, {session_id})",
+        )
+        .update()
+        .await?
     };
     if changed > 0 {
         touch(id).await?;
@@ -309,35 +300,34 @@ pub async fn dependency(
         return Err(refused("A todo cannot block itself"));
     }
     if !remove {
-        let cycle: Option<i64> = db::connection(APP)?
-            .query(
-                "with recursive ancestors(id) as (
-                   select ? union
-                   select d.blocker_id from todo_dependencies d join ancestors a on d.todo_id = a.id)
-                 select 1 from ancestors where id = ?",
-            )
-            .bind(blocker)
-            .bind(id)
-            .scalar()
-            .await?;
+        let cycle: Option<i64> = db::query!(
+            db::connection(APP)?,
+            "with recursive ancestors(id) as (
+               select {blocker} union
+               select d.blocker_id from todo_dependencies d join ancestors a on d.todo_id = a.id)
+             select 1 from ancestors where id = {id}",
+        )
+        .scalar()
+        .await?;
         if cycle.is_some() {
             return Err(refused("Dependency would create a cycle"));
         }
     }
     let changed = if remove {
-        db::connection(APP)?
-            .query("delete from todo_dependencies where todo_id = ? and blocker_id = ?")
-            .bind(id)
-            .bind(blocker)
-            .update()
-            .await?
+        db::query!(
+            db::connection(APP)?,
+            "delete from todo_dependencies where todo_id = {id} and blocker_id = {blocker}",
+        )
+        .update()
+        .await?
     } else {
-        db::connection(APP)?
-            .query("insert or ignore into todo_dependencies (todo_id, blocker_id) values (?, ?)")
-            .bind(id)
-            .bind(blocker)
-            .update()
-            .await?
+        db::query!(
+            db::connection(APP)?,
+            "insert or ignore into todo_dependencies (todo_id, blocker_id)
+             values ({id}, {blocker})",
+        )
+        .update()
+        .await?
     };
     if changed > 0 {
         touch(id).await?;
@@ -492,40 +482,40 @@ pub async fn lease(
 /// A todo's revision moves when its assignments or blockers change.
 /// Drops the leases a process's sessions hold, once it stops or closes.
 pub async fn release_process_leases(process_id: &str) -> laravel::Result<()> {
-    db::connection(APP)?
-        .query(
-            "delete from todo_leases where holder_session_id in
-               (select s.id from sessions s left join processes p on p.id = s.process_id
-                where s.process_id = ?1 or p.pty_process_id = ?1)",
-        )
-        .bind(process_id)
-        .statement()
-        .await?;
+    db::query!(
+        db::connection(APP)?,
+        "delete from todo_leases where holder_session_id in
+           (select s.id from sessions s left join processes p on p.id = s.process_id
+            where s.process_id = {process_id} or p.pty_process_id = {process_id})",
+    )
+    .statement()
+    .await?;
     Ok(())
 }
 
 /// Drops expired leases and those whose holder's session or process has
 /// ended, as at start-up after processes are reconciled.
 pub async fn reconcile_leases() -> laravel::Result<()> {
-    db::connection(APP)?
-        .query(
-            "delete from todo_leases where expires_at <= ? or holder_session_id in
-               (select s.id from sessions s left join processes p on p.id = s.process_id
-                where s.exited_at is not null or p.id is null or p.status != 'running')",
-        )
-        .bind(super::now_ms())
-        .statement()
-        .await?;
+    let now = super::now_ms();
+    db::query!(
+        db::connection(APP)?,
+        "delete from todo_leases where expires_at <= {now} or holder_session_id in
+           (select s.id from sessions s left join processes p on p.id = s.process_id
+            where s.exited_at is not null or p.id is null or p.status != 'running')",
+    )
+    .statement()
+    .await?;
     Ok(())
 }
 
 async fn touch(id: &str) -> laravel::Result<()> {
-    db::connection(APP)?
-        .query("update todos set revision = revision + 1, updated_at = ? where id = ?")
-        .bind(now_iso())
-        .bind(id)
-        .statement()
-        .await?;
+    let updated_at = now_iso();
+    db::query!(
+        db::connection(APP)?,
+        "update todos set revision = revision + 1, updated_at = {updated_at} where id = {id}",
+    )
+    .statement()
+    .await?;
     Ok(())
 }
 
@@ -549,14 +539,13 @@ async fn decorate(rows: Vec<Row>) -> laravel::Result<Vec<Todo>> {
             todo_id: String,
             assignee_id: String,
         }
-        for row in db::connection(APP)?
-            .query(
-                "select todo_id, assignee_id from todo_assignments
-                 where todo_id in (select value from json_each(?)) order by assignee_id",
-            )
-            .bind(&ids)
-            .select_as::<Assignment>()
-            .await?
+        for row in db::query!(
+            db::connection(APP)?,
+            "select todo_id, assignee_id from todo_assignments
+             where todo_id in (select value from json_each({ids})) order by assignee_id",
+        )
+        .select_as::<Assignment>()
+        .await?
         {
             assignments
                 .entry(row.todo_id)
@@ -570,15 +559,14 @@ async fn decorate(rows: Vec<Row>) -> laravel::Result<Vec<Todo>> {
             title: String,
             status: String,
         }
-        for row in db::connection(APP)?
-            .query(
-                "select d.todo_id, t.id, t.title, t.status from todo_dependencies d
-                 join todos t on t.id = d.blocker_id
-                 where d.todo_id in (select value from json_each(?)) order by t.title",
-            )
-            .bind(&ids)
-            .select_as::<Blocker>()
-            .await?
+        for row in db::query!(
+            db::connection(APP)?,
+            "select d.todo_id, t.id, t.title, t.status from todo_dependencies d
+             join todos t on t.id = d.blocker_id
+             where d.todo_id in (select value from json_each({ids})) order by t.title",
+        )
+        .select_as::<Blocker>()
+        .await?
         {
             blockers.entry(row.todo_id).or_default().push(TodoBlocker {
                 id: row.id,
