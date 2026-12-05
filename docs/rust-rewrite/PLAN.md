@@ -29,7 +29,7 @@ survives only in `resources/js` (the Vue client) until Rune replaces it.
 | Location | This repo, a Cargo workspace on branch `patterm/rust-rewrite`. |
 | Tests | Contract tests approved: golden JSON captured from the TS server, API round trips, importer counts. |
 | TS server | Bug fixes only until cutover. |
-| Sign-ins | Survive the cutover. |
+| Sign-ins | The imported scrypt password survives; each signed-in browser signs in once more. |
 | Paired hosts | Cut over together: devbox and pc-cachy. The `windows` host is not in use; it is unpaired at cutover. |
 | pc-cachy | Runs the desktop app today, with the runtime embedded in Electron. After cutover it runs the Rust server as a systemd unit plus the shell, keeping its existing Electron data directory (`~/.config/<app name>`) as the server's data directory so native resume survives. |
 | Server framework | Laravel Rust (`laravel-rust`, pinned exactly while in beta), after M0.8 passed. Patterm runs its own WebSocket through Axum's `WebSocketUpgrade` inside a Laravel route; Reverb and broadcasting are not used. Decided by Harry, 3 Dec 2026. |
