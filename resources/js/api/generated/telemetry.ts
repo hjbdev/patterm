@@ -45,6 +45,7 @@ components?: Array<string>, };
 export type TelemetrySettings = { enabled: boolean, apiKey: string, host: TelemetryHost, epoch?: string | null, };
 
 /**
- * Turns telemetry on or off.
+ * Turns telemetry on or off. The browser route validates the project key
+ * before it becomes this.
  */
 export type TelemetrySettingsUpdate = { enabled: boolean, apiKey: string, host: TelemetryHost, };

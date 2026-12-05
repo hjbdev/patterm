@@ -41,7 +41,6 @@ pub fn register(registry: &mut Registry) {
     tools::assistant::register(registry);
     tools::focus::register(registry);
     tools::attention::register(registry);
-    tools::notification_settings::register(registry);
     tools::worktrees::register(registry);
     tools::timers::register(registry);
     crate::context::operations::register(registry);
@@ -49,13 +48,11 @@ pub fn register(registry: &mut Registry) {
     tools::conversation::register(registry);
     tools::requests::register(registry);
     tools::agents::register(registry);
-    tools::bots::register(registry);
     tools::coordination::register(registry);
     tools::discord::register(registry);
     tools::memory::register(registry);
     tools::session::register(registry);
     tools::search::register(registry);
-    tools::snooze::register(registry);
     tools::figures::register(registry);
     tools::secrets::register(registry);
     tools::browser::register(registry);

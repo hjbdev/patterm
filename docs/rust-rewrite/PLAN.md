@@ -30,8 +30,8 @@ survives only in `resources/js` (the Vue client) until Rune replaces it.
 | Tests | Contract tests approved: golden JSON captured from the TS server, API round trips, importer counts. |
 | TS server | Bug fixes only until cutover. |
 | Sign-ins | The imported scrypt password survives; each signed-in browser signs in once more. |
-| Paired hosts | Cut over together: devbox and pc-cachy. The `windows` host is not in use; it is unpaired at cutover. |
-| pc-cachy | Runs the desktop app today, with the runtime embedded in Electron. After cutover it runs the Rust server as a systemd unit plus the shell, keeping its existing Electron data directory (`~/.config/<app name>`) as the server's data directory so native resume survives. |
+| Paired hosts | Cut over together: server host and desktop host. The `windows` host is not in use; it is unpaired at cutover. |
+| desktop host | Runs the desktop app today, with the runtime embedded in Electron. After cutover it runs the Rust server as a systemd unit plus the shell, keeping its existing Electron data directory (`~/.config/<app name>`) as the server's data directory so native resume survives. |
 | Server framework | Laravel Rust (`laravel-rust`, pinned exactly while in beta), after M0.8 passed. Patterm runs its own WebSocket through Axum's `WebSocketUpgrade` inside a Laravel route; Reverb and broadcasting are not used. Decided by Harry, 3 Dec 2026. |
 | Database driver | SQLx everywhere: Laravel's database layer for app data, plain SQLx in the history crate (Laravel's layer needs its task context). No rusqlite. Measured cost: ~7 µs more per statement, roughly 40 s over a full cutover import (Harry, 3 Dec 2026). |
 | History storage and search | Compressed SQLite (Harry, 3 Dec 2026, after M0.9): message payloads compressed with zstd and a trained dictionary, and a full-detail external-content FTS5 index over the same six columns, reading the compressed rows through a decompress function. Search results and snippets match today's, so raw tool output stays indexed. Projected 6.4–6.9 GB for today's 16.8 GB. Tantivy is not used; it stays the option if search speed or a deliberate ranking redesign ever matters. |
@@ -495,7 +495,7 @@ Secrets and voice notes (M0.6, M0.7):
   bridges to the realtime API. Confirm early which realtime transport the
   server can use.
 
-**M8. Cutover (devbox and pc-cachy together).** For each host:
+**M8. Cutover (server host and desktop host together).** For each host:
 
 1. **Pre-flight:** free disk space of at least 3× `history.db` (about 50 GB
    on devbox), with a per-filesystem calculation alongside it. Compressed
@@ -653,7 +653,7 @@ stay on the last TS release.
 | Harnesses need JS SDKs | Adapter sources | **False.** stream-json, JSON-RPC, HTTP + SSE, ACP. |
 | Native shim is Node-free | `patterm_mcp.rs:892-936` | **False** at the time: `--mcp-bridge` execed Node. M7 ported it to `patterm-mcp-shim`'s `bridge.rs`, so it is now. |
 | Data directory can move | `PersonalProject.ts:17-22` and bot/routine paths | **False.** Working directories derive from it; cutover swaps in place. |
-| Paired hosts | `peer_grants` on devbox | `pc-cachy` (Linux, active, desktop app) and `windows` (last used 16 Oct 2026, not in use). |
+| Paired hosts | `peer_grants` on devbox | desktop host (Linux, active, desktop app) and `windows` (last used 16 Oct 2026, not in use). |
 | Free disk for copies | `df -h /` on devbox, 3 Dec 2026 | **False.** 15 GB free; `history.db` is 16.7 GB plus 1 GB WAL. |
 
 ## Review dispositions
@@ -670,7 +670,7 @@ Plan review by Gemini 4 Neon (High), verdict RED, 3 Dec 2026.
 | 6 | Missing spikes: shell engine, keyring, Codex, ACP; vague M0.1 | **Kept.** M0.4 widened, M0.6 and M0.7 added, M0.1 criteria sharpened. |
 | 7 | Underspecified redesign items | **Kept.** Identity file, vault scope, proxy expiry gated on M0.7, `browser_open` contract change, host generations, shell bridge scope, history writer. |
 | 8 | Licences and notices missing | **Kept.** In M1 and working rules; shell engine licence is an open question. |
-| 9 | Cutover written for one host | **Kept.** M8 runs on devbox and pc-cachy with peer checks. |
+| 9 | Cutover written for one host | **Kept.** M8 runs on both paired hosts with peer checks. |
 
 Re-review of revision 2, verdict YELLOW (0 blockers):
 
@@ -820,7 +820,7 @@ planner code and the pins unchanged.
 ## Open questions
 
 None. Answered 3 Dec 2026 and moved to "Decisions taken": LGPL approved for
-the shell; `windows` not in use; pc-cachy runs the desktop app (so its
+the shell; `windows` not in use; the desktop host runs the desktop app (so its
 `secrets.key` may be Electron-wrapped and is exported in pre-flight); OpenCode
 missing memory tools is a bug.
 

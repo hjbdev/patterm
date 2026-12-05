@@ -329,10 +329,6 @@ impl OpenCode {
             | Command::RealtimeStop
             | Command::RealtimeAppendAudio(_)
             | Command::RealtimeAppendText { .. } => Err("Voice is only supported on Codex".into()),
-            Command::Tracked => {
-                let tracked: Vec<TrackedPrompt> = session.tracked().iter().map(to_wire).collect();
-                serde_json::to_value(tracked).map_err(|error| error.to_string())
-            }
         }
     }
 }

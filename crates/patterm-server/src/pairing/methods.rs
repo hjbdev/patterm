@@ -1,6 +1,6 @@
 //! What a paired host may ask of this one. Default-deny: a method not in
 //! this table gets 403. Under each owner UI method, `relay::allowlist`
-//! decides again, route by route, operation by operation and tool by tool.
+//! decides again, route by route and operation by operation.
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
@@ -31,7 +31,6 @@ pub async fn dispatch(
         // Owner UI plane (Part B).
         "client.api" => crate::relay::serve::api(peers, caller, params).await,
         "client.socket" => crate::relay::serve::socket(peers, caller, params).await,
-        "client.tool" => crate::relay::serve::tool(peers, caller, params).await,
         "client.upload" => crate::relay::serve::upload(params).await,
         "client.conversation" => crate::relay::serve::conversation(peers, caller, params).await,
         "workbench.read" => crate::relay::workbench::serve_read(params).await,

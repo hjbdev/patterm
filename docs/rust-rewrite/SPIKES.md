@@ -15,7 +15,7 @@ M0.4's size estimates, which stay in its FINDINGS.
 | M0.3 MCP client | **PARTIAL** (adopt) | rmcp 3.12.1 passes every wire flow on local mocks; Patterm keeps redirect policy, credential adapter and one refresh coordinator (~1.4–2.3k lines in M7). |
 | M0.4 Harness hosts | **PASS** | A plain tokio host drove `claude -p` (33/33 checks) and `agy acp` (18/18) live, including permissions, elicitation, steer receipts, subagents, interrupt and resume. |
 | M0.5 Importer | **PASS** (extrapolated) | Full history import projects to 13–18 minutes (plan for a 25-minute window); new `history.db` about 13 GB; cutover needs ~43–50 GB free. Per-table disposition in `spikes/m0-5-importer/DISPOSITION.md`. |
-| M0.6 Shell engine | **PARTIAL** (decision: Harry) | tao + wry on WebKitGTK runs the Vue client headless: WebGL terminal, diffs, H.264 video, clipboard, notifications, links, single instance. No WebRTC (assistant voice breaks) and no WebGPU. Stock CEF has WebRTC but no H.264. Real-desktop checklist for pc-cachy pending. |
+| M0.6 Shell engine | **PARTIAL** (decision: Harry) | tao + wry on WebKitGTK runs the Vue client headless: WebGL terminal, diffs, H.264 video, clipboard, notifications, links, single instance. No WebRTC (assistant voice breaks) and no WebGPU. Stock CEF has WebRTC but no H.264. Real-desktop checklist for the desktop host pending. |
 | M0.7 Codex, proxy and keyring | **PASS** | Rust drove the real Codex app-server (approval, interrupt, resume); identity file kept every token out of argv; proxy credentials keep no TTL; vault key stays a 0600 file. |
 | M0.9 History storage and search | **PASS, compressed SQLite adopted** (Harry, 3 Dec) | Compression plus FTS5 reading the compressed messages: 16.8 → 6.4–6.9 GB with identical results and snippets. Tantivy: 5.8–6.4 GB, 5× faster p95 search, but different ranking and snippets and a sync worker. Dropping raw tool output saves ~0.5 GB more and loses error-message searches. |
 | M0.8 Laravel Rust | **PASS, adopted** (Harry, 3 Dec; own WebSocket on Axum, no Reverb) | Every criterion passed, mostly by routing around the framework. The spike recommends plain Axum + rusqlite: 117 vs 460 crates, 4 vs 28 MB binary, 6× less build CPU, and SQLx adds ~7 µs per statement. |
@@ -62,8 +62,7 @@ M0.4's size estimates, which stay in its FINDINGS.
 - **Throughput** (4 threads, shared box): Rust 2.07, TS 2.85 passages/s overall,
   Rust faster per median batch; noisy. A contingency re-embed would take about
   68–93 hours, so keep it staged behind the old vectors if ever needed.
-- **Before cutover:** re-run parity with the shipping Rust build on devbox and
-  pc-cachy.
+- **Before cutover:** re-run parity with the shipping Rust build on both paired hosts.
 
 ## M0.3 MCP client
 
@@ -242,8 +241,8 @@ bubblewrap overlay of 80 pinned Arch packages (`sysroot/fetch.sh`).
   built in; or no voice in the shell until Rune.
 - **Licence notices:** MPL-2.0 crates (`cssparser`, `selectors` and others) and
   LGPL WebKitGTK, GTK and GStreamer.
-- **Pending:** Harry runs `spikes/m0-6-shell-engine/RUN-ON-PC-CACHY.md` on
-  pc-cachy (real GPU, Wayland and X11, mic, resize, fractional scaling, IME).
+- **Pending:** Harry runs the real-desktop shell checklist on
+  the desktop host (real GPU, Wayland and X11, mic, resize, fractional scaling, IME).
 
 ## M0.9 History storage and search
 

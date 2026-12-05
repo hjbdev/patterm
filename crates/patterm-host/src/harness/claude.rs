@@ -426,7 +426,7 @@ impl Live for Claude {
                 | Command::RealtimeAppendText { .. } => {
                     Err("Voice is only supported on Codex".into())
                 }
-                Command::UpdateQueued { .. } | Command::Tracked => {
+                Command::UpdateQueued { .. } => {
                     Err("Claude Code has no prompt queue".into())
                 }
             }

@@ -621,7 +621,7 @@ impl Live for Codex {
                 Command::RealtimeAppendText { text } => {
                     done(self.driver.get()?.realtime_append_text(&text).await)
                 }
-                Command::UpdateQueued { .. } | Command::Tracked => {
+                Command::UpdateQueued { .. } => {
                     Err("Codex has no prompt queue".into())
                 }
             }

@@ -1,4 +1,0 @@
-engine sqlite 3.54.1 sqlx 0.9.1 tantivy 0.27.0 zstd_sys 1.6.0
-dictionary samples 16236 bytes 114688 seconds 0.978
-zip seconds 22.732 main_B 184885248 peak_wal_B 5199472
-lossless_check matched all four payload columns, NULL versus empty and stable rowids

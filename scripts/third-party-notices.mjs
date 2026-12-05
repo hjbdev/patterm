@@ -341,15 +341,40 @@ function resolve(pkg, ecosystem) {
   return { ...pkg, ecosystem, license, texts, note: pkg.note ?? notes[pkg.name] };
 }
 
+function licenceTitle(text) {
+  const line = text.split('\n').map((entry) => entry.trim()).find(Boolean) ?? 'Licence text';
+  return line.length > 72 ? `${line.slice(0, 69)}...` : line;
+}
+
 function render(packages) {
-  // Packages with identical licence text share one copy of it.
+  // Group packages with identical licence + texts, and deduplicate individual
+  // licence texts shared across multiple groups (such as Apache-2.0).
+  const textKey = (text) => createHash('sha256').update(text.replace(/\s+/g, ' ')).digest('hex');
   const groups = new Map();
   for (const pkg of packages) {
-    const key = createHash('sha256').update(pkg.license).update('\0').update(pkg.texts.join('\n\n').replace(/\s+/g, ' ')).digest('hex');
-    if (!groups.has(key)) groups.set(key, { license: pkg.license, texts: pkg.texts, packages: [] });
+    const keys = pkg.texts.map(textKey);
+    const key = createHash('sha256').update(pkg.license).update('\0').update(keys.join('\0')).digest('hex');
+    if (!groups.has(key)) groups.set(key, { license: pkg.license, texts: pkg.texts, keys, packages: [] });
     groups.get(key).packages.push(pkg);
   }
   const ordered = [...groups.values()].sort((a, b) => compareText(a.license, b.license) || compareText(a.packages[0].name, b.packages[0].name));
+  const groupCount = new Map();
+  for (const group of ordered) {
+    for (const key of new Set(group.keys)) groupCount.set(key, (groupCount.get(key) ?? 0) + 1);
+  }
+  const shared = new Map();
+  const sharedList = [];
+  for (const group of ordered) {
+    group.keys.forEach((key, index) => {
+      if (groupCount.get(key) > 1 && !shared.has(key)) {
+        const id = sharedList.length + 1;
+        const text = group.texts[index];
+        const entry = { id, title: licenceTitle(text), text };
+        shared.set(key, entry);
+        sharedList.push(entry);
+      }
+    });
+  }
   const lines = [
     '# Third-party notices',
     '',
@@ -361,8 +386,18 @@ function render(packages) {
   for (const group of ordered) {
     lines.push(`## ${group.license}`, '');
     for (const pkg of group.packages) lines.push(`- ${[pkg.name, pkg.version].filter(Boolean).join(' ')} (${pkg.ecosystem})${pkg.note ? `. ${pkg.note}` : ''}`);
-    for (const text of group.texts) lines.push('', '```text', text, '```');
+    group.texts.forEach((text, index) => {
+      const ref = shared.get(group.keys[index]);
+      if (ref) lines.push('', `- Shared licence text ${ref.id} (${ref.title}) — see below.`);
+      else lines.push('', '```text', text, '```');
+    });
     lines.push('');
+  }
+  if (sharedList.length) {
+    lines.push('## Shared licence texts', '');
+    for (const entry of sharedList) {
+      lines.push(`### Shared licence text ${entry.id}: ${entry.title}`, '', '```text', entry.text, '```', '');
+    }
   }
   return lines.join('\n');
 }

@@ -15,6 +15,7 @@ quit: boolean, state: UpdateState, };
 
 /**
  * Installs the version the owner confirmed, which must still be the latest.
+ * The browser route checks the confirmation before it becomes this.
  */
 export type UpdateApply = { confirmed: true, version: string, sha256: string, };
 

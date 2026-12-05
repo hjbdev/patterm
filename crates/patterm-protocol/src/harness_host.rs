@@ -322,8 +322,7 @@ pub struct OpenCodeLaunch {
     /// The user's MCP servers as OpenCode configs, by name. Their
     /// credentials stay behind Patterm's shims.
     pub mcp_servers: Vec<(String, Value)>,
-    /// Accepted prompts the transcript hadn't shown when last saved; see
-    /// [`Command::Tracked`].
+    /// Accepted prompts the transcript hadn't shown when last saved.
     #[serde(default)]
     pub tracked: Vec<TrackedPrompt>,
 }
@@ -488,9 +487,6 @@ pub enum Command {
     },
     /// Returns a [`PromptOutcome`], as `Command` and setting a goal do.
     Compact,
-    /// OpenCode: the prompts it's tracking now, as [`TrackedPrompt`]s, to
-    /// save for the next launch.
-    Tracked,
     /// A native slash command.
     Command {
         name: String,

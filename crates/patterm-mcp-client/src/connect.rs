@@ -1,6 +1,7 @@
 //! Connections to one server through rmcp: Streamable HTTP with Patterm's
 //! headers, or a stdio child.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::process::Stdio;
@@ -11,7 +12,6 @@ use futures_util::stream::BoxStream;
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::model::ClientJsonRpcMessage;
 use rmcp::service::{RoleClient, RunningService};
-use rmcp::transport::auth::AuthError;
 use rmcp::transport::streamable_http_client::{
     SseError, StreamableHttpClient, StreamableHttpClientTransportConfig, StreamableHttpError,
     StreamableHttpPostResponse, StreamableHttpResponseLimits,
@@ -90,7 +90,7 @@ impl AuthorisedHttp {
         self.tokens
             .headers(&self.server, rejected)
             .await
-            .map_err(|error| HttpError::Auth(AuthError::InternalError(error.to_string())))
+            .map_err(|error| HttpError::UnexpectedServerResponse(Cow::Owned(error.to_string())))
     }
 
     async fn authorised<T, F, Fut>(&self, send: F) -> Result<T, HttpError>

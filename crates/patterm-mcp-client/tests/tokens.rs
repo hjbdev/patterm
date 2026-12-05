@@ -67,7 +67,6 @@ async fn a_ts_row_is_used_as_written() {
         serde_json::to_string(&before.tokens).unwrap()
     );
     assert_eq!(after.expires_at(), before.expires_at());
-    assert!(before.to_rmcp().is_some());
 }
 
 #[tokio::test(flavor = "multi_thread")]

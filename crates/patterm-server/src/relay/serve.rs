@@ -6,7 +6,6 @@
 //!   host's socket client for its link generation, through the same control
 //!   gate as a browser's request. That client hears its terminals' frames
 //!   and events, which go back over the link.
-//! - `client.tool` maps a TypeScript tool name to what replaced it.
 //! - `client.upload` saves a file for one of this host's agents.
 //!
 //! Nothing here routes onward: a request that names another host's record,
@@ -20,7 +19,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tower::ServiceExt as _;
 
-use super::allowlist::{self, Replacement};
+use super::allowlist;
 use super::{NOT_AVAILABLE, NOT_RELAYED, ONWARD, ids};
 use crate::pairing::{PeerCaller, Peers};
 use crate::socket::{ClientId, Inbox, Sockets};
@@ -55,14 +54,6 @@ struct SocketRequest {
     op: String,
     #[serde(default)]
     args: Value,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ToolRequest {
-    tool: String,
-    #[serde(default)]
-    arguments: Option<Map<String, Value>>,
 }
 
 #[derive(Deserialize)]
@@ -394,67 +385,6 @@ fn encode_frame(damage: &Bytes) -> Option<Bytes> {
     Some(Bytes::from(frame))
 }
 
-/// `client.tool {tool, arguments}`: a TypeScript tool name, run as what
-/// replaced it on the Rust server.
-pub async fn tool(peers: &Peers, caller: &PeerCaller, params: Value) -> laravel::Result<Value> {
-    let request: ToolRequest = parse(params)?;
-    let Some(entry) = allowlist::tool(&request.tool) else {
-        return Err(forbidden("This tool is not available to another host."));
-    };
-    let mut arguments = request.arguments.unwrap_or_default();
-    if ids::routes_onward(&Value::Object(arguments.clone())) {
-        return Err(bad_request(ONWARD));
-    }
-    match entry.replacement {
-        Replacement::NotYet(_) => Err(laravel::abort_with(
-            StatusCode::SERVICE_UNAVAILABLE,
-            NOT_AVAILABLE,
-        )),
-        Replacement::Socket(op) => run_socket(peers, caller, op, Value::Object(arguments)).await,
-        Replacement::Route(method, pattern) => {
-            let tool = request.tool.clone();
-            let path = allowlist::fill(pattern, |name| {
-                let key = match name {
-                    "tool" => return Some(tool.clone()),
-                    "process" => "process_id",
-                    "project" => "project_id",
-                    "worktree" => "worktree_id",
-                    "bot" => "bot_id",
-                    "sha256" => "sha256",
-                    "server" | "label" => "id",
-                    "routine" => "routine_id",
-                    "run" => "run_id",
-                    "task" => "task_id",
-                    other => other,
-                };
-                match arguments.remove(key)? {
-                    Value::String(text) => Some(text),
-                    other => Some(other.to_string()),
-                }
-            })
-            .ok_or_else(|| {
-                laravel::abort_with(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("invalid arguments for {}", request.tool),
-                )
-            })?;
-            if matches!(method, "GET" | "DELETE") {
-                run_route(peers, caller, method, &path, &arguments, None).await
-            } else {
-                run_route(
-                    peers,
-                    caller,
-                    method,
-                    &path,
-                    &Map::new(),
-                    Some(Value::Object(arguments)),
-                )
-                .await
-            }
-        }
-    }
-}
-
 /// `client.upload {name, data}`: saves a file a paired host's browser
 /// attached for one of this host's agents, and returns its path here.
 pub async fn upload(params: Value) -> laravel::Result<Value> {
@@ -515,11 +445,6 @@ pub async fn bots() -> laravel::Result<Value> {
         })
         .collect();
     Ok(Value::Array(bots))
-}
-
-/// A seam waiting for M4 part 2.
-pub fn not_available() -> laravel::Error {
-    laravel::abort_with(StatusCode::SERVICE_UNAVAILABLE, NOT_AVAILABLE)
 }
 
 pub fn percent_decode(segment: &str) -> String {

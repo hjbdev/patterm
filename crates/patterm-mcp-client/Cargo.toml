@@ -20,7 +20,7 @@ futures-util = { workspace = true }
 percent-encoding = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
-rmcp = { version = "=3.12.1", default-features = false, features = ["client", "auth", "reqwest-tls-no-provider", "transport-streamable-http-client-reqwest", "transport-child-process", "elicitation"] }
+rmcp = { version = "=3.12.1", default-features = false, features = ["client", "reqwest-tls-no-provider", "transport-streamable-http-client-reqwest", "transport-child-process"] }
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
 # ring, the provider Laravel installs; see `ensure_crypto`.
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }

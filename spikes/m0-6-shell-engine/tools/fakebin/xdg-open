@@ -1,2 +1,0 @@
-#!/bin/sh
-echo "xdg-open $*" >> /tmp/m06-xdg-open.log

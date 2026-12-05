@@ -2,7 +2,7 @@
 
 How paired hosts talk once they run the Rust server. TS speaks v2. Hosts
 upgrade together (PLAN), so v3 talks only to v3, refuses v2 before changing
-anything, and keeps every pairing, so devbox and pc-cachy reconnect after M8
+anything, and keeps every pairing, so paired hosts reconnect after M8
 without pairing again.
 
 The work comes in two parts on one branch, each reviewed separately:
@@ -415,16 +415,16 @@ subscription:
 
 None of these is stubbed in Part A.
 
-Examples, from pc-cachy's browser to devbox:
+Examples, from the desktop host's browser to devbox:
 
 1. **HTTP read:**
    - The browser calls `GET /api/workbench/record?process_id=devbox:process_7`.
-   - pc-cachy sends `client.api {method: "GET", path:
+   - The desktop host sends `client.api {method: "GET", path:
      "/api/workbench/record", query: {process_id: "process_7"}}`.
-   - devbox returns `result`, and pc-cachy re-qualifies its IDs.
+   - devbox returns `result`, and the desktop host re-qualifies its IDs.
 2. **HTTP refusal:**
    - The browser posts a 12 MiB file for `devbox:process_7`.
-   - pc-cachy answers 413 itself and sends nothing.
+   - The desktop host answers 413 itself and sends nothing.
 3. **Socket operation without control:**
    - The browser sends `patterm:terminal:input` for `devbox:process_12`.
    - devbox answers `{status: 403, message: "Take control of this
@@ -452,7 +452,7 @@ live `app.db`, read-only, schema only:
   peers stored), the owner login, `server-access.json`, `runtime_timers` and
   `timeline_events`.
 - **The M8 check:**
-  - devbox and pc-cachy show each other `connected` with no pairing step.
+  - Paired hosts show each other `connected` with no pairing step.
   - The drain log lists every row it settled.
   - A remote report watch made before cutover behaves as it would after a
     TS reboot.
