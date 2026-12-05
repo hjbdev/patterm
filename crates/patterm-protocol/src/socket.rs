@@ -68,6 +68,23 @@ pub enum ServerEvent {
     NotificationsChanged(Box<crate::notifications::NotificationChange>),
     /// A bot's session, voice call or Focus mode changed.
     AssistantEvent(crate::bots::BotEvent),
+    /// PCM output from a shell voice call, sent to its controlling client.
+    VoiceAudio(VoiceAudio),
+}
+
+/// One PCM chunk returned to the shell's voice call.
+#[derive(Clone, Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "socket.ts")]
+pub struct VoiceAudio {
+    pub call_id: String,
+    /// Base64 PCM16.
+    pub data: String,
+    pub sample_rate: u32,
+    pub num_channels: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub samples_per_channel: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]

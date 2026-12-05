@@ -13,11 +13,13 @@ use patterm_protocol::bots::{
 };
 use patterm_protocol::conversation::{Message, MessageKind, Role};
 use patterm_protocol::harness_host::{
-    Command, RealtimeInitialItem, RealtimeStart, RealtimeVoiceOptions,
+    Command, RealtimeAudioChunk, RealtimeInitialItem, RealtimeStart, RealtimeTransport,
+    RealtimeVoiceOptions,
 };
 use regex::Regex;
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
+use tokio::sync::mpsc;
 
 use super::{Bots, CurrentSession, current, emit, settings};
 use crate::memory::{self, MemoryCaller};
@@ -28,6 +30,12 @@ const VOICE_BRIEF_AGENT_CHARS: usize = 160;
 const VOICE_BRIEF_AGENTS: usize = 12;
 const VOICE_BRIEF_CHARS: usize = 6_000;
 const VOICE_MEMORY_BYTES: usize = 2_400;
+/// Shell PCM chunks waiting for the host while the previous one is sent.
+const AUDIO_QUEUE: usize = 8;
+/// One base64 PCM16 chunk, and its samples, stay small enough that a slow
+/// client can neither balloon memory nor build a long audio delay.
+const AUDIO_CHUNK_CHARS: usize = 16 * 1024;
+const AUDIO_SAMPLES: u32 = 8 * 1024;
 
 static BACKGROUND_MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"^\[(?:Patterm |System notification|system\]|message from |report from |agent message from |Attention requested by |Attention needed by |Failure reported by |Notification from process_\d+ \(|Routine "[^"\n]*" reported\. |delivery failed: your message to )"#)
@@ -37,7 +45,7 @@ static BACKGROUND_MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
 /// One live call, one still connecting, and one stopping.
 #[derive(Default)]
 pub struct Voice {
-    state: Mutex<State>,
+    state: std::sync::Arc<Mutex<State>>,
 }
 
 #[derive(Default)]
@@ -53,12 +61,45 @@ struct Call {
     process_id: String,
     session_id: String,
     call_id: String,
+    audio: mpsc::Sender<RealtimeAudioChunk>,
 }
 
 struct Starting {
     process_id: String,
     call_id: String,
     cancelled: bool,
+}
+
+/// Settles a start reservation when its HTTP/MCP caller goes away, and asks
+/// the native thread to stop the call it may have answered.
+struct StartingGuard {
+    state: std::sync::Arc<Mutex<State>>,
+    call_id: String,
+    session_id: String,
+    harnesses: laravel::container::Inject<crate::harness::Harnesses>,
+}
+
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let matching = state
+            .starting
+            .as_ref()
+            .is_some_and(|starting| starting.call_id == self.call_id);
+        if !matching {
+            return;
+        }
+        state.starting = None;
+        drop(state);
+        let harnesses = self.harnesses.clone();
+        let session_id = self.session_id.clone();
+        tokio::spawn(async move {
+            let _ = harnesses.command(&session_id, Command::RealtimeStop).await;
+        });
+    }
 }
 
 impl std::fmt::Debug for Voice {
@@ -105,9 +146,10 @@ impl Bots {
     pub async fn start_voice(
         &self,
         bot_id: &str,
-        sdp: String,
+        transport: RealtimeTransport,
         call_id: String,
     ) -> laravel::Result<Value> {
+        self.voice_ready().await;
         let bot = settings::bot(bot_id)
             .await?
             .ok_or_else(|| refused("That bot does not exist"))?;
@@ -132,6 +174,7 @@ impl Bots {
                 bot.name
             )));
         }
+        let harnesses = laravel::resolve::<crate::harness::Harnesses>().await?;
         {
             let state = self
                 .voice
@@ -156,6 +199,12 @@ impl Bots {
                 cancelled: false,
             });
         }
+        let _guard = StartingGuard {
+            state: self.voice.state.clone(),
+            call_id: call_id.clone(),
+            session_id: session.session_id.clone(),
+            harnesses: harnesses.clone(),
+        };
 
         let result = async {
             let brief = self.voice_brief(&bot, &session).await;
@@ -167,12 +216,11 @@ impl Bots {
                 })
                 .into_iter()
                 .collect();
-            let harnesses = laravel::resolve::<crate::harness::Harnesses>().await?;
             let answer = harnesses
                 .command(
                     &session.session_id,
                     Command::RealtimeStart(RealtimeStart {
-                        sdp,
+                        transport,
                         voice: bot.voice.voice.map(|voice| voice.as_str().to_owned()),
                         options: Some(options),
                         initial_items,
@@ -180,16 +228,13 @@ impl Bots {
                 )
                 .await
                 .map_err(|error| laravel::abort_with(StatusCode::BAD_GATEWAY, error.to_string()))?;
-            let sdp = answer["sdp"]
-                .as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| refused(format!("{} did not answer the voice call", bot.name)))?;
-            Ok::<_, laravel::Error>(sdp)
+            Ok::<_, laravel::Error>(answer["sdp"].as_str().map(str::to_owned))
         }
         .await;
 
         match result {
             Ok(sdp) => {
+                let (audio, chunks) = mpsc::channel(AUDIO_QUEUE);
                 let accepted =
                     {
                         let mut state = self
@@ -206,6 +251,7 @@ impl Bots {
                                 process_id: session.process_id.clone(),
                                 session_id: session.session_id.clone(),
                                 call_id: call_id.clone(),
+                                audio,
                             });
                             true
                         } else {
@@ -217,6 +263,7 @@ impl Bots {
                     self.command_realtime_stop(&session.session_id).await;
                     return Err(refused("The voice call was cancelled"));
                 }
+                laravel::task::spawn(audio_pump(session.session_id.clone(), chunks));
                 emit(bot_id).await;
                 Ok(json!({ "sdp": sdp, "call_id": call_id }))
             }
@@ -314,6 +361,45 @@ impl Bots {
                 self.stop_voice_process(&process_id).await;
             }
         }
+    }
+
+    /// One PCM chunk from the controlling browser. It is queued, never
+    /// stored, and the bounded queue rejects a client that falls behind.
+    pub async fn append_voice_audio(
+        &self,
+        caller: &crate::socket::Caller,
+        call_id: &str,
+        chunk: RealtimeAudioChunk,
+    ) -> laravel::Result<()> {
+        if chunk.data.is_empty()
+            || chunk.data.len() > AUDIO_CHUNK_CHARS
+            || !(8_000..=48_000).contains(&chunk.sample_rate)
+            || !(1..=2).contains(&chunk.num_channels)
+            || chunk
+                .samples_per_channel
+                .is_some_and(|samples| samples > AUDIO_SAMPLES)
+        {
+            return Err(refused("Voice audio chunk is invalid"));
+        }
+        let sender = {
+            let state = self
+                .voice
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let Some(call) = state.active.as_ref().filter(|call| call.call_id == call_id) else {
+                return Err(refused("That voice call is not active"));
+            };
+            if !caller.sockets.controls(caller.client, &call.process_id) {
+                return Err(refused(
+                    "Voice audio belongs to the client controlling the call",
+                ));
+            }
+            call.audio.clone()
+        };
+        sender
+            .try_send(chunk)
+            .map_err(|_| refused("Voice audio is behind; reconnect the call"))
     }
 
     /// Ends the call on a process before its session stops or restarts.
@@ -455,6 +541,41 @@ impl Bots {
         let Some(bot_id) = bot_id else {
             return Ok(());
         };
+        if method == "thread/realtime/outputAudio/delta" {
+            let audio = params
+                .get("audio")
+                .cloned()
+                .and_then(|audio| serde_json::from_value::<RealtimeAudioChunk>(audio).ok());
+            let target = {
+                let state = self
+                    .voice
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state
+                    .active
+                    .as_ref()
+                    .filter(|call| call.session_id == session_id)
+                    .map(|call| (call.call_id.clone(), call.process_id.clone()))
+            };
+            if let (Some(audio), Some((call_id, process_id))) = (audio, target)
+                && let Ok(sockets) = laravel::resolve::<crate::socket::Sockets>().await
+            {
+                sockets.send_to_controller(
+                    &process_id,
+                    &patterm_protocol::socket::ServerEvent::VoiceAudio(
+                        patterm_protocol::socket::VoiceAudio {
+                            call_id,
+                            data: audio.data,
+                            sample_rate: audio.sample_rate,
+                            num_channels: audio.num_channels,
+                            samples_per_channel: audio.samples_per_channel,
+                        },
+                    ),
+                );
+            }
+            return Ok(());
+        }
         if method == "thread/realtime/closed" {
             let changed = {
                 let mut state = self
@@ -485,6 +606,20 @@ impl Bots {
                 },
             ));
         Ok(())
+    }
+}
+
+async fn audio_pump(session_id: String, mut chunks: mpsc::Receiver<RealtimeAudioChunk>) {
+    let Ok(harnesses) = laravel::resolve::<crate::harness::Harnesses>().await else {
+        return;
+    };
+    while let Some(chunk) = chunks.recv().await {
+        if let Err(error) = harnesses
+            .command(&session_id, Command::RealtimeAppendAudio(chunk))
+            .await
+        {
+            tracing::debug!(%error, "a voice audio chunk was not sent");
+        }
     }
 }
 

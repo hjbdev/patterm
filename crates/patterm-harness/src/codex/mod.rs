@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime};
 
-use patterm_protocol::harness_host::RealtimeStart;
+use patterm_protocol::harness_host::{RealtimeAudioChunk, RealtimeStart, RealtimeTransport};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -476,6 +476,22 @@ struct RealtimeWait {
     sender: oneshot::Sender<Result<Value, String>>,
 }
 
+/// Clears the one SDP waiter on every exit path, including a dropped start
+/// future, so a timeout or cancellation cannot wedge the next call.
+struct RealtimeGuard {
+    state: Arc<Mutex<State>>,
+    thread_id: String,
+    armed: bool,
+}
+
+impl Drop for RealtimeGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            clear_realtime_wait(&self.state, &self.thread_id);
+        }
+    }
+}
+
 impl CodexDriver {
     pub fn snapshot(&self) -> CodexSnapshot {
         lock(&self.state).snapshot()
@@ -518,6 +534,7 @@ impl CodexDriver {
     /// wins, as in the TypeScript client.
     pub async fn realtime_start(&self, start: RealtimeStart) -> Result<Value, CodexError> {
         let thread_id = self.thread_id();
+        let webrtc = matches!(&start.transport, RealtimeTransport::Webrtc { .. });
         let (sender, receiver) = oneshot::channel();
         {
             let mut state = lock(&self.state);
@@ -526,17 +543,28 @@ impl CodexDriver {
                     "A voice call is already starting".to_owned(),
                 ));
             }
-            state.realtime_wait = Some(RealtimeWait {
-                thread_id: thread_id.clone(),
-                sender,
-            });
+            if webrtc {
+                state.realtime_wait = Some(RealtimeWait {
+                    thread_id: thread_id.clone(),
+                    sender,
+                });
+            }
         }
+        let mut guard = RealtimeGuard {
+            state: Arc::clone(&self.state),
+            thread_id: thread_id.clone(),
+            armed: webrtc,
+        };
+        let transport = match start.transport {
+            RealtimeTransport::Websocket => json!({ "type": "websocket" }),
+            RealtimeTransport::Webrtc { sdp } => json!({ "type": "webrtc", "sdp": sdp }),
+        };
         let mut params = json!({
             "threadId": thread_id.clone(),
             "outputModality": "audio",
             "version": "v3",
             "includeStartupContext": false,
-            "transport": { "type": "webrtc", "sdp": start.sdp },
+            "transport": transport,
         });
         if let Some(voice) = start.voice {
             params["voice"] = json!(voice);
@@ -562,20 +590,29 @@ impl CodexDriver {
                 return Err(failure.into_error());
             }
         };
+        if !webrtc {
+            return Ok(answer);
+        }
         if let Some(sdp) = answer["sdp"].as_str().map(str::to_owned) {
-            clear_realtime_wait(&self.state, &thread_id);
+            guard.armed = false;
             return Ok(json!({ "sdp": sdp }));
         }
-        match tokio::time::timeout(REALTIME_ANSWER, receiver).await {
+        let answer = match tokio::time::timeout(REALTIME_ANSWER, receiver).await {
             Ok(Ok(Ok(answer))) => Ok(answer),
             Ok(Ok(Err(message))) => Err(CodexError::Voice(message)),
             Ok(Err(_)) | Err(_) => Err(CodexError::Voice(
                 "Codex did not answer the voice call".to_owned(),
             )),
+        };
+        if answer.is_ok() {
+            guard.armed = false;
         }
+        answer
     }
 
     pub async fn realtime_stop(&self) -> Result<(), CodexError> {
+        let thread_id = self.thread_id();
+        clear_realtime_wait(&self.state, &thread_id);
         self.thread_call("thread/realtime/stop", json!({}))
             .await
             .map(drop)
@@ -588,6 +625,12 @@ impl CodexDriver {
         )
         .await
         .map(drop)
+    }
+
+    pub async fn realtime_append_audio(&self, chunk: RealtimeAudioChunk) -> Result<(), CodexError> {
+        self.thread_call("thread/realtime/appendAudio", json!({ "audio": chunk }))
+            .await
+            .map(drop)
     }
 }
 

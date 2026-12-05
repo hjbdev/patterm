@@ -397,6 +397,7 @@ impl Live for Agy {
                 Command::Goal { .. } => Err("Antigravity has no native goals".into()),
                 Command::RealtimeStart(_)
                 | Command::RealtimeStop
+                | Command::RealtimeAppendAudio(_)
                 | Command::RealtimeAppendText { .. } => {
                     Err("Voice is only supported on Codex".into())
                 }

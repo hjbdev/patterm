@@ -152,6 +152,13 @@ impl State {
                         let _ = wait.sender.send(Err(realtime_error(&message)));
                     }
                 }
+                "thread/realtime/closed" => {
+                    if let Some(wait) = self.realtime_wait.take() {
+                        let _ = wait
+                            .sender
+                            .send(Err("The voice call closed before it connected".to_owned()));
+                    }
+                }
                 _ => {}
             }
         }

@@ -9,6 +9,7 @@ import type { HarnessPreset } from '../app/Harness/HarnessPresets';
 import { restartBotFromSettings, restartNeed } from '../resources/js/lib/bots';
 import { botsApi } from '../resources/js/api/client';
 import { onBotRealtime, startBotEvents } from '../resources/js/lib/botRelay';
+import { AssistantVoiceSession } from '../resources/js/lib/assistantVoice';
 import { WorkbenchRepository } from '../app/Repositories/WorkbenchRepository';
 import { AgentContextService, BOT_CONTEXT_BYTES } from '../app/Services/AgentContextService';
 import { BotService, botProjectId } from '../app/Services/BotService';
@@ -697,6 +698,70 @@ async function main(): Promise<void> {
       url: '/api/bots/voice/stop?host=workstation',
       body: { call_id: 'call-1' }
     });
+    await botsApi.voiceStart('assistant', '', 'call-2', 'websocket');
+    assert.deepEqual(requests.at(-1), {
+      url: '/api/bots/voice/start',
+      body: { bot_id: 'assistant', transport: 'websocket', call_id: 'call-2' }
+    });
+
+    // A mocked shell has no WebRTC: the same session captures PCM, sends it
+    // over the socket, and plays the PCM event the server returns.
+    const audio: Array<{ call_id: string; data: string; sample_rate: number; num_channels: number; samples_per_channel?: number }> = [];
+    let voiceHandler: ((event: unknown) => void) | null = null;
+    (globalThis as { window?: { patterm?: Record<string, unknown> } }).window!.patterm!.voiceAudio = (args: typeof audio[number]) => {
+      audio.push(args);
+      return Promise.resolve({ ok: true });
+    };
+    (globalThis as { window?: { patterm?: Record<string, unknown> } }).window!.patterm!.onVoiceAudio = (handler: (event: unknown) => void) => {
+      voiceHandler = handler;
+      return () => { voiceHandler = null; };
+    };
+    const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const savedAudioContext = (globalThis as { AudioContext?: unknown }).AudioContext;
+    const tracks = [{ enabled: true, stop() {} }];
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { mediaDevices: { getUserMedia: async () => ({ getAudioTracks: () => tracks, getTracks: () => tracks }) } }
+    });
+    let processor: { onaudioprocess: ((event: { inputBuffer: { getChannelData(): Float32Array } }) => void) | null } | null = null;
+    let buffers = 0;
+    class FakeAudioContext {
+      sampleRate = 48_000;
+      destination = {};
+      currentTime = 0;
+      state = 'running';
+      createMediaStreamSource() { return { context: this, connect() {} }; }
+      createAnalyser() { return { fftSize: 512, connect() {}, getByteTimeDomainData() {} }; }
+      createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; }
+      createScriptProcessor() {
+        processor = { onaudioprocess: null, connect() {}, disconnect() {} } as never;
+        return processor!;
+      }
+      createBuffer(_channels: number, length: number) {
+        buffers += 1;
+        return { duration: length / 16_000, getChannelData: () => new Float32Array(length) };
+      }
+      createBufferSource() { return { buffer: null, connect() {}, start() {} }; }
+      resume() { return Promise.resolve(); }
+      close() { return Promise.resolve(); }
+    }
+    (globalThis as { AudioContext?: unknown }).AudioContext = FakeAudioContext;
+    try {
+      const session = new AssistantVoiceSession({ id: 'assistant', name: 'Assistant' }, () => {});
+      await session.start();
+      processor!.onaudioprocess!({ inputBuffer: { getChannelData: () => new Float32Array([0, 0.5, -0.5]) } });
+      assert.equal(audio.length, 1);
+      assert.equal(audio[0]!.sample_rate, 16_000);
+      assert.equal(audio[0]!.num_channels, 1);
+      voiceHandler!({ callId: audio[0]!.call_id, data: audio[0]!.data, sampleRate: 16_000, numChannels: 1 });
+      assert.equal(buffers, 1);
+      await session.stop();
+      assert.equal(requests.at(-1)?.url, '/api/bots/voice/stop');
+    } finally {
+      if (savedNavigator) Object.defineProperty(globalThis, 'navigator', savedNavigator);
+      if (savedAudioContext === undefined) delete (globalThis as { AudioContext?: unknown }).AudioContext;
+      else (globalThis as { AudioContext?: unknown }).AudioContext = savedAudioContext;
+    }
   } finally {
     globalThis.fetch = realFetch;
     if (realWindow === undefined) delete (globalThis as { window?: unknown }).window;

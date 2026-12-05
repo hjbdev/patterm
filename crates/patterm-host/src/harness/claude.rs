@@ -421,6 +421,7 @@ impl Live for Claude {
                 Command::Command { name, text } => self.slash(&name, text.trim()).await,
                 Command::RealtimeStart(_)
                 | Command::RealtimeStop
+                | Command::RealtimeAppendAudio(_)
                 | Command::RealtimeAppendText { .. } => {
                     Err("Voice is only supported on Codex".into())
                 }

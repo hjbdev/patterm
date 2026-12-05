@@ -615,6 +615,9 @@ impl Live for Codex {
                     .await
                     .map_err(|error| error.to_string()),
                 Command::RealtimeStop => done(self.driver.get()?.realtime_stop().await),
+                Command::RealtimeAppendAudio(chunk) => {
+                    done(self.driver.get()?.realtime_append_audio(chunk).await)
+                }
                 Command::RealtimeAppendText { text } => {
                     done(self.driver.get()?.realtime_append_text(&text).await)
                 }

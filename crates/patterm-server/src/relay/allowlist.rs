@@ -300,6 +300,8 @@ pub const OPERATIONS: &[Operation] = &[
     // allowedTools extras: SECRET_CONTROL_TOOLS.
     operation("patterm:secrets:save", "secret_save"),
     operation("patterm:secrets:remove", "secret_remove"),
+    // Shell voice PCM, from the controlling browser's signed-in socket.
+    operation("patterm:voice:audio", "bot_voice_audio"),
 ];
 
 /// Socket operations that are in the tables but wait for M4 part 2, and

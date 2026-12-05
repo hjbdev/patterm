@@ -62,6 +62,9 @@ fn main() -> ExitCode {
             ("realtime_bridges_offer_answer_and_notifications", || {
                 Box::pin(realtime_bridges_offer_answer_and_notifications())
             }),
+            ("realtime_dropped_start_releases_the_waiter", || {
+                Box::pin(realtime_dropped_start_releases_the_waiter())
+            }),
         ],
     )
 }
@@ -133,14 +136,16 @@ fn prompt(text: &str) -> CodexPrompt {
 
 async fn realtime_bridges_offer_answer_and_notifications() {
     use patterm_protocol::harness_host::{
-        RealtimeInitialItem, RealtimeStart, RealtimeVoiceOptions,
+        RealtimeInitialItem, RealtimeStart, RealtimeTransport, RealtimeVoiceOptions,
     };
 
     let scratch = Scratch::new("codex-realtime");
     let (driver, mut events) = start(&scratch).await;
     let answer = driver
         .realtime_start(RealtimeStart {
-            sdp: "offer-sdp".into(),
+            transport: RealtimeTransport::Webrtc {
+                sdp: "offer-sdp".into(),
+            },
             voice: Some("cove".into()),
             options: Some(RealtimeVoiceOptions {
                 prompt: Some("synthetic prompt".into()),
@@ -163,6 +168,69 @@ async fn realtime_bridges_offer_answer_and_notifications() {
         notification(&event, "thread/realtime/transcript/done").unwrap()["text"],
         "synthetic text"
     );
+    driver.realtime_stop().await.unwrap();
+    let websocket = driver
+        .realtime_start(RealtimeStart {
+            transport: RealtimeTransport::Websocket,
+            voice: None,
+            options: None,
+            initial_items: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(websocket, json!({}));
+    driver
+        .realtime_append_audio(patterm_protocol::harness_host::RealtimeAudioChunk {
+            data: "c3ludGhldGlj".into(),
+            sample_rate: 16_000,
+            num_channels: 1,
+            samples_per_channel: Some(4),
+            item_id: None,
+        })
+        .await
+        .unwrap();
+    let event = next(&mut events, |event| {
+        notification(event, "thread/realtime/outputAudio/delta").is_some()
+    })
+    .await;
+    assert_eq!(
+        notification(&event, "thread/realtime/outputAudio/delta").unwrap()["audio"]["data"],
+        "c3ludGhldGlj"
+    );
+    driver.realtime_stop().await.unwrap();
+    driver.stop().await;
+}
+
+async fn realtime_dropped_start_releases_the_waiter() {
+    use patterm_protocol::harness_host::{RealtimeStart, RealtimeTransport};
+
+    let scratch = Scratch::new("codex-realtime-drop");
+    let (driver, _events) = start(&scratch).await;
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(150),
+        driver.realtime_start(RealtimeStart {
+            transport: RealtimeTransport::Webrtc {
+                sdp: "no-answer".into(),
+            },
+            voice: None,
+            options: None,
+            initial_items: Vec::new(),
+        }),
+    )
+    .await;
+    assert!(dropped.is_err(), "the unanswered start should be dropped");
+    let answer = driver
+        .realtime_start(RealtimeStart {
+            transport: RealtimeTransport::Webrtc {
+                sdp: "retry-sdp".into(),
+            },
+            voice: None,
+            options: None,
+            initial_items: Vec::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer["sdp"], "answer-sdp");
     driver.realtime_stop().await.unwrap();
     driver.stop().await;
 }
@@ -578,17 +646,42 @@ mod fake {
                 reply(json!({ "data": data, "nextCursor": null }));
             }
             "thread/realtime/start" => {
-                assert_eq!(params["transport"]["sdp"], "offer-sdp");
                 assert_eq!(params["outputModality"], "audio");
                 assert_eq!(params["version"], "v3");
-                assert_eq!(params["voice"], "cove");
-                assert_eq!(params["initialItems"][0]["role"], "developer");
-                assert_eq!(params["initialItems"][0]["text"], "synthetic brief");
+                if params["transport"]["type"] == "websocket"
+                    || params["transport"]["sdp"] == "no-answer"
+                {
+                    reply(json!({}));
+                } else if params["transport"]["sdp"] == "retry-sdp" {
+                    reply(json!({}));
+                    notify(
+                        out,
+                        "thread/realtime/sdp",
+                        json!({ "threadId": "thread-1", "sdp": "answer-sdp" }),
+                    );
+                } else {
+                    assert_eq!(params["transport"]["sdp"], "offer-sdp");
+                    assert_eq!(params["voice"], "cove");
+                    assert_eq!(params["initialItems"][0]["role"], "developer");
+                    assert_eq!(params["initialItems"][0]["text"], "synthetic brief");
+                    reply(json!({}));
+                    notify(
+                        out,
+                        "thread/realtime/sdp",
+                        json!({ "threadId": "thread-1", "sdp": "answer-sdp" }),
+                    );
+                }
+            }
+            "thread/realtime/appendAudio" => {
+                let data = params["audio"]["data"].as_str().unwrap_or_default();
                 reply(json!({}));
                 notify(
                     out,
-                    "thread/realtime/sdp",
-                    json!({ "threadId": "thread-1", "sdp": "answer-sdp" }),
+                    "thread/realtime/outputAudio/delta",
+                    json!({ "threadId": "thread-1", "audio": {
+                        "data": data, "sampleRate": 16000, "numChannels": 1,
+                        "samplesPerChannel": 4
+                    }}),
                 );
             }
             "thread/realtime/stop" => reply(json!({})),

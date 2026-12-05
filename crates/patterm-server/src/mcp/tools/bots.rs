@@ -2,7 +2,8 @@
 //! WebRTC peer; these tools only relay the offer and answer.
 
 use crate::bots::Bots;
-use crate::mcp::{Call, Registry};
+use crate::mcp::{Call, Registry, refused};
+use patterm_protocol::harness_host::RealtimeTransport;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
@@ -22,7 +23,16 @@ pub fn register(registry: &mut Registry) {
                 .call_id
                 .filter(|call_id| !call_id.is_empty())
                 .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            bots.start_voice(&args.bot_id, args.sdp, call_id).await
+            let transport = match args.transport.as_deref() {
+                Some("websocket") => RealtimeTransport::Websocket,
+                Some("webrtc") | None => RealtimeTransport::Webrtc {
+                    sdp: args.sdp.ok_or_else(|| refused("bot_voice_start needs an SDP offer"))?,
+                },
+                Some(other) => {
+                    return Err(refused(format!("Unknown voice transport: {other}")));
+                }
+            };
+            bots.start_voice(&args.bot_id, transport, call_id).await
         });
 
     registry
@@ -47,7 +57,9 @@ struct VoiceStart {
     #[schemars(length(min = 1, max = 200))]
     bot_id: String,
     #[schemars(length(min = 1))]
-    sdp: String,
+    sdp: Option<String>,
+    #[schemars(length(min = 1, max = 20))]
+    transport: Option<String>,
     #[schemars(length(min = 1, max = 200))]
     call_id: Option<String>,
 }

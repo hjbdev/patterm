@@ -24,6 +24,7 @@ pub use voice::realtime;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use laravel::db;
@@ -110,6 +111,9 @@ pub struct Bots {
     /// be retried or explicitly stopped.
     held: Mutex<HashMap<String, Vec<String>>>,
     voice: voice::Voice,
+    /// Fresh calls wait until startup's orphan-voice sweep settles.
+    voice_ready: AtomicBool,
+    voice_ready_changed: tokio::sync::Notify,
 }
 
 /// Why bots may or may not launch. Each closer sets and clears only its own
@@ -132,6 +136,8 @@ impl Bots {
             state: Mutex::default(),
             held: Mutex::default(),
             voice: voice::Voice::default(),
+            voice_ready: AtomicBool::new(false),
+            voice_ready_changed: tokio::sync::Notify::new(),
         }
     }
 
@@ -170,17 +176,36 @@ impl Bots {
         self.reconcile();
         // A server restart loses the in-memory call record while a native
         // Codex call can outlive it. Stop voice only; the agent sessions and
-        // their conversations continue untouched.
+        // their conversations continue untouched. Fresh calls wait for this.
+        self.voice_ready.store(false, Ordering::SeqCst);
         laravel::task::spawn(async {
-            let result = async {
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 let bots = laravel::resolve::<Self>().await?;
                 bots.stop_orphan_voice().await
-            }
+            })
             .await;
-            if let Err(error) = result {
-                tracing::debug!(%error, "orphan voice calls could not be stopped");
+            match result {
+                Ok(Err(error)) => {
+                    tracing::debug!(%error, "orphan voice calls could not be stopped")
+                }
+                Err(_) => tracing::debug!("the orphan voice sweep timed out"),
+                Ok(Ok(())) => {}
+            }
+            if let Ok(bots) = laravel::resolve::<Self>().await {
+                bots.voice_ready.store(true, Ordering::SeqCst);
+                bots.voice_ready_changed.notify_waiters();
             }
         });
+    }
+
+    pub(super) async fn voice_ready(&self) {
+        loop {
+            let notified = self.voice_ready_changed.notified();
+            if self.voice_ready.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     async fn stop_orphan_voice(&self) -> laravel::Result<()> {

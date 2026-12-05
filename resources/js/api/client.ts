@@ -277,9 +277,13 @@ export const botsApi = {
   start: (botId: string, input: BotStart) => apiRequest<BotState>('POST', `/api/bots/${id(botId)}/start`, input),
   // A host-qualified bot ID names the paired host in the query, while the
   // body keeps the host's own bot ID.
-  voiceStart: (botId: string, sdp: string, callId: string) => {
+  voiceStart: (botId: string, sdp: string, callId: string, transport?: 'websocket' | 'webrtc') => {
     const [host, local] = qualifiedBot(botId);
-    return apiRequest<{ sdp: string; call_id: string }>('POST', on('/api/bots/voice/start', host), { bot_id: local, sdp, call_id: callId });
+    return apiRequest<{ sdp: string | null; call_id: string }>('POST', on('/api/bots/voice/start', host), {
+      bot_id: local,
+      ...(transport === 'websocket' ? { transport } : { sdp }),
+      call_id: callId
+    });
   },
   voiceStop: (callId: string, host?: Host) => apiRequest<{ ok: true }>('POST', on('/api/bots/voice/stop', host), { call_id: callId })
 };

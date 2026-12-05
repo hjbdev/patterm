@@ -17,7 +17,10 @@ use crate::bots::{Bots, settings};
 #[serde(deny_unknown_fields)]
 struct VoiceStart {
     bot_id: String,
-    sdp: String,
+    #[serde(default)]
+    sdp: Option<String>,
+    #[serde(default)]
+    transport: Option<String>,
     #[serde(default)]
     call_id: Option<String>,
 }
@@ -94,8 +97,25 @@ async fn voice_start(ApiJson(input): ApiJson<VoiceStart>) -> laravel::Result<Jso
         .call_id
         .filter(|call_id| !call_id.is_empty())
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let transport = match input.transport.as_deref() {
+        Some("websocket") => patterm_protocol::harness_host::RealtimeTransport::Websocket,
+        Some("webrtc") | None => patterm_protocol::harness_host::RealtimeTransport::Webrtc {
+            sdp: input.sdp.ok_or_else(|| {
+                laravel::abort_with(
+                    axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                    "Voice start needs an SDP offer",
+                )
+            })?,
+        },
+        Some(other) => {
+            return Err(laravel::abort_with(
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                format!("Unknown voice transport: {other}"),
+            ));
+        }
+    };
     Ok(Json(
-        bots.start_voice(&input.bot_id, input.sdp, call_id).await?,
+        bots.start_voice(&input.bot_id, transport, call_id).await?,
     ))
 }
 
