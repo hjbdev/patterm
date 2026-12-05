@@ -3,6 +3,7 @@
 //! come from transcripts and from live Integrated sessions.
 
 pub mod alerts;
+pub mod antigravity;
 pub mod attribution;
 pub mod plans;
 pub mod prices;
@@ -359,6 +360,11 @@ impl Usage {
         now: i64,
         detail: bool,
     ) -> laravel::Result<UsageSummary> {
+        // The native quota command takes seconds; a page read starts it in the
+        // background and returns the last stored windows.
+        if let Ok(quota) = laravel::resolve::<antigravity::AntigravityQuota>().await {
+            let _ = quota.refresh().await;
+        }
         let Some(history) = history().await else {
             return self.summary(days, now, detail).await;
         };
@@ -833,7 +839,13 @@ pub async fn run() {
             Err(error) => tracing::debug!(%error, "usage is not available"),
         }
     };
-    tokio::join!(prices::run(), alerts::run(), writer, warm);
+    tokio::join!(
+        prices::run(),
+        alerts::run(),
+        antigravity::run(),
+        writer,
+        warm
+    );
 }
 
 async fn collect(reader: &Reader, since: &str, now: i64) -> laravel::Result<Cache> {

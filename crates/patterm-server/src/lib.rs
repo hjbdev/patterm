@@ -193,6 +193,7 @@ pub fn configure(config: ServerConfig, access: ServerAccess) -> ApplicationBuild
             app.instance(history::HistoryService::default());
             app.instance(auto_summaries::AutoSummaries::default());
             app.instance(usage::Usage::default());
+            app.instance(usage::antigravity::AntigravityQuota::default());
             app.instance(telemetry::Telemetry::default());
             // Each milestone's socket operations are added here.
             let mut operations = Operations::default();
