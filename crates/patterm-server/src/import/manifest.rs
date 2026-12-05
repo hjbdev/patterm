@@ -173,6 +173,9 @@ pub enum File {
     Database,
     /// Known and deliberately not copied.
     Skip,
+    /// The TypeScript `{bot_id: token}` file, sealed into the vault's
+    /// `bot_discord_tokens` rows. Never copied.
+    DiscordTokens,
     /// Waits for the named owner. Never copied.
     Seam(&'static str),
 }
@@ -202,12 +205,9 @@ pub const FILES: &[(&str, File)] = &[
     ("archives", File::Copy),
     ("app.db", File::Database),
     ("history.db", File::Database),
-    // Sealed into the vault by the bots' owner; the plaintext file is never
-    // copied.
-    (
-        "discord-tokens.json",
-        File::Seam("bots B: sealed into bot_discord_tokens (patterm/rr-m7-bots-b)"),
-    ),
+    // Sealed into the vault's bot_discord_tokens rows; the plaintext file is
+    // never copied.
+    ("discord-tokens.json", File::DiscordTokens),
     ("app.db-wal", File::Skip),
     ("app.db-shm", File::Skip),
     // With history.db present these travel with it and are skipped. On their

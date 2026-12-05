@@ -538,6 +538,7 @@ async fn serve() -> anyhow::Result<u8> {
             patterm_server::harnesses::start(catalog, move || {
                 routines.ready();
                 bots.ready();
+                patterm_server::bots::discord::Discord::start();
             });
             Ok::<_, laravel::Error>(())
         })
@@ -633,6 +634,10 @@ async fn serve() -> anyhow::Result<u8> {
     let bots = application.resolve::<Bots>().await;
     routines.shut_down();
     bots.shut_down();
+    application
+        .resolve::<patterm_server::bots::discord::Discord>()
+        .await
+        .shut_down();
     let drained = tokio::join!(
         tokio::time::timeout(DRAIN, routines.drain()),
         tokio::time::timeout(DRAIN, bots.drain()),

@@ -10,9 +10,11 @@
 //! assistant keeps the project and folder it had before it was a bot.
 //!
 //! Focus mode, digests and agent messages to bots come with the relay;
-//! Discord and voice after it. Until then a bot's context leaves them out
-//! and its state says Focus isn't allowed and voice isn't available.
+//! Discord comes from `discord`. Until Focus and voice arrive, a bot's
+//! context leaves them out and its state says Focus isn't allowed and voice
+//! isn't available.
 
+pub mod discord;
 mod handoff;
 pub mod inbox;
 pub mod relay;
@@ -878,7 +880,7 @@ async fn base_context(bot: &Bot) -> laravel::Result<String> {
         instructions: &bot.instructions,
         digests: bot.digests,
         focus: false,
-        discord: false,
+        discord: bot.discord.enabled,
     };
     if bot.id == ASSISTANT_BOT_ID {
         // Where Patterm keeps memory current, launch instructions carry none;

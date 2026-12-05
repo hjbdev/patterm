@@ -584,6 +584,9 @@ async fn stage(
         import.report,
     )?;
     import.copy(&plan).await?;
+    import
+        .seal_discord_tokens(&source.join("discord-tokens.json"))
+        .await?;
     let artifacts = application
         .scope(async || crate::search::rebuild_index_in_batches(SEARCH_BATCH).await)
         .await

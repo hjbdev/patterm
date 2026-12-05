@@ -1,0 +1,92 @@
+//! `discord_reply`: a bot answers a Discord mention or DM in the message's
+//! own channel. Only the bot's own recent messages from an allowed user can
+//! be answered, so an update can't land somewhere more public than the
+//! request.
+
+use patterm_protocol::bots::ASSISTANT_BOT_ID;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::bots::{discord, settings};
+use crate::mcp::{Call, Caller, Registry, refused};
+
+pub fn register(registry: &mut Registry) {
+    registry
+        .tool(
+            "discord_reply",
+            "bots",
+            "Bots with Discord: reply to the user's [Discord message …] in 300 characters at most. Later updates on that work reply to the same message.",
+        )
+        .changes(&[])
+        .open_world(true)
+        .usage(&[
+            "The user reads Discord like a pager: say what happened or what you need, not how. Keep the detail in Patterm.",
+            "No threads or multi-message replies: one message per answer or update.",
+        ])
+        .unavailable(unavailable)
+        .handle(reply);
+}
+
+fn unavailable(caller: Option<&Caller>) -> Option<String> {
+    let listed = caller.is_none_or(|caller| {
+        caller.is_bot()
+            || caller.is_assistant()
+            // OpenCode's shared bridge lists without an identity; its calls
+            // resolve the real session and are checked again.
+            || caller.session_id.is_empty() && caller.harness.as_deref() == Some("opencode")
+    });
+    (!listed).then(|| "Only bots with Discord turned on can call discord_reply".to_owned())
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReplyArgs {
+    /// Plain text, 300 characters at most. Longer than 350 is rejected.
+    #[schemars(length(max = 4000))]
+    text: String,
+    /// The ID from the [Discord message &lt;id&gt; …] line this answers, or that started the work an update is about.
+    message_id: String,
+}
+
+async fn reply(call: Call, args: ReplyArgs) -> laravel::Result<Value> {
+    let bot_id = if call.caller.is_assistant() {
+        Some(
+            call.caller
+                .bot_id
+                .clone()
+                .unwrap_or_else(|| ASSISTANT_BOT_ID.to_owned()),
+        )
+    } else if call.caller.is_bot() {
+        call.caller.bot_id.clone()
+    } else {
+        None
+    };
+    let Some(bot_id) = bot_id else {
+        return Err(refused(
+            "discord_reply: only bots with Discord turned on can call this",
+        ));
+    };
+    if !settings::bot(&bot_id)
+        .await?
+        .is_some_and(|bot| bot.discord.enabled)
+    {
+        return Err(refused(
+            "discord_reply: only bots with Discord turned on can call this",
+        ));
+    }
+    let message_id = args.message_id.trim();
+    if !is_snowflake(message_id) {
+        return Err(refused(
+            "discord_reply: use the message ID from the [Discord message …] line",
+        ));
+    }
+    laravel::resolve::<discord::Discord>()
+        .await?
+        .reply(&bot_id, &args.text, message_id)
+        .await
+}
+
+fn is_snowflake(value: &str) -> bool {
+    (15..=22).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_digit())
+}

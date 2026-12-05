@@ -46,6 +46,9 @@ pub async fn quit(
         ));
     }
     processes::mark_all_stopped().await?;
+    laravel::resolve::<crate::bots::discord::Discord>()
+        .await?
+        .shut_down();
     laravel::resolve::<Timers>().await?.cancel_all().await?;
     // Clients that hear this stop reconnecting.
     sockets.broadcast(&ServerEvent::ApplicationStopped);

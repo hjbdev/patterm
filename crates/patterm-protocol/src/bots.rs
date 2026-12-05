@@ -327,6 +327,53 @@ pub struct BotRestart {
     pub fresh: bool,
 }
 
+/// A bot's Discord connection, as Settings › Bots shows it. The token is
+/// never part of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "bots.ts")]
+pub struct DiscordBotStatus {
+    pub bot_id: String,
+    pub enabled: bool,
+    pub token_saved: bool,
+    pub state: DiscordState,
+    /// Why Discord is off, while it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The bot's Discord account, once connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<DiscordUserStatus>,
+    /// Adds the bot to a server, once connected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export_to = "bots.ts")]
+pub enum DiscordState {
+    Off,
+    Connecting,
+    Connected,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export_to = "bots.ts")]
+pub struct DiscordUserStatus {
+    pub id: String,
+    pub username: String,
+}
+
+/// Saves a Discord bot token, or removes it when null.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "bots.ts")]
+pub struct DiscordTokenUpdate {
+    pub token: Option<String>,
+}
+
 /// A change to a bot that clients show live.
 #[derive(Clone, Debug, Serialize, TS)]
 #[serde(tag = "type", rename_all = "lowercase")]

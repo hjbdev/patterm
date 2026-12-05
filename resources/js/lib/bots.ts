@@ -4,7 +4,7 @@ import { isBackgroundMessage } from './assistantFocus';
 import { buildAgentTabFamilies } from './agentTabs';
 import { activityLookup, type RowActivity } from './rowActivity';
 import { topicChanged, topicRead } from './serverQuery';
-import { botsApi } from '../api/client';
+import { botsApi, typedApi } from '../api/client';
 import type { BotSettings as WireBotSettings } from '../api/generated/bots';
 import type { ProjectWorkbench, SessionRecord } from '../types';
 
@@ -107,11 +107,13 @@ export async function saveBots(settings: BotSettings, host?: string | null): Pro
 }
 
 export async function discordStatus(botId: string): Promise<DiscordBotStatus> {
+  if (typedApi()) return await botsApi.discordStatus(botId) as DiscordBotStatus;
   return await window.patterm.call('bot_discord_status', { bot_id: botId }) as DiscordBotStatus;
 }
 
 // Saves a bot's Discord bot token, or removes it with null.
 export async function saveDiscordToken(botId: string, token: string | null): Promise<DiscordBotStatus> {
+  if (typedApi()) return await botsApi.setDiscordToken(botId, token) as DiscordBotStatus;
   return await window.patterm.call('bot_discord_token_set', { bot_id: botId, token }) as DiscordBotStatus;
 }
 

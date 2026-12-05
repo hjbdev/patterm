@@ -76,6 +76,8 @@ zip = { workspace = true }
 
 [dev-dependencies]
 futures-util = { workspace = true }
+# Exercise the installed filter against tungstenite's payload targets.
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tempfile = { workspace = true }
 
 [lints]
