@@ -159,6 +159,30 @@ impl Bots {
         transport: RealtimeTransport,
         call_id: String,
     ) -> laravel::Result<Value> {
+        self.start_voice_within(bot_id, transport, call_id, None)
+            .await
+    }
+
+    /// A shell start from its signed-in socket: the browser's own `Caller`
+    /// client must be the bot's current controller.
+    pub async fn start_voice_for_client(
+        &self,
+        bot_id: &str,
+        transport: RealtimeTransport,
+        call_id: String,
+        client: crate::socket::ClientId,
+    ) -> laravel::Result<Value> {
+        self.start_voice_within(bot_id, transport, call_id, Some(client))
+            .await
+    }
+
+    async fn start_voice_within(
+        &self,
+        bot_id: &str,
+        transport: RealtimeTransport,
+        call_id: String,
+        bound_client: Option<crate::socket::ClientId>,
+    ) -> laravel::Result<Value> {
         self.voice_ready().await;
         let bot = settings::bot(bot_id)
             .await?
@@ -186,11 +210,13 @@ impl Bots {
         }
         let harnesses = laravel::resolve::<crate::harness::Harnesses>().await?;
         let sockets = laravel::resolve::<crate::socket::Sockets>().await?;
-        let Some(client) = sockets.controller(&session.process_id) else {
-            return Err(refused(
-                "Open this bot in the browser making the call before starting voice",
-            ));
+        let client = match bound_client {
+            Some(client) => client,
+            None => sockets.controller(&session.process_id).ok_or_else(|| {
+                refused("Open this bot in the browser making the call before starting voice")
+            })?,
         };
+        require_voice_controller(&sockets, client, &session.process_id)?;
         {
             let state = self
                 .voice
@@ -721,6 +747,20 @@ async fn audio_pump(session_id: String, mut chunks: mpsc::Receiver<RealtimeAudio
     }
 }
 
+fn require_voice_controller(
+    sockets: &crate::socket::Sockets,
+    client: crate::socket::ClientId,
+    process_id: &str,
+) -> laravel::Result<()> {
+    if sockets.controls(client, process_id) {
+        Ok(())
+    } else {
+        Err(refused(
+            "This browser does not control the bot making the call",
+        ))
+    }
+}
+
 fn clear_starting(voice: &Voice, call_id: &str) {
     let mut state = voice
         .state
@@ -1030,6 +1070,16 @@ mod tests {
         assert!(brief.contains("User: plain user text"));
         assert!(!brief.contains("synthetic background"));
         assert!(!brief.contains("realtime_delegation"));
+    }
+
+    #[test]
+    fn voice_audio_start_requires_the_process_controller() {
+        let sockets = crate::socket::Sockets::new(crate::socket::Operations::default());
+        let (controller, _) = sockets.connect_peer();
+        let (other, _) = sockets.connect_peer();
+        sockets.subscribe(controller, "process_voice").unwrap();
+        assert!(require_voice_controller(&sockets, controller, "process_voice").is_ok());
+        assert!(require_voice_controller(&sockets, other, "process_voice").is_err());
     }
 
     #[test]

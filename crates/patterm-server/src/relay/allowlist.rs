@@ -300,7 +300,8 @@ pub const OPERATIONS: &[Operation] = &[
     // allowedTools extras: SECRET_CONTROL_TOOLS.
     operation("patterm:secrets:save", "secret_save"),
     operation("patterm:secrets:remove", "secret_remove"),
-    // Shell voice PCM, from the controlling browser's signed-in socket.
+    // Shell voice, from the controlling browser's signed-in socket.
+    operation("patterm:voice:start", "bot_voice_start"),
     operation("patterm:voice:audio", "bot_voice_audio"),
 ];
 

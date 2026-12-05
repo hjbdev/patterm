@@ -98,12 +98,15 @@ export class AssistantVoiceSession {
     if (this.host) {
       throw new Error('The Patterm shell cannot carry voice for a paired host yet. Use a WebRTC browser for this bot.');
     }
-    if (!window.patterm.voiceAudio || !window.patterm.onVoiceAudio) {
+    if (!window.patterm.socketCall || !window.patterm.voiceAudio || !window.patterm.onVoiceAudio) {
       throw new Error('This Patterm shell does not support voice audio. Update Patterm.');
     }
-    const answer = (typedApi()
-      ? await botsApi.voiceStart(this.bot.id, '', this.callId, 'websocket')
-      : await window.patterm.call('bot_voice_start', { bot_id: this.bot.id, transport: 'websocket', call_id: this.callId })) as { sdp?: unknown };
+    // The signed-in socket carries both the start and the audio, so the
+    // server binds the call to this browser's actual ClientId.
+    const answer = await window.patterm.socketCall('patterm:voice:start', {
+      bot_id: this.bot.id,
+      call_id: this.callId
+    }) as { sdp?: unknown };
     if (this.stopped) return this.hangUp();
     if (!answer || (typeof answer === 'object' && 'sdp' in answer && answer.sdp === undefined)) {
       throw new Error(`${this.bot.name} did not answer the voice call`);

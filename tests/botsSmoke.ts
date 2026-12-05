@@ -669,6 +669,10 @@ async function main(): Promise<void> {
         return () => { emitAssistant = null; };
       },
       onConnectionChanged: () => () => {},
+      socketCall: (channel: string, args: unknown) => {
+        requests.push({ url: `socket:${channel}`, body: args });
+        return Promise.resolve({ sdp: null, call_id: (args as { call_id?: string }).call_id });
+      },
       call: () => { throw new Error('legacy bot voice call used on a Rust page'); }
     }
   };
@@ -697,11 +701,6 @@ async function main(): Promise<void> {
     assert.deepEqual(requests.at(-1), {
       url: '/api/bots/voice/stop?host=workstation',
       body: { call_id: 'call-1' }
-    });
-    await botsApi.voiceStart('assistant', '', 'call-2', 'websocket');
-    assert.deepEqual(requests.at(-1), {
-      url: '/api/bots/voice/start',
-      body: { bot_id: 'assistant', transport: 'websocket', call_id: 'call-2' }
     });
 
     // A mocked shell has no WebRTC: the same session captures PCM, sends it
@@ -749,6 +748,7 @@ async function main(): Promise<void> {
     try {
       const session = new AssistantVoiceSession({ id: 'assistant', name: 'Assistant' }, () => {});
       await session.start();
+      assert.match(requests.find((request) => request.url === 'socket:patterm:voice:start')?.url ?? '', /socket:patterm:voice:start/);
       processor!.onaudioprocess!({ inputBuffer: { getChannelData: () => new Float32Array([0, 0.5, -0.5]) } });
       assert.equal(audio.length, 1);
       assert.equal(audio[0]!.sample_rate, 24_000);
@@ -760,16 +760,15 @@ async function main(): Promise<void> {
       assert.equal(buffers, 1);
       await session.stop();
       assert.equal(requests.at(-1)?.url, '/api/bots/voice/stop');
-      const goodFetch = globalThis.fetch;
-      globalThis.fetch = (async () => new Response(JSON.stringify({ message: 'synthetic startup failed' }), {
-        status: 500,
-        headers: { 'content-type': 'application/json' }
-      })) as typeof fetch;
+      const goodSocket = (globalThis as { window?: { patterm?: Record<string, unknown> } }).window!.patterm!.socketCall;
+      (globalThis as { window?: { patterm?: Record<string, unknown> } }).window!.patterm!.socketCall = async () => {
+        throw new Error('synthetic startup failed');
+      };
       try {
         const failed = new AssistantVoiceSession({ id: 'assistant', name: 'Assistant' }, () => {});
         await assert.rejects(failed.start(), /synthetic startup failed/);
       } finally {
-        globalThis.fetch = goodFetch;
+        (globalThis as { window?: { patterm?: Record<string, unknown> } }).window!.patterm!.socketCall = goodSocket;
       }
     } finally {
       if (savedNavigator) Object.defineProperty(globalThis, 'navigator', savedNavigator);

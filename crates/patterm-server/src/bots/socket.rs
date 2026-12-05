@@ -2,7 +2,7 @@
 //! the bot's session, so only the client controlling it may ask.
 
 use patterm_protocol::bots::{BotRestart, BotState};
-use patterm_protocol::harness_host::RealtimeAudioChunk;
+use patterm_protocol::harness_host::{RealtimeAudioChunk, RealtimeTransport};
 use serde::Deserialize;
 
 use super::Bots;
@@ -18,6 +18,22 @@ pub fn register(operations: &mut Operations) {
                 .await?
                 .restart_process(&request.process_id, request.fresh)
                 .await
+        },
+    );
+    operations.add(
+        "patterm:voice:start",
+        Lane::Ordered,
+        Access::Any,
+        async |caller: Caller, request: VoiceStart| -> laravel::Result<serde_json::Value> {
+            let bots = laravel::resolve::<Bots>().await?;
+            bots.ensure(&request.bot_id, false).await?;
+            bots.start_voice_for_client(
+                &request.bot_id,
+                RealtimeTransport::Websocket,
+                request.call_id,
+                caller.client,
+            )
+            .await
         },
     );
     operations.add(
@@ -42,6 +58,12 @@ pub fn register(operations: &mut Operations) {
             Ok(serde_json::json!({ "ok": true }))
         },
     );
+}
+
+#[derive(Deserialize)]
+struct VoiceStart {
+    bot_id: String,
+    call_id: String,
 }
 
 #[derive(Deserialize)]
