@@ -70,6 +70,8 @@ pub struct Semantic {
     state: Mutex<State>,
     /// Loads the model once for every caller waiting on it.
     loading: tokio::sync::Mutex<()>,
+    /// One rebuild or removal at a time, and never beside an embed step.
+    maintenance: tokio::sync::Mutex<()>,
     wake: Notify,
     stopped: AtomicBool,
 }
@@ -91,6 +93,7 @@ impl Semantic {
                 last_use: Instant::now(),
             }),
             loading: tokio::sync::Mutex::new(()),
+            maintenance: tokio::sync::Mutex::new(()),
             wake: Notify::new(),
             stopped: AtomicBool::new(false),
         })
@@ -149,6 +152,51 @@ impl Semantic {
         self.history.reader().embedding_counts().await.ok()
     }
 
+    /// Drops every passage and vector and queues all history again. The
+    /// worker must be on with a verified model, as TypeScript's rebuild.
+    pub async fn rebuild(&self) -> Result<u64, String> {
+        if !self.enabled().await {
+            return Err("Turn on semantic search to rebuild its index".to_owned());
+        }
+        let _maintenance = self.maintenance.lock().await;
+        if !self.enabled().await {
+            return Err("Turn on semantic search to rebuild its index".to_owned());
+        }
+        let queued = self
+            .history
+            .writer()
+            .rebuild_embeddings()
+            .await
+            .map_err(|error| error.to_string())?;
+        self.set(IndexState::Indexing, None);
+        self.wake();
+        Ok(queued)
+    }
+
+    /// Removes the model and every stored vector. History remains. Turning
+    /// the setting off first stops the loop taking new work; the maintenance
+    /// lock waits for an embed step, and the installer slot waits for and
+    /// cancels a live install before deleting its directory.
+    pub async fn remove(&self) -> Result<(), String> {
+        crate::settings::update(SemanticSearchSettings { enabled: false })
+            .await
+            .map_err(|error| error.to_string())?;
+        let _maintenance = self.maintenance.lock().await;
+        self.installer
+            .remove()
+            .await
+            .map_err(|error| error.to_string())?;
+        self.history
+            .writer()
+            .clear_embeddings()
+            .await
+            .map_err(|error| error.to_string())?;
+        self.unload();
+        self.set(IndexState::Off, None);
+        self.wake();
+        Ok(())
+    }
+
     fn set(&self, index: IndexState, error: Option<String>) {
         let changed = {
             let mut state = self.state();
@@ -168,8 +216,12 @@ impl Semantic {
             return Some(embedder);
         }
         let _loading = self.loading.lock().await;
+        let _maintenance = self.maintenance.lock().await;
         if let Some(embedder) = self.state().embedder.clone() {
             return Some(embedder);
+        }
+        if !self.enabled().await {
+            return None;
         }
         self.set(IndexState::Loading, None);
         let model = self.model.clone();
@@ -236,6 +288,10 @@ impl Semantic {
                 continue;
             }
             if !reconciled {
+                let _maintenance = self.maintenance.lock().await;
+                if !self.enabled().await {
+                    continue;
+                }
                 match self.history.writer().reconcile_embeddings().await {
                     Ok(_) => reconciled = true,
                     Err(error) => {
@@ -260,10 +316,15 @@ impl Semantic {
                 self.sleep(UNLOAD_AFTER).await;
                 continue;
             };
-            let step = self
-                .history
-                .embed_next(&embedder, || !self.is_stopped())
-                .await;
+            let step = {
+                let _maintenance = self.maintenance.lock().await;
+                if !self.enabled().await {
+                    continue;
+                }
+                self.history
+                    .embed_next(&embedder, || !self.is_stopped())
+                    .await
+            };
             drop(embedder);
             match step {
                 Ok(IndexStep::Idle) => {

@@ -55,6 +55,16 @@ const cancelState = (host?: string | null): Promise<SemanticSearchState> =>
     ? semanticApi.cancel()
     : window.patterm.call('settings_semantic_search_cancel_install', {}, host ?? undefined) as Promise<SemanticSearchState>;
 
+const rebuildState = (host?: string | null): Promise<SemanticSearchState> =>
+  !host && typedApi()
+    ? semanticApi.rebuild()
+    : window.patterm.call('settings_semantic_search_rebuild', {}, host ?? undefined) as Promise<SemanticSearchState>;
+
+const removeState = (host?: string | null): Promise<SemanticSearchState> =>
+  !host && typedApi()
+    ? semanticApi.remove()
+    : window.patterm.call('settings_semantic_search_remove', { confirmed: true }, host ?? undefined) as Promise<SemanticSearchState>;
+
 async function load(): Promise<void> {
   const read = ++reads;
   try {
@@ -206,13 +216,8 @@ export const installEmbeddingModel = (host?: string | null): Promise<SemanticSea
 export const cancelEmbeddingModelInstall = (host?: string | null): Promise<SemanticSearchState> =>
   apply(cancelState(host), host);
 
-// Deferred on the Rust path; the panel hides these controls there.
-export const rebuildSemanticIndex = async (host?: string | null): Promise<SemanticSearchState> => {
-  if (!host && typedApi()) throw new Error('Rebuilding the semantic index is not available on this host yet.');
-  return apply(window.patterm.call('settings_semantic_search_rebuild', {}, host ?? undefined) as Promise<SemanticSearchState>, host);
-};
+export const rebuildSemanticIndex = (host?: string | null): Promise<SemanticSearchState> =>
+  apply(rebuildState(host), host);
 
-export const removeEmbeddingModel = async (host?: string | null): Promise<SemanticSearchState> => {
-  if (!host && typedApi()) throw new Error('Removing the embedding model is not available on this host yet.');
-  return apply(window.patterm.call('settings_semantic_search_remove', { confirmed: true }, host ?? undefined) as Promise<SemanticSearchState>, host);
-};
+export const removeEmbeddingModel = (host?: string | null): Promise<SemanticSearchState> =>
+  apply(removeState(host), host);

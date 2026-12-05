@@ -9057,6 +9057,8 @@ async fn semantic_search_routes_admit_the_owner_and_do_not_start_on_boot() {
     for path in [
         "/api/settings/semantic-search/install",
         "/api/settings/semantic-search/cancel",
+        "/api/settings/semantic-search/rebuild",
+        "/api/settings/semantic-search/remove",
     ] {
         app.post(path)
             .header("host", HOST)
@@ -9231,6 +9233,50 @@ async fn semantic_search_routes_admit_the_owner_and_do_not_start_on_boot() {
             "a route left a temporary file: {name}"
         );
     }
+
+    // Rebuild requires search on and a verified model. Removal requires the
+    // explicit confirmation and deletes the model and index, not history.
+    app.put("/api/settings/semantic-search")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .header("cookie", &cookie)
+        .json(json!({ "enabled": true }))
+        .await
+        .assert_ok()
+        .assert_json_path("enabled", true);
+    app.post("/api/settings/semantic-search/rebuild")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .header("cookie", &cookie)
+        .json(json!({}))
+        .await
+        .assert_ok()
+        .assert_json_path("enabled", true);
+    for body in [
+        json!({}),
+        json!({ "confirmed": false }),
+        json!({ "confirmed": true, "extra": 1 }),
+    ] {
+        app.post("/api/settings/semantic-search/remove")
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .header("cookie", &cookie)
+            .json(body)
+            .await
+            .assert_status(422);
+    }
+    app.post("/api/settings/semantic-search/remove")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .header("cookie", &cookie)
+        .json(json!({ "confirmed": true }))
+        .await
+        .assert_ok()
+        .assert_json_path("enabled", false)
+        .assert_json_path("model.install.status", "absent")
+        .assert_json_path("index.state", "off");
+    assert!(!model_dir.exists(), "removal deleted the model directory");
+    assert!(!model.exists());
 }
 
 /// Signs the owner in for the semantic-search route tests.

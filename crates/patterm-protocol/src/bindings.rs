@@ -384,6 +384,7 @@ fn export_bindings() {
             semantic::SemanticIndexCounts,
             semantic::SemanticModelRequest,
             semantic::SemanticSearchUpdate,
+            semantic::SemanticRemoveRequest,
         ]
     );
 

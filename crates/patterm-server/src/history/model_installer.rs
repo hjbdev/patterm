@@ -26,7 +26,7 @@ const READ_CHUNK: usize = 64 * 1024;
 
 #[cfg(test)]
 type InstalledProbe = Arc<dyn Fn() + Send + Sync>;
-type InstallResult = Result<(), InstallError>;
+pub(crate) type InstallResult = Result<(), InstallError>;
 
 /// What the installer is doing. Only `Installed` means the bytes were checked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -70,14 +70,15 @@ impl Manifest {
 }
 
 #[derive(Clone, Debug, thiserror::Error)]
-enum InstallError {
+pub(crate) enum InstallError {
     #[error("the model download was cancelled")]
     Cancelled,
     #[error("the model install stopped before it finished")]
     Aborted,
-    #[cfg(test)]
     #[error("the model installer is closed")]
     Closed,
+    #[error("the model is already being removed")]
+    Removing,
     #[error("the model download failed: {0}")]
     Http(String),
     #[error("the model download failed with HTTP {0}")]
@@ -127,6 +128,9 @@ struct Slot {
     /// Closed once history stops, so a resolved service can never start a
     /// later install.
     closed: bool,
+    /// A removal owns the directory until it finishes, so no install can
+    /// start beside it.
+    removing: bool,
 }
 
 struct Inner {
@@ -244,6 +248,46 @@ impl Installer {
         }
     }
 
+    /// Removes the model directory, cancelling and waiting for any install
+    /// that owns it. The slot refuses a new install until this finishes.
+    pub(crate) async fn remove(&self) -> InstallResult {
+        let operation = {
+            let mut slot = self
+                .inner
+                .operation
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if slot.closed {
+                return Err(InstallError::Closed);
+            }
+            if slot.removing {
+                return Err(InstallError::Removing);
+            }
+            slot.removing = true;
+            slot.operation.clone()
+        };
+        let guard = RemovingGuard {
+            inner: Arc::clone(&self.inner),
+        };
+        if let Some(operation) = operation {
+            operation.cancel.send_replace(true);
+            let mut done = operation.done.subscribe();
+            while done.borrow().is_none() {
+                if done.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+        let result = self.inner.remove_directory().await;
+        self.inner.set(if result.is_ok() || !self.installed() {
+            InstallState::Absent
+        } else {
+            InstallState::Installed
+        });
+        drop(guard);
+        result
+    }
+
     /// Stops the shared install; the worker removes its partial file and
     /// settles the state as `Absent`.
     pub fn cancel(&self) {
@@ -263,7 +307,7 @@ impl Installer {
             .operation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.closed {
+        if slot.closed || slot.removing {
             return None;
         }
         if let Some(operation) = slot.operation.as_ref() {
@@ -527,6 +571,14 @@ impl Inner {
         Ok(())
     }
 
+    async fn remove_directory(&self) -> InstallResult {
+        match tokio::fs::remove_dir_all(&self.directory).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     async fn write_marker(&self, bytes: u64) -> Result<(), InstallError> {
         let content = serde_json::to_vec(&Marker {
             id: self.manifest.id.clone(),
@@ -621,6 +673,21 @@ impl Inner {
         }
         drop(slot);
         operation.done.send_replace(Some(result));
+    }
+}
+
+struct RemovingGuard {
+    inner: Arc<Inner>,
+}
+
+impl Drop for RemovingGuard {
+    fn drop(&mut self) {
+        let mut slot = self
+            .inner
+            .operation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.removing = false;
     }
 }
 
@@ -1004,6 +1071,54 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         panic!("state {:?} never became {expected:?}", installer.state());
+    }
+
+    #[tokio::test]
+    async fn removing_a_marked_sparse_model_clears_its_directory() {
+        let directory = tempfile::tempdir().expect("directory");
+        let body = vec![0u8; 4096];
+        let manifest = manifest("http://127.0.0.1/model.gguf".to_owned(), &body);
+        let model = directory.path().join(&manifest.file_name);
+        let file = std::fs::File::create(&model).expect("model");
+        file.set_len(body.len() as u64).expect("sparse model");
+        std::fs::write(
+            directory.path().join(MARKER),
+            serde_json::to_vec(&Marker {
+                id: manifest.id.clone(),
+                sha256: manifest.sha256.clone(),
+                bytes: manifest.bytes,
+                installed_at: None,
+            })
+            .expect("marker"),
+        )
+        .expect("marker file");
+        let installer = installer(directory.path(), manifest);
+        assert!(installer.installed());
+        assert_eq!(installer.state(), InstallState::Installed);
+
+        installer.remove().await.expect("remove");
+        assert!(!installer.installed());
+        assert_eq!(installer.state(), InstallState::Absent);
+        assert!(!directory.path().exists());
+    }
+
+    #[tokio::test]
+    async fn removing_cancels_a_live_install_and_deletes_its_directory() {
+        let directory = tempfile::tempdir().expect("directory");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (url, task) = stalled_server(hits.clone()).await;
+        let installer = installer(directory.path(), manifest(url, b"pinned-model-bytes"));
+        application()
+            .scope(async || {
+                assert!(installer.start());
+                wait_hits(&hits, 1).await;
+                installer.remove().await.expect("remove");
+            })
+            .await;
+        task.abort();
+        assert!(!installer.installed());
+        assert_eq!(installer.state(), InstallState::Absent);
+        assert!(!directory.path().exists());
     }
 
     #[tokio::test]

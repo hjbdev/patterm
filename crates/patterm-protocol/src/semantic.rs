@@ -100,3 +100,11 @@ pub struct SemanticModelRequest {}
 pub struct SemanticSearchUpdate {
     pub enabled: bool,
 }
+
+/// Removing the model and index requires an explicit confirmation.
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+#[ts(export_to = "semantic.ts")]
+pub struct SemanticRemoveRequest {
+    pub confirmed: bool,
+}

@@ -16,6 +16,11 @@ export type SemanticModelRequest = Record<symbol, never>;
 export type SemanticModelStatus = { label: string, quantization: string, bytes: number, license: string, modelCardUrl: string, dimensions: number, install: SemanticModelInstall, };
 
 /**
+ * Removing the model and index requires an explicit confirmation.
+ */
+export type SemanticRemoveRequest = { confirmed: boolean, };
+
+/**
  * What the owner's settings panel shows for this host.
  */
 export type SemanticSearchStatus = { enabled: boolean, model: SemanticModelStatus, index: SemanticIndexStatus, threads: number, };
