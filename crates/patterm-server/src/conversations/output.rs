@@ -14,7 +14,7 @@ use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use laravel::db;
 use patterm_history::History;
 use patterm_protocol::conversation::{DeliveryStatus, Snapshot};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::text::{self, Row};
@@ -26,6 +26,13 @@ use crate::mcp::refused;
 const MAX_BATCHES: usize = 4;
 const MAX_SCANNED: usize = 1_000;
 const HISTORY_BATCH: i64 = 200;
+/// Archived rows come newest first in pages this size, as TS's archive
+/// reader did.
+const ARCHIVE_PAGE: i64 = 80;
+const ARCHIVE_PREFIX: &str = "archive:";
+/// Read every imported row before this when a hibernated agent has no live
+/// window to bound them.
+const ARCHIVE_END: &str = "9999-12-31T23:59:59.999Z";
 /// Reports have no size limit of their own; readers get the start of one.
 const REPORT_BYTES: usize = 4_000;
 const TITLE_BYTES: usize = 200;
@@ -90,6 +97,7 @@ struct Process {
     harness: Option<String>,
     resume_id: Option<String>,
     session_exited_at: Option<String>,
+    hibernated: i64,
 }
 
 /// Loads each batch once per call; the page and the latest-answer search
@@ -98,6 +106,7 @@ struct Process {
 struct Loader<'a> {
     process_id: &'a str,
     live: Option<&'a Agents>,
+    hibernated: bool,
     history: Option<&'a History>,
     history_view: Option<patterm_history::TailView<'a>>,
     project_id: &'a str,
@@ -114,83 +123,35 @@ impl Loader<'_> {
     async fn load(&mut self, key: Option<&str>) -> laravel::Result<&Batch> {
         let owned = key.map(str::to_owned);
         if !self.batches.contains_key(&owned) {
-            let batch = match (self.live, key) {
-                (Some(agents), None) => {
-                    let mut snapshot = agents.snapshot(self.process_id).await?.snapshot;
-                    // Patterm's approvals are among what it waits on.
-                    agents.with_approvals(self.process_id, &mut snapshot).await;
-                    let batch = Batch {
-                        rows: text::rows(&snapshot.messages),
-                        older: snapshot.history_cursor.clone(),
-                        source: "live",
-                    };
-                    self.snapshot = Some(snapshot);
-                    batch
-                }
-                (Some(agents), Some(cursor)) => {
-                    let page = agents.older(self.process_id, cursor).await?;
-                    Batch {
-                        rows: text::rows(&page.messages),
-                        older: page.cursor,
-                        source: "native",
-                    }
-                }
-                (None, key) => {
-                    let mut batch = Batch {
-                        rows: Vec::new(),
-                        older: None,
-                        source: "history",
-                    };
-                    if let Some(history) = self.history {
-                        let before = match key {
-                            Some(key) => Some(key.parse::<i64>().map_err(|_| refused(EXPIRED))?),
-                            None => None,
+            let batch = if self.hibernated {
+                self.load_archive(key).await?
+            } else {
+                match (self.live, key) {
+                    (Some(agents), None) => {
+                        let mut snapshot = agents.snapshot(self.process_id).await?.snapshot;
+                        // Patterm's approvals are among what it waits on.
+                        agents.with_approvals(self.process_id, &mut snapshot).await;
+                        let batch = Batch {
+                            rows: text::rows(&snapshot.messages),
+                            older: snapshot.history_cursor.clone(),
+                            source: "live",
                         };
-                        if self.history_view.is_none() {
-                            self.history_view = Some(history.reader().tail_view().await?);
-                        }
-                        if let Some(session_id) = self.session_id {
-                            let tail = self
-                                .history_view
-                                .as_mut()
-                                .expect("the history view was opened")
-                                .tail_for_session(
-                                    self.project_id,
-                                    session_id,
-                                    self.provider,
-                                    self.resume_id,
-                                    HISTORY_BATCH,
-                                    before,
-                                )
-                                .await?;
-                            let keep = match (&self.conversation_id, &tail.conversation) {
-                                (Some(pinned), Some(conversation))
-                                    if conversation.id == *pinned =>
-                                {
-                                    Some(conversation)
-                                }
-                                (None, Some(conversation)) => {
-                                    self.conversation_id = Some(conversation.id.clone());
-                                    Some(conversation)
-                                }
-                                (Some(_), _) => return Err(refused(EXPIRED)),
-                                (None, None) => None,
-                            };
-                            if let Some(conversation) = keep {
-                                self.imported_at = Some(conversation.imported_at.clone());
-                                batch.older = tail
-                                    .has_more
-                                    .then(|| {
-                                        tail.messages.first().map(|message| message.seq.to_string())
-                                    })
-                                    .flatten();
-                                batch.rows = text::history_rows(&tail.messages);
+                        self.snapshot = Some(snapshot);
+                        batch
+                    }
+                    (Some(agents), Some(cursor)) => {
+                        if cursor.starts_with(ARCHIVE_PREFIX) {
+                            self.load_archive(Some(cursor)).await?
+                        } else {
+                            let page = agents.older(self.process_id, cursor).await?;
+                            Batch {
+                                rows: text::rows(&page.messages),
+                                older: page.cursor,
+                                source: "native",
                             }
-                        } else if self.conversation_id.is_some() {
-                            return Err(refused(EXPIRED));
                         }
                     }
-                    batch
+                    (None, key) => self.load_history(key).await?,
                 }
             };
             self.batches.insert(owned.clone(), batch);
@@ -198,6 +159,105 @@ impl Loader<'_> {
         self.batches
             .get(&owned)
             .ok_or_else(|| laravel::Error::msg("a conversation batch was not loaded"))
+    }
+
+    /// A hibernated agent has no live host. Its imported conversation is the
+    /// archive TS's `savedConversation` read, scoped to this process's own
+    /// project, provider and native resume ID.
+    async fn load_archive(&self, key: Option<&str>) -> laravel::Result<Batch> {
+        let mut batch = Batch {
+            rows: Vec::new(),
+            older: None,
+            source: "archive",
+        };
+        let (Some(history), Some(provider), Some(resume_id)) =
+            (self.history, self.provider, self.resume_id)
+        else {
+            return Ok(batch);
+        };
+        let (before, end) = match key {
+            None => {
+                let count = history
+                    .reader()
+                    .archive(&patterm_history::ArchiveQuery {
+                        provider: provider.to_owned(),
+                        resume_id: resume_id.to_owned(),
+                        project_id: self.project_id.to_owned(),
+                        before: ARCHIVE_END.to_owned(),
+                        offset: 0,
+                        limit: 0,
+                    })
+                    .await?
+                    .count;
+                (ARCHIVE_END.to_owned(), count)
+            }
+            Some(cursor) => {
+                let position = decode_archive_cursor(cursor)?;
+                (position.before, position.end)
+            }
+        };
+        if end <= 0 {
+            return Ok(batch);
+        }
+        let page =
+            read_archive(history, provider, resume_id, self.project_id, &before, end).await?;
+        batch.rows = text::history_rows(&page.messages);
+        batch.older = page.older;
+        Ok(batch)
+    }
+
+    async fn load_history(&mut self, key: Option<&str>) -> laravel::Result<Batch> {
+        let mut batch = Batch {
+            rows: Vec::new(),
+            older: None,
+            source: "history",
+        };
+        if let Some(history) = self.history {
+            let before = match key {
+                Some(key) => Some(key.parse::<i64>().map_err(|_| refused(EXPIRED))?),
+                None => None,
+            };
+            if self.history_view.is_none() {
+                self.history_view = Some(history.reader().tail_view().await?);
+            }
+            if let Some(session_id) = self.session_id {
+                let tail = self
+                    .history_view
+                    .as_mut()
+                    .expect("the history view was opened")
+                    .tail_for_session(
+                        self.project_id,
+                        session_id,
+                        self.provider,
+                        self.resume_id,
+                        HISTORY_BATCH,
+                        before,
+                    )
+                    .await?;
+                let keep = match (&self.conversation_id, &tail.conversation) {
+                    (Some(pinned), Some(conversation)) if conversation.id == *pinned => {
+                        Some(conversation)
+                    }
+                    (None, Some(conversation)) => {
+                        self.conversation_id = Some(conversation.id.clone());
+                        Some(conversation)
+                    }
+                    (Some(_), _) => return Err(refused(EXPIRED)),
+                    (None, None) => None,
+                };
+                if let Some(conversation) = keep {
+                    self.imported_at = Some(conversation.imported_at.clone());
+                    batch.older = tail
+                        .has_more
+                        .then(|| tail.messages.first().map(|message| message.seq.to_string()))
+                        .flatten();
+                    batch.rows = text::history_rows(&tail.messages);
+                }
+            } else if self.conversation_id.is_some() {
+                return Err(refused(EXPIRED));
+            }
+        }
+        Ok(batch)
     }
 }
 
@@ -207,7 +267,8 @@ pub async fn read(agents: &Agents, input: Read<'_>) -> laravel::Result<Value> {
             "select processes.id, coalesce(sessions.title, processes.name) as name,
                processes.project_id, processes.status, processes.activity, processes.updated_at,
                processes.exited_at, sessions.id as session_id, sessions.harness, sessions.resume_id,
-               sessions.exited_at as session_exited_at
+               sessions.exited_at as session_exited_at,
+               (json_extract(sessions.runtime_state, '$.hibernatedAt') is not null) as hibernated
              from processes left join sessions on sessions.process_id = processes.id
              where processes.id = ?
              order by sessions.started_at desc limit 1",
@@ -217,17 +278,19 @@ pub async fn read(agents: &Agents, input: Read<'_>) -> laravel::Result<Value> {
         .await?
         .ok_or_else(|| refused(format!("unknown process: {}", input.process_id)))?;
     let live = process.session_exited_at.is_none() && process.status == "running";
+    let hibernated = live && (process.hibernated != 0 || agents.is_hibernated(&process.id));
     let kind = if live { "live" } else { "history" };
     let cursor = input.before.map(decode).transpose()?;
     if cursor.as_ref().is_some_and(|cursor| cursor.k != kind) {
         return Err(refused(EXPIRED));
     }
-    if live && agents.session_of(&process.id).is_none() {
+    if live && !hibernated && agents.session_of(&process.id).is_none() {
         return Err(refused("Integrated agent session not found"));
     }
     let mut loader = Loader {
         process_id: &process.id,
         live: live.then_some(agents),
+        hibernated,
         history: input.history,
         history_view: None,
         project_id: &process.project_id,
@@ -431,6 +494,85 @@ pub async fn read(agents: &Agents, input: Read<'_>) -> laravel::Result<Value> {
         result.insert("stale".into(), json!(stale));
     }
     Ok(Value::Object(result))
+}
+
+#[derive(Deserialize)]
+struct ArchiveCursor {
+    before: String,
+    end: i64,
+}
+
+struct ArchivePage {
+    messages: Vec<patterm_history::Message>,
+    older: Option<String>,
+}
+
+fn archive_cursor(before: &str, end: i64) -> String {
+    format!(
+        "{ARCHIVE_PREFIX}{}",
+        json!({ "before": before, "end": end })
+    )
+}
+
+fn decode_archive_cursor(cursor: &str) -> laravel::Result<ArchiveCursor> {
+    let raw = cursor
+        .strip_prefix(ARCHIVE_PREFIX)
+        .ok_or_else(|| refused(INVALID))?;
+    let value: Value = serde_json::from_str(raw).map_err(|_| refused(INVALID))?;
+    let before = value["before"]
+        .as_str()
+        .filter(|before| !before.is_empty())
+        .ok_or_else(|| refused(INVALID))?;
+    let end = value["end"]
+        .as_i64()
+        .filter(|end| *end >= 0)
+        .ok_or_else(|| refused(INVALID))?;
+    Ok(ArchiveCursor {
+        before: before.to_owned(),
+        end,
+    })
+}
+
+/// TS's `readArchivePage`: the last page before `end`, moved on to a user
+/// row when a cut would otherwise start with a reply.
+async fn read_archive(
+    history: &History,
+    provider: &str,
+    resume_id: &str,
+    project_id: &str,
+    before: &str,
+    end: i64,
+) -> laravel::Result<ArchivePage> {
+    let mut offset = (end - ARCHIVE_PAGE).max(0);
+    let mut archive = history
+        .reader()
+        .archive(&patterm_history::ArchiveQuery {
+            provider: provider.to_owned(),
+            resume_id: resume_id.to_owned(),
+            project_id: project_id.to_owned(),
+            before: before.to_owned(),
+            offset,
+            limit: end - offset,
+        })
+        .await?;
+    if offset > 0
+        && archive
+            .messages
+            .first()
+            .is_some_and(|message| message.role != "user")
+        && let Some(index) = archive
+            .messages
+            .iter()
+            .position(|message| message.role == "user")
+        && index > 0
+    {
+        offset += index as i64;
+        archive.messages.drain(..index);
+    }
+    Ok(ArchivePage {
+        older: (offset > 0).then(|| archive_cursor(before, offset)),
+        messages: archive.messages,
+    })
 }
 
 /// The last assistant text since the latest user prompt, searched newest
