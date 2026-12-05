@@ -727,6 +727,9 @@ impl Bots {
         self.adopt_held(bot_id, &launched.session_id, &launched.process_id)
             .await?;
         emit(bot_id).await;
+        if let Ok(relay) = laravel::resolve::<relay::Relay>().await {
+            relay.launched(bot_id);
+        }
         state(bot_id).await
     }
 
@@ -849,8 +852,7 @@ async fn relay_state(bot_id: &str, bot: Option<&Bot>) -> laravel::Result<BotRela
             enabled: focus.enabled,
             since: focus.since,
             pending: inbox::list(bot_id, None, 0, 0).await?.total as i64,
-            // The controls and native digest delivery arrive together.
-            allowed: false,
+            allowed: bot.is_some_and(|bot| bot.focus),
         },
     })
 }

@@ -6,13 +6,13 @@ use laravel::container::Inject;
 use laravel::http::Json;
 use laravel::routing::{Params, Router};
 use patterm_protocol::bots::{
-    BotRelayState, BotStart, BotState, BotStates, BotVoiceName, BotsOverview, DiscordBotStatus,
-    DiscordTokenUpdate, SavedBots,
+    BotFocusUpdate, BotRelayState, BotStart, BotState, BotStates, BotVoiceName, BotsOverview,
+    DiscordBotStatus, DiscordTokenUpdate, SavedBots,
 };
 use serde_json::Value;
 
 use super::ApiJson;
-use crate::bots::{Bots, discord, settings};
+use crate::bots::{Bots, discord, relay, settings};
 
 pub fn routes(route: &mut Router) {
     route.get("/settings/bots", show);
@@ -20,6 +20,7 @@ pub fn routes(route: &mut Router) {
     route.get("/bots/state", states);
     route.get("/bots/{bot}/state", state);
     route.post("/bots/{bot}/start", start);
+    route.put("/bots/{bot}/focus", set_focus);
     route.get("/bots/{bot}/discord", discord_status);
     route.put("/bots/{bot}/discord/token", discord_token);
 }
@@ -41,11 +42,13 @@ async fn show(bots: Inject<Bots>) -> laravel::Result<Json<BotsOverview>> {
 async fn update(
     bots: Inject<Bots>,
     discord: Inject<discord::Discord>,
+    relay: Inject<relay::Relay>,
     ApiJson(input): ApiJson<Value>,
 ) -> laravel::Result<Json<SavedBots>> {
     let saved = settings::update(&input).await?;
     if saved.changed {
         bots.reconcile();
+        relay.settings_changed().await?;
         if let Err(error) = discord.reconcile().await {
             tracing::warn!(%error, "reconciling Discord connections failed");
         }
@@ -75,6 +78,16 @@ async fn start(
     ApiJson(input): ApiJson<BotStart>,
 ) -> laravel::Result<Json<BotState>> {
     Ok(Json(bots.ensure(&bot_id, input.fresh).await?))
+}
+
+async fn set_focus(
+    bots: Inject<Bots>,
+    relay: Inject<relay::Relay>,
+    Params(bot_id): Params<String>,
+    ApiJson(input): ApiJson<BotFocusUpdate>,
+) -> laravel::Result<Json<BotRelayState>> {
+    relay.set_focus_owner(&bot_id, input.enabled).await?;
+    Ok(Json(bots.relay_state(&bot_id).await?))
 }
 
 async fn discord_status(

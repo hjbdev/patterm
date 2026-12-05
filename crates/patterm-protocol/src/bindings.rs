@@ -324,6 +324,7 @@ fn export_bindings() {
             bots::BotStates,
             bots::BotStart,
             bots::BotRestart,
+            bots::BotFocusUpdate,
             bots::BotEvent,
             bots::DiscordBotStatus,
             bots::DiscordState,

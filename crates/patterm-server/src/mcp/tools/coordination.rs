@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::agent_messages::{Typed, type_into};
+use crate::bots::inbox::{self, Input, Kind};
 use crate::database::APP_READ;
 use crate::mcp::callers::bot_purview;
 use crate::mcp::{Call, Caller, Registry, refused};
@@ -194,10 +195,7 @@ async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
         };
         if let Some(bot) = bot {
             if reaches(sender, &bot).await? {
-                if bot != ASSISTANT_BOT_ID {
-                    return Err(refused("send_message: bots are unavailable"));
-                }
-                return to_bot(sender, &args.message).await;
+                return to_bot(sender, &bot, &args.message).await;
             }
             if target == "parent" {
                 return Err(refused(
@@ -215,7 +213,7 @@ async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
         if sender_is_assistant {
             return Err(refused("send_message: the assistant cannot message itself"));
         }
-        return to_bot(sender, &args.message).await;
+        return to_bot(sender, ASSISTANT_BOT_ID, &args.message).await;
     }
 
     let hint = if sender_is_assistant { REPLY_HINT } else { "" };
@@ -263,16 +261,22 @@ async fn send_message(call: Call, args: SendMessage) -> laravel::Result<Value> {
     }
 }
 
-/// Messages to the assistant go through the bot relay. Other bots need the
-/// slot's source scope to survive a held prompt, so they arrive with the
-/// Focus/relay cohort.
-async fn to_bot(sender: &Caller, message: &str) -> laravel::Result<Value> {
+/// Messages to a bot go through the bot relay, which holds first under
+/// Focus and only then takes report timers.
+async fn to_bot(sender: &Caller, bot_id: &str, message: &str) -> laravel::Result<Value> {
     if message.len() > crate::bots::relay::BOT_MESSAGE_MAX_BYTES {
-        return Err(refused(
-            "send_message: messages to the assistant are limited to 8 KB; put details in a scratchpad and link it",
-        ));
+        let who = if bot_id == ASSISTANT_BOT_ID {
+            "the assistant"
+        } else {
+            "a bot"
+        };
+        return Err(refused(format!(
+            "send_message: messages to {who} are limited to 8 KB; put details in a scratchpad and link it"
+        )));
     }
-    let delivered = crate::bots::relay::deliver_agent_message(sender, message).await?;
+    let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
+    let delivered = relay.deliver_agent_message(sender, bot_id, message).await?;
+    let assistant = bot_id == ASSISTANT_BOT_ID;
     match delivered.outcome {
         crate::bots::relay::Outcome::Delivered => Ok(json!({
             "ok": true,
@@ -288,7 +292,11 @@ async fn to_bot(sender: &Caller, message: &str) -> laravel::Result<Value> {
             "ok": false,
             "delivery": "uncertain",
             "event_id": delivered.event_id,
-            "detail": "The assistant may or may not have received this message. Do not resend it unless the assistant asks.",
+            "detail": if assistant {
+                "The assistant may or may not have received this message. Do not resend it unless the assistant asks."
+            } else {
+                "The bot may or may not have received this message. Do not resend it unless the bot asks."
+            },
         })),
     }
 }
@@ -443,6 +451,36 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> laravel::Result<V
         Some(title) => format!("[report from {process_id}: {status}]\n{title}"),
         None => format!("[report from {process_id}: {status}]"),
     };
+    // A parent bot in Focus mode holds the report before any report timer is
+    // taken: a held report is not delivery credit and owns no callbacks.
+    if let Some(bot_id) = bot_of(parent).await?
+        && let Some(scope) = inbox::scope_for_project(Some(&sender.project_id)).await?
+        && inbox::hold_for(
+            &bot_id,
+            Input {
+                kind: Kind::Report,
+                source_process_id: Some(process_id.to_owned()),
+                source_scope: scope,
+                title: format!(
+                    "Report from {process_id}: {status}{}",
+                    title.map(|title| format!(" — {title}")).unwrap_or_default()
+                ),
+                body: args.body.clone(),
+                dedupe_key: Some(format!("report:{event_id}")),
+            },
+        )
+        .await?
+    {
+        if let Ok(relay) = laravel::resolve::<crate::bots::relay::Relay>().await {
+            relay.launched(&bot_id);
+        }
+        return Ok(json!({
+            "ok": true,
+            "event_id": event_id,
+            "delivery": "queued",
+            "detail": "Your parent is in Focus mode. The report is saved and reaches it when focus ends; do not resend it.",
+        }));
+    }
     let timers = laravel::resolve::<Timers>().await?;
     let taken = timers.take_report_callbacks(parent, None).await?;
     let text = std::iter::once(format!("{heading}\n{}", args.body))

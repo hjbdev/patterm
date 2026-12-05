@@ -1,5 +1,5 @@
 import { reactive } from 'vue';
-import { botsApi } from '../api/client';
+import { botsApi, typedApi } from '../api/client';
 
 // What reaches each bot besides the user: its session, voice call and Focus
 // state, kept live by the server's bot events. Mirrors app/Services/BotRelay.
@@ -78,6 +78,8 @@ export function onBotRealtime(botId: string, listener: (event: BotRealtimeEvent)
 
 // Turning focus off delivers everything held as one digest.
 export async function setBotFocus(botId: string, enabled: boolean): Promise<void> {
-  const state = await window.patterm.call('bot_set_focus_mode', { bot_id: botId, enabled });
+  const state = typedApi()
+    ? await botsApi.setFocus(botId, enabled)
+    : await window.patterm.call('bot_set_focus_mode', { bot_id: botId, enabled }) as BotRelayState;
   if (isBotState(state)) applyBotState(state);
 }

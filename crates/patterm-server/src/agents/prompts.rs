@@ -1764,6 +1764,177 @@ mod focus_tests {
         Ok(inbox::claim("assistant").await?.expect("claim").digest_id)
     }
 
+    #[tokio::test]
+    async fn routine_report_holds_for_focus_before_any_native_delivery() {
+        let (app, _data, script) = test_app().await;
+        app.scope(async || {
+            inbox::set_focus("assistant", true).await?;
+            let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
+            let report = crate::routines::launch::Report {
+                run_id: "run_1".to_owned(),
+                routine_name: "Nightly".to_owned(),
+                project_id: None,
+                report: "done".to_owned(),
+            };
+            let outcome = relay
+                .deliver_routine_report("assistant", &report, "process_sender", "[Routine report]")
+                .await?;
+            assert_eq!(outcome, crate::routines::launch::Handoff::Queued);
+            let listed = inbox::list("assistant", None, 100, 0).await?;
+            assert_eq!(listed.total, 1);
+            assert_eq!(
+                listed.items[0].dedupe_key.as_deref(),
+                Some("routine-report:run_1")
+            );
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("routine hold");
+        assert!(
+            script.log.lock().expect("log").is_empty(),
+            "a held report reaches no native host"
+        );
+    }
+
+    #[tokio::test]
+    async fn notification_with_focus_on_is_held_not_prompted() {
+        let (app, _data, script) = test_app().await;
+        app.scope(async || {
+            seed_wake(&app).await?;
+            inbox::set_focus("assistant", true).await?;
+            let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
+            let notification = patterm_protocol::notifications::NotificationRecord {
+                id: "notification_1".to_owned(),
+                project_id: None,
+                process_id: None,
+                session_id: None,
+                source: patterm_protocol::notifications::NotificationSource::Runtime,
+                kind: patterm_protocol::notifications::NotificationKind::Message,
+                urgency: patterm_protocol::notifications::NotificationUrgency::Normal,
+                delivery: patterm_protocol::notifications::NotificationDelivery::InApp,
+                held: false,
+                audience: patterm_protocol::notifications::NotificationAudience::User,
+                routed_to_process_id: None,
+                title: "Hello".to_owned(),
+                body: "A message".to_owned(),
+                occurrences: 1,
+                created_at: String::new(),
+                updated_at: String::new(),
+                read_at: None,
+                resolved_at: None,
+                url: String::new(),
+                project_name: None,
+                process_name: None,
+            };
+            relay.handle_notification(notification).await?;
+            let listed = inbox::list("assistant", None, 100, 0).await?;
+            assert_eq!(listed.total, 1);
+            assert_eq!(listed.items[0].kind, inbox::Kind::Notification);
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("notification hold");
+        assert!(
+            script.log.lock().expect("log").is_empty(),
+            "a held notification reaches no native host"
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_assistant_message_holds_without_timers_or_prompt() {
+        let (app, _data, script) = test_app().await;
+        app.scope(async || {
+            seed_wake(&app).await?;
+            db::connection(APP)?
+                .query(
+                    "insert into projects (id, name, path, kind, created_at, updated_at) values
+                       ('project_sender', 'Sender', '/tmp/sender', 'workspace', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+                )
+                .statement()
+                .await?;
+            db::connection(APP)?
+                .query(
+                    "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+                       ('process_sender', 'project_sender', 'agent', 'Sender', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+                )
+                .statement()
+                .await?;
+            db::connection(APP)?
+                .query(
+                    "insert into sessions (id, project_id, process_id, harness, session_role, started_at, cwd, mcp_identity, runtime_state) values
+                       ('session_sender', 'project_sender', 'process_sender', 'codex', 'agent', '2026-12-01T00:00:00.000Z', '/tmp/sender', 'identity-sender', '{}')",
+                )
+                .statement()
+                .await?;
+            inbox::set_focus("assistant", true).await?;
+            let caller = crate::mcp::Caller {
+                session_id: "session_sender".to_owned(),
+                project_id: "project_sender".to_owned(),
+                process_id: Some("process_sender".to_owned()),
+                session_role: "agent".to_owned(),
+                bot_id: None,
+                harness: Some("codex".to_owned()),
+                cwd: Some("/tmp/sender".to_owned()),
+                worktree_id: None,
+                title: Some("Sender".to_owned()),
+                parent_process_id: None,
+                project_path: Some("/tmp/sender".to_owned()),
+            };
+            let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
+            let delivered = relay
+                .deliver_agent_message(&caller, "assistant", "hello")
+                .await?;
+            assert!(matches!(
+                delivered.outcome,
+                crate::bots::relay::Outcome::Queued(_)
+            ));
+            assert_eq!(inbox::list("assistant", None, 0, 0).await?.total, 1);
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("direct hold");
+        assert!(
+            script.log.lock().expect("log").is_empty(),
+            "a held direct message reaches no native host"
+        );
+    }
+
+    #[tokio::test]
+    async fn focus_off_flushes_held_digest_once() {
+        let (app, _data, script) = test_app().await;
+        script
+            .replies
+            .lock()
+            .expect("replies")
+            .push_back(PromptReply::Accepted);
+        app.scope(async || {
+            seed_wake(&app).await?;
+            inbox::set_focus("assistant", true).await?;
+            assert!(
+                inbox::hold_for(
+                    "assistant",
+                    inbox::Input {
+                        kind: inbox::Kind::Notification,
+                        source_process_id: None,
+                        source_scope: "workspace".to_owned(),
+                        title: "Held".to_owned(),
+                        body: "held body".to_owned(),
+                        dedupe_key: None,
+                    },
+                )
+                .await?
+            );
+            inbox::set_focus("assistant", false).await?;
+            let relay = laravel::resolve::<crate::bots::relay::Relay>().await?;
+            relay.flush_bot("assistant").await;
+            assert_eq!(inbox::list("assistant", None, 0, 0).await?.total, 0);
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("focus flush");
+        assert_eq!(count_op(&script, "prompt"), 1);
+    }
+
     fn count_op(script: &Script, op: &str) -> usize {
         script
             .log

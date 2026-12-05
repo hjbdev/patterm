@@ -37,6 +37,7 @@ pub fn register(registry: &mut Registry) {
     tools::meta::register(registry);
     tools::project::register(registry);
     tools::assistant::register(registry);
+    tools::focus::register(registry);
     tools::attention::register(registry);
     tools::notification_settings::register(registry);
     tools::worktrees::register(registry);

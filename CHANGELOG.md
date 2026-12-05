@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Rust server now has Focus mode for the assistant and bots: the bot page/state exposes the capability, `assistant_focus_set` and `assistant_focus` let the assistant or a bot turn it on and read held items, and the user toggle uses the typed `PUT /api/bots/{bot}/focus` route. Agent messages, child reports, notification digests and routine reports are held under Focus and flushed through the existing scoped inbox and native dispatcher; a held item takes no report-timer callbacks and is never replayed after an uncertain delivery.
 - The Rust server now runs bots' Discord connections: mentions and DMs from the allowed user IDs reach the bot's conversation, and `discord_reply` answers the message that asked in its own channel with the 300/350-character limit. Tokens live sealed in `bot_discord_tokens` (never returned or logged), settings changes reconnect the right bots, gateway sessions resume after a reconnect, and Quit or shutdown closes them.
 - The M8 app importer now seals `discord-tokens.json` into `bot_discord_tokens` with the same vault format the running server uses, checks every value opens, includes it in the plaintext scan, and never copies the plaintext file. The file is no longer a seam.
 - The Rust server's Conversation history settings let the signed-in owner install or cancel the local semantic search model, follow download and indexing progress, and turn semantic search on once the verified model is installed.
