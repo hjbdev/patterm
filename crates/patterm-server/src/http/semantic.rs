@@ -2,10 +2,9 @@
 //! These are owner-local: semantic search and its model stay on this host,
 //! so the routes are registered outside the relay group.
 
+use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use patterm_history::semantic::{
     EmbeddingCounts, MODEL_BYTES, MODEL_CARD_URL, MODEL_DIMENSIONS, MODEL_LABEL, MODEL_LICENSE,
     MODEL_QUANTIZATION,
@@ -16,20 +15,21 @@ use patterm_protocol::semantic::{
     SemanticSearchUpdate,
 };
 
-use super::ApiJson;
+use super::{ApiJson, ApiRouter};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::history::Running;
 use crate::history::model_installer::{InstallState, Installer};
 use crate::history::semantic::{IndexState, SemanticSearchSettings};
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/settings/semantic-search", get(show).put(update))
-        .route("/api/settings/semantic-search/install", post(install))
-        .route("/api/settings/semantic-search/cancel", post(cancel))
-        .route("/api/settings/semantic-search/rebuild", post(rebuild))
-        .route("/api/settings/semantic-search/remove", post(remove))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/settings/semantic-search", show)
+        .put("/api/settings/semantic-search", update)
+        .post("/api/settings/semantic-search/install", install)
+        .post("/api/settings/semantic-search/cancel", cancel)
+        .post("/api/settings/semantic-search/rebuild", rebuild)
+        .post("/api/settings/semantic-search/remove", remove)
 }
 
 async fn show(State(app): State<App>) -> AppResult<Json<SemanticSearchStatus>> {

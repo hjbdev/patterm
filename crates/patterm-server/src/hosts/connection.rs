@@ -16,6 +16,7 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
 
 use super::HostError;
+use crate::util::lock;
 
 const FRAME_CONTROL_RESPONSE: u8 = 0x01;
 /// Hosts never send more in one frame; anything longer is a broken stream.
@@ -161,11 +162,4 @@ fn forget(pending: &Pending, id: u64) {
     if let Some(map) = lock(pending).as_mut() {
         map.remove(&id);
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    // The map holds no invariant a panicking holder could break.
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

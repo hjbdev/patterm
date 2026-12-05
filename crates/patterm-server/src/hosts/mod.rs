@@ -136,7 +136,7 @@ impl Supervisor {
         Self {
             root: data_dir.join("hosts"),
             binary,
-            scope: hex(&digest[..4]),
+            scope: hex::encode(&digest[..4]),
         }
     }
 
@@ -149,7 +149,7 @@ impl Supervisor {
                 self.binary.display()
             ))
         })?;
-        let generation = self.generation(role, hex(&Sha256::digest(&binary)[..6]));
+        let generation = self.generation(role, hex::encode(&Sha256::digest(&binary)[..6]));
         if generation.socket().as_os_str().len() > MAX_SOCKET_PATH {
             return Err(HostError::Setup(
                 "the data directory's path is too long for host sockets".to_owned(),
@@ -342,10 +342,6 @@ fn is_generation_id(name: &str) -> bool {
         && name
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Creates `directory` with mode 0700 if needed, and refuses one another

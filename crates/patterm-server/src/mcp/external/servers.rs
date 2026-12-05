@@ -20,7 +20,6 @@ use sqlx::SqliteConnection;
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
-use crate::mcp::refused;
 use crate::secrets::vault::Vault;
 
 pub const TABLE: &str = "mcp_servers";
@@ -276,7 +275,7 @@ pub async fn get(app: &App, id: &str) -> AppResult<Row> {
 async fn get_in(conn: &mut SqliteConnection, vault: &Vault, id: &str) -> AppResult<Row> {
     find_in(conn, vault, id)
         .await?
-        .ok_or_else(|| refused(format!("Unknown MCP server: {id}")))
+        .ok_or_else(|| AppError::refused(format!("Unknown MCP server: {id}")))
 }
 
 pub async fn find_by_name(app: &App, name: &str) -> AppResult<Option<Row>> {
@@ -341,10 +340,10 @@ struct Checked {
 
 fn text(value: &str, max: usize, what: &str) -> AppResult<()> {
     if value.chars().count() > max {
-        return Err(refused(format!("{what} is longer than {max} characters")));
+        return Err(AppError::refused(format!("{what} is longer than {max} characters")));
     }
     if value.contains('\0') {
-        return Err(refused(format!("{what} must not contain NUL characters")));
+        return Err(AppError::refused(format!("{what} must not contain NUL characters")));
     }
     Ok(())
 }
@@ -359,7 +358,7 @@ fn optional(
     let Some(value) = value else { return Ok(None) };
     let value = if trim { value.trim().to_owned() } else { value };
     if value.is_empty() {
-        return Err(refused(format!("{what} must not be empty")));
+        return Err(AppError::refused(format!("{what} must not be empty")));
     }
     text(&value, max, what)?;
     Ok(Some(value))
@@ -368,10 +367,10 @@ fn optional(
 fn check(input: SaveMcpServer) -> AppResult<Checked> {
     let name = input.name.trim().to_owned();
     if !NAME.is_match(&name) {
-        return Err(refused("Use 1–64 letters, digits, hyphens, or underscores"));
+        return Err(AppError::refused("Use 1–64 letters, digits, hyphens, or underscores"));
     }
     if name.eq_ignore_ascii_case(crate::mcp::permissions::PATTERM_SERVER) {
-        return Err(refused(
+        return Err(AppError::refused(
             "The name patterm is reserved for Patterm's own server",
         ));
     }
@@ -398,10 +397,10 @@ fn check(input: SaveMcpServer) -> AppResult<Checked> {
         SaveMcpTransport::Stdio { command, args, env } => {
             text(&command, 4096, "Command")?;
             if command.trim().is_empty() {
-                return Err(refused("Command is required"));
+                return Err(AppError::refused("Command is required"));
             }
             if args.len() > 100 {
-                return Err(refused("Use at most 100 arguments"));
+                return Err(AppError::refused("Use at most 100 arguments"));
             }
             for arg in &args {
                 text(arg, 4096, "An argument")?;
@@ -427,7 +426,7 @@ fn check(input: SaveMcpServer) -> AppResult<Checked> {
             if !url::Url::parse(&url)
                 .is_ok_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
             {
-                return Err(refused("Use an http or https URL"));
+                return Err(AppError::refused("Use an http or https URL"));
             }
             check_map(&headers, &HEADER, "Invalid header name")?;
             checked.transport = "http";
@@ -449,7 +448,7 @@ fn check(input: SaveMcpServer) -> AppResult<Checked> {
 fn check_map(map: &BTreeMap<String, String>, names: &Regex, message: &str) -> AppResult<()> {
     for (name, value) in map {
         if !names.is_match(name) {
-            return Err(refused(message));
+            return Err(AppError::refused(message));
         }
         text(value, 8192, name)?;
     }
@@ -465,7 +464,7 @@ pub async fn save(app: &App, input: SaveMcpServer) -> AppResult<(Row, bool)> {
         .as_ref()
         .is_some_and(|id| id.is_empty() || id.len() > 200)
     {
-        return Err(refused("Invalid MCP server ID"));
+        return Err(AppError::refused("Invalid MCP server ID"));
     }
     let id = input.id.clone();
     let checked = check(input)?;
@@ -480,7 +479,7 @@ pub async fn save(app: &App, input: SaveMcpServer) -> AppResult<(Row, bool)> {
             .as_ref()
             .is_none_or(|existing| existing.id != clash.id)
     {
-        return Err(refused(format!(
+        return Err(AppError::refused(format!(
             "An MCP server named {} already exists",
             checked.name
         )));

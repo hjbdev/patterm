@@ -140,10 +140,7 @@ pub fn normalise_pairing_code(value: &str) -> String {
 
 /// The lower-case SHA-256 hex of a credential's exact UTF-8 bytes.
 pub fn credential_hash(credential: &str) -> String {
-    Sha256::digest(credential.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex::encode(Sha256::digest(credential.as_bytes()))
 }
 
 /// The vault's additional data for a host's sealed credential.
@@ -722,8 +719,6 @@ impl Codes {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Code>> {
-        self.current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::util::lock(&self.current)
     }
 }

@@ -799,13 +799,10 @@ async fn harness_settings_round_trip() {
 
         let png = PNG.split_once(',').expect("data URL").1;
         let bytes = base64::engine::general_purpose::STANDARD.decode(png).expect("PNG");
-        let hash: String = sha2::Digest::finalize(sha2::Digest::chain_update(
+        let hash = hex::encode(sha2::Digest::finalize(sha2::Digest::chain_update(
             <sha2::Sha256 as sha2::Digest>::new(),
             &bytes,
-        ))
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+        )));
         get(format!("/api/transcript-images/{hash}")).await.assert_status(404);
         std::fs::create_dir_all(&images).expect("image directory");
         std::fs::write(
@@ -2898,10 +2895,7 @@ async fn auto_summary_history_round_trip() {
 
 fn summary_hash(text: &str) -> String {
     use sha2::{Digest as _, Sha256};
-    Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex::encode(Sha256::digest(text.as_bytes()))
 }
 
 async fn seed_summary_history(
@@ -8281,10 +8275,7 @@ async fn bots_round_trip() {
         .expect("migrated bot settings");
     use sha2::Digest as _;
     let digest = sha2::Sha256::digest(raw.as_bytes());
-    let stored_revision: String = digest[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let stored_revision = hex::encode(&digest[..8]);
     assert_eq!(initial_revision, json!(stored_revision));
 
     put(json!({ "bots": "everyone" })).await.assert_status(422);

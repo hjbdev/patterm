@@ -2,34 +2,31 @@
 //! each paired host. They replace the TypeScript server's hidden `hosts_*`
 //! tools, and never relay to another host's owner plane.
 
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{delete, get, post, put};
-use axum::{Json, Router};
 use patterm_protocol::hosts::{
     HostOverview, HostProjects, LinkProject, PairHost, PairingCode, ProjectLink, RenameHost,
     ShowAgents,
 };
 
-use super::ApiJson;
+use super::{ApiJson, ApiRouter};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::pairing::{actions, hosts};
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/hosts", get(overview))
-        .route("/api/hosts/name", put(rename))
-        .route("/api/hosts/pair", post(pair))
-        .route(
-            "/api/hosts/pairing-code",
-            post(create_code).delete(cancel_code),
-        )
-        .route("/api/hosts/peers/{host}", delete(unpair))
-        .route("/api/hosts/peers/{host}/show-agents", put(show_agents))
-        .route("/api/hosts/peers/{host}/projects", get(projects))
-        .route("/api/hosts/peers/{host}/links", post(link))
-        .route("/api/hosts/peers/{host}/links/{project}", delete(unlink))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/hosts", overview)
+        .put("/api/hosts/name", rename)
+        .post("/api/hosts/pair", pair)
+        .post("/api/hosts/pairing-code", create_code)
+        .delete("/api/hosts/pairing-code", cancel_code)
+        .delete("/api/hosts/peers/{host}", unpair)
+        .put("/api/hosts/peers/{host}/show-agents", show_agents)
+        .get("/api/hosts/peers/{host}/projects", projects)
+        .post("/api/hosts/peers/{host}/links", link)
+        .delete("/api/hosts/peers/{host}/links/{project}", unlink)
 }
 
 /// A host ID from the path, which must look like one.

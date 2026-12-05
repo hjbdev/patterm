@@ -39,7 +39,6 @@ use sha2::{Digest as _, Sha256};
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
-use crate::mcp::refused;
 use crate::time::now_iso;
 use webpush::{MAX_PLAINTEXT, Vapid};
 
@@ -154,7 +153,7 @@ impl Push {
     ) -> AppResult<PushSubscriptionSummary> {
         let endpoint = input.endpoint;
         if endpoint.chars().count() > ENDPOINT_LIMIT {
-            return Err(refused("endpoint is too long"));
+            return Err(AppError::refused("endpoint is too long"));
         }
         check_endpoint(&endpoint)?;
         let (p256dh, auth) = (input.keys.p256dh, input.keys.auth);
@@ -162,12 +161,12 @@ impl Push {
             .iter()
             .any(|key| key.is_empty() || key.chars().count() > KEY_LIMIT)
         {
-            return Err(refused("keys.p256dh and keys.auth are 1 to 256 characters"));
+            return Err(AppError::refused("keys.p256dh and keys.auth are 1 to 256 characters"));
         }
-        webpush::check_subscription(&p256dh, &auth).map_err(|error| refused(error.to_string()))?;
+        webpush::check_subscription(&p256dh, &auth).map_err(|error| AppError::refused(error.to_string()))?;
         let label = input.label.unwrap_or_default().trim().to_owned();
         if label.chars().count() > LABEL_LIMIT {
-            return Err(refused(format!(
+            return Err(AppError::refused(format!(
                 "label is at most {LABEL_LIMIT} characters"
             )));
         }
@@ -207,7 +206,7 @@ impl Push {
     /// Removes a device by endpoint or ID.
     pub async fn unsubscribe(&self, db: &Database, endpoint: &str) -> AppResult<bool> {
         if endpoint.chars().count() > ENDPOINT_LIMIT {
-            return Err(refused("endpoint is too long"));
+            return Err(AppError::refused("endpoint is too long"));
         }
         let removed = sqlx::query("delete from push_subscriptions where endpoint = ? or id = ?")
             .bind(endpoint)
@@ -471,7 +470,7 @@ fn payload(notification: &NotificationRecord, tag: &str) -> AppResult<Vec<u8>> {
 /// An endpoint on a known push service, over HTTPS on its default port
 /// and without credentials.
 fn check_endpoint(endpoint: &str) -> AppResult<url::Url> {
-    let unsupported = || refused("Unsupported push service");
+    let unsupported = || AppError::refused("Unsupported push service");
     let url = url::Url::parse(endpoint).map_err(|_| unsupported())?;
     let host = url
         .host_str()

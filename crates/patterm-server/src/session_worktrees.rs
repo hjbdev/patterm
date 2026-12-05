@@ -2,7 +2,6 @@
 //! (`sessions.worktree_id`) first, then up to ten more it links. Linked
 //! worktrees are listed with the session, and diffs default to its first.
 
-use axum::http::StatusCode;
 use serde::Serialize;
 use serde_json::json;
 use sqlx::SqliteConnection;
@@ -31,10 +30,6 @@ pub struct SessionWorktree {
     pub own: bool,
 }
 
-fn refused(message: impl Into<String>) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
-}
-
 /// Links a worktree to a session; linking it again changes nothing.
 pub async fn attach(
     db: &Database,
@@ -60,7 +55,7 @@ pub async fn attach(
             .fetch_one(&mut *tx)
             .await?;
     if count >= MAX_LINKED {
-        return Err(refused(format!(
+        return Err(AppError::refused(format!(
             "A session can link at most {MAX_LINKED} worktrees; detach one first."
         )));
     }
@@ -86,7 +81,7 @@ pub async fn detach(
 ) -> AppResult<Attachment> {
     let mut tx = db.begin().await?;
     if scoped_in(&mut tx, actor, worktree_id, session_id).await? {
-        return Err(refused(
+        return Err(AppError::refused(
             "This worktree is the session's own working directory and cannot be detached",
         ));
     }
@@ -178,7 +173,7 @@ pub async fn default_worktree_id(
     session_id: Option<&str>,
 ) -> AppResult<String> {
     let Some(session_id) = session_id else {
-        return Err(refused("worktree_id is required for owner requests"));
+        return Err(AppError::refused("worktree_id is required for owner requests"));
     };
     list(db, session_id)
         .await?
@@ -186,7 +181,7 @@ pub async fn default_worktree_id(
         .next()
         .map(|worktree| worktree.id)
         .ok_or_else(|| {
-            refused(
+            AppError::refused(
                 "This session has no worktree. Pass worktree_id, or link one with worktree_attach.",
             )
         })
@@ -207,7 +202,7 @@ async fn scoped_in(
             .fetch_optional(&mut *tx)
             .await?;
     if worktree.is_none() {
-        return Err(refused("worktrees record not found in this project"));
+        return Err(AppError::refused("worktrees record not found in this project"));
     }
     let session: Option<Option<String>> =
         sqlx::query_scalar("select worktree_id from sessions where id = ? and project_id = ?")
@@ -216,7 +211,7 @@ async fn scoped_in(
             .fetch_optional(&mut *tx)
             .await?;
     match session {
-        None => Err(refused("sessions record not found in this project")),
+        None => Err(AppError::refused("sessions record not found in this project")),
         Some(own) => Ok(own.as_deref() == Some(worktree_id)),
     }
 }

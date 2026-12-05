@@ -3,27 +3,27 @@
 //! forgets the record and keeps the directory and branch. Their changes:
 //! `GET /api/worktrees/{id}/diff` and `.../diff/file`.
 
+use axum::Json;
 use axum::extract::{Path, State};
-use axum::routing::{delete, get, post};
-use axum::{Json, Router};
 use patterm_protocol::diffs::{DiffFileContents, DiffFileQuery, DiffQuery, DiffSummary};
 use patterm_protocol::worktrees::{
     AbandonedWorktree, CreateWorktree, CreatedWorktree, LinkWorktree, WorktreeList,
 };
 
-use super::{ApiJson, ApiQuery};
+use super::{ApiJson, ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::error::AppResult;
 use crate::timeline::Actor;
 use crate::{projects, worktrees};
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/projects/{project}/worktrees", get(list).post(create))
-        .route("/api/projects/{project}/worktrees/link", post(link))
-        .route("/api/worktrees/{worktree}", delete(abandon))
-        .route("/api/worktrees/{worktree}/diff", get(diff))
-        .route("/api/worktrees/{worktree}/diff/file", get(diff_file))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/projects/{project}/worktrees", list)
+        .post("/api/projects/{project}/worktrees", create)
+        .post("/api/projects/{project}/worktrees/link", link)
+        .delete("/api/worktrees/{worktree}", abandon)
+        .get("/api/worktrees/{worktree}/diff", diff)
+        .get("/api/worktrees/{worktree}/diff/file", diff_file)
 }
 
 async fn list(

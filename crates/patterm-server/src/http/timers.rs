@@ -1,21 +1,20 @@
 //! `POST /api/timers`: the owner sets a reminder for one of its agents or
 //! shells.
 
+use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::post;
-use axum::{Json, Router};
 use patterm_protocol::timers::{SetTimer, Timer};
 
-use super::ApiJson;
+use super::{ApiJson, ApiRouter};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 
 /// Sent when the owner leaves the message empty.
 const DEFAULT_BODY: &str = "[system] Your timer has completed. Please resume from the current state and inspect what changed next.";
 
-pub fn routes() -> Router<App> {
-    Router::new().route("/api/timers", post(set))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new().post("/api/timers", set)
 }
 
 async fn set(State(app): State<App>, ApiJson(input): ApiJson<SetTimer>) -> AppResult<Json<Timer>> {

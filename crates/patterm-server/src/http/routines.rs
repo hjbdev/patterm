@@ -1,27 +1,28 @@
 //! `/api/routines` and `/api/routine-runs`: the owner's Scheduled page. The
 //! owner reaches every project's routines and runs.
 
+use axum::Json;
 use axum::extract::{Path, State};
-use axum::routing::{get, post, put};
-use axum::{Json, Router};
 use patterm_protocol::routines::{
     RoutineChanges, RoutineDeleted, RoutineList, RoutineLogQuery, RoutineRecord, RoutineRunRecord,
     RoutineRuns, RoutineRunsQuery,
 };
 
-use super::{ApiJson, ApiQuery};
+use super::{ApiJson, ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::error::AppResult;
 use crate::routines::{Actor, Problem, Within};
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/routines", get(list).post(create))
-        .route("/api/routines/{routine}", put(update).delete(delete))
-        .route("/api/routines/{routine}/run", post(run_now))
-        .route("/api/routines/{routine}/runs", get(runs))
-        .route("/api/routine-runs", get(log))
-        .route("/api/routine-runs/{run}", get(run))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/routines", list)
+        .post("/api/routines", create)
+        .put("/api/routines/{routine}", update)
+        .delete("/api/routines/{routine}", delete)
+        .post("/api/routines/{routine}/run", run_now)
+        .get("/api/routines/{routine}/runs", runs)
+        .get("/api/routine-runs", log)
+        .get("/api/routine-runs/{run}", run)
 }
 
 fn page(

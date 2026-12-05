@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::project::workspace_overview;
-use crate::error::AppResult;
-use crate::mcp::{Availability, Call, Caller, Registry, refused};
+use crate::error::{AppError, AppResult};
+use crate::mcp::{Availability, Call, Caller, Registry};
 use crate::timeline::{Actor, ActorKind};
 
 const NOT_ASSISTANT: &str = "Only the assistant session can manage projects.";
@@ -70,7 +70,7 @@ fn not_assistant(caller: Option<&Caller>, _availability: &Availability) -> Optio
 /// TypeScript server did.
 fn manager(call: &Call, tool: &str) -> AppResult<Actor> {
     if !call.caller.is_assistant() {
-        return Err(refused(format!(
+        return Err(AppError::refused(format!(
             "{tool}: only the assistant session can manage projects"
         )));
     }
@@ -120,7 +120,7 @@ struct Listed {
 
 async fn overview(call: Call, _: Anything) -> AppResult<Value> {
     if !call.caller.has_workspace_scope() {
-        return Err(refused(
+        return Err(AppError::refused(
             "assistant_overview: only the assistant and workspace routines can call this",
         ));
     }

@@ -2,7 +2,7 @@
 //! its size and SHA-256, then publish it beside a marker.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
@@ -15,6 +15,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::watch;
 
 use crate::outbound_http::OutboundHttp;
+use crate::util::lock;
 
 const MARKER: &str = "installed.json";
 const MARKER_LIMIT: u64 = 4096;
@@ -310,14 +311,10 @@ impl Inner {
     }
 
     async fn private_directory(&self) -> std::io::Result<()> {
-        tokio::fs::create_dir_all(&self.directory).await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            tokio::fs::set_permissions(&self.directory, std::fs::Permissions::from_mode(0o700))
-                .await?;
-        }
-        Ok(())
+        let directory = self.directory.clone();
+        tokio::task::spawn_blocking(move || crate::util::ensure_private_dir(&directory))
+            .await
+            .map_err(std::io::Error::other)?
     }
 
     async fn adopt_existing(
@@ -532,12 +529,6 @@ impl Inner {
             notify();
         }
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 async fn wait_cancelled(cancelled: &mut watch::Receiver<bool>) {

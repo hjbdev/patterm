@@ -14,8 +14,7 @@ use serde_json::Value;
 
 use crate::app::App;
 use crate::config::ServerConfig;
-use crate::error::AppResult;
-use crate::mcp::refused;
+use crate::error::{AppError, AppResult};
 
 const INVALID: &str = "Invalid OpenCode bridge identity";
 
@@ -31,10 +30,10 @@ pub async fn identity(
         .and_then(Value::as_str)
         .filter(|id| id.starts_with("ses"));
     let (Some(token), Some(session_id)) = (token, session_id) else {
-        return Err(refused(INVALID));
+        return Err(AppError::refused(INVALID));
     };
     if !saved_token(&app.config.data_dir).is_some_and(|saved| saved == token) {
-        return Err(refused(INVALID));
+        return Err(AppError::refused(INVALID));
     }
     #[derive(sqlx::FromRow)]
     struct Row {
@@ -52,7 +51,7 @@ pub async fn identity(
     .await?;
     match identities.as_slice() {
         [row] => Ok(row.mcp_identity.clone()),
-        _ => Err(refused(
+        _ => Err(AppError::refused(
             "OpenCode session is not attached to one active Patterm agent",
         )),
     }

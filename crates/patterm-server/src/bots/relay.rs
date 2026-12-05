@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use patterm_protocol::agents::DeliveryOutcome;
@@ -28,13 +28,13 @@ use crate::agent_messages::{Typed, type_into};
 use crate::agents;
 use crate::app::App;
 use crate::database::Database;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::mcp::Caller;
-use crate::mcp::refused;
 use crate::notifications::{Dedupe, NotificationsChanged, Raise};
 use crate::routines::launch::Fallback;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 use crate::timers::Message;
+use crate::util::lock;
 
 /// Messages to a bot are bounded per sender.
 const BOT_MESSAGE_WINDOW: Duration = Duration::from_secs(60);
@@ -176,13 +176,13 @@ impl Relay {
         message: &str,
     ) -> AppResult<Delivery> {
         let Some(from_process_id) = sender.process_id.clone() else {
-            return Err(refused("send_message: only agents can message a bot"));
+            return Err(AppError::refused("send_message: only agents can message a bot"));
         };
         let bot = super::settings::bot(&app.db, bot_id)
             .await?
-            .ok_or_else(|| refused("send_message: the bot is unavailable"))?;
+            .ok_or_else(|| AppError::refused("send_message: the bot is unavailable"))?;
         if message.len() > BOT_MESSAGE_MAX_BYTES {
-            return Err(refused(format!(
+            return Err(AppError::refused(format!(
                 "send_message: messages to {} are limited to 8 KB; put details in a scratchpad and link it",
                 bot_name(&bot)
             )));
@@ -206,7 +206,7 @@ impl Relay {
             Some(process_id) => process_id,
             None => {
                 self.release(bot_id, &from_process_id, slot);
-                return Err(refused(format!(
+                return Err(AppError::refused(format!(
                     "send_message: {} is not running",
                     bot_name(&bot)
                 )));
@@ -214,7 +214,7 @@ impl Relay {
         };
         if process_id == from_process_id {
             self.release(bot_id, &from_process_id, slot);
-            return Err(refused("send_message: a bot cannot message itself"));
+            return Err(AppError::refused("send_message: a bot cannot message itself"));
         }
         // Built before the slot is taken, so a failed read has nothing to
         // refund.
@@ -272,7 +272,7 @@ impl Relay {
             Ok(Typed::Dropped) => {
                 app.timers.restore_taken(app, taken).await?;
                 self.release(bot_id, &from_process_id, slot);
-                return Err(refused(format!(
+                return Err(AppError::refused(format!(
                     "send_message: {} is no longer accepting messages from this project",
                     bot_name(&bot)
                 )));
@@ -327,7 +327,7 @@ impl Relay {
             return Ok(crate::routines::launch::Handoff::Queued);
         }
         let Some(bot_process) = app.bots.current_process(&app.db, bot_id).await? else {
-            return Err(refused("the target bot is not running"));
+            return Err(AppError::refused("the target bot is not running"));
         };
         let fallback = Fallback {
             run_id: run.run_id.clone(),
@@ -345,7 +345,7 @@ impl Relay {
         let sent = if app.bots.active_voice(&bot_process).is_some() {
             if !scopes.is_empty() && !allow_bot_scopes(app, bot_id, &scopes, Some(&fallback)).await?
             {
-                return Err(refused(
+                return Err(AppError::refused(
                     "the target bot is no longer accepting reports from this project",
                 ));
             }
@@ -365,7 +365,7 @@ impl Relay {
         match sent {
             Typed::Uncertain => Ok(crate::routines::launch::Handoff::Uncertain),
             Typed::Sent | Typed::Queued(_) => Ok(crate::routines::launch::Handoff::Delivered),
-            Typed::Dropped => Err(refused(
+            Typed::Dropped => Err(AppError::refused(
                 "the target bot is no longer accepting reports from this project",
             )),
         }
@@ -544,7 +544,7 @@ impl Relay {
             .or_default();
         entries.retain(|entry| now.duration_since(entry.at) < BOT_MESSAGE_WINDOW);
         if entries.len() >= BOT_MESSAGES_PER_WINDOW {
-            return Err(refused(
+            return Err(AppError::refused(
                 "send_message: too many messages to that bot; wait a minute",
             ));
         }
@@ -973,9 +973,9 @@ async fn send_voice_text(app: &App, process_id: &str, text: &str) -> Option<AppR
         Ok(value) => match serde_json::from_value::<PromptOutcome>(value) {
             Ok(PromptOutcome::Accepted { .. }) => Ok(Typed::Sent),
             Ok(PromptOutcome::Uncertain { .. }) | Err(_) => Ok(Typed::Uncertain),
-            Ok(PromptOutcome::Busy { error, .. }) => Err(refused(error)),
+            Ok(PromptOutcome::Busy { error, .. }) => Err(AppError::refused(error)),
         },
-        Err(crate::hosts::HostError::Refused(message)) => Err(refused(message)),
+        Err(crate::hosts::HostError::Refused(message)) => Err(AppError::refused(message)),
         Err(_) => Ok(Typed::Uncertain),
     })
 }
@@ -1236,10 +1236,6 @@ pub async fn record_message_sent(
     }
     .append(db)
     .await
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]

@@ -32,12 +32,8 @@ pub type McpSource = Box<dyn Fn() -> McpInstall + Send + Sync>;
 /// The bridge's server name. One Patterm has one MCP socket, so every
 /// session it launches shares the name.
 pub fn bridge_name(socket: &str) -> String {
-    let digest = hex(&Sha256::digest(socket.as_bytes()));
+    let digest = hex::encode(Sha256::digest(socket.as_bytes()));
     format!("patterm_{}", &digest[..12])
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 impl Shared {
@@ -178,7 +174,7 @@ impl Shared {
         let mut pending = Vec::new();
         for (name, config) in &install.servers {
             let key = (at.cwd.clone(), name.clone());
-            let digest = hex(&Sha256::digest(config.to_string().as_bytes()));
+            let digest = hex::encode(Sha256::digest(config.to_string().as_bytes()));
             let route = format!("/api/experimental/mcp/{}", component(name));
             let changed = dropped || lock(&self.state).installed_mcp.get(&key) != Some(&digest);
             if changed {

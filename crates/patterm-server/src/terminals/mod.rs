@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
 use crate::hosts::{Frame, HostConnection, HostError, Role, Supervisor, child_environment};
+use crate::util::lock;
 
 /// One terminal a host holds, as `terminal.process.list` reports it.
 #[derive(Clone, Debug, Deserialize)]
@@ -262,10 +263,4 @@ async fn forward(mut from: mpsc::Receiver<Frame>, to: mpsc::Sender<Frame>, lost:
     }
     lost.count.fetch_add(1, Ordering::Relaxed);
     lost.notify.notify_one();
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

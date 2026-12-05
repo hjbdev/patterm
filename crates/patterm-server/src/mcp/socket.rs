@@ -26,9 +26,10 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio::task::AbortHandle;
 
-use super::{Call, Caller, refused};
+use super::{Call, Caller};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
+use crate::util::lock;
 
 /// The longest request line: a large `execute` program or scratchpad body
 /// fits well within it. A longer line closes the connection.
@@ -427,7 +428,7 @@ async fn catalogue(app: &App, identity: Option<&str>) -> AppResult<Value> {
 /// agent may call, whatever its role.
 fn bridge_catalogue(app: &App, token: &Value) -> AppResult<Value> {
     if !super::opencode::is_bridge(&app.config, Some(token)) {
-        return Err(refused("Invalid OpenCode bridge identity"));
+        return Err(AppError::refused("Invalid OpenCode bridge identity"));
     }
     let caller = Caller::opencode_bridge();
     let listed: Vec<_> = app
@@ -474,13 +475,6 @@ fn key(id: &Value) -> Option<String> {
     }
 }
 
-fn lock(calls: &Calls) -> std::sync::MutexGuard<'_, HashMap<String, Running>> {
-    // A panic while holding the map can't leave it inconsistent.
-    calls
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 /// Reads one line into `line`, without its newline. `Ok(false)` at the end
 /// of the stream; an error for a line over [`MAX_LINE`].
 async fn read_line<R: tokio::io::AsyncBufRead + Unpin>(
@@ -516,12 +510,12 @@ async fn helper_op(app: &App, op: &str, request: &Request) -> AppResult<Value> {
         .server
         .as_deref()
         .filter(|server| !server.is_empty())
-        .ok_or_else(|| super::refused("missing MCP server ID"))?;
+        .ok_or_else(|| AppError::refused("missing MCP server ID"))?;
     let caller = match (&request.opencode_bridge, request.identity()) {
         (Some(token), _) => HelperCaller::OpenCodeBridge(token),
         (None, Some(identity)) => HelperCaller::Agent(identity),
         (None, None) => {
-            return Err(super::refused(
+            return Err(AppError::refused(
                 "MCP server helper has no Patterm agent identity. Restart the agent from Patterm.",
             ));
         }

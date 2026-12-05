@@ -13,7 +13,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::http::StatusCode;
 use futures_util::StreamExt as _;
 use patterm_protocol::diffs::{
     DiffBase, DiffFile, DiffFileContents, DiffFileStatus, DiffScope, DiffSummary, DiffTotals,
@@ -26,6 +25,7 @@ use tokio::sync::OnceCell;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::git::{self, GitError};
+use crate::util::lock;
 use crate::worktrees;
 
 const GIT_READ: [&str; 3] = ["--no-optional-locks", "-c", "core.quotepath=off"];
@@ -132,7 +132,7 @@ impl Diffs {
             .iter()
             .find(|file| file.path == path)
             .ok_or_else(|| {
-                refused(format!(
+                AppError::refused(format!(
                     "{path} is not a changed file in this worktree's {scope_name} diff"
                 ))
             })?;
@@ -238,7 +238,7 @@ impl Diffs {
     async fn compute(&self, worktree: Worktree, scope: DiffScope) -> AppResult<Loaded> {
         let cwd = PathBuf::from(&worktree.worktree_path);
         if tokio::fs::metadata(&cwd).await.is_err() {
-            return Err(refused(format!(
+            return Err(AppError::refused(format!(
                 "worktree path does not exist: {}",
                 worktree.worktree_path
             )));
@@ -880,15 +880,15 @@ fn relative_path(path: &str) -> AppResult<&str> {
     let windows_absolute = path.starts_with('\\')
         || matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
     if path.is_empty() || path.len() > 4096 {
-        return Err(refused("path must be 1 to 4096 characters".to_owned()));
+        return Err(AppError::refused("path must be 1 to 4096 characters".to_owned()));
     }
     if path.contains('\0') || path.starts_with('/') || windows_absolute {
-        return Err(refused(
+        return Err(AppError::refused(
             "path must be relative to the worktree root".to_owned(),
         ));
     }
     if path.split(['/', '\\']).any(|segment| segment == "..") {
-        return Err(refused("path must not contain \"..\" segments".to_owned()));
+        return Err(AppError::refused("path must not contain \"..\" segments".to_owned()));
     }
     Ok(path)
 }
@@ -914,7 +914,7 @@ async fn contained_path(root: &Path, path: &str) -> AppResult<Option<PathBuf>> {
         Err(error) => return Err(error.into()),
     };
     if !parent.starts_with(&real_root) {
-        return Err(refused(format!("{path} resolves outside the worktree")));
+        return Err(AppError::refused(format!("{path} resolves outside the worktree")));
     }
     Ok(Some(parent.join(name)))
 }
@@ -1025,14 +1025,4 @@ async fn query(cwd: &Path, args: &[&str]) -> AppResult<Option<String>> {
     let mut all = GIT_READ.to_vec();
     all.extend_from_slice(args);
     git::query(cwd, &all).await.map_err(GitError::into_http)
-}
-
-fn refused(message: String) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

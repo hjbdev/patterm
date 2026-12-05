@@ -14,8 +14,8 @@ use super::text::{BODY_LIMIT, clean, display_name};
 use super::{Dedupe, ProcessLookup, Raise, Selection, process_context, process_context_in};
 use crate::app::App;
 use crate::database::Database;
-use crate::error::AppResult;
-use crate::events::{self, DataChanged};
+use crate::error::{AppError, AppResult};
+use crate::events;
 use crate::time::now_iso;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
@@ -32,7 +32,7 @@ pub async fn request(app: &App, process_id: &str, summary: &str) -> AppResult<Re
     let process = process_context(&app.db, process_id, ProcessLookup::Id)
         .await?
         .filter(|process| process.status == "running")
-        .ok_or_else(|| crate::mcp::refused("request_close: your process is not running"))?;
+        .ok_or_else(|| AppError::refused("request_close: your process is not running"))?;
     let summary = clean(Some(summary.trim()), BODY_LIMIT);
     let agent = Actor {
         kind: ActorKind::Agent,
@@ -158,7 +158,7 @@ pub async fn answer(
         .map(str::trim)
         .filter(|feedback| !feedback.is_empty());
     if feedback.is_some_and(|feedback| feedback.encode_utf16().count() > BODY_LIMIT) {
-        return Err(crate::mcp::refused(format!(
+        return Err(AppError::refused(format!(
             "feedback must be at most {BODY_LIMIT} characters"
         )));
     }
@@ -170,7 +170,7 @@ pub async fn answer(
     let process = process_context_in(&mut tx, process_id, ProcessLookup::Id)
         .await?
         .filter(|process| process.close_requested_at.is_some())
-        .ok_or_else(|| crate::mcp::refused("This agent has no pending close request"))?;
+        .ok_or_else(|| AppError::refused("This agent has no pending close request"))?;
     let claimed = sqlx::query(
         "update processes set close_requested_at = null, close_request_summary = null
          where id = ? and close_requested_at is not null",
@@ -180,7 +180,7 @@ pub async fn answer(
     .await?
     .rows_affected();
     if claimed == 0 {
-        return Err(crate::mcp::refused(
+        return Err(AppError::refused(
             "This agent has no pending close request",
         ));
     }
@@ -229,11 +229,5 @@ pub async fn answer(
 }
 
 async fn changed(app: &App) {
-    events::dispatch(
-        app,
-        DataChanged {
-            topics: vec![ChangeTopic::Workbench],
-        },
-    )
-    .await;
+    events::data_changed(app, &[ChangeTopic::Workbench]).await;
 }

@@ -11,8 +11,7 @@ use uuid::Uuid;
 
 use super::{ContextActor, Paging, Table, require, require_in};
 use crate::database::Database;
-use crate::error::AppResult;
-use crate::mcp::refused;
+use crate::error::{AppError, AppResult};
 use crate::time::now_iso;
 
 pub struct NewDecision {
@@ -33,7 +32,7 @@ pub async fn store(
     entry: NewDecision,
 ) -> AppResult<StoredDecision> {
     if !has_concrete_evidence(&entry.evidence) {
-        return Err(refused(
+        return Err(AppError::refused(
             "evidence must include a concrete pointer (commit SHA, URL, file:line, path, or command/exit summary)",
         ));
     }

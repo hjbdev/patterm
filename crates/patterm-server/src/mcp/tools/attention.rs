@@ -8,8 +8,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::error::AppResult;
-use crate::mcp::{Call, Registry, refused};
+use crate::error::{AppError, AppResult};
+use crate::mcp::{Call, Registry};
 use crate::notifications::{self, Dedupe, Raise, Raised, close_requests};
 use patterm_protocol::notifications::{
     NotificationKind, NotificationListQuery, NotificationSource, NotificationUrgency,
@@ -74,10 +74,10 @@ async fn notify_user(call: Call, args: NotifyUser) -> AppResult<Value> {
         .caller
         .process_id
         .as_deref()
-        .ok_or_else(|| refused("notify_user requires an authenticated agent process"))?;
+        .ok_or_else(|| AppError::refused("notify_user requires an authenticated agent process"))?;
     let title = args.title.trim();
     if title.is_empty() {
-        return Err(refused(
+        return Err(AppError::refused(
             "invalid arguments for notify_user: title must not be blank",
         ));
     }
@@ -122,9 +122,9 @@ async fn request_close(
         .caller
         .process_id
         .as_deref()
-        .ok_or_else(|| refused("request_close requires an authenticated agent process"))?;
+        .ok_or_else(|| AppError::refused("request_close requires an authenticated agent process"))?;
     if args.summary.trim().is_empty() {
-        return Err(refused(
+        return Err(AppError::refused(
             "invalid arguments for request_close: summary must not be blank",
         ));
     }

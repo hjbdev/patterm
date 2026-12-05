@@ -5,15 +5,14 @@
 //! did and as v2 hosts read it.
 
 use axum::Json;
-use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
-use axum::routing::{get, post};
 use serde_json::{Value, json};
 
+use super::ApiRouter;
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::pairing::{self, actions, hosts};
@@ -22,10 +21,10 @@ const MAX_PAIR_BYTES: usize = 16 * 1024;
 
 /// Public peer routes mounted outside browser sign-in: hosts present a code or
 /// credential instead.
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/peer/pair", post(pair))
-        .route("/api/peer/link", get(link))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .post("/api/peer/pair", pair)
+        .get("/api/peer/link", link)
 }
 
 fn failure(status: StatusCode, message: &str) -> Response {

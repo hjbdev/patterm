@@ -1,7 +1,7 @@
 //! Outbound HTTP client with per-application test faking.
 
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::header::{HeaderMap, HeaderName, HeaderValue};
@@ -43,17 +43,13 @@ pub struct FakeHttpGuard {
 impl FakeHttpGuard {
     /// Returns every outbound request intercepted while this fake is active.
     pub fn sent(&self) -> Vec<FakeRequest> {
-        self.state
-            .sent
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        crate::util::lock(&self.state.sent).clone()
     }
 }
 
 impl Drop for FakeHttpGuard {
     fn drop(&mut self) {
-        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = crate::util::lock(&self.slot);
         if slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, &self.state)) {
             *slot = None;
         }
@@ -172,7 +168,7 @@ impl OutboundHttp {
             handler: Box::new(handler),
             sent: Mutex::new(Vec::new()),
         });
-        let mut slot = self.fake.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = crate::util::lock(&self.fake);
         *slot = Some(Arc::clone(&state));
         FakeHttpGuard {
             slot: Arc::clone(&self.fake),
@@ -186,10 +182,7 @@ impl OutboundHttp {
     }
 
     fn current_fake(&self) -> Option<Arc<FakeState>> {
-        self.fake
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        crate::util::lock(&self.fake).clone()
     }
 }
 
@@ -257,10 +250,7 @@ impl OutboundRequest {
                 body,
             };
             let reply = (fake.handler)(&req);
-            fake.sent
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(req);
+            crate::util::lock(&fake.sent).push(req);
             return Ok(OutboundResponse {
                 status: reply.status,
                 headers: reply.headers,
@@ -289,10 +279,7 @@ impl OutboundRequest {
                 body,
             };
             let reply = (fake.handler)(&req);
-            fake.sent
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(req);
+            crate::util::lock(&fake.sent).push(req);
             let bytes = reply.body;
             let stream: ByteStream = if bytes.is_empty() {
                 Box::pin(futures_util::stream::empty())

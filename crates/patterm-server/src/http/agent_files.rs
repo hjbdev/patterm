@@ -1,18 +1,17 @@
 //! `GET /api/agents/{process}/files`: the @ picker's search in an
 //! Integrated agent's working directory (`integrated_files_search`).
 
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::get;
-use axum::{Json, Router};
 use patterm_protocol::agents::{FilesQuery, WorktreeFile};
 
-use super::ApiQuery;
+use super::{ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 
-pub fn routes() -> Router<App> {
-    Router::new().route("/api/agents/{process}/files", get(files))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new().get("/api/agents/{process}/files", files)
 }
 
 async fn files(

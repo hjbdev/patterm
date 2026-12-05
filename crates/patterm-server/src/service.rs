@@ -15,8 +15,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::ffi::OsStr;
-use std::io::{self, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use url::Url;
@@ -488,23 +487,7 @@ fn single_line(value: &str, name: &str) -> Result<(), ServiceError> {
 }
 
 fn write_private(path: &Path, contents: &[u8]) -> Result<(), ServiceError> {
-    let mut temporary = path.as_os_str().to_owned();
-    temporary.push(format!(".{}.tmp", std::process::id()));
-    let temporary = PathBuf::from(temporary);
-    let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    written.map_err(Into::into)
+    crate::util::write_private_atomic(path, contents).map_err(Into::into)
 }
 
 #[cfg(test)]

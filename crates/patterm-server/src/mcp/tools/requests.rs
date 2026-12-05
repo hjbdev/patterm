@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 use crate::agents::requests::{DirectReply, ParentReply};
 use crate::database::Database;
-use crate::error::AppResult;
-use crate::mcp::{Availability, Call, Caller, Registry, refused};
+use crate::error::{AppError, AppResult};
+use crate::mcp::{Availability, Call, Caller, Registry};
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
 pub fn register(registry: &mut Registry) {
@@ -103,7 +103,7 @@ fn answers(
     answers: Option<Vec<Vec<Answer>>>,
 ) -> AppResult<Option<Vec<Vec<String>>>> {
     if decision_is_answer != answers.is_some() {
-        return Err(refused("Provide answers only with decision \"answer\""));
+        return Err(AppError::refused("Provide answers only with decision \"answer\""));
     }
     Ok(answers.map(|lists| {
         lists
@@ -115,12 +115,12 @@ fn answers(
 
 async fn parent_request_reply(call: Call, args: ParentRequestReply) -> AppResult<Value> {
     if call.caller.process_id.is_none() {
-        return Err(refused(
+        return Err(AppError::refused(
             "Request review requires an authenticated local agent",
         ));
     }
     if uuid::Uuid::parse_str(&args.offer_id).is_err() {
-        return Err(refused(
+        return Err(AppError::refused(
             "invalid arguments for parent_request_reply: offer_id must be a UUID",
         ));
     }
@@ -142,12 +142,12 @@ async fn parent_request_reply(call: Call, args: ParentRequestReply) -> AppResult
 async fn agent_request_reply(call: Call, args: AgentRequestReply) -> AppResult<Value> {
     let caller = &call.caller;
     let Some(bot_process_id) = caller.process_id.clone() else {
-        return Err(refused(
+        return Err(AppError::refused(
             "Only a local bot can answer requests for agents it oversees",
         ));
     };
     if !matches!(caller.session_role.as_str(), "bot" | "assistant") {
-        return Err(refused(
+        return Err(AppError::refused(
             "Only a local bot can answer requests for agents it oversees",
         ));
     }
@@ -162,7 +162,7 @@ async fn agent_request_reply(call: Call, args: AgentRequestReply) -> AppResult<V
         caller.bot_id.clone()
     };
     if !handles_requests(&call.app.db, bot_id.as_deref()).await? {
-        return Err(refused(
+        return Err(AppError::refused(
             "The user hasn't let this bot answer agents' requests. They can turn it on in Settings › Bots; until then, leave requests for the user.",
         ));
     }
@@ -182,7 +182,7 @@ async fn agent_request_reply(call: Call, args: AgentRequestReply) -> AppResult<V
     .await?;
     // Never another bot's own thread: only agents in user projects.
     let Some(project_id) = project else {
-        return Err(refused(
+        return Err(AppError::refused(
             "Bots answer requests only for agents in workspace projects",
         ));
     };

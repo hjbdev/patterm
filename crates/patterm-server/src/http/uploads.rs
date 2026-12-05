@@ -1,21 +1,20 @@
 //! `POST /api/upload`: stores a file the user attaches to a prompt.
 
+use axum::Json;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
-use axum::routing::post;
-use axum::{Json, Router};
 use patterm_protocol::uploads::{UploadQuery, Uploaded};
 
-use super::ApiQuery;
+use super::{ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::uploads::{MAX_UPLOAD_BYTES, UploadError};
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/upload", post(upload))
-        .layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .post("/api/upload", upload)
+        .map_router(|router| router.layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)))
 }
 
 async fn upload(

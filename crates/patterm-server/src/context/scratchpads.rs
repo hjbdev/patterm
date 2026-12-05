@@ -11,8 +11,7 @@ use super::{
     not_found, require, require_in, text_enum,
 };
 use crate::database::Database;
-use crate::error::AppResult;
-use crate::mcp::refused;
+use crate::error::{AppError, AppResult};
 use crate::time::now_iso;
 
 /// Bodies are limited to this many UTF-16 units, as in TypeScript.
@@ -225,7 +224,7 @@ pub async fn update(
         (_, None) => current,
     };
     if body.encode_utf16().count() > MAX_BODY {
-        return Err(refused(format!(
+        return Err(AppError::refused(format!(
             "Scratchpad body exceeds {MAX_BODY} characters"
         )));
     }

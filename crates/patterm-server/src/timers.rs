@@ -24,7 +24,8 @@ use tokio::time::Instant;
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
-use crate::events::{self, DataChanged};
+use crate::events;
+use crate::util::lock;
 
 /// How often idle and report watches look again.
 const WATCH_POLL: Duration = Duration::from_millis(500);
@@ -1835,13 +1836,7 @@ async fn forget(db: &Database, timer_id: &str) -> AppResult<()> {
 }
 
 async fn changed(app: &App) {
-    events::dispatch(
-        app,
-        DataChanged {
-            topics: vec![ChangeTopic::Workbench],
-        },
-    )
-    .await;
+    events::data_changed(app, &[ChangeTopic::Workbench]).await;
 }
 
 fn now_ms() -> i64 {
@@ -1854,10 +1849,4 @@ fn unix_ms(iso: &str) -> Option<i64> {
 
 fn iso_ms(ms: i64) -> String {
     Timestamp::from_millisecond(ms).map_or_else(|_| crate::time::now_iso(), crate::time::iso)
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

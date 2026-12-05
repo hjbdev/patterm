@@ -2,7 +2,6 @@
 //! and running them. The client builds most agent commands; the server adds
 //! Close finished subagents, which needs the timeline.
 
-use axum::http::StatusCode;
 use patterm_protocol::palette::{
     Command, CommandContext, CommandGroup, CommandInput, CommandKind, CommandList, CommandResult,
     CommandTarget, Navigate, RendererAction, RunCommand,
@@ -100,7 +99,7 @@ pub async fn run(app: &App, request: RunCommand) -> AppResult<CommandResult> {
     let id = request.id.as_str();
     let confirmed = request.input.get("confirmed") == Some(&Value::Bool(true));
     if app.lifecycle.stopping() && id != "renderer:quit" {
-        return Err(refused("Patterm is shutting down"));
+        return Err(AppError::refused("Patterm is shutting down"));
     }
     if let Some(navigation) = id.strip_prefix("navigate:") {
         return navigate(navigation).map(navigated);
@@ -117,14 +116,14 @@ pub async fn run(app: &App, request: RunCommand) -> AppResult<CommandResult> {
     }
     if id == "renderer:quit" {
         if !confirmed && quit_confirmation(app).await?.is_some() {
-            return Err(refused("Confirm Quit and stop all before shutting down"));
+            return Err(AppError::refused("Confirm Quit and stop all before shutting down"));
         }
         quit::quit(app).await?;
         return Ok(renderer(RendererAction::Quit));
     }
     if id == "project:create" {
         let path =
-            text(&request.input, "path").ok_or_else(|| refused("Project path is required"))?;
+            text(&request.input, "path").ok_or_else(|| AppError::refused("Project path is required"))?;
         let created = crate::projects::create(
             app,
             NewProject {
@@ -146,7 +145,7 @@ pub async fn run(app: &App, request: RunCommand) -> AppResult<CommandResult> {
     }
     if id == "app:restart-agents" {
         if !confirmed {
-            return Err(refused("Confirm restarting the agents first"));
+            return Err(AppError::refused("Confirm restarting the agents first"));
         }
         let result = app.restarts.restart_all(app).await?;
         return Ok(CommandResult {
@@ -160,7 +159,7 @@ pub async fn run(app: &App, request: RunCommand) -> AppResult<CommandResult> {
             .context
             .active_project_id
             .clone()
-            .ok_or_else(|| refused("No active project"))?;
+            .ok_or_else(|| AppError::refused("No active project"))?;
         let resumed = crate::agents::resume::resume(
             app,
             crate::agents::resume::Conversation {
@@ -198,7 +197,7 @@ pub async fn run(app: &App, request: RunCommand) -> AppResult<CommandResult> {
             Some(("resume", timer_id)) if !timer_id.is_empty() => {
                 app.timers.resume(app, timer_id).await?
             }
-            _ => return Err(refused(&format!("unknown timer command {id}"))),
+            _ => return Err(AppError::refused(format!("unknown timer command {id}"))),
         }
         return Ok(CommandResult {
             refresh: true,
@@ -212,7 +211,7 @@ pub async fn run(app: &App, request: RunCommand) -> AppResult<CommandResult> {
         "spawn:terminal" => Some(CreateProcess::default()),
         "spawn:process" => {
             let command =
-                text(&request.input, "command").ok_or_else(|| refused("Command is required"))?;
+                text(&request.input, "command").ok_or_else(|| AppError::refused("Command is required"))?;
             Some(CreateProcess {
                 name: text(&request.input, "name"),
                 command: Some(command),
@@ -226,7 +225,7 @@ pub async fn run(app: &App, request: RunCommand) -> AppResult<CommandResult> {
         let project_id = request
             .context
             .active_project_id
-            .ok_or_else(|| refused("No active project"))?;
+            .ok_or_else(|| AppError::refused("No active project"))?;
         let created = processes::create(
             app,
             CreateProcess {
@@ -245,7 +244,7 @@ pub async fn run(app: &App, request: RunCommand) -> AppResult<CommandResult> {
             ..CommandResult::default()
         });
     }
-    Err(refused(&format!("unknown command {id}")))
+    Err(AppError::refused(format!("unknown command {id}")))
 }
 
 /// `worktree:create`, `worktree:link`, `worktree:shell:<id>` and
@@ -266,7 +265,7 @@ async fn run_worktree_command(app: &App, request: &RunCommand) -> AppResult<Opti
         .context
         .active_project_id
         .clone()
-        .ok_or_else(|| refused("No active project"))?;
+        .ok_or_else(|| AppError::refused("No active project"))?;
     let input = &request.input;
     let value = |key| text(input, key).or_else(|| text(input, "value"));
     let opened = |terminal_process_id: Option<String>| CommandResult {
@@ -283,7 +282,7 @@ async fn run_worktree_command(app: &App, request: &RunCommand) -> AppResult<Opti
     };
     match id {
         "worktree:create" => {
-            let name = value("name").ok_or_else(|| refused("A worktree needs a name"))?;
+            let name = value("name").ok_or_else(|| AppError::refused("A worktree needs a name"))?;
             worktrees::create(
                 app,
                 &project_id,
@@ -301,7 +300,7 @@ async fn run_worktree_command(app: &App, request: &RunCommand) -> AppResult<Opti
         }
         "worktree:link" => {
             let worktree_path =
-                value("worktree_path").ok_or_else(|| refused("Worktree path is required"))?;
+                value("worktree_path").ok_or_else(|| AppError::refused("Worktree path is required"))?;
             worktrees::link(
                 app,
                 &project_id,
@@ -318,7 +317,7 @@ async fn run_worktree_command(app: &App, request: &RunCommand) -> AppResult<Opti
         _ => {
             let worktree_id = id
                 .strip_prefix("worktree:shell:")
-                .ok_or_else(|| refused(&format!("unknown command {id}")))?;
+                .ok_or_else(|| AppError::refused(format!("unknown command {id}")))?;
             let created = processes::create(
                 app,
                 CreateProcess {
@@ -342,20 +341,20 @@ async fn run_process_command(
     let (action, process_id) = command
         .split_once(':')
         .filter(|(_, process_id)| !process_id.is_empty())
-        .ok_or_else(|| refused("Process id is required"))?;
+        .ok_or_else(|| AppError::refused("Process id is required"))?;
     match action {
         "rename" => {
             let name = text(input, "name")
                 .or_else(|| text(input, "value"))
-                .ok_or_else(|| refused("Name is required"))?;
+                .ok_or_else(|| AppError::refused("Name is required"))?;
             processes::rename(app, process_id, &name).await?;
         }
         "close-finished" if !confirmed => {
-            return Err(refused("Confirm closing the finished subagents first"));
+            return Err(AppError::refused("Confirm closing the finished subagents first"));
         }
         // A paired host's process IDs hold a colon.
         "close-finished" if process_id.contains(':') => {
-            return Err(refused(
+            return Err(AppError::refused(
                 "Close finished subagents on the host that runs them.",
             ));
         }
@@ -364,7 +363,7 @@ async fn run_process_command(
                 processes::close(app, &child.process_id).await?;
             }
         }
-        "close" if !confirmed => return Err(refused("Confirm closing it first")),
+        "close" if !confirmed => return Err(AppError::refused("Confirm closing it first")),
         "close" => {
             processes::close(app, process_id).await?;
         }
@@ -375,7 +374,7 @@ async fn run_process_command(
             processes::restart(app, process_id).await?;
         }
         _ => {
-            return Err(refused(&format!(
+            return Err(AppError::refused(format!(
                 "unknown process command process:{command}"
             )));
         }
@@ -725,7 +724,7 @@ fn project_rows(snapshot: &WorkbenchSnapshot, active: Option<&ProjectWorkbench>)
 /// `navigate:<kind>:<project>[:<tail>]`, each part URL-encoded, because a
 /// paired host's IDs hold a colon.
 fn navigate(navigation: &str) -> AppResult<Navigate> {
-    let unknown = || refused(&format!("unknown navigation command navigate:{navigation}"));
+    let unknown = || AppError::refused(format!("unknown navigation command navigate:{navigation}"));
     let mut parts = navigation.split(':').map(decode);
     let (Some(kind), Some(project_id)) = (parts.next(), parts.next()) else {
         return Err(unknown());
@@ -875,11 +874,7 @@ fn decode(part: &str) -> AppResult<String> {
     percent_decode_str(part)
         .decode_utf8()
         .map(Into::into)
-        .map_err(|_| refused("A command ID is not URL-encoded"))
-}
-
-fn refused(message: &str) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message.to_owned())
+        .map_err(|_| AppError::refused("A command ID is not URL-encoded"))
 }
 
 fn restart_all_message(result: &patterm_protocol::agents::AgentsRestarted) -> String {

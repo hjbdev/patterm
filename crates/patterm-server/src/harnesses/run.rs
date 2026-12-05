@@ -101,25 +101,12 @@ async fn capture_with(run: Run<'_>, process_group: bool) -> Option<Output> {
         Ok((_, _, Err(_))) => None,
         Err(_) => {
             let _ = child.start_kill();
-            kill_group(group);
+            crate::util::kill_process_group(group);
             let _ = child.wait().await;
             None
         }
     }
 }
-
-#[cfg(unix)]
-fn kill_group(pid: Option<u32>) {
-    if let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) {
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pid),
-            nix::sys::signal::Signal::SIGKILL,
-        );
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_group(_pid: Option<u32>) {}
 
 /// Reads a pipe to its end, keeping at most `limit` bytes.
 async fn drain(mut pipe: impl AsyncRead + Unpin, limit: usize) -> (Vec<u8>, bool) {

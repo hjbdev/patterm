@@ -29,11 +29,12 @@ use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::events;
-use crate::mcp::{Call, Caller, refused};
+use crate::mcp::{Call, Caller};
 use crate::pairing::hosts::{self, valid_host_name};
 use crate::pairing::{PeerCaller, PeerError, Peers, projects};
 use crate::time::now_iso;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
+use crate::util::lock;
 
 /// Reads that run for another host as the owner, within the linked project.
 pub const REMOTE_CONTEXT_READ_TOOLS: &[&str] = &[
@@ -139,7 +140,7 @@ pub async fn host_named(db: &Database, name: &str) -> AppResult<hosts::Peer> {
         return Ok(peer.clone());
     }
     let names: Vec<&str> = peers.iter().map(|peer| peer.name.as_str()).collect();
-    Err(refused(format!(
+    Err(AppError::refused(format!(
         "No paired host is called {name}. Paired hosts: {}.",
         if names.is_empty() {
             "none".to_owned()
@@ -159,7 +160,7 @@ pub async fn remote_project(
         return Ok(remote);
     }
     let name = peer_name(db, host_id).await?;
-    Err(refused(format!(
+    Err(AppError::refused(format!(
         "This project is not linked with {name}. Link it in Settings → Hosts."
     )))
 }
@@ -183,7 +184,7 @@ pub(crate) async fn remote_project_in(
     .fetch_optional(&mut *tx)
     .await?;
     let name = name.unwrap_or_else(|| "that host".to_owned());
-    Err(refused(format!(
+    Err(AppError::refused(format!(
         "This project is not linked with {name}. Link it in Settings → Hosts."
     )))
 }
@@ -204,7 +205,7 @@ pub async fn read(
     arguments: Value,
 ) -> AppResult<Value> {
     if !REMOTE_READ_TOOLS.contains(&tool) {
-        return Err(refused(format!(
+        return Err(AppError::refused(format!(
             "{tool} cannot run on another host. Agents on other hosts can only be read and messaged."
         )));
     }
@@ -242,7 +243,7 @@ pub async fn routine(
     agent: RoutineAgent,
 ) -> AppResult<Value> {
     if !REMOTE_ROUTINE_TOOLS.contains(&tool) {
-        return Err(refused(format!("{tool} cannot run on another host.")));
+        return Err(AppError::refused(format!("{tool} cannot run on another host.")));
     }
     let remote = remote_project(&app.db, host_id, project_id).await?;
     let name = peer_name(&app.db, host_id).await?;
@@ -478,12 +479,12 @@ pub async fn send(
     body: &str,
 ) -> AppResult<SendResult> {
     let Some(from) = sender.process_id.as_deref() else {
-        return Err(refused(
+        return Err(AppError::refused(
             "send_message: only agents can message agents on other hosts",
         ));
     };
     if body.len() > MESSAGE_MAX_BYTES {
-        return Err(refused(
+        return Err(AppError::refused(
             "send_message: messages to other hosts are limited to 64 KB; put details in a scratchpad and point to it",
         ));
     }
@@ -572,13 +573,13 @@ pub async fn send(
     match enqueued {
         Enqueued::Queued => {}
         Enqueued::Full => {
-            return Err(refused(format!(
+            return Err(AppError::refused(format!(
                 "send_message: too many messages are waiting for {}; wait until it reconnects.",
                 target.name
             )));
         }
         Enqueued::Unlinked => {
-            return Err(refused(format!(
+            return Err(AppError::refused(format!(
                 "This project is not linked with {}. Link it in Settings → Hosts.",
                 target.name
             )));
@@ -1661,7 +1662,7 @@ async fn context_read(
             format!("{tool} cannot run for another host."),
         )
     })?;
-    checked.map_err(|problem| refused(format!("invalid arguments for {tool}: {problem}")))?;
+    checked.map_err(|problem| AppError::refused(format!("invalid arguments for {tool}: {problem}")))?;
     let actor = ContextActor::user(&app.db, project_id).await?;
     let raw = operations::run_as_user(app, tool, &actor, arguments).await?;
     Ok(serde_json::from_str(raw.get())?)
@@ -1723,10 +1724,4 @@ pub async fn serve_routine(app: &App, caller: &PeerCaller, params: Value) -> App
         agent: input.agent,
     })
     .await
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

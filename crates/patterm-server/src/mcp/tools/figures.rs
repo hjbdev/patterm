@@ -17,7 +17,7 @@ use crate::browser::preview;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::figures::{self, MAX_HTML_CHARS, TEMPLATE_NAME, TEMPLATE_NAME_MESSAGE, page, templates};
-use crate::mcp::{Availability, Call, Caller, Registry, refused};
+use crate::mcp::{Availability, Call, Caller, Registry};
 
 const LAYOUT_GUIDE: &str = "The page sits inside the reply, on the transcript background: no page background, no outer padding, no card or title banner (the title is shown for you), and fluid width (the column is 320 to 900 px). The frame grows to fit the page, so give charts a fixed pixel height and never size anything to the viewport: no vh units, window.innerHeight, or height:100% on html or body. Never set preserveAspectRatio=\"none\": it stretches text. Size SVG to its width (redraw on resize) and keep labels inside it. Boxes that need their own surface use var(--muted) or a 1px var(--border) with border-radius var(--radius) and 16px padding. Keep text 13 to 14 px; use muted text, not colour, for secondary detail.";
 const THEME_GUIDE: &str = "Theme variables are set on :root: --background, --foreground, --card, --popover, --muted, --muted-foreground, --border, --primary, --primary-foreground, --accent, --success, --warning, --destructive, --chart-1, --chart-2, --chart-3, --chart-4, --chart-5, --chart-6, --radius, --font-sans, --font-mono. Use --chart-1..6 for series in order, --success/--warning/--destructive only for good/warn/bad meaning, --accent for one highlight. Tables, links and code already follow the theme.";
@@ -131,7 +131,7 @@ async fn switched_on(db: &Database, tool: &str) -> AppResult<()> {
     if figures::enabled(db).await? {
         Ok(())
     } else {
-        Err(refused(turned_off(tool)))
+        Err(AppError::refused(turned_off(tool)))
     }
 }
 
@@ -148,7 +148,7 @@ impl Fields {
         accepted: &[&str],
     ) -> AppResult<Self> {
         if let Some(unknown) = args.keys().find(|key| !accepted.contains(&key.as_str())) {
-            return Err(refused(format!(
+            return Err(AppError::refused(format!(
                 "invalid arguments for {tool}: {unknown} is not an accepted argument"
             )));
         }
@@ -156,7 +156,7 @@ impl Fields {
     }
 
     fn invalid(&self, field: &str, problem: &str) -> AppError {
-        refused(format!(
+        AppError::refused(format!(
             "invalid arguments for {}: {field} {problem}",
             self.tool
         ))
@@ -331,7 +331,7 @@ async fn preview(app: &App, caller: &Caller, args: &Map<String, Value>) -> AppRe
     }
     if !issues.is_empty() {
         issues.truncate(8);
-        return Err(refused(format!("html_preview: {}", issues.join("; "))));
+        return Err(AppError::refused(format!("html_preview: {}", issues.join("; "))));
     }
     #[allow(
         clippy::cast_possible_truncation,
@@ -363,7 +363,7 @@ async fn preview(app: &App, caller: &Caller, args: &Map<String, Value>) -> AppRe
     let prepared = page::prepare(&page::replace_images(html, &urls), &fonts);
     let drawn = preview::capture(app, prepared, width)
         .await
-        .map_err(refused)?;
+        .map_err(AppError::refused)?;
     let mut reply = Map::new();
     reply.insert("width".into(), json!(drawn.width));
     reply.insert("contentHeight".into(), json!(drawn.content_height));

@@ -19,7 +19,7 @@ pub use fence::{Closed, Entry, LaunchFence};
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
-use crate::events::{self, DataChanged};
+use crate::events;
 use crate::paths::{self, utf8};
 use crate::timeline::{Actor, TimelineEvent};
 
@@ -128,13 +128,13 @@ pub async fn create(app: &App, input: NewProject, actor: &Actor) -> AppResult<Cr
     match std::fs::metadata(&folder) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => {
-            return Err(refused(format!(
+            return Err(AppError::refused(format!(
                 "path is not a directory: {}",
                 folder.display()
             )));
         }
         Err(_) => {
-            return Err(refused(format!(
+            return Err(AppError::refused(format!(
                 "path does not exist: {}",
                 folder.display()
             )));
@@ -162,7 +162,7 @@ pub async fn create(app: &App, input: NewProject, actor: &Actor) -> AppResult<Cr
         None => is_internal_folder(&mut tx, &folder).await?,
     };
     if internal {
-        return Err(refused(format!(
+        return Err(AppError::refused(format!(
             "path belongs to Patterm's internal project: {path}"
         )));
     }
@@ -262,7 +262,7 @@ pub async fn rename(
 pub async fn remove(app: &App, project_id: &str, actor: &Actor) -> AppResult<()> {
     let project = find(&app.db, project_id).await?;
     if project.kind == ProjectKind::Personal {
-        return Err(refused(
+        return Err(AppError::refused(
             "The Personal project cannot be removed. Turn it off in Settings › Appearance to hide it."
                 .to_owned(),
         ));
@@ -355,13 +355,7 @@ async fn find_for_update_in(
 }
 
 async fn changed(app: &App) {
-    events::dispatch(
-        app,
-        DataChanged {
-            topics: vec![ChangeTopic::Workbench],
-        },
-    )
-    .await;
+    events::data_changed(app, &[ChangeTopic::Workbench]).await;
 }
 
 /// An absolute path, with `~/` expanded and `.` and `..` resolved.
@@ -369,7 +363,7 @@ fn resolve(requested: &str) -> AppResult<PathBuf> {
     let expanded = paths::expand_home(requested, &paths::home()?);
     // A relative path would resolve against the server's working directory.
     if !expanded.is_absolute() {
-        return Err(refused(format!(
+        return Err(AppError::refused(format!(
             "path must be absolute or start with ~/: {requested}"
         )));
     }
@@ -382,11 +376,11 @@ fn create_directory(folder: &Path) -> AppResult<bool> {
     match std::fs::create_dir(folder) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(refused(format!(
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(AppError::refused(format!(
             "parent directory does not exist: {}",
             folder.parent().unwrap_or(folder).display()
         ))),
-        Err(error) => Err(refused(format!(
+        Err(error) => Err(AppError::refused(format!(
             "could not create {}: {error}",
             folder.display()
         ))),
@@ -413,8 +407,4 @@ fn unknown(project_id: &str) -> AppError {
         StatusCode::NOT_FOUND,
         format!("unknown project {project_id}"),
     )
-}
-
-fn refused(message: String) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
 }

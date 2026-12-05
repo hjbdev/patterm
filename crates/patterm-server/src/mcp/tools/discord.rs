@@ -9,8 +9,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::bots::settings;
-use crate::error::AppResult;
-use crate::mcp::{Availability, Call, Caller, Registry, refused};
+use crate::error::{AppError, AppResult};
+use crate::mcp::{Availability, Call, Caller, Registry};
 
 pub fn register(registry: &mut Registry) {
     registry
@@ -72,7 +72,7 @@ async fn reply(call: Call, args: ReplyArgs) -> AppResult<Value> {
         None
     };
     let Some(bot_id) = bot_id else {
-        return Err(refused(
+        return Err(AppError::refused(
             "discord_reply: only bots with Discord turned on can call this",
         ));
     };
@@ -80,13 +80,13 @@ async fn reply(call: Call, args: ReplyArgs) -> AppResult<Value> {
         .await?
         .is_some_and(|bot| bot.discord.enabled)
     {
-        return Err(refused(
+        return Err(AppError::refused(
             "discord_reply: only bots with Discord turned on can call this",
         ));
     }
     let message_id = args.message_id.trim();
     if !is_snowflake(message_id) {
-        return Err(refused(
+        return Err(AppError::refused(
             "discord_reply: use the message ID from the [Discord message …] line",
         ));
     }

@@ -4,24 +4,24 @@
 
 use std::time::Duration;
 
+use axum::Json;
 use axum::extract::State;
-use axum::routing::get;
-use axum::{Json, Router};
 use patterm_protocol::remote::{
     RemoteAccess, RemoteAccessMode, RemoteAccessSaved, RemoteAccessView,
 };
 
-use super::ApiJson;
+use super::{ApiJson, ApiRouter};
 use crate::app::App;
-use crate::error::AppResult;
-use crate::mcp::refused;
+use crate::error::{AppError, AppResult};
 use crate::remote;
 
 /// Long enough for the reply to reach the browser first.
 const RESTART_AFTER: Duration = Duration::from_millis(250);
 
-pub fn routes() -> Router<App> {
-    Router::new().route("/api/access/remote", get(show).post(update))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/access/remote", show)
+        .post("/api/access/remote", update)
 }
 
 async fn show(State(app): State<App>) -> AppResult<Json<RemoteAccessView>> {
@@ -39,20 +39,20 @@ async fn update(
                 .any(|address| address.to_string() == bind)
         });
         if !ours {
-            return Err(refused("Choose one of this machine's addresses"));
+            return Err(AppError::refused("Choose one of this machine's addresses"));
         }
     }
     if input.mode == RemoteAccessMode::Tailscale {
-        let state = app.tailscale.state().await.map_err(refused)?;
+        let state = app.tailscale.state().await.map_err(AppError::refused)?;
         if input.owner_login.is_some() && input.owner_login != state.owner_login {
-            return Err(refused(
+            return Err(AppError::refused(
                 "Only this machine's own Tailscale login can be the owner",
             ));
         }
     }
     app.access
         .set_remote_access(input)
-        .map_err(|error| refused(error.to_string()))?;
+        .map_err(|error| AppError::refused(error.to_string()))?;
     // The address and origin are fixed at startup.
     let restarting = app.config.supervised;
     if restarting {

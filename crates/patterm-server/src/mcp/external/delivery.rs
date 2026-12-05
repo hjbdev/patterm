@@ -512,7 +512,7 @@ pub async fn launch_entries(
             };
             let (overrides, headers_helpers) =
                 codex_overrides(&servers, &shim, proxy.as_deref(), &socket, &native)
-                    .map_err(crate::mcp::refused)?;
+                    .map_err(crate::error::AppError::refused)?;
             LaunchEntries::Codex {
                 overrides,
                 headers_helpers,
@@ -526,7 +526,7 @@ pub async fn launch_entries(
                 env: BTreeMap::from([(SOCKET.to_owned(), socket.clone())]),
             },
         )),
-        other => return Err(crate::mcp::refused(format!("unknown harness: {other}"))),
+        other => return Err(crate::error::AppError::refused(format!("unknown harness: {other}"))),
     })
 }
 

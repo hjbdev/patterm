@@ -42,12 +42,7 @@ impl AntigravityQuota {
     /// this executable has not been tried in the last minute. The response
     /// waits only for the executable lookup, never for the native command.
     pub async fn refresh(&self, app: &App) -> AppResult<()> {
-        if self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pending
-        {
+        if crate::util::lock(&self.state).pending {
             return Ok(());
         }
         let Some(executable) = crate::harnesses::executable(&app.db, HarnessId::Agy).await? else {
@@ -55,10 +50,7 @@ impl AntigravityQuota {
         };
         let at = now_ms();
         {
-            let mut state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = crate::util::lock(&self.state);
             if state.pending {
                 return Ok(());
             }
@@ -80,10 +72,7 @@ impl AntigravityQuota {
                 // message and leave the last dated observation in place.
                 tracing::debug!("antigravity quota refresh failed");
             }
-            this.state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pending = false;
+            crate::util::lock(&this.state).pending = false;
         });
         Ok(())
     }
@@ -108,10 +97,7 @@ impl AntigravityQuota {
         .fetch_optional(app.db.read())
         .await?;
         let due = {
-            let state = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let state = crate::util::lock(&self.state);
             state
                 .last
                 .as_ref()

@@ -20,7 +20,7 @@ use sqlx::SqliteConnection;
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
-use crate::events::{self, DataChanged};
+use crate::events;
 use crate::settings;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
@@ -183,16 +183,6 @@ async fn write_in(tx: &mut SqliteConnection, value: &StatusLabelSettings) -> App
     Ok(())
 }
 
-async fn changed(app: &App, topics: &[ChangeTopic]) {
-    events::dispatch(
-        app,
-        DataChanged {
-            topics: topics.to_vec(),
-        },
-    )
-    .await;
-}
-
 /// Label names by ID, for listings.
 pub async fn names(db: &Database) -> AppResult<HashMap<String, String>> {
     Ok(settings(db)
@@ -289,7 +279,7 @@ pub async fn save(app: &App, input: SaveStatusLabel) -> AppResult<StatusLabelSet
     let saved = StatusLabelSettings { labels };
     write_in(&mut tx, &saved).await?;
     tx.commit().await?;
-    changed(app, &[ChangeTopic::Settings, ChangeTopic::Workbench]).await;
+    events::data_changed(app, &[ChangeTopic::Settings, ChangeTopic::Workbench]).await;
     Ok(saved)
 }
 
@@ -312,7 +302,7 @@ pub async fn delete(app: &App, id: &str) -> AppResult<StatusLabelSettings> {
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    changed(app, &[ChangeTopic::Settings, ChangeTopic::Workbench]).await;
+    events::data_changed(app, &[ChangeTopic::Settings, ChangeTopic::Workbench]).await;
     Ok(saved)
 }
 
@@ -351,7 +341,7 @@ pub async fn create(
     };
     tx.commit().await?;
     if result.1 {
-        changed(app, &[ChangeTopic::Settings, ChangeTopic::Workbench]).await;
+        events::data_changed(app, &[ChangeTopic::Settings, ChangeTopic::Workbench]).await;
     }
     Ok(result)
 }
@@ -450,7 +440,7 @@ pub async fn set(
     .append_in(&mut tx)
     .await?;
     tx.commit().await?;
-    changed(app, &[ChangeTopic::Workbench]).await;
+    events::data_changed(app, &[ChangeTopic::Workbench]).await;
     Ok(PinnedStatusLabel {
         label: label.map(|label| StatusLabelBadge {
             id: label.id,
@@ -488,6 +478,6 @@ pub async fn user_input(app: &App, process_id: &str) -> AppResult<()> {
     .append_in(&mut tx)
     .await?;
     tx.commit().await?;
-    changed(app, &[ChangeTopic::Workbench]).await;
+    events::data_changed(app, &[ChangeTopic::Workbench]).await;
     Ok(())
 }

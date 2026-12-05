@@ -26,6 +26,7 @@ use super::start::{self, Request};
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
+use crate::util::lock;
 
 const WORKING: &str = "This agent is working, and restarting would stop its turn. Wait for it to finish or stop the response first.";
 
@@ -541,10 +542,4 @@ fn message(error: &AppError) -> String {
 
 fn refused(message: impl Into<String>) -> AppError {
     AppError::http(StatusCode::CONFLICT, message.into())
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

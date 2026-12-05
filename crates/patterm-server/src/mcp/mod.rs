@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 pub use availability::Availability;
 pub use callers::Caller;
-pub use registry::{Effect, Registry, Tools, refused};
+pub use registry::{Effect, Registry, Tools};
 pub use socket::McpSocket;
 
 /// One agent's call to a tool.

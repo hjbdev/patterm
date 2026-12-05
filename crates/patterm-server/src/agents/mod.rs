@@ -40,10 +40,11 @@ use tokio::sync::mpsc;
 use crate::app::App;
 use crate::conversations::archive;
 use crate::error::{AppError, AppResult};
-use crate::events::{self, ActivityChanged, DataChanged, PendingChanged};
+use crate::events::{self, ActivityChanged, PendingChanged};
 use crate::harness::Update;
 use crate::hosts::{Frame, HostError};
 use crate::time::now_iso;
+use crate::util::lock;
 /// One live session the server follows.
 #[derive(Debug, Clone)]
 struct Followed {
@@ -477,7 +478,7 @@ impl Agents {
         if changed.rows_affected() == 0 {
             return Ok(());
         }
-        changed_topics(app, &[ChangeTopic::Workbench]).await;
+        events::data_changed(app, &[ChangeTopic::Workbench]).await;
         events::dispatch(
             app,
             ActivityChanged {
@@ -510,7 +511,7 @@ impl Agents {
         .execute(app.db.write())
         .await?;
         if changed.rows_affected() > 0 {
-            changed_topics(app, &[ChangeTopic::Workbench]).await;
+            events::data_changed(app, &[ChangeTopic::Workbench]).await;
         }
         Ok(())
     }
@@ -530,7 +531,7 @@ impl Agents {
         .execute(app.db.write())
         .await?;
         if changed.rows_affected() > 0 {
-            changed_topics(app, &[ChangeTopic::Workbench]).await;
+            events::data_changed(app, &[ChangeTopic::Workbench]).await;
         }
         Ok(())
     }
@@ -554,7 +555,7 @@ impl Agents {
         .execute(app.db.write())
         .await?;
         if changed.rows_affected() > 0 {
-            changed_topics(app, &[ChangeTopic::Workbench]).await;
+            events::data_changed(app, &[ChangeTopic::Workbench]).await;
         }
         Ok(())
     }
@@ -985,20 +986,6 @@ fn activity(status: DeliveryStatus) -> &'static str {
     }
 }
 
-pub(crate) async fn changed(app: &App, topics: &[ChangeTopic]) {
-    changed_topics(app, topics).await;
-}
-
-async fn changed_topics(app: &App, topics: &[ChangeTopic]) {
-    events::dispatch(
-        app,
-        DataChanged {
-            topics: topics.to_vec(),
-        },
-    )
-    .await;
-}
-
 /// A host's refusal is the caller's to see, in the harness's own words,
 /// which are written for people. A transport failure is the server's: the
 /// caller gets what to do next, and only the kind of failure is logged,
@@ -1032,10 +1019,4 @@ fn not_found(session_id: &str) -> AppError {
         StatusCode::NOT_FOUND,
         format!("unknown session: {session_id}"),
     )
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

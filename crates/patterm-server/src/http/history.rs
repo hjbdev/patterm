@@ -3,10 +3,9 @@
 
 use std::sync::LazyLock;
 
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use patterm_history::{
     ConversationList, ConversationPage, ConversationSearch, Families, FamiliesQuery, FamilySearch,
     GetQuery, ListQuery, MediaData, MediaList, Provider, ResumedConversation,
@@ -17,20 +16,20 @@ use patterm_protocol::history::{
 };
 use regex::Regex;
 
-use super::{ApiJson, ApiQuery};
+use super::{ApiJson, ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::history::sources;
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/projects/{project}/history", get(list))
-        .route("/api/projects/{project}/history/families", get(families))
-        .route("/api/projects/{project}/history/search", get(search))
-        .route("/api/projects/{project}/media", get(media))
-        .route("/api/projects/{project}/media/{sha256}", get(media_data))
-        .route("/api/history/conversations/{conversation}", get(conversation))
-        .route("/api/history/resume", post(resume))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/projects/{project}/history", list)
+        .get("/api/projects/{project}/history/families", families)
+        .get("/api/projects/{project}/history/search", search)
+        .get("/api/projects/{project}/media", media)
+        .get("/api/projects/{project}/media/{sha256}", media_data)
+        .get("/api/history/conversations/{conversation}", conversation)
+        .post("/api/history/resume", resume)
 }
 
 static SHA256: LazyLock<Regex> =

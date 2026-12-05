@@ -1,18 +1,17 @@
 //! `GET /api/search`: keyword search over app records, for the owner.
 
+use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
-use axum::routing::get;
-use axum::{Json, Router};
 use patterm_protocol::search::{SearchQuery, SearchResponse};
 
-use super::ApiQuery;
+use super::{ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::search::{self, DEFAULT_LIMIT, MAX_LIMIT, Search};
 
-pub fn routes() -> Router<App> {
-    Router::new().route("/api/search", get(show))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new().get("/api/search", show)
 }
 
 async fn show(

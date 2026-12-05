@@ -10,7 +10,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::error::{AppError, AppResult};
-use crate::mcp::{Call, Registry, refused};
+use crate::mcp::{Call, Registry};
 use crate::status_labels::{self, Source};
 
 pub fn register(registry: &mut Registry) {
@@ -35,7 +35,7 @@ pub fn register(registry: &mut Registry) {
         ])
         .handle(async |call: Call, args: StatusSet| {
             let Some(process_id) = call.caller.process_id.as_deref() else {
-                return Err(refused(
+                return Err(AppError::refused(
                     "status_set requires an authenticated agent session on this host",
                 ));
             };

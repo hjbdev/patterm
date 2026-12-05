@@ -9,8 +9,8 @@ use serde_json::{Map, Value};
 
 use crate::app::App;
 use crate::cross_host::{self, REMOTE_READ_TOOLS};
-use crate::error::AppResult;
-use crate::mcp::{Call, Caller, Registry, refused};
+use crate::error::{AppError, AppResult};
+use crate::mcp::{Call, Caller, Registry};
 
 pub fn register(registry: &mut Registry) {
     registry
@@ -62,7 +62,7 @@ fn reaches_hosts(caller: &Caller) -> bool {
 
 async fn host_read(call: Call, args: HostRead) -> AppResult<Value> {
     if !reaches_hosts(&call.caller) {
-        return Err(refused(
+        return Err(AppError::refused(
             "host_read: only agents in a linked project can read other hosts",
         ));
     }
@@ -96,13 +96,13 @@ pub async fn route(app: &App, name: &str, args: &Value, caller: &Caller) -> Opti
         Err(error) => return Some(Err(error)),
     };
     if !REMOTE_READ_TOOLS.contains(&name) {
-        return Some(Err(refused(format!(
+        return Some(Err(AppError::refused(format!(
             "{name} cannot act on {}, an agent on another host. Send it a message with send_message instead.",
             target.address
         ))));
     }
     if caller.has_workspace_scope() {
-        return Some(Err(refused(
+        return Some(Err(AppError::refused(
             "Only agents in a linked project can read agents on other hosts.",
         )));
     }
@@ -123,13 +123,13 @@ async fn routine(
     let host = host
         .as_str()
         .filter(|host| !host.is_empty())
-        .ok_or_else(|| refused("host must be a paired host name"))?;
+        .ok_or_else(|| AppError::refused("host must be a paired host name"))?;
     let Some(process_id) = caller
         .process_id
         .clone()
         .filter(|_| !caller.has_workspace_scope() && caller.session_role != "remote")
     else {
-        return Err(refused(format!(
+        return Err(AppError::refused(format!(
             "{name}: only agents in a linked project can use routines on other hosts"
         )));
     };

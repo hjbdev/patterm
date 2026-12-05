@@ -47,26 +47,26 @@ pub async fn start(app: &App, request: Request) -> AppResult<Launched> {
 async fn start_agent(app: &App, request: Request) -> AppResult<Launched> {
     let role = request.session_role.as_str();
     if role == "bot" && request.bot_id.is_none() {
-        return Err(unprocessable(
+        return Err(AppError::refused(
             "bot sessions, and only they and the assistant, have a bot_id",
         ));
     }
     if role != "bot" && role != "assistant" && request.bot_id.is_some() {
-        return Err(unprocessable(
+        return Err(AppError::refused(
             "bot sessions, and only they and the assistant, have a bot_id",
         ));
     }
     let selection = selection(&app.db, &request).await?;
     let harness = selection.harness;
     if selection.service_tier.is_some() && !AgentCapabilities::of(harness).features.service_tier {
-        return Err(unprocessable(format!(
+        return Err(AppError::refused(format!(
             "{} does not support service tier overrides",
             launch::display_name(harness.as_str())
         )));
     }
     let executable = crate::harnesses::executable(&app.db, harness)
         .await?
-        .ok_or_else(|| unprocessable(format!("harness not available: {}", harness.as_str())))?;
+        .ok_or_else(|| AppError::refused(format!("harness not available: {}", harness.as_str())))?;
     // Checked before the launch, so a missing upload never leaves an agent
     // behind. References need the agent's directory; attachments don't.
     let (_, attachments) = if request.initial_attachments.is_empty() {
@@ -169,7 +169,7 @@ async fn selection(db: &Database, request: &Request) -> AppResult<LaunchSelectio
     if (request.resume.is_some() || request.bot_id.is_some()) && given(&request.preset).is_none() {
         let harness = request
             .harness
-            .ok_or_else(|| unprocessable("harness or preset is required"))?;
+            .ok_or_else(|| AppError::refused("harness or preset is required"))?;
         return Ok(LaunchSelection {
             harness,
             model: given(&request.model),
@@ -203,7 +203,7 @@ async fn directory(
             .bind(worktree_id)
             .fetch_optional(db.read())
             .await?;
-        return path.ok_or_else(|| unprocessable(format!("unknown worktree: {worktree_id}")));
+        return path.ok_or_else(|| AppError::refused(format!("unknown worktree: {worktree_id}")));
     }
     let path: Option<String> = sqlx::query_scalar("select path from projects where id = ?")
         .bind(project_id)
@@ -231,8 +231,4 @@ async fn abandon(app: &App, launched: &Launched, error: &str) {
     if let Err(stop) = app.agents.stop(app, &launched.process_id).await {
         tracing::debug!(%stop, process = launched.process_id, "a failed agent could not be stopped");
     }
-}
-
-fn unprocessable(message: impl Into<String>) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message.into())
 }

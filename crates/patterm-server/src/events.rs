@@ -3,7 +3,7 @@
 use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use patterm_protocol::changes::ChangeTopic;
 
@@ -130,11 +130,7 @@ pub struct EventFakeGuard {
 
 impl EventFakeGuard {
     pub fn dispatched<E: Clone + 'static>(&self) -> Vec<E> {
-        let recorded = self
-            .spy
-            .recorded
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let recorded = crate::util::lock(&self.spy.recorded);
         recorded
             .iter()
             .filter_map(|item| item.downcast_ref::<E>().cloned())
@@ -154,7 +150,7 @@ impl EventFakeGuard {
 
 impl Drop for EventFakeGuard {
     fn drop(&mut self) {
-        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = crate::util::lock(&self.slot);
         if slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, &self.spy)) {
             *slot = None;
         }
@@ -167,7 +163,7 @@ impl Events {
         let spy = Arc::new(EventSpy {
             recorded: Mutex::new(Vec::new()),
         });
-        let mut slot = self.spy.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = crate::util::lock(&self.spy);
         *slot = Some(Arc::clone(&spy));
         EventFakeGuard {
             slot: Arc::clone(&self.spy),
@@ -177,18 +173,11 @@ impl Events {
 
     /// Records `event` when a test fake is attached, returning whether one was active.
     pub fn record_if_faked<E: Clone + Send + Sync + 'static>(&self, event: &E) -> bool {
-        let spy = self
-            .spy
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let spy = crate::util::lock(&self.spy).clone();
         let Some(spy) = spy else {
             return false;
         };
-        spy.recorded
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Box::new(event.clone()));
+        crate::util::lock(&spy.recorded).push(Box::new(event.clone()));
         true
     }
 }
@@ -205,6 +194,17 @@ pub async fn dispatch<E: Dispatchable>(app: &App, event: E) {
         return;
     }
     E::run_listeners(app, &event).await;
+}
+
+/// Dispatches a `DataChanged` event for the given topics.
+pub async fn data_changed(app: &App, topics: &[ChangeTopic]) {
+    dispatch(
+        app,
+        DataChanged {
+            topics: topics.to_vec(),
+        },
+    )
+    .await;
 }
 
 impl Dispatchable for DataChanged {

@@ -14,7 +14,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::error::{AppError, AppResult};
-use crate::mcp::{Call, Registry, refused};
+use crate::mcp::{Call, Registry};
 use crate::secrets::runner::{self, DEFAULT_RUN_SECONDS, MAX_RUN_SECONDS, RunEnv, RunInput};
 use crate::secrets::{SecretRequest, usage};
 use crate::util::js_trim;
@@ -119,7 +119,7 @@ fn api_key() -> SecretKind {
 /// Secrets belong to agents on this host, never another host's.
 fn local_only(call: &Call) -> AppResult<()> {
     if call.caller.session_role == "remote" {
-        Err(refused("Secrets belong to agents on their own host"))
+        Err(AppError::refused("Secrets belong to agents on their own host"))
     } else {
         Ok(())
     }
@@ -307,7 +307,7 @@ async fn run(call: Call, args: RunArgs) -> AppResult<runner::RunResult> {
         });
     }
     if entries.is_empty() {
-        return Err(refused(
+        return Err(AppError::refused(
             "secret_run needs at least one secret in env or urls; run other commands in your own shell",
         ));
     }
@@ -355,7 +355,7 @@ async fn write(call: Call, args: WriteArgs) -> AppResult<Value> {
         ));
     }
     if entries.is_empty() {
-        return Err(refused("Name at least one secret to write"));
+        return Err(AppError::refused("Name at least one secret to write"));
     }
     let file = runner::place(session.cwd.as_deref(), Some(&args.path))?;
     let written = runner::write(&file, &entries).await?;
@@ -388,5 +388,5 @@ fn view(secret: &SessionSecret) -> Value {
 /// Arguments the TypeScript schema refused, named as this server names
 /// the others.
 fn invalid(tool: &str, problem: &str) -> AppError {
-    refused(format!("invalid arguments for {tool}: {problem}"))
+    AppError::refused(format!("invalid arguments for {tool}: {problem}"))
 }

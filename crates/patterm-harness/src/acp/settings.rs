@@ -70,7 +70,6 @@ fn path(directory: &Path, session_id: &str) -> PathBuf {
 }
 
 fn name(session_id: &str) -> String {
-    let digest = Sha256::digest(session_id.as_bytes());
-    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    let hex = hex::encode(Sha256::digest(session_id.as_bytes()));
     format!("{hex}.json")
 }

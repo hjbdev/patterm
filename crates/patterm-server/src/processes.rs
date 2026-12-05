@@ -22,12 +22,13 @@ use sqlx::SqliteConnection;
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
-use crate::events::{self, DataChanged};
+use crate::events;
 use crate::hosts::HostError;
 use crate::projects::Entry;
 use crate::terminals::{HostTerminal, Launch, Terminals};
 use crate::time::now_iso;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
+use crate::util::lock;
 
 /// The highest process number handed out, kept when removing a project
 /// deletes its rows, so IDs are never reused. The TypeScript server's key.
@@ -236,7 +237,7 @@ async fn create_command(app: &App, input: CreateProcess) -> AppResult<CreatedPro
             return Err(error);
         }
     };
-    changed(app, &[ChangeTopic::Workbench]).await;
+    events::data_changed(app, &[ChangeTopic::Workbench]).await;
     Ok(CreatedProcess {
         process_id,
         pty_process_id: pty,
@@ -353,7 +354,7 @@ async fn update_command(
         }
     }
     updated?;
-    changed(app, &[ChangeTopic::Workbench]).await;
+    events::data_changed(app, &[ChangeTopic::Workbench]).await;
     Ok(UpdatedProcess {
         process_id: row.id,
         pty_process_id: pty,
@@ -435,7 +436,7 @@ async fn relaunch(app: &App, row: Row, while_running: bool) -> AppResult<Created
         app.terminals.close(&replaced).await;
     }
     updated?;
-    changed(app, &[ChangeTopic::Workbench]).await;
+    events::data_changed(app, &[ChangeTopic::Workbench]).await;
     Ok(CreatedProcess {
         process_id: row.id,
         pty_process_id: pty,
@@ -487,7 +488,7 @@ pub async fn stop(app: &App, process_id: &str) -> AppResult<StoppedProcess> {
         .rows_affected();
         if stopped > 0 {
             crate::context::todos::release_process_leases(&app.db, &row.id).await?;
-            changed(app, &[ChangeTopic::Workbench]).await;
+            events::data_changed(app, &[ChangeTopic::Workbench]).await;
             return Ok(StoppedProcess {
                 process_id: row.id,
                 status,
@@ -577,7 +578,7 @@ pub async fn close(app: &App, process_id: &str) -> AppResult<ClosedProcesses> {
         .await?;
         crate::context::todos::release_process_leases(&app.db, id).await?;
     }
-    changed(app, &[ChangeTopic::Workbench, ChangeTopic::Context]).await;
+    events::data_changed(app, &[ChangeTopic::Workbench, ChangeTopic::Context]).await;
     Ok(ClosedProcesses { closed: ids })
 }
 
@@ -693,7 +694,7 @@ pub async fn rename(app: &App, process_id: &str, name: &str) -> AppResult<()> {
     if renamed == 0 {
         return Err(not_found(process_id));
     }
-    changed(app, &[ChangeTopic::Workbench]).await;
+    events::data_changed(app, &[ChangeTopic::Workbench]).await;
     Ok(())
 }
 
@@ -830,7 +831,7 @@ impl ExitHandler {
         .bind(&row.id)
         .execute(app.db.write())
         .await?;
-        changed(app, &[ChangeTopic::Workbench, ChangeTopic::Context]).await;
+        events::data_changed(app, &[ChangeTopic::Workbench, ChangeTopic::Context]).await;
         Ok(())
     }
 
@@ -932,7 +933,7 @@ pub async fn activity_changed(app: &App, pty: &str, activity: &str) -> AppResult
     .await?
     .rows_affected();
     if changed_rows > 0 {
-        changed(app, &[ChangeTopic::Workbench]).await;
+        events::data_changed(app, &[ChangeTopic::Workbench]).await;
     }
     Ok(())
 }
@@ -1070,16 +1071,6 @@ fn system() -> Actor {
     }
 }
 
-async fn changed(app: &App, topics: &[ChangeTopic]) {
-    events::dispatch(
-        app,
-        DataChanged {
-            topics: topics.to_vec(),
-        },
-    )
-    .await;
-}
-
 fn not_found(process_id: &str) -> AppError {
     AppError::http(
         StatusCode::NOT_FOUND,
@@ -1092,10 +1083,4 @@ fn is_agent(process_id: &str) -> AppError {
         StatusCode::CONFLICT,
         format!("process {process_id} is an agent; resume or restart its conversation instead"),
     )
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

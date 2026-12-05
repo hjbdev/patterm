@@ -2,7 +2,7 @@
 //! tool, else its default.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 
 use patterm_protocol::conversation::Permission;
 use patterm_protocol::harness_host::PermissionReply;
@@ -16,6 +16,7 @@ use crate::app::App;
 use crate::database::Database;
 use crate::error::AppResult;
 use crate::time::now_iso;
+use crate::util::lock;
 
 /// Patterm's own tools, among the MCP servers code mode reaches.
 pub const PATTERM_SERVER: &str = "patterm";
@@ -407,8 +408,4 @@ fn arg_summary(args: &Value) -> Vec<String> {
             format!("{key}: {preview}")
         })
         .collect()
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

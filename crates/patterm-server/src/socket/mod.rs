@@ -17,7 +17,7 @@ mod operations;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Bytes;
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes};
@@ -29,6 +29,7 @@ pub use connection::serve;
 pub use operations::{Access, Caller, Lane, Operations};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
+use crate::util::lock;
 
 /// Open sockets, as many as the TypeScript server allowed.
 const MAX_CLIENTS: usize = 32;
@@ -803,10 +804,6 @@ fn encode(value: &impl serde::Serialize) -> Option<Utf8Bytes> {
             None
         }
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]

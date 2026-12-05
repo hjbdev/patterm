@@ -141,10 +141,7 @@ impl FigureVideos {
         let _ = tokio::fs::remove_file(&temporary).await;
         let video = copied?;
         {
-            let mut files = self
-                .files
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut files = crate::util::lock(&self.files);
             let (map, order) = &mut *files;
             if map.insert(key.clone(), video.clone()).is_none() {
                 order.push_back(key);
@@ -162,12 +159,7 @@ impl FigureVideos {
     }
 
     fn cached(&self, key: &str) -> Option<StoredVideo> {
-        self.files
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .0
-            .get(key)
-            .cloned()
+        crate::util::lock(&self.files).0.get(key).cloned()
     }
 
     /// Streams `source` from its start into `temporary`, then publishes it
@@ -204,7 +196,7 @@ impl FigureVideos {
         target.flush().await.ok()?;
         drop(target);
         let video = StoredVideo {
-            sha256: super::hex(&hash.finalize()),
+            sha256: hex::encode(hash.finalize()),
             mime,
             size,
         };

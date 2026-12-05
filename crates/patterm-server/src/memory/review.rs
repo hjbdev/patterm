@@ -8,7 +8,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use axum::http::StatusCode;
 use jiff::{SignedDuration, Timestamp};
 use patterm_history::{History, ProseQuery};
 use serde::Serialize;
@@ -17,10 +16,6 @@ use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::settings;
 use crate::time::iso;
-
-fn refused(message: impl Into<String>) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
-}
 
 /// When the review last covered everything imported. Conversations imported
 /// before it have nothing new unless their mark says otherwise.
@@ -117,7 +112,7 @@ impl MemoryReview {
         caller: &Reviewer,
     ) -> AppResult<Activity> {
         let unavailable = || {
-            refused(
+            AppError::refused(
                 "Conversation history is unavailable, so activity cannot be reviewed. Report the review as failed.",
             )
         };
@@ -130,7 +125,7 @@ impl MemoryReview {
         let imported_since = covered
             .parse::<Timestamp>()
             .map(|at| iso(at - SignedDuration::from_millis(IMPORT_OVERLAP_MS)))
-            .map_err(|_| refused("Invalid time value"))?;
+            .map_err(|_| AppError::refused("Invalid time value"))?;
         let marks: HashMap<String, i64> =
             sqlx::query_as::<_, (String, i64)>("select conversation_id, seq from memory_review_marks")
                 .fetch_all(db.read())
@@ -241,17 +236,14 @@ impl MemoryReview {
         }
         // Conversations this page never reached remain too.
         remaining += found.len() - visited;
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                caller.session_id.clone(),
-                Page {
-                    marks: reviewed,
-                    complete: remaining == 0,
-                    started_at,
-                },
-            );
+        crate::util::lock(&self.pending).insert(
+            caller.session_id.clone(),
+            Page {
+                marks: reviewed,
+                complete: remaining == 0,
+                started_at,
+            },
+        );
         Ok(Activity {
             coverage: if remaining == 0 {
                 "complete"
@@ -271,14 +263,11 @@ impl MemoryReview {
     /// `memory_review_checkpoint`: marks the caller's last page as reviewed.
     /// Without one, the next review reads the same activity again.
     pub async fn checkpoint(&self, db: &Database, caller: &Reviewer) -> AppResult<Checkpoint> {
-        let page = self
-            .pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let page = crate::util::lock(&self.pending)
             .get(&caller.session_id)
             .cloned()
             .ok_or_else(|| {
-                refused("No activity page to checkpoint. Call memory_review_activity first.")
+                AppError::refused("No activity page to checkpoint. Call memory_review_activity first.")
             })?;
         let mut tx = db.begin().await?;
         for (conversation_id, seq) in &page.marks {
@@ -298,10 +287,7 @@ impl MemoryReview {
             settings::write_raw_in(&mut tx, COVERED_KEY, &page.started_at).await?;
         }
         tx.commit().await?;
-        self.pending
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&caller.session_id);
+        crate::util::lock(&self.pending).remove(&caller.session_id);
         Ok(Checkpoint {
             ok: true,
             conversations: page.marks.len(),

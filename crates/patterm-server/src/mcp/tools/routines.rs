@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 
 use crate::app::App;
 use crate::database::Database;
-use crate::error::AppResult;
-use crate::mcp::{Call, Registry, refused};
+use crate::error::{AppError, AppResult};
+use crate::mcp::{Call, Registry};
 use crate::routines::{Actor, MAX_ONCE_AHEAD_MS, Problem, Routines, Within};
 
 const HOST_NOTE: &str = "Pass host, a paired host's name, to save or read routines on that host in the project linked with yours. They are owned by that host and run there, and routine IDs are that host's. Its worktree IDs come from host_read worktree_list.";
@@ -415,7 +415,7 @@ impl Scope {
 fn scope(call: &Call) -> AppResult<Scope> {
     // Routines would run where nobody sees them, in a bot's private project.
     if call.caller.is_bot() {
-        return Err(refused("Bots can't manage routines yet"));
+        return Err(AppError::refused("Bots can't manage routines yet"));
     }
     Ok(Scope {
         session_id: call.caller.session_id.clone(),
@@ -430,7 +430,7 @@ fn scope(call: &Call) -> AppResult<Scope> {
 fn on_host(tool: &str, host: Option<&str>) -> AppResult<()> {
     match host {
         None => Ok(()),
-        Some(_) => Err(refused(format!(
+        Some(_) => Err(AppError::refused(format!(
             "{tool}: only agents in a linked project can use routines on other hosts"
         ))),
     }
@@ -494,7 +494,7 @@ async fn scoped(
         .await
         .map_err(|problem| problem.for_tool(tool))?;
     if !scope.workspace && routine.project_id.as_deref() != Some(scope.project_id.as_str()) {
-        return Err(refused("routine is outside the current caller scope"));
+        return Err(AppError::refused("routine is outside the current caller scope"));
     }
     Ok(routine)
 }
@@ -522,7 +522,7 @@ fn project_for(
     if let Some(requested) = &requested
         && requested.as_deref() != Some(scope.project_id.as_str())
     {
-        return Err(refused(
+        return Err(AppError::refused(
             "Agents can only create routines in their own project",
         ));
     }
@@ -599,7 +599,7 @@ async fn schedule_once(call: Call, args: ScheduleOnce) -> AppResult<RoutineRecor
             crate::routines::schedule::iso(at)
         }
         (None, Some(run_at)) => Some(run_at),
-        _ => return Err(refused("Pass either run_at or in_minutes")),
+        _ => return Err(AppError::refused("Pass either run_at or in_minutes")),
     };
     let mut changes = RoutineChanges {
         name: Some(args.name),
@@ -715,7 +715,7 @@ async fn run(call: Call, args: RunId) -> AppResult<RoutineRunRecord> {
         .map_err(|problem| problem.for_tool(TOOL))?;
     scoped(&call.app.db, TOOL, &scope, routines, &run.routine_id).await?;
     if !run_visible(&scope, &run) {
-        return Err(refused("routine run is outside the current caller scope"));
+        return Err(AppError::refused("routine run is outside the current caller scope"));
     }
     Ok(run)
 }

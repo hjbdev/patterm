@@ -5,11 +5,10 @@
 //! /api/mcp-sign-in/{complete,paste}`. Outside `/api`, a sign-in's browser
 //! redirect lands on `GET /oauth/mcp/callback`.
 
+use axum::Json;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse as _, Response};
-use axum::routing::{self, get, post};
-use axum::{Json, Router};
 use patterm_protocol::mcp_servers::{
     McpCallbackPaste, McpCallbackUrl, McpImportResult, McpServerDeleted, McpServerList,
     McpServerView, McpSignInStart, McpSignedIn, McpTestResult, McpToolPermissions, SaveMcpServer,
@@ -18,28 +17,25 @@ use patterm_protocol::mcp_servers::{
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::{ApiJson, ApiQuery};
+use super::{ApiJson, ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::error::AppResult;
 use crate::mcp::external::settings;
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/mcp-servers", get(list).post(save))
-        .route("/api/mcp-servers/import", post(import_all))
-        .route("/api/mcp-servers/{server}", routing::delete(delete))
-        .route("/api/mcp-servers/{server}/test", post(test))
-        .route(
-            "/api/mcp-servers/{server}/sign-in",
-            post(start_sign_in).delete(cancel_sign_in),
-        )
-        .route("/api/mcp-servers/{server}/sign-out", post(sign_out))
-        .route(
-            "/api/mcp-servers/{server}/tools",
-            get(tool_permissions).put(set_tool_permission),
-        )
-        .route("/api/mcp-sign-in/complete", post(complete_sign_in))
-        .route("/api/mcp-sign-in/paste", post(paste_callback))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/mcp-servers", list)
+        .post("/api/mcp-servers", save)
+        .post("/api/mcp-servers/import", import_all)
+        .delete("/api/mcp-servers/{server}", delete)
+        .post("/api/mcp-servers/{server}/test", test)
+        .post("/api/mcp-servers/{server}/sign-in", start_sign_in)
+        .delete("/api/mcp-servers/{server}/sign-in", cancel_sign_in)
+        .post("/api/mcp-servers/{server}/sign-out", sign_out)
+        .get("/api/mcp-servers/{server}/tools", tool_permissions)
+        .put("/api/mcp-servers/{server}/tools", set_tool_permission)
+        .post("/api/mcp-sign-in/complete", complete_sign_in)
+        .post("/api/mcp-sign-in/paste", paste_callback)
 }
 
 async fn list(State(app): State<App>) -> AppResult<Json<McpServerList>> {

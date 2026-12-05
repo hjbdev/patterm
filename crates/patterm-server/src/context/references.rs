@@ -14,8 +14,7 @@ use super::{
     require_in,
 };
 use crate::database::Database;
-use crate::error::AppResult;
-use crate::mcp::refused;
+use crate::error::{AppError, AppResult};
 use crate::time::now_iso;
 
 // What a reference is attached to. (A doc comment would show in the tools'
@@ -249,7 +248,7 @@ pub async fn update(
         .fetch_optional(&mut *tx)
         .await?;
         if taken.is_some() {
-            return Err(refused(
+            return Err(AppError::refused(
                 "Another reference in this project already uses that URL",
             ));
         }
@@ -331,12 +330,12 @@ pub async fn detach(
 /// The URL as WHATWG serialises it: lower-case host, no default port,
 /// path, query and fragment kept. Only HTTP(S) without credentials.
 fn canonical(value: &str) -> AppResult<String> {
-    let url = url::Url::parse(value).map_err(|_| refused("url must be a valid URL"))?;
+    let url = url::Url::parse(value).map_err(|_| AppError::refused("url must be a valid URL"))?;
     if !matches!(url.scheme(), "http" | "https")
         || !url.username().is_empty()
         || url.password().is_some()
     {
-        return Err(refused(
+        return Err(AppError::refused(
             "References require an HTTP(S) URL without credentials",
         ));
     }

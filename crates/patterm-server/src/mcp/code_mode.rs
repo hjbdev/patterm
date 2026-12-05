@@ -24,7 +24,7 @@ use patterm_protocol::mcp_servers::McpToolPolicy;
 
 use super::external::{servers, settings};
 use super::permissions::{self, PATTERM_SERVER, Policies};
-use super::registry::{Descriptor, Tool, refused};
+use super::registry::{Descriptor, Tool};
 use super::schema::signature;
 use super::{Availability, Call, Caller, Tools};
 use crate::app::App;
@@ -273,7 +273,7 @@ fn listed_tool<'a>(tools: &'a Tools, name: &str) -> AppResult<&'a Tool> {
     tools
         .get(name)
         .filter(|tool| !tool.hidden)
-        .ok_or_else(|| refused(format!("unknown MCP tool {name}")))
+        .ok_or_else(|| AppError::refused(format!("unknown MCP tool {name}")))
 }
 
 /// The text up to the end of its first sentence.
@@ -297,7 +297,7 @@ pub fn help_direct(
     query: Option<&str>,
 ) -> AppResult<Value> {
     if server.is_some_and(|server| !server.eq_ignore_ascii_case(PATTERM_SERVER)) {
-        return Err(refused(
+        return Err(AppError::refused(
             "Direct help only inspects Patterm tools; external MCP servers are managed natively in this harness.",
         ));
     }
@@ -375,7 +375,7 @@ pub async fn help_code_mode(
             return Ok(Value::Object(described));
         }
         let entry = find(target_server)
-            .ok_or_else(|| refused(format!("Unknown MCP server: {target_server}")))?;
+            .ok_or_else(|| AppError::refused(format!("Unknown MCP server: {target_server}")))?;
         let hub = call.app.external.get()?.hub.clone();
         let tools = hub
             .list_tools(&entry.id, false)
@@ -385,7 +385,7 @@ pub async fn help_code_mode(
             .iter()
             .find(|tool| tool.name == target_tool)
             .ok_or_else(|| {
-                refused(format!(
+                AppError::refused(format!(
                     "Unknown tool {target_tool} on MCP server {}",
                     entry.name
                 ))
@@ -415,7 +415,7 @@ pub async fn help_code_mode(
                 json!({ "server": PATTERM_SERVER, "namespace": PATTERM_SERVER, "tools": summaries }),
             );
         }
-        let entry = find(server).ok_or_else(|| refused(format!("Unknown MCP server: {server}")))?;
+        let entry = find(server).ok_or_else(|| AppError::refused(format!("Unknown MCP server: {server}")))?;
         let hub = call.app.external.get()?.hub.clone();
         let tools = hub
             .list_tools(&entry.id, false)
@@ -504,7 +504,7 @@ async fn listed_tools(hub: &Hub, server_id: &str) -> Result<Arc<Vec<ExternalTool
 }
 
 fn client_refused(error: patterm_mcp_client::Error) -> AppError {
-    refused(error.to_string())
+    AppError::refused(error.to_string())
 }
 
 /// An external tool's policy: the owner's rule, else its default.
@@ -727,9 +727,8 @@ pub async fn execute(
         () = deadline.expired() => None,
         run = runtime.execute_async(code, &options) => Some(run),
     };
-    let Run { calls, figures } =
-        std::mem::take(&mut *trace.lock().unwrap_or_else(PoisonError::into_inner));
-    let mcp_images = std::mem::take(&mut *images.lock().unwrap_or_else(PoisonError::into_inner));
+    let Run { calls, figures } = std::mem::take(&mut *crate::util::lock(&trace));
+    let mcp_images = std::mem::take(&mut *crate::util::lock(&images));
     let executed = match finished {
         None => Executed {
             ok: false,
@@ -1071,9 +1070,7 @@ async fn run_external(
     }
     .await;
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    trace
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+    crate::util::lock(&trace)
         .calls
         .push(Traced {
             server: entry.name.clone(),
@@ -1083,10 +1080,7 @@ async fn run_external(
             error: outcome.as_ref().err().map(ToString::to_string),
         });
     let result = outcome.map_err(HostValue::from)?;
-    images
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .extend(result.images);
+    crate::util::lock(&images).extend(result.images);
     Ok(HostValue::from_json(&result.value))
 }
 
@@ -1132,7 +1126,7 @@ async fn run_tool(
         Ok(_) => (true, None),
         Err((_, message)) => (false, Some(message.clone())),
     };
-    let mut run = trace.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut run = crate::util::lock(&trace);
     run.calls.push(Traced {
         server: PATTERM_SERVER.to_owned(),
         tool: name.to_owned(),
@@ -1193,7 +1187,7 @@ fn take_images(reply: &mut Value, images: &Images) {
     let Some(Value::Array(items)) = fields.remove("mcp_images") else {
         return;
     };
-    let mut images = images.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut images = crate::util::lock(images);
     images.extend(items.iter().filter_map(|item| {
         Some(ExternalImage {
             data: item.get("data")?.as_str()?.to_owned(),

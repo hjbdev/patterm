@@ -456,7 +456,7 @@ fn bind(path: &Path) -> Result<(UnixListener, File)> {
 fn incarnation() -> Result<String> {
     let mut random = [0_u8; 16];
     File::open("/dev/urandom")?.read_exact(&mut random)?;
-    Ok(random.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok(hex::encode(random))
 }
 
 #[cfg(test)]

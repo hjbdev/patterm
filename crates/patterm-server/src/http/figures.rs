@@ -6,30 +6,30 @@
 //! (`GET /api/figure-video/{sha256}`). Figure images are transcript images
 //! (`GET /api/transcript-images/{sha256}`).
 
+use axum::Json;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
-use axum::routing::get;
-use axum::{Json, Router};
 use futures_util::StreamExt as _;
 use patterm_protocol::figures::{
     FigureSettings, StoredFigure, TemplateHistory, TemplatePage, TemplatePageQuery,
 };
 use tokio::io::AsyncReadExt as _;
 
-use super::{ApiJson, ApiQuery};
+use super::{ApiJson, ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::figures::{self, TEMPLATE_NAME, templates};
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/settings/figures", get(settings).put(update_settings))
-        .route("/api/settings/figure-templates", get(history))
-        .route("/api/figures/{sha256}", get(stored))
-        .route("/api/figure-templates/page", get(template_page))
-        .route("/api/figure-video/{sha256}", get(video))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/settings/figures", settings)
+        .put("/api/settings/figures", update_settings)
+        .get("/api/settings/figure-templates", history)
+        .get("/api/figures/{sha256}", stored)
+        .get("/api/figure-templates/page", template_page)
+        .get("/api/figure-video/{sha256}", video)
 }
 
 async fn settings(State(app): State<App>) -> AppResult<Json<FigureSettings>> {

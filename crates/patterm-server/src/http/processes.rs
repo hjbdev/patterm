@@ -4,9 +4,8 @@
 //! `PUT .../status-label`, and `POST` and `DELETE .../snooze` and
 //! `DELETE .../snooze/reminder`.
 
+use axum::Json;
 use axum::extract::{Path, State};
-use axum::routing::{delete, post, put};
-use axum::{Json, Router};
 use patterm_protocol::processes::{
     ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess,
     UpdatedProcess,
@@ -14,31 +13,26 @@ use patterm_protocol::processes::{
 use patterm_protocol::snooze::{AgentSnoozed, ReminderDismissed, SnoozeAgent};
 use patterm_protocol::status_labels::{PinnedStatusLabel, SetStatusLabel};
 
-use super::ApiJson;
+use super::{ApiJson, ApiRouter};
 use crate::app::App;
 use crate::error::AppResult;
 use crate::processes;
 use crate::status_labels::{self, Source};
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/processes", post(create))
-        .route("/api/processes/{process}", put(update))
-        .route("/api/processes/{process}/name", put(rename))
-        .route("/api/processes/{process}/restart", post(restart))
-        .route("/api/processes/{process}/stop", post(stop))
-        .route("/api/processes/{process}/close", post(close))
-        .route(
-            "/api/processes/{process}/status-label",
-            put(set_status_label),
-        )
-        .route(
-            "/api/processes/{process}/snooze",
-            post(snooze).delete(unsnooze),
-        )
-        .route(
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .post("/api/processes", create)
+        .put("/api/processes/{process}", update)
+        .put("/api/processes/{process}/name", rename)
+        .post("/api/processes/{process}/restart", restart)
+        .post("/api/processes/{process}/stop", stop)
+        .post("/api/processes/{process}/close", close)
+        .put("/api/processes/{process}/status-label", set_status_label)
+        .post("/api/processes/{process}/snooze", snooze)
+        .delete("/api/processes/{process}/snooze", unsnooze)
+        .delete(
             "/api/processes/{process}/snooze/reminder",
-            delete(dismiss_reminder),
+            dismiss_reminder,
         )
 }
 

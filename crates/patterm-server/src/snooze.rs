@@ -30,7 +30,6 @@ use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::events::{self, DataChanged};
-use crate::mcp::refused;
 use crate::notifications::text::{BODY_LIMIT, clean};
 use crate::notifications::{Dedupe, NotificationsChanged, Raise};
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
@@ -76,11 +75,11 @@ async fn workbench_changed(app: &App) {
 /// Snoozes a running agent until its next message.
 pub async fn snooze_agent(app: &App, process_id: &str, reminder: Option<&str>) -> AppResult<()> {
     if reminder.is_some_and(|reminder| reminder.trim().chars().count() > BODY_LIMIT) {
-        return Err(refused(format!(
+        return Err(AppError::refused(format!(
             "A reminder is at most {BODY_LIMIT} characters"
         )));
     }
-    let not_running = || refused("Only a running agent can be snoozed");
+    let not_running = || AppError::refused("Only a running agent can be snoozed");
     let process = process(&app.db, process_id).await?.ok_or_else(not_running)?;
     let reminder = reminder
         .map(|reminder| clean(Some(reminder.trim()), BODY_LIMIT))
@@ -289,7 +288,7 @@ async fn project(db: &Database, project_id: &str) -> AppResult<ProjectRow> {
         .bind(project_id)
         .fetch_optional(db.read())
         .await?
-        .ok_or_else(|| refused("Project not found"))
+        .ok_or_else(|| AppError::refused("Project not found"))
 }
 
 /// Project snoozes and their wake-ups. Held as an application instance;
@@ -310,9 +309,9 @@ impl ProjectSnoozes {
     ) -> AppResult<ProjectSnoozed> {
         let until: Timestamp = until
             .parse()
-            .map_err(|_| refused("until must be an ISO date-time with an offset"))?;
+            .map_err(|_| AppError::refused("until must be an ISO date-time with an offset"))?;
         if until <= Timestamp::now() {
-            return Err(refused("Choose a time in the future"));
+            return Err(AppError::refused("Choose a time in the future"));
         }
         let project = project(&app.db, project_id).await?;
         let snoozed_until = crate::time::iso(until);
@@ -325,7 +324,7 @@ impl ProjectSnoozes {
             .await?
             .rows_affected();
         if saved == 0 {
-            return Err(refused("Project not found"));
+            return Err(AppError::refused("Project not found"));
         }
         TimelineEvent {
             event_type: "project.snoozed",

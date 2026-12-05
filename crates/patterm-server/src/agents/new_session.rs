@@ -9,7 +9,6 @@
 
 use std::path::Path;
 
-use axum::http::StatusCode;
 use patterm_protocol::agents::{AgentNew, AgentNewStarted};
 use patterm_protocol::harnesses::HarnessId;
 
@@ -48,7 +47,7 @@ pub async fn new_session(
     project_id: &str,
 ) -> AppResult<AgentNewStarted> {
     if process_id.is_empty() || project_id.is_empty() {
-        return Err(unprocessable("process_id and project_id are required"));
+        return Err(AppError::refused("process_id and project_id are required"));
     }
     let source = sqlx::query_as::<_, Source>(
         "select sessions.harness, sessions.model, sessions.reasoning, sessions.service_tier,
@@ -61,11 +60,11 @@ pub async fn new_session(
     .bind(project_id)
     .fetch_optional(app.db.read())
     .await?
-    .ok_or_else(|| unprocessable(format!("unknown Integrated agent: {process_id}")))?;
+    .ok_or_else(|| AppError::refused(format!("unknown Integrated agent: {process_id}")))?;
     let harness =
         serde_json::from_value::<HarnessId>(serde_json::Value::String(source.harness.clone()))
             .map_err(|_| {
-                unprocessable(format!(
+                AppError::refused(format!(
                     "harness cannot start Integrated conversations: {}",
                     source.harness
                 ))
@@ -123,8 +122,4 @@ async fn replaceable(db: &Database, process_id: &str, source: &Source) -> AppRes
     .fetch_optional(db.read())
     .await?;
     Ok(child.is_none())
-}
-
-fn unprocessable(message: impl Into<String>) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message.into())
 }

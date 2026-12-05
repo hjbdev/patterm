@@ -79,11 +79,7 @@ pub fn board(board: Value, since: Option<&str>) -> TaskOutput {
 // versions, so any stable digest serves; TypeScript used SHA-1.
 fn version(value: &impl Serialize) -> String {
     let json = serde_json::to_vec(value).unwrap_or_default();
-    Sha256::digest(json)
-        .iter()
-        .take(20)
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex::encode(&Sha256::digest(json)[..20])
 }
 
 /// A file's size and modification time, which change whenever it grows.

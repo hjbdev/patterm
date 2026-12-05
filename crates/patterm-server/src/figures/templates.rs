@@ -6,9 +6,8 @@
 //! Settings.
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex};
 
-use axum::http::StatusCode;
 use jsonschema::Draft;
 use jsonschema::error::ValidationErrorKind;
 use patterm_protocol::figures::{TemplatePage, TemplatePublisher, TemplateVersion};
@@ -25,10 +24,6 @@ use crate::mcp::schema::format_instance_path;
 
 const MAX_SCHEMA_CHARS: usize = 64_000;
 const MAX_ERRORS: usize = 8;
-
-fn refused(message: impl Into<String>) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
-}
 
 #[derive(sqlx::FromRow)]
 struct Row {
@@ -148,13 +143,13 @@ pub async fn publish(
         }
     }
     if !errors.is_empty() {
-        return Err(refused(format!(
+        return Err(AppError::refused(format!(
             "template_publish: nothing was published. Fix these and call again:\n{}",
             bullets(&errors)
         )));
     }
     let example_json = example_json.unwrap_or_default();
-    let sha256 = super::hex(&Sha256::digest(js_json(&[
+    let sha256 = hex::encode(Sha256::digest(js_json(&[
         &input.description,
         &input.html,
         &schema_json,
@@ -249,7 +244,7 @@ pub async fn history(db: &Database) -> AppResult<Vec<TemplateVersion>> {
 pub async fn get(db: &Database, name: &str, version: Option<i64>) -> AppResult<Fill> {
     let row = row(db, name, version)
         .await?
-        .ok_or_else(|| refused(missing(name, version)))?;
+        .ok_or_else(|| AppError::refused(missing(name, version)))?;
     Ok(Fill {
         version: row.version(),
         schema: serde_json::from_str(&row.schema_json)?,
@@ -339,21 +334,14 @@ static VALIDATORS: LazyLock<Mutex<HashMap<String, Arc<jsonschema::Validator>>>> 
     LazyLock::new(Mutex::default);
 
 fn validator(row: &Row) -> Result<Arc<jsonschema::Validator>, String> {
-    let cached = VALIDATORS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&row.sha256)
-        .cloned();
+    let cached = crate::util::lock(&VALIDATORS).get(&row.sha256).cloned();
     if let Some(validator) = cached {
         return Ok(validator);
     }
     let schema: Value =
         serde_json::from_str(&row.schema_json).map_err(|error| error.to_string())?;
     let validator = Arc::new(compile(&schema)?);
-    VALIDATORS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(row.sha256.clone(), Arc::clone(&validator));
+    crate::util::lock(&VALIDATORS).insert(row.sha256.clone(), Arc::clone(&validator));
     Ok(validator)
 }
 

@@ -303,14 +303,7 @@ fn read_state(path: &Path) -> Result<(u16, String), ProxyError> {
 }
 
 fn new_secret() -> String {
-    use std::fmt::Write as _;
-    let bytes: [u8; 32] = rand::random();
-    bytes
-        .iter()
-        .fold(String::with_capacity(64), |mut hex, byte| {
-            let _ = write!(hex, "{byte:02x}");
-            hex
-        })
+    hex::encode(rand::random::<[u8; 32]>())
 }
 
 /// Writes the state beside its final path and renames it in, so a crash

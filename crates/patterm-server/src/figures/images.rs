@@ -46,7 +46,7 @@ impl FigureImages {
             return None;
         }
         let extension = image_extension(&bytes)?;
-        let sha256 = super::hex(&Sha256::digest(&bytes));
+        let sha256 = hex::encode(Sha256::digest(&bytes));
         self.store(&sha256, extension, &bytes).await.ok()?;
         Some(sha256)
     }

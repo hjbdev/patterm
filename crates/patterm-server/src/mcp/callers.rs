@@ -8,9 +8,8 @@
 
 use patterm_protocol::bots::BotPurview;
 
-use super::registry::refused;
 use crate::database::Database;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 
 /// The agent session behind a call.
 #[derive(Clone, Debug, sqlx::FromRow)]
@@ -45,7 +44,7 @@ impl Caller {
         .bind(identity)
         .fetch_optional(db.read())
         .await?
-        .ok_or_else(|| refused("Unknown or inactive agent identity"))
+        .ok_or_else(|| AppError::refused("Unknown or inactive agent identity"))
     }
 
     /// OpenCode's shared bridge listing its tools: a local OpenCode agent
@@ -114,9 +113,9 @@ impl Caller {
                 if self.is_bot() && self.purview_allows(db, project_id).await? {
                     Ok(Some(project_id.to_owned()))
                 } else if self.is_bot() {
-                    Err(refused("project is outside this bot's projects"))
+                    Err(AppError::refused("project is outside this bot's projects"))
                 } else {
-                    Err(refused("project is outside the current caller scope"))
+                    Err(AppError::refused("project is outside the current caller scope"))
                 }
             }
             _ => Ok(Some(self.project_id.clone())),
@@ -136,11 +135,11 @@ impl Caller {
                 .await?;
         match project {
             None if self.has_workspace_scope() => {
-                Err(refused(format!("unknown process: {process_id}")))
+                Err(AppError::refused(format!("unknown process: {process_id}")))
             }
             Some(_) if self.has_workspace_scope() => Ok(process_id.to_owned()),
             Some(project) if self.reaches(db, &project).await? => Ok(process_id.to_owned()),
-            _ => Err(refused("process is outside the current caller scope")),
+            _ => Err(AppError::refused("process is outside the current caller scope")),
         }
     }
 
@@ -157,7 +156,7 @@ impl Caller {
                 .await?;
         match project {
             Some(project) if self.reaches(db, &project).await? => Ok(worktree_id.to_owned()),
-            _ => Err(refused("worktree is outside the current caller scope")),
+            _ => Err(AppError::refused("worktree is outside the current caller scope")),
         }
     }
 
@@ -193,9 +192,9 @@ async fn workspace_project(db: &Database, project_id: &str) -> AppResult<String>
         .fetch_optional(db.read())
         .await?;
     match kind.as_deref() {
-        None => Err(refused(format!("unknown project: {project_id}"))),
+        None => Err(AppError::refused(format!("unknown project: {project_id}"))),
         Some("workspace" | "personal") => Ok(project_id.to_owned()),
-        Some(_) => Err(refused("project is not a workspace project")),
+        Some(_) => Err(AppError::refused("project is not a workspace project")),
     }
 }
 

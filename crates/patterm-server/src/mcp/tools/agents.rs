@@ -9,8 +9,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::agents::start::{self, Request};
-use crate::error::AppResult;
-use crate::mcp::{Call, Registry, refused};
+use crate::error::{AppError, AppResult};
+use crate::mcp::{Call, Registry};
 
 pub fn register(registry: &mut Registry) {
     registry
@@ -81,10 +81,10 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
             .map(str::to_owned)
     };
     if args.conversation_id.is_some() && args.agent.is_some() {
-        return Err(refused("spawn_agent infers agent from conversation_id"));
+        return Err(AppError::refused("spawn_agent infers agent from conversation_id"));
     }
     if args.conversation_id.is_some() && args.worktree_id.is_some() {
-        return Err(refused(
+        return Err(AppError::refused(
             "spawn_agent infers worktree_id from conversation_id",
         ));
     }
@@ -94,7 +94,7 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
             || args.reasoning.is_some()
             || args.service_tier.is_some())
     {
-        return Err(refused(
+        return Err(AppError::refused(
             "spawn_agent cannot switch model while resuming a conversation",
         ));
     }
@@ -105,7 +105,7 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
             .as_deref()
             .is_none_or(|project_id| project_id == caller.project_id)
     {
-        return Err(refused(
+        return Err(AppError::refused(
             "spawn_agent: pass the project_id of one of this bot's projects. A bot's helpers run there; a bot without projects can't start them.",
         ));
     }
@@ -113,7 +113,7 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
         .project_for(&call.app.db, args.project_id.as_deref())
         .await?
     else {
-        return Err(refused(if caller.has_workspace_scope() {
+        return Err(AppError::refused(if caller.has_workspace_scope() {
             "spawn_agent: pass the project_id to spawn in"
         } else {
             "spawn_agent: no project is available"
@@ -135,7 +135,7 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
     };
     if resuming {
         if caller.process_id.is_none() {
-            return Err(refused(
+            return Err(AppError::refused(
                 "spawn_agent: resuming a conversation requires an active agent",
             ));
         }

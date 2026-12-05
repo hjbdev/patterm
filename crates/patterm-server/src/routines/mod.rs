@@ -10,7 +10,7 @@ pub mod schedule;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -32,12 +32,12 @@ use tokio::time::Instant;
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
-use crate::events::{self, DataChanged};
+use crate::events;
 use crate::mcp::callers::is_user_project;
 use crate::memory::{ASSISTANT_BOT_ID, ASSISTANT_PROJECT_ID};
 use crate::notifications::{self, Dedupe, Raise};
 use crate::timeline::{Actor as TimelineActor, ActorKind, TimelineEvent};
-use crate::util::js_trim;
+use crate::util::{js_trim, lock};
 use schedule::Schedule;
 
 /// A finished run's agent stops once it has reported and stayed idle this
@@ -121,9 +121,9 @@ impl Problem {
     pub fn for_tool(self, tool: &str) -> AppError {
         match self {
             Self::Invalid { field, problem } => {
-                crate::mcp::refused(format!("invalid arguments for {tool}: {field} {problem}"))
+                AppError::refused(format!("invalid arguments for {tool}: {field} {problem}"))
             }
-            Self::Refused(message) | Self::Missing(message) => crate::mcp::refused(message),
+            Self::Refused(message) | Self::Missing(message) => AppError::refused(message),
             Self::Failed(error) => error,
         }
     }
@@ -1046,7 +1046,7 @@ impl Routines {
         // The routine was deleted, taking the run with it, or the run ended
         // since it was read.
         if recorded == 0 {
-            return Err(crate::mcp::refused(
+            return Err(AppError::refused(
                 "report_to_parent: this routine run has ended or its routine was deleted, so the report wasn't recorded",
             ));
         }
@@ -1495,7 +1495,7 @@ impl Routines {
     /// if the assistant has never started.
     async fn workspace_directory(&self, db: &Database) -> AppResult<String> {
         let cwd = self.data_dir.join("routines");
-        create_private_dir(&cwd)?;
+        crate::util::create_private_dir(&cwd)?;
         let at = crate::time::now_iso();
         sqlx::query(
             "insert into projects (id, name, path, kind, created_at, updated_at) values (?, 'Assistant', ?, 'assistant', ?, ?)
@@ -1577,7 +1577,7 @@ impl Routines {
         if workbench {
             topics.push(ChangeTopic::Workbench);
         }
-        events::dispatch(app, DataChanged { topics }).await;
+        events::data_changed(app, &topics).await;
     }
 }
 
@@ -1696,13 +1696,7 @@ async fn stop_idle(app: &App, run_id: &str, process_id: &str) -> AppResult<()> {
     }
     launch::stop(app, process_id).await?;
     if finish_stopped(&app.db, run_id).await? {
-        events::dispatch(
-            app,
-            DataChanged {
-                topics: vec![ChangeTopic::Routines, ChangeTopic::Workbench],
-            },
-        )
-        .await;
+        events::data_changed(app, &[ChangeTopic::Routines, ChangeTopic::Workbench]).await;
     }
     Ok(())
 }
@@ -2338,19 +2332,6 @@ fn utf16_prefix(text: &str, units: usize) -> &str {
     text
 }
 
-fn create_private_dir(path: &std::path::Path) -> AppResult<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)?;
-    Ok(())
-}
-
 fn now_ms() -> i64 {
     Timestamp::now().as_millisecond()
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

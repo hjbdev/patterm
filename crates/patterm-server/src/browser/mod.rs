@@ -20,7 +20,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use axum::http::StatusCode;
 use jiff::Timestamp;
 use patterm_protocol::browser::{
     BrowserFrame, BrowserHelpRequest, BrowserInput, BrowserState, BrowserTab, ChromeInstallState,
@@ -37,10 +36,6 @@ use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::events::{self, BrowserAgentMessage, BrowserHelpRequested, BrowserHelpSettled, DataChanged};
 use crate::secrets::BrowserFill;
-
-fn refused(message: impl Into<String>) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
-}
 
 pub const VIEWPORT: (u32, u32) = (1366, 900);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -94,9 +89,7 @@ struct View {
 
 impl Managed {
     fn view(&self) -> std::sync::MutexGuard<'_, View> {
-        self.view
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::util::lock(&self.view)
     }
 
     fn touch(&self) {
@@ -169,7 +162,7 @@ impl Drop for GroupGuard<'_> {
     fn drop(&mut self) {
         let pid = self.pid;
         self.disarm();
-        kill_group(pid);
+        crate::util::kill_process_group(pid);
     }
 }
 
@@ -227,7 +220,7 @@ impl Browsers {
 
     fn require(&self, session_id: &str) -> AppResult<Arc<Managed>> {
         self.get(session_id)
-            .ok_or_else(|| refused("This agent has no browser open"))
+            .ok_or_else(|| AppError::refused("This agent has no browser open"))
     }
 
     /// Starts the session's browser if needed and says how to reach it.
@@ -325,7 +318,7 @@ impl Browsers {
         browser.touch();
         let _ = tokio::time::timeout(INPUT_WAIT, self.ensure_screencast(&browser, false)).await;
         let Some((_, target)) = browser.view().screencast.clone() else {
-            return Err(refused("The browser has no open tab"));
+            return Err(AppError::refused("The browser has no open tab"));
         };
         let (method, params) = match input {
             BrowserInput::Text { text } => ("Input.insertText", json!({ "text": text })),
@@ -349,7 +342,7 @@ impl Browsers {
             .send(method, params, Some(&target))
             .await
             .map(drop)
-            .map_err(refused)
+            .map_err(AppError::refused)
     }
 
     /// Types a secret into a field, so it never passes through the agent.
@@ -366,7 +359,7 @@ impl Browsers {
         fill: &BrowserFill,
     ) -> AppResult<(String, String)> {
         let Some(browser) = self.get(session_id) else {
-            return Err(refused(
+            return Err(AppError::refused(
                 "Your browser is not running. Call browser_open and load the sign-in page first.",
             ));
         };
@@ -379,7 +372,7 @@ impl Browsers {
                 .or_else(|| view.tabs.last().map(|tab| tab.target_id.clone()));
             match target {
                 Some(target) if view.tabs.iter().any(|tab| tab.target_id == target) => target,
-                _ => return Err(refused("That tab is not open")),
+                _ => return Err(AppError::refused("That tab is not open")),
             }
         };
         let attached = browser
@@ -390,9 +383,9 @@ impl Browsers {
                 None,
             )
             .await
-            .map_err(refused)?;
+            .map_err(AppError::refused)?;
         let Some(attached) = attached["sessionId"].as_str().map(str::to_owned) else {
-            return Err(refused("Could not read the page"));
+            return Err(AppError::refused("Could not read the page"));
         };
         let filled = type_secret(app, &browser.cdp, &attached, selector, fill).await;
         let _ = browser
@@ -457,7 +450,7 @@ impl Browsers {
                     .await
             }
         };
-        sent.map(drop).map_err(refused)
+        sent.map(drop).map_err(AppError::refused)
     }
 
     pub async fn select_tab(
@@ -470,7 +463,7 @@ impl Browsers {
         {
             let mut view = browser.view();
             if !view.tabs.iter().any(|tab| tab.target_id == target_id) {
-                return Err(refused("That tab has closed"));
+                return Err(AppError::refused("That tab has closed"));
             }
             view.last_activity = Instant::now();
             view.active = Some(target_id.to_owned());
@@ -560,7 +553,7 @@ impl Browsers {
         let asked = {
             let mut view = browser.view();
             let Some(asked) = view.help.take() else {
-                return Err(refused("This agent is not asking for help in its browser"));
+                return Err(AppError::refused("This agent is not asking for help in its browser"));
             };
             view.last_activity = Instant::now();
             asked
@@ -632,7 +625,7 @@ impl Browsers {
             .map(|children| children.clone())
             .unwrap_or_default();
         for pid in starting {
-            kill_group(Some(pid));
+            crate::util::kill_process_group(Some(pid));
         }
         let mut previewing = self.previewing.subscribe();
         let _ = tokio::time::timeout(
@@ -696,7 +689,7 @@ impl Browsers {
         process_id: &str,
     ) -> AppResult<Arc<Managed>> {
         if self.disposed.load(Ordering::Acquire) {
-            return Err(refused("Patterm is shutting down"));
+            return Err(AppError::refused("Patterm is shutting down"));
         }
         if let Some(browser) = self.get(session_id) {
             return Ok(browser);
@@ -727,7 +720,7 @@ impl Browsers {
     ) -> AppResult<Arc<Managed>> {
         let _launch = self.launch.lock().await;
         if self.disposed.load(Ordering::Acquire) {
-            return Err(refused("Patterm is shutting down"));
+            return Err(AppError::refused("Patterm is shutting down"));
         }
         if let Some(browser) = self.get(session_id) {
             return Ok(browser);
@@ -744,9 +737,9 @@ impl Browsers {
             };
             let chrome = tokio::select! {
                 _ = stop.wait_for(|stopped| *stopped) => {
-                    return Err(refused("Patterm is shutting down"));
+                    return Err(AppError::refused("Patterm is shutting down"));
                 }
-                chrome = self.installer.ensure(&app.http, &on_change) => chrome.map_err(refused)?,
+                chrome = self.installer.ensure(&app.http, &on_change) => chrome.map_err(AppError::refused)?,
             };
             self.launch(app, session_id, process_id, &chrome).await
         }
@@ -769,11 +762,11 @@ impl Browsers {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b':' | b'-')
             });
         if !valid {
-            return Err(refused("Invalid session id"));
+            return Err(AppError::refused("Invalid session id"));
         }
         // A first download can outlast the session that asked for it.
         if !is_live(&app.db, session_id).await? {
-            return Err(refused("The session has ended"));
+            return Err(AppError::refused("The session has ended"));
         }
         let profile = self.profiles().join(safe_name(session_id));
         tokio::fs::create_dir_all(&profile).await?;
@@ -795,7 +788,7 @@ impl Browsers {
                 if !is_live(&app.db, session_id).await.unwrap_or(false) {
                     let _ = tokio::fs::remove_dir_all(&profile).await;
                 }
-                Err(refused(error))
+                Err(AppError::refused(error))
             }
         }
     }
@@ -859,7 +852,7 @@ impl Browsers {
         let (port, cdp, events) = match connected {
             Ok(connected) => connected,
             Err(error) => {
-                kill_group(pid);
+                crate::util::kill_process_group(pid);
                 if tokio::time::timeout(STOP_WAIT, child.wait()).await.is_ok() {
                     guard.disarm();
                 }
@@ -868,7 +861,7 @@ impl Browsers {
         };
         if self.disposed.load(Ordering::Acquire) || !is_live(&app.db, session_id).await.unwrap_or(false) {
             cdp.close().await;
-            kill_group(pid);
+            crate::util::kill_process_group(pid);
             if tokio::time::timeout(STOP_WAIT, child.wait()).await.is_ok() {
                 guard.disarm();
             }
@@ -989,7 +982,7 @@ impl Browsers {
             .await
             .is_err()
         {
-            kill_group(browser.pid);
+            crate::util::kill_process_group(browser.pid);
         }
         if browser.display {
             self.release_display().await;
@@ -1023,18 +1016,18 @@ async fn type_secret(
         Some(session),
     )
     .await
-    .map_err(refused)?;
+    .map_err(AppError::refused)?;
     let shown = top_frame(cdp, session).await?;
     let Some((host, secure)) = page_origin(&shown.url) else {
-        return Err(refused("Secrets are filled only on https pages"));
+        return Err(AppError::refused("Secrets are filled only on https pages"));
     };
     if !fill.allowed(&host) {
-        return Err(refused(format!(
+        return Err(AppError::refused(format!(
             "The user allowed this secret only on other sites, not {host}"
         )));
     }
     if !secure {
-        return Err(refused("Secrets are filled only on https pages"));
+        return Err(AppError::refused("Secrets are filled only on https pages"));
     }
     let world = cdp
         .send(
@@ -1043,9 +1036,9 @@ async fn type_secret(
             Some(session),
         )
         .await
-        .map_err(refused)?;
+        .map_err(AppError::refused)?;
     let Some(context) = world["executionContextId"].as_i64() else {
-        return Err(refused("Could not read the page"));
+        return Err(AppError::refused("Could not read the page"));
     };
     let selector_json = serde_json::to_string(selector)?;
     let found = cdp
@@ -1066,12 +1059,12 @@ async fn type_secret(
             Some(session),
         )
         .await
-        .map_err(refused)?;
+        .map_err(AppError::refused)?;
     if found.get("exceptionDetails").is_some() {
-        return Err(refused("Could not read the page"));
+        return Err(AppError::refused("Could not read the page"));
     }
     let Some(field) = found["result"]["objectId"].as_str() else {
-        return Err(refused(format!("No text field matches {selector}")));
+        return Err(AppError::refused(format!("No text field matches {selector}")));
     };
     // The world belongs to the document checked above only if Chrome
     // still shows that document.
@@ -1080,7 +1073,7 @@ async fn type_secret(
         || now.loader_id != shown.loader_id
         || page_origin(&now.url).map(|(now, _)| now) != Some(host.clone())
     {
-        return Err(refused(
+        return Err(AppError::refused(
             "The page changed while the secret was being filled",
         ));
     }
@@ -1099,7 +1092,7 @@ async fn type_secret(
     )
     .await?;
     if typed == json!("moved") {
-        return Err(refused(
+        return Err(AppError::refused(
             "The field lost focus before the secret was typed. Try again, or ask the user with browser_request_help.",
         ));
     }
@@ -1114,7 +1107,7 @@ async fn type_secret(
     .await?;
     let expected = value.encode_utf16().count() as u64;
     if typed != json!("typed") || length.as_u64() != Some(expected) {
-        return Err(refused(
+        return Err(AppError::refused(
             "The field did not take the secret. Click it in the page first, or ask the user with browser_request_help.",
         ));
     }
@@ -1132,7 +1125,7 @@ async fn top_frame(cdp: &Cdp, session: &str) -> AppResult<Shown> {
     let tree = cdp
         .send("Page.getFrameTree", json!({}), Some(session))
         .await
-        .map_err(refused)?;
+        .map_err(AppError::refused)?;
     let frame = &tree["frameTree"]["frame"];
     let text = |key: &str| frame[key].as_str().map(str::to_owned);
     match (text("id"), text("loaderId"), text("url")) {
@@ -1141,7 +1134,7 @@ async fn top_frame(cdp: &Cdp, session: &str) -> AppResult<Shown> {
             loader_id,
             url,
         }),
-        _ => Err(refused("Could not read the page")),
+        _ => Err(AppError::refused("Could not read the page")),
     }
 }
 
@@ -1184,9 +1177,9 @@ async fn call_on(
             Some(session),
         )
         .await
-        .map_err(|_| refused("The page changed while the secret was being filled"))?;
+        .map_err(|_| AppError::refused("The page changed while the secret was being filled"))?;
     if reply.get("exceptionDetails").is_some() {
-        return Err(refused(
+        return Err(AppError::refused(
             "The page changed while the secret was being filled",
         ));
     }
@@ -1426,13 +1419,7 @@ pub async fn is_live(db: &Database, session_id: &str) -> AppResult<bool> {
 }
 
 async fn changed(app: &App) {
-    events::dispatch(
-        app,
-        DataChanged {
-            topics: vec![ChangeTopic::Browser],
-        },
-    )
-    .await;
+    events::data_changed(app, &[ChangeTopic::Browser]).await;
 }
 
 async fn settle(app: &App, process_id: &str) {
@@ -1576,14 +1563,5 @@ async fn terminate(child: &mut tokio::process::Child) {
     }
     if tokio::time::timeout(STOP_WAIT, child.wait()).await.is_err() {
         let _ = child.kill().await;
-    }
-}
-
-fn kill_group(pid: Option<u32>) {
-    if let Some(pid) = pid.and_then(|pid| i32::try_from(pid).ok()) {
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(pid),
-            nix::sys::signal::Signal::SIGKILL,
-        );
     }
 }

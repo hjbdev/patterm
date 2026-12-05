@@ -41,6 +41,7 @@ patterm-protocol = { path = "crates/patterm-protocol" }
 anyhow = "1.0.105"
 base64 = "0.22.1"
 futures-util = { version = "0.3.32", default-features = false, features = ["sink", "std"] }
+hex = "0.4"
 hmac = "0.12.1"
 # Gitignore rules for the @ file picker, as git and ripgrep read them.
 ignore = "0.4"

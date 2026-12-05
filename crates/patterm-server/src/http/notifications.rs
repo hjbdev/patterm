@@ -5,9 +5,8 @@
 //! `POST /api/processes/{id}/close-request`; and Web Push devices:
 //! `GET /api/push/key`, and `GET`, `POST` and `DELETE /api/push/subscriptions`.
 
+use axum::Json;
 use axum::extract::{Path, State};
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use patterm_protocol::notifications::{
     CloseRequestAnswer, CloseRequestAnswered, NotificationListQuery, NotificationPage,
     NotificationRead, NotificationResolve, NotificationState, NotificationTested,
@@ -17,29 +16,23 @@ use patterm_protocol::push::{
     PushPublicKey, PushSubscribe, PushSubscriptionSummary, PushUnsubscribe, PushUnsubscribed,
 };
 
-use super::{ApiJson, ApiQuery, PeerRelayed};
+use super::{ApiJson, ApiQuery, ApiRouter, PeerRelayed};
 use crate::app::App;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::notifications::{self, Selection, close_requests};
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/notifications", get(list))
-        .route("/api/notifications/state", get(state))
-        .route("/api/notifications/read", post(read))
-        .route("/api/notifications/resolve", post(resolve))
-        .route("/api/notifications/test", post(test))
-        .route("/api/push/key", get(push_key))
-        .route(
-            "/api/push/subscriptions",
-            get(push_subscriptions)
-                .post(push_subscribe)
-                .delete(push_unsubscribe),
-        )
-        .route(
-            "/api/processes/{process}/close-request",
-            post(answer_close_request),
-        )
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/notifications", list)
+        .get("/api/notifications/state", state)
+        .post("/api/notifications/read", read)
+        .post("/api/notifications/resolve", resolve)
+        .post("/api/notifications/test", test)
+        .get("/api/push/key", push_key)
+        .get("/api/push/subscriptions", push_subscriptions)
+        .post("/api/push/subscriptions", push_subscribe)
+        .delete("/api/push/subscriptions", push_unsubscribe)
+        .post("/api/processes/{process}/close-request", answer_close_request)
 }
 
 async fn test(State(app): State<App>) -> AppResult<Json<NotificationTested>> {
@@ -161,7 +154,7 @@ async fn answer_close_request(
         .as_deref()
         .is_some_and(|feedback| !feedback.trim().is_empty())
     {
-        return Err(crate::mcp::refused(
+        return Err(AppError::refused(
             "Take control of this agent to keep it open with a reason",
         ));
     }

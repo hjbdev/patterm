@@ -40,11 +40,7 @@ pub(super) type SubscriptionGates = HashMap<(String, String), Weak<Gate>>;
 /// Serialises subscribe, reconnect and deferred last-viewer checks for the
 /// same terminal even when the host changes its name.
 pub(super) fn subscription_gate(peers: &Peers, host_id: &str, process_id: &str) -> Arc<Gate> {
-    let mut gates = peers
-        .relay()
-        .subscription_gates
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut gates = crate::util::lock(&peers.relay().subscription_gates);
     gates.retain(|_, gate| gate.strong_count() > 0);
     let slot = gates
         .entry((host_id.to_owned(), process_id.to_owned()))

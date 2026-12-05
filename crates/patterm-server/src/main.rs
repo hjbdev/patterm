@@ -324,11 +324,7 @@ fn hash_regular_file(path: &std::path::Path) -> anyhow::Result<String> {
         }
         hash.update(&buffer[..read]);
     }
-    Ok(hash
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex::encode(hash.finalize()))
 }
 
 /// Everything before serving: the lock, then the files it guards, then the
@@ -410,7 +406,8 @@ async fn serve() -> anyhow::Result<u8> {
         .await
         .context("conversation history could not open")?;
     let usage = tokio::spawn(patterm_server::usage::run(app.clone()));
-    app.telemetry.set_channels(api_channels());
+    let (routes, channels) = patterm_server::http::router_with_channels(app.clone());
+    app.telemetry.set_channels(channels);
     let telemetry_app = app.clone();
     let telemetry_loop = tokio::spawn(async move {
         telemetry_app.telemetry.run(&telemetry_app).await;
@@ -467,7 +464,6 @@ async fn serve() -> anyhow::Result<u8> {
     tokio::spawn(secrets::sweep(app.clone()));
     // Paired hosts: relay their owner's requests through these routes, dial
     // outbound peers and send messages still waiting.
-    let routes = app.clone().into_router();
     relay::start(&app.peers, app.sockets.clone(), routes.clone());
     app.peers
         .start(&app)
@@ -666,172 +662,6 @@ async fn start_terminals(app: &App) -> anyhow::Result<()> {
     let updates_app = app.clone();
     tokio::spawn(async move { updates_app.updates.run(&updates_app).await });
     Ok(())
-}
-
-fn api_channels() -> Vec<String> {
-    [
-        "POST /api/access/password",
-        "GET /api/access/remote",
-        "POST /api/access/remote",
-        "POST /api/agents",
-        "GET /api/agents/{process}/conversation",
-        "GET /api/agents/{process}/delivery",
-        "GET /api/agents/{process}/files",
-        "GET /api/agents/{process}/older",
-        "GET /api/agents/{process}/tasks/{task}/output",
-        "GET /api/bots/state",
-        "POST /api/bots/voice/stop",
-        "GET /api/bots/{bot}/discord",
-        "PUT /api/bots/{bot}/discord/token",
-        "PUT /api/bots/{bot}/focus",
-        "POST /api/bots/{bot}/start",
-        "GET /api/bots/{bot}/state",
-        "GET /api/browser/{process_id}/frame",
-        "GET /api/browser/{process_id}/state",
-        "GET /api/commands",
-        "POST /api/commands/run",
-        "GET /api/directories",
-        "GET /api/events",
-        "GET /api/figure-templates/page",
-        "GET /api/figure-video/{sha256}",
-        "GET /api/figures/{sha256}",
-        "GET /api/harnesses",
-        "POST /api/harnesses/discover",
-        "GET /api/harnesses/models",
-        "POST /api/harnesses/models/refresh",
-        "POST /api/harnesses/opencode/restart",
-        "GET /api/history/conversations/{conversation}",
-        "POST /api/history/resume",
-        "GET /api/hosts",
-        "PUT /api/hosts/name",
-        "POST /api/hosts/pair",
-        "POST /api/hosts/pairing-code",
-        "DELETE /api/hosts/pairing-code",
-        "DELETE /api/hosts/peers/{host}",
-        "DELETE /api/hosts/peers/{host}/links/{project}",
-        "POST /api/hosts/peers/{host}/links",
-        "GET /api/hosts/peers/{host}/projects",
-        "PUT /api/hosts/peers/{host}/show-agents",
-        "POST /api/login",
-        "POST /api/logout",
-        "GET /api/mcp-servers",
-        "POST /api/mcp-servers",
-        "POST /api/mcp-servers/import",
-        "DELETE /api/mcp-servers/{server}",
-        "POST /api/mcp-servers/{server}/sign-in",
-        "DELETE /api/mcp-servers/{server}/sign-in",
-        "POST /api/mcp-servers/{server}/sign-out",
-        "POST /api/mcp-servers/{server}/test",
-        "GET /api/mcp-servers/{server}/tools",
-        "PUT /api/mcp-servers/{server}/tools",
-        "POST /api/mcp-sign-in/complete",
-        "POST /api/mcp-sign-in/paste",
-        "GET /api/notifications",
-        "POST /api/notifications/read",
-        "POST /api/notifications/resolve",
-        "GET /api/notifications/state",
-        "POST /api/notifications/test",
-        "GET /api/peer/link",
-        "POST /api/peer/pair",
-        "POST /api/processes",
-        "PUT /api/processes/{process}",
-        "POST /api/processes/{process}/close",
-        "POST /api/processes/{process}/close-request",
-        "PUT /api/processes/{process}/name",
-        "POST /api/processes/{process}/restart",
-        "GET /api/processes/{process}/secrets",
-        "POST /api/processes/{process}/snooze",
-        "DELETE /api/processes/{process}/snooze",
-        "DELETE /api/processes/{process}/snooze/reminder",
-        "PUT /api/processes/{process}/status-label",
-        "POST /api/processes/{process}/stop",
-        "GET /api/projects",
-        "POST /api/projects",
-        "DELETE /api/projects/{project}",
-        "POST /api/projects/{project}/context/{operation}",
-        "GET /api/projects/{project}/history",
-        "GET /api/projects/{project}/history/families",
-        "GET /api/projects/{project}/history/search",
-        "PUT /api/projects/{project}/logo",
-        "GET /api/projects/{project}/logo-candidates",
-        "GET /api/projects/{project}/media",
-        "GET /api/projects/{project}/media/{sha256}",
-        "PUT /api/projects/{project}/name",
-        "PUT /api/projects/{project}/snooze",
-        "DELETE /api/projects/{project}/snooze",
-        "GET /api/projects/{project}/worktrees",
-        "POST /api/projects/{project}/worktrees",
-        "POST /api/projects/{project}/worktrees/link",
-        "GET /api/push/key",
-        "GET /api/push/subscriptions",
-        "POST /api/push/subscriptions",
-        "DELETE /api/push/subscriptions",
-        "GET /api/routine-runs",
-        "GET /api/routine-runs/{run}",
-        "GET /api/routines",
-        "POST /api/routines",
-        "PUT /api/routines/{routine}",
-        "DELETE /api/routines/{routine}",
-        "POST /api/routines/{routine}/run",
-        "GET /api/routines/{routine}/runs",
-        "GET /api/search",
-        "GET /api/session",
-        "GET /api/settings/appearance",
-        "PUT /api/settings/appearance",
-        "GET /api/settings/auto-summaries",
-        "PUT /api/settings/auto-summaries",
-        "POST /api/settings/auto-summaries/control",
-        "POST /api/settings/auto-summaries/test",
-        "GET /api/settings/bots",
-        "PUT /api/settings/bots",
-        "GET /api/settings/figure-templates",
-        "GET /api/settings/figures",
-        "PUT /api/settings/figures",
-        "GET /api/settings/harness-presets",
-        "PUT /api/settings/harness-presets",
-        "GET /api/settings/idle-compaction",
-        "PUT /api/settings/idle-compaction",
-        "GET /api/settings/layout",
-        "PUT /api/settings/layout",
-        "GET /api/settings/notifications",
-        "PUT /api/settings/notifications",
-        "GET /api/settings/onboarding",
-        "PUT /api/settings/onboarding",
-        "GET /api/settings/semantic-search",
-        "PUT /api/settings/semantic-search",
-        "POST /api/settings/semantic-search/cancel",
-        "POST /api/settings/semantic-search/install",
-        "POST /api/settings/semantic-search/rebuild",
-        "POST /api/settings/semantic-search/remove",
-        "GET /api/settings/sidebar",
-        "PUT /api/settings/sidebar",
-        "GET /api/settings/status-labels",
-        "POST /api/settings/status-labels",
-        "DELETE /api/settings/status-labels/{label}",
-        "GET /api/settings/tab-layouts/{scope}",
-        "PUT /api/settings/tab-layouts/{scope}",
-        "GET /api/settings/telemetry",
-        "PUT /api/settings/telemetry",
-        "GET /api/settings/updates",
-        "PUT /api/settings/updates",
-        "GET /api/settings/usage-plans",
-        "PUT /api/settings/usage-plans",
-        "POST /api/telemetry/feedback",
-        "POST /api/telemetry/record",
-        "POST /api/timers",
-        "POST /api/updates/apply",
-        "POST /api/updates/check",
-        "POST /api/upload",
-        "GET /api/usage",
-        "GET /api/workbench",
-        "GET /api/workbench/record",
-        "DELETE /api/worktrees/{worktree}",
-        "GET /api/worktrees/{worktree}/diff",
-        "GET /api/worktrees/{worktree}/diff/file",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect()
 }
 
 async fn stop_signal() -> anyhow::Result<()> {

@@ -309,9 +309,7 @@ impl ImportQueue {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::util::lock(&self.state)
     }
 
     pub fn enqueue(&self, action: Action) -> Enqueued {
@@ -560,9 +558,7 @@ impl ImportQueue {
             .map_err(|error| error.to_string())?;
         let state = self.state.clone();
         let mut report = move |progress: &Progress<'_>| {
-            let mut state = state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut state = crate::util::lock(&state);
             if let Some(active) = state.active.as_mut() {
                 active.progress = Some(progress.into());
             }

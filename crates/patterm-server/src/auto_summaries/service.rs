@@ -28,7 +28,7 @@ use super::history::{
 };
 use crate::app::App;
 use crate::database::Database;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::events::{self, ActivityChanged, DataChanged};
 use crate::history::Action;
 use crate::time::now_iso;
@@ -175,12 +175,7 @@ impl AutoSummaries {
     /// Starts the scheduler and the registered OpenCode daemon client. Safe
     /// to call once, after history and agents are available.
     pub async fn start(&self, app: &App) -> AppResult<()> {
-        if self
-            .loop_task
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
-        {
+        if crate::util::lock(&self.loop_task).is_some() {
             return Ok(());
         }
         if self.runner.get().is_none() {
@@ -194,10 +189,7 @@ impl AutoSummaries {
         }
         let bg_app = app.clone();
         let handle = tokio::spawn(async move { bg_app.auto_summaries.run(&bg_app).await });
-        *self
-            .loop_task
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(handle);
+        *crate::util::lock(&self.loop_task) = Some(handle);
         Ok(())
     }
 
@@ -222,11 +214,7 @@ impl AutoSummaries {
             }
         }
         self.wake.notify_waiters();
-        let task = self
-            .loop_task
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        let task = crate::util::lock(&self.loop_task).take();
         if let Some(mut task) = task
             && tokio::time::timeout(Duration::from_secs(5), &mut task)
                 .await
@@ -294,9 +282,7 @@ impl AutoSummaries {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::util::lock(&self.state)
     }
 
     fn in_flight(&self) -> usize {
@@ -742,11 +728,11 @@ impl AutoSummaries {
     /// Runs the Settings test with the setting the panel is about to save.
     pub async fn test(&self, db: &Database, settings: AutoSummarySettings) -> AppResult<()> {
         if self.in_flight() >= JOB_LIMIT {
-            return Err(super::refused(REFUSED_BUSY));
+            return Err(AppError::refused(REFUSED_BUSY));
         }
         let provider = settings.provider;
         let Some(runner) = self.runner.get() else {
-            return Err(super::refused(super::provider_reason(provider)));
+            return Err(AppError::refused(super::provider_reason(provider)));
         };
         let executable = crate::harnesses::executable(db, super::harness(provider)).await?;
         let context = SummaryContext::default();
@@ -766,13 +752,13 @@ impl AutoSummaries {
             )
             .await;
         self.end_test();
-        let output = result.map_err(|error| super::refused(error.to_string()))?;
+        let output = result.map_err(|error| AppError::refused(error.to_string()))?;
         record_usage(db, None, provider, &output.usage).await;
         let result = output
             .result
-            .map_err(|error| super::refused(error.to_string()))?;
+            .map_err(|error| AppError::refused(error.to_string()))?;
         if result.summary.trim().to_lowercase() != "patterm okay" {
-            return Err(super::refused(
+            return Err(AppError::refused(
                 "Summariser health check did not return the expected phrase.",
             ));
         }
@@ -813,7 +799,7 @@ impl AutoSummaries {
             .fetch_optional(app.db.read())
             .await?;
             if latest.as_deref() != Some(session_id) {
-                return Err(super::refused(
+                return Err(AppError::refused(
                     "Open the latest resumed session to change its summary.",
                 ));
             }
@@ -821,14 +807,14 @@ impl AutoSummaries {
         let running = app
             .history
             .get()
-            .map_err(|_| super::refused("Imported conversation history is not ready yet."))?;
+            .map_err(|_| AppError::refused("Imported conversation history is not ready yet."))?;
         let summary = AutoSummaryHistory::new(&running.history);
         let identity = thread.identity();
         let mut snapshot = summary.snapshot().await?;
         let source = snapshot
             .source(&identity)
             .await?
-            .ok_or_else(|| super::refused("Imported conversation history is not ready yet."))?;
+            .ok_or_else(|| AppError::refused("Imported conversation history is not ready yet."))?;
         drop(snapshot);
 
         let enabled = super::settings(&app.db).await?.enabled;
@@ -836,7 +822,7 @@ impl AutoSummaries {
             Operation::Inspect => {}
             Operation::Rebuild => {
                 if !enabled {
-                    return Err(super::refused("Enable auto-summaries before rebuilding."));
+                    return Err(AppError::refused("Enable auto-summaries before rebuilding."));
                 }
                 summary.rebuild(&app.db, &identity).await?;
                 sqlx::query("insert or ignore into auto_summary_enrollments values (?)")
@@ -846,7 +832,7 @@ impl AutoSummaries {
             }
             Operation::Resume => {
                 if !enabled {
-                    return Err(super::refused("Enable auto-summaries before resuming."));
+                    return Err(AppError::refused("Enable auto-summaries before resuming."));
                 }
                 summary.resume(&app.db, &identity).await?;
             }
@@ -862,7 +848,7 @@ impl AutoSummaries {
         let state = snapshot
             .state(&app.db, &identity, &source)
             .await?
-            .ok_or_else(|| super::refused("Imported conversation history is not ready yet."))?;
+            .ok_or_else(|| AppError::refused("Imported conversation history is not ready yet."))?;
         drop(snapshot);
         let coverage = Coverage::of(&source, &state);
         sqlx::query(
@@ -1034,7 +1020,7 @@ async fn control_thread(
     .bind(project_id)
     .fetch_optional(db.read())
     .await?
-    .ok_or_else(|| super::refused("Summary session not found."))
+    .ok_or_else(|| AppError::refused("Summary session not found."))
 }
 
 async fn record_usage(

@@ -12,7 +12,6 @@ pub mod review;
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-use axum::http::StatusCode;
 use jiff::Timestamp;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -23,10 +22,6 @@ use crate::error::{AppError, AppResult};
 use crate::mcp::{Caller, callers};
 use crate::settings;
 use crate::time::now_iso;
-
-fn refused(message: impl Into<String>) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
-}
 
 /// The settings key holding the store's revision.
 pub const MEMORY_REVISION_KEY: &str = "assistant.memory.revision.v1";
@@ -286,7 +281,7 @@ pub async fn read(
     }
     let revision = revision(db).await?;
     if since.is_some_and(|since| since > revision) {
-        return Err(refused(
+        return Err(AppError::refused(
             "Memory revision is in the future; request the current snapshot without since_revision.",
         ));
     }
@@ -523,7 +518,7 @@ pub async fn write(
         match row {
             Some(row) if row.status == "active" => sources.push(row),
             _ => {
-                return Err(refused(
+                return Err(AppError::refused(
                     "Replacement is stale: every replaced ID must still be active. Read/search current notes and retry.",
                 ));
             }
@@ -534,7 +529,7 @@ pub async fn write(
             .iter()
             .any(|row| row.project_id != first.project_id || row.importance != first.importance)
         {
-            return Err(refused(
+            return Err(AppError::refused(
                 "Replace notes of the same scope and importance in one group.",
             ));
         }
@@ -543,7 +538,7 @@ pub async fn write(
             .iter()
             .any(|line| line.project_id != first.project_id || line.importance != first.importance)
         {
-            return Err(refused(
+            return Err(AppError::refused(
                 "Replacement must retain the input scope and importance.",
             ));
         }
@@ -552,7 +547,7 @@ pub async fn write(
         if let Some(project) = &line.project_id
             && !is_label(db, project).await?
         {
-            return Err(refused(
+            return Err(AppError::refused(
                 "Memory project_id must name a workspace project; use null for workspace facts.",
             ));
         }
@@ -589,7 +584,7 @@ pub async fn write(
         let after = next.iter().map(format_note).collect::<Vec<_>>().join("\n");
         let before = sources.iter().map(format_note).collect::<Vec<_>>().join("\n");
         if after.len() >= before.len() {
-            return Err(refused(
+            return Err(AppError::refused(
                 "Compression must reduce the rendered size. Write one shorter summary, or zero lines to forget the group.",
             ));
         }
@@ -661,7 +656,7 @@ async fn require_enabled(db: &Database, caller: &MemoryCaller) -> AppResult<()> 
     if enabled(db, caller).await? {
         return Ok(());
     }
-    Err(refused(if caller.bot.is_some() {
+    Err(AppError::refused(if caller.bot.is_some() {
         "Saved memory is disabled for this bot in Settings › Bots."
     } else {
         "Shared memory is disabled: turn on the assistant's Memory in Settings › Bots."

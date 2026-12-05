@@ -10,7 +10,6 @@ pub mod service;
 
 pub use service::{AutoSummaries, Operation};
 
-use axum::http::StatusCode;
 use patterm_history::{History, SummaryMask};
 use patterm_protocol::auto_summaries::{
     AutoSummaryDto, AutoSummarySettings, AutoSummarySettingsPatch, AutoSummaryStatus,
@@ -113,12 +112,12 @@ pub async fn update(
     })
     .await?;
     if let Some(message) = refusal {
-        return Err(refused(message));
+        return Err(AppError::refused(message));
     }
     if after.enabled
         && let Some(reason) = availability(&mut *tx, after.provider).await?.reason
     {
-        return Err(refused(reason));
+        return Err(AppError::refused(reason));
     }
     let titles_cleared = !after.titles
         && sqlx::query("update sessions set auto_title = null where auto_title is not null")
@@ -169,7 +168,7 @@ pub async fn user_input(app: &App, process_id: &str) -> AppResult<()> {
 
 /// Tests the summariser with the fields a settings save would apply.
 pub async fn test(app: &App, patch: AutoSummarySettingsPatch) -> AppResult<Value> {
-    let settings = merged(&settings(&app.db).await?, patch).map_err(refused)?;
+    let settings = merged(&settings(&app.db).await?, patch).map_err(AppError::refused)?;
     app.auto_summaries.test(&app.db, settings).await?;
     Ok(json!({ "ok": true }))
 }
@@ -182,7 +181,7 @@ pub async fn control(
     project_id: &str,
 ) -> AppResult<Value> {
     let operation = Operation::parse(operation)
-        .ok_or_else(|| refused("Unknown summary operation.".to_owned()))?;
+        .ok_or_else(|| AppError::refused("Unknown summary operation.".to_owned()))?;
     app.auto_summaries
         .control(app, session_id, operation, project_id)
         .await
@@ -196,10 +195,6 @@ fn merged(
 ) -> Result<AutoSummarySettings, String> {
     let base = before.clone().validated().unwrap_or_default();
     base.merge(patch).validated()
-}
-
-pub(super) fn refused(message: impl Into<String>) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
 }
 
 /// The validated setting and its save epoch, captured before a provider call

@@ -24,8 +24,8 @@ use super::todos::{LeaseOperation, NewTodo, TodoChanges};
 use super::{ContextActor, Paging, decisions, invalid, references, scratchpads, todos, trimmed};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
-use crate::events::{self, DataChanged};
-use crate::mcp::{Call, Registry, refused};
+use crate::events;
+use crate::mcp::{Call, Registry};
 use crate::session_worktrees;
 
 /// Usage notes every context tool shares.
@@ -82,7 +82,7 @@ macro_rules! operations {
                     let args: $args = parse($name, args)?;
                     let result = $handler(app, actor, args).await?;
                     if let Some(topics) = changes($name) {
-                        events::dispatch(app, DataChanged { topics: topics.to_vec() }).await;
+                        events::data_changed(app, topics).await;
                     }
                     Ok(serde_json::value::to_raw_value(&result)?)
                 })+
@@ -217,7 +217,7 @@ macro_rules! tx_run {
 
 fn parse<T: DeserializeOwned>(operation: &str, args: Value) -> AppResult<T> {
     serde_json::from_value(args)
-        .map_err(|error| refused(format!("invalid arguments for {operation}: {error}")))
+        .map_err(|error| AppError::refused(format!("invalid arguments for {operation}: {error}")))
 }
 
 /// The session a session-scoped call is about: the one named, else the
@@ -225,7 +225,7 @@ fn parse<T: DeserializeOwned>(operation: &str, args: Value) -> AppResult<T> {
 fn session(actor: &ContextActor, session_id: Option<String>) -> AppResult<String> {
     session_id
         .or_else(|| actor.session_id.clone())
-        .ok_or_else(|| refused("session_id is required for owner requests"))
+        .ok_or_else(|| AppError::refused("session_id is required for owner requests"))
 }
 
 // Arguments. Lengths and ranges are TypeScript's.
@@ -932,7 +932,7 @@ fn target(
         .then(|| actor.session_id.clone())
         .flatten();
     target_id.or(session).ok_or_else(|| {
-        refused(match target_type {
+        AppError::refused(match target_type {
             TargetType::Session => "target_id is required for owner requests".to_owned(),
             other => format!("target_id is required for {} targets", other.as_str()),
         })

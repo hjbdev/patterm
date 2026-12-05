@@ -6,7 +6,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard};
 
-use axum::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -199,9 +198,9 @@ impl Tools {
             .tools
             .get(name)
             .filter(|tool| !tool.hidden)
-            .ok_or_else(|| refused(format!("unknown MCP tool {name}")))?;
+            .ok_or_else(|| AppError::refused(format!("unknown MCP tool {name}")))?;
         match tool.unavailable(Some(caller), &self.availability()) {
-            Some(reason) => Err(refused(reason)),
+            Some(reason) => Err(AppError::refused(reason)),
             None => Ok(tool),
         }
     }
@@ -412,13 +411,13 @@ impl ToolBuilder<'_> {
                         args
                     };
                     if let Some(refusal) = precheck.and_then(|precheck| precheck(&args)) {
-                        return Err(refused(refusal));
+                        return Err(AppError::refused(refusal));
                     }
                     schema::validate_compiled(&validator, &args).map_err(|problem| {
-                        refused(format!("invalid arguments for {name}: {problem}"))
+                        AppError::refused(format!("invalid arguments for {name}: {problem}"))
                     })?;
                     let args: A = serde_json::from_value(args).map_err(|error| {
-                        refused(format!("invalid arguments for {name}: {error}"))
+                        AppError::refused(format!("invalid arguments for {name}: {error}"))
                     })?;
                     let result = handler(call, args).await?;
                     Ok(serde_json::value::to_raw_value(&result)?)
@@ -439,9 +438,4 @@ fn is_snake_case(name: &str) -> bool {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
     }) && name.starts_with(|c: char| c.is_ascii_lowercase())
-}
-
-/// A call the caller got wrong, shown to it as is.
-pub fn refused(message: impl Into<String>) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
 }

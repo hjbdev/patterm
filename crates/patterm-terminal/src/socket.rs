@@ -61,10 +61,7 @@ pub fn run(path: &Path, host_id: &str) -> Result<()> {
     let mut transport = SocketTransport::bind(path)?;
     let mut random = [0_u8; 16];
     platform::fill_random(&mut random)?;
-    let incarnation = random
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let incarnation = hex::encode(random);
     let (tx, rx) = mpsc::channel();
     #[cfg(unix)]
     let mut terminals = TerminalManager::with_id_prefix_and_poller(

@@ -4,21 +4,19 @@
 //! The body holds the operation's arguments, as the MCP tool takes them;
 //! the reply is the tool's.
 
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::post;
-use axum::{Json, Router};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
-use super::ApiJson;
+use super::{ApiJson, ApiRouter};
 use crate::app::App;
 use crate::context::{ContextActor, operations};
 use crate::error::{AppError, AppResult};
-use crate::mcp::refused;
 
-pub fn routes() -> Router<App> {
-    Router::new().route("/api/projects/{project}/context/{operation}", post(run))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new().post("/api/projects/{project}/context/{operation}", run)
 }
 
 async fn run(
@@ -39,7 +37,7 @@ async fn run(
             format!("unknown context operation: {operation}"),
         ));
     };
-    checked.map_err(|problem| refused(format!("invalid arguments for {operation}: {problem}")))?;
+    checked.map_err(|problem| AppError::refused(format!("invalid arguments for {operation}: {problem}")))?;
     let actor = ContextActor::user(&app.db, &project_id).await?;
     Ok(Json(
         operations::run_as_user(&app, &operation, &actor, args).await?,

@@ -14,10 +14,11 @@
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::future::Future;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use super::{MemoryCaller, Role, pushed};
 use crate::database::Database;
+use crate::util::lock;
 
 /// What a harness adds to an agent's context before a prompt.
 #[derive(Clone, Debug)]
@@ -58,9 +59,7 @@ impl MemoryPush {
         E: Display,
     {
         let chain = Arc::clone(
-            self.chains
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
+            lock(&self.chains)
                 .entry(process_id.to_owned())
                 .or_default(),
         );
@@ -68,14 +67,11 @@ impl MemoryPush {
         if let Err(error) = self.update(db, process_id, send).await {
             // A failed update may have changed the agent's context partly,
             // so what it holds is unknown: send the whole state next time.
-            self.delivered
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(process_id);
+            lock(&self.delivered).remove(process_id);
             tracing::warn!(process_id, %error, "memory.push_failed");
         }
         drop(turn);
-        let mut chains = self.chains.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut chains = lock(&self.chains);
         // The map's entry and this call's are the only holders when nothing
         // else is queued.
         if Arc::strong_count(&chain) == 2 {
@@ -85,10 +81,7 @@ impl MemoryPush {
 
     /// Forgets what a process received, such as when it exits.
     pub fn forget(&self, process_id: &str) {
-        self.delivered
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(process_id);
+        lock(&self.delivered).remove(process_id);
     }
 
     async fn update<F, Fut, E>(&self, db: &Database, process_id: &str, send: F) -> Result<(), String>
@@ -100,12 +93,7 @@ impl MemoryPush {
         let Some(caller) = push_caller(db, process_id).await.map_err(|e| e.to_string())? else {
             return Ok(());
         };
-        let last = self
-            .delivered
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(process_id)
-            .copied();
+        let last = lock(&self.delivered).get(process_id).copied();
         // A switch change, either way, sends the whole new state.
         let since = last.filter(|last| last.enabled).map(|last| last.revision);
         let current = pushed(db, &caller, since).await.map_err(|e| e.to_string())?;
@@ -126,16 +114,13 @@ impl MemoryPush {
         })
         .await
         .map_err(|e| e.to_string())?;
-        self.delivered
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(
-                process_id.to_owned(),
-                Delivered {
-                    enabled: current.enabled,
-                    revision: current.revision,
-                },
-            );
+        lock(&self.delivered).insert(
+            process_id.to_owned(),
+            Delivered {
+                enabled: current.enabled,
+                revision: current.revision,
+            },
+        );
         Ok(())
     }
 }

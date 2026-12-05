@@ -44,6 +44,11 @@ impl AppError {
         }
     }
 
+    /// Constructs a 422 Unprocessable Entity refusal with a message.
+    pub fn refused(message: impl Into<String>) -> Self {
+        Self::http(StatusCode::UNPROCESSABLE_ENTITY, message)
+    }
+
     /// Constructs a single-field 422 validation error.
     pub fn validation(field: impl Into<String>, message: impl Into<String>) -> Self {
         let mut errors = BTreeMap::new();

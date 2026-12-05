@@ -8,7 +8,7 @@
 //! "session.<issuedAtMs>"))>`, where `secret`'s UTF-8 text is the HMAC key.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -147,7 +147,7 @@ impl ServerAccess {
     /// Network mode needs a password, because anyone on that network could
     /// otherwise use Patterm. Only the mode's own field is kept.
     pub fn set_remote_access(&self, remote: RemoteAccess) -> Result<RemoteAccess, AccessError> {
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = crate::util::lock(&self.state);
         let network = remote.mode == RemoteAccessMode::Network;
         if network && remote.bind.as_deref().is_none_or(str::is_empty) {
             return Err(AccessError::NoBindAddress);
@@ -251,7 +251,7 @@ impl ServerAccess {
         {
             return Err(AccessError::NetworkNeedsPassword);
         }
-        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = crate::util::lock(&self.state);
         if !Arc::ptr_eq(&before, &guard) {
             return Err(AccessError::ChangedMeanwhile);
         }
@@ -272,14 +272,14 @@ impl ServerAccess {
     }
 
     fn current(&self) -> Arc<Stored> {
-        Arc::clone(&self.state.lock().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&crate::util::lock(&self.state))
     }
 
     /// Checks a password against one generation of the state. Checks in
     /// progress count towards the limit, so simultaneous guesses can't exceed it.
     async fn attempt(&self, state: &Stored, password: String) -> Result<bool, AccessError> {
         {
-            let mut attempts = self.attempts.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut attempts = crate::util::lock(&self.attempts);
             attempts
                 .failures
                 .retain(|at| at.elapsed() < Duration::from_secs(60));
@@ -297,7 +297,7 @@ impl ServerAccess {
                 password.encode_utf16().count() <= MAX_PASSWORD_LENGTH
                     && verify_password(&password, &encoded)
             });
-            let mut attempts = attempts.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut attempts = crate::util::lock(&attempts);
             attempts.checking -= 1;
             if !ok {
                 attempts.failures.push(Instant::now());

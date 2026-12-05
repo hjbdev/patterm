@@ -50,6 +50,7 @@ use crate::error::{AppError, AppResult};
 use crate::events::{self, DataChanged};
 use crate::memory::{ASSISTANT_PROJECT_ID, MemoryCaller, Role};
 use crate::timers::Timers;
+use crate::util::lock;
 use handoff::Handoff;
 
 /// The hidden project a bot's sessions belong to.
@@ -1282,10 +1283,7 @@ async fn record_legacy_launch(
 
 fn digest(text: &str) -> String {
     use sha2::{Digest, Sha256};
-    Sha256::digest(text.trim().as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex::encode(Sha256::digest(text.trim().as_bytes()))
 }
 
 async fn stop(app: &App, process_id: &str) -> AppResult<()> {
@@ -1298,8 +1296,4 @@ fn refused(message: impl Into<String>) -> AppError {
 
 fn missing(message: impl Into<String>) -> AppError {
     AppError::http(StatusCode::NOT_FOUND, message.into())
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

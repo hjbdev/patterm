@@ -199,9 +199,7 @@ pub async fn bot_names(db: &Database) -> AppResult<HashMap<String, String>> {
 
 impl Usage {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::util::lock(&self.state)
     }
 
     /// Queues a session's quota windows for the writer. Every snapshot repeats
@@ -234,12 +232,7 @@ impl Usage {
     /// Writes queued windows until the server stops. One worker keeps quota
     /// I/O off the agent event and conversation response paths.
     pub async fn drain_limits(&self, db: &Database) {
-        let Some(mut limits) = self
-            .received
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        else {
+        let Some(mut limits) = crate::util::lock(&self.received).take() else {
             return;
         };
         while let Some(batch) = limits.recv().await {

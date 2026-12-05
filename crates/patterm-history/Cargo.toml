@@ -11,7 +11,7 @@ base64 = { workspace = true }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 # Look-around in the secret patterns, which the regex crate lacks.
 fancy-regex = "0.16"
-hex = "0.4"
+hex = { workspace = true }
 # The same bundled SQLite as sqlx; used directly to register history_text.
 libsqlite3-sys = { version = "=0.40.0", default-features = false }
 nix = { workspace = true }

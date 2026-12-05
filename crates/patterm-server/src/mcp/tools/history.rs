@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::history::{Running, sources};
-use crate::mcp::{Call, Registry, refused};
+use crate::mcp::{Call, Registry};
 
 pub fn register(registry: &mut Registry) {
     registry
@@ -187,7 +187,7 @@ async fn get(call: Call, args: GetArgs) -> AppResult<Value> {
     let conversation = page
         .conversation
         .as_ref()
-        .ok_or_else(|| refused(format!("unknown conversation: {}", args.conversation_id)))?;
+        .ok_or_else(|| AppError::refused(format!("unknown conversation: {}", args.conversation_id)))?;
     let caller = &call.caller;
     // A project agent reads only conversations linked to its project; the
     // assistant and workspace routines read across projects, and a bot the
@@ -199,7 +199,7 @@ async fn get(call: Call, args: GetArgs) -> AppResult<Value> {
             None => false,
         };
     if !allowed {
-        return Err(refused("conversation is outside the caller project scope"));
+        return Err(AppError::refused("conversation is outside the caller project scope"));
     }
     Ok(serde_json::to_value(page)?)
 }

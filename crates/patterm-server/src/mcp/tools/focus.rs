@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 
 use crate::bots::inbox::{self, FocusAuthority, Item};
 use crate::database::Database;
-use crate::error::AppResult;
-use crate::mcp::{Call, Caller, Registry, refused};
+use crate::error::{AppError, AppResult};
+use crate::mcp::{Call, Caller, Registry};
 
 pub fn register(registry: &mut Registry) {
     // Match the TypeScript catalogue. Both handlers check the actual caller.
@@ -69,7 +69,7 @@ struct ItemsArgs {
 
 async fn set(call: Call, args: SetArgs) -> AppResult<Value> {
     let bot_id = bot_id(&call.caller).ok_or_else(|| {
-        refused("assistant_focus_set: only the assistant and bots can use Focus mode")
+        AppError::refused("assistant_focus_set: only the assistant and bots can use Focus mode")
     })?;
     let authority = if call.caller.is_assistant() {
         FocusAuthority::Assistant(ASSISTANT_BOT_ID)
@@ -78,7 +78,7 @@ async fn set(call: Call, args: SetArgs) -> AppResult<Value> {
             call.caller
                 .bot_id
                 .as_deref()
-                .ok_or_else(|| refused("assistant_focus_set: only bots can use Focus mode"))?,
+                .ok_or_else(|| AppError::refused("assistant_focus_set: only bots can use Focus mode"))?,
         )
     };
     call.app
@@ -90,7 +90,7 @@ async fn set(call: Call, args: SetArgs) -> AppResult<Value> {
 
 async fn items(call: Call, args: ItemsArgs) -> AppResult<Value> {
     let bot_id = bot_id(&call.caller).ok_or_else(|| {
-        refused("assistant_focus: only the assistant and bots can use Focus mode")
+        AppError::refused("assistant_focus: only the assistant and bots can use Focus mode")
     })?;
     let limit = args.limit.unwrap_or(20.0).clamp(0.0, 100.0) as usize;
     let offset = args.offset.unwrap_or(0.0).max(0.0) as usize;

@@ -3,10 +3,8 @@
 //! running agent go over the `/api/events` socket, where only the
 //! controlling client may send them.
 
+use axum::Json;
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use patterm_protocol::agents::{
     AgentConversation, AgentDelivery, DeliveryQuery, LaunchAgent, LaunchedAgent, OlderQuery,
     TaskOutputQuery,
@@ -15,7 +13,7 @@ use patterm_protocol::conversation::OlderPage;
 use patterm_protocol::harness_host::Command;
 use serde_json::Value;
 
-use super::{ApiJson, ApiQuery};
+use super::{ApiJson, ApiQuery, ApiRouter};
 use crate::agents::start::{self, Request};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
@@ -23,13 +21,13 @@ use crate::error::{AppError, AppResult};
 /// At most this many uploads go with a launch's first message.
 const MAX_INITIAL_ATTACHMENTS: usize = 20;
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/agents", post(launch))
-        .route("/api/agents/{process}/conversation", get(conversation))
-        .route("/api/agents/{process}/older", get(older))
-        .route("/api/agents/{process}/delivery", get(delivery))
-        .route("/api/agents/{process}/tasks/{task}/output", get(task_output))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .post("/api/agents", launch)
+        .get("/api/agents/{process}/conversation", conversation)
+        .get("/api/agents/{process}/older", older)
+        .get("/api/agents/{process}/delivery", delivery)
+        .get("/api/agents/{process}/tasks/{task}/output", task_output)
 }
 
 async fn conversation(
@@ -92,13 +90,13 @@ async fn launch(
     let reasoning = trimmed("reasoning", input.reasoning, 60)?;
     let service_tier = trimmed("service_tier", input.service_tier, 60)?;
     if input.harness.is_none() && preset.is_none() {
-        return Err(unprocessable("harness or preset is required"));
+        return Err(AppError::refused("harness or preset is required"));
     }
     if input.project_id.is_empty() {
-        return Err(unprocessable("project_id is required"));
+        return Err(AppError::refused("project_id is required"));
     }
     if input.initial_attachments.len() > MAX_INITIAL_ATTACHMENTS {
-        return Err(unprocessable(format!(
+        return Err(AppError::refused(format!(
             "initial_attachments holds at most {MAX_INITIAL_ATTACHMENTS} files"
         )));
     }
@@ -107,7 +105,7 @@ async fn launch(
         .fetch_optional(app.db.read())
         .await?;
     if project.is_none() {
-        return Err(unprocessable(format!(
+        return Err(AppError::refused(format!(
             "unknown project: {}",
             input.project_id
         )));
@@ -121,7 +119,7 @@ async fn launch(
                 .fetch_optional(app.db.read())
                 .await?;
         if found.is_none() {
-            return Err(unprocessable(format!("unknown worktree: {worktree_id}")));
+            return Err(AppError::refused(format!("unknown worktree: {worktree_id}")));
         }
     }
     let launched = start::start(
@@ -158,16 +156,12 @@ fn trimmed(field: &str, value: Option<String>, max: usize) -> AppResult<Option<S
     };
     let value = value.trim();
     if value.is_empty() {
-        return Err(unprocessable(format!("{field} must not be blank")));
+        return Err(AppError::refused(format!("{field} must not be blank")));
     }
     if value.chars().count() > max {
-        return Err(unprocessable(format!(
+        return Err(AppError::refused(format!(
             "{field} must be at most {max} characters"
         )));
     }
     Ok(Some(value.to_owned()))
-}
-
-fn unprocessable(message: impl Into<String>) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message.into())
 }

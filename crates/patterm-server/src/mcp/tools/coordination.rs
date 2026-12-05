@@ -16,9 +16,9 @@ use crate::agent_messages::{self, Typed};
 use crate::app::App;
 use crate::bots::inbox::{self, Input, Kind};
 use crate::database::Database;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::mcp::callers::bot_purview;
-use crate::mcp::{Availability, Call, Caller, Registry, refused};
+use crate::mcp::{Availability, Call, Caller, Registry};
 use crate::notifications;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
@@ -99,16 +99,16 @@ struct StayQuiet {
 async fn stay_quiet(call: Call, args: StayQuiet) -> AppResult<Value> {
     let sender = &call.caller;
     let Some(process_id) = sender.process_id.as_deref() else {
-        return Err(refused("stay_quiet: only local agents can call this"));
+        return Err(AppError::refused("stay_quiet: only local agents can call this"));
     };
     if sender.session_role == "remote" {
-        return Err(refused("stay_quiet: only local agents can call this"));
+        return Err(AppError::refused("stay_quiet: only local agents can call this"));
     }
     let reason = match args.reason {
         Some(reason) => {
             let reason = crate::util::js_trim(&reason);
             if reason.is_empty() || reason.encode_utf16().count() > 200 {
-                return Err(refused("stay_quiet: reason must be 1–200 characters"));
+                return Err(AppError::refused("stay_quiet: reason must be 1–200 characters"));
             }
             Some(reason.to_owned())
         }
@@ -148,7 +148,7 @@ async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
         crate::cross_host::parse_address(&call.app.db, &args.target_process_id).await?
     {
         if sender.has_workspace_scope() {
-            return Err(refused(
+            return Err(AppError::refused(
                 "send_message: only agents in a linked project can message agents on other hosts",
             ));
         }
@@ -177,7 +177,7 @@ async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
     let target = target.as_str();
     let target_id = if target == "assistant" {
         let Some(assistant) = assistant.clone() else {
-            return Err(refused("send_message: the assistant is not running"));
+            return Err(AppError::refused("send_message: the assistant is not running"));
         };
         assistant
     } else {
@@ -185,7 +185,7 @@ async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
             sender
                 .parent_process_id
                 .clone()
-                .ok_or_else(|| refused("send_message: caller has no parent process"))?
+                .ok_or_else(|| AppError::refused("send_message: caller has no parent process"))?
         } else {
             target.to_owned()
         };
@@ -201,7 +201,7 @@ async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
                 return to_bot(&call.app, sender, &bot, &args.message).await;
             }
             if target == "parent" {
-                return Err(refused(
+                return Err(AppError::refused(
                     "send_message: process is outside the current caller scope",
                 ));
             }
@@ -214,7 +214,7 @@ async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
     };
     if assistant.as_deref() == Some(target_id.as_str()) {
         if sender_is_assistant {
-            return Err(refused("send_message: the assistant cannot message itself"));
+            return Err(AppError::refused("send_message: the assistant cannot message itself"));
         }
         return to_bot(&call.app, sender, ASSISTANT_BOT_ID, &args.message).await;
     }
@@ -271,7 +271,7 @@ async fn to_bot(app: &App, sender: &Caller, bot_id: &str, message: &str) -> AppR
         } else {
             "a bot"
         };
-        return Err(refused(format!(
+        return Err(AppError::refused(format!(
             "send_message: messages to {who} are limited to 8 KB; put details in a scratchpad and link it"
         )));
     }
@@ -373,7 +373,7 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> AppResult<Value> 
     let process_id = sender
         .process_id
         .as_deref()
-        .ok_or_else(|| refused("report_to_parent: caller has no process"))?;
+        .ok_or_else(|| AppError::refused("report_to_parent: caller has no process"))?;
     // A routine run reports to the scheduler that started it.
     let routine_report = call
         .app
@@ -391,7 +391,7 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> AppResult<Value> 
         return Ok(serde_json::to_value(reported)?);
     }
     let Some(parent) = sender.parent_process_id.as_deref() else {
-        return Err(refused(
+        return Err(AppError::refused(
             "report_to_parent: you have no parent agent (opened by the user or spawned detached), so nothing was reported. Reply to the user in your conversation instead, or call notify_user if you need their attention.",
         ));
     };

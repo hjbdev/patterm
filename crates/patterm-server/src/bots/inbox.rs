@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::app::App;
 use crate::database::Database;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::mcp::Caller;
 use crate::time::now_iso;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
@@ -298,7 +298,7 @@ pub async fn set_focus_as(
     let mut tx = db.begin().await?;
     let bot = super::settings::bot_in(&mut tx, bot_id)
         .await?
-        .ok_or_else(|| crate::mcp::refused(format!("unknown bot: {bot_id}")))?;
+        .ok_or_else(|| AppError::refused(format!("unknown bot: {bot_id}")))?;
     let permitted = match authority {
         FocusAuthority::Owner => true,
         FocusAuthority::Assistant(caller) => {
@@ -308,12 +308,12 @@ pub async fn set_focus_as(
         FocusAuthority::Bot(caller) => bot_id == caller,
     };
     if !permitted {
-        return Err(crate::mcp::refused(
+        return Err(AppError::refused(
             "Focus mode can only be changed by the owner or by the bot itself",
         ));
     }
     if enabled && !bot.focus {
-        return Err(crate::mcp::refused(format!(
+        return Err(AppError::refused(format!(
             "{} doesn't use Focus mode. Turn it on in Settings › Bots.",
             bot.name
         )));
@@ -375,7 +375,7 @@ pub(crate) async fn hold_for_in(
     }
     for scope in input.scopes() {
         if !scope_is_live_in(tx, scope).await? {
-            return Err(crate::mcp::refused(
+            return Err(AppError::refused(
                 "Focus items need a workspace or existing project:<id> source scope",
             ));
         }
@@ -428,27 +428,27 @@ pub async fn hold_direct(
     body: &str,
 ) -> AppResult<Option<HeldDirect>> {
     if body.len() > super::relay::BOT_MESSAGE_MAX_BYTES {
-        return Err(crate::mcp::refused(
+        return Err(AppError::refused(
             "send_message: messages to a bot are limited to 8 KB; put details in a scratchpad and link it",
         ));
     }
     let Some(process_id) = sender.process_id.as_deref() else {
-        return Err(crate::mcp::refused(
+        return Err(AppError::refused(
             "send_message: only a local agent can send a held bot message",
         ));
     };
     if process_id.contains(':') {
-        return Err(crate::mcp::refused(
+        return Err(AppError::refused(
             "send_message: a held bot message must come from this host",
         ));
     }
     let (session_id, project_id) = (sender.session_id.as_str(), sender.project_id.as_str());
     let mut tx = app.db.begin().await?;
     let Some(bot) = super::settings::bot_in(&mut tx, bot_id).await? else {
-        return Err(crate::mcp::refused(format!("unknown bot: {bot_id}")));
+        return Err(AppError::refused(format!("unknown bot: {bot_id}")));
     };
     if !bot.enabled {
-        return Err(crate::mcp::refused(format!(
+        return Err(AppError::refused(format!(
             "send_message: {} is turned off",
             bot.name
         )));
@@ -457,13 +457,13 @@ pub async fn hold_direct(
         return Ok(None);
     }
     let Some((target_process_id, target_session_id)) = bot_route(&mut tx, bot_id).await? else {
-        return Err(crate::mcp::refused(format!(
+        return Err(AppError::refused(format!(
             "send_message: {} is not running",
             bot.name
         )));
     };
     if target_process_id == process_id {
-        return Err(crate::mcp::refused(
+        return Err(AppError::refused(
             "send_message: a bot cannot message itself",
         ));
     }
@@ -474,7 +474,7 @@ pub async fn hold_direct(
         return Ok(None);
     };
     if !bot.purview.allows(&source.project_id) {
-        return Err(crate::mcp::refused(
+        return Err(AppError::refused(
             "send_message: the caller's project is outside the bot's purview",
         ));
     }
@@ -571,7 +571,7 @@ async fn direct_source(
     .fetch_optional(tx)
     .await?;
     let Some(row) = row else {
-        return Err(crate::mcp::refused(
+        return Err(AppError::refused(
             "send_message: the caller is no longer the same running session and project",
         ));
     };
@@ -583,7 +583,7 @@ async fn direct_source(
             "workspace" | "personal" | "assistant" | "bots"
         )
     {
-        return Err(crate::mcp::refused(
+        return Err(AppError::refused(
             "send_message: the caller session or project is no longer valid for a held message",
         ));
     }
@@ -771,7 +771,7 @@ async fn enqueue_in(
     .bind(&at)
     .fetch_optional(tx)
     .await?;
-    persisted.ok_or_else(|| crate::mcp::refused("the held item was not persisted"))
+    persisted.ok_or_else(|| AppError::refused("the held item was not persisted"))
 }
 
 async fn live_user_projects_in(conn: &mut SqliteConnection) -> AppResult<HashSet<String>> {

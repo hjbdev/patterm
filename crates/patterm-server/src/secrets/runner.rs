@@ -115,9 +115,7 @@ impl Runner {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, HashMap<u64, Arc<Notify>>>> {
-        self.running
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::util::lock(&self.running)
     }
 }
 
@@ -148,7 +146,7 @@ struct Group(Option<i32>);
 
 impl Drop for Group {
     fn drop(&mut self) {
-        end_group(self.0);
+        crate::util::kill_pgid(self.0);
     }
 }
 
@@ -221,17 +219,17 @@ async fn run(input: &RunInput, abort: &Notify) -> AppResult<RunResult> {
             () = &mut deadline, if !aborted => {
                 timed_out = true;
                 aborted = true;
-                end_group(group);
+                crate::util::kill_pgid(group);
                 (out, err) = (None, None);
             }
             () = abort.notified(), if !aborted => {
                 aborted = true;
-                end_group(group);
+                crate::util::kill_pgid(group);
                 (out, err) = (None, None);
             }
         }
     };
-    end_group(group);
+    crate::util::kill_pgid(group);
     let (stdout, stdout_dropped) = stdout.end();
     let (stderr, stderr_dropped) = stderr.end();
     Ok(RunResult {
@@ -251,16 +249,6 @@ async fn read_some<R: tokio::io::AsyncRead + Unpin>(
     match stream.as_mut()?.read(buffer).await {
         Ok(0) | Err(_) => None,
         Ok(bytes) => Some(bytes),
-    }
-}
-
-/// Kills the command's process group. It may already be gone.
-fn end_group(group: Option<i32>) {
-    if let Some(group) = group {
-        let _ = nix::sys::signal::killpg(
-            nix::unistd::Pid::from_raw(group),
-            nix::sys::signal::Signal::SIGKILL,
-        );
     }
 }
 

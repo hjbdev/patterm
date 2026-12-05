@@ -4,9 +4,8 @@
 //! and `PUT /api/settings/tab-layouts/{scope}`. The Get started checklist:
 //! `GET /api/settings/onboarding?refresh=` and `PUT /api/settings/onboarding`.
 
+use axum::Json;
 use axum::extract::{Path, State};
-use axum::routing::{delete, get, post};
-use axum::{Json, Router};
 use patterm_protocol::auto_summaries::{
     AutoSummarySettings, AutoSummarySettingsPatch, AutoSummaryStatus,
 };
@@ -20,63 +19,42 @@ use patterm_protocol::settings::{
 use patterm_protocol::status_labels::{SaveStatusLabel, StatusLabelSettings};
 use patterm_protocol::tab_layouts::{SaveTabLayout, StoredTabLayout};
 
-use super::{ApiJson, ApiQuery};
+use super::{ApiJson, ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::error::AppResult;
 use crate::settings::{self, Setting};
 use crate::{status_labels, tab_layouts};
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route(
-            "/api/settings/appearance",
-            get(show::<AppearanceSettings>).put(update::<AppearanceSettings>),
-        )
-        .route(
-            "/api/settings/layout",
-            get(show::<WorkspaceLayout>).put(update::<WorkspaceLayout>),
-        )
-        .route(
-            "/api/settings/sidebar",
-            get(show::<SidebarState>).put(update::<SidebarState>),
-        )
-        .route(
-            "/api/settings/status-labels",
-            get(status_labels).post(save_status_label),
-        )
-        .route(
-            "/api/settings/status-labels/{label}",
-            delete(delete_status_label),
-        )
-        .route(
-            "/api/settings/notifications",
-            get(show::<NotificationSettings>).put(update_notifications),
-        )
-        .route(
-            "/api/settings/onboarding",
-            get(onboarding).put(update_onboarding),
-        )
-        .route(
-            "/api/settings/tab-layouts/{scope}",
-            get(tab_layout).put(save_tab_layout),
-        )
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/settings/appearance", show::<AppearanceSettings>)
+        .put("/api/settings/appearance", update::<AppearanceSettings>)
+        .get("/api/settings/layout", show::<WorkspaceLayout>)
+        .put("/api/settings/layout", update::<WorkspaceLayout>)
+        .get("/api/settings/sidebar", show::<SidebarState>)
+        .put("/api/settings/sidebar", update::<SidebarState>)
+        .get("/api/settings/status-labels", status_labels)
+        .post("/api/settings/status-labels", save_status_label)
+        .delete("/api/settings/status-labels/{label}", delete_status_label)
+        .get("/api/settings/notifications", show::<NotificationSettings>)
+        .put("/api/settings/notifications", update_notifications)
+        .get("/api/settings/onboarding", onboarding)
+        .put("/api/settings/onboarding", update_onboarding)
+        .get("/api/settings/tab-layouts/{scope}", tab_layout)
+        .put("/api/settings/tab-layouts/{scope}", save_tab_layout)
         // Read with each harness's idle time; saved as the settings alone.
-        .route(
+        .get("/api/settings/idle-compaction", idle_compaction)
+        .put(
             "/api/settings/idle-compaction",
-            get(idle_compaction).put(update::<IdleCompactionSettings>),
+            update::<IdleCompactionSettings>,
         )
         // Read with each provider's availability; saved field by field.
-        .route(
-            "/api/settings/auto-summaries",
-            get(auto_summaries).put(update_auto_summaries),
-        )
-        .route(
-            "/api/settings/auto-summaries/test",
-            post(test_auto_summaries),
-        )
-        .route(
+        .get("/api/settings/auto-summaries", auto_summaries)
+        .put("/api/settings/auto-summaries", update_auto_summaries)
+        .post("/api/settings/auto-summaries/test", test_auto_summaries)
+        .post(
             "/api/settings/auto-summaries/control",
-            post(control_auto_summaries),
+            control_auto_summaries,
         )
 }
 

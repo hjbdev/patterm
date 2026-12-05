@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 alacritty_terminal = "0.26.0"
 anyhow = "1.0.95"
+hex = "0.4"
 # Already in the tree through alacritty_terminal; used by the notification scanner.
 memchr = "2.8.1"
 polling = "3.11.0"

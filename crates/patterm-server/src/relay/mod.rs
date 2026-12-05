@@ -26,7 +26,7 @@ pub mod workbench;
 pub use client::socket;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
@@ -141,7 +141,7 @@ impl State {
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::util::lock(&self.inner)
     }
 
     fn sockets(&self) -> Option<&Sockets> {

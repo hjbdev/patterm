@@ -9,7 +9,6 @@
 
 use std::collections::HashMap;
 
-use axum::http::StatusCode;
 use base64::Engine;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use patterm_history::History;
@@ -23,10 +22,6 @@ use crate::agents::requests;
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
-
-fn refused(message: impl Into<String>) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
-}
 
 /// One call reads a bounded amount however sparse the included rows are.
 const MAX_BATCHES: usize = 4;
@@ -197,7 +192,7 @@ impl Loader<'_> {
             }
             Some(cursor) => {
                 if !cursor.starts_with(archive::PREFIX) {
-                    return Err(refused(EXPIRED));
+                    return Err(AppError::refused(EXPIRED));
                 }
                 let position = archive::decode(cursor)?;
                 (position.before, position.end, Some(position.anchor))
@@ -229,7 +224,7 @@ impl Loader<'_> {
         };
         if let Some(history) = self.history {
             let before = match key {
-                Some(key) => Some(key.parse::<i64>().map_err(|_| refused(EXPIRED))?),
+                Some(key) => Some(key.parse::<i64>().map_err(|_| AppError::refused(EXPIRED))?),
                 None => None,
             };
             if self.history_view.is_none() {
@@ -257,7 +252,7 @@ impl Loader<'_> {
                         self.conversation_id = Some(conversation.id.clone());
                         Some(conversation)
                     }
-                    (Some(_), _) => return Err(refused(EXPIRED)),
+                    (Some(_), _) => return Err(AppError::refused(EXPIRED)),
                     (None, None) => None,
                 };
                 if let Some(conversation) = keep {
@@ -269,7 +264,7 @@ impl Loader<'_> {
                     batch.rows = text::history_rows(&tail.messages);
                 }
             } else if self.conversation_id.is_some() {
-                return Err(refused(EXPIRED));
+                return Err(AppError::refused(EXPIRED));
             }
         }
         Ok(batch)
@@ -290,16 +285,16 @@ pub async fn read(app: &App, input: Read<'_>) -> AppResult<Value> {
     .bind(input.process_id)
     .fetch_optional(app.db.read())
     .await?
-    .ok_or_else(|| refused(format!("unknown process: {}", input.process_id)))?;
+    .ok_or_else(|| AppError::refused(format!("unknown process: {}", input.process_id)))?;
     let live = process.session_exited_at.is_none() && process.status == "running";
     let hibernated = live && (process.hibernated != 0 || app.agents.is_hibernated(&process.id));
     let kind = if live { "live" } else { "history" };
     let cursor = input.before.map(decode).transpose()?;
     if cursor.as_ref().is_some_and(|cursor| cursor.k != kind) {
-        return Err(refused(EXPIRED));
+        return Err(AppError::refused(EXPIRED));
     }
     if live && !hibernated && app.agents.session_of(&process.id).is_none() {
-        return Err(refused("Integrated agent session not found"));
+        return Err(AppError::refused("Integrated agent session not found"));
     }
     let mut loader = Loader {
         app,
@@ -335,7 +330,7 @@ pub async fn read(app: &App, input: Read<'_>) -> AppResult<Value> {
                 .rows
                 .iter()
                 .position(|row| row.id == id)
-                .ok_or_else(|| refused(EXPIRED))?,
+                .ok_or_else(|| AppError::refused(EXPIRED))?,
             None => batch.rows.len(),
         }
     };
@@ -647,5 +642,5 @@ fn decode(value: &str) -> AppResult<Cursor> {
                 id: nullable(cursor.get("id"))?,
             })
         })
-        .ok_or_else(|| refused(INVALID))
+        .ok_or_else(|| AppError::refused(INVALID))
 }

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 
 use super::cdp::{Cdp, CdpEvent};
-use super::{Browsers, GroupGuard, STOP_WAIT, kill_group, wait_for_port};
+use super::{Browsers, GroupGuard, STOP_WAIT, wait_for_port};
 use crate::app::App;
 use crate::http::frontend::{FIGURE_FRAME_CSP, FIGURE_FRAME_HTML};
 
@@ -119,7 +119,7 @@ async fn capture_owned(app: &App, html: &str, width: u32) -> Result<Preview, Str
         })
     }
     .await;
-    kill_group(pid);
+    crate::util::kill_process_group(pid);
     if tokio::time::timeout(STOP_WAIT, child.wait()).await.is_ok() {
         guard.disarm();
     }

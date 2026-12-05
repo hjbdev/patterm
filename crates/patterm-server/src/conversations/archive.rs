@@ -6,7 +6,6 @@
 //! did, and every lookup is scoped to the session's project, provider and
 //! native resume ID.
 
-use axum::http::StatusCode;
 use jiff::Timestamp;
 use patterm_history::History;
 use patterm_protocol::conversation::Snapshot;
@@ -14,10 +13,6 @@ use serde_json::Value;
 
 use crate::error::{AppError, AppResult};
 use crate::time::now_iso;
-
-fn refused(message: &str) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
-}
 
 /// Archived rows come in pages this size, newest first.
 pub const PAGE: i64 = 80;
@@ -69,20 +64,20 @@ pub fn cursor(before: &str, end: i64, anchor: &str) -> String {
 pub fn decode(cursor: &str) -> AppResult<Position> {
     let raw = cursor
         .strip_prefix(PREFIX)
-        .ok_or_else(|| refused(INVALID))?;
-    let value: Value = serde_json::from_str(raw).map_err(|_| refused(INVALID))?;
+        .ok_or_else(|| AppError::refused(INVALID))?;
+    let value: Value = serde_json::from_str(raw).map_err(|_| AppError::refused(INVALID))?;
     let before = value["before"]
         .as_str()
         .filter(|before| !before.is_empty())
-        .ok_or_else(|| refused(INVALID))?;
+        .ok_or_else(|| AppError::refused(INVALID))?;
     let end = value["end"]
         .as_i64()
         .filter(|end| *end >= 0)
-        .ok_or_else(|| refused(INVALID))?;
+        .ok_or_else(|| AppError::refused(INVALID))?;
     let anchor = value["anchor"]
         .as_str()
         .filter(|anchor| !anchor.is_empty())
-        .ok_or_else(|| refused(INVALID))?;
+        .ok_or_else(|| AppError::refused(INVALID))?;
     Ok(Position {
         before: before.to_owned(),
         end,
@@ -147,7 +142,7 @@ pub async fn read(
     if let Some(anchor) = anchor {
         let row = first_at(history, provider, resume_id, project_id, before, end - PAGE).await?;
         if row.as_deref() != Some(anchor) {
-            return Err(refused(EXPIRED));
+            return Err(AppError::refused(EXPIRED));
         }
     }
     let mut offset = (end - PAGE).max(0);
@@ -180,7 +175,7 @@ pub async fn read(
         archive.messages.drain(..index);
     }
     if offset > 0 && archive.messages.is_empty() {
-        return Err(refused(EXPIRED));
+        return Err(AppError::refused(EXPIRED));
     }
     let opened = page_anchor
         .as_deref()
@@ -189,7 +184,7 @@ pub async fn read(
         let next = (offset - PAGE).max(0);
         match first_at(history, provider, resume_id, project_id, before, next).await? {
             Some(anchor) => Some(cursor(before, offset, &anchor)),
-            None => return Err(refused(EXPIRED)),
+            None => return Err(AppError::refused(EXPIRED)),
         }
     } else {
         None

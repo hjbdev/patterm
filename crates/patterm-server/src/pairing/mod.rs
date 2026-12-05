@@ -32,8 +32,9 @@ use tokio::time::Instant;
 
 use crate::app::App;
 use crate::error::{AppError, AppResult};
-use crate::events::{self, DataChanged};
+use crate::events;
 use crate::time::now_iso;
+use crate::util::lock;
 pub use hosts::Codes;
 pub use transport::MAX_FRAME_BYTES;
 use transport::{Hold, Incoming, Outgoing, Received, Transport};
@@ -130,7 +131,7 @@ impl PeerError {
 
     /// The same text, as a refusal an agent reads.
     pub fn for_agent(self, name: &str) -> AppError {
-        crate::mcp::refused(self.message(name))
+        AppError::refused(self.message(name))
     }
 
     pub fn message(&self, name: &str) -> String {
@@ -1652,13 +1653,7 @@ pub async fn pairing_blocked(app: &App) -> AppResult<Option<String>> {
 }
 
 async fn changed(app: &App) {
-    events::dispatch(
-        app,
-        DataChanged {
-            topics: vec![ChangeTopic::Settings],
-        },
-    )
-    .await;
+    events::data_changed(app, &[ChangeTopic::Settings]).await;
 }
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -1723,10 +1718,4 @@ async fn connect(
         Err(WsError::Http(response)) => Err(Dialled::Refused(response.status().as_u16())),
         Err(error) => Err(Dialled::Failed(error.to_string())),
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

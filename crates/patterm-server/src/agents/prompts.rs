@@ -128,7 +128,7 @@ impl Resolved {
                 .map(|attachment| json!([attachment.path, attachment.mime, attachment.size]))
                 .collect::<Vec<_>>(),
         ]);
-        hex(&Sha256::digest(canonical.to_string().as_bytes()))
+        hex::encode(Sha256::digest(canonical.to_string().as_bytes()))
     }
 
     /// Rows written before hashes were cryptographic stored this.
@@ -289,7 +289,7 @@ impl Agents {
         resolved: Resolved,
     ) -> AppResult<AgentSent> {
         if resolved.text.trim().is_empty() && resolved.files() == 0 {
-            return Err(unprocessable("Message is empty"));
+            return Err(AppError::refused("Message is empty"));
         }
         self.live(process_id)?;
         let chain = self.ledger.chain(process_id);
@@ -820,7 +820,7 @@ impl Agents {
                     if let Some(session_id) = app.agents.session_of(&process_id) {
                         crate::search::reindex_session(&app.db, &session_id).await;
                     }
-                    super::changed(&app, &[patterm_protocol::changes::ChangeTopic::Workbench])
+                    crate::events::data_changed(&app, &[patterm_protocol::changes::ChangeTopic::Workbench])
                         .await;
                 }
                 return;
@@ -1583,14 +1583,6 @@ async fn release_held(
     .execute(db.write())
     .await?;
     Ok(())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn unprocessable(message: &str) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
 }
 
 fn conflict(message: impl Into<String>) -> AppError {

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::http::StatusCode;
 use tokio::sync::Notify;
@@ -87,10 +87,7 @@ impl LaunchFence {
     }
 
     fn projects(&self) -> MutexGuard<'_, HashMap<String, Gate>> {
-        self.0
-            .projects
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        crate::util::lock(&self.0.projects)
     }
 
     /// Forgets a gate that is open and empty.

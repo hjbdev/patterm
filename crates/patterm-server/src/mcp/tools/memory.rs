@@ -6,8 +6,8 @@
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::Deserialize;
 
-use crate::error::AppResult;
-use crate::mcp::{Availability, Call, Caller, Registry, refused};
+use crate::error::{AppError, AppResult};
+use crate::mcp::{Availability, Call, Caller, Registry};
 use crate::memory::review::Reviewer;
 use crate::memory::{self, Line, MemoryCaller, SearchQuery, WriteInput, WriteMode};
 
@@ -108,12 +108,12 @@ fn review_unavailable(caller: Option<&Caller>, _availability: &Availability) -> 
 async fn memory_caller(call: &Call) -> AppResult<MemoryCaller> {
     MemoryCaller::of(&call.app.db, &call.caller)
         .await?
-        .ok_or_else(|| refused(DENIED))
+        .ok_or_else(|| AppError::refused(DENIED))
 }
 
 fn reviewer(caller: &Caller) -> AppResult<Reviewer> {
     if !caller.has_workspace_scope() {
-        return Err(refused(REVIEW_DENIED));
+        return Err(AppError::refused(REVIEW_DENIED));
     }
     Ok(Reviewer {
         session_id: caller.session_id.clone(),
@@ -183,7 +183,7 @@ async fn search(call: Call, args: Search) -> AppResult<memory::SearchResult> {
         Some(query) => {
             let query = query.trim().to_owned();
             if query.is_empty() {
-                return Err(refused(
+                return Err(AppError::refused(
                     "invalid arguments for assistant_memory_search: query must be at least 1 character",
                 ));
             }
@@ -192,7 +192,7 @@ async fn search(call: Call, args: Search) -> AppResult<memory::SearchResult> {
         None => None,
     };
     if query.is_some() == args.ids.is_some() {
-        return Err(refused(
+        return Err(AppError::refused(
             "invalid arguments for assistant_memory_search: Provide query or ids, exclusively.",
         ));
     }
@@ -263,7 +263,7 @@ impl Importance {
 async fn write(call: Call, args: Write) -> AppResult<memory::WriteResult> {
     let caller = memory_caller(&call).await?;
     let invalid = |problem: &str| {
-        refused(format!(
+        AppError::refused(format!(
             "invalid arguments for assistant_memory_write: {problem}"
         ))
     };

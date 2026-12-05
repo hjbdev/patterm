@@ -22,7 +22,7 @@ use sqlx::SqliteConnection;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::mcp::callers::is_user_project;
-use crate::mcp::{Caller, refused};
+use crate::mcp::Caller;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
 /// Who makes a context call, and in which project.
@@ -61,7 +61,7 @@ impl ContextActor {
                 Some(project_id) if is_user_project(db, project_id).await? => {
                     Ok(unlinked(project_id))
                 }
-                _ => Err(refused(format!("{who} must pass a workspace project_id"))),
+                _ => Err(AppError::refused(format!("{who} must pass a workspace project_id"))),
             };
         }
         match project_id {
@@ -69,11 +69,11 @@ impl ContextActor {
                 if caller.purview_allows(db, project_id).await? {
                     Ok(unlinked(project_id))
                 } else {
-                    Err(refused("Project is outside this bot's projects"))
+                    Err(AppError::refused("Project is outside this bot's projects"))
                 }
             }
             Some(project_id) if project_id != caller.project_id => {
-                Err(refused("Project is outside the caller scope"))
+                Err(AppError::refused("Project is outside the caller scope"))
             }
             _ => Ok(Self {
                 project_id: caller.project_id.clone(),
@@ -90,7 +90,7 @@ impl ContextActor {
             .fetch_optional(db.read())
             .await?;
         if found.is_none() {
-            return Err(refused("A valid project_id is required"));
+            return Err(AppError::refused("A valid project_id is required"));
         }
         Ok(Self {
             project_id: project_id.to_owned(),
@@ -194,7 +194,7 @@ pub async fn require_in(
 }
 
 fn not_found(table: Table) -> AppError {
-    refused(format!("{} record not found in this project", table.name()))
+    AppError::refused(format!("{} record not found in this project", table.name()))
 }
 
 /// Refuses an edit made from a stale read.
@@ -283,7 +283,7 @@ fn trimmed(operation: &str, field: &str, text: String) -> AppResult<String> {
 
 /// An argument the schema can't check, refused as the schema's checks are.
 fn invalid(operation: &str, field: &str, problem: &str) -> AppError {
-    refused(format!(
+    AppError::refused(format!(
         "invalid arguments for {operation}: {field} {problem}"
     ))
 }

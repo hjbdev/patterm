@@ -38,10 +38,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::Json;
 use axum::Router;
 use axum::extract::{Request, State};
+use axum::handler::Handler;
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse as _, Response};
-use axum::routing::{get, post};
+use axum::routing::{MethodRouter, get};
 use patterm_protocol::error::ApiError;
 
 use crate::app::App;
@@ -59,9 +60,81 @@ const MAX_FILE_REQUESTS: usize = 128;
 
 const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
+/// API router that records every registered route as a `"METHOD path"` telemetry channel.
+#[derive(Default)]
+pub(crate) struct ApiRouter {
+    router: Router<App>,
+    channels: Vec<String>,
+}
+
+impl ApiRouter {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get<H, T>(self, path: &str, handler: H) -> Self
+    where
+        H: Handler<T, App>,
+        T: 'static,
+    {
+        self.method("GET", path, axum::routing::get(handler))
+    }
+
+    pub(crate) fn post<H, T>(self, path: &str, handler: H) -> Self
+    where
+        H: Handler<T, App>,
+        T: 'static,
+    {
+        self.method("POST", path, axum::routing::post(handler))
+    }
+
+    pub(crate) fn put<H, T>(self, path: &str, handler: H) -> Self
+    where
+        H: Handler<T, App>,
+        T: 'static,
+    {
+        self.method("PUT", path, axum::routing::put(handler))
+    }
+
+    pub(crate) fn delete<H, T>(self, path: &str, handler: H) -> Self
+    where
+        H: Handler<T, App>,
+        T: 'static,
+    {
+        self.method("DELETE", path, axum::routing::delete(handler))
+    }
+
+    fn method(mut self, method: &str, path: &str, handler: MethodRouter<App>) -> Self {
+        self.channels.push(format!("{method} {path}"));
+        self.router = self.router.route(path, handler);
+        self
+    }
+
+    pub(crate) fn merge(mut self, other: Self) -> Self {
+        self.channels.extend(other.channels);
+        self.router = self.router.merge(other.router);
+        self
+    }
+
+    pub(crate) fn map_router(mut self, map: impl FnOnce(Router<App>) -> Router<App>) -> Self {
+        self.router = map(self.router);
+        self
+    }
+
+    pub(crate) fn into_parts(self) -> (Router<App>, Vec<String>) {
+        (self.router, self.channels)
+    }
+}
+
 /// Builds the complete Axum router with explicit, flat routes and layered guards.
 pub fn router(app: App) -> Router {
-    let relayed_api = Router::new()
+    router_with_channels(app).0
+}
+
+/// Builds the Axum router along with the sorted, deduplicated `"METHOD path"` list
+/// used for telemetry inventory.
+pub fn router_with_channels(app: App) -> (Router, Vec<String>) {
+    let relayed_api = ApiRouter::new()
         .merge(bots::routes())
         .merge(browser::routes())
         .merge(updates::routes())
@@ -86,42 +159,55 @@ pub fn router(app: App) -> Router {
         .merge(usage::routes())
         .merge(telemetry::routes())
         // A request naming a paired host's record runs there (`relay::allowlist::ROUTES` only).
-        .route_layer(middleware::from_fn_with_state(
-            app.clone(),
-            crate::relay::client::routes,
-        ));
+        .map_router(|router| {
+            router.route_layer(middleware::from_fn_with_state(
+                app.clone(),
+                crate::relay::client::routes,
+            ))
+        });
 
-    let protected_api = Router::new()
-        .route("/api/access/password", post(session::change_password))
-        .route("/api/events", get(events::connect))
+    let protected_api = ApiRouter::new()
+        .post("/api/access/password", session::change_password)
+        .get("/api/events", events::connect)
         .merge(remote::routes())
         // Owner-local: the model and index never leave this host.
         .merge(semantic::routes())
         .merge(hosts::routes())
         .merge(uploads::routes())
         .merge(relayed_api)
-        .route_layer(middleware::from_fn_with_state(
-            app.clone(),
-            telemetry::count_route,
-        ))
-        .route_layer(middleware::from_fn_with_state(app.clone(), require_sign_in));
+        .map_router(|router| {
+            router
+                .route_layer(middleware::from_fn_with_state(
+                    app.clone(),
+                    telemetry::count_route,
+                ))
+                .route_layer(middleware::from_fn_with_state(app.clone(), require_sign_in))
+        });
 
-    let public_api = Router::new()
-        .route("/api/session", get(session::show))
-        .route("/api/login", post(session::login))
-        .route("/api/logout", post(session::logout))
+    let public_api = ApiRouter::new()
+        .get("/api/session", session::show)
+        .post("/api/login", session::login)
+        .post("/api/logout", session::logout)
         .merge(peer::routes());
 
-    Router::new()
+    let (api, mut channels) = ApiRouter::new()
+        .merge(public_api)
+        .merge(protected_api)
+        .into_parts();
+    channels.sort();
+    channels.dedup();
+
+    let router = Router::new()
         .route("/health", get(frontend::health))
         .route(frontend::FIGURE_FRAME_PATH, get(frontend::figure_frame))
         .route(patterm_mcp_client::CALLBACK_PATH, get(mcp_servers::callback))
-        .merge(public_api)
-        .merge(protected_api)
+        .merge(api)
         .fallback(frontend::file)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .layer(middleware::from_fn_with_state(app.clone(), limit))
-        .with_state(app)
+        .with_state(app);
+
+    (router, channels)
 }
 
 /// Requests in flight, against [`MAX_API_REQUESTS`] and [`MAX_FILE_REQUESTS`].

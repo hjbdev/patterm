@@ -5,7 +5,7 @@ use patterm_protocol::bots::{BotRestart, BotState};
 use patterm_protocol::harness_host::{RealtimeAudioChunk, RealtimeTransport};
 use serde::Deserialize;
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::socket::{Access, Caller, Lane, Operations};
 
 pub fn register(operations: &mut Operations) {
@@ -27,12 +27,12 @@ pub fn register(operations: &mut Operations) {
         Access::Any,
         async |caller: Caller, request: VoiceStart| -> AppResult<serde_json::Value> {
             if request.call_id.trim().is_empty() {
-                return Err(crate::mcp::refused("A voice call ID is required"));
+                return Err(AppError::refused("A voice call ID is required"));
             }
             let transport = match request.sdp {
                 Some(sdp) => {
                     if sdp.trim().is_empty() {
-                        return Err(crate::mcp::refused("A WebRTC offer is required"));
+                        return Err(AppError::refused("A WebRTC offer is required"));
                     }
                     RealtimeTransport::Webrtc { sdp }
                 }

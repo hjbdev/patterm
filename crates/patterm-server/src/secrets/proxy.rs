@@ -8,9 +8,7 @@
 //! key stay in `<data>/secret-proxy.json` (0600), as the TypeScript server
 //! kept them, so URLs an agent already has work across restarts.
 
-use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -244,16 +242,9 @@ fn read_state(path: &Path) -> State {
 }
 
 fn save_state(path: &Path, port: u16, key: &[u8; 32]) -> std::io::Result<()> {
-    let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+    let hex = hex::encode(key);
     let text = serde_json::json!({ "port": port, "key": hex }).to_string();
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(text.as_bytes())?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    crate::util::write_private(path, text.as_bytes())
 }
 
 fn decode_hex_key(text: &str) -> Option<[u8; 32]> {

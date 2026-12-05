@@ -28,6 +28,8 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::sync::{Notify, mpsc};
 
+use crate::util::lock;
+
 pub use stream::Stream;
 
 use crate::hosts::{Frame, HostConnection, HostError, Role, Supervisor, child_environment};
@@ -539,11 +541,4 @@ impl Harnesses {
         );
         lock(&self.routes).insert(session_id.to_owned(), generation.to_owned());
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    // The maps hold no invariant a panicking holder could break.
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }

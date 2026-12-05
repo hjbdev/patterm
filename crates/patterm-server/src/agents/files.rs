@@ -27,6 +27,7 @@ use super::prompts::{ResolvedAttachment, ResolvedReference};
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
+use crate::util::lock;
 
 const IGNORED_DIRECTORIES: [&str; 15] = [
     ".git",
@@ -79,10 +80,6 @@ pub struct WorktreeFiles {
     cache: Arc<Mutex<Cache>>,
 }
 
-fn refused(message: impl Into<String>) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message.into())
-}
-
 /// The agent's working directory, resolved through symlinks.
 pub async fn root(db: &Database, process_id: &str) -> AppResult<PathBuf> {
     let cwd: Option<String> = sqlx::query_scalar(
@@ -105,12 +102,12 @@ pub async fn root(db: &Database, process_id: &str) -> AppResult<PathBuf> {
     };
     let root = tokio::fs::canonicalize(&cwd)
         .await
-        .map_err(|_| refused("Agent working directory is unavailable"))?;
+        .map_err(|_| AppError::refused("Agent working directory is unavailable"))?;
     let metadata = tokio::fs::metadata(&root)
         .await
-        .map_err(|_| refused("Agent working directory is unavailable"))?;
+        .map_err(|_| AppError::refused("Agent working directory is unavailable"))?;
     if !metadata.is_dir() {
-        return Err(refused("Agent working directory is not a directory"));
+        return Err(AppError::refused("Agent working directory is not a directory"));
     }
     Ok(root)
 }
@@ -196,12 +193,6 @@ impl WorktreeFiles {
                 .map_err(AppError::internal)?,
         ))
     }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// A character index in `text` as a UTF-16 index, which the client uses.
@@ -441,13 +432,13 @@ pub async fn resolve(
     if !attachments.is_empty() {
         for attachment in attachments.iter().take(MAX_PROMPT_FILES) {
             if attachment.path.is_empty() || attachment.path.contains('\0') {
-                return Err(refused("Invalid attachment"));
+                return Err(AppError::refused("Invalid attachment"));
             }
             let stored = app
                 .uploads
                 .describe(&attachment.path, attachment.name.as_deref())
                 .await
-                .map_err(|error| refused(error.to_string()))?;
+                .map_err(|error| AppError::refused(error.to_string()))?;
             let resolved = ResolvedAttachment {
                 path: stored.path.to_string_lossy().into_owned(),
                 name: stored.name,
@@ -478,9 +469,9 @@ fn upsert<T>(items: &mut Vec<T>, item: T, key: impl Fn(&T) -> &String) {
 /// text and the resolved reference always agree.
 async fn resolve_reference(root: &Path, reference: &str) -> AppResult<ResolvedReference> {
     if reference.is_empty() || reference.contains('\0') {
-        return Err(refused("Invalid file reference"));
+        return Err(AppError::refused("Invalid file reference"));
     }
-    let outside = || refused("File reference is outside the agent working directory");
+    let outside = || AppError::refused("File reference is outside the agent working directory");
     let given = Path::new(reference);
     let relative = if given.is_absolute() {
         relative_path(root, &lexical_resolve(root, given))
@@ -492,7 +483,7 @@ async fn resolve_reference(root: &Path, reference: &str) -> AppResult<ResolvedRe
     }
     let real = tokio::fs::canonicalize(lexical_resolve(root, Path::new(&relative)))
         .await
-        .map_err(|_| refused(format!("File reference not found: {relative}")))?;
+        .map_err(|_| AppError::refused(format!("File reference not found: {relative}")))?;
     let inside = relative_path(root, &real);
     if inside.starts_with("..") || Path::new(&inside).is_absolute() {
         return Err(outside());
@@ -500,13 +491,13 @@ async fn resolve_reference(root: &Path, reference: &str) -> AppResult<ResolvedRe
     // `./`, `src/../`, or a link back to the root name the working
     // directory itself.
     if inside.is_empty() {
-        return Err(refused(
+        return Err(AppError::refused(
             "File reference names the agent working directory itself",
         ));
     }
     let metadata = tokio::fs::metadata(&real)
         .await
-        .map_err(|_| refused(format!("File reference not found: {relative}")))?;
+        .map_err(|_| AppError::refused(format!("File reference not found: {relative}")))?;
     let base = real
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
@@ -514,7 +505,7 @@ async fn resolve_reference(root: &Path, reference: &str) -> AppResult<ResolvedRe
     let path = real.to_string_lossy().into_owned();
     if reference.ends_with('/') {
         if !metadata.is_dir() {
-            return Err(refused(format!(
+            return Err(AppError::refused(format!(
                 "File reference is not a directory: {relative}"
             )));
         }
@@ -526,15 +517,15 @@ async fn resolve_reference(root: &Path, reference: &str) -> AppResult<ResolvedRe
         });
     }
     if metadata.is_dir() {
-        return Err(refused(format!(
+        return Err(AppError::refused(format!(
             "Directory references must end with /: {relative}"
         )));
     }
     if !metadata.is_file() {
-        return Err(refused(format!("File reference is not a file: {relative}")));
+        return Err(AppError::refused(format!("File reference is not a file: {relative}")));
     }
     if metadata.len() > MAX_REFERENCE_BYTES {
-        return Err(refused(format!("File reference is too large: {relative}")));
+        return Err(AppError::refused(format!("File reference is too large: {relative}")));
     }
     Ok(ResolvedReference {
         path,

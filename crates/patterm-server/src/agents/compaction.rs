@@ -44,7 +44,8 @@ use crate::app::App;
 use crate::database::Database;
 use crate::error::AppResult;
 use crate::events::ActivityChanged;
-use crate::time::iso;
+use crate::time::now_iso;
+use crate::util::lock;
 
 const MINUTE_MS: i64 = 60_000;
 const CLAUDE_AFTER_MS: i64 = 57 * MINUTE_MS;
@@ -192,18 +193,8 @@ pub struct IdleCompaction {
     attempts: AtomicU64,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
 fn now_ms() -> i64 {
     Timestamp::now().as_millisecond()
-}
-
-fn now_iso() -> String {
-    iso(Timestamp::now())
 }
 
 fn parse_ms(value: &str) -> Option<i64> {

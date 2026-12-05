@@ -103,7 +103,7 @@ impl ImageStore {
             return None;
         }
         let mime = image_mime(bytes)?;
-        let sha256 = hex(&Sha256::digest(bytes));
+        let sha256 = hex::encode(Sha256::digest(bytes));
         let image = ImageRef {
             sha256,
             mime: mime.to_owned(),
@@ -225,8 +225,4 @@ fn label(name: &str) -> Option<String> {
     let base = clean.rsplit(['/', '\\']).next().unwrap_or_default().trim();
     let label: String = base.chars().take(255).collect();
     (!label.is_empty()).then_some(label)
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

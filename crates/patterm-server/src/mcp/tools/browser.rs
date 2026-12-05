@@ -12,8 +12,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::error::AppResult;
-use crate::mcp::{Call, Registry, refused};
+use crate::error::{AppError, AppResult};
+use crate::mcp::{Call, Registry};
 use crate::secrets;
 
 /// What agents read about their browser, in `help` and inline.
@@ -89,7 +89,7 @@ struct FillArgs {
 fn agent(call: &Call) -> AppResult<(&str, &str)> {
     match call.caller.process_id.as_deref() {
         Some(process_id) => Ok((&call.caller.session_id, process_id)),
-        None => Err(refused("Only a running agent has a browser")),
+        None => Err(AppError::refused("Only a running agent has a browser")),
     }
 }
 
@@ -106,7 +106,7 @@ async fn open(call: Call, _args: NoArgs) -> AppResult<Value> {
 async fn request_help(call: Call, args: HelpArgs) -> AppResult<Value> {
     let reason = crate::util::js_trim(&args.reason);
     if reason.is_empty() {
-        return Err(refused(
+        return Err(AppError::refused(
             "invalid arguments for browser_request_help: reason must be at least 1 character",
         ));
     }

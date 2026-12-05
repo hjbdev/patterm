@@ -354,10 +354,7 @@ impl SummaryAdmission {
     }
 
     pub(super) fn take_result(&self) -> Option<SummaryResult> {
-        self.result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        crate::util::lock(&self.result).take()
     }
 }
 

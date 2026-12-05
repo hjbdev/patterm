@@ -817,7 +817,7 @@ async fn apply(
         Native::Permission(permission) => {
             let reply = match reply {
                 DirectReply::Answer(_) => {
-                    return Err(unprocessable(match who {
+                    return Err(AppError::refused(match who {
                         Who::Parent => "Use once, reject or escalate for a permission request",
                         Who::Overseer => "Use once or reject for a permission request",
                     }));
@@ -825,7 +825,7 @@ async fn apply(
                 DirectReply::Once => {
                     if !can_approve(source, permission, capabilities) {
                         let approver = if who == Who::Parent { "parent" } else { "bot" };
-                        return Err(unprocessable(format!(
+                        return Err(AppError::refused(format!(
                             "Only a one-time read of a workspace file can be approved by the {approver}. {instead}"
                         )));
                     }
@@ -839,7 +839,7 @@ async fn apply(
         }
         Native::Question(question) => {
             let DirectReply::Answer(answers) = reply else {
-                return Err(unprocessable(answer_only(who)));
+                return Err(AppError::refused(answer_only(who)));
             };
             validate_answers(question, answers)?;
             app.agents
@@ -848,10 +848,10 @@ async fn apply(
         }
         Native::Form(form) => {
             let DirectReply::Answer(answers) = reply else {
-                return Err(unprocessable(answer_only(who)));
+                return Err(AppError::refused(answer_only(who)));
             };
             let questions = choice_questions(form, capabilities)
-                .ok_or_else(|| unprocessable("This form needs the user to answer it"))?;
+                .ok_or_else(|| AppError::refused("This form needs the user to answer it"))?;
             validate_answers(&questions, answers)?;
             let mut raw = Map::new();
             for (field, labels) in form.fields.iter().zip(answers) {
@@ -866,7 +866,7 @@ async fn apply(
                 };
                 raw.insert(field.key.clone(), value);
             }
-            let answer = build_form_answer(form, &raw).map_err(unprocessable)?;
+            let answer = build_form_answer(form, &raw).map_err(AppError::refused)?;
             app.agents
                 .reply_form(app, &source.id, &form.id, FormAction::Accept, answer)
                 .await
@@ -961,12 +961,12 @@ fn option_value(field: &FormField, label: &str) -> String {
 
 fn validate_answers(request: &QuestionRequest, answers: &[Vec<String>]) -> AppResult<()> {
     if utf16_len(&question_data(&request.questions)) > QUESTION_LIMIT {
-        return Err(unprocessable(
+        return Err(AppError::refused(
             "This question is too large for parent review; escalate it",
         ));
     }
     if request.questions.is_empty() || answers.len() != request.questions.len() {
-        return Err(unprocessable(
+        return Err(AppError::refused(
             "Provide one answer list for each question, in order",
         ));
     }
@@ -982,7 +982,7 @@ fn validate_answers(request: &QuestionRequest, answers: &[Vec<String>]) -> AppRe
                         && !question.options.iter().any(|option| option.label == *value))
             });
         if invalid {
-            return Err(unprocessable(format!(
+            return Err(AppError::refused(format!(
                 "Invalid answer for question {}",
                 index + 1
             )));
@@ -1481,8 +1481,4 @@ fn resolve(base: &Path, target: &Path) -> PathBuf {
 
 fn conflict(message: impl Into<String>) -> AppError {
     AppError::http(StatusCode::CONFLICT, message.into())
-}
-
-fn unprocessable(message: impl Into<String>) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message.into())
 }

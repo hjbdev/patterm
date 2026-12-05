@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use patterm_protocol::push::{PresenceUpdate, PresenceUpdated};
 
-use crate::mcp::refused;
+use crate::error::AppError;
 use crate::socket::{Access, Caller, ClientId, Lane, Operations, Sockets};
 
 /// Clients report again at least this often while visible and focused.
@@ -63,7 +63,7 @@ pub fn register(operations: &mut Operations) {
                 .as_deref()
                 .is_some_and(|route| route.chars().count() > ROUTE_LIMIT)
             {
-                return Err(refused(format!(
+                return Err(AppError::refused(format!(
                     "route is at most {ROUTE_LIMIT} characters"
                 )));
             }

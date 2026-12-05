@@ -5,14 +5,12 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering as Atomic};
 use std::time::Duration;
 
-use axum::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::updates::{
     LatestRelease, UpdateApplied, UpdateChannel, UpdateSettings, UpdateSettingsChange, UpdateState,
@@ -26,7 +24,7 @@ use tokio::sync::watch;
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
-use crate::events::{self, DataChanged};
+use crate::events;
 use crate::outbound_http::OutboundHttp;
 use crate::settings::{self, Setting};
 use crate::time::now_iso;
@@ -439,7 +437,7 @@ pub fn verify_local_release(
             platform, arch, manifest.file
         ));
     }
-    let digest = hex_lower(&Sha256::digest(&archive));
+    let digest = hex::encode(Sha256::digest(&archive));
     if digest != manifest.sha256 {
         return Err("The archive's SHA-256 does not match the approved release digest".to_owned());
     }
@@ -474,10 +472,6 @@ fn is_sha256(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
-
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// How the server runs the release installer: in its own transient systemd
@@ -954,36 +948,35 @@ impl Updates {
         version: &str,
         sha256: &str,
     ) -> AppResult<UpdateApplied> {
-        let refused = |message: String| AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message);
         let Some(install) = &self.install else {
             let state = self.state(&app.db).await?;
-            return Err(refused(state.apply_unavailable.unwrap_or_default()));
+            return Err(AppError::refused(state.apply_unavailable.unwrap_or_default()));
         };
         // One apply at a time, from the fresh check through verification, so
         // two confirmations cannot both download or install.
         let _applying = self.applying.lock().await;
         if self.lock()?.status == UpdateStatus::Installing {
-            return Err(refused("An update is already being installed".to_owned()));
+            return Err(AppError::refused("An update is already being installed".to_owned()));
         }
         // Checked again, so a stale result never installs a release the
         // owner hasn't seen, or one that has since been replaced.
         let state = self.check(app).await?;
         let latest = self.lock()?.manifest.clone();
         let (UpdateStatus::Available, Some(signed)) = (state.status, latest) else {
-            return Err(refused(
+            return Err(AppError::refused(
                 state
                     .error
                     .unwrap_or_else(|| "No update is available".to_owned()),
             ));
         };
         if signed.manifest.version != version {
-            return Err(refused(format!(
+            return Err(AppError::refused(format!(
                 "Patterm {} is now the latest release. Review it, then update again.",
                 signed.manifest.version
             )));
         }
         if !state.can_apply {
-            return Err(refused(
+            return Err(AppError::refused(
                 state
                     .apply_unavailable
                     .unwrap_or_else(|| "This install cannot update itself".to_owned()),
@@ -995,9 +988,9 @@ impl Updates {
             .packages
             .get(&key)
             .cloned()
-            .ok_or_else(|| refused(format!("This release has no {key} package.")))?;
+            .ok_or_else(|| AppError::refused(format!("This release has no {key} package.")))?;
         if package.sha256 != sha256 {
-            return Err(refused(format!(
+            return Err(AppError::refused(format!(
                 "The Patterm {version} package has changed. Review it, then update again."
             )));
         }
@@ -1034,7 +1027,7 @@ impl Updates {
                     inner.error = Some(format!("Could not install Patterm {version}: {error}"));
                 }
                 changed(app).await;
-                return Err(refused(format!(
+                return Err(AppError::refused(format!(
                     "Could not install Patterm {version}: {error}"
                 )));
             }
@@ -1047,7 +1040,7 @@ impl Updates {
             Ok(plan) => plan,
             Err(error) => {
                 remove_staged(&staged);
-                return Err(refused(error));
+                return Err(AppError::refused(error));
             }
         };
         // Admitted in one step, so of two confirmations only one installs,
@@ -1055,7 +1048,7 @@ impl Updates {
         {
             let mut inner = self.lock()?;
             if inner.status == UpdateStatus::Installing {
-                return Err(refused("An update is already being installed".to_owned()));
+                return Err(AppError::refused("An update is already being installed".to_owned()));
             }
             let current = inner
                 .manifest
@@ -1063,7 +1056,7 @@ impl Updates {
                 .map(|signed| signed.manifest.version.as_str());
             if inner.status != UpdateStatus::Available || current != Some(version) {
                 remove_staged(&staged);
-                return Err(refused(
+                return Err(AppError::refused(
                     "The available release changed. Review it, then update again.".to_owned(),
                 ));
             }
@@ -1085,7 +1078,7 @@ impl Updates {
         if let Err(error) = start_installer(&plan).await {
             remove_staged(&staged);
             self.failed(app, version, &started_at, &error).await?;
-            return Err(refused(format!(
+            return Err(AppError::refused(format!(
                 "Could not install Patterm {version}: {error}"
             )));
         }
@@ -1227,27 +1220,7 @@ fn remove_staged(staged: &StagedRelease) {
 }
 
 fn write_private(path: &Path, contents: &[u8]) -> Result<(), String> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    let temporary = path.with_file_name(format!(
-        ".{name}.{}.{}.tmp",
-        std::process::id(),
-        NEXT.fetch_add(1, Atomic::SeqCst)
-    ));
-    let written = (|| {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(contents)?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    written.map_err(|error| error.to_string())
+    crate::util::write_private_atomic(path, contents).map_err(|error| error.to_string())
 }
 
 /// This server's own variables, passed on to the installer.
@@ -1256,13 +1229,7 @@ fn forwarded(name: &str) -> Option<String> {
 }
 
 async fn changed(app: &App) {
-    events::dispatch(
-        app,
-        DataChanged {
-            topics: vec![ChangeTopic::Updates],
-        },
-    )
-    .await;
+    events::data_changed(app, &[ChangeTopic::Updates]).await;
 }
 
 async fn request(http: &OutboundHttp, url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
@@ -1457,7 +1424,7 @@ mod tests {
     }
 
     fn sha(bytes: &[u8]) -> String {
-        hex_lower(&Sha256::digest(bytes))
+        hex::encode(Sha256::digest(bytes))
     }
 
     fn release(
@@ -1474,7 +1441,7 @@ mod tests {
             "published_at": "2026-10-14T00:00:00Z"
         });
         body[platform] = json!(file);
-        body[format!("{platform}-sha256")] = json!(hex_lower(&Sha256::digest(archive)));
+        body[format!("{platform}-sha256")] = json!(hex::encode(Sha256::digest(archive)));
         let body = serde_json::to_vec_pretty(&body).expect("manifest");
         let signature = signer.sign(&body, &format!("patterm {version}"));
         (body, signature)
@@ -1501,7 +1468,7 @@ mod tests {
         assert_eq!(verified.version, "1.2.3");
         assert_eq!(verified.file, file);
         assert_eq!(verified.archive, archive);
-        assert_eq!(verified.sha256, hex_lower(&Sha256::digest(archive)));
+        assert_eq!(verified.sha256, hex::encode(Sha256::digest(archive)));
     }
 
     #[test]

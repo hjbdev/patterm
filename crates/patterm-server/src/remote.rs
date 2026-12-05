@@ -10,7 +10,7 @@
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use patterm_protocol::remote::{RemoteAccess, RemoteAccessMode, RunningAccess, TailscaleView};
@@ -449,19 +449,12 @@ impl RemoteStatus {
     }
 
     pub fn running(&self) -> RunningAccess {
-        self.running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        crate::util::lock(&self.running).clone()
     }
 
     pub fn warn(&self, warning: String) {
         tracing::warn!("{warning}");
-        self.running
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .warnings
-            .push(warning);
+        crate::util::lock(&self.running).warnings.push(warning);
     }
 }
 

@@ -211,9 +211,7 @@ impl TurnDigests {
 static DIGESTS: LazyLock<Mutex<TurnDigests>> = LazyLock::new(|| Mutex::new(TurnDigests::default()));
 
 fn digests() -> MutexGuard<'static, TurnDigests> {
-    DIGESTS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    crate::util::lock(&DIGESTS)
 }
 
 pub fn observe(process_id: &str, change: &Change) {

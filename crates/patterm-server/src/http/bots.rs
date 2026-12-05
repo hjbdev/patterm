@@ -2,16 +2,15 @@
 //! bot controls. Restarting a running bot writes to its session, so that
 //! goes over the controlling client's socket instead.
 
+use axum::Json;
 use axum::extract::{Path, State};
-use axum::routing::{get, post, put};
-use axum::{Json, Router};
 use patterm_protocol::bots::{
     BotFocusUpdate, BotRelayState, BotStart, BotState, BotStates, BotVoiceName, BotsOverview,
     DiscordBotStatus, DiscordTokenUpdate, SavedBots,
 };
 use serde_json::Value;
 
-use super::{ApiJson, PeerRelayed};
+use super::{ApiJson, ApiRouter, PeerRelayed};
 use crate::app::App;
 use crate::bots::settings;
 use crate::error::AppResult;
@@ -22,16 +21,17 @@ struct VoiceStop {
     call_id: String,
 }
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/settings/bots", get(show).put(update))
-        .route("/api/bots/state", get(states))
-        .route("/api/bots/{bot}/state", get(state))
-        .route("/api/bots/{bot}/start", post(start))
-        .route("/api/bots/{bot}/focus", put(set_focus))
-        .route("/api/bots/{bot}/discord", get(discord_status))
-        .route("/api/bots/{bot}/discord/token", put(discord_token))
-        .route("/api/bots/voice/stop", post(voice_stop))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/settings/bots", show)
+        .put("/api/settings/bots", update)
+        .get("/api/bots/state", states)
+        .get("/api/bots/{bot}/state", state)
+        .post("/api/bots/{bot}/start", start)
+        .put("/api/bots/{bot}/focus", set_focus)
+        .get("/api/bots/{bot}/discord", discord_status)
+        .put("/api/bots/{bot}/discord/token", discord_token)
+        .post("/api/bots/voice/stop", voice_stop)
 }
 
 async fn show(

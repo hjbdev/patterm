@@ -3,7 +3,6 @@
 //! Each changes what every viewer sees, so only the client controlling the
 //! agent may send them.
 
-use axum::http::StatusCode;
 use patterm_protocol::browser::{
     BrowserHelpReply, BrowserInputRequest, BrowserNavigate, BrowserNavigated, BrowserSelectTab,
 };
@@ -12,10 +11,6 @@ use serde_json::{Value, json};
 use crate::error::{AppError, AppResult};
 use crate::http::browser::session_for;
 use crate::socket::{Access, Caller, Lane, Operations};
-
-fn refused(message: impl Into<String>) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
-}
 
 pub fn register(operations: &mut Operations) {
     operations.add(
@@ -34,7 +29,7 @@ pub fn register(operations: &mut Operations) {
         Access::Controller,
         async |caller: Caller, request: BrowserNavigate| -> AppResult<BrowserNavigated> {
             if url::Url::parse(&request.url).is_err() {
-                return Err(refused("Only http and https pages open in the browser"));
+                return Err(AppError::refused("Only http and https pages open in the browser"));
             }
             let session = session_for(&caller.app.db, &request.process_id).await?;
             let starting = caller
@@ -51,7 +46,7 @@ pub fn register(operations: &mut Operations) {
         Access::Controller,
         async |caller: Caller, request: BrowserSelectTab| -> AppResult<Value> {
             if !(1..=200).contains(&request.target_id.encode_utf16().count()) {
-                return Err(refused("target_id must be 1 to 200 characters"));
+                return Err(AppError::refused("target_id must be 1 to 200 characters"));
             }
             let session = session_for(&caller.app.db, &request.process_id).await?;
             caller

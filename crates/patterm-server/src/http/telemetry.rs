@@ -5,11 +5,10 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+use axum::Json;
 use axum::extract::{MatchedPath, Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
-use axum::routing::get;
-use axum::{Json, Router};
 use patterm_protocol::telemetry::{
     TelemetryAccepted, TelemetryFeedback, TelemetryHost, TelemetryRecord, TelemetrySettings,
     TelemetrySettingsUpdate, project_key,
@@ -17,7 +16,7 @@ use patterm_protocol::telemetry::{
 use serde::Deserialize;
 use serde_json::{Map, json};
 
-use super::ApiJson;
+use super::{ApiJson, ApiRouter};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 
@@ -55,11 +54,12 @@ impl TelemetryForm {
     }
 }
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/settings/telemetry", get(settings).put(update))
-        .route("/api/telemetry/record", axum::routing::post(record))
-        .route("/api/telemetry/feedback", axum::routing::post(feedback))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/settings/telemetry", settings)
+        .put("/api/settings/telemetry", update)
+        .post("/api/telemetry/record", record)
+        .post("/api/telemetry/feedback", feedback)
 }
 
 async fn settings(State(app): State<App>) -> AppResult<Json<TelemetrySettings>> {

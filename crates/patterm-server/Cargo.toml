@@ -28,6 +28,7 @@ axum = { workspace = true }
 base64 = { workspace = true }
 bytes = "1.12"
 futures-util = { workspace = true }
+hex = { workspace = true }
 hmac = { workspace = true }
 ignore = { workspace = true }
 md-5 = { workspace = true }

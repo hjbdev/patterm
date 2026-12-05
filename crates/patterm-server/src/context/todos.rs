@@ -17,8 +17,7 @@ use super::{
     require_in, text_enum,
 };
 use crate::database::Database;
-use crate::error::AppResult;
-use crate::mcp::refused;
+use crate::error::{AppError, AppResult};
 use crate::time::{iso, now_iso};
 
 /// Whether a lease's holder is live: its session's agent still runs. The
@@ -277,7 +276,7 @@ pub async fn delete(
             .fetch_optional(&mut *tx)
             .await?;
     if blocking.is_some() {
-        return Err(refused(
+        return Err(AppError::refused(
             "Remove dependencies on this todo before deleting it",
         ));
     }
@@ -354,7 +353,7 @@ pub async fn dependency(
     require_in(tx, Table::Todos, id, actor).await?;
     require_in(tx, Table::Todos, blocker, actor).await?;
     if id == blocker {
-        return Err(refused("A todo cannot block itself"));
+        return Err(AppError::refused("A todo cannot block itself"));
     }
     if !remove {
         let cycle: Option<i64> = sqlx::query_scalar(
@@ -368,7 +367,7 @@ pub async fn dependency(
         .fetch_optional(&mut *tx)
         .await?;
         if cycle.is_some() {
-            return Err(refused("Dependency would create a cycle"));
+            return Err(AppError::refused("Dependency would create a cycle"));
         }
     }
     let changed = if remove {
@@ -414,7 +413,7 @@ pub async fn lease(
 ) -> AppResult<LeaseResult> {
     let todo = get_in(tx, actor, id).await?;
     if operation == LeaseOperation::Revoke && !actor.is_user() {
-        return Err(refused("Only the owner can revoke another holder’s lease"));
+        return Err(AppError::refused("Only the owner can revoke another holder’s lease"));
     }
     let now = now_ms();
     let expires_at = now + ttl_seconds * 1000;
@@ -429,7 +428,7 @@ pub async fn lease(
     let changed = match operation {
         LeaseOperation::Acquire => {
             if todo.status == TodoStatus::Completed {
-                return Err(refused(
+                return Err(AppError::refused(
                     "Reopen a completed todo before acquiring its lease",
                 ));
             }
@@ -470,11 +469,11 @@ pub async fn lease(
                 .bind(id)
                 .fetch_optional(&mut *tx)
                 .await?
-                .ok_or_else(|| refused("Lease conflict"))?;
+                .ok_or_else(|| AppError::refused("Lease conflict"))?;
                 let until = jiff::Timestamp::from_millisecond(holder.expires_at)
                     .map(iso)
                     .unwrap_or_default();
-                return Err(refused(format!(
+                return Err(AppError::refused(format!(
                     "Lease conflict: held by {} until {until}",
                     holder.holder_actor
                 )));
@@ -518,7 +517,7 @@ pub async fn lease(
         .rows_affected(),
     };
     if changed == 0 && operation != LeaseOperation::Revoke {
-        return Err(refused(
+        return Err(AppError::refused(
             "Lease is expired, replaced, or owned by another actor",
         ));
     }

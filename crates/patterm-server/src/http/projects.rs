@@ -1,31 +1,32 @@
 //! `/api/projects`: list, create, rename, logos, snooze and remove; and
 //! `/api/directories`, for choosing a new project's folder.
 
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{delete, get, put};
-use axum::{Json, Router};
 use patterm_protocol::directories::{DirectoryListing, DirectoryQuery};
 use patterm_protocol::projects::{
     CreatedProject, LogoCandidates, NewProject, Project, ProjectLogo, ProjectRename,
 };
 use patterm_protocol::snooze::{ProjectSnoozed, ProjectWoke, SnoozeProject};
 
-use super::{ApiJson, ApiQuery};
+use super::{ApiJson, ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::timeline::Actor;
 use crate::{directories, projects};
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/projects", get(index).post(store))
-        .route("/api/projects/{project}", delete(destroy))
-        .route("/api/projects/{project}/name", put(rename))
-        .route("/api/projects/{project}/logo-candidates", get(logo_candidates))
-        .route("/api/projects/{project}/logo", put(set_logo))
-        .route("/api/projects/{project}/snooze", put(snooze).delete(wake))
-        .route("/api/directories", get(directories))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/projects", index)
+        .post("/api/projects", store)
+        .delete("/api/projects/{project}", destroy)
+        .put("/api/projects/{project}/name", rename)
+        .get("/api/projects/{project}/logo-candidates", logo_candidates)
+        .put("/api/projects/{project}/logo", set_logo)
+        .put("/api/projects/{project}/snooze", snooze)
+        .delete("/api/projects/{project}/snooze", wake)
+        .get("/api/directories", directories)
 }
 
 async fn index(State(app): State<App>) -> AppResult<Json<Vec<Project>>> {

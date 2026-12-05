@@ -204,10 +204,7 @@ impl Running {
     /// turn ends. The watcher coalesces with its own pending import, and the
     /// queue runs it in the background.
     pub fn flush(&self, provider: patterm_history::Provider) {
-        let watcher = self
-            .watcher
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let watcher = crate::util::lock(&self.watcher);
         if let Some(watcher) = watcher.as_ref() {
             watcher.flush(provider);
         }
@@ -226,19 +223,11 @@ impl Running {
     /// history.db once the server releases its lock. An import cut short is
     /// marked interrupted when history next opens.
     pub async fn stop(&self) {
-        self.watcher
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
+        crate::util::lock(&self.watcher).take();
         self.queue.stop();
         self.semantic.stop();
         self.stopping.send_replace(true);
-        let tasks = std::mem::take(
-            &mut *self
-                .tasks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let tasks = std::mem::take(&mut *crate::util::lock(&self.tasks));
         let joined = tokio::time::timeout(STOP_WAIT, async {
             for task in tasks {
                 if let Err(error) = task.await {

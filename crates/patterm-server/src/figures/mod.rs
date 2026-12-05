@@ -111,7 +111,7 @@ pub async fn render(app: &App, caller: &Caller, args: &Map<String, Value>) -> Ap
     let id = input
         .id
         .clone()
-        .unwrap_or_else(|| format!("fig_{}", hex(&rand::random::<[u8; 3]>())));
+        .unwrap_or_else(|| format!("fig_{}", hex::encode(rand::random::<[u8; 3]>())));
     let reference = format!("[patterm_figure:{id}]");
     let shown = format!(
         "Not shown yet. Put {reference} on its own line in your reply where it belongs and write around it; do not describe what the page already shows."
@@ -336,7 +336,7 @@ impl RenderInput {
 /// Stores a validated page by the hash of its JSON and returns the hash.
 async fn save(db: &Database, figure: Value) -> AppResult<String> {
     let payload = js_json(&figure);
-    let sha256 = hex(&Sha256::digest(&payload));
+    let sha256 = hex::encode(Sha256::digest(&payload));
     sqlx::query(
         "insert or ignore into rendered_figures (sha256, payload_json, created_at) values (?, ?, ?)",
     )
@@ -500,10 +500,6 @@ pub fn is_sha256(value: &str) -> bool {
         && value
             .bytes()
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Renews a stored file's time for retention; fails when it is gone.

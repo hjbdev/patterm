@@ -4,13 +4,12 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
+use axum::Json;
 use axum::extract::State;
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use patterm_protocol::updates::{UpdateApplied, UpdateApply, UpdateSettingsChange, UpdateState};
 use regex::Regex;
 
-use super::ApiJson;
+use super::{ApiJson, ApiRouter};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 
@@ -44,11 +43,12 @@ fn validate(input: &UpdateApply) -> AppResult<()> {
     }
 }
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/settings/updates", get(show).put(update))
-        .route("/api/updates/check", post(check))
-        .route("/api/updates/apply", post(apply))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/settings/updates", show)
+        .put("/api/settings/updates", update)
+        .post("/api/updates/check", check)
+        .post("/api/updates/apply", apply)
 }
 
 async fn show(State(app): State<App>) -> AppResult<Json<UpdateState>> {

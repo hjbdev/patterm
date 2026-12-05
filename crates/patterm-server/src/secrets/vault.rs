@@ -167,10 +167,7 @@ impl Vault {
     }
 
     fn data_key(&self) -> Result<[u8; KEY_BYTES], VaultError> {
-        let mut cached = self
-            .key
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cached = crate::util::lock(&self.key);
         if let Some(key) = *cached {
             return Ok(key);
         }

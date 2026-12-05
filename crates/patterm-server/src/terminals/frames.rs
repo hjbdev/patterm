@@ -141,22 +141,14 @@ struct Activity {
 
 impl Activity {
     fn set(&self, pty: String, activity: String) {
-        self.pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(pty, activity);
+        crate::util::lock(&self.pending).insert(pty, activity);
         self.notify.notify_one();
     }
 
     async fn record(self: Arc<Self>, app: App) {
         loop {
             self.notify.notified().await;
-            let pending = std::mem::take(
-                &mut *self
-                    .pending
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner),
-            );
+            let pending = std::mem::take(&mut *crate::util::lock(&self.pending));
             for (pty, activity) in pending {
                 if let Err(error) = processes::activity_changed(&app, &pty, &activity).await {
                     tracing::warn!(process_id = pty, %error, "recording a terminal's activity failed");

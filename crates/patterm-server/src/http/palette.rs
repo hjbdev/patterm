@@ -1,20 +1,19 @@
 //! `GET /api/commands`, with the client's context as its query, and
 //! `POST /api/commands/run`.
 
+use axum::Json;
 use axum::extract::State;
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use patterm_protocol::palette::{CommandContext, CommandList, CommandResult, RunCommand};
 
-use super::{ApiJson, ApiQuery};
+use super::{ApiJson, ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::error::AppResult;
 use crate::palette;
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/commands", get(list))
-        .route("/api/commands/run", post(run))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/commands", list)
+        .post("/api/commands/run", run)
 }
 
 async fn list(

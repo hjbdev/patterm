@@ -820,7 +820,7 @@ async fn register(
     .append_in(&mut tx)
     .await?;
     tx.commit().await?;
-    super::changed(app, &[ChangeTopic::Workbench]).await;
+    crate::events::data_changed(app, &[ChangeTopic::Workbench]).await;
     Ok(Registered {
         process_id,
         session_id,
@@ -1167,7 +1167,7 @@ pub async fn ended(
         .await?;
     }
     tx.commit().await?;
-    super::changed(app, &[ChangeTopic::Workbench, ChangeTopic::Context]).await;
+    crate::events::data_changed(app, &[ChangeTopic::Workbench, ChangeTopic::Context]).await;
     Ok(())
 }
 

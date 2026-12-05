@@ -12,7 +12,7 @@ pub mod tokens;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -26,6 +26,7 @@ use crate::agent_messages::Typed;
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
+use crate::util::lock;
 use crate::{agent_messages, bots::settings, settings as stored_settings};
 
 /// Replies are pager-sized: bots are asked for 300 characters and the tool
@@ -363,31 +364,31 @@ impl Discord {
     ) -> AppResult<Value> {
         let connection = lock(&self.connections).get(bot_id).cloned();
         let Some(connection) = connection else {
-            return Err(refused("discord_reply: Discord isn't set up for this bot"));
+            return Err(AppError::refused("discord_reply: Discord isn't set up for this bot"));
         };
         if !matches!(*lock(&connection.status), GatewayStatus::Connected { .. }) {
-            return Err(refused(
+            return Err(AppError::refused(
                 "discord_reply: the bot isn't connected to Discord right now; try again later",
             ));
         }
         let text = text.trim();
         let length = text.chars().count();
         if length == 0 {
-            return Err(refused("discord_reply: text is empty"));
+            return Err(AppError::refused("discord_reply: text is empty"));
         }
         if length > REPLY_LIMIT {
-            return Err(refused(format!(
+            return Err(AppError::refused(format!(
                 "discord_reply: {length} characters is too long. Discord replies are at most {REPLY_LIMIT}; aim for {REPLY_TARGET}. Shorten it and send again; keep the detail in Patterm."
             )));
         }
         let bot = settings::bot(db, bot_id)
             .await?
-            .ok_or_else(|| refused("discord_reply: Discord isn't set up for this bot"))?;
+            .ok_or_else(|| AppError::refused("discord_reply: Discord isn't set up for this bot"))?;
         let target = self.recent(db, bot_id).await?.into_iter().find(|recent| {
             recent.id == message_id && bot.discord.allowed_user_ids.contains(&recent.author_id)
         });
         let Some(target) = target else {
-            return Err(refused(
+            return Err(AppError::refused(
                 "discord_reply: that isn't a recent Discord message from the user; use the message_id from the [Discord message …] line you are answering",
             ));
         };
@@ -406,7 +407,7 @@ impl Discord {
                 }),
             )
             .await
-            .map_err(|error| refused(format!("discord_reply: {error}")))?;
+            .map_err(|error| AppError::refused(format!("discord_reply: {error}")))?;
         tracing::info!(bot = bot_id, length, "Discord reply sent");
         Ok(json!({"sent": true, "message_id": sent, "length": length}))
     }
@@ -623,7 +624,7 @@ impl Discord {
             process_id = app.bots.current_process(&app.db, bot_id).await?;
         }
         let Some(process_id) = process_id else {
-            return Err(refused(format!("{} isn't running", bot.name)));
+            return Err(AppError::refused(format!("{} isn't running", bot.name)));
         };
         let prompt = discord_prompt(&message.id, dm, &text, &attachments, reply_to.as_ref());
         match agent_messages::type_into(app, &process_id, &prompt, false).await {
@@ -887,14 +888,6 @@ fn runnable(bot: &Bot) -> bool {
 
 fn state_key(bot_id: &str) -> String {
     format!("{STATE_KEY}:{bot_id}")
-}
-
-fn refused(message: impl Into<String>) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message.into())
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What a Discord message looks like in the bot's conversation.

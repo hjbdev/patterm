@@ -57,11 +57,4 @@ impl RuntimeLock {
     }
 }
 
-/// Creates a directory readable only by this user, as the TypeScript server did.
-pub fn create_private_dir(directory: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(directory)
-}
+pub use crate::util::create_private_dir;

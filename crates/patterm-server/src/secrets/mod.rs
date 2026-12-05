@@ -720,13 +720,7 @@ impl Secrets {
 }
 
 async fn changed(app: &App) {
-    events::dispatch(
-        app,
-        DataChanged {
-            topics: vec![ChangeTopic::Secrets],
-        },
-    )
-    .await;
+    events::data_changed(app, &[ChangeTopic::Secrets]).await;
 }
 
 /// The masking policy shared by the live secret store and the importer: open

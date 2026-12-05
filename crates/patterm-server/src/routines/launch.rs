@@ -7,9 +7,8 @@ use patterm_protocol::harnesses::HarnessId;
 use crate::agents;
 use crate::app::App;
 use crate::database::Database;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::harnesses::presets;
-use crate::mcp::refused;
 
 /// A run's agent, as `HarnessLauncher.launch` took it.
 #[derive(Clone, Debug)]
@@ -44,7 +43,7 @@ pub struct Started {
 /// [`super::Routines::report`].
 pub async fn start(app: &App, launch: Launch) -> AppResult<Started> {
     let harness = HarnessId::parse(&launch.harness)
-        .ok_or_else(|| refused(format!("unknown harness: {}", launch.harness)))?;
+        .ok_or_else(|| AppError::refused(format!("unknown harness: {}", launch.harness)))?;
     let launched = agents::start::start(
         app,
         agents::start::Request {

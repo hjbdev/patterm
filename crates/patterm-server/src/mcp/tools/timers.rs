@@ -5,8 +5,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::error::AppResult;
-use crate::mcp::{Call, Registry, refused};
+use crate::error::{AppError, AppResult};
+use crate::mcp::{Call, Registry};
 use crate::timers::{OutputState, ReportWatch, Timers};
 
 const IDLE_NOTES_END: [&str; 3] = [
@@ -238,13 +238,13 @@ async fn watched(call: &Call, watched: &[String], report: bool) -> AppResult<Vec
             continue;
         };
         if !report {
-            return Err(refused(format!(
+            return Err(AppError::refused(format!(
                 "Idle timers cannot watch {} on another host. Use timer_fire_when_reported_any, which fires when it messages you.",
                 remote.address
             )));
         }
         if call.caller.has_workspace_scope() || call.caller.session_role == "remote" {
-            return Err(refused(
+            return Err(AppError::refused(
                 "Only agents in a linked project can watch agents on other hosts.",
             ));
         }
@@ -332,7 +332,7 @@ async fn owned<'a>(call: &'a Call, timer_id: &str) -> AppResult<&'a Timers> {
     if let Some(timer) = timers.find(timer_id)
         && !visible(call, &timer).await?
     {
-        return Err(refused("timer is outside the current caller scope"));
+        return Err(AppError::refused("timer is outside the current caller scope"));
     }
     Ok(timers)
 }
@@ -360,7 +360,7 @@ async fn list(call: Call, _args: List) -> AppResult<Vec<Listed>> {
 async fn wait_for_pattern(call: Call, args: WaitForPattern) -> AppResult<Value> {
     let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
     let Some(owner) = call.caller.process_id.clone() else {
-        return Err(refused(
+        return Err(AppError::refused(
             "wait_for_pattern sends its result to the calling agent, so only agents can call it.",
         ));
     };
@@ -382,7 +382,7 @@ async fn wait_for_pattern(call: Call, args: WaitForPattern) -> AppResult<Value> 
             }));
         }
         OutputState::Missing => {
-            return Err(refused(format!("unknown process: {}", args.process_id)));
+            return Err(AppError::refused(format!("unknown process: {}", args.process_id)));
         }
         OutputState::Waiting { .. } => {}
     }

@@ -4,21 +4,19 @@
 
 use std::time::Duration;
 
+use axum::Json;
 use axum::extract::{Path, State};
-use axum::routing::get;
-use axum::{Json, Router};
 use patterm_protocol::browser::{BrowserFrame, BrowserFrameQuery, BrowserState};
 
-use super::ApiQuery;
+use super::{ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::database::Database;
-use crate::error::AppResult;
-use crate::mcp::refused;
+use crate::error::{AppError, AppResult};
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/browser/{process_id}/state", get(state))
-        .route("/api/browser/{process_id}/frame", get(frame))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/browser/{process_id}/state", state)
+        .get("/api/browser/{process_id}/frame", frame)
 }
 
 async fn state(
@@ -36,7 +34,7 @@ async fn frame(
 ) -> AppResult<Json<BrowserFrame>> {
     let wait = query.wait_ms.unwrap_or(BrowserFrameQuery::DEFAULT_WAIT_MS);
     if wait > BrowserFrameQuery::MAX_WAIT_MS {
-        return Err(refused("wait_ms must be at most 25000"));
+        return Err(AppError::refused("wait_ms must be at most 25000"));
     }
     let session = session_for(&app.db, &process_id).await?;
     Ok(Json(
@@ -53,7 +51,7 @@ async fn frame(
 /// The running session of the agent `process_id`.
 pub async fn session_for(db: &Database, process_id: &str) -> AppResult<String> {
     if !(1..=200).contains(&process_id.encode_utf16().count()) {
-        return Err(refused("process_id must be 1 to 200 characters"));
+        return Err(AppError::refused("process_id must be 1 to 200 characters"));
     }
     let session: Option<String> = sqlx::query_scalar(
         "select id from sessions where process_id = ? and exited_at is null
@@ -62,5 +60,5 @@ pub async fn session_for(db: &Database, process_id: &str) -> AppResult<String> {
     .bind(process_id)
     .fetch_optional(db.read())
     .await?;
-    session.ok_or_else(|| refused("That agent is not running"))
+    session.ok_or_else(|| AppError::refused("That agent is not running"))
 }

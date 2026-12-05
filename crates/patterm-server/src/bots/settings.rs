@@ -141,10 +141,7 @@ pub(crate) async fn bot_in(
 
 fn revision_of(stored: Option<&str>) -> String {
     let digest = Sha256::digest(stored.unwrap_or_default().as_bytes());
-    digest[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex::encode(&digest[..8])
 }
 
 /// A save, as stored.

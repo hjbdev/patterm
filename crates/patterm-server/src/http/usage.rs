@@ -2,22 +2,21 @@
 //! series; and `GET` and `PUT /api/settings/usage-plans`, the subscription
 //! prices it compares usage with.
 
+use axum::Json;
 use axum::extract::State;
-use axum::routing::get;
-use axum::{Json, Router};
 use patterm_protocol::usage::{UsagePlanSettings, UsageQuery, UsageSummary};
 
-use super::{ApiJson, ApiQuery};
+use super::{ApiJson, ApiQuery, ApiRouter};
 use crate::app::App;
-use crate::error::AppResult;
-use crate::mcp::refused;
+use crate::error::{AppError, AppResult};
 use crate::settings;
 use crate::usage::time::now_ms;
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/usage", get(summary))
-        .route("/api/settings/usage-plans", get(plans).put(update_plans))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/usage", summary)
+        .get("/api/settings/usage-plans", plans)
+        .put("/api/settings/usage-plans", update_plans)
 }
 
 async fn summary(
@@ -26,7 +25,7 @@ async fn summary(
 ) -> AppResult<Json<UsageSummary>> {
     let days = query.days.unwrap_or(30);
     if ![1, 7, 30, 90].contains(&days) {
-        return Err(refused("days must be 1, 7, 30 or 90"));
+        return Err(AppError::refused("days must be 1, 7, 30 or 90"));
     }
     Ok(Json(
         app.usage.cached_summary(&app, days, now_ms(), true).await?,

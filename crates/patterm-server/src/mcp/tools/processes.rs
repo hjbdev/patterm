@@ -16,7 +16,7 @@ use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::hosts::HostError;
 use crate::mcp::listing::{label_name, label_names};
-use crate::mcp::{Call, Registry, refused};
+use crate::mcp::{Call, Registry};
 use crate::processes;
 use crate::time::now_iso;
 
@@ -535,7 +535,7 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
             .as_deref()
             .is_none_or(|project_id| project_id == caller.project_id)
     {
-        return Err(refused(
+        return Err(AppError::refused(
             "spawn_process: pass the project_id of one of this bot's projects. A bot's helpers run there; a bot without projects can't start them.",
         ));
     }
@@ -543,7 +543,7 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
         .project_for(&call.app.db, args.project_id.as_deref())
         .await?
     else {
-        return Err(refused("spawn_process: no project is available"));
+        return Err(AppError::refused("spawn_process: no project is available"));
     };
     let command = match args.kind {
         SpawnKind::Terminal => None,
@@ -622,7 +622,7 @@ async fn list(call: Call, args: List) -> AppResult<Value> {
         Some(caller.project_id.clone())
     };
     let Some(project_id) = project_id else {
-        return Err(refused(
+        return Err(AppError::refused(
             "list_processes: pass a project_id; assistant_overview lists every project",
         ));
     };
@@ -940,7 +940,7 @@ async fn send_input(call: Call, args: SendInput) -> AppResult<Value> {
     let mut uncertain = false;
     if args.kind == InputKind::Key {
         if processes::is_integrated(&call.app.db, &process_id).await? {
-            return Err(refused(
+            return Err(AppError::refused(
                 "Key input is not supported for Integrated conversations",
             ));
         }

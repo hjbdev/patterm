@@ -8,34 +8,31 @@
 //! - `POST /api/harnesses/opencode/restart` (`opencode_service_restart`)
 //! - `GET /api/transcript-images/{sha256}`
 
+use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use axum::routing::{get, post};
-use axum::{Json, Router};
 use patterm_protocol::harnesses::{
     Discovery, HarnessList, HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted,
     TranscriptImage,
 };
 
-use super::ApiJson;
+use super::{ApiJson, ApiRouter};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::harnesses::models;
 use crate::harnesses::{self, presets};
 use crate::transcript_images;
 
-pub fn routes() -> Router<App> {
-    Router::new()
-        .route("/api/harnesses", get(list))
-        .route("/api/harnesses/discover", post(discover))
-        .route("/api/harnesses/models", get(models))
-        .route("/api/harnesses/models/refresh", post(refresh_models))
-        .route("/api/harnesses/opencode/restart", post(restart_opencode))
-        .route(
-            "/api/settings/harness-presets",
-            get(presets).put(replace_presets),
-        )
-        .route("/api/transcript-images/{sha256}", get(transcript_image))
+pub fn routes() -> ApiRouter {
+    ApiRouter::new()
+        .get("/api/harnesses", list)
+        .post("/api/harnesses/discover", discover)
+        .get("/api/harnesses/models", models)
+        .post("/api/harnesses/models/refresh", refresh_models)
+        .post("/api/harnesses/opencode/restart", restart_opencode)
+        .get("/api/settings/harness-presets", presets)
+        .put("/api/settings/harness-presets", replace_presets)
+        .get("/api/transcript-images/{sha256}", transcript_image)
 }
 
 async fn list(State(app): State<App>) -> AppResult<Json<HarnessList>> {

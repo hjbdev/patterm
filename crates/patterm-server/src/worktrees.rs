@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
-use crate::events::{self, DataChanged};
+use crate::events;
 use crate::git::{self, GitError};
 use crate::paths::utf8;
 use crate::projects;
@@ -62,7 +62,7 @@ pub async fn create(
 ) -> AppResult<CreatedWorktree> {
     let name = input.name.trim();
     if name.is_empty() {
-        return Err(refused("A worktree needs a name".to_owned()));
+        return Err(AppError::refused("A worktree needs a name".to_owned()));
     }
     let base_ref = input.base_ref.as_deref().unwrap_or("HEAD");
     let branch = input
@@ -72,10 +72,10 @@ pub async fn create(
         .filter(|branch| !branch.is_empty());
     // Git would read either as an option.
     if base_ref.is_empty() || base_ref.starts_with('-') {
-        return Err(refused("base_ref cannot start with \"-\"".to_owned()));
+        return Err(AppError::refused("base_ref cannot start with \"-\"".to_owned()));
     }
     if branch.is_some_and(|branch| branch.starts_with('-')) {
-        return Err(refused("branch cannot start with \"-\"".to_owned()));
+        return Err(AppError::refused("branch cannot start with \"-\"".to_owned()));
     }
     let project = projects::find(&app.db, project_id).await?;
     let requested = input.repo_path.unwrap_or(project.path);
@@ -89,7 +89,7 @@ pub async fn create(
         None => Path::new(&repo_path).join(".worktrees").join(&friendly_id),
     };
     if tokio::fs::symlink_metadata(&worktree_path).await.is_ok() {
-        return Err(refused(format!(
+        return Err(AppError::refused(format!(
             "worktree path already exists: {}",
             worktree_path.display()
         )));
@@ -139,7 +139,7 @@ pub async fn link(
         .await
         .is_ok_and(|metadata| metadata.is_dir())
     {
-        return Err(refused(format!(
+        return Err(AppError::refused(format!(
             "worktree path is not a directory: {}",
             path.display()
         )));
@@ -345,15 +345,5 @@ fn slug(name: &str) -> String {
 }
 
 async fn changed(app: &App) {
-    events::dispatch(
-        app,
-        DataChanged {
-            topics: vec![ChangeTopic::Workbench, ChangeTopic::Context],
-        },
-    )
-    .await;
-}
-
-fn refused(message: String) -> AppError {
-    AppError::http(StatusCode::UNPROCESSABLE_ENTITY, message)
+    events::data_changed(app, &[ChangeTopic::Workbench, ChangeTopic::Context]).await;
 }

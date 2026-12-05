@@ -21,7 +21,6 @@ use crate::error::{AppError, AppResult};
 use crate::events::{self, DataChanged};
 use crate::mcp::callers::Caller;
 use crate::mcp::code_mode::CODE_MODE_HARNESSES;
-use crate::mcp::refused;
 
 /// The registry as the MCP client reads it, on every use.
 struct Registry(Weak<AppState>);
@@ -173,7 +172,7 @@ async fn harness(app: &App, caller: &HelperCaller<'_>) -> AppResult<String> {
             if crate::mcp::opencode::is_bridge(&app.config, Some(token)) {
                 Ok("opencode".to_owned())
             } else {
-                Err(refused("OpenCode bridge is unavailable"))
+                Err(AppError::refused("OpenCode bridge is unavailable"))
             }
         }
     }
@@ -192,7 +191,7 @@ pub async fn delivered(
     let config = row.config();
     let code_mode = CODE_MODE_HARNESSES.contains(&harness.as_str());
     if !config.enabled || (code_mode && config.delivery != patterm_mcp_client::Delivery::Direct) {
-        return Err(refused(format!(
+        return Err(AppError::refused(format!(
             "{} is not enabled for this agent",
             row.name
         )));
@@ -203,7 +202,7 @@ pub async fn delivered(
 fn remote(row: &servers::Row) -> AppResult<String> {
     match row.config().transport {
         Transport::Http { url, .. } => Ok(url),
-        Transport::Stdio { .. } => Err(refused(format!("{} is not a remote server", row.name))),
+        Transport::Stdio { .. } => Err(AppError::refused(format!("{} is not a remote server", row.name))),
     }
 }
 
@@ -217,7 +216,7 @@ async fn endpoint(
     tokens
         .endpoint(&row.config(), rejected.filter(|token| !token.is_empty()))
         .await
-        .map_err(|error| refused(error.to_string()))
+        .map_err(|error| AppError::refused(error.to_string()))
 }
 
 /// The socket's helper ops: `mcp-headers`, `mcp-proxy-headers`,
@@ -243,25 +242,25 @@ pub async fn helper_op(
         }
         "mcp-proxy-headers" => {
             let HelperCaller::Agent(identity) = caller else {
-                return Err(refused("OpenCode's bridge does not use the MCP proxy"));
+                return Err(AppError::refused("OpenCode's bridge does not use the MCP proxy"));
             };
             let proxy = inner
                 .proxy
                 .as_ref()
-                .ok_or_else(|| refused("MCP proxy is unavailable"))?;
+                .ok_or_else(|| AppError::refused("MCP proxy is unavailable"))?;
             let headers = proxy
                 .proxy_headers(server_id, identity)
                 .await
-                .map_err(refused)?;
+                .map_err(AppError::refused)?;
             Ok(json!({ "headers": headers }))
         }
         "mcp-exec" => match row.config().transport {
             Transport::Stdio { command, args, env } => {
                 Ok(json!({ "command": command, "args": args, "env": env }))
             }
-            Transport::Http { .. } => Err(refused(format!("{} is not a local server", row.name))),
+            Transport::Http { .. } => Err(AppError::refused(format!("{} is not a local server", row.name))),
         },
-        other => Err(refused(format!("unknown MCP op {other}"))),
+        other => Err(AppError::refused(format!("unknown MCP op {other}"))),
     }
 }
 

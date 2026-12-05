@@ -157,8 +157,7 @@ pub fn default_dedupe_key(kind: NotificationKind, title: &str, body: &str) -> St
         NotificationKind::Bell => "bell".to_owned(),
         NotificationKind::Failure => "failure".to_owned(),
         kind => {
-            let digest = Sha256::digest(format!("{title}\n{body}").as_bytes());
-            let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+            let hex = hex::encode(Sha256::digest(format!("{title}\n{body}").as_bytes()));
             format!("{}:{}", kind_name(kind), &hex[..16])
         }
     }
