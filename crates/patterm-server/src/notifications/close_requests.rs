@@ -75,12 +75,14 @@ pub async fn request(app: &App, process_id: &str, summary: &str) -> AppResult<Re
     }
 
     let mut tx = app.db.begin().await?;
-    sqlx::query("update processes set close_requested_at = ?, close_request_summary = ? where id = ?")
-        .bind(now_iso())
-        .bind(&summary)
-        .bind(&process.id)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "update processes set close_requested_at = ?, close_request_summary = ? where id = ?",
+    )
+    .bind(now_iso())
+    .bind(&summary)
+    .bind(&process.id)
+    .execute(&mut *tx)
+    .await?;
     TimelineEvent {
         event_type: "agent.close_requested",
         project_id: Some(&process.project_id),
@@ -180,9 +182,7 @@ pub async fn answer(
     .await?
     .rows_affected();
     if claimed == 0 {
-        return Err(AppError::refused(
-            "This agent has no pending close request",
-        ));
+        return Err(AppError::refused("This agent has no pending close request"));
     }
     TimelineEvent {
         event_type: "agent.close_answered",

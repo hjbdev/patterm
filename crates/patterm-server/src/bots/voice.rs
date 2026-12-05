@@ -304,15 +304,16 @@ impl Bots {
                         )
                     };
                     if !caller_alive || !controller_ok || !still_reserved {
-                        if mark_starting_stopping(&task_app.bots.voice, &call_id, &session.process_id)
-                        {
+                        if mark_starting_stopping(
+                            &task_app.bots.voice,
+                            &call_id,
+                            &session.process_id,
+                        ) {
                             task_app
                                 .bots
                                 .command_realtime_stop(&task_app, &session.session_id)
                                 .await;
-                            task_app
-                                .bots
-                                .settle_stopping(&session.process_id, &call_id);
+                            task_app.bots.settle_stopping(&session.process_id, &call_id);
                         }
                         let error = if !controller_ok {
                             refused("This browser does not control the bot making the call")
@@ -366,9 +367,7 @@ impl Bots {
                                 .bots
                                 .command_realtime_stop(&task_app, &session.session_id)
                                 .await;
-                            task_app
-                                .bots
-                                .settle_stopping(&session.process_id, &call_id);
+                            task_app.bots.settle_stopping(&session.process_id, &call_id);
                         }
                         let _ = reply_tx.send(Err(refused("The voice call was cancelled")));
                         return;
@@ -395,9 +394,7 @@ impl Bots {
                             .bots
                             .command_realtime_stop(&task_app, &session.session_id)
                             .await;
-                        task_app
-                            .bots
-                            .settle_stopping(&session.process_id, &call_id);
+                        task_app.bots.settle_stopping(&session.process_id, &call_id);
                     }
                     let _ = reply_tx.send(Err(error));
                 }

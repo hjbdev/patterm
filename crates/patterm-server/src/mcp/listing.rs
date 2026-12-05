@@ -334,11 +334,8 @@ pub async fn page(
         .bind(limit)
         .fetch_all(db.read())
         .await?;
-        let labels = label_names(
-            db,
-            sessions.iter().any(|row| row.status_label_id.is_some()),
-        )
-        .await?;
+        let labels =
+            label_names(db, sessions.iter().any(|row| row.status_label_id.is_some())).await?;
         rows.extend(sessions.into_iter().map(|row| row.listed(current, &labels)));
     }
     let remaining = limit - rows.len() as i64;
@@ -453,8 +450,7 @@ pub async fn active(db: &Database, project_id: &str) -> AppResult<Vec<Active>> {
     .bind(project_id)
     .fetch_all(db.read())
     .await?;
-    let labels =
-        label_names(db, agents.iter().any(|row| row.status_label_id.is_some())).await?;
+    let labels = label_names(db, agents.iter().any(|row| row.status_label_id.is_some())).await?;
     Ok(agents
         .into_iter()
         .map(|row| Active {

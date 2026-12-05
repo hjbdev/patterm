@@ -34,7 +34,9 @@ use self::chrome::{ChromeInstaller, InstalledChrome};
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
-use crate::events::{self, BrowserAgentMessage, BrowserHelpRequested, BrowserHelpSettled, DataChanged};
+use crate::events::{
+    self, BrowserAgentMessage, BrowserHelpRequested, BrowserHelpSettled, DataChanged,
+};
 use crate::secrets::BrowserFill;
 
 pub const VIEWPORT: (u32, u32) = (1366, 900);
@@ -453,12 +455,7 @@ impl Browsers {
         sent.map(drop).map_err(AppError::refused)
     }
 
-    pub async fn select_tab(
-        &self,
-        app: &App,
-        session_id: &str,
-        target_id: &str,
-    ) -> AppResult<()> {
+    pub async fn select_tab(&self, app: &App, session_id: &str, target_id: &str) -> AppResult<()> {
         let browser = self.require(session_id)?;
         {
             let mut view = browser.view();
@@ -553,7 +550,9 @@ impl Browsers {
         let asked = {
             let mut view = browser.view();
             let Some(asked) = view.help.take() else {
-                return Err(AppError::refused("This agent is not asking for help in its browser"));
+                return Err(AppError::refused(
+                    "This agent is not asking for help in its browser",
+                ));
             };
             view.last_activity = Instant::now();
             asked
@@ -698,11 +697,8 @@ impl Browsers {
         // a cancelled MCP call, never leaves Chrome, the display or the
         // profile behind: the launch finishes and registers the browser,
         // or cleans up after itself.
-        let (app, session_id, process_id) = (
-            app.clone(),
-            session_id.to_owned(),
-            process_id.to_owned(),
-        );
+        let (app, session_id, process_id) =
+            (app.clone(), session_id.to_owned(), process_id.to_owned());
         tokio::spawn(async move {
             app.browsers
                 .ensure_owned(&app, &session_id, &process_id)
@@ -777,7 +773,14 @@ impl Browsers {
             _ => None,
         };
         let launched = self
-            .start_chrome(app, session_id, process_id, chrome, &profile, display.clone())
+            .start_chrome(
+                app,
+                session_id,
+                process_id,
+                chrome,
+                &profile,
+                display.clone(),
+            )
             .await;
         match launched {
             Ok(browser) => Ok(browser),
@@ -859,7 +862,9 @@ impl Browsers {
                 return Err(error);
             }
         };
-        if self.disposed.load(Ordering::Acquire) || !is_live(&app.db, session_id).await.unwrap_or(false) {
+        if self.disposed.load(Ordering::Acquire)
+            || !is_live(&app.db, session_id).await.unwrap_or(false)
+        {
             cdp.close().await;
             crate::util::kill_process_group(pid);
             if tokio::time::timeout(STOP_WAIT, child.wait()).await.is_ok() {
@@ -903,7 +908,10 @@ impl Browsers {
         tokio::spawn(async move {
             let _ = child.wait().await;
             exited_tx.send_replace(true);
-            watch_app.browsers.shutdown(Some(&watch_app), &watched).await;
+            watch_app
+                .browsers
+                .shutdown(Some(&watch_app), &watched)
+                .await;
         });
         tokio::spawn(follow(
             app.clone(),
@@ -1064,7 +1072,9 @@ async fn type_secret(
         return Err(AppError::refused("Could not read the page"));
     }
     let Some(field) = found["result"]["objectId"].as_str() else {
-        return Err(AppError::refused(format!("No text field matches {selector}")));
+        return Err(AppError::refused(format!(
+            "No text field matches {selector}"
+        )));
     };
     // The world belongs to the document checked above only if Chrome
     // still shows that document.

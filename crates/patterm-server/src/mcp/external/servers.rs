@@ -340,10 +340,14 @@ struct Checked {
 
 fn text(value: &str, max: usize, what: &str) -> AppResult<()> {
     if value.chars().count() > max {
-        return Err(AppError::refused(format!("{what} is longer than {max} characters")));
+        return Err(AppError::refused(format!(
+            "{what} is longer than {max} characters"
+        )));
     }
     if value.contains('\0') {
-        return Err(AppError::refused(format!("{what} must not contain NUL characters")));
+        return Err(AppError::refused(format!(
+            "{what} must not contain NUL characters"
+        )));
     }
     Ok(())
 }
@@ -367,7 +371,9 @@ fn optional(
 fn check(input: SaveMcpServer) -> AppResult<Checked> {
     let name = input.name.trim().to_owned();
     if !NAME.is_match(&name) {
-        return Err(AppError::refused("Use 1–64 letters, digits, hyphens, or underscores"));
+        return Err(AppError::refused(
+            "Use 1–64 letters, digits, hyphens, or underscores",
+        ));
     }
     if name.eq_ignore_ascii_case(crate::mcp::permissions::PATTERM_SERVER) {
         return Err(AppError::refused(

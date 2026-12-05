@@ -382,8 +382,8 @@ fn decode_base64url(text: &str) -> Result<Vec<u8>, base64::DecodeError> {
 }
 
 fn sign(secret: &str, issued: &str) -> String {
-    let mut mac = <Hmac<Sha256>>::new_from_slice(secret.as_bytes())
-        .expect("HMAC takes a key of any length");
+    let mut mac =
+        <Hmac<Sha256>>::new_from_slice(secret.as_bytes()).expect("HMAC takes a key of any length");
     mac.update(format!("session.{issued}").as_bytes());
     BASE64URL.encode(mac.finalize().into_bytes())
 }
@@ -413,8 +413,7 @@ fn allows_in(state: &Stored, cookie_header: Option<&str>) -> bool {
         return false;
     }
     let expected = sign(&state.secret, issued);
-    expected.len() == signature.len()
-        && bool::from(expected.as_bytes().ct_eq(signature.as_bytes()))
+    expected.len() == signature.len() && bool::from(expected.as_bytes().ct_eq(signature.as_bytes()))
 }
 
 fn new_secret() -> String {

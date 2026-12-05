@@ -21,8 +21,8 @@ use sqlx::SqliteConnection;
 
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
-use crate::mcp::callers::is_user_project;
 use crate::mcp::Caller;
+use crate::mcp::callers::is_user_project;
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
 /// Who makes a context call, and in which project.
@@ -41,11 +41,7 @@ impl ContextActor {
     /// project the assistant or a workspace routine names, or a user
     /// project in a bot's purview. Only in its own does it act as its
     /// session.
-    pub async fn of(
-        db: &Database,
-        caller: &Caller,
-        project_id: Option<&str>,
-    ) -> AppResult<Self> {
+    pub async fn of(db: &Database, caller: &Caller, project_id: Option<&str>) -> AppResult<Self> {
         let unlinked = |project_id: &str| Self {
             project_id: project_id.to_owned(),
             session_id: None,
@@ -61,7 +57,9 @@ impl ContextActor {
                 Some(project_id) if is_user_project(db, project_id).await? => {
                     Ok(unlinked(project_id))
                 }
-                _ => Err(AppError::refused(format!("{who} must pass a workspace project_id"))),
+                _ => Err(AppError::refused(format!(
+                    "{who} must pass a workspace project_id"
+                ))),
             };
         }
         match project_id {
@@ -165,12 +163,7 @@ impl Table {
 }
 
 /// Refuses unless record `id` of `table` is in the actor's project.
-pub async fn require(
-    db: &Database,
-    table: Table,
-    id: &str,
-    actor: &ContextActor,
-) -> AppResult<()> {
+pub async fn require(db: &Database, table: Table, id: &str, actor: &ContextActor) -> AppResult<()> {
     let mut conn = db.read().acquire().await?;
     require_in(&mut conn, table, id, actor).await
 }

@@ -68,10 +68,7 @@ async fn cancel_code(State(app): State<App>) -> AppResult<Json<serde_json::Value
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-async fn unpair(
-    State(app): State<App>,
-    Path(host): Path<String>,
-) -> AppResult<Json<HostOverview>> {
+async fn unpair(State(app): State<App>, Path(host): Path<String>) -> AppResult<Json<HostOverview>> {
     Ok(Json(actions::unpair(&app, host_id(&host)?).await?))
 }
 

@@ -182,11 +182,7 @@ async fn subscribe(caller: Caller, request: TerminalSubscribe) -> AppResult<Term
 /// Sizes a terminal, within 1 to 1000 cells and pixels a side. The host
 /// shrinks a size past its cell limit, keeping the shape, and replies with
 /// the `cols` and `rows` it took.
-async fn resize(
-    terminals: &Terminals,
-    process_id: &str,
-    size: &TerminalSize,
-) -> AppResult<Value> {
+async fn resize(terminals: &Terminals, process_id: &str, size: &TerminalSize) -> AppResult<Value> {
     if [size.cols, size.rows]
         .into_iter()
         .chain(size.cell_width)

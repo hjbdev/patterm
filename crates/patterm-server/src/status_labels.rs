@@ -4,7 +4,7 @@
 //! (`status_labels.v1`); the pin is on the agent's process.
 //!
 //! An agent's own label clears when the owner talks to it, since the owner
-//! has taken over: M4's prompt paths call [`user_input`].
+//! has taken over: agent prompt paths call [`user_input`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -457,7 +457,8 @@ pub async fn user_input(app: &App, process_id: &str) -> AppResult<()> {
     let Some(process) = agent_process(&mut tx, process_id).await? else {
         return Ok(());
     };
-    if process.status_label_id.is_none() || process.status_label_set_by.as_deref() != Some("agent") {
+    if process.status_label_id.is_none() || process.status_label_set_by.as_deref() != Some("agent")
+    {
         return Ok(());
     }
     sqlx::query(

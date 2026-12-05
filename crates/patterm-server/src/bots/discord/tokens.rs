@@ -40,12 +40,11 @@ fn open(vault: &Vault, bot_id: &str, sealed: &[u8]) -> Result<String, VaultError
 /// The token saved for `bot_id`, or none. An unreadable value is an error;
 /// its row still exists, so status reports it as saved.
 pub async fn get(db: &Database, vault: &Vault, bot_id: &str) -> AppResult<Option<String>> {
-    let sealed = sqlx::query_scalar::<_, Vec<u8>>(
-        "select token from bot_discord_tokens where bot_id = ?",
-    )
-    .bind(bot_id)
-    .fetch_optional(db.read())
-    .await?;
+    let sealed =
+        sqlx::query_scalar::<_, Vec<u8>>("select token from bot_discord_tokens where bot_id = ?")
+            .bind(bot_id)
+            .fetch_optional(db.read())
+            .await?;
     sealed
         .map(|sealed| open(vault, bot_id, &sealed).map_err(vault_error))
         .transpose()
@@ -72,12 +71,11 @@ pub async fn current_in(
     bot_id: &str,
     token: &str,
 ) -> AppResult<bool> {
-    let sealed = sqlx::query_scalar::<_, Vec<u8>>(
-        "select token from bot_discord_tokens where bot_id = ?",
-    )
-    .bind(bot_id)
-    .fetch_optional(tx)
-    .await?;
+    let sealed =
+        sqlx::query_scalar::<_, Vec<u8>>("select token from bot_discord_tokens where bot_id = ?")
+            .bind(bot_id)
+            .fetch_optional(tx)
+            .await?;
     Ok(sealed
         .and_then(|sealed| open(vault, bot_id, &sealed).ok())
         .is_some_and(|current| current == token))
@@ -130,10 +128,12 @@ pub async fn retain(db: &Database, keep: &HashSet<String>) -> AppResult<()> {
     }
     let mut ids: Vec<&str> = keep.iter().map(String::as_str).collect();
     ids.sort_unstable();
-    sqlx::query("delete from bot_discord_tokens where bot_id not in (select value from json_each(?))")
-        .bind(serde_json::to_string(&ids)?)
-        .execute(db.write())
-        .await?;
+    sqlx::query(
+        "delete from bot_discord_tokens where bot_id not in (select value from json_each(?))",
+    )
+    .bind(serde_json::to_string(&ids)?)
+    .execute(db.write())
+    .await?;
     Ok(())
 }
 

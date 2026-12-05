@@ -134,24 +134,18 @@ pub async fn linked(db: &Database, host_id: &str, project_id: &str) -> AppResult
     linked_on(db.read(), host_id, project_id).await
 }
 
-pub async fn linked_on<'e, E>(
-    executor: E,
-    host_id: &str,
-    project_id: &str,
-) -> AppResult<bool>
+pub async fn linked_on<'e, E>(executor: E, host_id: &str, project_id: &str) -> AppResult<bool>
 where
     E: Executor<'e, Database = Sqlite>,
 {
-    Ok(
-        sqlx::query_scalar::<_, i64>(
-            "select 1 from project_links where host_id = ? and project_id = ?",
-        )
-        .bind(host_id)
-        .bind(project_id)
-        .fetch_optional(executor)
-        .await?
-        .is_some(),
+    Ok(sqlx::query_scalar::<_, i64>(
+        "select 1 from project_links where host_id = ? and project_id = ?",
     )
+    .bind(host_id)
+    .bind(project_id)
+    .fetch_optional(executor)
+    .await?
+    .is_some())
 }
 
 /// The project on the other host a local project is linked to.
@@ -180,13 +174,12 @@ pub async fn link(
     remote_id: &str,
     remote_name: &str,
 ) -> AppResult<ProjectLink> {
-    let exists = sqlx::query_scalar::<_, i64>(
-        "select 1 from projects where id = ? and kind = 'workspace'",
-    )
-    .bind(project_id)
-    .fetch_optional(db.write())
-    .await?
-    .is_some();
+    let exists =
+        sqlx::query_scalar::<_, i64>("select 1 from projects where id = ? and kind = 'workspace'")
+            .bind(project_id)
+            .fetch_optional(db.write())
+            .await?
+            .is_some();
     if !exists {
         return Err(AppError::http(
             StatusCode::NOT_FOUND,

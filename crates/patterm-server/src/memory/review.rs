@@ -126,12 +126,13 @@ impl MemoryReview {
             .parse::<Timestamp>()
             .map(|at| iso(at - SignedDuration::from_millis(IMPORT_OVERLAP_MS)))
             .map_err(|_| AppError::refused("Invalid time value"))?;
-        let marks: HashMap<String, i64> =
-            sqlx::query_as::<_, (String, i64)>("select conversation_id, seq from memory_review_marks")
-                .fetch_all(db.read())
-                .await?
-                .into_iter()
-                .collect();
+        let marks: HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
+            "select conversation_id, seq from memory_review_marks",
+        )
+        .fetch_all(db.read())
+        .await?
+        .into_iter()
+        .collect();
         let history = self.history().ok_or_else(unavailable)?;
         let found = history
             .reader()
@@ -267,7 +268,9 @@ impl MemoryReview {
             .get(&caller.session_id)
             .cloned()
             .ok_or_else(|| {
-                AppError::refused("No activity page to checkpoint. Call memory_review_activity first.")
+                AppError::refused(
+                    "No activity page to checkpoint. Call memory_review_activity first.",
+                )
             })?;
         let mut tx = db.begin().await?;
         for (conversation_id, seq) in &page.marks {

@@ -4,7 +4,7 @@
 //! - `patterm-server migrate` backs up `app.db` and runs its pending migrations.
 //! - `patterm-server migrate:status` lists what has run and what is pending.
 //! - `patterm-server import SOURCE TARGET` imports a TypeScript data
-//!   directory (PLAN M8, IMPORT.md) and prints its report.
+//!   directory (see `docs/rust-rewrite/IMPORT.md`) and prints its report.
 //! - `patterm-server install-service --output-dir DIR` renders the systemd
 //!   user unit and environment file for a Rust server install.
 //! - `patterm-server verify-release ...` verifies a local release manifest,
@@ -99,8 +99,8 @@ const HISTORY_IMPORT_USAGE: &str =
     "usage: patterm-server import:history SOURCE TARGET [--bucket 0-19] [--reserve-gib N]";
 
 /// `import:history`: imports a TypeScript server's `history.db` into a new
-/// database in the compressed layout and verifies it, for the cutover (PLAN
-/// M8 step 4). The source is only read. Prints the import's report as JSON.
+/// database in the compressed layout and verifies it, for cutover. The
+/// source is only read. Prints the import's report as JSON.
 async fn import_history(args: Vec<String>) -> anyhow::Result<()> {
     let mut paths = Vec::new();
     let mut selection = patterm_history::Selection::All;
@@ -362,11 +362,7 @@ async fn start(serving: bool) -> anyhow::Result<(ServerConfig, RuntimeLock, App,
     let app = AppState::build(config.clone(), access, overrides)
         .await
         .context("opening app.db failed")?;
-    let ran = app
-        .db
-        .migrate()
-        .await
-        .context("migrating app.db failed")?;
+    let ran = app.db.migrate().await.context("migrating app.db failed")?;
     if ran > 0 {
         tracing::info!(migrations = ran, "migrated app.db");
     }
@@ -700,7 +696,7 @@ async fn migration_status() -> anyhow::Result<()> {
 }
 
 const IMPORT_USAGE: &str = "usage: patterm-server import SOURCE TARGET [--reserve-gib N] [--rehearsal] [--secrets-key FILE]\n\
-     \x20      patterm-server import SOURCE TARGET --cutover --ts-stopped [--swap]  (the live data directory, M8 runbook)";
+     \x20      patterm-server import SOURCE TARGET --cutover --ts-stopped [--swap]  (the live data directory; see IMPORT.md)";
 
 /// `import`: imports a stopped TypeScript data directory into TARGET, which
 /// must not exist for a fresh import. With `--swap`, the live directory is
@@ -711,7 +707,7 @@ async fn import(args: Vec<String>) -> anyhow::Result<()> {
         source: Default::default(),
         target: Default::default(),
         live: ServerConfig::data_dir_from_process()?,
-        // 8 GiB, PLAN M8's operating reserve.
+        // 8 GiB operating reserve for cutover imports.
         reserve_bytes: 8 << 30,
         rehearsal: false,
         cutover: false,

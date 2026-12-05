@@ -1,7 +1,7 @@
 //! Session-scoped agent secrets. The values stay in the vault and leave
 //! Patterm only for the uses the owner allowed: a child process's
 //! environment ([`runner`]), the egress proxy's outbound requests
-//! ([`proxy`]), or a field in the agent's browser (M7's browser service,
+//! ([`proxy`]), or a field in the agent's browser (the browser service,
 //! through [`browser_fill`]).
 //!
 //! This module dispatches [`SecretRequested`], [`SecretSettled`] and
@@ -710,11 +710,7 @@ impl Secrets {
         Ok(known_values_from(&self.vault, rows))
     }
 
-    fn open_values(
-        &self,
-        record_id: &str,
-        sealed: &[u8],
-    ) -> AppResult<BTreeMap<String, String>> {
+    fn open_values(&self, record_id: &str, sealed: &[u8]) -> AppResult<BTreeMap<String, String>> {
         open_values(&self.vault, record_id, sealed)
     }
 }
@@ -923,8 +919,8 @@ pub fn lifetime_message() -> String {
     format!("A secret lasts {} days", days.join(", "))
 }
 
-/// The browser service's seam (M7): what `browser_fill_secret` hands the
-/// browser service, which arrives later in M7 and registers the tool. The
+/// The browser service's seam: what `browser_fill_secret` hands the
+/// browser service when filling a secret into a page field. The
 /// browser checks the page's host with [`BrowserFill::allowed`] and reads
 /// the value with [`BrowserFill::value`] only as it types, since the page's
 /// own scripts can stall its checks past the secret's expiry.
@@ -1034,15 +1030,13 @@ async fn message_agent(app: &App, process_id: &str, text: String) {
 }
 
 async fn live_process(db: &Database, session_id: &str) -> AppResult<Option<String>> {
-    Ok(
-        sqlx::query_scalar::<_, Option<String>>(
-            "select process_id from sessions where id = ? and exited_at is null",
-        )
-        .bind(session_id)
-        .fetch_optional(db.read())
-        .await?
-        .flatten(),
+    Ok(sqlx::query_scalar::<_, Option<String>>(
+        "select process_id from sessions where id = ? and exited_at is null",
     )
+    .bind(session_id)
+    .fetch_optional(db.read())
+    .await?
+    .flatten())
 }
 
 async fn row(db: &Database, id: &str) -> AppResult<SecretRow> {

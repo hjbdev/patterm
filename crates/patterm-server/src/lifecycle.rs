@@ -22,7 +22,7 @@ impl Lifecycle {
 
     /// Stops the server with exit code 75, which systemd's
     /// `Restart=on-failure` starts again; agents and terminals keep running.
-    /// Saving a new Remote access setting asks for this (M7).
+    /// Saving a new Remote access setting triggers this restart.
     pub fn request_restart(&self) {
         self.restart.notify_one();
     }

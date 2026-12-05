@@ -6,7 +6,7 @@
 //! Antigravity and OpenCode helpers read it from a 0600 file in the
 //! session's private directory; Codex's driver writes its own copy and names
 //! it in app-server's environment. The user's own MCP servers join each
-//! configuration with the MCP hub (M7).
+//! configuration through the MCP hub.
 
 use std::io::Write as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};

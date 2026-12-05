@@ -50,10 +50,7 @@ async fn rename(
     ))
 }
 
-async fn destroy(
-    State(app): State<App>,
-    Path(project_id): Path<String>,
-) -> AppResult<StatusCode> {
+async fn destroy(State(app): State<App>, Path(project_id): Path<String>) -> AppResult<StatusCode> {
     // Once admitted, the removal owns the fence and its cleanup even if this
     // request's client disconnects. It must not be dropped with the handler.
     let (sender, receiver) = tokio::sync::oneshot::channel();

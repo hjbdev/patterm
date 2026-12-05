@@ -72,9 +72,10 @@ pub async fn new_session(
 
     // Decided before the launch, so the new agent can't affect the check.
     let replace = replaceable(&app.db, process_id, &source).await?;
-    let worktree_id = super::restart::live_worktree(&app.db, source.worktree_id.as_deref(), project_id)
-        .await?
-        .and(source.worktree_id);
+    let worktree_id =
+        super::restart::live_worktree(&app.db, source.worktree_id.as_deref(), project_id)
+            .await?
+            .and(source.worktree_id);
     let cwd = source.cwd.filter(|cwd| Path::new(cwd).is_dir());
     let launched = start::start(
         app,

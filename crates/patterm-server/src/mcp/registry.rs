@@ -386,9 +386,8 @@ impl ToolBuilder<'_> {
         let precheck = self.precheck;
         let handler = Arc::new(handler);
         let input_schema = schema::input_schema::<A>();
-        let validator = Arc::new(
-            schema::compile(&input_schema).expect("registered MCP tool schema is valid"),
-        );
+        let validator =
+            Arc::new(schema::compile(&input_schema).expect("registered MCP tool schema is valid"));
         let tool = Tool {
             name,
             namespace: self.namespace,

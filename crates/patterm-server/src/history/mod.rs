@@ -193,8 +193,7 @@ impl HistoryService {
         self.running
             .set(running.clone())
             .map_err(|_| AppError::msg("conversation history already started"))?;
-        app.memory_review
-            .set_history(Some(running.history.clone()));
+        app.memory_review.set_history(Some(running.history.clone()));
         Ok(running)
     }
 }

@@ -325,11 +325,7 @@ async fn subscribe(caller: Caller, request: AgentSubscribe) -> AppResult<AgentSu
 
 impl Agents {
     /// The conversation with Patterm's held prompts in its queue.
-    pub async fn conversation(
-        &self,
-        app: &App,
-        process_id: &str,
-    ) -> AppResult<AgentConversation> {
+    pub async fn conversation(&self, app: &App, process_id: &str) -> AppResult<AgentConversation> {
         let subscribed = self.conversation_snapshot(app, process_id).await?;
         // A hibernated agent's saved snapshot would repeat old windows; its
         // future live snapshots record them.

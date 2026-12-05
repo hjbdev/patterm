@@ -28,8 +28,8 @@
 //! and `cache_compaction_notice`), so a deadline outlives a server restart.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -361,12 +361,7 @@ impl IdleCompaction {
 
     /// Sets the agent's deadline from its idle time, `after` past it or its
     /// harness's first deadline.
-    async fn schedule(
-        &self,
-        app: &App,
-        process_id: &str,
-        after: Option<i64>,
-    ) -> AppResult<()> {
+    async fn schedule(&self, app: &App, process_id: &str, after: Option<i64>) -> AppResult<()> {
         self.cancel(process_id);
         let Some(row) = read_row(&app.db, process_id).await? else {
             return Ok(());
@@ -469,7 +464,11 @@ impl IdleCompaction {
             self.attempts.fetch_add(1, Ordering::Relaxed) + 1
         );
         set_notice(&app.db, process_id, Some(&attempt)).await?;
-        let Err(error) = app.agents.turn_command(app, process_id, Command::Compact).await else {
+        let Err(error) = app
+            .agents
+            .turn_command(app, process_id, Command::Compact)
+            .await
+        else {
             return Ok(());
         };
         // Only this attempt's notice, and only if the attempt never started.

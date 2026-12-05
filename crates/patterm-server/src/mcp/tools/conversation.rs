@@ -68,7 +68,10 @@ fn sixteen_thousand() -> i64 {
 }
 
 async fn conversation_output(call: Call, args: ConversationOutput) -> AppResult<Value> {
-    let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+    let process_id = call
+        .caller
+        .process_for(&call.app.db, &args.process_id)
+        .await?;
     // History may not be open yet; a live agent does not need it, and a
     // non-live one reads as empty history, as before.
     let history = call

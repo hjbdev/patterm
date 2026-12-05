@@ -60,9 +60,7 @@ async fn stored(
     figures::stored(&app.db, &sha256)
         .await?
         .map(Json)
-        .ok_or_else(|| {
-            AppError::http(StatusCode::NOT_FOUND, "This page is not saved on this host")
-        })
+        .ok_or_else(|| AppError::http(StatusCode::NOT_FOUND, "This page is not saved on this host"))
 }
 
 async fn template_page(
@@ -95,12 +93,10 @@ const CHUNK: usize = 256 * 1024;
 /// frame. The frame itself never asks: its opaque origin carries no
 /// sign-in. A client that stops reading, or leaves, ends the copy.
 async fn video(State(app): State<App>, Path(sha256): Path<String>) -> AppResult<Response> {
-    let (file, mime, size) = app
-        .figures
-        .videos
-        .locate(&sha256)
-        .await
-        .ok_or_else(|| AppError::http(StatusCode::NOT_FOUND, "This video is no longer stored"))?;
+    let (file, mime, size) =
+        app.figures.videos.locate(&sha256).await.ok_or_else(|| {
+            AppError::http(StatusCode::NOT_FOUND, "This video is no longer stored")
+        })?;
     // A read error ends the copy, and the stream stays ended however often
     // the server polls it after that.
     let chunks = futures_util::stream::unfold(Some(file), async |file| {

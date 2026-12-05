@@ -168,12 +168,11 @@ pub async fn list(db: &Database, session_id: &str) -> AppResult<Vec<SessionWorkt
 }
 
 /// The worktree diffs read when an agent names none.
-pub async fn default_worktree_id(
-    db: &Database,
-    session_id: Option<&str>,
-) -> AppResult<String> {
+pub async fn default_worktree_id(db: &Database, session_id: Option<&str>) -> AppResult<String> {
     let Some(session_id) = session_id else {
-        return Err(AppError::refused("worktree_id is required for owner requests"));
+        return Err(AppError::refused(
+            "worktree_id is required for owner requests",
+        ));
     };
     list(db, session_id)
         .await?
@@ -202,7 +201,9 @@ async fn scoped_in(
             .fetch_optional(&mut *tx)
             .await?;
     if worktree.is_none() {
-        return Err(AppError::refused("worktrees record not found in this project"));
+        return Err(AppError::refused(
+            "worktrees record not found in this project",
+        ));
     }
     let session: Option<Option<String>> =
         sqlx::query_scalar("select worktree_id from sessions where id = ? and project_id = ?")
@@ -211,7 +212,9 @@ async fn scoped_in(
             .fetch_optional(&mut *tx)
             .await?;
     match session {
-        None => Err(AppError::refused("sessions record not found in this project")),
+        None => Err(AppError::refused(
+            "sessions record not found in this project",
+        )),
         Some(own) => Ok(own.as_deref() == Some(worktree_id)),
     }
 }

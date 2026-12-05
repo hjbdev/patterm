@@ -1,8 +1,7 @@
 //! The server's own settings, read once from `PATTERM_*` variables at startup.
 //!
-//! Laravel's configuration is not read from the process: [`crate::configure`]
-//! gives it a fixed environment, so a stray `.env` or `APP_DEBUG` in the
-//! service's environment changes nothing.
+//! Stray `.env` files or unrelated process variables such as `APP_DEBUG` are
+//! ignored: [`crate::AppState::build`] reads only the resolved `Config`.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};

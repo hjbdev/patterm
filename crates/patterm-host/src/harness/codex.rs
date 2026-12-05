@@ -628,9 +628,7 @@ impl Live for Codex {
                         Err(error) => refused(error),
                     }
                 }
-                Command::UpdateQueued { .. } => {
-                    Err("Codex has no prompt queue".into())
-                }
+                Command::UpdateQueued { .. } => Err("Codex has no prompt queue".into()),
             }
         })
     }

@@ -494,7 +494,9 @@ async fn scoped(
         .await
         .map_err(|problem| problem.for_tool(tool))?;
     if !scope.workspace && routine.project_id.as_deref() != Some(scope.project_id.as_str()) {
-        return Err(AppError::refused("routine is outside the current caller scope"));
+        return Err(AppError::refused(
+            "routine is outside the current caller scope",
+        ));
     }
     Ok(routine)
 }
@@ -715,7 +717,9 @@ async fn run(call: Call, args: RunId) -> AppResult<RoutineRunRecord> {
         .map_err(|problem| problem.for_tool(TOOL))?;
     scoped(&call.app.db, TOOL, &scope, routines, &run.routine_id).await?;
     if !run_visible(&scope, &run) {
-        return Err(AppError::refused("routine run is outside the current caller scope"));
+        return Err(AppError::refused(
+            "routine run is outside the current caller scope",
+        ));
     }
     Ok(run)
 }

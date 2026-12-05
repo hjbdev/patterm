@@ -50,7 +50,10 @@ impl FakeHttpGuard {
 impl Drop for FakeHttpGuard {
     fn drop(&mut self) {
         let mut slot = crate::util::lock(&self.slot);
-        if slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, &self.state)) {
+        if slot
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &self.state))
+        {
             *slot = None;
         }
     }

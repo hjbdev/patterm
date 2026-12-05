@@ -80,7 +80,12 @@ async fn host_read(call: Call, args: HostRead) -> AppResult<Value> {
 /// Sends a call whose `process_id` names an agent on a paired host to that
 /// host, as the TypeScript registry's router did. `None` leaves the call
 /// local. Agents on other hosts are read and messaged, never controlled.
-pub async fn route(app: &App, name: &str, args: &Value, caller: &Caller) -> Option<AppResult<Value>> {
+pub async fn route(
+    app: &App,
+    name: &str,
+    args: &Value,
+    caller: &Caller,
+) -> Option<AppResult<Value>> {
     if let Some(host) = args
         .get("host")
         .filter(|_| cross_host::REMOTE_ROUTINE_TOOLS.contains(&name))

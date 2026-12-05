@@ -90,7 +90,10 @@ pub fn register(registry: &mut Registry) {
         .destructive()
         .handle(async |call: Call, args: TimerId| {
             let timers = owned(&call, &args.timer_id).await?;
-            timers.cancel(&call.app, &args.timer_id).await.map(|()| "ok")
+            timers
+                .cancel(&call.app, &args.timer_id)
+                .await
+                .map(|()| "ok")
         });
     registry
         .tool("timer_pause", "cli.timer", "Pause a timer.")
@@ -102,7 +105,10 @@ pub fn register(registry: &mut Registry) {
         .tool("timer_resume", "cli.timer", "Resume a timer.")
         .handle(async |call: Call, args: TimerId| {
             let timers = owned(&call, &args.timer_id).await?;
-            timers.resume(&call.app, &args.timer_id).await.map(|()| "ok")
+            timers
+                .resume(&call.app, &args.timer_id)
+                .await
+                .map(|()| "ok")
         });
     registry
         .tool("timer_list", "cli.timer", "List timers.")
@@ -248,12 +254,8 @@ async fn watched(call: &Call, watched: &[String], report: bool) -> AppResult<Vec
                 "Only agents in a linked project can watch agents on other hosts.",
             ));
         }
-        crate::cross_host::remote_project(
-            &call.app.db,
-            &remote.host_id,
-            &call.caller.project_id,
-        )
-        .await?;
+        crate::cross_host::remote_project(&call.app.db, &remote.host_id, &call.caller.project_id)
+            .await?;
         scoped.push(format!("{}:{}", remote.host_id, remote.process_id));
     }
     Ok(scoped)
@@ -336,7 +338,9 @@ async fn owned<'a>(call: &'a Call, timer_id: &str) -> AppResult<&'a Timers> {
     if let Some(timer) = timers.find(timer_id)
         && !visible(call, &timer).await?
     {
-        return Err(AppError::refused("timer is outside the current caller scope"));
+        return Err(AppError::refused(
+            "timer is outside the current caller scope",
+        ));
     }
     Ok(timers)
 }
@@ -362,14 +366,20 @@ async fn list(call: Call, _args: List) -> AppResult<Vec<Listed>> {
 }
 
 async fn wait_for_pattern(call: Call, args: WaitForPattern) -> AppResult<Value> {
-    let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+    let process_id = call
+        .caller
+        .process_for(&call.app.db, &args.process_id)
+        .await?;
     let Some(owner) = call.caller.process_id.clone() else {
         return Err(AppError::refused(
             "wait_for_pattern sends its result to the calling agent, so only agents can call it.",
         ));
     };
     let timers = &call.app.timers;
-    match timers.output_state(&call.app, &process_id, &args.pattern).await? {
+    match timers
+        .output_state(&call.app, &process_id, &args.pattern)
+        .await?
+    {
         OutputState::Matched { process_id, line } => {
             return Ok(json!({ "status": "matched", "process_id": process_id, "line": line }));
         }
@@ -386,7 +396,10 @@ async fn wait_for_pattern(call: Call, args: WaitForPattern) -> AppResult<Value> 
             }));
         }
         OutputState::Missing => {
-            return Err(AppError::refused(format!("unknown process: {}", args.process_id)));
+            return Err(AppError::refused(format!(
+                "unknown process: {}",
+                args.process_id
+            )));
         }
         OutputState::Waiting { .. } => {}
     }

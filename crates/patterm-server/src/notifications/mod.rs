@@ -5,8 +5,8 @@
 //! Repeats of one episode fold into one record (`dedupe_key`), an agent's
 //! own requests are rate-limited, and a child agent's requests go to its
 //! parent as a message instead of to the user. Each change reaches clients
-//! as a `notifications-changed` event. Delivery beyond the app (desktop,
-//! Web Push) and presence arrive in M5; triage lives in `triage`.
+//! as a `notifications-changed` event; delivery also fans out to Web Push
+//! and desktop clients, and triage lives in `triage`.
 
 pub mod activity;
 pub mod close_requests;
@@ -222,11 +222,7 @@ pub async fn raise(app: &App, input: Raise<'_>) -> AppResult<Raised> {
 
 /// [`raise`] with a guard evaluated in its writer transaction. A retry,
 /// project or setting check here cannot race the insert it admits.
-pub(crate) async fn raise_admitted<F>(
-    app: &App,
-    input: Raise<'_>,
-    admit: F,
-) -> AppResult<Raised>
+pub(crate) async fn raise_admitted<F>(app: &App, input: Raise<'_>, admit: F) -> AppResult<Raised>
 where
     F: for<'c> FnOnce(&'c mut SqliteConnection) -> BoxFuture<'c, AppResult<bool>> + Send,
 {
@@ -410,7 +406,16 @@ where
             None
         };
         if let Some(existing) = existing {
-            touch(&mut tx, &existing.id, &title, &text, &at, held, muted_subagent).await?;
+            touch(
+                &mut tx,
+                &existing.id,
+                &title,
+                &text,
+                &at,
+                held,
+                muted_subagent,
+            )
+            .await?;
             // Repeats in one episode stay silent.
             let changed = existing.title != title || existing.body != text;
             Outcome::Updated {
@@ -485,7 +490,9 @@ where
                 TimelineEvent {
                     event_type: "notification.raised",
                     project_id: project_id.as_deref(),
-                    session_id: process.as_ref().and_then(|process| process.session_id.as_deref()),
+                    session_id: process
+                        .as_ref()
+                        .and_then(|process| process.session_id.as_deref()),
                     process_id: process.as_ref().map(|process| process.id.as_str()),
                     actor: &if input.source == NotificationSource::Mcp {
                         agent()
@@ -870,7 +877,10 @@ pub async fn list(db: &Database, query: &NotificationListQuery) -> AppResult<Not
         .bind(offset)
         .fetch_all(db.read())
         .await?;
-    let count_sql = format!("select count(*) from notifications {}", where_clause(&filter));
+    let count_sql = format!(
+        "select count(*) from notifications {}",
+        where_clause(&filter)
+    );
     let mut total = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(count_sql));
     for param in &params {
         total = total.bind(param.as_str());

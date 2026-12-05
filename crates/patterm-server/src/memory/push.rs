@@ -58,11 +58,7 @@ impl MemoryPush {
         Fut: Future<Output = Result<(), E>>,
         E: Display,
     {
-        let chain = Arc::clone(
-            lock(&self.chains)
-                .entry(process_id.to_owned())
-                .or_default(),
-        );
+        let chain = Arc::clone(lock(&self.chains).entry(process_id.to_owned()).or_default());
         let turn = chain.lock().await;
         if let Err(error) = self.update(db, process_id, send).await {
             // A failed update may have changed the agent's context partly,
@@ -84,19 +80,29 @@ impl MemoryPush {
         lock(&self.delivered).remove(process_id);
     }
 
-    async fn update<F, Fut, E>(&self, db: &Database, process_id: &str, send: F) -> Result<(), String>
+    async fn update<F, Fut, E>(
+        &self,
+        db: &Database,
+        process_id: &str,
+        send: F,
+    ) -> Result<(), String>
     where
         F: FnOnce(MemoryUpdate) -> Fut,
         Fut: Future<Output = Result<(), E>>,
         E: Display,
     {
-        let Some(caller) = push_caller(db, process_id).await.map_err(|e| e.to_string())? else {
+        let Some(caller) = push_caller(db, process_id)
+            .await
+            .map_err(|e| e.to_string())?
+        else {
             return Ok(());
         };
         let last = lock(&self.delivered).get(process_id).copied();
         // A switch change, either way, sends the whole new state.
         let since = last.filter(|last| last.enabled).map(|last| last.revision);
-        let current = pushed(db, &caller, since).await.map_err(|e| e.to_string())?;
+        let current = pushed(db, &caller, since)
+            .await
+            .map_err(|e| e.to_string())?;
         let changes = if last.is_some_and(|last| !last.enabled) && !current.enabled {
             None
         } else {
@@ -105,7 +111,12 @@ impl MemoryPush {
         let full = changes.is_some() && current.full;
         let snapshot = match &changes {
             Some(changes) if full => changes.clone(),
-            _ => pushed(db, &caller, None).await.map_err(|e| e.to_string())?.text,
+            _ => {
+                pushed(db, &caller, None)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .text
+            }
         };
         send(MemoryUpdate {
             changes,

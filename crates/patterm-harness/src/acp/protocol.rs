@@ -142,7 +142,7 @@ pub enum AcpUpdate {
 }
 
 /// An agent's `elicitation/create` form request. The schema stays JSON:
-/// shaping answers to it is shared M4 code.
+/// shaping answers to it lives in `patterm-server`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Elicitation {

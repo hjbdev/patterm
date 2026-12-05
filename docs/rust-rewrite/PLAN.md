@@ -32,8 +32,8 @@ survives only in `resources/js` (the Vue client) until Rune replaces it.
 | Sign-ins | The imported scrypt password survives; each signed-in browser signs in once more. |
 | Paired hosts | Cut over together: server host and desktop host. The `windows` host is not in use; it is unpaired at cutover. |
 | desktop host | Runs the desktop app today, with the runtime embedded in Electron. After cutover it runs the Rust server as a systemd unit plus the shell, keeping its existing Electron data directory (`~/.config/<app name>`) as the server's data directory so native resume survives. |
-| Server framework | Laravel Rust (`laravel-rust`, pinned exactly while in beta), after M0.8 passed. Patterm runs its own WebSocket through Axum's `WebSocketUpgrade` inside a Laravel route; Reverb and broadcasting are not used. Decided by Harry, 3 Dec 2026. |
-| Database driver | SQLx everywhere: Laravel's database layer for app data, plain SQLx in the history crate (Laravel's layer needs its task context). No rusqlite. Measured cost: ~7 µs more per statement, roughly 40 s over a full cutover import (Harry, 3 Dec 2026). |
+| Server framework | Plain Axum (`axum`) + `Arc<AppState>` (`App`). Initially adopted `laravel-rust` (`laravel-rust`, 3 Dec 2026) with custom Axum WebSocket; later stripped in favor of plain `axum` and `sqlx`. |
+| Database driver | SQLx everywhere: `database::Database` writer/reader pools for app data in `patterm-server`, plain SQLx in `patterm-history`. No rusqlite. Measured cost: ~7 µs more per statement, roughly 40 s over a full cutover import (Harry, 3 Dec 2026). |
 | History storage and search | Compressed SQLite (Harry, 3 Dec 2026, after M0.9): message payloads compressed with zstd and a trained dictionary, and a full-detail external-content FTS5 index over the same six columns, reading the compressed rows through a decompress function. Search results and snippets match today's, so raw tool output stays indexed. Projected 6.4–6.9 GB for today's 16.8 GB. Tantivy is not used; it stays the option if search speed or a deliberate ranking redesign ever matters. |
 | Turso | Not now. Single-process, no custom SQL functions, no SQLx driver beyond a third-party alpha, pre-1.0. Revisit at its 1.0 (Harry, 3 Dec 2026). |
 | Desktop shell engine | tao + wry on the system WebKitGTK; CEF not used (Harry, 3 Dec 2026, after M0.6). |
@@ -60,7 +60,7 @@ survives only in `resources/js` (the Vue client) until Rune replaces it.
   decodes it.
 - **Sign-ins.** The same scrypt password hash, length and NFKC rules, and
   `server-access.json`, so the imported password keeps working. The browser
-  cookie changes: it is now Laravel's session ID rather than the TypeScript
+  cookie changes: it is now a SQLx-backed `owner_sessions` ID rather than the TypeScript
   HMAC token. Each signed-in browser therefore signs in once more after
   cutover; this replaces the earlier "HMAC cookie format" decision.
 - **Web Push subscriptions.** Same VAPID keys (`push-vapid.json`), or every
@@ -130,8 +130,8 @@ This keeps the AGENTS.md flow: handlers (HTTP, WebSocket, MCP) validate input
 and call actions in `patterm-core`; services and repositories sit below;
 events drive listeners.
 
-Stack: tokio, Laravel Rust on axum (own WebSocket on `WebSocketUpgrade`),
-SQLx everywhere (Laravel's layer for app data, plain SQLx in the history crate), serde, schemars, specta or ts-rs,
+Stack: tokio, plain `axum` (HTTP, middleware, `WebSocketUpgrade`),
+SQLx everywhere (`database::Database` writer/reader pools in `patterm-server`, plain SQLx in `patterm-history`), serde, schemars, `ts-rs`,
 rmcp 3.12.1, `psychoscript` 0.2.0, llama.cpp, a CDP client, `web-push`,
 `minisign-verify`, `chrono-tz`; tao + wry for the shell.
 
@@ -160,7 +160,7 @@ milestones below.
 5. Importer: per-table disposition in `spikes/m0-5-importer/DISPOSITION.md` (M8).
 6. Shell engine: tao + wry on WebKitGTK (M1).
 7. Codex, proxy and keyring: identity file, no proxy TTL, vault key file (M4, M7).
-8. Laravel Rust: adopted, routing around parts of it (M1).
+8. Laravel Rust: initially adopted (M1), later superseded by plain `axum` + `sqlx`.
 9. History storage and search: compressed SQLite (M6, M8).
 
 The framework is confined to the server app; the terminal, host, shim, harness
@@ -186,37 +186,33 @@ Pusher protocol are not used.
   (server picker instead) and `showItemInFolder` (copy path).
 - The Vue client boots against it.
 
-Build notes (M0.6, M0.8):
-- Laravel Rust listens on one address, so take `into_router()` and run one
-  `axum::serve` per listener (loopback plus the chosen address) with a shared
-  shutdown signal. A custom `axum::serve::Listener` checks the loopback uid off
-  the accept path; Host/Origin is a global layer.
-- Disable `TrustHosts`, `TrimStrings` and `ConvertEmptyStringsToNull` in
-  `configure()`. Don't use Laravel queues or its scheduler (they need a
-  separate worker and cron); long-lived services start from an explicit
-  ordered list and exit 75 to restart.
-- Socket tasks are handed database handles explicitly (`laravel::db` panics
-  inside `on_upgrade`, issue #462). Laravel's read/write split shares one
-  `max_connections`, so use named connections: one writer and read-only
-  readers per database. Transactions are always `BEGIN DEFERRED` (#466),
-  harmless with one writer. The runtime lock is a plain
-  `sqlx::SqliteConnection` holding `BEGIN EXCLUSIVE`.
-- Keep the imported scrypt password verification in `ServerAccess`, but use
-  Laravel's `database` session driver for sign-in, storing `owner_sessions` in
-  private `app.db`. This drops the duplicated HMAC cookie runtime, signs every
+Build notes (M0.6, M0.8, revised for plain Axum + SQLx):
+- `AppState::build()` constructs `App` (`Arc<AppState>`) explicitly without
+  process-global task contexts; `app.into_router()` merges area `ApiRouter`s
+  behind `http::guard` (Host/Origin/fetch-metadata/Tailscale checks) and
+  `main.rs` runs one `axum::serve` per listener (loopback plus the chosen
+  address) with a shared shutdown signal and a custom `CheckedListener` that
+  checks loopback uid off the accept path.
+- Long-lived services start from an explicit ordered list and exit 75 to restart.
+- `database::Database` separates a single-writer pool (`max_connections = 1`)
+  from a read-only reader pool (`query_only = ON`). The runtime lock is a
+  plain `sqlx::SqliteConnection` holding `BEGIN EXCLUSIVE`.
+- Keep the imported scrypt password verification in `ServerAccess`, and
+  store browser sign-in sessions directly in `owner_sessions` in `app.db` via
+  `http::session`. This drops the duplicated HMAC cookie runtime, signs every
   browser in once more at cutover, and gives password changes session
   revocation: each session carries the password generation it signed in
   under, so even a password written by the installer while the server is
-  stopped signs old browsers out, and the driver's `UPDATE`-only write means
-  an in-flight request cannot revive a deleted session. Sessions also carry
-  their issue time, keeping the old absolute one-year limit, and only login,
-  logout and password changes reissue the cookie, so a slow ordinary response
-  cannot overwrite a newer one. A WebSocket is admitted only while the
-  generation that authorised the upgrade is current; one that loses the race
-  closes with 4001. Refused sign-ins are checked before Laravel starts a
-  session, so they persist nothing. The peer link stays a separate,
-  non-browser authentication. WebSocket writers sit on a bounded `mpsc`; a
-  full queue disconnects the client.
+  stopped signs old browsers out, and session updates never revive a
+  deleted row. Sessions also carry their issue time, keeping the old
+  absolute one-year limit, and only login, logout and password changes
+  reissue the cookie, so a slow ordinary response cannot overwrite a newer
+  one. A WebSocket is admitted only while the generation that authorised the
+  upgrade is current; one that loses the race closes with 4001. Refused
+  sign-ins are checked before creating a session row, so they persist
+  nothing. The peer link stays a separate, non-browser authentication.
+  WebSocket writers sit on a bounded `mpsc`; a full queue disconnects the
+  client.
 - Shell: a persistent `WebContext` directory (wry keeps cookies in memory by
   default), a theme-matched window background (white flash otherwise), a
   permission handler scoped to the server origin (media, notifications,
@@ -610,7 +606,7 @@ rebuilt, or dropped if empty. `COVERAGE.md` maps each table to its milestone.
 
 | Path | Why it matters |
 |---|---|
-| `server-access.json` | Password and Remote access. The retained `secret` keeps an old file readable, but browser sessions are Laravel rows now, so each browser signs in once more after cutover. |
+| `server-access.json` | Password and Remote access. The retained `secret` keeps an old file readable, but browser sessions live in `owner_sessions` in `app.db` now, so each browser signs in once more after cutover. |
 | `push-vapid.json` | Phone push subscriptions keep working |
 | `secrets.key` | Vault key; ciphertext AAD is the record ID, so IDs must not change. If absent, the importer generates a fresh 0600 key to seal migrated credentials. |
 | `discord-tokens.json` | **Imported into the vault; the plaintext file is not copied.** |

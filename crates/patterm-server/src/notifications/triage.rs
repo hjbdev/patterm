@@ -9,8 +9,7 @@
 //! app instead of toasting and pushing. The setting is off by default.
 //!
 //! The digest keeps only what the model reads. A bot's reply and whether a
-//! turn was silent are shaping for its own notice (M7), on top of the same
-//! rows.
+//! turn was silent shape its own notice, on top of the same rows.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, MutexGuard};

@@ -73,7 +73,11 @@ impl Routines {
                 "This routine is already starting a run".to_owned(),
             ));
         };
-        let admitted = match app.routines.admit(app, routine_id, Trigger::Now { within }).await? {
+        let admitted = match app
+            .routines
+            .admit(app, routine_id, Trigger::Now { within })
+            .await?
+        {
             Admission::Gone | Admission::NotDue => {
                 return Err(Problem::Missing(format!("unknown routine: {routine_id}")));
             }
@@ -89,7 +93,7 @@ impl Routines {
     }
 
     /// Completes the run whose agent is `process_id`. `None` for any other
-    /// agent, so `report_to_parent` goes on to its parent as usual. M4's
+    /// agent, so `report_to_parent` goes on to its parent as usual;
     /// `report_to_parent` calls this first.
     pub async fn report(
         &self,
@@ -304,7 +308,8 @@ impl Routines {
                 Ok(Admission::Admitted(admitted)) if admitted.running => {
                     let run_app = app.clone();
                     tokio::spawn(async move {
-                        if let Err(error) = run_app.routines.start_admitted(&run_app, *admitted).await
+                        if let Err(error) =
+                            run_app.routines.start_admitted(&run_app, *admitted).await
                         {
                             tracing::warn!(%error, "starting a routine's run failed");
                         }
@@ -338,7 +343,12 @@ impl Routines {
     /// check and the run: the routine moves on to its next time, and the run
     /// is recorded as skipped while the last one still runs, or as running.
     /// The caller holds the routine's place in `firing`.
-    async fn admit(&self, app: &App, routine_id: &str, trigger: Trigger<'_>) -> AppResult<Admission> {
+    async fn admit(
+        &self,
+        app: &App,
+        routine_id: &str,
+        trigger: Trigger<'_>,
+    ) -> AppResult<Admission> {
         let mut tx = app.db.begin().await?;
         let Some(row) = sqlx::query_as::<_, RoutineRow>(routine_select!("where routines.id = ?"))
             .bind(routine_id)
@@ -666,7 +676,6 @@ impl Routines {
         }
         Ok(())
     }
-
 }
 
 /// Why a run is being admitted.
@@ -697,12 +706,13 @@ struct Admitted {
 
 /// Ends a run whose agent has stopped; false if it had already ended.
 pub(super) async fn finish_stopped(db: &Database, run_id: &str) -> AppResult<bool> {
-    let finished = sqlx::query("update routine_runs set finished_at = ? where id = ? and finished_at is null")
-        .bind(crate::time::now_iso())
-        .bind(run_id)
-        .execute(db.write())
-        .await?
-        .rows_affected();
+    let finished =
+        sqlx::query("update routine_runs set finished_at = ? where id = ? and finished_at is null")
+            .bind(crate::time::now_iso())
+            .bind(run_id)
+            .execute(db.write())
+            .await?
+            .rows_affected();
     Ok(finished == 1)
 }
 
@@ -788,4 +798,3 @@ async fn stop_idle(app: &App, run_id: &str, process_id: &str) -> AppResult<()> {
     }
     Ok(())
 }
-

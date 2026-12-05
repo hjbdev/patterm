@@ -249,7 +249,11 @@ pub fn init_logging() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if json {
         tracing_subscriber::registry()
             .with(filter)
-            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr).json())
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(std::io::stderr)
+                    .json(),
+            )
             .try_init()?;
     } else {
         tracing_subscriber::registry()

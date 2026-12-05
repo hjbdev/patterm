@@ -184,10 +184,9 @@ async fn get(call: Call, args: GetArgs) -> AppResult<Value> {
         })
         .await
         .map_err(|error| AppError::msg(error.to_string()))?;
-    let conversation = page
-        .conversation
-        .as_ref()
-        .ok_or_else(|| AppError::refused(format!("unknown conversation: {}", args.conversation_id)))?;
+    let conversation = page.conversation.as_ref().ok_or_else(|| {
+        AppError::refused(format!("unknown conversation: {}", args.conversation_id))
+    })?;
     let caller = &call.caller;
     // A project agent reads only conversations linked to its project; the
     // assistant and workspace routines read across projects, and a bot the
@@ -195,11 +194,15 @@ async fn get(call: Call, args: GetArgs) -> AppResult<Value> {
     let allowed = caller.has_workspace_scope()
         || match conversation.project_id.as_deref() {
             Some(project_id) if project_id == caller.project_id => true,
-            Some(project_id) => caller.is_bot() && caller.purview_allows(&call.app.db, project_id).await?,
+            Some(project_id) => {
+                caller.is_bot() && caller.purview_allows(&call.app.db, project_id).await?
+            }
             None => false,
         };
     if !allowed {
-        return Err(AppError::refused("conversation is outside the caller project scope"));
+        return Err(AppError::refused(
+            "conversation is outside the caller project scope",
+        ));
     }
     Ok(serde_json::to_value(page)?)
 }

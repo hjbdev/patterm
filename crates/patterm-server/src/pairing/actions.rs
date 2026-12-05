@@ -304,12 +304,7 @@ pub async fn unpair(app: &App, host_id: &str) -> AppResult<HostOverview> {
 /// generation is current: a late `peer.unpaired` from a retired link must
 /// not revoke the pairing that replaced it. Without it the owner unpaired
 /// here, and the open link is told `peer.unpaired` before it closes.
-async fn forget(
-    app: &App,
-    host_id: &str,
-    reason: &str,
-    generation: Option<u64>,
-) -> AppResult<()> {
+async fn forget(app: &App, host_id: &str, reason: &str, generation: Option<u64>) -> AppResult<()> {
     let name = hosts::peer(&app.db, host_id)
         .await?
         .map_or_else(|| "That host".to_owned(), |peer| peer.name);
@@ -478,7 +473,10 @@ async fn committing<'a>(
         .commit(&caller.host_id, caller.generation)
         .await
         .ok_or_else(|| {
-            AppError::http(StatusCode::SERVICE_UNAVAILABLE, "The link closed; try again.")
+            AppError::http(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "The link closed; try again.",
+            )
         })
 }
 
@@ -486,10 +484,7 @@ async fn require_peer(db: &crate::database::Database, host_id: &str) -> AppResul
     hosts::peer(db, host_id).await?.ok_or_else(not_paired)
 }
 
-async fn remote_projects(
-    peers: &Peers,
-    peer: &hosts::Peer,
-) -> AppResult<Vec<LinkableProject>> {
+async fn remote_projects(peers: &Peers, peer: &hosts::Peer) -> AppResult<Vec<LinkableProject>> {
     let listed = peers
         .request(&peer.host_id, "projects.list", None, MANAGE_TIMEOUT)
         .await
@@ -547,11 +542,7 @@ fn only_fields(value: &Value, fields: &[&str]) -> AppResult<()> {
 }
 
 /// `projects.link`: the peer links one of this host's projects to its own.
-pub async fn serve_link(
-    app: &App,
-    caller: &PeerCaller,
-    params: Value,
-) -> AppResult<Value> {
+pub async fn serve_link(app: &App, caller: &PeerCaller, params: Value) -> AppResult<Value> {
     only_fields(
         &params,
         &["project_id", "remote_project_id", "remote_project_name"],
@@ -561,26 +552,28 @@ pub async fn serve_link(
     let remote_name = peer_id(&params, "remote_project_name")?;
     let link = {
         let _fence = committing(&app.peers, caller).await?;
-        projects::link(&app.db, &caller.host_id, &project_id, &remote_id, &remote_name).await?
+        projects::link(
+            &app.db,
+            &caller.host_id,
+            &project_id,
+            &remote_id,
+            &remote_name,
+        )
+        .await?
     };
     workbench_changed(app).await;
     Ok(json!({ "project_name": link.project_name }))
 }
 
 /// `projects.unlink`.
-pub async fn serve_unlink(
-    app: &App,
-    caller: &PeerCaller,
-    params: Value,
-) -> AppResult<Value> {
+pub async fn serve_unlink(app: &App, caller: &PeerCaller, params: Value) -> AppResult<Value> {
     only_fields(&params, &["project_id", "remote_project_id"])?;
     let project_id = peer_id(&params, "project_id")?;
     let remote_id = peer_id(&params, "remote_project_id")?;
     let _fence = committing(&app.peers, caller).await?;
     // Only the link to that remote project: one statement decides and
     // deletes.
-    let removed =
-        projects::unlink_from(&app.db, &caller.host_id, &project_id, &remote_id).await?;
+    let removed = projects::unlink_from(&app.db, &caller.host_id, &project_id, &remote_id).await?;
     drop(_fence);
     if removed {
         workbench_changed(app).await;

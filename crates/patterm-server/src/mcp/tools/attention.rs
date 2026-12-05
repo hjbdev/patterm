@@ -70,11 +70,10 @@ struct NotifyUser {
 
 /// Agents notify only as themselves.
 async fn notify_user(call: Call, args: NotifyUser) -> AppResult<Value> {
-    let process_id = call
-        .caller
-        .process_id
-        .as_deref()
-        .ok_or_else(|| AppError::refused("notify_user requires an authenticated agent process"))?;
+    let process_id =
+        call.caller.process_id.as_deref().ok_or_else(|| {
+            AppError::refused("notify_user requires an authenticated agent process")
+        })?;
     let title = args.title.trim();
     if title.is_empty() {
         return Err(AppError::refused(
@@ -114,15 +113,10 @@ struct RequestClose {
     summary: String,
 }
 
-async fn request_close(
-    call: Call,
-    args: RequestClose,
-) -> AppResult<close_requests::RequestClose> {
-    let process_id = call
-        .caller
-        .process_id
-        .as_deref()
-        .ok_or_else(|| AppError::refused("request_close requires an authenticated agent process"))?;
+async fn request_close(call: Call, args: RequestClose) -> AppResult<close_requests::RequestClose> {
+    let process_id = call.caller.process_id.as_deref().ok_or_else(|| {
+        AppError::refused("request_close requires an authenticated agent process")
+    })?;
     if args.summary.trim().is_empty() {
         return Err(AppError::refused(
             "invalid arguments for request_close: summary must not be blank",

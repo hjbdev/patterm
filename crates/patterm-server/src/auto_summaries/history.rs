@@ -417,11 +417,7 @@ impl<'a> AutoSummaryHistory<'a> {
 
     /// Final result shape before persistence: clean, clip and mask every
     /// returned field. No text-bearing error or Debug form is produced.
-    pub fn shape_result(
-        &self,
-        result: &mut SummaryResult,
-        mask: &SummaryMask,
-    ) -> AppResult<()> {
+    pub fn shape_result(&self, result: &mut SummaryResult, mask: &SummaryMask) -> AppResult<()> {
         result.summary = mask.shape(&result.summary, 600);
         if result.summary.is_empty() {
             return Err(AppError::msg("Summary result was empty."));
@@ -707,8 +703,8 @@ impl SummarySnapshot<'_> {
                 *text = mask.shape(text, SHAPED_FIELD_BYTES);
             }
         }
-        let mut memory = memory(&state.recap)
-            .map_err(|_| AppError::msg("Stored summary memory is invalid."))?;
+        let mut memory =
+            memory(&state.recap).map_err(|_| AppError::msg("Stored summary memory is invalid."))?;
         shape_memory(&mut memory, mask);
         context.memory = Some(memory);
         context.owner_goal =
@@ -742,11 +738,15 @@ impl SummarySnapshot<'_> {
             .len() as i64
             - 2;
         if escaped > budget {
-            return Err(AppError::msg("Summary text exceeded the limit after redaction."));
+            return Err(AppError::msg(
+                "Summary text exceeded the limit after redaction.",
+            ));
         }
         let input = input_envelope(&context, &text)?;
         if input.len() + SUMMARY_SYSTEM_PROMPT.len() > SUMMARY_INPUT_BYTES {
-            return Err(AppError::msg("Summary input exceeded the limit after redaction."));
+            return Err(AppError::msg(
+                "Summary input exceeded the limit after redaction.",
+            ));
         }
         Ok(Some(SummaryBatch {
             thread: thread.clone(),

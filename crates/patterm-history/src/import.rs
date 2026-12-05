@@ -1,5 +1,5 @@
 //! Imports a TypeScript-era `history.db` into a fresh database in the
-//! compressed layout (PLAN M8 step 4).
+//! compressed layout.
 //!
 //! The source is opened read-only and read in short statements. The target
 //! is staged beside its final path, written in bounded transactions, its WAL
@@ -1015,7 +1015,9 @@ fn lock(target: &Path) -> Result<std::fs::File> {
         .truncate(false)
         .write(true)
         .open(&path)
-        .map_err(|error| Error::Verification(format!("could not open {}: {error}", path.display())))?;
+        .map_err(|error| {
+            Error::Verification(format!("could not open {}: {error}", path.display()))
+        })?;
     file.try_lock().map_err(|error| {
         Error::Verification(format!("another import holds {}: {error}", path.display()))
     })?;
@@ -1048,7 +1050,10 @@ fn refuse_existing(target: &Path) -> Result<()> {
     for suffix in DATABASE_SUFFIXES {
         let path = sidecar(target, suffix);
         if std::fs::symlink_metadata(&path).is_ok() {
-            return Err(Error::Verification(format!("{} already exists", path.display())));
+            return Err(Error::Verification(format!(
+                "{} already exists",
+                path.display()
+            )));
         }
     }
     Ok(())

@@ -254,7 +254,12 @@ impl ParentRequests {
 
     /// Follows an agent's pending native requests. Several can arrive and
     /// be answered without a status change, so every read counts.
-    pub async fn observe(&self, app: &App, process_id: &str, pending: Vec<Native>) -> AppResult<()> {
+    pub async fn observe(
+        &self,
+        app: &App,
+        process_id: &str,
+        pending: Vec<Native>,
+    ) -> AppResult<()> {
         let mut state = self.state.lock().await;
         if pending.is_empty() && !state.requests.contains_key(process_id) {
             return Ok(());
@@ -420,7 +425,9 @@ impl ParentRequests {
         }
         // Patterm's approvals wait beside the harness's requests.
         let mut current = app.agents.snapshot(app, process_id).await?.snapshot;
-        app.agents.with_approvals(app, process_id, &mut current).await;
+        app.agents
+            .with_approvals(app, process_id, &mut current)
+            .await;
         if !self.is_current(&app.db, offer_id).await? {
             return Err(stale());
         }
@@ -489,7 +496,9 @@ impl ParentRequests {
             return Err(conflict("A bot can't answer its own requests"));
         }
         let mut current = app.agents.snapshot(app, process_id).await?.snapshot;
-        app.agents.with_approvals(app, process_id, &mut current).await;
+        app.agents
+            .with_approvals(app, process_id, &mut current)
+            .await;
         let now = agent(&app.db, process_id).await?;
         if !now
             .as_ref()
@@ -798,11 +807,7 @@ async fn notify_user(app: &App, process_id: &str, kind: &RequestKind) -> AppResu
 }
 
 /// Resolves the user's notice for each kind no escalated request waits on.
-async fn clear_notices(
-    app: &App,
-    process_id: &str,
-    escalated: &[RequestKind],
-) -> AppResult<()> {
+async fn clear_notices(app: &App, process_id: &str, escalated: &[RequestKind]) -> AppResult<()> {
     for kind in [RequestKind::Permission, RequestKind::Question] {
         if escalated.contains(&kind) {
             continue;

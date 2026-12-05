@@ -1,5 +1,5 @@
-//! `search`: keyword search over the caller's project's sessions and
-//! timeline, and (from M6) its agent history.
+//! `search`: keyword search over the caller's project's sessions,
+//! timeline, and agent history.
 
 use schemars::JsonSchema;
 use serde::Deserialize;

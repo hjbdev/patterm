@@ -153,7 +153,6 @@ impl Agents {
             }
         }
     }
-
 }
 
 /// The stable native prompt ID for a digest. Digests are `digest_<uuid>`;
@@ -227,4 +226,3 @@ pub(super) fn focus_message(dispatch: &Dispatch) -> String {
     ));
     lines.join("\n")
 }
-

@@ -184,7 +184,12 @@ impl Telemetry {
             host: input.host,
             install_id,
         };
-        settings::store(&app.db, StoredTelemetry::KEY, &serde_json::to_string(&stored)?).await?;
+        settings::store(
+            &app.db,
+            StoredTelemetry::KEY,
+            &serde_json::to_string(&stored)?,
+        )
+        .await?;
         let settings = {
             let mut state = self.lock()?;
             if !enabled || turning_on {
@@ -594,10 +599,7 @@ fn context() -> Map<String, Value> {
 async fn changed_settings(db: &Database) -> AppResult<Vec<String>> {
     let sections = [
         ("appearance", section::<AppearanceSettings>(db).await?),
-        (
-            "workspace_layout",
-            section::<WorkspaceLayout>(db).await?,
-        ),
+        ("workspace_layout", section::<WorkspaceLayout>(db).await?),
         ("usage_plans", section::<UsagePlanSettings>(db).await?),
         (
             "semantic_search",

@@ -163,7 +163,12 @@ impl SummaryMask {
 
     fn withheld(&self, len: usize) -> String {
         for safe in ['#', '*', '~', '='] {
-            if !self.secrets.values().iter().any(|value| value.contains(safe)) {
+            if !self
+                .secrets
+                .values()
+                .iter()
+                .any(|value| value.contains(safe))
+            {
                 return safe.to_string().repeat(len);
             }
         }
@@ -208,9 +213,8 @@ impl SummaryMask {
             at = end;
         }
         masked.push_str(&normalized[at..]);
-        let residual = |s: &str| {
-            self.secrets.contains_known(s) || crate::redact::patterns_match_unmasked(s)
-        };
+        let residual =
+            |s: &str| self.secrets.contains_known(s) || crate::redact::patterns_match_unmasked(s);
         let clean_masked = crate::prose::clean(&masked);
         if residual(&masked) || (clean_masked != masked && residual(&clean_masked)) {
             return self.withheld(normalized.len());

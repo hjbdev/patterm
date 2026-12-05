@@ -13,7 +13,7 @@ use super::time::{now_ms, parse_ms};
 use crate::app::App;
 use crate::error::AppResult;
 use crate::history::{Action, AlertAdmission, ImportQueue};
-use crate::notifications::{self, Dedupe, Raised, Raise};
+use crate::notifications::{self, Dedupe, Raise, Raised};
 use crate::settings::{self, Setting as _};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(10 * 60);
@@ -66,11 +66,7 @@ async fn check_once(app: &App) -> AppResult<usize> {
     {
         return Ok(0);
     }
-    let queue = app
-        .history
-        .get()
-        .ok()
-        .map(|running| running.queue.clone());
+    let queue = app.history.get().ok().map(|running| running.queue.clone());
     // Attribution lives in history; without its queue there is nothing to
     // qualify or admit in order.
     let Some(queue) = queue else {
@@ -81,11 +77,7 @@ async fn check_once(app: &App) -> AppResult<usize> {
     check_limits(&limits, now, queue).await
 }
 
-async fn check_limits(
-    limits: &[UsageLimit],
-    now: i64,
-    queue: ImportQueue,
-) -> AppResult<usize> {
+async fn check_limits(limits: &[UsageLimit], now: i64, queue: ImportQueue) -> AppResult<usize> {
     let mut raised = 0;
     for limit in limits {
         let Some(history_window) = limit.history.as_ref() else {

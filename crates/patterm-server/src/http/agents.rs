@@ -119,7 +119,9 @@ async fn launch(
                 .fetch_optional(app.db.read())
                 .await?;
         if found.is_none() {
-            return Err(AppError::refused(format!("unknown worktree: {worktree_id}")));
+            return Err(AppError::refused(format!(
+                "unknown worktree: {worktree_id}"
+            )));
         }
     }
     let launched = start::start(

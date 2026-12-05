@@ -305,12 +305,7 @@ pub fn names_changed(peers: &Peers) {
 }
 
 /// How requests and replies are rewritten for one paired host.
-pub async fn view(
-    db: &Database,
-    peer_name: &str,
-    host_id: &str,
-    me: &str,
-) -> AppResult<ids::View> {
+pub async fn view(db: &Database, peer_name: &str, host_id: &str, me: &str) -> AppResult<ids::View> {
     let links = crate::pairing::projects::links(db, Some(host_id))
         .await?
         .into_iter()

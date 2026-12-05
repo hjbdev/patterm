@@ -4,7 +4,7 @@
 //!
 //! The layout is the TypeScript `TranscriptImageStore`'s: `<sha256>.<ext>`,
 //! 0600 files in a 0700 directory, kept seven days and 256 MiB. The
-//! Integrated hosts store transcript images in the same directory (M4).
+//! Integrated hosts store transcript images in the same directory.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};

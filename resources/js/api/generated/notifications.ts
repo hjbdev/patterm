@@ -81,7 +81,7 @@ export type NotificationResolve = { ids?: Array<string>, process_id?: string, };
 
 /**
  * The owner's notification settings (`notifications.v1`). Patterm reads
- * them to route notifications; Settings edits them (M5).
+ * them to route notifications, and Settings edits them.
  */
 export type NotificationSettings = { sources: NotificationSources, minimumUrgency: NotificationUrgency, toasts: boolean, subagentNotifications: boolean,
 /**

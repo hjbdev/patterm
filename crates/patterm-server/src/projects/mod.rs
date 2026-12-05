@@ -339,10 +339,7 @@ pub(crate) async fn delete_records(
 
 /// The project inside a write transaction, so what's read can't change
 /// before the write.
-async fn find_for_update_in(
-    tx: &mut SqliteConnection,
-    project_id: &str,
-) -> AppResult<Project> {
+async fn find_for_update_in(tx: &mut SqliteConnection, project_id: &str) -> AppResult<Project> {
     sqlx::query_as::<_, Row>(
         "select id, name, path, logo, kind, snoozed_until from projects
          where id = ? and kind in ('workspace', 'personal')",
@@ -376,10 +373,12 @@ fn create_directory(folder: &Path) -> AppResult<bool> {
     match std::fs::create_dir(folder) {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(AppError::refused(format!(
-            "parent directory does not exist: {}",
-            folder.parent().unwrap_or(folder).display()
-        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Err(AppError::refused(format!(
+                "parent directory does not exist: {}",
+                folder.parent().unwrap_or(folder).display()
+            )))
+        }
         Err(error) => Err(AppError::refused(format!(
             "could not create {}: {error}",
             folder.display()
@@ -392,11 +391,10 @@ async fn is_internal_folder(tx: &mut SqliteConnection, folder: &Path) -> AppResu
     let Ok(target) = std::fs::canonicalize(folder) else {
         return Ok(false);
     };
-    let internal: Vec<String> = sqlx::query_scalar(
-        "select path from projects where kind not in ('workspace', 'personal')",
-    )
-    .fetch_all(&mut *tx)
-    .await?;
+    let internal: Vec<String> =
+        sqlx::query_scalar("select path from projects where kind not in ('workspace', 'personal')")
+            .fetch_all(&mut *tx)
+            .await?;
     Ok(internal
         .iter()
         .any(|path| std::fs::canonicalize(path).is_ok_and(|real| real == target)))

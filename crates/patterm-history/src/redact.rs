@@ -210,7 +210,9 @@ impl SecretSet {
     }
 
     pub(crate) fn contains_known(&self, text: &str) -> bool {
-        self.values.iter().any(|value| text.contains(value.as_str()))
+        self.values
+            .iter()
+            .any(|value| text.contains(value.as_str()))
     }
 
     /// Finds every occurrence of every known value in `text` (including
@@ -506,11 +508,7 @@ fn patterns_overlap_known(secrets: &SecretSet, text: &str) -> bool {
 
 /// Whether every cleaned confidential capture maps back to one contiguous raw
 /// run and exactly matches a raw pattern secret there.
-fn clean_preserves_captures(
-    raw: &str,
-    clean: &str,
-    runs: &[crate::prose::CleanRun],
-) -> bool {
+fn clean_preserves_captures(raw: &str, clean: &str, runs: &[crate::prose::CleanRun]) -> bool {
     let Ok(raw_matches) = find_pattern_matches(raw) else {
         return false;
     };
@@ -518,13 +516,12 @@ fn clean_preserves_captures(
         return false;
     };
     clean_matches.into_iter().all(|m| {
-        crate::prose::map_clean_range(runs, m.secret.0, m.secret.1)
-            .is_some_and(|mapped| {
-                mapped.contiguous
-                    && raw_matches
-                        .iter()
-                        .any(|raw_m| raw_m.secret == (mapped.start, mapped.end))
-            })
+        crate::prose::map_clean_range(runs, m.secret.0, m.secret.1).is_some_and(|mapped| {
+            mapped.contiguous
+                && raw_matches
+                    .iter()
+                    .any(|raw_m| raw_m.secret == (mapped.start, mapped.end))
+        })
     })
 }
 

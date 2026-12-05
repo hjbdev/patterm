@@ -51,11 +51,9 @@ fn claude(model: &str, output: &str) -> Vec<SummaryUsage> {
                     },
                     output_tokens: count(raw.get("outputTokens")),
                     reasoning_tokens: if models.len() == 1 {
-                        count(
-                            usage.and_then(|usage| {
-                                usage.pointer("/output_tokens_details/thinking_tokens")
-                            }),
-                        )
+                        count(usage.and_then(|usage| {
+                            usage.pointer("/output_tokens_details/thinking_tokens")
+                        }))
                     } else {
                         0
                     },
@@ -110,7 +108,9 @@ fn codex(model: &str, output: &str) -> Vec<SummaryUsage> {
                 cache_write_tokens: write,
                 cache_write_1h_tokens: 0,
                 output_tokens: count(usage.and_then(|usage| usage.get("output_tokens"))),
-                reasoning_tokens: count(usage.and_then(|usage| usage.get("reasoning_output_tokens"))),
+                reasoning_tokens: count(
+                    usage.and_then(|usage| usage.get("reasoning_output_tokens")),
+                ),
                 reported_cost: None,
             },
         );

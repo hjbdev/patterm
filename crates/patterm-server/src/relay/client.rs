@@ -78,14 +78,14 @@ fn target<'n>(
 }
 
 /// Runs an allowed typed route on the paired host it names. Others pass.
-pub async fn routes(
-    State(app): State<App>,
-    request: Request,
-    next: Next,
-) -> AppResult<Response> {
+pub async fn routes(State(app): State<App>, request: Request, next: Next) -> AppResult<Response> {
     // A request `client.api` already relayed terminates at this host's owner
     // router. It must never choose another destination.
-    if request.extensions().get::<super::serve::Relayed>().is_some() {
+    if request
+        .extensions()
+        .get::<super::serve::Relayed>()
+        .is_some()
+    {
         return Ok(next.run(request).await);
     }
     let method = request.method().as_str().to_owned();

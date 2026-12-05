@@ -104,7 +104,10 @@ impl Sources {
 }
 
 /// Adds servers Patterm doesn't have yet.
-pub async fn import(app: &crate::app::App, sources: &Sources) -> crate::error::AppResult<McpImportResult> {
+pub async fn import(
+    app: &crate::app::App,
+    sources: &Sources,
+) -> crate::error::AppResult<McpImportResult> {
     let (candidates, mut skipped) = sources.discover();
     let mut groups: Vec<(String, Vec<Candidate>)> = Vec::new();
     for candidate in candidates {

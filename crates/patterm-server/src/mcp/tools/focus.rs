@@ -74,12 +74,9 @@ async fn set(call: Call, args: SetArgs) -> AppResult<Value> {
     let authority = if call.caller.is_assistant() {
         FocusAuthority::Assistant(ASSISTANT_BOT_ID)
     } else {
-        FocusAuthority::Bot(
-            call.caller
-                .bot_id
-                .as_deref()
-                .ok_or_else(|| AppError::refused("assistant_focus_set: only bots can use Focus mode"))?,
-        )
+        FocusAuthority::Bot(call.caller.bot_id.as_deref().ok_or_else(|| {
+            AppError::refused("assistant_focus_set: only bots can use Focus mode")
+        })?)
     };
     call.app
         .bots_relay
@@ -94,7 +91,14 @@ async fn items(call: Call, args: ItemsArgs) -> AppResult<Value> {
     })?;
     let limit = args.limit.unwrap_or(20.0).clamp(0.0, 100.0) as usize;
     let offset = args.offset.unwrap_or(0.0).max(0.0) as usize;
-    let listed = inbox::list(&call.app.db, &bot_id, args.digest_id.as_deref(), limit, offset).await?;
+    let listed = inbox::list(
+        &call.app.db,
+        &bot_id,
+        args.digest_id.as_deref(),
+        limit,
+        offset,
+    )
+    .await?;
     let focus = inbox::focus(&call.app.db, &bot_id).await?;
     let pending = if args.digest_id.is_some() {
         inbox::list(&call.app.db, &bot_id, None, 0, 0).await?.total

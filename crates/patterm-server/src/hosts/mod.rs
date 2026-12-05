@@ -27,8 +27,8 @@ use sha2::{Digest as _, Sha256};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-pub use connection::{Frame, HostConnection};
 use crate::error::AppError;
+pub use connection::{Frame, HostConnection};
 
 const SYSTEMCTL_TIMEOUT: Duration = Duration::from_secs(35);
 /// A Unix socket path is at most 108 bytes, with its terminating NUL.

@@ -481,7 +481,10 @@ pub async fn read(app: &App, input: Read<'_>) -> AppResult<Value> {
     if let Some(answer) = answer {
         result.insert("latest_answer".into(), answer);
     }
-    result.insert("last_report".into(), last_report(&app.db, &process.id).await?);
+    result.insert(
+        "last_report".into(),
+        last_report(&app.db, &process.id).await?,
+    );
     page.reverse();
     result.insert("messages".into(), Value::Array(page));
     result.insert(

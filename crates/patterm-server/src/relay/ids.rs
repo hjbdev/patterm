@@ -463,7 +463,10 @@ mod tests {
                 "ownerBotId": "planner"
             }]
         }));
-        assert_eq!(qualified["projectSessions"][0]["botId"], "workstation:assistant");
+        assert_eq!(
+            qualified["projectSessions"][0]["botId"],
+            "workstation:assistant"
+        );
         assert_eq!(
             qualified["projectSessions"][0]["ownerBotId"],
             "workstation:planner"

@@ -207,10 +207,7 @@ pub(crate) fn clean_runs(text: &str) -> (String, Vec<CleanRun>) {
         }
         clean_at = run_end;
     }
-    debug_assert_eq!(
-        trimmed.len(),
-        runs.iter().map(|run| run.len).sum::<usize>()
-    );
+    debug_assert_eq!(trimmed.len(), runs.iter().map(|run| run.len).sum::<usize>());
     (trimmed.to_owned(), runs)
 }
 

@@ -1,6 +1,6 @@
 //! Whether each harness is signed in, as its own CLI says. Only signed in,
 //! signed out or unknown is kept; account details in the output are never
-//! stored or returned. Onboarding (M5) shows the answer.
+//! stored or returned. Onboarding shows the answer.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

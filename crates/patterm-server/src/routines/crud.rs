@@ -20,7 +20,11 @@ use crate::error::AppResult;
 use crate::timeline::{Actor as TimelineActor, ActorKind, TimelineEvent};
 
 impl Routines {
-    pub async fn list(&self, db: &Database, project_id: Option<&str>) -> Outcome<Vec<RoutineRecord>> {
+    pub async fn list(
+        &self,
+        db: &Database,
+        project_id: Option<&str>,
+    ) -> Outcome<Vec<RoutineRecord>> {
         let rows: Vec<RoutineRow> = match project_id {
             Some(project_id) => {
                 sqlx::query_as(routine_select!(
@@ -198,7 +202,10 @@ impl Routines {
     ) -> Outcome<RoutineRecord> {
         let input = Fields::read(changes)?;
         for _ in 0..UPDATE_ATTEMPTS {
-            if let Some(written) = self.update_once(&app.db, routine_id, &input, within).await? {
+            if let Some(written) = self
+                .update_once(&app.db, routine_id, &input, within)
+                .await?
+            {
                 self.changed(app, false).await;
                 return Ok(record(&app.db, written).await?);
             }
@@ -482,7 +489,6 @@ impl Routines {
             .map(run_record)
             .ok_or_else(|| Problem::Missing("routine run not found".to_owned()))
     }
-
 }
 
 pub(super) async fn row(db: &Database, routine_id: &str) -> Outcome<RoutineRow> {
@@ -570,4 +576,3 @@ pub(super) fn run_record(row: RunRow) -> RoutineRunRecord {
         project_id: row.project_id,
     }
 }
-

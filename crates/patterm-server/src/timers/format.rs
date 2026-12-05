@@ -28,7 +28,9 @@ pub(super) async fn callback_text(
         } else {
             format!("[Patterm timer {name}: time elapsed]\n{body}")
         }),
-        TimerKind::Output => output_callback_text(&app.db, saved, &name, trigger, states.first()).await,
+        TimerKind::Output => {
+            output_callback_text(&app.db, saved, &name, trigger, states.first()).await
+        }
         kind => {
             let report = matches!(kind, TimerKind::ReportAny | TimerKind::ReportAll);
             let mut lines = vec![format!(
@@ -207,4 +209,3 @@ pub(super) fn excerpt(text: &str) -> String {
     cut.push('…');
     cut
 }
-

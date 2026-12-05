@@ -313,9 +313,7 @@ impl Bots {
 
     /// The live session's process, if the bot is running.
     pub async fn current_process(&self, db: &Database, bot_id: &str) -> AppResult<Option<String>> {
-        Ok(current(db, bot_id)
-            .await?
-            .map(|session| session.process_id))
+        Ok(current(db, bot_id).await?.map(|session| session.process_id))
     }
 
     /// The bot whose session, live or stopped, ran in `process_id`.
@@ -363,7 +361,10 @@ impl Bots {
         detached(async move {
             ensure_app
                 .bots
-                .serial(&bot_id, ensure_app.bots.ensure_now(&ensure_app, &bot_id, fresh))
+                .serial(
+                    &bot_id,
+                    ensure_app.bots.ensure_now(&ensure_app, &bot_id, fresh),
+                )
                 .await
         })
         .await
@@ -532,8 +533,7 @@ impl Bots {
     async fn ensure_all(&self, app: &App) -> AppResult<()> {
         let mut bots = Vec::new();
         for bot in settings::read(&app.db).await?.bots {
-            if bot.enabled && (bot.id != ASSISTANT_BOT_ID || has_session(&app.db, &bot.id).await?)
-            {
+            if bot.enabled && (bot.id != ASSISTANT_BOT_ID || has_session(&app.db, &bot.id).await?) {
                 bots.push(bot.id);
             }
         }
@@ -580,8 +580,7 @@ impl Bots {
             let mut held = self.take_held(bot_id);
             let result = async {
                 held.extend(
-                    hold_previous_timers(&app.db, &app.timers, bot_id, &running.process_id)
-                        .await?,
+                    hold_previous_timers(&app.db, &app.timers, bot_id, &running.process_id).await?,
                 );
                 adopt_previous(app, bot_id, &running.session_id, &running.process_id).await?;
                 self.adopt_held(app, bot_id, &running.session_id, &running.process_id)
@@ -1174,11 +1173,7 @@ async fn hold_owned_by(timers: &Timers, processes: Vec<String>) -> AppResult<Vec
 }
 
 /// The processes of the bot's sessions, but `except`.
-async fn sessions(
-    db: &Database,
-    bot_id: &str,
-    except: Option<&str>,
-) -> AppResult<Vec<String>> {
+async fn sessions(db: &Database, bot_id: &str, except: Option<&str>) -> AppResult<Vec<String>> {
     Ok(sqlx::query_scalar(PREVIOUS_SESSIONS)
         .bind(role(bot_id))
         .bind(bot_id)
@@ -1203,9 +1198,9 @@ async fn adopt_previous(
         .bind(bot_id)
         .fetch_optional(&mut *tx)
         .await?;
-    if !target.is_some_and(|target| {
-        target.session_id == session_id && target.process_id == process_id
-    }) {
+    if !target
+        .is_some_and(|target| target.session_id == session_id && target.process_id == process_id)
+    {
         return Ok(());
     }
     let previous: Vec<String> = sqlx::query_scalar(PREVIOUS_SESSIONS)
@@ -1278,7 +1273,13 @@ async fn record_legacy_launch(
         process_id: process_id.to_owned(),
         instructions: instructions.to_owned(),
     };
-    crate::settings::write_raw(app, &launch_key(bot_id), &serde_json::to_string(&launch)?, &[]).await
+    crate::settings::write_raw(
+        app,
+        &launch_key(bot_id),
+        &serde_json::to_string(&launch)?,
+        &[],
+    )
+    .await
 }
 
 fn digest(text: &str) -> String {

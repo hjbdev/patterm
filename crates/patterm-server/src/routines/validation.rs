@@ -4,7 +4,9 @@ use patterm_protocol::routines::{RoutineChanges, RoutineDelivery, RoutineHarness
 use sqlx::SqliteConnection;
 
 use super::formatting::{now_ms, utf16_len};
-use super::{LaunchSettings, MAX_ONCE_AHEAD_MS, MAX_PENDING_ONCE, Outcome, Problem, launch, schedule};
+use super::{
+    LaunchSettings, MAX_ONCE_AHEAD_MS, MAX_PENDING_ONCE, Outcome, Problem, launch, schedule,
+};
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::mcp::callers::is_user_project;
@@ -361,4 +363,3 @@ fn purview_covers(purview: &BotPurview, project_id: Option<&str>) -> bool {
         Some(project_id) => purview.allows(project_id),
     }
 }
-

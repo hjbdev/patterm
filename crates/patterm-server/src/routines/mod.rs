@@ -459,7 +459,6 @@ impl Routines {
         }
     }
 
-
     /// Clients' routine lists, and with `workbench` their workbench, are
     /// stale; the schedule looks again.
     pub(super) async fn changed(&self, app: &App, workbench: bool) {

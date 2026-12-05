@@ -151,7 +151,10 @@ impl EventFakeGuard {
 impl Drop for EventFakeGuard {
     fn drop(&mut self) {
         let mut slot = crate::util::lock(&self.slot);
-        if slot.as_ref().is_some_and(|active| Arc::ptr_eq(active, &self.spy)) {
+        if slot
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &self.spy))
+        {
             *slot = None;
         }
     }

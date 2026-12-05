@@ -255,11 +255,7 @@ pub struct StoredFocusView {
 
 /// Stores a Focus change, merging on the writer connection. Off always
 /// records the intent to flush; the native digest delivery follows.
-pub async fn set_focus(
-    db: &Database,
-    bot_id: &str,
-    enabled: bool,
-) -> AppResult<StoredFocusView> {
+pub async fn set_focus(db: &Database, bot_id: &str, enabled: bool) -> AppResult<StoredFocusView> {
     let key = focus_key(bot_id);
     let mut tx = db.begin().await?;
     let view = write_focus_in(&mut tx, &key, enabled).await?;
@@ -386,10 +382,7 @@ pub(crate) async fn hold_for_in(
 
 /// Whether the bot may hold now inside `tx`, reading its config in the same
 /// transaction as any backlog check.
-pub(crate) async fn hold_allowed_in(
-    tx: &mut SqliteConnection,
-    bot_id: &str,
-) -> AppResult<bool> {
+pub(crate) async fn hold_allowed_in(tx: &mut SqliteConnection, bot_id: &str) -> AppResult<bool> {
     let bot = super::settings::bot_in(tx, bot_id).await?;
     hold_allowed(tx, bot_id, bot.as_ref()).await
 }
@@ -520,10 +513,7 @@ pub async fn hold_direct(
 
 /// The bot's current running route, read in the writer so a moved session
 /// cannot be bound to an old process.
-async fn bot_route(
-    tx: &mut SqliteConnection,
-    bot_id: &str,
-) -> AppResult<Option<(String, String)>> {
+async fn bot_route(tx: &mut SqliteConnection, bot_id: &str) -> AppResult<Option<(String, String)>> {
     Ok(super::current_in(tx, bot_id)
         .await?
         .map(|session| (session.process_id, session.session_id)))
@@ -675,10 +665,7 @@ pub(crate) async fn scope_for_process_in(
     }
 }
 
-pub(crate) async fn scope_is_live_in(
-    conn: &mut SqliteConnection,
-    scope: &str,
-) -> AppResult<bool> {
+pub(crate) async fn scope_is_live_in(conn: &mut SqliteConnection, scope: &str) -> AppResult<bool> {
     if scope == "workspace" {
         return Ok(true);
     }
@@ -730,11 +717,7 @@ pub(crate) async fn scope_allowed_in(
     .is_some())
 }
 
-async fn enqueue_in(
-    tx: &mut SqliteConnection,
-    bot_id: &str,
-    input: Input,
-) -> AppResult<String> {
+async fn enqueue_in(tx: &mut SqliteConnection, bot_id: &str, input: Input) -> AppResult<String> {
     let scopes = serde_json::to_string(&input.scopes())?;
     let mut body = input.body;
     if body.chars().count() > BODY_LIMIT {
@@ -1123,11 +1106,7 @@ pub async fn release(db: &Database, bot_id: &str, digest_id: &str) -> AppResult<
     Ok(released)
 }
 
-async fn release_in(
-    tx: &mut SqliteConnection,
-    bot_id: &str,
-    digest_id: &str,
-) -> AppResult<u64> {
+async fn release_in(tx: &mut SqliteConnection, bot_id: &str, digest_id: &str) -> AppResult<u64> {
     let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
         "select seq, dedupe_key, source_scope
          from assistant_inbox

@@ -116,14 +116,16 @@ pub async fn run(app: &App, request: RunCommand) -> AppResult<CommandResult> {
     }
     if id == "renderer:quit" {
         if !confirmed && quit_confirmation(app).await?.is_some() {
-            return Err(AppError::refused("Confirm Quit and stop all before shutting down"));
+            return Err(AppError::refused(
+                "Confirm Quit and stop all before shutting down",
+            ));
         }
         quit::quit(app).await?;
         return Ok(renderer(RendererAction::Quit));
     }
     if id == "project:create" {
-        let path =
-            text(&request.input, "path").ok_or_else(|| AppError::refused("Project path is required"))?;
+        let path = text(&request.input, "path")
+            .ok_or_else(|| AppError::refused("Project path is required"))?;
         let created = crate::projects::create(
             app,
             NewProject {
@@ -210,8 +212,8 @@ pub async fn run(app: &App, request: RunCommand) -> AppResult<CommandResult> {
     let spawn = match id {
         "spawn:terminal" => Some(CreateProcess::default()),
         "spawn:process" => {
-            let command =
-                text(&request.input, "command").ok_or_else(|| AppError::refused("Command is required"))?;
+            let command = text(&request.input, "command")
+                .ok_or_else(|| AppError::refused("Command is required"))?;
             Some(CreateProcess {
                 name: text(&request.input, "name"),
                 command: Some(command),
@@ -299,8 +301,8 @@ async fn run_worktree_command(app: &App, request: &RunCommand) -> AppResult<Opti
             Ok(Some(opened(None)))
         }
         "worktree:link" => {
-            let worktree_path =
-                value("worktree_path").ok_or_else(|| AppError::refused("Worktree path is required"))?;
+            let worktree_path = value("worktree_path")
+                .ok_or_else(|| AppError::refused("Worktree path is required"))?;
             worktrees::link(
                 app,
                 &project_id,
@@ -350,7 +352,9 @@ async fn run_process_command(
             processes::rename(app, process_id, &name).await?;
         }
         "close-finished" if !confirmed => {
-            return Err(AppError::refused("Confirm closing the finished subagents first"));
+            return Err(AppError::refused(
+                "Confirm closing the finished subagents first",
+            ));
         }
         // A paired host's process IDs hold a colon.
         "close-finished" if process_id.contains(':') => {
@@ -385,7 +389,7 @@ async fn run_process_command(
     })
 }
 
-/// What Quit stops, when it stops anything. Agents join in M4, timers in M3.
+/// What Quit stops, when it stops anything: active agents, timers, and processes.
 async fn quit_confirmation(app: &App) -> AppResult<Option<String>> {
     let (agents, commands): (i64, i64) = sqlx::query_as(
         "select coalesce(sum(kind = 'agent'), 0), coalesce(sum(kind != 'agent'), 0)

@@ -19,7 +19,6 @@ pub(super) struct Dialer {
     pub(super) task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-
 impl Peers {
     /// Dials an outbound peer until it's no longer paired, with backoff.
     pub(super) async fn dial_loop(&self, app: App, host_id: String, dialer: Arc<Dialer>) {
@@ -103,7 +102,8 @@ impl Peers {
             };
             error = failure;
             if let Some(failure) = &error {
-                if let Err(problem) = hosts::record_connection(&app.db, &host_id, Some(failure)).await
+                if let Err(problem) =
+                    hosts::record_connection(&app.db, &host_id, Some(failure)).await
                 {
                     tracing::error!(%problem, "recording peer connection failure failed");
                 }
@@ -156,7 +156,6 @@ impl Peers {
             ),
         }
     }
-
 }
 
 enum Dialled {
@@ -173,7 +172,6 @@ async fn wait(dialer: &Dialer, delay: Duration) {
         () = dialer.wake.notified() => {}
     }
 }
-
 
 trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}

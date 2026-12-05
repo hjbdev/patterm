@@ -191,10 +191,7 @@ impl Writer {
             "delete from history_embedding_state where model_key != ?",
             "delete from history_embedding_vectors where model_key != ?",
         ] {
-            sqlx::query(stmt)
-                .bind(MODEL_KEY)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(stmt).bind(MODEL_KEY).execute(&mut *tx).await?;
         }
         sqlx::query(
             "delete from history_embedding_queue where conversation_id not in (select id from conversations)",

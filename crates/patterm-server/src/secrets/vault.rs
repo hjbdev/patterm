@@ -10,7 +10,7 @@
 //!
 //! A sealed value is `iv (12) | tag (16) | ciphertext`, with the record ID as
 //! the additional data, so a value copied onto another record fails to open.
-//! The M8 importer carries sealed values as they are, so neither the layout
+//! The cutover importer carries sealed values as they are, so neither the layout
 //! nor the IDs may change. `session_secrets` binds to the bare record ID, as
 //! TypeScript did; everything sealed since binds to [`field`].
 

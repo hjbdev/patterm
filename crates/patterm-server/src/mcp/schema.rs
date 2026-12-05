@@ -203,7 +203,10 @@ fn format_validation_error(error: &jsonschema::ValidationError<'_>) -> String {
                 )
             }
         }
-        _ => format!("{} {error}", format_instance_path(pointer, None, "arguments")),
+        _ => format!(
+            "{} {error}",
+            format_instance_path(pointer, None, "arguments")
+        ),
     }
 }
 

@@ -56,10 +56,7 @@ pub fn validated_owner(access: &ServerAccess, cookies: Option<&str>) -> OwnerAut
     }
 }
 
-pub async fn login(
-    State(app): State<App>,
-    ApiJson(input): ApiJson<SignIn>,
-) -> AppResult<Response> {
+pub async fn login(State(app): State<App>, ApiJson(input): ApiJson<SignIn>) -> AppResult<Response> {
     let token = app.access.sign_in(input.password).await.map_err(refused)?;
     let Some(token) = token else {
         return Err(AppError::http(StatusCode::UNAUTHORIZED, "Wrong password"));

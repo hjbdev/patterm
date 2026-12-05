@@ -152,7 +152,9 @@ pub async fn create(app: &App, input: CreateProcess) -> AppResult<CreatedProcess
 }
 
 async fn create_command(app: &App, input: CreateProcess) -> AppResult<CreatedProcess> {
-    let project_path = crate::projects::find(&app.db, &input.project_id).await?.path;
+    let project_path = crate::projects::find(&app.db, &input.project_id)
+        .await?
+        .path;
     let _entry = enter(app, &input.project_id)?;
     let command = input
         .command
@@ -285,7 +287,10 @@ async fn update_command(
     };
     if restart {
         if let Some(old) = &row.pty_process_id {
-            app.terminals.stop(old).await.map_err(HostError::into_http)?;
+            app.terminals
+                .stop(old)
+                .await
+                .map_err(HostError::into_http)?;
         }
         pty = Some(spawn(&app.terminals, name, &argv, cwd.as_deref()).await?);
     }
@@ -469,7 +474,11 @@ pub async fn stop(app: &App, process_id: &str) -> AppResult<StoppedProcess> {
         }
         let mut status = ProcessStatus::Stopped;
         if let Some(pty) = &row.pty_process_id
-            && app.terminals.stop(pty).await.map_err(HostError::into_http)?
+            && app
+                .terminals
+                .stop(pty)
+                .await
+                .map_err(HostError::into_http)?
         {
             status = ProcessStatus::Exited;
         }
@@ -533,7 +542,10 @@ pub async fn close(app: &App, process_id: &str) -> AppResult<ClosedProcesses> {
             } else if process.running()
                 && let Some(pty) = &process.pty_process_id
             {
-                app.terminals.stop(pty).await.map_err(HostError::into_http)?;
+                app.terminals
+                    .stop(pty)
+                    .await
+                    .map_err(HostError::into_http)?;
             }
             ids.push(process.id.clone());
         }
@@ -673,7 +685,10 @@ pub async fn stop_project(app: &App, project_id: &str) -> AppResult<()> {
     .await?;
     for row in rows.iter().filter(|row| row.running()) {
         if let Some(pty) = &row.pty_process_id {
-            app.terminals.stop(pty).await.map_err(HostError::into_http)?;
+            app.terminals
+                .stop(pty)
+                .await
+                .map_err(HostError::into_http)?;
         }
     }
     for pty in rows.iter().filter_map(|row| row.pty_process_id.as_deref()) {
@@ -706,9 +721,10 @@ pub async fn reconcile(db: &Database, inventory: &[HostTerminal]) -> AppResult<u
         .iter()
         .map(|terminal| (terminal.process_id.as_str(), terminal))
         .collect::<HashMap<_, _>>();
-    let rows = sqlx::query_as::<_, Row>(select_rows!("where status = 'running' and kind != 'agent'"))
-        .fetch_all(db.read())
-        .await?;
+    let rows =
+        sqlx::query_as::<_, Row>(select_rows!("where status = 'running' and kind != 'agent'"))
+            .fetch_all(db.read())
+            .await?;
     let now = now_iso();
     let mut ended = 0;
     for row in rows {
@@ -717,13 +733,15 @@ pub async fn reconcile(db: &Database, inventory: &[HostTerminal]) -> AppResult<u
             .as_deref()
             .and_then(|pty| terminals.get(pty));
         if let Some(terminal) = terminal.filter(|terminal| terminal.status == "running") {
-            sqlx::query("update processes set activity = ?, updated_at = ? where id = ? and activity != ?")
-                .bind(&terminal.activity)
-                .bind(&now)
-                .bind(&row.id)
-                .bind(&terminal.activity)
-                .execute(db.write())
-                .await?;
+            sqlx::query(
+                "update processes set activity = ?, updated_at = ? where id = ? and activity != ?",
+            )
+            .bind(&terminal.activity)
+            .bind(&now)
+            .bind(&row.id)
+            .bind(&terminal.activity)
+            .execute(db.write())
+            .await?;
             continue;
         }
         let code = terminal.and_then(|terminal| terminal.exit_code);
@@ -873,7 +891,7 @@ pub async fn pty_for(db: &Database, process_id: &str) -> AppResult<String> {
 }
 
 /// Types text, or pastes it, into a process's terminal, then submits it
-/// when asked. Integrated agents take prompts from M4.
+/// when asked. Integrated agent prompts go through `agents::prompts`.
 pub async fn send_input(
     app: &App,
     process_id: &str,

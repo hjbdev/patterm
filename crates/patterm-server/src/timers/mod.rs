@@ -30,7 +30,6 @@ pub(super) const OUTPUT_POLL: Duration = Duration::from_secs(1);
 const MAX_INSTRUCTIONS: usize = 1_024;
 pub(super) const EXCERPT_CHARS: usize = 300;
 
-
 mod format;
 mod runner;
 mod store;
@@ -312,7 +311,9 @@ impl Timers {
             Some(now + delay),
             now,
         );
-        self.register(app, saved, None).await?.ok_or_else(owner_gone)
+        self.register(app, saved, None)
+            .await?
+            .ok_or_else(owner_gone)
     }
 
     /// `idle_any` or `idle_all`.
@@ -333,7 +334,9 @@ impl Timers {
             deadline(now, options.max_wait_seconds),
             now,
         );
-        self.register(app, saved, None).await?.ok_or_else(owner_gone)
+        self.register(app, saved, None)
+            .await?
+            .ok_or_else(owner_gone)
     }
 
     /// `report_any` or `report_all`. A timer the watched processes have
@@ -355,7 +358,12 @@ impl Timers {
         let mut report_since = HashMap::new();
         for process_id in watched.iter().filter(|watched| !watched.contains(':')) {
             let cutoff = self
-                .report_cutoff(&app.db, options.owner_process_id.as_deref(), process_id, now)
+                .report_cutoff(
+                    &app.db,
+                    options.owner_process_id.as_deref(),
+                    process_id,
+                    now,
+                )
                 .await?;
             report_since.insert(process_id.clone(), cutoff);
         }
@@ -397,7 +405,9 @@ impl Timers {
             now,
         );
         saved.timer.pattern = Some(wait.pattern);
-        self.register(app, saved, None).await?.ok_or_else(owner_gone)
+        self.register(app, saved, None)
+            .await?
+            .ok_or_else(owner_gone)
     }
 
     /// Records that one agent gave another work, such as a follow-up
@@ -809,4 +819,3 @@ impl Timers {
         })
     }
 }
-

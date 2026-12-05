@@ -1,7 +1,7 @@
 //! One server's saved OAuth state, in today's `mcp_server_credentials`
-//! row shape. Each column is JSON text the TypeScript server wrote; the
-//! M8 importer copies rows unchanged, so these read them as they are and
-//! this crate writes back the same shapes.
+//! row shape. Each column is JSON text matching the TypeScript server;
+//! the cutover importer copies rows unchanged, so these read them as they
+//! are and this crate writes back the same shapes.
 
 use serde_json::Value;
 

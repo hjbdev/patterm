@@ -162,13 +162,12 @@ impl Agents {
             process_id: String,
             harness: String,
         }
-        let row: Row = sqlx::query_as::<_, Row>(
-            "select process_id, harness from sessions where id = ?",
-        )
-        .bind(session_id)
-        .fetch_optional(app.db.read())
-        .await?
-        .ok_or_else(|| not_found(session_id))?;
+        let row: Row =
+            sqlx::query_as::<_, Row>("select process_id, harness from sessions where id = ?")
+                .bind(session_id)
+                .fetch_optional(app.db.read())
+                .await?
+                .ok_or_else(|| not_found(session_id))?;
         // A new conversation in the process holds none of its memory yet.
         app.memory_push.forget(&row.process_id);
         lock(&self.processes).insert(row.process_id.clone(), session_id.to_owned());
@@ -516,12 +515,7 @@ impl Agents {
         Ok(())
     }
 
-    async fn mark_goal(
-        &self,
-        app: &App,
-        process_id: &str,
-        value: Option<&str>,
-    ) -> AppResult<()> {
+    async fn mark_goal(&self, app: &App, process_id: &str, value: Option<&str>) -> AppResult<()> {
         let changed = sqlx::query(
             "update processes set goal_status = ? where id = ? and status = 'running' and goal_status is not ?",
         )
@@ -835,12 +829,7 @@ impl Agents {
     /// One driver call on a live agent. A hibernated agent wakes for it,
     /// except to be interrupted, which it can't be, or for reads (a title,
     /// a delivery, a task's output), which find nothing until it wakes.
-    pub async fn command(
-        &self,
-        app: &App,
-        process_id: &str,
-        command: Command,
-    ) -> AppResult<Value> {
+    pub async fn command(&self, app: &App, process_id: &str, command: Command) -> AppResult<Value> {
         let session_id = self.live(process_id)?;
         if matches!(
             command,
@@ -861,7 +850,12 @@ impl Agents {
 
     /// Shows Patterm's approvals among the harness's permissions. They're
     /// what the agent waits on while the harness reports it working.
-    pub(crate) async fn with_approvals(&self, app: &App, process_id: &str, snapshot: &mut Snapshot) {
+    pub(crate) async fn with_approvals(
+        &self,
+        app: &App,
+        process_id: &str,
+        snapshot: &mut Snapshot,
+    ) {
         let approvals = app.approvals.pending_for(process_id);
         if approvals.is_empty() {
             return;
@@ -933,10 +927,7 @@ impl Agents {
                 .await;
         }
         if let Some(session_id) = self.session_of(process_id) {
-            app.harnesses
-                .stop(&session_id)
-                .await
-                .map_err(host_error)?;
+            app.harnesses.stop(&session_id).await.map_err(host_error)?;
             return self
                 .exited(app, &session_id, process_id, "stopped", None)
                 .await;

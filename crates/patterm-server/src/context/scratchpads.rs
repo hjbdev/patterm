@@ -50,7 +50,17 @@ impl Row {
 }
 
 // What a read returns of the body.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+    schemars::JsonSchema,
+)]
 #[schemars(description = "")]
 #[serde(rename_all = "snake_case")]
 pub enum ReadMode {
@@ -236,49 +246,37 @@ pub async fn update(
     let title = changes.title.unwrap_or(row.title);
     let updated_at = now_iso();
     let updated = match changes.revision {
-        Some(revision) => {
-            sqlx::query(
-                "update scratchpads set title = ?, body = ?, status = ?,
+        Some(revision) => sqlx::query(
+            "update scratchpads set title = ?, body = ?, status = ?,
                    revision = revision + 1, updated_at = ?
                  where id = ? and project_id = ? and revision = ?",
-            )
-            .bind(&title)
-            .bind(&body)
-            .bind(&status)
-            .bind(&updated_at)
-            .bind(id)
-            .bind(&actor.project_id)
-            .bind(revision)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-        }
-        None => {
-            sqlx::query(
-                "update scratchpads set title = ?, body = ?, status = ?,
+        )
+        .bind(&title)
+        .bind(&body)
+        .bind(&status)
+        .bind(&updated_at)
+        .bind(id)
+        .bind(&actor.project_id)
+        .bind(revision)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected(),
+        None => sqlx::query(
+            "update scratchpads set title = ?, body = ?, status = ?,
                    revision = revision + 1, updated_at = ?
                  where id = ? and project_id = ?",
-            )
-            .bind(&title)
-            .bind(&body)
-            .bind(&status)
-            .bind(&updated_at)
-            .bind(id)
-            .bind(&actor.project_id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected()
-        }
+        )
+        .bind(&title)
+        .bind(&body)
+        .bind(&status)
+        .bind(&updated_at)
+        .bind(id)
+        .bind(&actor.project_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected(),
     };
-    check_revision_write(
-        tx,
-        Table::Scratchpads,
-        id,
-        actor,
-        updated,
-        changes.revision,
-    )
-    .await?;
+    check_revision_write(tx, Table::Scratchpads, id, actor, updated, changes.revision).await?;
     let event = if append {
         "scratchpad.appended"
     } else {

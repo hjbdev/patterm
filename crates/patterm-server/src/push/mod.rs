@@ -161,9 +161,12 @@ impl Push {
             .iter()
             .any(|key| key.is_empty() || key.chars().count() > KEY_LIMIT)
         {
-            return Err(AppError::refused("keys.p256dh and keys.auth are 1 to 256 characters"));
+            return Err(AppError::refused(
+                "keys.p256dh and keys.auth are 1 to 256 characters",
+            ));
         }
-        webpush::check_subscription(&p256dh, &auth).map_err(|error| AppError::refused(error.to_string()))?;
+        webpush::check_subscription(&p256dh, &auth)
+            .map_err(|error| AppError::refused(error.to_string()))?;
         let label = input.label.unwrap_or_default().trim().to_owned();
         if label.chars().count() > LABEL_LIMIT {
             return Err(AppError::refused(format!(

@@ -277,7 +277,10 @@ async fn list(call: Call, args: List) -> AppResult<WorktreeList> {
 }
 
 async fn abandon(call: Call, args: Abandon) -> AppResult<Value> {
-    let worktree_id = call.caller.worktree_for(&call.app.db, &args.worktree_id).await?;
+    let worktree_id = call
+        .caller
+        .worktree_for(&call.app.db, &args.worktree_id)
+        .await?;
     Ok(serde_json::to_value(
         worktrees::abandon(&call.app, &worktree_id, &agent(&call)).await?,
     )?)
@@ -286,8 +289,10 @@ async fn abandon(call: Call, args: Abandon) -> AppResult<Value> {
 async fn worktree(call: &Call, worktree_id: Option<&str>) -> AppResult<String> {
     match worktree_id {
         Some(worktree_id) => call.caller.worktree_for(&call.app.db, worktree_id).await,
-        None => session_worktrees::default_worktree_id(&call.app.db, Some(&call.caller.session_id))
-            .await,
+        None => {
+            session_worktrees::default_worktree_id(&call.app.db, Some(&call.caller.session_id))
+                .await
+        }
     }
 }
 

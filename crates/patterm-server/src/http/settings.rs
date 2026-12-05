@@ -94,8 +94,13 @@ async fn control_auto_summaries(
     ApiJson(input): ApiJson<SummaryControl>,
 ) -> AppResult<Json<serde_json::Value>> {
     Ok(Json(
-        crate::auto_summaries::control(&app, &input.session_id, &input.operation, &input.project_id)
-            .await?,
+        crate::auto_summaries::control(
+            &app,
+            &input.session_id,
+            &input.operation,
+            &input.project_id,
+        )
+        .await?,
     ))
 }
 

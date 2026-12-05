@@ -44,7 +44,11 @@ pub(super) async fn next_held(db: &Database, process_id: &str) -> AppResult<Opti
     .await?)
 }
 
-pub(super) async fn held(db: &Database, process_id: &str, message_id: &str) -> AppResult<Option<Held>> {
+pub(super) async fn held(
+    db: &Database,
+    process_id: &str,
+    message_id: &str,
+) -> AppResult<Option<Held>> {
     Ok(sqlx::query_as::<_, Held>(concat!(
         held_select!(),
         " where process_id = ? and message_id = ?",
@@ -114,7 +118,11 @@ pub(super) async fn record(
     Ok(())
 }
 
-pub(super) async fn remove_submission(db: &Database, process_id: &str, message_id: &str) -> AppResult<()> {
+pub(super) async fn remove_submission(
+    db: &Database,
+    process_id: &str,
+    message_id: &str,
+) -> AppResult<()> {
     sqlx::query("delete from integrated_submissions where process_id = ? and message_id = ?")
         .bind(process_id)
         .bind(message_id)
@@ -123,13 +131,27 @@ pub(super) async fn remove_submission(db: &Database, process_id: &str, message_i
     Ok(())
 }
 
-pub(super) async fn claim_held(db: &Database, process_id: &str, row: &Held, hash: &str) -> AppResult<()> {
+pub(super) async fn claim_held(
+    db: &Database,
+    process_id: &str,
+    row: &Held,
+    hash: &str,
+) -> AppResult<()> {
     sqlx::query("delete from integrated_held_prompts where process_id = ? and message_id = ?")
         .bind(process_id)
         .bind(&row.message_id)
         .execute(db.write())
         .await?;
-    record(db, process_id, &row.message_id, hash, "uncertain", None, None).await
+    record(
+        db,
+        process_id,
+        &row.message_id,
+        hash,
+        "uncertain",
+        None,
+        None,
+    )
+    .await
 }
 
 /// Puts a claimed prompt back in its place: held when it definitively
@@ -145,7 +167,16 @@ pub(super) async fn release_held(
     if state == "held" {
         remove_submission(db, process_id, &row.message_id).await?;
     } else {
-        record(db, process_id, &row.message_id, hash, "uncertain", None, error).await?;
+        record(
+            db,
+            process_id,
+            &row.message_id,
+            hash,
+            "uncertain",
+            None,
+            error,
+        )
+        .await?;
     }
     sqlx::query(
         "insert into integrated_held_prompts
@@ -169,4 +200,3 @@ pub(super) async fn release_held(
 pub(super) fn conflict(message: impl Into<String>) -> AppError {
     AppError::http(StatusCode::CONFLICT, message.into())
 }
-

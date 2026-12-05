@@ -1,5 +1,5 @@
-//! Keyword search over app records: sessions and timeline events, and
-//! (from M6) conversation history.
+//! Keyword search over app records: sessions, timeline events, and
+//! conversation history.
 
 use std::collections::BTreeMap;
 

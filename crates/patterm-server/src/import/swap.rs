@@ -10,12 +10,8 @@ use anyhow::{Context as _, bail, ensure};
 /// and renames `target` to `live` on the same filesystem. If the second rename
 /// fails, attempts to roll back `backup -> live` before returning the error.
 pub fn swap_live(live: &Path, target: &Path) -> anyhow::Result<PathBuf> {
-    let live_parent = live
-        .parent()
-        .context("live directory has no parent")?;
-    let target_parent = target
-        .parent()
-        .context("target directory has no parent")?;
+    let live_parent = live.parent().context("live directory has no parent")?;
+    let target_parent = target.parent().context("target directory has no parent")?;
     let live_dev = std::fs::metadata(live_parent)
         .with_context(|| format!("reading {}", live_parent.display()))?
         .dev();
@@ -47,9 +43,8 @@ pub fn swap_live(live: &Path, target: &Path) -> anyhow::Result<PathBuf> {
                 live.display()
             );
         }
-        return Err(error).with_context(|| {
-            format!("moving {} to {} failed", target.display(), live.display())
-        });
+        return Err(error)
+            .with_context(|| format!("moving {} to {} failed", target.display(), live.display()));
     }
     Ok(backup)
 }

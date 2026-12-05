@@ -6,9 +6,8 @@
 //! Conversation-history results from `history.db` join each search, as the
 //! TypeScript server's did ([`history_results`]).
 //!
-//! Sessions are indexed on their harness, role, working directory and last
-//! title. `last_summary`, `resume_id` and `resume_status` join the index
-//! when M4 adds them to `sessions` (`session_artifacts` marks where).
+//! Sessions are indexed on their harness, role, working directory, and last
+//! title (`session_artifacts` tracks indexed fields for `sessions`).
 
 use std::collections::BTreeMap;
 
@@ -177,12 +176,13 @@ async fn target(
     Ok(match row.kind.as_str() {
         "timeline" => base(Some("timeline")),
         "session" => {
-            let process_id: Option<String> =
-                sqlx::query_scalar::<_, Option<String>>("select process_id from sessions where id = ?")
-                    .bind(&row.owner_id)
-                    .fetch_optional(db.read())
-                    .await?
-                    .flatten();
+            let process_id: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+                "select process_id from sessions where id = ?",
+            )
+            .bind(&row.owner_id)
+            .fetch_optional(db.read())
+            .await?
+            .flatten();
             SearchTarget {
                 terminal_process_id: process_id,
                 ..base(Some("agents"))
@@ -244,10 +244,7 @@ pub async fn forget_project(db: &Database, project_id: &str) -> AppResult<()> {
 }
 
 /// Drops a removed project's rows inside the caller's open writer transaction.
-pub async fn forget_project_in(
-    tx: &mut sqlx::SqliteConnection,
-    project_id: &str,
-) -> AppResult<()> {
+pub async fn forget_project_in(tx: &mut sqlx::SqliteConnection, project_id: &str) -> AppResult<()> {
     sqlx::query(
         "delete from app_artifacts_fts_rows where fts_rowid in
            (select rowid from app_artifacts_fts where project_id = ?)",
@@ -263,7 +260,7 @@ pub async fn forget_project_in(
 }
 
 /// [`rebuild_index`] in transactions of at most `batch` artifacts, for the
-/// M8 importer's private staging database, which nothing else reads or
+/// cutover importer's private staging database, which nothing else reads or
 /// writes meanwhile. The version is written last, so an interrupted rebuild
 /// runs again. Returns how many artifacts it indexed.
 pub async fn rebuild_index_in_batches(db: &Database, batch: usize) -> AppResult<usize> {

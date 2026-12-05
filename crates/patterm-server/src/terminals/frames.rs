@@ -23,8 +23,8 @@ pub const LIFECYCLE: u8 = 0x06;
 /// three sequence numbers.
 const DAMAGE_PROCESS_ID_OFFSET: usize = 2 + 1 + 4 + 4 + 4;
 
-/// The lifecycle fields the server acts on or passes on. Titles and
-/// notifications (M4) reach no client yet.
+/// The lifecycle fields the server acts on or passes on; terminal-frame titles
+/// and notifications are not forwarded here.
 #[derive(Debug, Deserialize)]
 struct Lifecycle {
     process_id: String,
@@ -49,7 +49,8 @@ pub async fn consume(app: App, mut frames: mpsc::Receiver<Frame>) {
             match damage_process_id(&frame.payload) {
                 Some(process_id) => {
                     let process_id = process_id.to_owned();
-                    app.sockets.send_frame(&process_id, Bytes::from(frame.payload));
+                    app.sockets
+                        .send_frame(&process_id, Bytes::from(frame.payload));
                 }
                 None => tracing::warn!("a terminal host sent an unreadable damage frame"),
             }

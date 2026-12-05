@@ -880,7 +880,9 @@ fn relative_path(path: &str) -> AppResult<&str> {
     let windows_absolute = path.starts_with('\\')
         || matches!(path.as_bytes(), [drive, b':', ..] if drive.is_ascii_alphabetic());
     if path.is_empty() || path.len() > 4096 {
-        return Err(AppError::refused("path must be 1 to 4096 characters".to_owned()));
+        return Err(AppError::refused(
+            "path must be 1 to 4096 characters".to_owned(),
+        ));
     }
     if path.contains('\0') || path.starts_with('/') || windows_absolute {
         return Err(AppError::refused(
@@ -888,7 +890,9 @@ fn relative_path(path: &str) -> AppResult<&str> {
         ));
     }
     if path.split(['/', '\\']).any(|segment| segment == "..") {
-        return Err(AppError::refused("path must not contain \"..\" segments".to_owned()));
+        return Err(AppError::refused(
+            "path must not contain \"..\" segments".to_owned(),
+        ));
     }
     Ok(path)
 }
@@ -914,7 +918,9 @@ async fn contained_path(root: &Path, path: &str) -> AppResult<Option<PathBuf>> {
         Err(error) => return Err(error.into()),
     };
     if !parent.starts_with(&real_root) {
-        return Err(AppError::refused(format!("{path} resolves outside the worktree")));
+        return Err(AppError::refused(format!(
+            "{path} resolves outside the worktree"
+        )));
     }
     Ok(Some(parent.join(name)))
 }

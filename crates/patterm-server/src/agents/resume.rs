@@ -73,7 +73,9 @@ pub async fn resume(app: &App, input: Conversation) -> AppResult<HistoryResumed>
     // final check, which refuses to close a tab that gained work.
     let decided_at = crate::time::now_iso();
     let replace = match input.replace_process_id.as_deref() {
-        Some(process_id) if replaceable(app, process_id, &input.project_id, &decided_at).await? => {
+        Some(process_id)
+            if replaceable(app, process_id, &input.project_id, &decided_at).await? =>
+        {
             Some(process_id.to_owned())
         }
         _ => None,
@@ -148,10 +150,8 @@ pub async fn resume(app: &App, input: Conversation) -> AppResult<HistoryResumed>
             // Service-owned: a browser disconnect must not strand the old tab
             // between the host's stop and its rows. Dropping the await
             // detaches the task, which keeps the admission chain to the end.
-            match tokio::spawn(
-                async move { close_if_still_empty(&app, &process_id, &since).await },
-            )
-            .await
+            match tokio::spawn(async move { close_if_still_empty(&app, &process_id, &since).await })
+                .await
             {
                 Ok(replaced) => replaced,
                 Err(error) => {
@@ -268,12 +268,7 @@ async fn replaceable(
 
 /// Whether the tab has gained work since `since`, or can't be verified as
 /// empty. Any doubt keeps both tabs.
-async fn still_empty(
-    agents: &Agents,
-    app: Option<&App>,
-    process_id: &str,
-    since: &str,
-) -> bool {
+async fn still_empty(agents: &Agents, app: Option<&App>, process_id: &str, since: &str) -> bool {
     // A hibernated tab's snapshot may be a restored placeholder with no
     // transcript; waking it is not something a replacement may decide.
     if agents.is_hibernated(process_id) {
@@ -285,12 +280,13 @@ async fn still_empty(
     if !matches!(agents.prompt_pending(&app.db, process_id).await, Ok(false)) {
         return false;
     }
-    let activity: Option<String> = sqlx::query_scalar("select activity from processes where id = ?")
-        .bind(process_id)
-        .fetch_optional(app.db.read())
-        .await
-        .ok()
-        .flatten();
+    let activity: Option<String> =
+        sqlx::query_scalar("select activity from processes where id = ?")
+            .bind(process_id)
+            .fetch_optional(app.db.read())
+            .await
+            .ok()
+            .flatten();
     if !matches!(activity.as_deref(), Some("idle" | "error")) {
         return false;
     }

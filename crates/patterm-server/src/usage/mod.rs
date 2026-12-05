@@ -262,7 +262,12 @@ impl Usage {
     /// Writes one snapshot's windows and their history points in one writer
     /// transaction. `seen` changes only after the commit, so a transient
     /// failure leaves the observation eligible for the next identical replay.
-    async fn store_limits(&self, db: &Database, harness: &str, windows: &[Window]) -> AppResult<()> {
+    async fn store_limits(
+        &self,
+        db: &Database,
+        harness: &str,
+        windows: &[Window],
+    ) -> AppResult<()> {
         let pending: Vec<&Window> = windows
             .iter()
             .filter(|window| !self.completed(harness, window))
@@ -384,7 +389,8 @@ impl Usage {
             .filter(|group| group.day >= first)
             .cloned()
             .collect();
-        self.build(app, range, Some(reader), groups, now, detail).await
+        self.build(app, range, Some(reader), groups, now, detail)
+            .await
     }
 
     /// Forgets cached history-derived figures after a deletion changes rows

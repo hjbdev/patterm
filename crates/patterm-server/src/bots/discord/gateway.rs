@@ -109,7 +109,9 @@ async fn run_at(
             |session| format!("{}/?v=10&encoding=json", session.resume_url),
         );
         let outcome = match connect(&url).await {
-            Ok(mut socket) => session_loop(&mut socket, &token, &mut stop, &mut state, &events).await,
+            Ok(mut socket) => {
+                session_loop(&mut socket, &token, &mut stop, &mut state, &events).await
+            }
             Err(message) => {
                 if stopping(&mut stop) {
                     let _ = events.send(Event::Status(GatewayStatus::Stopped));

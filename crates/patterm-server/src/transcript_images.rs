@@ -52,7 +52,8 @@ pub async fn read(directory: &Path, sha256: &str) -> Option<TranscriptImage> {
             return None;
         }
         let bytes = tokio::fs::read(&filename).await.ok()?;
-        let intact = image_mime(&bytes) == Some(mime) && hex::encode(Sha256::digest(&bytes)) == sha256;
+        let intact =
+            image_mime(&bytes) == Some(mime) && hex::encode(Sha256::digest(&bytes)) == sha256;
         return intact.then(|| TranscriptImage {
             mime: mime.to_owned(),
             data: base64::engine::general_purpose::STANDARD.encode(&bytes),

@@ -64,11 +64,7 @@ pub async fn host_named(db: &Database, name: &str) -> AppResult<hosts::Peer> {
 }
 
 /// The project on the other host that a local project is linked to.
-pub async fn remote_project(
-    db: &Database,
-    host_id: &str,
-    project_id: &str,
-) -> AppResult<String> {
+pub async fn remote_project(db: &Database, host_id: &str, project_id: &str) -> AppResult<String> {
     if let Some(remote) = projects::remote_project_on(db.read(), host_id, project_id).await? {
         return Ok(remote);
     }
@@ -156,7 +152,9 @@ pub async fn routine(
     agent: RoutineAgent,
 ) -> AppResult<Value> {
     if !REMOTE_ROUTINE_TOOLS.contains(&tool) {
-        return Err(AppError::refused(format!("{tool} cannot run on another host.")));
+        return Err(AppError::refused(format!(
+            "{tool} cannot run on another host."
+        )));
     }
     let remote = remote_project(&app.db, host_id, project_id).await?;
     let name = peer_name(&app.db, host_id).await?;
@@ -193,14 +191,7 @@ pub async fn remote_processes(
         };
         let arguments = arguments.clone();
         listed.push(async move {
-            let result = read(
-                app,
-                project_id,
-                &host.host_id,
-                "list_processes",
-                arguments,
-            )
-            .await;
+            let result = read(app, project_id, &host.host_id, "list_processes", arguments).await;
             (host, result)
         });
     }
@@ -240,4 +231,3 @@ fn display(value: &Value) -> String {
         other => other.to_string(),
     }
 }
-

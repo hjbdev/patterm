@@ -79,11 +79,10 @@ impl Database {
         if has_table.is_none() {
             return Ok(0);
         }
-        let count: i64 = sqlx::query_scalar(
-            "select count(*) from _sqlx_migrations where success = 1",
-        )
-        .fetch_one(&self.writer)
-        .await?;
+        let count: i64 =
+            sqlx::query_scalar("select count(*) from _sqlx_migrations where success = 1")
+                .fetch_one(&self.writer)
+                .await?;
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
@@ -200,7 +199,9 @@ async fn read_applied(file: &Path, database: &str) -> Result<Vec<(i64, String)>,
         .filename(file)
         .read_only(true)
         .busy_timeout(BUSY_TIMEOUT);
-    let mut connection = SqliteConnection::connect_with(&options).await.map_err(read)?;
+    let mut connection = SqliteConnection::connect_with(&options)
+        .await
+        .map_err(read)?;
     let has_sqlx: Option<i64> = sqlx::query_scalar(
         "select 1 from sqlite_master where type = 'table' and name = '_sqlx_migrations'",
     )

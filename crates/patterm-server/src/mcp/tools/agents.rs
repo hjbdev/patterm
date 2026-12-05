@@ -81,7 +81,9 @@ async fn spawn(call: Call, args: Spawn) -> AppResult<Value> {
             .map(str::to_owned)
     };
     if args.conversation_id.is_some() && args.agent.is_some() {
-        return Err(AppError::refused("spawn_agent infers agent from conversation_id"));
+        return Err(AppError::refused(
+            "spawn_agent infers agent from conversation_id",
+        ));
     }
     if args.conversation_id.is_some() && args.worktree_id.is_some() {
         return Err(AppError::refused(

@@ -33,9 +33,7 @@ async fn summary(
 }
 
 async fn plans(State(app): State<App>) -> AppResult<Json<UsagePlanSettings>> {
-    Ok(Json(
-        settings::read::<UsagePlanSettings>(&app.db).await?,
-    ))
+    Ok(Json(settings::read::<UsagePlanSettings>(&app.db).await?))
 }
 
 async fn update_plans(

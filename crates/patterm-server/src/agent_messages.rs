@@ -126,13 +126,8 @@ impl Deliver for Live {
         from_process_id: &'a str,
     ) -> Delivery<'a> {
         Box::pin(async move {
-            match crate::bots::relay::Relay::deliver_notice(
-                app,
-                process_id,
-                text,
-                from_process_id,
-            )
-            .await
+            match crate::bots::relay::Relay::deliver_notice(app, process_id, text, from_process_id)
+                .await
             {
                 Ok(typed) => Ok(typed),
                 Err(error) if error.status_code().is_client_error() => {

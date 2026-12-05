@@ -739,17 +739,17 @@ async fn harness_settings_round_trip() {
     let images = server._data.path().join("transcript-images");
     let events = app.events.fake();
     let get = |path: String| app.get(&path).header("host", HOST);
-        let put = |body: serde_json::Value| {
-            app.put("/api/settings/harness-presets")
-                .header("host", HOST)
-                .header("origin", ORIGIN)
-                .json(body)
-        };
-        let seeded: Vec<_> = ["claude", "codex", "opencode", "agy"]
+    let put = |body: serde_json::Value| {
+        app.put("/api/settings/harness-presets")
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(body)
+    };
+    let seeded: Vec<_> = ["claude", "codex", "opencode", "agy"]
             .iter()
             .map(|harness| json!({ "id": format!("preset_default_{harness}"), "harness": harness, "name": "Default", "model": null, "reasoning": null, "serviceTier": null, "look": null }))
             .collect();
-        get("/api/settings/harness-presets".into())
+    get("/api/settings/harness-presets".into())
             .await
             .assert_ok()
             .assert_exact_json(json!({
@@ -757,28 +757,28 @@ async fn harness_settings_round_trip() {
                 "defaultPresetIdByHarness": { "claude": "preset_default_claude", "codex": "preset_default_codex", "opencode": "preset_default_opencode", "agy": "preset_default_agy" }
             }));
 
-        for refused in [
-            json!({ "presets": [{ "id": "a", "harness": "claude", "name": "x", "reasoning": "high" }] }),
-            json!({ "presets": [{ "id": "a", "harness": "claude", "name": "x", "model": "m", "serviceTier": "priority" }] }),
-            json!({ "presets": [{ "id": "a", "harness": "codex", "name": "x" }, { "id": "b", "harness": "codex", "name": "X" }] }),
-            json!({ "presets": [{ "id": "a", "harness": "codex", "name": "   " }] }),
-            json!({ "presets": [], "defaultPresetIdByHarness": { "codex": "missing" } }),
-            json!({ "presets": [{ "id": "a", "harness": "rawpty", "name": "x" }] }),
-        ] {
-            put(refused).await.assert_status(422);
-        }
+    for refused in [
+        json!({ "presets": [{ "id": "a", "harness": "claude", "name": "x", "reasoning": "high" }] }),
+        json!({ "presets": [{ "id": "a", "harness": "claude", "name": "x", "model": "m", "serviceTier": "priority" }] }),
+        json!({ "presets": [{ "id": "a", "harness": "codex", "name": "x" }, { "id": "b", "harness": "codex", "name": "X" }] }),
+        json!({ "presets": [{ "id": "a", "harness": "codex", "name": "   " }] }),
+        json!({ "presets": [], "defaultPresetIdByHarness": { "codex": "missing" } }),
+        json!({ "presets": [{ "id": "a", "harness": "rawpty", "name": "x" }] }),
+    ] {
+        put(refused).await.assert_status(422);
+    }
 
-        // Strings are trimmed, a look this version can't draw reads as none,
-        // and unknown fields are dropped.
-        let look = json!({ "color": "teal", "shape": "egg", "finish": "soft", "marking": "none", "eyes": "dots", "mouth": "smile", "cheeks": true, "hat": "none", "accent": "pink", "idle": "blink" });
-        let saved = json!({
-            "presets": [
-                { "id": "preset_fast", "harness": "codex", "name": "Fast", "model": "gpt-5.5", "reasoning": "high", "serviceTier": "priority", "look": look },
-                { "id": "preset_deep", "harness": "claude", "name": "Deep", "model": null, "reasoning": null, "serviceTier": null, "look": null }
-            ],
-            "defaultPresetIdByHarness": { "claude": null, "codex": "preset_fast", "opencode": null, "agy": null }
-        });
-        put(json!({
+    // Strings are trimmed, a look this version can't draw reads as none,
+    // and unknown fields are dropped.
+    let look = json!({ "color": "teal", "shape": "egg", "finish": "soft", "marking": "none", "eyes": "dots", "mouth": "smile", "cheeks": true, "hat": "none", "accent": "pink", "idle": "blink" });
+    let saved = json!({
+        "presets": [
+            { "id": "preset_fast", "harness": "codex", "name": "Fast", "model": "gpt-5.5", "reasoning": "high", "serviceTier": "priority", "look": look },
+            { "id": "preset_deep", "harness": "claude", "name": "Deep", "model": null, "reasoning": null, "serviceTier": null, "look": null }
+        ],
+        "defaultPresetIdByHarness": { "claude": null, "codex": "preset_fast", "opencode": null, "agy": null }
+    });
+    put(json!({
             "presets": [
                 { "id": "preset_fast", "harness": "codex", "name": " Fast ", "model": "gpt-5.5", "reasoning": "high", "serviceTier": "priority", "look": look, "retired": 1 },
                 { "id": "preset_deep", "harness": "claude", "name": "Deep", "look": { "color": "chartreuse" } }
@@ -788,40 +788,55 @@ async fn harness_settings_round_trip() {
         .await
         .assert_ok()
         .assert_exact_json(&saved);
-        get("/api/settings/harness-presets".into()).await.assert_exact_json(&saved);
-        events.assert_dispatched_times::<DataChanged>(1);
+    get("/api/settings/harness-presets".into())
+        .await
+        .assert_exact_json(&saved);
+    events.assert_dispatched_times::<DataChanged>(1);
 
-        get("/api/harnesses/models".into())
+    get("/api/harnesses/models".into())
             .await
             .assert_ok()
             .assert_exact_json(json!({ "providers": { "claude": null, "codex": null, "opencode": null, "agy": null } }));
-        get("/api/harnesses".into()).await.assert_ok().assert_exact_json(json!({ "harnesses": [] }));
+    get("/api/harnesses".into())
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "harnesses": [] }));
 
-        let png = PNG.split_once(',').expect("data URL").1;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(png).expect("PNG");
-        let hash = hex::encode(sha2::Digest::finalize(sha2::Digest::chain_update(
-            <sha2::Sha256 as sha2::Digest>::new(),
-            &bytes,
-        )));
-        get(format!("/api/transcript-images/{hash}")).await.assert_status(404);
-        std::fs::create_dir_all(&images).expect("image directory");
-        std::fs::write(
-            images.join(format!("{hash}.png")),
-            base64::engine::general_purpose::STANDARD.decode(png).expect("PNG"),
-        )
-        .expect("stored image");
-        get(format!("/api/transcript-images/{hash}"))
-            .await
-            .assert_ok()
-            .assert_exact_json(json!({ "mime": "image/png", "data": png }));
-        // A file that isn't what its name says is never served.
-        let other = "cd".repeat(32);
-        std::fs::write(images.join(format!("{other}.png")), b"GIF89a....").expect("wrong type");
-        get(format!("/api/transcript-images/{other}")).await.assert_status(404);
-        // Nor one whose bytes don't hash to its name.
-        let renamed = "ef".repeat(32);
-        std::fs::write(images.join(format!("{renamed}.png")), &bytes).expect("renamed");
-        get(format!("/api/transcript-images/{renamed}")).await.assert_status(404);
+    let png = PNG.split_once(',').expect("data URL").1;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(png)
+        .expect("PNG");
+    let hash = hex::encode(sha2::Digest::finalize(sha2::Digest::chain_update(
+        <sha2::Sha256 as sha2::Digest>::new(),
+        &bytes,
+    )));
+    get(format!("/api/transcript-images/{hash}"))
+        .await
+        .assert_status(404);
+    std::fs::create_dir_all(&images).expect("image directory");
+    std::fs::write(
+        images.join(format!("{hash}.png")),
+        base64::engine::general_purpose::STANDARD
+            .decode(png)
+            .expect("PNG"),
+    )
+    .expect("stored image");
+    get(format!("/api/transcript-images/{hash}"))
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "mime": "image/png", "data": png }));
+    // A file that isn't what its name says is never served.
+    let other = "cd".repeat(32);
+    std::fs::write(images.join(format!("{other}.png")), b"GIF89a....").expect("wrong type");
+    get(format!("/api/transcript-images/{other}"))
+        .await
+        .assert_status(404);
+    // Nor one whose bytes don't hash to its name.
+    let renamed = "ef".repeat(32);
+    std::fs::write(images.join(format!("{renamed}.png")), &bytes).expect("renamed");
+    get(format!("/api/transcript-images/{renamed}"))
+        .await
+        .assert_status(404);
     get("/api/transcript-images/..%2Fapp.db".into())
         .await
         .assert_status(404);
@@ -833,73 +848,99 @@ async fn settings_round_trip() {
     let app = &server.app;
     let events = app.events.fake();
     let defaults = json!({
-            "uiFont": { "preset": "inter", "customFamily": "" },
-            "terminalFont": { "preset": "jetbrains-nerd", "customFamily": "" },
-            "terminalFontSizePx": 14,
-            "mobileTerminalFontSizePx": 12,
-            "terminalContainer": true,
-            "conversationFontSizePx": 14,
-            "mobileConversationFontSizePx": 14,
-            "conversationWidth": "default",
-            "conversationBreakout": "off",
-            "conversationToolNames": false,
-            "historyImportToasts": true,
-            "diffViewer": "drawer",
-            "personalProject": false
-        });
-        let get = |path: &'static str| app.get(path).header("host", HOST);
-        let put = |path: &'static str, body: serde_json::Value| {
-            app.put(path).header("host", HOST).header("origin", ORIGIN).json(body)
-        };
-        get("/api/settings/appearance").await.assert_ok().assert_exact_json(&defaults);
-        get("/api/settings/layout").await.assert_exact_json(json!({ "terminalWidthPercent": 100 }));
-        get("/api/settings/sidebar")
-            .await
-            .assert_exact_json(json!({ "projects": [], "sections": [], "knownProjects": [], "knownSections": [] }));
-
-        // Missing fields take defaults, unknown ones are dropped, sizes round
-        // after the range check, and a custom family is trimmed.
-        let mut saved = defaults.clone();
-        saved["terminalFont"] = json!({ "preset": "comic-mono", "customFamily": "Iosevka Term" });
-        saved["terminalFontSizePx"] = json!(24);
-        saved["conversationFontSizePx"] = json!(14);
-        saved["personalProject"] = json!(true);
-        put(
-            "/api/settings/appearance",
-            json!({
-                "terminalFont": { "preset": "comic-mono", "customFamily": "  Iosevka Term " },
-                "terminalFontSizePx": 23.6,
-                "conversationFontSizePx": 13.5,
-                "personalProject": true,
-                "retired": "ignored"
-            }),
-        )
+        "uiFont": { "preset": "inter", "customFamily": "" },
+        "terminalFont": { "preset": "jetbrains-nerd", "customFamily": "" },
+        "terminalFontSizePx": 14,
+        "mobileTerminalFontSizePx": 12,
+        "terminalContainer": true,
+        "conversationFontSizePx": 14,
+        "mobileConversationFontSizePx": 14,
+        "conversationWidth": "default",
+        "conversationBreakout": "off",
+        "conversationToolNames": false,
+        "historyImportToasts": true,
+        "diffViewer": "drawer",
+        "personalProject": false
+    });
+    let get = |path: &'static str| app.get(path).header("host", HOST);
+    let put = |path: &'static str, body: serde_json::Value| {
+        app.put(path)
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(body)
+    };
+    get("/api/settings/appearance")
         .await
         .assert_ok()
+        .assert_exact_json(&defaults);
+    get("/api/settings/layout")
+        .await
+        .assert_exact_json(json!({ "terminalWidthPercent": 100 }));
+    get("/api/settings/sidebar").await.assert_exact_json(
+        json!({ "projects": [], "sections": [], "knownProjects": [], "knownSections": [] }),
+    );
+
+    // Missing fields take defaults, unknown ones are dropped, sizes round
+    // after the range check, and a custom family is trimmed.
+    let mut saved = defaults.clone();
+    saved["terminalFont"] = json!({ "preset": "comic-mono", "customFamily": "Iosevka Term" });
+    saved["terminalFontSizePx"] = json!(24);
+    saved["conversationFontSizePx"] = json!(14);
+    saved["personalProject"] = json!(true);
+    put(
+        "/api/settings/appearance",
+        json!({
+            "terminalFont": { "preset": "comic-mono", "customFamily": "  Iosevka Term " },
+            "terminalFontSizePx": 23.6,
+            "conversationFontSizePx": 13.5,
+            "personalProject": true,
+            "retired": "ignored"
+        }),
+    )
+    .await
+    .assert_ok()
+    .assert_exact_json(&saved);
+    get("/api/settings/appearance")
+        .await
         .assert_exact_json(&saved);
-        get("/api/settings/appearance").await.assert_exact_json(&saved);
 
-        for refused in [
-            json!({ "terminalFontSizePx": 24.4 }),
-            json!({ "terminalFontSizePx": "14" }),
-            json!({ "diffViewer": "tree" }),
-            json!({ "uiFont": { "customFamily": "x".repeat(241) } }),
-        ] {
-            put("/api/settings/appearance", refused).await.assert_status(422);
-        }
-        get("/api/settings/appearance").await.assert_exact_json(&saved);
-
-        put("/api/settings/layout", json!({ "terminalWidthPercent": 99.5 }))
+    for refused in [
+        json!({ "terminalFontSizePx": 24.4 }),
+        json!({ "terminalFontSizePx": "14" }),
+        json!({ "diffViewer": "tree" }),
+        json!({ "uiFont": { "customFamily": "x".repeat(241) } }),
+    ] {
+        put("/api/settings/appearance", refused)
             .await
-            .assert_exact_json(json!({ "terminalWidthPercent": 100 }));
-        put("/api/settings/layout", json!({ "terminalWidthPercent": 29.5 })).await.assert_status(422);
-        let sidebar = json!({ "projects": ["project_1"], "sections": ["todos"], "knownProjects": ["project_1"], "knownSections": [] });
-        put("/api/settings/sidebar", sidebar.clone()).await.assert_exact_json(&sidebar);
-        get("/api/settings/sidebar").await.assert_exact_json(&sidebar);
+            .assert_status(422);
+    }
+    get("/api/settings/appearance")
+        .await
+        .assert_exact_json(&saved);
 
-        // Appearance and sidebar changes refresh the workbench; the layout is
-        // each browser's own.
-        events.assert_dispatched_times::<DataChanged>(2);
+    put(
+        "/api/settings/layout",
+        json!({ "terminalWidthPercent": 99.5 }),
+    )
+    .await
+    .assert_exact_json(json!({ "terminalWidthPercent": 100 }));
+    put(
+        "/api/settings/layout",
+        json!({ "terminalWidthPercent": 29.5 }),
+    )
+    .await
+    .assert_status(422);
+    let sidebar = json!({ "projects": ["project_1"], "sections": ["todos"], "knownProjects": ["project_1"], "knownSections": [] });
+    put("/api/settings/sidebar", sidebar.clone())
+        .await
+        .assert_exact_json(&sidebar);
+    get("/api/settings/sidebar")
+        .await
+        .assert_exact_json(&sidebar);
+
+    // Appearance and sidebar changes refresh the workbench; the layout is
+    // each browser's own.
+    events.assert_dispatched_times::<DataChanged>(2);
 
     // A stored value that no longer reads gives the defaults.
     sqlx::query("update settings set value = ? where key = 'ui.appearance.v1'")
@@ -907,87 +948,140 @@ async fn settings_round_trip() {
         .execute(app.db.write())
         .await
         .expect("overwrite");
-        get("/api/settings/appearance").await.assert_exact_json(&defaults);
+    get("/api/settings/appearance")
+        .await
+        .assert_exact_json(&defaults);
 
-        // Usage: the plans, and the summary for each range the page offers.
-        let plans = json!({
-            "currency": "GBP",
-            "usdRate": 0.764,
-            "plans": { "claude": null, "codex": null, "agy": null },
-            "runawayAlerts": true
-        });
-        get("/api/settings/usage-plans").await.assert_ok().assert_exact_json(&plans);
-        let mut chosen = plans.clone();
-        chosen["currency"] = json!("EUR");
-        chosen["plans"]["claude"] = json!(90.0);
-        put("/api/settings/usage-plans", json!({ "currency": " eur ", "plans": { "claude": 90 } }))
-            .await
-            .assert_ok()
-            .assert_exact_json(&chosen);
-        put("/api/settings/usage-plans", json!({ "usdRate": 0 })).await.assert_status(422);
-        get("/api/settings/usage-plans").await.assert_exact_json(&chosen);
-        let summary = get("/api/usage?days=7").await.assert_ok().json();
-        assert_eq!(summary["days"], json!(7));
-        assert_eq!(summary["dayKeys"].as_array().map(Vec::len), Some(7));
-        get("/api/usage?days=5").await.assert_status(422);
+    // Usage: the plans, and the summary for each range the page offers.
+    let plans = json!({
+        "currency": "GBP",
+        "usdRate": 0.764,
+        "plans": { "claude": null, "codex": null, "agy": null },
+        "runawayAlerts": true
+    });
+    get("/api/settings/usage-plans")
+        .await
+        .assert_ok()
+        .assert_exact_json(&plans);
+    let mut chosen = plans.clone();
+    chosen["currency"] = json!("EUR");
+    chosen["plans"]["claude"] = json!(90.0);
+    put(
+        "/api/settings/usage-plans",
+        json!({ "currency": " eur ", "plans": { "claude": 90 } }),
+    )
+    .await
+    .assert_ok()
+    .assert_exact_json(&chosen);
+    put("/api/settings/usage-plans", json!({ "usdRate": 0 }))
+        .await
+        .assert_status(422);
+    get("/api/settings/usage-plans")
+        .await
+        .assert_exact_json(&chosen);
+    let summary = get("/api/usage?days=7").await.assert_ok().json();
+    assert_eq!(summary["days"], json!(7));
+    assert_eq!(summary["dayKeys"].as_array().map(Vec::len), Some(7));
+    get("/api/usage?days=5").await.assert_status(422);
 
-        // Telemetry is off until turned on with a project key; each opt-in
-        // gets a new epoch, and reports under any other are refused.
-        let off = json!({ "enabled": false, "apiKey": "", "host": "us", "epoch": null });
-        get("/api/settings/telemetry").await.assert_ok().assert_exact_json(&off);
-        let report = |epoch: &str| json!({ "epoch": epoch, "clicks": { "Usage:button": 2 }, "views": { "usage": 1 } });
-        let post = |path: &'static str, body: serde_json::Value| {
-            app.post(path).header("host", HOST).header("origin", ORIGIN).json(body)
-        };
-        let stray = "00000000-0000-4000-8000-000000000000";
-        post("/api/telemetry/record", report(stray))
-            .await
-            .assert_exact_json(json!({ "accepted": false }));
-        let refused = put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": "not-a-key", "host": "eu" })).await;
-        refused.assert_status(422);
-        assert!(
-            refused.json()["errors"]["apiKey"]
-                .as_array()
-                .is_some_and(|messages| !messages.is_empty()),
-            "the validation error names apiKey: {}",
-            refused.json()
-        );
-        // Without a key, turning it on leaves it off.
-        put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": "", "host": "eu" }))
-            .await
-            .assert_exact_json(json!({ "enabled": false, "apiKey": "", "host": "eu", "epoch": null }));
-        let on = put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": " phc_test-key ", "host": "eu" }))
-            .await
-            .assert_ok()
-            .json();
-        let epoch = on["epoch"].as_str().expect("an epoch").to_owned();
-        assert_eq!(on["apiKey"], json!("phc_test-key"));
-        let again = put("/api/settings/telemetry", json!({ "enabled": true, "apiKey": "phc_test-key", "host": "us" }))
-            .await
-            .json();
-        assert_eq!(again["epoch"], json!(epoch), "a saved change keeps the opt-in");
-        post("/api/telemetry/record", report(stray))
-            .await
-            .assert_exact_json(json!({ "accepted": false }));
-        post("/api/telemetry/record", report(&epoch))
-            .await
-            .assert_exact_json(json!({ "accepted": true }));
-        post("/api/telemetry/record", json!({ "epoch": epoch, "clicks": { "has spaces": 1 } }))
-            .await
-            .assert_status(422);
-        // As Zod read them: optional fields may be left out but not null, and
-        // the note's limit is in UTF-16 units.
-        for refused in [
-            ("/api/telemetry/record", json!({ "epoch": epoch, "app_version": null })),
-            ("/api/telemetry/record", json!({ "epoch": epoch, "components": null })),
-            ("/api/telemetry/feedback", json!({ "sentiment": "like", "feature": null })),
-            ("/api/telemetry/feedback", json!({ "sentiment": "like", "note": "😀".repeat(1001) })),
-        ] {
-            post(refused.0, refused.1).await.assert_status(422);
-        }
-        post("/api/telemetry/feedback", json!({ "sentiment": "like", "note": " handy " }))
-            .await
-            .assert_exact_json(json!({ "accepted": true }));
+    // Telemetry is off until turned on with a project key; each opt-in
+    // gets a new epoch, and reports under any other are refused.
+    let off = json!({ "enabled": false, "apiKey": "", "host": "us", "epoch": null });
+    get("/api/settings/telemetry")
+        .await
+        .assert_ok()
+        .assert_exact_json(&off);
+    let report = |epoch: &str| json!({ "epoch": epoch, "clicks": { "Usage:button": 2 }, "views": { "usage": 1 } });
+    let post = |path: &'static str, body: serde_json::Value| {
+        app.post(path)
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(body)
+    };
+    let stray = "00000000-0000-4000-8000-000000000000";
+    post("/api/telemetry/record", report(stray))
+        .await
+        .assert_exact_json(json!({ "accepted": false }));
+    let refused = put(
+        "/api/settings/telemetry",
+        json!({ "enabled": true, "apiKey": "not-a-key", "host": "eu" }),
+    )
+    .await;
+    refused.assert_status(422);
+    assert!(
+        refused.json()["errors"]["apiKey"]
+            .as_array()
+            .is_some_and(|messages| !messages.is_empty()),
+        "the validation error names apiKey: {}",
+        refused.json()
+    );
+    // Without a key, turning it on leaves it off.
+    put(
+        "/api/settings/telemetry",
+        json!({ "enabled": true, "apiKey": "", "host": "eu" }),
+    )
+    .await
+    .assert_exact_json(json!({ "enabled": false, "apiKey": "", "host": "eu", "epoch": null }));
+    let on = put(
+        "/api/settings/telemetry",
+        json!({ "enabled": true, "apiKey": " phc_test-key ", "host": "eu" }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    let epoch = on["epoch"].as_str().expect("an epoch").to_owned();
+    assert_eq!(on["apiKey"], json!("phc_test-key"));
+    let again = put(
+        "/api/settings/telemetry",
+        json!({ "enabled": true, "apiKey": "phc_test-key", "host": "us" }),
+    )
+    .await
+    .json();
+    assert_eq!(
+        again["epoch"],
+        json!(epoch),
+        "a saved change keeps the opt-in"
+    );
+    post("/api/telemetry/record", report(stray))
+        .await
+        .assert_exact_json(json!({ "accepted": false }));
+    post("/api/telemetry/record", report(&epoch))
+        .await
+        .assert_exact_json(json!({ "accepted": true }));
+    post(
+        "/api/telemetry/record",
+        json!({ "epoch": epoch, "clicks": { "has spaces": 1 } }),
+    )
+    .await
+    .assert_status(422);
+    // As Zod read them: optional fields may be left out but not null, and
+    // the note's limit is in UTF-16 units.
+    for refused in [
+        (
+            "/api/telemetry/record",
+            json!({ "epoch": epoch, "app_version": null }),
+        ),
+        (
+            "/api/telemetry/record",
+            json!({ "epoch": epoch, "components": null }),
+        ),
+        (
+            "/api/telemetry/feedback",
+            json!({ "sentiment": "like", "feature": null }),
+        ),
+        (
+            "/api/telemetry/feedback",
+            json!({ "sentiment": "like", "note": "😀".repeat(1001) }),
+        ),
+    ] {
+        post(refused.0, refused.1).await.assert_status(422);
+    }
+    post(
+        "/api/telemetry/feedback",
+        json!({ "sentiment": "like", "note": " handy " }),
+    )
+    .await
+    .assert_exact_json(json!({ "accepted": true }));
     // A send holds the opt-in's ID and identifiers, and turned off,
     // nothing is sent.
     let telemetry = &app.telemetry;
@@ -1015,9 +1109,13 @@ async fn settings_round_trip() {
     let body: serde_json::Value = sent[0].json().expect("a JSON batch");
     assert_eq!(body["api_key"], json!("phc_test-key"));
     let batch = body["batch"].as_array().expect("events").clone();
-    assert!(batch.iter().all(|event| event["distinct_id"] == json!(epoch)
-        && event["properties"]["$process_person_profile"] == json!(false)
-        && event["properties"]["$geoip_disable"] == json!(true)));
+    assert!(
+        batch
+            .iter()
+            .all(|event| event["distinct_id"] == json!(epoch)
+                && event["properties"]["$process_person_profile"] == json!(false)
+                && event["properties"]["$geoip_disable"] == json!(true))
+    );
     let named = |name: &str| {
         batch
             .iter()
@@ -1030,16 +1128,22 @@ async fn settings_round_trip() {
     assert_eq!(named("feedback")[0]["note"], json!("handy"));
     assert_eq!(named("telemetry_enabled").len(), 1);
     let channels = named("channel_called");
-    assert!(channels
-        .iter()
-        .any(|properties| properties["channel"] == json!("PUT /api/settings/telemetry")));
-    assert!(channels.iter().all(|properties| !properties["channel"]
-        .as_str()
-        .unwrap_or("")
-        .contains("/telemetry/")));
-    assert!(named("feature_inventory")[0]["tools"]
-        .as_array()
-        .is_some_and(|tools| tools.contains(&json!("usage_summary"))));
+    assert!(
+        channels
+            .iter()
+            .any(|properties| properties["channel"] == json!("PUT /api/settings/telemetry"))
+    );
+    assert!(channels.iter().all(|properties| {
+        !properties["channel"]
+            .as_str()
+            .unwrap_or("")
+            .contains("/telemetry/")
+    }));
+    assert!(
+        named("feature_inventory")[0]["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.contains(&json!("usage_summary")))
+    );
     telemetry.flush(app).await;
     assert_eq!(http.sent().len(), 1, "nothing new, nothing sent");
     put(
@@ -1142,90 +1246,94 @@ async fn auto_summary_settings_round_trip() {
     .await
     .expect("fixture");
 
-        let defaults = json!({
-            "enabled": false,
-            "provider": "claude",
-            "models": { "claude": "haiku", "codex": "gpt-5.6-luna", "opencode": "gpt-5.6-luna" },
-            "reasoning": { "claude": null, "codex": "low" },
-            "intervalSeconds": 30,
-            "titles": true
-        });
-        let status: serde_json::Value = get("/api/settings/auto-summaries").await.assert_ok().json();
-        assert_eq!(status["settings"], defaults);
-        assert_eq!(status["inFlight"], json!(0));
-        assert_eq!(
-            status["providers"],
-            json!([
-                { "provider": "claude", "available": false, "reason": "Claude Code was not discovered. Install it and sign in with its native CLI." },
-                { "provider": "codex", "available": true, "reason": null },
-                { "provider": "opencode", "available": false, "reason": "OpenCode was not discovered. Install it and sign in with its native CLI." }
-            ])
-        );
+    let defaults = json!({
+        "enabled": false,
+        "provider": "claude",
+        "models": { "claude": "haiku", "codex": "gpt-5.6-luna", "opencode": "gpt-5.6-luna" },
+        "reasoning": { "claude": null, "codex": "low" },
+        "intervalSeconds": 30,
+        "titles": true
+    });
+    let status: serde_json::Value = get("/api/settings/auto-summaries").await.assert_ok().json();
+    assert_eq!(status["settings"], defaults);
+    assert_eq!(status["inFlight"], json!(0));
+    assert_eq!(
+        status["providers"],
+        json!([
+            { "provider": "claude", "available": false, "reason": "Claude Code was not discovered. Install it and sign in with its native CLI." },
+            { "provider": "codex", "available": true, "reason": null },
+            { "provider": "opencode", "available": false, "reason": "OpenCode was not discovered. Install it and sign in with its native CLI." }
+        ])
+    );
 
-        // Turning summaries on needs the provider's CLI.
-        put(json!({ "enabled": true }))
+    // Turning summaries on needs the provider's CLI.
+    put(json!({ "enabled": true }))
             .await
             .assert_status(422)
             .assert_exact_json(json!({ "message": "Claude Code was not discovered. Install it and sign in with its native CLI." }));
 
-        // A save changes only the fields it names, trimming model IDs.
-        let mut saved = defaults.clone();
-        saved["enabled"] = json!(true);
-        saved["provider"] = json!("codex");
-        saved["models"]["codex"] = json!("gpt-5.6-mini");
-        put(json!({ "enabled": true, "provider": "codex", "models": { "codex": " gpt-5.6-mini " } }))
-            .await
-            .assert_ok()
-            .assert_exact_json(&saved);
-        // Null puts a level back to the model's own; one left out stays.
-        saved["reasoning"]["codex"] = json!(null);
-        put(json!({ "reasoning": { "codex": null } })).await.assert_exact_json(&saved);
-        // The whole setting, as the client sends it, reads as a patch too.
-        saved["intervalSeconds"] = json!(60);
-        put(saved.clone()).await.assert_exact_json(&saved);
+    // A save changes only the fields it names, trimming model IDs.
+    let mut saved = defaults.clone();
+    saved["enabled"] = json!(true);
+    saved["provider"] = json!("codex");
+    saved["models"]["codex"] = json!("gpt-5.6-mini");
+    put(json!({ "enabled": true, "provider": "codex", "models": { "codex": " gpt-5.6-mini " } }))
+        .await
+        .assert_ok()
+        .assert_exact_json(&saved);
+    // Null puts a level back to the model's own; one left out stays.
+    saved["reasoning"]["codex"] = json!(null);
+    put(json!({ "reasoning": { "codex": null } }))
+        .await
+        .assert_exact_json(&saved);
+    // The whole setting, as the client sends it, reads as a patch too.
+    saved["intervalSeconds"] = json!(60);
+    put(saved.clone()).await.assert_exact_json(&saved);
 
-        for refused in [
-            json!({ "intervalSeconds": 45 }),
-            json!({ "models": { "claude": "  " } }),
-            json!({ "reasoning": { "claude": "-high" } }),
-            json!({ "provider": "opencode" }),
-        ] {
-            put(refused).await.assert_status(422);
-        }
-        let status: serde_json::Value = get("/api/settings/auto-summaries").await.json();
-        assert_eq!(status["settings"], saved);
+    for refused in [
+        json!({ "intervalSeconds": 45 }),
+        json!({ "models": { "claude": "  " } }),
+        json!({ "reasoning": { "claude": "-high" } }),
+        json!({ "provider": "opencode" }),
+    ] {
+        put(refused).await.assert_status(422);
+    }
+    let status: serde_json::Value = get("/api/settings/auto-summaries").await.json();
+    assert_eq!(status["settings"], saved);
 
-        // The workbench shows the recap, and turning titles off clears the
-        // titles summaries gave.
-        let session = async || {
-            let workbench: serde_json::Value = get("/api/workbench").await.assert_ok().json();
-            workbench["projects"]
-                .as_array()
-                .expect("projects")
-                .iter()
-                .find(|project| project["project"]["id"] == "project_alpha")
-                .expect("Alpha")["projectSessions"][0]
-                .clone()
-        };
-        let before = session().await;
-        assert_eq!(
-            before["summary"],
-            json!({
-                "coverage": "complete",
-                "text": "Split the parser.",
-                "status": "Writing tests",
-                "generatedAt": "2026-12-01T00:01:00.000Z",
-                "provider": "codex",
-                "model": "gpt-5.6-luna"
-            })
-        );
-        assert_eq!(before["title"], json!("Parser split"));
-        // A refused save writes nothing, titles included.
-        put(json!({ "titles": false, "provider": "claude" })).await.assert_status(422);
-        assert_eq!(session().await["title"], json!("Parser split"));
-        put(json!({ "titles": false })).await.assert_ok();
-        assert_eq!(session().await["title"], json!(null));
-        // Another panel's edit to a different field keeps titles off.
+    // The workbench shows the recap, and turning titles off clears the
+    // titles summaries gave.
+    let session = async || {
+        let workbench: serde_json::Value = get("/api/workbench").await.assert_ok().json();
+        workbench["projects"]
+            .as_array()
+            .expect("projects")
+            .iter()
+            .find(|project| project["project"]["id"] == "project_alpha")
+            .expect("Alpha")["projectSessions"][0]
+            .clone()
+    };
+    let before = session().await;
+    assert_eq!(
+        before["summary"],
+        json!({
+            "coverage": "complete",
+            "text": "Split the parser.",
+            "status": "Writing tests",
+            "generatedAt": "2026-12-01T00:01:00.000Z",
+            "provider": "codex",
+            "model": "gpt-5.6-luna"
+        })
+    );
+    assert_eq!(before["title"], json!("Parser split"));
+    // A refused save writes nothing, titles included.
+    put(json!({ "titles": false, "provider": "claude" }))
+        .await
+        .assert_status(422);
+    assert_eq!(session().await["title"], json!("Parser split"));
+    put(json!({ "titles": false })).await.assert_ok();
+    assert_eq!(session().await["title"], json!(null));
+    // Another panel's edit to a different field keeps titles off.
     saved["titles"] = json!(false);
     saved["intervalSeconds"] = json!(15);
     put(json!({ "intervalSeconds": 15 }))
@@ -2004,7 +2112,9 @@ async fn remote_access_plans_routes_and_owner_checks() {
     {
         let tailnet_host = "box.tail1234.ts.net";
         let as_login = |login: &str| {
-            app.get("/api/access/remote").header("host", tailnet_host).header("tailscale-user-login", login)
+            app.get("/api/access/remote")
+                .header("host", tailnet_host)
+                .header("tailscale-user-login", login)
         };
         as_login("someone@example.com").await.assert_status(403);
         app.get("/api/access/remote")
@@ -2015,10 +2125,23 @@ async fn remote_access_plans_routes_and_owner_checks() {
             .assert_status(403);
         let view: serde_json::Value = as_login("owner@example.com").await.assert_ok().json();
         assert_eq!(view["saved"], json!(null));
-        assert_eq!(view["running"], json!({ "mode": "local", "origin": "https://box.tail1234.ts.net", "warnings": [] }));
-        assert_eq!(view["tailscale"], json!({ "hostname": "box.tail1234.ts.net", "owner_login": "owner@example.com" }));
-        assert_eq!((&view["password_set"], &view["can_restart"]), (&json!(false), &json!(false)));
-        assert!(view["addresses"].as_array().is_some_and(|addresses| addresses.iter().all(|address| address != "127.0.0.1")));
+        assert_eq!(
+            view["running"],
+            json!({ "mode": "local", "origin": "https://box.tail1234.ts.net", "warnings": [] })
+        );
+        assert_eq!(
+            view["tailscale"],
+            json!({ "hostname": "box.tail1234.ts.net", "owner_login": "owner@example.com" })
+        );
+        assert_eq!(
+            (&view["password_set"], &view["can_restart"]),
+            (&json!(false), &json!(false))
+        );
+        assert!(
+            view["addresses"]
+                .as_array()
+                .is_some_and(|addresses| addresses.iter().all(|address| address != "127.0.0.1"))
+        );
 
         let post = |body: serde_json::Value| {
             app.post("/api/access/remote")
@@ -2026,28 +2149,48 @@ async fn remote_access_plans_routes_and_owner_checks() {
                 .header("origin", ORIGIN)
                 .json(body)
         };
-        post(json!({ "mode": "network", "bind": "192.0.2.7" })).await.assert_status(422);
+        post(json!({ "mode": "network", "bind": "192.0.2.7" }))
+            .await
+            .assert_status(422);
         if let Some(address) = remote::machine_addresses().first() {
             post(json!({ "mode": "network", "bind": address.to_string() }))
                 .await
                 .assert_status(422)
-                .assert_exact_json(json!({ "message": "Set a password before opening Patterm to a network" }));
+                .assert_exact_json(
+                    json!({ "message": "Set a password before opening Patterm to a network" }),
+                );
         }
         post(json!({ "mode": "tailscale", "owner_login": "someone@example.com" }))
             .await
             .assert_status(422)
-            .assert_exact_json(json!({ "message": "Only this machine's own Tailscale login can be the owner" }));
-        post(json!({ "mode": "tailscale", "owner_login": "owner@example.com", "extra": 1 })).await.assert_status(422);
+            .assert_exact_json(
+                json!({ "message": "Only this machine's own Tailscale login can be the owner" }),
+            );
+        post(json!({ "mode": "tailscale", "owner_login": "owner@example.com", "extra": 1 }))
+            .await
+            .assert_status(422);
         let saved: serde_json::Value = post(json!({ "mode": "tailscale", "bind": "10.0.0.1", "owner_login": " owner@example.com " }))
             .await
             .assert_ok()
             .json();
-        assert_eq!(saved["saved"], json!({ "mode": "tailscale", "bind": null, "owner_login": "owner@example.com" }));
+        assert_eq!(
+            saved["saved"],
+            json!({ "mode": "tailscale", "bind": null, "owner_login": "owner@example.com" })
+        );
         assert_eq!(saved["restarting"], json!(false));
-        let stored: serde_json::Value = serde_json::from_slice(&std::fs::read(data.path().join("server-access.json")).expect("server-access.json")).expect("JSON");
+        let stored: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(data.path().join("server-access.json")).expect("server-access.json"),
+        )
+        .expect("JSON");
         assert_eq!(stored["remote"], saved["saved"]);
         // Saving changes nothing in Tailscale Serve: routes change at start.
-        assert!(calls.lock().expect("calls").iter().all(|call| call.ends_with("--json")));
+        assert!(
+            calls
+                .lock()
+                .expect("calls")
+                .iter()
+                .all(|call| call.ends_with("--json"))
+        );
     }
     // A stored setting that isn't valid is refused, as TypeScript refused it.
     let mut stored: serde_json::Value = serde_json::from_slice(
@@ -2350,19 +2493,68 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
                 None => request,
             }
         };
-        let state: serde_json::Value = send("GET", "/api/settings/updates", None).await.assert_ok().json();
-        assert_eq!((&state["supported"], &state["currentVersion"], &state["status"], &state["settings"]), (&json!(true), &json!("1.2.0"), &json!("idle"), &json!({ "autoCheck": true, "channel": "stable" })));
-        assert_eq!(state["restartDetail"], json!("The server restarts to install the update. Agents and commands keep running, and browsers reconnect."));
+        let state: serde_json::Value = send("GET", "/api/settings/updates", None)
+            .await
+            .assert_ok()
+            .json();
+        assert_eq!(
+            (
+                &state["supported"],
+                &state["currentVersion"],
+                &state["status"],
+                &state["settings"]
+            ),
+            (
+                &json!(true),
+                &json!("1.2.0"),
+                &json!("idle"),
+                &json!({ "autoCheck": true, "channel": "stable" })
+            )
+        );
+        assert_eq!(
+            state["restartDetail"],
+            json!(
+                "The server restarts to install the update. Agents and commands keep running, and browsers reconnect."
+            )
+        );
 
         // Nothing published yet: GitHub's 404 is an error, by path.
-        let state: serde_json::Value = send("POST", "/api/updates/check", None).await.assert_ok().json();
-        assert_eq!((&state["status"], &state["error"]), (&json!("error"), &json!("Could not check for updates: /latest/download/manifest.json returned 404")));
+        let state: serde_json::Value = send("POST", "/api/updates/check", None)
+            .await
+            .assert_ok()
+            .json();
+        assert_eq!(
+            (&state["status"], &state["error"]),
+            (
+                &json!("error"),
+                &json!("Could not check for updates: /latest/download/manifest.json returned 404")
+            )
+        );
 
         publish("1.3.0", true, None, false);
-        let state: serde_json::Value = send("POST", "/api/updates/check", None).await.assert_ok().json();
+        let state: serde_json::Value = send("POST", "/api/updates/check", None)
+            .await
+            .assert_ok()
+            .json();
         assert_eq!(state["status"], json!("available"), "{state}");
-        assert_eq!(state["latest"], json!({ "version": "1.3.0", "prerelease": false, "publishedAt": "2026-10-14T00:00:00Z", "notesUrl": "https://releases.test/tag/v1.3.0", "sha256": "a".repeat(64) }));
-        assert_eq!((&state["canApply"], &state["applyUnavailable"], &state["error"]), (&json!(false), &json!("This server is not running as the patterm service. Update it with install.sh --update."), &json!(null)));
+        assert_eq!(
+            state["latest"],
+            json!({ "version": "1.3.0", "prerelease": false, "publishedAt": "2026-10-14T00:00:00Z", "notesUrl": "https://releases.test/tag/v1.3.0", "sha256": "a".repeat(64) })
+        );
+        assert_eq!(
+            (
+                &state["canApply"],
+                &state["applyUnavailable"],
+                &state["error"]
+            ),
+            (
+                &json!(false),
+                &json!(
+                    "This server is not running as the patterm service. Update it with install.sh --update."
+                ),
+                &json!(null)
+            )
+        );
         let record = patterm_server::settings::read::<updates::UpdateRecord>(&app.db)
             .await
             .expect("record");
@@ -2377,11 +2569,23 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
             .assert_status(422)
             .assert_exact_json(json!({ "message": "Patterm 1.3.0 is now the latest release. Review it, then update again." }));
         for (refused, field) in [
-            (json!({ "confirmed": false, "version": "1.3.0", "sha256": "a".repeat(64) }), "confirmed"),
-            (json!({ "confirmed": true, "version": "", "sha256": "a".repeat(64) }), "version"),
-            (json!({ "confirmed": true, "sha256": "a".repeat(64) }), "version"),
+            (
+                json!({ "confirmed": false, "version": "1.3.0", "sha256": "a".repeat(64) }),
+                "confirmed",
+            ),
+            (
+                json!({ "confirmed": true, "version": "", "sha256": "a".repeat(64) }),
+                "version",
+            ),
+            (
+                json!({ "confirmed": true, "sha256": "a".repeat(64) }),
+                "version",
+            ),
             (json!({ "confirmed": true, "version": "1.3.0" }), "sha256"),
-            (json!({ "confirmed": true, "version": "1.3.0", "sha256": "A".repeat(64) }), "sha256"),
+            (
+                json!({ "confirmed": true, "version": "1.3.0", "sha256": "A".repeat(64) }),
+                "sha256",
+            ),
         ] {
             let refused = send("POST", "/api/updates/apply", Some(refused)).await;
             refused.assert_status(422);
@@ -2396,51 +2600,141 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
 
         // A tampered manifest, or one signed for another version.
         publish("1.3.1", true, None, true);
-        let state: serde_json::Value = send("POST", "/api/updates/check", None).await.assert_ok().json();
-        assert_eq!((&state["status"], &state["error"], &state["latest"]), (&json!("error"), &json!("Could not check for updates: Signature verification failed"), &json!(null)));
+        let state: serde_json::Value = send("POST", "/api/updates/check", None)
+            .await
+            .assert_ok()
+            .json();
+        assert_eq!(
+            (&state["status"], &state["error"], &state["latest"]),
+            (
+                &json!("error"),
+                &json!("Could not check for updates: Signature verification failed"),
+                &json!(null)
+            )
+        );
         publish("1.3.1", true, Some("patterm 1.3.0"), false);
-        let state: serde_json::Value = send("POST", "/api/updates/check", None).await.assert_ok().json();
-        assert_eq!(state["error"], json!("Could not check for updates: The release signature names a different version"));
+        let state: serde_json::Value = send("POST", "/api/updates/check", None)
+            .await
+            .assert_ok()
+            .json();
+        assert_eq!(
+            state["error"],
+            json!("Could not check for updates: The release signature names a different version")
+        );
         // The stable channel skips a prerelease marked latest.
         publish("1.4.0-rc.1", true, None, false);
-        let state: serde_json::Value = send("POST", "/api/updates/check", None).await.assert_ok().json();
+        let state: serde_json::Value = send("POST", "/api/updates/check", None)
+            .await
+            .assert_ok()
+            .json();
         assert_eq!(state["status"], json!("up_to_date"));
 
         // Settings: fields left out keep their value; null and unknown
         // fields are refused. A changed channel makes the last result stale.
-        for refused in [json!({ "channel": null }), json!({ "autoCheck": null }), json!({ "extra": 1 }), json!({ "channel": "nightly" })] {
-            send("PUT", "/api/settings/updates", Some(refused)).await.assert_status(422);
+        for refused in [
+            json!({ "channel": null }),
+            json!({ "autoCheck": null }),
+            json!({ "extra": 1 }),
+            json!({ "channel": "nightly" }),
+        ] {
+            send("PUT", "/api/settings/updates", Some(refused))
+                .await
+                .assert_status(422);
         }
-        let state: serde_json::Value = send("PUT", "/api/settings/updates", Some(json!({ "autoCheck": false }))).await.assert_ok().json();
-        assert_eq!((&state["settings"], &state["status"]), (&json!({ "autoCheck": false, "channel": "stable" }), &json!("up_to_date")));
-        let state: serde_json::Value = send("PUT", "/api/settings/updates", Some(json!({ "channel": "prerelease" }))).await.assert_ok().json();
-        assert_eq!((&state["settings"], &state["status"]), (&json!({ "autoCheck": false, "channel": "prerelease" }), &json!("idle")));
+        let state: serde_json::Value = send(
+            "PUT",
+            "/api/settings/updates",
+            Some(json!({ "autoCheck": false })),
+        )
+        .await
+        .assert_ok()
+        .json();
+        assert_eq!(
+            (&state["settings"], &state["status"]),
+            (
+                &json!({ "autoCheck": false, "channel": "stable" }),
+                &json!("up_to_date")
+            )
+        );
+        let state: serde_json::Value = send(
+            "PUT",
+            "/api/settings/updates",
+            Some(json!({ "channel": "prerelease" })),
+        )
+        .await
+        .assert_ok()
+        .json();
+        assert_eq!(
+            (&state["settings"], &state["status"]),
+            (
+                &json!({ "autoCheck": false, "channel": "prerelease" }),
+                &json!("idle")
+            )
+        );
         // Prereleases come from the release listing: drafts and other tags
         // don't count.
         files.lock().expect("files").insert(
             "https://api.test/releases?per_page=30".into(),
             json!([{ "tag_name": "v9.0.0", "draft": true }, { "tag_name": "nightly" }, { "tag_name": "v1.4.0-rc.1" }, { "tag_name": "v1.3.1" }]).to_string().into_bytes(),
         );
-        let state: serde_json::Value = send("POST", "/api/updates/check", None).await.assert_ok().json();
-        assert_eq!((&state["status"], &state["latest"]["version"], &state["latest"]["prerelease"]), (&json!("available"), &json!("1.4.0-rc.1"), &json!(true)));
+        let state: serde_json::Value = send("POST", "/api/updates/check", None)
+            .await
+            .assert_ok()
+            .json();
+        assert_eq!(
+            (
+                &state["status"],
+                &state["latest"]["version"],
+                &state["latest"]["prerelease"]
+            ),
+            (&json!("available"), &json!("1.4.0-rc.1"), &json!(true))
+        );
         let record = patterm_server::settings::read::<updates::UpdateRecord>(&app.db)
             .await
             .expect("record");
         assert_eq!(record.notified_versions, ["1.3.0", "1.4.0-rc.1"]);
-        let api = requests.lock().expect("requests").iter().filter(|url| url.starts_with("https://api.test/")).count();
+        let api = requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .filter(|url| url.starts_with("https://api.test/"))
+            .count();
         assert_eq!(api, 1);
-        assert!(requests.lock().expect("requests").iter().all(|url| url.starts_with("https://releases.test/") || url.starts_with("https://api.test/")));
+        assert!(
+            requests
+                .lock()
+                .expect("requests")
+                .iter()
+                .all(|url| url.starts_with("https://releases.test/")
+                    || url.starts_with("https://api.test/"))
+        );
 
         // A source build never reaches the network.
         let before = requests.lock().expect("requests").len();
-        let source = Updates::with_urls(None, false, data.path(), "https://releases.test", "https://api.test/releases");
+        let source = Updates::with_urls(
+            None,
+            false,
+            data.path(),
+            "https://releases.test",
+            "https://api.test/releases",
+        );
         let state = source.check(&app.0).await.expect("state");
-        assert_eq!((state.supported, state.apply_unavailable.as_deref()), (false, Some("This copy of Patterm was built from source, so it updates with git.")));
+        assert_eq!(
+            (state.supported, state.apply_unavailable.as_deref()),
+            (
+                false,
+                Some("This copy of Patterm was built from source, so it updates with git.")
+            )
+        );
         assert_eq!(requests.lock().expect("requests").len(), before);
 
         // A Rust release with the installer and verifier may update itself,
         // but only for the exact package digest the owner confirmed.
-        std::fs::write(root.join("scripts/install-release.sh"), "#!/bin/sh\nexit 1\n").expect("installer");
+        std::fs::write(
+            root.join("scripts/install-release.sh"),
+            "#!/bin/sh\nexit 1\n",
+        )
+        .expect("installer");
         std::fs::create_dir_all(root.join("target/release")).expect("target");
         std::fs::write(root.join("target/release/patterm-server"), "").expect("server");
         let service = Updates::with_urls(
@@ -2452,7 +2746,11 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
         );
         let state = service.state(&app.db).await.expect("state");
         assert_eq!(
-            (state.supported, state.can_apply, state.apply_unavailable.as_deref()),
+            (
+                state.supported,
+                state.can_apply,
+                state.apply_unavailable.as_deref()
+            ),
             (true, false, None)
         );
         assert_eq!(
@@ -2461,7 +2759,10 @@ async fn updates_check_signed_releases_and_plan_the_installer() {
                 .await
                 .map(drop)
                 .map_err(|error| error.to_string()),
-            Err("The Patterm 1.4.0-rc.1 package has changed. Review it, then update again.".to_owned())
+            Err(
+                "The Patterm 1.4.0-rc.1 package has changed. Review it, then update again."
+                    .to_owned()
+            )
         );
         drop(http);
     }
@@ -2744,7 +3045,13 @@ async fn auto_summary_history_round_trip() {
         change_summary_prefix(&database, "summary-conversation", 1, "changed").await;
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
-        assert!(snapshot.load(&app.db, &identity).await.expect("load").is_none());
+        assert!(
+            snapshot
+                .load(&app.db, &identity)
+                .await
+                .expect("load")
+                .is_none()
+        );
         drop(snapshot);
         let mut snapshot = summary.snapshot().await.expect("snapshot");
         let stale_thread = snapshot
@@ -5298,9 +5605,9 @@ fn planned_changes(mut golden: serde_json::Value) -> serde_json::Value {
 
 /// Search results as a set, without bm25 scores or titles. history.db's
 /// index holds the same documents in a different layout, so its scores
-/// differ slightly from TypeScript's. Until sessions record resume IDs (M4),
-/// TypeScript also indexed conversations under the titles of the sessions
-/// that resumed them, which changes titles and order.
+/// differ slightly from TypeScript's, and TypeScript indexed conversations
+/// under the titles of the sessions that resumed them, which changes titles
+/// and order.
 fn unscored(reply: &serde_json::Value) -> serde_json::Value {
     let mut reply = as_read(reply);
     if let Some(results) = reply["result"]["results"].as_array_mut() {
@@ -5315,9 +5622,9 @@ fn unscored(reply: &serde_json::Value) -> serde_json::Value {
     reply
 }
 
-/// A conversation's title, as the one its CLI gave it. TypeScript showed the
-/// title of the session that resumed it, matched by the session's resume
-/// ID, which sessions gain in M4.
+/// A conversation's title, normalized to the one its CLI gave it so results
+/// compare cleanly against TypeScript goldens (TypeScript showed the title
+/// of the resuming session matched by resume ID).
 fn native_titles(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(object) => {
@@ -5347,9 +5654,8 @@ fn undated(value: &mut serde_json::Value) {
     }
 }
 
-/// App search's own rows. Its history rows carry conversation titles that
-/// TypeScript copied from the sessions that resumed them, which needs
-/// sessions' resume IDs (M4), so until then only app rows compare.
+/// App search's own rows, excluding history rows whose titles TypeScript
+/// copied from resuming sessions.
 fn app_rows(reply: &serde_json::Value) -> serde_json::Value {
     let mut reply = as_read(reply);
     let result = &mut reply["result"];
@@ -5369,7 +5675,7 @@ fn app_rows(reply: &serde_json::Value) -> serde_json::Value {
 
 /// App search's history rows as a set, without titles or scores, so which
 /// conversations and messages it merges, and from which projects, still
-/// compares until M4.
+/// compares cleanly.
 fn history_rows(reply: &serde_json::Value) -> Vec<String> {
     let reply = as_read(reply);
     let mut rows: Vec<String> = reply["result"]["results"]
@@ -5731,8 +6037,8 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
     run_sql(&server.app.db, &mcp_fixture(&root))
         .await
         .expect("fixture");
-    let mcp = patterm_server::mcp::McpSocket::start(&socket, server.app.0.clone())
-        .expect("MCP socket");
+    let mcp =
+        patterm_server::mcp::McpSocket::start(&socket, server.app.0.clone()).expect("MCP socket");
     let home = std::path::Path::new(&root).join("home");
     copy_home(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/mcp/home"),
@@ -5898,8 +6204,7 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         } else if name == "html_render refuses bad template data" {
             let error = reply["error"].as_str().expect("error");
             assert!(
-                error
-                    .starts_with("html_render: nothing was rendered. Fix these and call again:\n"),
+                error.starts_with("html_render: nothing was rendered. Fix these and call again:\n"),
                 "{name}: {error}"
             );
             for field in ["verdict", "findings[0].text", "score"] {
@@ -8185,8 +8490,7 @@ async fn routines_round_trip() {
     )
     .await
     .expect("pending one-offs");
-    let run_at =
-        (jiff::Timestamp::now() + std::time::Duration::from_secs(3600)).to_string();
+    let run_at = (jiff::Timestamp::now() + std::time::Duration::from_secs(3600)).to_string();
     let one_off = || {
         send(
             "POST",
@@ -8223,9 +8527,12 @@ async fn routines_round_trip() {
     .await
     .expect("pending");
     assert_eq!(waiting, 20);
-    run_sql(&app.db, "delete from routines where project_id = 'project_a'")
-        .await
-        .expect("cleared");
+    run_sql(
+        &app.db,
+        "delete from routines where project_id = 'project_a'",
+    )
+    .await
+    .expect("cleared");
 
     send("DELETE", format!("/api/routines/{routine}"), json!({}))
         .await
@@ -8756,8 +9063,8 @@ async fn assistant_messages_and_stay_quiet_stop_before_native_work() {
     )
     .await
     .expect("assistant fixture");
-    let _mcp = patterm_server::mcp::McpSocket::start(&socket, server.app.0.clone())
-        .expect("MCP socket");
+    let _mcp =
+        patterm_server::mcp::McpSocket::start(&socket, server.app.0.clone()).expect("MCP socket");
 
     let send = |message: &str, identity: &'static str| {
         let message = message.to_owned();
@@ -9033,14 +9340,22 @@ async fn focus_dispatch_rechecks_bot_purview_after_claim() {
         dedupe_key: Some(body.to_owned()),
     };
     assert!(
-        inbox::hold_for(&app.db, "helper", item("project:project_a", "project A body"))
-            .await
-            .expect("hold A")
+        inbox::hold_for(
+            &app.db,
+            "helper",
+            item("project:project_a", "project A body")
+        )
+        .await
+        .expect("hold A")
     );
     assert!(
-        inbox::hold_for(&app.db, "helper", item("project:project_b", "project B body"))
-            .await
-            .expect("hold B")
+        inbox::hold_for(
+            &app.db,
+            "helper",
+            item("project:project_b", "project B body")
+        )
+        .await
+        .expect("hold B")
     );
     let claim = inbox::claim(&app.db, "helper")
         .await
@@ -9427,12 +9742,18 @@ async fn focus_inbox_state_claims_and_recovery() {
         listed.items[0].source_scope.as_deref(),
         Some("project:project_a")
     );
-    assert_eq!(listed.items[0].occurrences, 2, "same-scope repeats coalesce");
+    assert_eq!(
+        listed.items[0].occurrences, 2,
+        "same-scope repeats coalesce"
+    );
     assert_eq!(
         listed.items[1].source_scope.as_deref(),
         Some("project:project_b")
     );
-    assert_ne!(listed.items[0].id, listed.items[1].id, "scopes dedupe apart");
+    assert_ne!(
+        listed.items[0].id, listed.items[1].id,
+        "scopes dedupe apart"
+    );
 
     let paged = inbox::list(&app.db, "assistant", None, 1, 1)
         .await
@@ -9558,7 +9879,10 @@ async fn focus_inbox_state_claims_and_recovery() {
     let digest = inbox::list(&app.db, "assistant", Some(&claim.digest_id), 20, 0)
         .await
         .expect("digest");
-    assert_eq!(digest.total, 1, "the revoked row is absent from the digest page");
+    assert_eq!(
+        digest.total, 1,
+        "the revoked row is absent from the digest page"
+    );
     assert_eq!(
         digest.items[0].source_scope.as_deref(),
         Some("project:project_a")
@@ -9807,7 +10131,10 @@ async fn status_labels_and_search_round_trip() {
     {
         let get = |path: String| app.get(&path).header("host", HOST);
         let post = |path: &'static str, body: serde_json::Value| {
-            app.post(path).header("host", HOST).header("origin", ORIGIN).json(body)
+            app.post(path)
+                .header("host", HOST)
+                .header("origin", ORIGIN)
+                .json(body)
         };
         let ids = |body: &serde_json::Value| -> Vec<String> {
             body["labels"]
@@ -9817,32 +10144,53 @@ async fn status_labels_and_search_round_trip() {
                 .map(|label| label["id"].as_str().expect("id").to_owned())
                 .collect()
         };
-        let defaults = get("/api/settings/status-labels".into()).await.assert_ok().json();
-        assert_eq!(
-            ids(&defaults),
-            ["waiting-for-review", "waiting-on-ci", "blocked", "needs-input", "ready-to-merge"]
-        );
-
-        // Adding trims and takes an ID from the name; an ID edits.
-        let added = post("/api/settings/status-labels", json!({ "id": null, "name": " Deploying! ", "color": "teal" }))
+        let defaults = get("/api/settings/status-labels".into())
             .await
             .assert_ok()
             .json();
         assert_eq!(
+            ids(&defaults),
+            [
+                "waiting-for-review",
+                "waiting-on-ci",
+                "blocked",
+                "needs-input",
+                "ready-to-merge"
+            ]
+        );
+
+        // Adding trims and takes an ID from the name; an ID edits.
+        let added = post(
+            "/api/settings/status-labels",
+            json!({ "id": null, "name": " Deploying! ", "color": "teal" }),
+        )
+        .await
+        .assert_ok()
+        .json();
+        assert_eq!(
             added["labels"][5],
             json!({ "id": "deploying", "name": "Deploying!", "color": "teal", "description": "", "createdBy": "user" })
         );
-        post("/api/settings/status-labels", json!({ "id": null, "name": "BLOCKED", "color": "red" }))
-            .await
-            .assert_status(422)
-            .assert_exact_json(json!({ "message": "There is already a label called BLOCKED." }));
-        post("/api/settings/status-labels", json!({ "id": "gone", "name": "Gone", "color": "red" }))
-            .await
-            .assert_status(422)
-            .assert_exact_json(json!({ "message": "This label was deleted." }));
-        post("/api/settings/status-labels", json!({ "name": "Wrong", "color": "magenta" }))
-            .await
-            .assert_status(422);
+        post(
+            "/api/settings/status-labels",
+            json!({ "id": null, "name": "BLOCKED", "color": "red" }),
+        )
+        .await
+        .assert_status(422)
+        .assert_exact_json(json!({ "message": "There is already a label called BLOCKED." }));
+        post(
+            "/api/settings/status-labels",
+            json!({ "id": "gone", "name": "Gone", "color": "red" }),
+        )
+        .await
+        .assert_status(422)
+        .assert_exact_json(json!({ "message": "This label was deleted." }));
+        post(
+            "/api/settings/status-labels",
+            json!({ "name": "Wrong", "color": "magenta" }),
+        )
+        .await
+        .assert_status(422);
         post("/api/settings/status-labels", json!({ "id": "deploying", "name": "Shipping", "color": "teal", "description": "Releasing." }))
             .await
             .assert_ok();
@@ -9860,16 +10208,27 @@ async fn status_labels_and_search_round_trip() {
         .await
         .expect("fixture");
         let put = |path: &'static str, body: serde_json::Value| {
-            app.put(path).header("host", HOST).header("origin", ORIGIN).json(body)
+            app.put(path)
+                .header("host", HOST)
+                .header("origin", ORIGIN)
+                .json(body)
         };
-        put("/api/processes/process_1/status-label", json!({ "label": "shipping" }))
-            .await
-            .assert_ok()
-            .assert_exact_json(json!({ "label": { "id": "deploying", "name": "Shipping", "color": "teal" } }));
-        put("/api/processes/process_2/status-label", json!({ "label": "shipping" }))
-            .await
-            .assert_status(422)
-            .assert_exact_json(json!({ "message": "Only an agent can have a status label" }));
+        put(
+            "/api/processes/process_1/status-label",
+            json!({ "label": "shipping" }),
+        )
+        .await
+        .assert_ok()
+        .assert_exact_json(
+            json!({ "label": { "id": "deploying", "name": "Shipping", "color": "teal" } }),
+        );
+        put(
+            "/api/processes/process_2/status-label",
+            json!({ "label": "shipping" }),
+        )
+        .await
+        .assert_status(422)
+        .assert_exact_json(json!({ "message": "Only an agent can have a status label" }));
         let pin = async || {
             sqlx::query_as::<_, (Option<String>, Option<String>)>(
                 "select status_label_id, status_label_set_by from processes where id = 'process_1'",
@@ -9878,7 +10237,10 @@ async fn status_labels_and_search_round_trip() {
             .await
             .expect("pin")
         };
-        assert_eq!(pin().await, (Some("deploying".to_owned()), Some("user".to_owned())));
+        assert_eq!(
+            pin().await,
+            (Some("deploying".to_owned()), Some("user".to_owned()))
+        );
 
         // The owner's message clears only an agent's own label.
         status_labels::user_input(app, "process_1")
@@ -9894,21 +10256,41 @@ async fn status_labels_and_search_round_trip() {
         assert_eq!(pin().await, (None, None));
 
         // Timeline events are indexed as they're written.
-        let found = get("/api/search?query=Shipping&kinds=timeline".into()).await.assert_ok().json();
+        let found = get("/api/search?query=Shipping&kinds=timeline".into())
+            .await
+            .assert_ok()
+            .json();
         assert_eq!(found["results"][0]["title"], json!("agent.status_set"));
-        assert_eq!(found["results"][0]["target"], json!({ "project_id": "project_alpha", "tab": "timeline", "terminal_process_id": null }));
-        assert_eq!(found["groups"]["timeline"].as_array().map(Vec::len), Some(1));
-        get("/api/search?query=Shipping&limit=0".into()).await.assert_status(422);
+        assert_eq!(
+            found["results"][0]["target"],
+            json!({ "project_id": "project_alpha", "tab": "timeline", "terminal_process_id": null })
+        );
+        assert_eq!(
+            found["groups"]["timeline"].as_array().map(Vec::len),
+            Some(1)
+        );
+        get("/api/search?query=Shipping&limit=0".into())
+            .await
+            .assert_status(422);
 
         // Sessions written before the index existed join on a rebuild.
-        let before = get("/api/search?query=frobnicator".into()).await.assert_ok().json();
+        let before = get("/api/search?query=frobnicator".into())
+            .await
+            .assert_ok()
+            .json();
         assert_eq!(before["results"], json!([]));
         patterm_server::search::rebuild_index(&app.db)
             .await
             .expect("rebuild");
-        let after = get("/api/search?query=frobnicator&project_id=project_alpha".into()).await.assert_ok().json();
+        let after = get("/api/search?query=frobnicator&project_id=project_alpha".into())
+            .await
+            .assert_ok()
+            .json();
         assert_eq!(after["results"][0]["owner_id"], json!("session_1"));
-        assert_eq!(after["results"][0]["target"]["terminal_process_id"], json!("process_1"));
+        assert_eq!(
+            after["results"][0]["target"]["terminal_process_id"],
+            json!("process_1")
+        );
         assert!(
             !patterm_server::search::ensure_index(&app.db)
                 .await
@@ -9917,7 +10299,12 @@ async fn status_labels_and_search_round_trip() {
         );
 
         // Deleting a label unpins it.
-        put("/api/processes/process_1/status-label", json!({ "label": "deploying" })).await.assert_ok();
+        put(
+            "/api/processes/process_1/status-label",
+            json!({ "label": "deploying" }),
+        )
+        .await
+        .assert_ok();
         let deleted = app
             .delete("/api/settings/status-labels/deploying")
             .header("host", HOST)
@@ -10005,8 +10392,8 @@ async fn agent_browsers_answer_before_they_start_and_unpack_chrome_safely() {
 #[tokio::test]
 async fn semantic_search_routes_admit_the_owner_and_do_not_start_on_boot() {
     use patterm_history::semantic::{MODEL_BYTES, MODEL_ID, MODEL_SHA256, model_path};
-    use patterm_server::history::model_installer::InstallState;
     use patterm_server::history::HistoryHome;
+    use patterm_server::history::model_installer::InstallState;
 
     let server = server(Some(node_access())).await;
     let app = &server.app;

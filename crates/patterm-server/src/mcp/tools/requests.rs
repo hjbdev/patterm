@@ -103,7 +103,9 @@ fn answers(
     answers: Option<Vec<Vec<Answer>>>,
 ) -> AppResult<Option<Vec<Vec<String>>>> {
     if decision_is_answer != answers.is_some() {
-        return Err(AppError::refused("Provide answers only with decision \"answer\""));
+        return Err(AppError::refused(
+            "Provide answers only with decision \"answer\"",
+        ));
     }
     Ok(answers.map(|lists| {
         lists

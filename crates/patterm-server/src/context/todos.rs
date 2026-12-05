@@ -241,15 +241,7 @@ pub async fn update(
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    check_revision_write(
-        tx,
-        Table::Todos,
-        id,
-        actor,
-        updated,
-        Some(changes.revision),
-    )
-    .await?;
+    check_revision_write(tx, Table::Todos, id, actor, updated, Some(changes.revision)).await?;
     if completed {
         sqlx::query("delete from todo_leases where todo_id = ?")
             .bind(id)
@@ -257,7 +249,11 @@ pub async fn update(
             .await?;
     }
     actor
-        .event_in(tx, "todo.updated", json!({ "todo_id": id, "status": status }))
+        .event_in(
+            tx,
+            "todo.updated",
+            json!({ "todo_id": id, "status": status }),
+        )
         .await?;
     get_in(tx, actor, id).await
 }
@@ -413,7 +409,9 @@ pub async fn lease(
 ) -> AppResult<LeaseResult> {
     let todo = get_in(tx, actor, id).await?;
     if operation == LeaseOperation::Revoke && !actor.is_user() {
-        return Err(AppError::refused("Only the owner can revoke another holder’s lease"));
+        return Err(AppError::refused(
+            "Only the owner can revoke another holder’s lease",
+        ));
     }
     let now = now_ms();
     let expires_at = now + ttl_seconds * 1000;
@@ -527,9 +525,7 @@ pub async fn lease(
             LeaseOperation::Release => "todo.lease_released",
             _ => "todo.lease_revoked",
         };
-        actor
-            .event_in(tx, event, json!({ "todo_id": id }))
-            .await?;
+        actor.event_in(tx, event, json!({ "todo_id": id })).await?;
     }
     Ok(match operation {
         LeaseOperation::Renew => grant(token.unwrap_or_default().to_owned()),

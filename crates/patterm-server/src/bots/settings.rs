@@ -30,8 +30,8 @@ use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::events::{self, DataChanged};
 use crate::harnesses::presets;
-use crate::util::js_trim;
 use crate::settings;
+use crate::util::js_trim;
 
 pub const KEY: &str = "bots.v1";
 /// The assistant's settings from before it became a bot. They seed its
@@ -131,10 +131,7 @@ pub async fn bot(db: &Database, bot_id: &str) -> AppResult<Option<Bot>> {
 
 /// The bot as stored now, read on the writer transaction that decides
 /// whether a Focus item may be admitted.
-pub(crate) async fn bot_in(
-    tx: &mut SqliteConnection,
-    bot_id: &str,
-) -> AppResult<Option<Bot>> {
+pub(crate) async fn bot_in(tx: &mut SqliteConnection, bot_id: &str) -> AppResult<Option<Bot>> {
     let stored = Stored::read_in(tx).await?;
     Ok(load(&stored).settings.bot(bot_id).cloned())
 }
@@ -170,7 +167,10 @@ pub async fn update(app: &App, input: &Value) -> AppResult<Saved> {
     let mut tx = app.db.begin().await?;
     let stored = Stored::read_in(&mut tx).await?;
     let latest = revision_of(stored.bots.as_deref());
-    if expected.as_ref().is_some_and(|expected| *expected != latest) {
+    if expected
+        .as_ref()
+        .is_some_and(|expected| *expected != latest)
+    {
         return Err(AppError::http(
             StatusCode::CONFLICT,
             format!(

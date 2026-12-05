@@ -200,7 +200,10 @@ pub fn router_with_channels(app: App) -> (Router, Vec<String>) {
     let router = Router::new()
         .route("/health", get(frontend::health))
         .route(frontend::FIGURE_FRAME_PATH, get(frontend::figure_frame))
-        .route(patterm_mcp_client::CALLBACK_PATH, get(mcp_servers::callback))
+        .route(
+            patterm_mcp_client::CALLBACK_PATH,
+            get(mcp_servers::callback),
+        )
         .merge(api)
         .fallback(frontend::file)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
@@ -227,7 +230,10 @@ async fn limit(State(app): State<App>, request: Request, next: Next) -> Response
     };
     // Given back on drop, so a client that leaves mid-request frees its place.
     let Some(_slot) = Slot::take(count, max) else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, "Patterm is busy; try again");
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Patterm is busy; try again",
+        );
     };
     next.run(request).await
 }
@@ -359,7 +365,10 @@ fn allowed_host(config: &ServerConfig, request: &Request, origins: &[String]) ->
     let public_name = crate::config::hostname(config.public_host());
     let via_public_origin =
         host == config.public_host() && !matches!(public_name, "localhost" | "127.0.0.1");
-    match (&config.owner_login, header_str(request, "tailscale-user-login")) {
+    match (
+        &config.owner_login,
+        header_str(request, "tailscale-user-login"),
+    ) {
         (Some(owner), Some(login)) if via_public_origin => login == owner,
         _ => true,
     }
@@ -370,7 +379,10 @@ fn allowed_host(config: &ServerConfig, request: &Request, origins: &[String]) ->
 fn top_level_navigation(request: &Request) -> bool {
     matches!(*request.method(), Method::GET | Method::HEAD)
         && header_str(request, "sec-fetch-mode") == Some("navigate")
-        && !matches!(header_str(request, "sec-fetch-dest"), Some("object" | "embed"))
+        && !matches!(
+            header_str(request, "sec-fetch-dest"),
+            Some("object" | "embed")
+        )
 }
 
 /// A JSON error rendered as `{ "message": ... }` for middleware responses.

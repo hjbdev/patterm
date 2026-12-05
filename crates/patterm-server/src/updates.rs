@@ -897,8 +897,10 @@ impl Updates {
             format!("{base}/manifest.json"),
             format!("{base}/manifest.json.minisig"),
         );
-        let (body, signature) =
-            tokio::try_join!(request(http, &manifest, None), request(http, &signature, None))?;
+        let (body, signature) = tokio::try_join!(
+            request(http, &manifest, None),
+            request(http, &signature, None)
+        )?;
         let signature = String::from_utf8_lossy(&signature).into_owned();
         let manifest = parse_manifest(&install.public_key, &body, &signature, expected)?;
         Ok(SignedRelease {
@@ -942,21 +944,20 @@ impl Updates {
     /// A different release, or a reissued package with another digest, needs
     /// its own confirmation. The package is downloaded, verified against the
     /// signed manifest and that digest, and staged before the installer runs.
-    pub async fn apply(
-        &self,
-        app: &App,
-        version: &str,
-        sha256: &str,
-    ) -> AppResult<UpdateApplied> {
+    pub async fn apply(&self, app: &App, version: &str, sha256: &str) -> AppResult<UpdateApplied> {
         let Some(install) = &self.install else {
             let state = self.state(&app.db).await?;
-            return Err(AppError::refused(state.apply_unavailable.unwrap_or_default()));
+            return Err(AppError::refused(
+                state.apply_unavailable.unwrap_or_default(),
+            ));
         };
         // One apply at a time, from the fresh check through verification, so
         // two confirmations cannot both download or install.
         let _applying = self.applying.lock().await;
         if self.lock()?.status == UpdateStatus::Installing {
-            return Err(AppError::refused("An update is already being installed".to_owned()));
+            return Err(AppError::refused(
+                "An update is already being installed".to_owned(),
+            ));
         }
         // Checked again, so a stale result never installs a release the
         // owner hasn't seen, or one that has since been replaced.
@@ -1032,10 +1033,7 @@ impl Updates {
                 )));
             }
         };
-        let unit = format!(
-            "patterm-update-{}",
-            jiff::Timestamp::now().as_millisecond()
-        );
+        let unit = format!("patterm-update-{}", jiff::Timestamp::now().as_millisecond());
         let plan = match installer_plan(install, &staged, self.supervised, &forwarded, &unit) {
             Ok(plan) => plan,
             Err(error) => {
@@ -1048,7 +1046,9 @@ impl Updates {
         {
             let mut inner = self.lock()?;
             if inner.status == UpdateStatus::Installing {
-                return Err(AppError::refused("An update is already being installed".to_owned()));
+                return Err(AppError::refused(
+                    "An update is already being installed".to_owned(),
+                ));
             }
             let current = inner
                 .manifest
@@ -1096,7 +1096,12 @@ impl Updates {
                 // Finished without restarting this process; the next check
                 // shows what is installed.
                 Ok(Watched::Finished) => bg_app.updates.finished(&bg_app, &started_at).await,
-                Err(error) => bg_app.updates.failed(&bg_app, &version, &started_at, &error).await,
+                Err(error) => {
+                    bg_app
+                        .updates
+                        .failed(&bg_app, &version, &started_at, &error)
+                        .await
+                }
             };
             if let Err(error) = result {
                 tracing::warn!(%error, "updates.record_failed");

@@ -60,7 +60,6 @@ pub(super) async fn forget(db: &Database, timer_id: &str) -> AppResult<()> {
     Ok(())
 }
 
-
 pub(super) fn now_ms() -> i64 {
     Timestamp::now().as_millisecond()
 }

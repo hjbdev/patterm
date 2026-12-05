@@ -18,7 +18,7 @@ M0.4's size estimates, which stay in its FINDINGS.
 | M0.6 Shell engine | **PARTIAL** (decision: Harry) | tao + wry on WebKitGTK runs the Vue client headless: WebGL terminal, diffs, H.264 video, clipboard, notifications, links, single instance. No WebRTC (assistant voice breaks) and no WebGPU. Stock CEF has WebRTC but no H.264. Real-desktop checklist for the desktop host pending. |
 | M0.7 Codex, proxy and keyring | **PASS** | Rust drove the real Codex app-server (approval, interrupt, resume); identity file kept every token out of argv; proxy credentials keep no TTL; vault key stays a 0600 file. |
 | M0.9 History storage and search | **PASS, compressed SQLite adopted** (Harry, 3 Dec) | Compression plus FTS5 reading the compressed messages: 16.8 → 6.4–6.9 GB with identical results and snippets. Tantivy: 5.8–6.4 GB, 5× faster p95 search, but different ranking and snippets and a sync worker. Dropping raw tool output saves ~0.5 GB more and loses error-message searches. |
-| M0.8 Laravel Rust | **PASS, adopted** (Harry, 3 Dec; own WebSocket on Axum, no Reverb) | Every criterion passed, mostly by routing around the framework. The spike recommends plain Axum + rusqlite: 117 vs 460 crates, 4 vs 28 MB binary, 6× less build CPU, and SQLx adds ~7 µs per statement. |
+| M0.8 Laravel Rust | **PASS, initially adopted (3 Dec); later superseded** by plain Axum + SQLx | Every criterion passed, mostly by routing around the framework (`into_router()`, own WebSocket, named DB pools). Later stripped in favor of plain Axum + SQLx + `Arc<AppState>` (see below). |
 
 ## M0.1 Code mode
 
@@ -189,6 +189,11 @@ date wrong). Every gate criterion passed, but:
   Reverb or broadcasting. Socket tasks get their own database handle (issue
   #462). Disabling `TrustHosts`, `TrimStrings` and `ConvertEmptyStringsToNull`
   is configuration in `configure()`.
+- **Superseded:** `laravel-rust` (`laravel`, `laravel_database`) was later
+  removed in favor of plain `axum`, `sqlx` (`Database` writer/reader pools in
+  `patterm-server`, plain SQLx in `patterm-history`), and explicit `Arc<AppState>`
+  (`App`), keeping all proven behavior (checked listeners, bounded sockets,
+  `owner_sessions`, SQLx migrations, and contract tests via `oneshot`).
 
 ## Side probe: compressing history (3 Dec 2026)
 

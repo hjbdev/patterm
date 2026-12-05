@@ -8,11 +8,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, anyhow, bail};
+use patterm_history::staging::{Cell, TableDigest, cells};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqliteRow, SqliteSynchronous,
 };
 use sqlx::{self, Connection as _, Row as _};
-use patterm_history::staging::{Cell, TableDigest, cells};
 
 use super::legacy;
 use super::manifest::{self, Table, Transform};

@@ -35,7 +35,9 @@ impl Setting for AutoSummarySettings {
 /// passes the checks, reads as the defaults, as the TypeScript schema's
 /// parse did.
 pub async fn settings(db: &Database) -> AppResult<AutoSummarySettings> {
-    Ok(decode(settings::read_raw(db, AutoSummarySettings::KEY).await?))
+    Ok(decode(
+        settings::read_raw(db, AutoSummarySettings::KEY).await?,
+    ))
 }
 
 fn decode(stored: Option<String>) -> AutoSummarySettings {
@@ -98,10 +100,7 @@ pub(crate) fn harness(provider: SummaryProvider) -> HarnessId {
 /// provider's CLI; turning titles off clears the titles summaries gave. The
 /// setting, the availability check and the title clear share one writer
 /// transaction, and clients hear of each only once it commits.
-pub async fn update(
-    app: &App,
-    patch: AutoSummarySettingsPatch,
-) -> AppResult<AutoSummarySettings> {
+pub async fn update(app: &App, patch: AutoSummarySettingsPatch) -> AppResult<AutoSummarySettings> {
     let mut tx = app.db.begin().await?;
     let mut refusal = None;
     let (before, after) = settings::modify_within(&mut tx, |before: &AutoSummarySettings| {

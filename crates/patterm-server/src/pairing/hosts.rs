@@ -322,12 +322,11 @@ pub async fn dial_target(
         url: String,
         credential: Vec<u8>,
     }
-    let Some(row) = sqlx::query_as::<_, Row>(
-        "select url, credential from paired_hosts where host_id = ?",
-    )
-    .bind(host_id)
-    .fetch_optional(db.read())
-    .await?
+    let Some(row) =
+        sqlx::query_as::<_, Row>("select url, credential from paired_hosts where host_id = ?")
+            .bind(host_id)
+            .fetch_optional(db.read())
+            .await?
     else {
         return Ok(None);
     };
@@ -344,12 +343,12 @@ pub async fn dial_target(
 
 /// The stored, sealed credential of an outbound peer, for the fence.
 pub async fn sealed_credential(db: &Database, host_id: &str) -> AppResult<Option<Vec<u8>>> {
-    Ok(sqlx::query_scalar::<_, Vec<u8>>(
-        "select credential from paired_hosts where host_id = ?",
+    Ok(
+        sqlx::query_scalar::<_, Vec<u8>>("select credential from paired_hosts where host_id = ?")
+            .bind(host_id)
+            .fetch_optional(db.write())
+            .await?,
     )
-    .bind(host_id)
-    .fetch_optional(db.write())
-    .await?)
 }
 
 /// Whether a grant is still the host's current one, for the fence.
@@ -430,11 +429,7 @@ pub async fn save_paired_host(
 }
 
 /// A peer renamed itself. Keeps the old name when the new one clashes.
-pub async fn update_peer_name(
-    db: &Database,
-    host_id: &str,
-    value: &str,
-) -> AppResult<bool> {
+pub async fn update_peer_name(db: &Database, host_id: &str, value: &str) -> AppResult<bool> {
     let mut tx = db.begin().await?;
     let me = writer_identity(&mut *tx).await?;
     let name = match checked_name(&mut tx, host_id, value, &me).await {
@@ -493,11 +488,7 @@ pub async fn set_show_agents(db: &Database, host_id: &str, show: bool) -> AppRes
 
 /// A link came up (`None`), or an outbound dial failed with `error`, kept
 /// as a diagnostic only.
-pub async fn record_connection(
-    db: &Database,
-    host_id: &str,
-    error: Option<&str>,
-) -> AppResult<()> {
+pub async fn record_connection(db: &Database, host_id: &str, error: Option<&str>) -> AppResult<()> {
     match error {
         None => {
             let stamp = now_iso();
@@ -531,10 +522,7 @@ pub async fn record_connection(
 /// Forgets a peer in both directions: this host stops dialling it, its
 /// credential stops working here, and its project links go. Run under the
 /// fence.
-pub(crate) async fn remove_peer_in(
-    tx: &mut SqliteConnection,
-    host_id: &str,
-) -> AppResult<bool> {
+pub(crate) async fn remove_peer_in(tx: &mut SqliteConnection, host_id: &str) -> AppResult<bool> {
     let stamp = now_iso();
     sqlx::query("delete from project_links where host_id = ?")
         .bind(host_id)

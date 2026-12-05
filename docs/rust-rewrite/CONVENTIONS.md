@@ -10,17 +10,17 @@ whichever is wrong in the same change.
 | Crate | Holds | Depends on |
 |---|---|---|
 | `patterm-protocol` | Client API types: requests, responses, settings, change topics. serde plus `ts-rs`, nothing else. | — |
-| `patterm-server` | The `patterm-server` binary and its library: config, runtime lock, `app.db`, migrations, backups, sign-in, HTTP, settings. | Laravel Rust, `patterm-protocol` |
+| `patterm-server` | The `patterm-server` binary and its library: config, runtime lock, `app.db`, migrations, backups, sign-in, HTTP, settings. | `axum`, `sqlx`, `patterm-protocol` |
 | `patterm-terminal` | The terminal engine (PTYs, alacritty state, damage frames v3) and its socket host, as a library, plus the TypeScript server's sidecar binary and the `patterm-mcp` shim, whose protocol stays compatible. | — |
 | `patterm-host` | The `patterm-host <role>` binary the server runs as systemd units. The terminal role is `patterm-terminal`'s socket host; the harness role joins in M4. | `patterm-terminal` |
 | `patterm-history` | `history.db`: compressed storage, keyword search, reads, and the importer from the TS `history.db`. Plain SQLx. | SQLx, zstd |
 | `patterm-shell` | The Linux desktop shell: one tao + wry window onto a server URL, and the `window.pattermShell` bridge. Owns nothing on the server. | tao, wry, the system WebKitGTK |
 
 PLAN's `patterm-core` (domain, no I/O) and `patterm-db` (SQLx, repositories)
-don't exist yet. App data goes through Laravel's database layer, which needs
-the task-local application context, so repositories live in `patterm-server`
-beside the actions that call them. Split a crate out when a second binary
-(the host, the shell) needs the same code, not before.
+don't exist as separate crates. App data goes through `database::Database`
+(plain SQLx writer and reader pools in `patterm-server`), so repositories live
+in `patterm-server` beside the actions that call them. Split a crate out when a
+second binary (the host, the shell) needs the same code, not before.
 
 Add each new crate to `default-members` in the root `Cargo.toml`. Plain
 `mbx build` and `mbx test` build those; `patterm-shell` is left out because it
@@ -36,75 +36,58 @@ workspace = true
 ## The flow
 
 AGENTS.md's `UI -> command -> action -> services/models -> events/listeners`
-maps onto Laravel Rust like this:
+maps onto plain Axum and SQLx like this:
 
 | AGENTS.md | Rust | Example |
 |---|---|---|
-| Controller | A handler in `src/http/`, registered in `routes` or `api_routes` | `http::settings::update` |
+| Controller | A handler in `src/http/`, registered in an `ApiRouter` | `http::settings::update` |
 | Request | A `patterm-protocol` type read by `ApiJson<T>` | `AppearanceSettings` |
-| Action | A function that does one use case, called by handlers (and later by MCP tools) | `settings::update` |
-| Model, repository | SQL through `laravel::db::connection(..)` in the action's module | the `settings` queries |
+| Action | A function that does one use case, called by handlers and MCP tools | `settings::update` |
+| Model, repository | SQL through `Database::{read, write, begin}` in the action's module | the `settings` queries |
 | Policy | Middleware or a check at the top of the action | `http::require_sign_in` |
-| Event | A `#[derive(laravel::event::Event)]` struct in `src/events.rs` | `DataChanged` |
-| Listener | A `#[laravel::event::listener]` function | the WebSocket broadcaster (M1, second half) |
-| Migration | A file in `crates/patterm-server/database/migrations/` | `..._create_settings_table.rs` |
-| Job | A task spawned with `laravel::task::spawn`, started from `main.rs`'s ordered startup | — |
+| Event | A `Dispatchable` struct in `src/events.rs`, emitted via `events::dispatch(&app, event)` | `DataChanged` |
+| Listener | An async listener function wired in `src/events.rs` | `http::send_data_changes` |
+| Migration | A `.sql` file in `crates/patterm-server/database/migrations/` | `20261201000001_initial_schema.sql` |
+| Job | A task spawned with `tokio::spawn`, started from `main.rs`'s ordered startup | — |
 
 Handlers stay thin: read the input, call the action, return its result. An
 action never sees HTTP types, so the MCP facade can call the same function.
+Long-lived services start from the explicit, ordered list in `main.rs` and
+stop in reverse.
 
-Laravel's queues and scheduler aren't used: they need a separate worker and
-cron. Long-lived services start from the explicit, ordered list in `main.rs`
-and stop in reverse.
+## Server wiring (Axum + SQLx)
 
-## Laravel Rust
-
-- `configure()` in `lib.rs` builds the application. Laravel reads a fixed
-  environment from `laravel_env()`, never the process's environment or a
-  `.env` file, so a stray `APP_DEBUG` can't change the server. Patterm's own
-  settings are `PATTERM_*` variables, read once into `ServerConfig`.
-- `APP_BASE_PATH` is the data directory. Laravel serves `<base>/public`
-  before routing, and the data directory has none.
-- Removed middleware: `TrimStrings` and `ConvertEmptyStringsToNull` (the API
-  takes JSON as sent), `TrustHosts`, `HandleCors` and `SpoofMethods`.
-  `http::guard` runs first instead: Host, Origin, fetch metadata and
+- `AppState::build()` in `src/app.rs` builds `App` (`Arc<AppState>`) explicitly
+  from `ServerConfig`, `ServerAccess`, and `AppOverrides`. Process config comes
+  only from `PATTERM_*` variables validated into `ServerConfig`; stray `.env`
+  files or unrelated variables such as `APP_DEBUG` are ignored.
+- There is no task-local `Context` or `Context::scope`: handlers, WebSocket
+  tasks (`on_upgrade`), background tasks (`tokio::spawn`), and extra listeners
+  such as the secret proxy receive `App` (or `Database` / service handles)
+  directly.
+- `http::guard` runs first across HTTP routes: Host, Origin, fetch metadata and
   Tailscale headers, then Patterm's security headers on every response.
-- Laravel listens on one address, so `main.rs` takes `into_router()` and runs
-  one `axum::serve` per address with a shared stop signal. `CheckedListener`
-  checks the loopback uid off the accept path.
-- `laravel::db` panics outside the application's context, such as in a
-  WebSocket's `on_upgrade` (laravel/rust-framework#462). The `/api/events`
-  handler takes the upgrade request's `Context` and runs the socket inside
-  it with `Context::scope`, so socket operations use `laravel::db` like any
-  handler. `laravel::task::spawn` carries the context into spawned tasks;
-  `tokio::spawn` does not, so wrap its future in `Context::scope`.
-- The same goes for any extra listener served with `axum::serve` outside
-  Laravel's router, such as the secret proxy: take `Context::current()` at
-  start-up and run both the serve task and each request's handler inside
-  `context.scope(..)`, or the first `laravel::db` call panics.
-- Laravel's transactions are always `BEGIN DEFERRED` (#466). With one writer
-  connection that is harmless; don't add a second writer.
-- Laravel's `migrations!` macro compiles the migration files in; there is no
-  `down`. The migrator itself comes from `laravel_database`, which `laravel`
-  doesn't re-export.
+- `app.into_router()` merges each module's `ApiRouter` into a plain
+  `axum::Router`; `main.rs` runs one `axum::serve` per address with a shared stop
+  signal. `CheckedListener` checks the loopback uid off the accept path.
+- `database::MIGRATOR` (`sqlx::migrate!("database/migrations")`) compiles the
+  forward-only `.sql` migrations into the binary; there is no `down`.
 
 ## Databases
 
-- `app.db` has two named connections: `database::APP`, one writer, and
-  `database::APP_READ`, read-only readers with `query_only`. Reads use the
-  readers; anything that writes uses the writer. Laravel's own read/write
-  split is not used: it shares one `max_connections` between both.
-- Prefer `db::query!` for static SQL: `{name}` placeholders become binds and
-  the statement stays clear. Pass the connection explicitly
-  (`db::connection(APP)` or `APP_READ`) or a `&mut` transaction, so the
-  writer/reader choice stays visible at the call. A dynamic `in (…)` list
-  still uses the builder, with every value bound.
+- `app.db` uses `database::Database` (`src/database.rs`): one writer pool
+  (`db.write()`, `max_connections = 1`) and a read-only reader pool
+  (`db.read()`, `query_only = ON`, up to 4 concurrent readers). Reads use
+  `db.read()`; anything that writes uses `db.write()` or `db.begin()`.
+- Pass the pool or `&mut Transaction<'_, Sqlite>` explicitly to SQLx queries so
+  the writer/reader choice stays visible at the call site. Always bind values;
+  a dynamic `IN (…)` list uses `sqlx::QueryBuilder` with pushed binds.
 - **Decide where you write.** TS ran its read-decide-write sequences
   synchronously on one connection, so they couldn't interleave; here they can.
   A read that decides a write (a quota, a hold or snooze flag, a deadline, a
   settings field, whether a row still exists) runs inside the same writer
   transaction as the write, or the write is one guarded statement whose
-  `WHERE` carries the condition. Never decide on `APP_READ` and then write.
+  `WHERE` carries the condition. Never decide on `db.read()` and then write.
   Merge settings JSON field by field inside that transaction rather than
   writing back a whole object read earlier. Emit events, notices and
   success replies only for rows the write actually changed
@@ -117,9 +100,9 @@ and stop in reverse.
   are text.
 - Startup: the runtime lock, then `server-access.json`, then
   `backup::before_migrations` (which also refuses a database with unknown
-  migrations, such as one the TypeScript server migrated), then Laravel boots
-  and migrates. Nothing opens `app.db` before the lock is held.
-- Migrations are named `YYYY_MM_DD_NNNNNN_what_it_does.rs` and are
+  migrations, such as one the TypeScript server migrated), then `AppState::build`
+  and `db.migrate()`. Nothing opens `app.db` before the lock is held.
+- Migrations are named `YYYYMMDDNNNNNN_what_it_does.sql` and are
   forward-only. Never edit one that has shipped; add another.
 
 ### Revision guards
@@ -174,15 +157,16 @@ as a `blob` column.
 - Library code returns typed `thiserror` enums (`AccessError`,
   `MigrationError`, `BackupError`, `ConfigError`). `anyhow` appears only in
   `main.rs`.
-- Handlers and actions return `laravel::Result`. A failure the client caused
-  is `laravel::abort_with(status, message)`, and the message is shown. Map
-  each library error to its status in one place (`http::session::refused` is
-  the model). Anything else converts with `?`, becomes a 500, and Laravel
-  logs it; the response says only "Server Error".
-- Every API error body is `ApiError`, `{ "message": "..." }`: `/api` routes
-  render Laravel's errors that way, and `http::error` builds the same shape
-  outside them. Statuses: 401 sign-in, 403 origin, 404, 409 conflict, 413,
-  415, 422 invalid input, 429 too many attempts.
+- Handlers and actions return `AppResult<T>` (`Result<T, AppError>`). A failure
+  the client caused is `AppError::http(status, message)` (or a domain helper),
+  and the message is shown. Map each library error to its status in one place
+  (`http::session::refused` is the model). Field-level validation failures use
+  `AppError::validation_errors(errors)` (`422`). Anything else converts with
+  `?`, logs, and returns a 500 whose body says only `"Server Error"`.
+- Every API error body is `ApiError`, `{ "message": "..." }` (plus optional
+  `errors` on validation failures), rendered uniformly by `AppError::IntoResponse`.
+  Statuses: 401 sign-in, 403 origin, 404, 409 conflict, 413, 415, 422 invalid input,
+  429 too many attempts.
 - `unwrap` and `expect` only in tests, or for startup invariants whose
   `expect` message says why they hold.
 
@@ -196,13 +180,13 @@ as a `blob` column.
   in `patterm-protocol`. Missing fields take defaults with
   `#[serde(default)]`; unknown fields are ignored. Numbers must be JSON
   numbers.
-- Browser-only form input can be a local `#[derive(Deserialize, Validate)]`
-  struct read by `ApiJson`, so JSON-only, the 1 MiB body limit and Serde
-  shape checks still apply; `input.validate().await?` then applies Laravel's
-  typed field rules (`regex`, `one_of`, `accepted`, `required`) before the
-  handler turns it into the wire type. Keep `Validate` off shared protocol
-  types: MCP callers validate the action's inputs, so the browser and MCP
-  paths can't drift.
+- Browser-only form input can be a local `#[derive(Deserialize)]` struct read
+  by `ApiJson` with its own `.validate()` method returning
+  `AppError::validation_errors(..)` (for example `TelemetryForm`), so JSON-only,
+  the 1 MiB body limit and Serde shape checks still apply before converting it
+  into the wire type. Keep UI-only validation off shared protocol types: MCP
+  callers validate the action's inputs directly, so the browser and MCP paths
+  can't drift.
 - A stored value that no longer reads gives the type's defaults and a
   warning in the log, never an error.
 
@@ -230,7 +214,7 @@ as a `blob` column.
   `<root>/dist/renderer`). `PATTERM_BROWSER_IDLE_MS` sets how long an idle
   agent browser runs (default 20 minutes; 0 keeps it). Add new settings there, validated, not as
   scattered `std::env::var` calls.
-- Log with `tracing` through Laravel's logger, to stderr (journald under
+- Log with `tracing` via `patterm_server::init_logging()`, to stderr (journald under
   systemd). `RUST_LOG`, `LOG_LEVEL` and `LOG_FORMAT` pass through, except
   that `rmcp::transport::worker` and `rmcp::transport::streamable_http_client`
   are always off: rmcp logs a server's failed start with its reply's body,
@@ -280,13 +264,13 @@ HTTP. Messages are `patterm_protocol::socket` types: requests
 `{ id, channel, args }`, replies `{ id, result }` or `{ id, error }`, events
 `{ event, payload }`, and binary terminal frames.
 
-- **Events.** Add a `ServerEvent` variant. Domain events reach it through a
-  listener registered in `configure()`'s `with_events`, like
-  `http::send_data_changes`; `Sockets::broadcast` sends to everyone and
-  `Sockets::send` to one client.
-- **Operations.** Add them to the `Operations` built in `configure()`, with
+- **Events.** Add a `Dispatchable` struct or variant. Domain events reach clients
+  through explicit listeners wired in `src/events.rs` (dispatched with
+  `events::dispatch(&app, event)`), like `http::send_data_changes`;
+  `Sockets::broadcast` sends to everyone and `Sockets::send` to one client.
+- **Operations.** Add them to the `Operations` built in `AppState::build()`, with
   `Operations::add(channel, lane, access, handler)`. A handler is
-  `async fn(Caller, Args) -> laravel::Result<impl Serialize>`; `Args` that
+  `async fn(Caller, Args) -> AppResult<impl Serialize>`; `Args` that
   don't parse are refused before it runs, and its errors follow the HTTP
   rule (a 4xx shows its message, anything else is reported and shows "Server
   Error").
@@ -333,11 +317,11 @@ in `ProjectWorkbench`; the diff works on JSON, so it needs no change.
    "<area>.ts")]`, and add each type the client imports to the list in
    `src/bindings.rs`. A field whose Rust type has its own serde form, such as
    `Bounded`, needs `#[ts(type = "number")]`.
-2. Write the action in `patterm-server`, returning `laravel::Result`. Dispatch
-   `DataChanged` with the topics a change makes stale.
-3. Add the handler under `src/http/` and register it in `api_routes` (behind
-   `require_sign_in` unless sign-in itself needs it). Writes use `PUT` for a
-   whole value, `POST` for an operation.
+2. Write the action in `patterm-server`, returning `AppResult`. Dispatch
+   `DataChanged` via `crate::events::dispatch` with the topics a change makes stale.
+3. Add the handler under `src/http/` and register it in that module's `ApiRouter`
+   merged in `src/http/mod.rs` (behind `require_sign_in` unless sign-in itself needs it).
+   Writes use `PUT` for a whole value, `POST` for an operation.
 4. Run `mbx test -p patterm-protocol`. Its `export_bindings` test writes the
    finished bindings to `resources/js/api/generated/`, rewriting a file only
    when its types changed, so an ordinary test run leaves no diff. Commit
@@ -420,13 +404,13 @@ TypeScript server and API round trips. They live in
 `crates/patterm-server/tests/contract.rs`.
 
 - Each test builds its own server on a `tempfile` data directory with
-  `configure(..)`, boots it and runs the real migrations, then drives it with
-  Laravel's request helpers (`app.get(..)`, `assert_exact_json`). No mocks of
-  Patterm's own code.
+  `AppState::build(..)`, runs the real SQL migrations, then drives it with
+  `TestApp`'s request helpers (`app.get(..)`, `assert_exact_json` via
+  `tower::ServiceExt::oneshot`). No mocks of Patterm's own code.
 - Send the `host` header (and `origin` for writes) as a browser would; the
   guard refuses anything else.
-- Wrap a test in `app.scope(..)` when it touches `laravel::db` or
-  `laravel::event::fake()` directly.
+- Inspect `app.db` and `app.events` directly in tests rather than any global
+  task context.
 - Goldens come from the TypeScript code itself, run against synthetic data on
   a scratch directory, never from the live server. Say in the test's doc
   comment how each golden was made.

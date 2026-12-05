@@ -231,7 +231,13 @@ impl Timers {
             // before any native prompt; other owners read it directly.
             match app
                 .bots_relay
-                .deliver_timer(app, owner, &text, &consumed.timer.id, &consumed.timer.watched)
+                .deliver_timer(
+                    app,
+                    owner,
+                    &text,
+                    &consumed.timer.id,
+                    &consumed.timer.watched,
+                )
                 .await
             {
                 Ok(crate::agent_messages::Typed::Queued(_)) => {
@@ -426,7 +432,6 @@ impl Timers {
     }
 }
 
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Trigger {
     Condition,
@@ -488,13 +493,10 @@ pub(super) fn satisfied(kind: TimerKind, states: &[Watched]) -> bool {
     }
 }
 
-
 pub(super) fn owner_gone() -> AppError {
     AppError::msg("The timer's owner process no longer exists")
 }
 
-
 pub(super) async fn changed(app: &App) {
     events::data_changed(app, &[ChangeTopic::Workbench]).await;
 }
-

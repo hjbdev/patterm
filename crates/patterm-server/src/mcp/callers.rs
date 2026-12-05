@@ -115,7 +115,9 @@ impl Caller {
                 } else if self.is_bot() {
                     Err(AppError::refused("project is outside this bot's projects"))
                 } else {
-                    Err(AppError::refused("project is outside the current caller scope"))
+                    Err(AppError::refused(
+                        "project is outside the current caller scope",
+                    ))
                 }
             }
             _ => Ok(Some(self.project_id.clone())),
@@ -139,7 +141,9 @@ impl Caller {
             }
             Some(_) if self.has_workspace_scope() => Ok(process_id.to_owned()),
             Some(project) if self.reaches(db, &project).await? => Ok(process_id.to_owned()),
-            _ => Err(AppError::refused("process is outside the current caller scope")),
+            _ => Err(AppError::refused(
+                "process is outside the current caller scope",
+            )),
         }
     }
 
@@ -156,7 +160,9 @@ impl Caller {
                 .await?;
         match project {
             Some(project) if self.reaches(db, &project).await? => Ok(worktree_id.to_owned()),
-            _ => Err(AppError::refused("worktree is outside the current caller scope")),
+            _ => Err(AppError::refused(
+                "worktree is outside the current caller scope",
+            )),
         }
     }
 

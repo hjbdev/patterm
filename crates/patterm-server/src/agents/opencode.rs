@@ -44,10 +44,7 @@ const PENDING_PROMPT_LIMIT: i64 = 50;
 static SAVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The prompts tracked for a native session, oldest first, for its launch.
-pub async fn tracked(
-    db: &Database,
-    native_session_id: &str,
-) -> AppResult<Vec<TrackedPrompt>> {
+pub async fn tracked(db: &Database, native_session_id: &str) -> AppResult<Vec<TrackedPrompt>> {
     let rows: Vec<(String, String, i64, String, String)> = sqlx::query_as(
         "select message_id, text, files, state, created_at from opencode_pending_prompts
          where session_id = ? order by created_at, message_id",

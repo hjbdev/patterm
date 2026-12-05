@@ -1,10 +1,10 @@
 //! `GET /api/events`: the WebSocket upgrade, and the listener that sends
 //! domain events to it.
 
+use axum::body::Body;
 use axum::extract::State;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::http::{Request, StatusCode};
-use axum::body::Body;
 use axum::response::Response;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::socket::ServerEvent;

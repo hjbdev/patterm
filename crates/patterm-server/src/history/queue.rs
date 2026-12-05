@@ -280,11 +280,7 @@ pub struct ImportQueue {
 
 impl ImportQueue {
     /// Starts the worker task, which runs until [`ImportQueue::stop`].
-    pub fn start(
-        app: &App,
-        history: Arc<History>,
-        finished: OnFinished,
-    ) -> (Self, JoinHandle<()>) {
+    pub fn start(app: &App, history: Arc<History>, finished: OnFinished) -> (Self, JoinHandle<()>) {
         let queue = Self {
             state: Arc::default(),
             work: Arc::default(),
@@ -533,12 +529,14 @@ impl ImportQueue {
                 .await
                 .map(|raised| json!({ "raised": raised }))
                 .map_err(|error| error.to_string()),
-            Action::AdmitSummary(admission) => crate::auto_summaries::admit(app, history, admission)
-                .await
-                .map_err(|_| {
-                    tracing::debug!("summary admission failed");
-                    "Summary admission failed.".to_owned()
-                }),
+            Action::AdmitSummary(admission) => {
+                crate::auto_summaries::admit(app, history, admission)
+                    .await
+                    .map_err(|_| {
+                        tracing::debug!("summary admission failed");
+                        "Summary admission failed.".to_owned()
+                    })
+            }
         }
     }
 

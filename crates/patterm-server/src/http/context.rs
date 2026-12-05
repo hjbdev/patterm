@@ -37,7 +37,9 @@ async fn run(
             format!("unknown context operation: {operation}"),
         ));
     };
-    checked.map_err(|problem| AppError::refused(format!("invalid arguments for {operation}: {problem}")))?;
+    checked.map_err(|problem| {
+        AppError::refused(format!("invalid arguments for {operation}: {problem}"))
+    })?;
     let actor = ContextActor::user(&app.db, &project_id).await?;
     Ok(Json(
         operations::run_as_user(&app, &operation, &actor, args).await?,

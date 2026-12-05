@@ -9,8 +9,7 @@
 //!
 //! Desktop notifications are the client's: each client shows its own after
 //! the same delay. A bot's notice reads like a text from the bot in
-//! TypeScript (its name and face, one thread per bot); that waits for bots
-//! (M7), and until then it pushes as any notice does.
+//! TypeScript (its name and face, one thread per bot).
 
 use std::time::Duration;
 

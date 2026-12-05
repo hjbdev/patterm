@@ -9,9 +9,8 @@
 //! it, so a later update is not mistaken for a retry of this one. The two
 //! newest sets are kept.
 //!
-//! Only `app.db` exists in M1. `history.db` joins the set when the history
-//! import is ported, copied by the import worker as the TypeScript
-//! `completeHistoryBackup` does.
+//! `app.db` is backed up here, and `history.db` is copied by the history
+//! service (equivalent to TypeScript `completeHistoryBackup`).
 
 use std::collections::BTreeMap;
 use std::io::Read as _;

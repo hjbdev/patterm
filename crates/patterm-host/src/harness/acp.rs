@@ -401,9 +401,7 @@ impl Live for Agy {
                 | Command::RealtimeAppendText { .. } => {
                     Err("Voice is only supported on Codex".into())
                 }
-                Command::UpdateQueued { .. } => {
-                    Err("Antigravity has no prompt queue".into())
-                }
+                Command::UpdateQueued { .. } => Err("Antigravity has no prompt queue".into()),
             }
         })
     }

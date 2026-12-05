@@ -48,11 +48,7 @@ fn refusal(error: AppError) -> Response {
     }
 }
 
-async fn pair(
-    State(app): State<App>,
-    headers: axum::http::HeaderMap,
-    body: Body,
-) -> Response {
+async fn pair(State(app): State<App>, headers: axum::http::HeaderMap, body: Body) -> Response {
     if app.lifecycle.stopping() {
         return failure(StatusCode::SERVICE_UNAVAILABLE, "Server is stopping");
     }
@@ -60,7 +56,10 @@ async fn pair(
         .get(header::CONTENT_TYPE)
         .is_none_or(|value| value.as_bytes() != b"application/json")
     {
-        return failure(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Expected application/json");
+        return failure(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Expected application/json",
+        );
     }
     let Ok(bytes) = axum::body::to_bytes(body, MAX_PAIR_BYTES).await else {
         return failure(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large");

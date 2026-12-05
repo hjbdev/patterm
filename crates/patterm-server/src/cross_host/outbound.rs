@@ -729,4 +729,3 @@ pub async fn tell_unpaired(app: &App, unpaired: Unpaired) {
         tell_bounced(app, row, &unpaired.name, &unpaired.reason).await;
     }
 }
-

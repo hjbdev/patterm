@@ -2,8 +2,9 @@
 //! user unit and environment file for a Rust server install into a scratch
 //! directory. It does not enable, start or install anything.
 //!
-//! Live installation, passwords, Remote access, lingering, Tailscale and
-//! uninstall stay with the rest of M8. A release keeps versions in
+//! Live installation and uninstall run via `install-rust.sh`, while Remote
+//! access, passwords, lingering, and Tailscale actions live in server modules.
+//! A release keeps versions in
 //! `<home>/versions/<version>` and names the current one through
 //! `<home>/current`; when the running binary is inside that layout the unit
 //! names `current`, so an update only swaps the symlink. The data directory

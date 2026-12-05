@@ -119,7 +119,9 @@ fn api_key() -> SecretKind {
 /// Secrets belong to agents on this host, never another host's.
 fn local_only(call: &Call) -> AppResult<()> {
     if call.caller.session_role == "remote" {
-        Err(AppError::refused("Secrets belong to agents on their own host"))
+        Err(AppError::refused(
+            "Secrets belong to agents on their own host",
+        ))
     } else {
         Ok(())
     }

@@ -391,7 +391,12 @@ impl Peers {
             let dial_app = app.clone();
             let task = tokio::spawn({
                 let dialer = Arc::clone(&dialer);
-                async move { dial_app.peers.dial_loop(dial_app.clone(), host_id, dialer).await }
+                async move {
+                    dial_app
+                        .peers
+                        .dial_loop(dial_app.clone(), host_id, dialer)
+                        .await
+                }
             });
             *lock(&dialer.task) = Some(task);
         }

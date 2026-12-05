@@ -280,11 +280,7 @@ impl Semantic {
     /// search is off or can't embed the query within [`SEMANTIC_TIMEOUT`].
     /// A model still loading at the deadline keeps loading for the next
     /// search.
-    pub async fn query(
-        self: &Arc<Self>,
-        db: &Database,
-        text: &str,
-    ) -> Option<(Vec<f32>, Instant)> {
+    pub async fn query(self: &Arc<Self>, db: &Database, text: &str) -> Option<(Vec<f32>, Instant)> {
         if !self.enabled(db).await {
             return None;
         }

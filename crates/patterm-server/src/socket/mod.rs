@@ -25,11 +25,11 @@ use axum::http::StatusCode;
 use patterm_protocol::socket::{ControlChange, ServerEvent, SocketReply};
 use tokio::sync::{Notify, mpsc, watch};
 
-pub use connection::serve;
-pub use operations::{Access, Caller, Lane, Operations};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::util::lock;
+pub use connection::serve;
+pub use operations::{Access, Caller, Lane, Operations};
 
 /// Open sockets, as many as the TypeScript server allowed.
 const MAX_CLIENTS: usize = 32;

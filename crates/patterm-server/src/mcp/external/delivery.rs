@@ -526,7 +526,11 @@ pub async fn launch_entries(
                 env: BTreeMap::from([(SOCKET.to_owned(), socket.clone())]),
             },
         )),
-        other => return Err(crate::error::AppError::refused(format!("unknown harness: {other}"))),
+        other => {
+            return Err(crate::error::AppError::refused(format!(
+                "unknown harness: {other}"
+            )));
+        }
     })
 }
 

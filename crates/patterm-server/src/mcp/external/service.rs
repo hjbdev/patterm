@@ -109,8 +109,11 @@ impl External {
             tokens: tokens.clone(),
             app: Arc::downgrade(app),
         });
-        let proxy = match McpHttpProxy::start(&app.config.data_dir.join(proxy::STATE_FILE), upstream)
-            .await
+        let proxy = match McpHttpProxy::start(
+            &app.config.data_dir.join(proxy::STATE_FILE),
+            upstream,
+        )
+        .await
         {
             Ok(proxy) => Some(proxy),
             Err(error) => {
@@ -163,9 +166,10 @@ pub enum HelperCaller<'a> {
 /// The harness of the agent behind a helper.
 async fn harness(app: &App, caller: &HelperCaller<'_>) -> AppResult<String> {
     match caller {
-        HelperCaller::Agent(identity) => {
-            Ok(Caller::resolve(&app.db, identity).await?.harness.unwrap_or_default())
-        }
+        HelperCaller::Agent(identity) => Ok(Caller::resolve(&app.db, identity)
+            .await?
+            .harness
+            .unwrap_or_default()),
         // The bridge serves OpenCode's sessions only, so its token is the
         // harness.
         HelperCaller::OpenCodeBridge(token) => {
@@ -202,7 +206,10 @@ pub async fn delivered(
 fn remote(row: &servers::Row) -> AppResult<String> {
     match row.config().transport {
         Transport::Http { url, .. } => Ok(url),
-        Transport::Stdio { .. } => Err(AppError::refused(format!("{} is not a remote server", row.name))),
+        Transport::Stdio { .. } => Err(AppError::refused(format!(
+            "{} is not a remote server",
+            row.name
+        ))),
     }
 }
 
@@ -242,7 +249,9 @@ pub async fn helper_op(
         }
         "mcp-proxy-headers" => {
             let HelperCaller::Agent(identity) = caller else {
-                return Err(AppError::refused("OpenCode's bridge does not use the MCP proxy"));
+                return Err(AppError::refused(
+                    "OpenCode's bridge does not use the MCP proxy",
+                ));
             };
             let proxy = inner
                 .proxy
@@ -258,7 +267,10 @@ pub async fn helper_op(
             Transport::Stdio { command, args, env } => {
                 Ok(json!({ "command": command, "args": args, "env": env }))
             }
-            Transport::Http { .. } => Err(AppError::refused(format!("{} is not a local server", row.name))),
+            Transport::Http { .. } => Err(AppError::refused(format!(
+                "{} is not a local server",
+                row.name
+            ))),
         },
         other => Err(AppError::refused(format!("unknown MCP op {other}"))),
     }

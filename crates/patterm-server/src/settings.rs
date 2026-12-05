@@ -148,11 +148,7 @@ pub async fn read_raw_in(tx: &mut SqliteConnection, key: &str) -> AppResult<Opti
 
 /// Sets the value for `key` in `tx`, unless it already holds `json`.
 /// Returns whether it changed; the caller tells clients after the commit.
-pub async fn write_raw_in(
-    tx: &mut SqliteConnection,
-    key: &str,
-    json: &str,
-) -> AppResult<bool> {
+pub async fn write_raw_in(tx: &mut SqliteConnection, key: &str, json: &str) -> AppResult<bool> {
     let result = sqlx::query(
         "insert into settings (key, value, updated_at) values (?, ?, ?)
          on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at
@@ -176,12 +172,7 @@ pub async fn remove_raw(db: &Database, key: &str) -> AppResult<()> {
 }
 
 /// Replaces the value for `key`, then tells clients what it made stale.
-pub async fn write_raw(
-    app: &App,
-    key: &str,
-    json: &str,
-    changes: &[ChangeTopic],
-) -> AppResult<()> {
+pub async fn write_raw(app: &App, key: &str, json: &str, changes: &[ChangeTopic]) -> AppResult<()> {
     store(&app.db, key, json).await?;
     announce(app, changes).await;
     Ok(())

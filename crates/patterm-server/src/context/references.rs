@@ -188,14 +188,15 @@ pub async fn attach(
     .bind(&now)
     .execute(&mut *tx)
     .await?;
-    let saved: Reference =
-        sqlx::query_as::<_, Row>("select * from external_references where project_id = ? and url = ?")
-            .bind(&actor.project_id)
-            .bind(&url)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| not_found(Table::References))?
-            .into();
+    let saved: Reference = sqlx::query_as::<_, Row>(
+        "select * from external_references where project_id = ? and url = ?",
+    )
+    .bind(&actor.project_id)
+    .bind(&url)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| not_found(Table::References))?
+    .into();
     let attach = match target_type {
         TargetType::Todo => {
             "insert or ignore into todo_references (todo_id, reference_id) values (?, ?)"

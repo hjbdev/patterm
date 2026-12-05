@@ -32,7 +32,10 @@ pub fn routes() -> ApiRouter {
         .get("/api/push/subscriptions", push_subscriptions)
         .post("/api/push/subscriptions", push_subscribe)
         .delete("/api/push/subscriptions", push_unsubscribe)
-        .post("/api/processes/{process}/close-request", answer_close_request)
+        .post(
+            "/api/processes/{process}/close-request",
+            answer_close_request,
+        )
 }
 
 async fn test(State(app): State<App>) -> AppResult<Json<NotificationTested>> {

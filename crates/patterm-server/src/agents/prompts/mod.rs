@@ -10,8 +10,8 @@
 //! - A prompt that may have reached the agent is never sent again: it shows
 //!   as unconfirmed until the transcript proves it arrived.
 //!
-//! One send runs per agent at a time. Memory pushes (M5) and bots' scoped
-//! prompts (M7) join this path with those milestones.
+//! One send runs per agent at a time. Memory pushes and bots' scoped
+//! prompts also go through this path.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -33,10 +33,9 @@ use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::hosts::HostError;
 
-
+mod focus;
 #[cfg(test)]
 mod focus_tests;
-mod focus;
 mod held;
 mod store;
 
@@ -391,7 +390,10 @@ impl Agents {
         resolved: &Resolved,
         hash: Option<&str>,
     ) -> AppResult<AgentSent> {
-        match self.native_send(app, process_id, message_id, resolved).await {
+        match self
+            .native_send(app, process_id, message_id, resolved)
+            .await
+        {
             Ok(()) => {
                 let sent = accepted(message_id);
                 self.admitted(app, process_id, resolved).await;
@@ -436,8 +438,15 @@ impl Agents {
                     remove_submission(&app.db, process_id, message_id).await?;
                 }
                 let hash = resolved.hash();
-                self.hold(app, process_id, message_id, resolved, &hash, Some(&turn_kind))
-                    .await
+                self.hold(
+                    app,
+                    process_id,
+                    message_id,
+                    resolved,
+                    &hash,
+                    Some(&turn_kind),
+                )
+                .await
             }
             Err(Failed::Rejected(error)) => {
                 if hash.is_some() {
@@ -597,10 +606,11 @@ impl Agents {
         self.live(process_id)?;
         let chain = self.ledger.chain(process_id);
         let _sending = chain.lock().await;
-        let activity: Option<String> = sqlx::query_scalar("select activity from processes where id = ?")
-            .bind(process_id)
-            .fetch_optional(app.db.read())
-            .await?;
+        let activity: Option<String> =
+            sqlx::query_scalar("select activity from processes where id = ?")
+                .bind(process_id)
+                .fetch_optional(app.db.read())
+                .await?;
         if !app.parent_requests.is_current(&app.db, offer_id).await?
             || next_held(&app.db, process_id).await?.is_some()
             || matches!(activity.as_deref(), Some("permission" | "question"))
@@ -613,7 +623,10 @@ impl Agents {
         };
         // Offer IDs are UUIDs, so one offer always sends the same prompt ID.
         let message_id = offer_id.to_owned();
-        match self.native_send(app, process_id, &message_id, &resolved).await {
+        match self
+            .native_send(app, process_id, &message_id, &resolved)
+            .await
+        {
             Ok(()) => {
                 self.admitted(app, process_id, &resolved).await;
                 Ok(())
@@ -802,14 +815,16 @@ impl Agents {
                     if let Some(session_id) = app.agents.session_of(&process_id) {
                         crate::search::reindex_session(&app.db, &session_id).await;
                     }
-                    crate::events::data_changed(&app, &[patterm_protocol::changes::ChangeTopic::Workbench])
-                        .await;
+                    crate::events::data_changed(
+                        &app,
+                        &[patterm_protocol::changes::ChangeTopic::Workbench],
+                    )
+                    .await;
                 }
                 return;
             }
         });
     }
-
 }
 
 /// A command's result: a prompt outcome where the command reports one,
@@ -847,4 +862,3 @@ pub(super) fn held_result(message_id: &str, turn_kind: &str) -> AgentSent {
         )),
     }
 }
-

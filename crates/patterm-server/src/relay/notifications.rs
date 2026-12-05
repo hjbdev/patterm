@@ -64,10 +64,7 @@ pub async fn unread(app: &App) -> AppResult<Vec<NotificationUnread>> {
 }
 
 /// This host's page and visible connected hosts' pages, newest first.
-pub async fn list(
-    app: &App,
-    query: &NotificationListQuery,
-) -> AppResult<NotificationPage> {
+pub async fn list(app: &App, query: &NotificationListQuery) -> AppResult<NotificationPage> {
     let peers = &app.peers;
     let names = names(app).await?;
     let visible = visible(peers, &names);

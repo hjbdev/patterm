@@ -95,11 +95,7 @@ pub struct PublishInput {
 
 /// A new version, unless it matches the latest one exactly, which is
 /// returned instead so republishing the same files is harmless.
-pub async fn publish(
-    db: &Database,
-    input: PublishInput,
-    caller: &Caller,
-) -> AppResult<Published> {
+pub async fn publish(db: &Database, input: PublishInput, caller: &Caller) -> AppResult<Published> {
     let mut errors = Vec::new();
     let local: Vec<String> = super::image_paths(&input.html)
         .into_iter()
@@ -430,10 +426,7 @@ fn schema_errors(validator: &jsonschema::Validator, data: &Value) -> Vec<String>
                 }
             }
             _ => {
-                let message = format!(
-                    "{} {error}",
-                    format_instance_path(pointer, None, "data")
-                );
+                let message = format!("{} {error}", format_instance_path(pointer, None, "data"));
                 if !messages.contains(&message) {
                     messages.push(message);
                 }

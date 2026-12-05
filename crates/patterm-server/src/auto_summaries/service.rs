@@ -381,7 +381,8 @@ impl AutoSummaries {
                 continue;
             };
             if let Some(coverage) = coverage {
-                self.publish_coverage(app, &thread.process_id, coverage).await;
+                self.publish_coverage(app, &thread.process_id, coverage)
+                    .await;
             }
             let Some(batch) = batch else {
                 continue;
@@ -833,7 +834,9 @@ impl AutoSummaries {
             Operation::Inspect => {}
             Operation::Rebuild => {
                 if !enabled {
-                    return Err(AppError::refused("Enable auto-summaries before rebuilding."));
+                    return Err(AppError::refused(
+                        "Enable auto-summaries before rebuilding.",
+                    ));
                 }
                 summary.rebuild(&app.db, &identity).await?;
                 sqlx::query("insert or ignore into auto_summary_enrollments values (?)")
@@ -1014,11 +1017,7 @@ async fn context(db: &Database, thread: &Thread) -> AppResult<SummaryContext> {
     })
 }
 
-async fn control_thread(
-    db: &Database,
-    session_id: &str,
-    project_id: &str,
-) -> AppResult<Thread> {
+async fn control_thread(db: &Database, session_id: &str, project_id: &str) -> AppResult<Thread> {
     sqlx::query_as(
         "select p.id as process_id, p.project_id, p.name, p.activity, p.auto_summary,
            s.id as session_id, s.harness, s.resume_id, s.display_name, s.auto_title, s.last_title

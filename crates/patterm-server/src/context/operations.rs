@@ -13,8 +13,8 @@ use patterm_protocol::context::{
     Page, Reference, ScratchpadStatus, SessionContext, SessionWorktree, TodoPriority, TodoStatus,
 };
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
 
@@ -652,11 +652,7 @@ fn paging(limit: i64, offset: i64) -> Paging {
     Paging { limit, offset }
 }
 
-fn trimmed_option(
-    operation: &str,
-    field: &str,
-    text: Option<String>,
-) -> AppResult<Option<String>> {
+fn trimmed_option(operation: &str, field: &str, text: Option<String>) -> AppResult<Option<String>> {
     text.map(|text| trimmed(operation, field, text)).transpose()
 }
 
@@ -669,7 +665,11 @@ fn token<'a>(operation: &str, token: &'a str) -> AppResult<&'a str> {
     }
 }
 
-async fn todo_create(app: &App, actor: &ContextActor, args: TodoCreate) -> AppResult<impl Serialize + use<>> {
+async fn todo_create(
+    app: &App,
+    actor: &ContextActor,
+    args: TodoCreate,
+) -> AppResult<impl Serialize + use<>> {
     let new_todo = NewTodo {
         title: trimmed("todo_create", "title", args.title)?,
         notes: args.notes,
@@ -680,7 +680,11 @@ async fn todo_create(app: &App, actor: &ContextActor, args: TodoCreate) -> AppRe
     tx_run!(app, tx, todos::create(tx, actor, new_todo).await?)
 }
 
-async fn todo_list(app: &App, actor: &ContextActor, args: TodoList) -> AppResult<impl Serialize + use<>> {
+async fn todo_list(
+    app: &App,
+    actor: &ContextActor,
+    args: TodoList,
+) -> AppResult<impl Serialize + use<>> {
     let filter = todos::ListFilter {
         status: args.status,
         priority: args.priority,
@@ -691,11 +695,19 @@ async fn todo_list(app: &App, actor: &ContextActor, args: TodoList) -> AppResult
     todos::list(&app.db, actor, &filter, paging(args.limit, args.offset)).await
 }
 
-async fn todo_get(app: &App, actor: &ContextActor, args: TodoGet) -> AppResult<impl Serialize + use<>> {
+async fn todo_get(
+    app: &App,
+    actor: &ContextActor,
+    args: TodoGet,
+) -> AppResult<impl Serialize + use<>> {
     todos::get(&app.db, actor, &args.todo_id).await
 }
 
-async fn todo_update(app: &App, actor: &ContextActor, args: TodoUpdate) -> AppResult<impl Serialize + use<>> {
+async fn todo_update(
+    app: &App,
+    actor: &ContextActor,
+    args: TodoUpdate,
+) -> AppResult<impl Serialize + use<>> {
     let changes = TodoChanges {
         revision: args.revision,
         title: trimmed_option("todo_update", "title", args.title)?,
@@ -703,21 +715,49 @@ async fn todo_update(app: &App, actor: &ContextActor, args: TodoUpdate) -> AppRe
         status: args.status,
         priority: args.priority,
     };
-    tx_run!(app, tx, todos::update(tx, actor, &args.todo_id, changes).await?)
+    tx_run!(
+        app,
+        tx,
+        todos::update(tx, actor, &args.todo_id, changes).await?
+    )
 }
 
-async fn todo_delete(app: &App, actor: &ContextActor, args: TodoDelete) -> AppResult<impl Serialize + use<>> {
-    tx_run!(app, tx, todos::delete(tx, actor, &args.todo_id, args.revision).await?)
+async fn todo_delete(
+    app: &App,
+    actor: &ContextActor,
+    args: TodoDelete,
+) -> AppResult<impl Serialize + use<>> {
+    tx_run!(
+        app,
+        tx,
+        todos::delete(tx, actor, &args.todo_id, args.revision).await?
+    )
 }
 
-async fn todo_assign(app: &App, actor: &ContextActor, args: TodoAssign) -> AppResult<impl Serialize + use<>> {
+async fn todo_assign(
+    app: &App,
+    actor: &ContextActor,
+    args: TodoAssign,
+) -> AppResult<impl Serialize + use<>> {
     let assignee = args.assignee_id.unwrap_or_else(|| actor.actor_id.clone());
-    tx_run!(app, tx, todos::assign(tx, actor, &args.todo_id, &assignee, false).await?)
+    tx_run!(
+        app,
+        tx,
+        todos::assign(tx, actor, &args.todo_id, &assignee, false).await?
+    )
 }
 
-async fn todo_unassign(app: &App, actor: &ContextActor, args: TodoAssign) -> AppResult<impl Serialize + use<>> {
+async fn todo_unassign(
+    app: &App,
+    actor: &ContextActor,
+    args: TodoAssign,
+) -> AppResult<impl Serialize + use<>> {
     let assignee = args.assignee_id.unwrap_or_else(|| actor.actor_id.clone());
-    tx_run!(app, tx, todos::assign(tx, actor, &args.todo_id, &assignee, true).await?)
+    tx_run!(
+        app,
+        tx,
+        todos::assign(tx, actor, &args.todo_id, &assignee, true).await?
+    )
 }
 
 async fn todo_dependency_add(
@@ -764,7 +804,11 @@ async fn todo_lease_acquire(
     )
 }
 
-async fn todo_lease_renew(app: &App, actor: &ContextActor, args: LeaseRenew) -> AppResult<impl Serialize + use<>> {
+async fn todo_lease_renew(
+    app: &App,
+    actor: &ContextActor,
+    args: LeaseRenew,
+) -> AppResult<impl Serialize + use<>> {
     let token = token("todo_lease_renew", &args.token)?;
     tx_run!(
         app,
@@ -802,7 +846,11 @@ async fn todo_lease_release(
     )
 }
 
-async fn todo_lease_revoke(app: &App, actor: &ContextActor, args: TodoGet) -> AppResult<impl Serialize + use<>> {
+async fn todo_lease_revoke(
+    app: &App,
+    actor: &ContextActor,
+    args: TodoGet,
+) -> AppResult<impl Serialize + use<>> {
     tx_run!(
         app,
         tx,
@@ -836,7 +884,11 @@ async fn scratchpad_list(
     scratchpads::list(&app.db, actor, &filter, paging(args.limit, args.offset)).await
 }
 
-async fn scratchpad_get(app: &App, actor: &ContextActor, args: ScratchpadGet) -> AppResult<impl Serialize + use<>> {
+async fn scratchpad_get(
+    app: &App,
+    actor: &ContextActor,
+    args: ScratchpadGet,
+) -> AppResult<impl Serialize + use<>> {
     scratchpads::get(
         &app.db,
         actor,
@@ -968,7 +1020,11 @@ async fn reference_attach(
     )
 }
 
-async fn reference_list(app: &App, actor: &ContextActor, args: ReferenceList) -> AppResult<impl Serialize + use<>> {
+async fn reference_list(
+    app: &App,
+    actor: &ContextActor,
+    args: ReferenceList,
+) -> AppResult<impl Serialize + use<>> {
     let target_id = target(actor, args.target_type, args.target_id)?;
     let page: Page<Reference> = references::list(
         &app.db,
@@ -1083,7 +1139,11 @@ async fn session_context(
     })
 }
 
-async fn store_decision(app: &App, actor: &ContextActor, args: StoreDecision) -> AppResult<impl Serialize + use<>> {
+async fn store_decision(
+    app: &App,
+    actor: &ContextActor,
+    args: StoreDecision,
+) -> AppResult<impl Serialize + use<>> {
     let entry = decisions::NewDecision {
         phase: trimmed("store_decision", "phase", args.phase)?,
         decision: trimmed("store_decision", "decision", args.decision)?,
@@ -1096,7 +1156,11 @@ async fn store_decision(app: &App, actor: &ContextActor, args: StoreDecision) ->
     tx_run!(app, tx, decisions::store(tx, actor, entry).await?)
 }
 
-async fn list_decisions(app: &App, actor: &ContextActor, args: ListDecisions) -> AppResult<impl Serialize + use<>> {
+async fn list_decisions(
+    app: &App,
+    actor: &ContextActor,
+    args: ListDecisions,
+) -> AppResult<impl Serialize + use<>> {
     // A named project lists its whole trail; otherwise the caller's
     // session's.
     let session_id = args.session_id.or(if args.project_id.is_some() {

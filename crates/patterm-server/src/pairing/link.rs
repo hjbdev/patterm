@@ -168,11 +168,15 @@ pub(super) struct LinkEnd {
     pub(super) peer_version: Option<f64>,
 }
 
-
 impl Peers {
     /// Exchanges hellos, installs the link under the fence, then serves
     /// frames until the socket closes.
-    pub(super) async fn serve(&self, app: &App, mut transport: Transport, expected: Expected) -> LinkEnd {
+    pub(super) async fn serve(
+        &self,
+        app: &App,
+        mut transport: Transport,
+        expected: Expected,
+    ) -> LinkEnd {
         let mut end = LinkEnd::default();
         let me = match hosts::identity(&app.db).await {
             Ok(me) => me,
@@ -448,7 +452,6 @@ impl Peers {
                 .await;
         }
     }
-
 }
 
 enum Installed {
@@ -459,20 +462,22 @@ enum Installed {
     Lost,
 }
 
-
 pub(super) fn unpaired(
     app: App,
     link: &Link,
 ) -> futures_util::future::BoxFuture<'static, AppResult<()>> {
     let host_id = link.host_id.clone();
     let generation = link.generation;
-    Box::pin(
-        async move { methods::event(&app, &host_id, generation, "peer.unpaired", None).await },
-    )
+    Box::pin(async move { methods::event(&app, &host_id, generation, "peer.unpaired", None).await })
 }
 
 /// Closes a link that never installed, giving the close frame a moment.
-pub(super) async fn finish(mut transport: Transport, code: u16, reason: &str, mut end: LinkEnd) -> LinkEnd {
+pub(super) async fn finish(
+    mut transport: Transport,
+    code: u16,
+    reason: &str,
+    mut end: LinkEnd,
+) -> LinkEnd {
     end.code = Some(code);
     end.reason = reason.to_owned();
     let _ = transport

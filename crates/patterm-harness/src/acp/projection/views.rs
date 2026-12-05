@@ -106,9 +106,8 @@ fn permission(id: &str, request: &RequestPermissionRequest) -> Permission {
     let reads = kind == Some("read")
         || (kind.is_none_or(|kind| kind == "other")
             && matches!(name, Some("view_file" | "read_file")));
-    let option = |wanted: PermissionOptionKind| {
-        request.options.iter().find(|option| option.kind == wanted)
-    };
+    let option =
+        |wanted: PermissionOptionKind| request.options.iter().find(|option| option.kind == wanted);
     let (once, always, reject) = (
         option(PermissionOptionKind::AllowOnce),
         option(PermissionOptionKind::AllowAlways),

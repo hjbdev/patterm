@@ -4,8 +4,7 @@
 //! `browser_open` no longer returns a `patchright` path (PLAN: an
 //! intentional MCP contract change); agents get the CDP URL. The TypeScript
 //! server also refused calls from a paired host's agents ("Browsers belong
-//! to agents on their own host"); those calls arrive with peer v3 (M7),
-//! which must keep that refusal.
+//! to agents on their own host"); paired-host agents keep that refusal.
 
 use patterm_protocol::changes::ChangeTopic;
 use schemars::JsonSchema;
@@ -133,8 +132,14 @@ async fn fill_secret(call: Call, args: FillArgs) -> AppResult<Value> {
         Field::Password => "password",
     });
     // Checked now so a bad call fails fast, and again as the value is typed.
-    let fill = secrets::browser_fill(&call.app.db, &call.app.secrets, &session, &args.secret, field)
-        .await?;
+    let fill = secrets::browser_fill(
+        &call.app.db,
+        &call.app.secrets,
+        &session,
+        &args.secret,
+        field,
+    )
+    .await?;
     let (target_id, host) = call
         .app
         .browsers

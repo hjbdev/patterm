@@ -80,7 +80,9 @@ pub async fn snooze_agent(app: &App, process_id: &str, reminder: Option<&str>) -
         )));
     }
     let not_running = || AppError::refused("Only a running agent can be snoozed");
-    let process = process(&app.db, process_id).await?.ok_or_else(not_running)?;
+    let process = process(&app.db, process_id)
+        .await?
+        .ok_or_else(not_running)?;
     let reminder = reminder
         .map(|reminder| clean(Some(reminder.trim()), BODY_LIMIT))
         .filter(|reminder| !reminder.is_empty());
@@ -253,12 +255,13 @@ async fn woke(app: &App, process: &ProcessRow, reason: Reason) -> AppResult<Opti
         ),
     };
     let mut tx = app.db.begin().await?;
-    let cleared = sqlx::query("update processes set snoozed_at = null where id = ? and snoozed_at = ?")
-        .bind(&process.id)
-        .bind(&snoozed_at)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+    let cleared =
+        sqlx::query("update processes set snoozed_at = null where id = ? and snoozed_at = ?")
+            .bind(&process.id)
+            .bind(&snoozed_at)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
     if cleared == 0 {
         return Ok(None);
     }
@@ -388,11 +391,12 @@ async fn due(app: &App) -> AppResult<Duration> {
     for project in &due {
         wake_project(app, project, system.clone(), Some(&now)).await?;
     }
-    let soonest: Option<String> =
-        sqlx::query_scalar("select min(snoozed_until) from projects where snoozed_until is not null")
-            .fetch_optional(app.db.read())
-            .await?
-            .flatten();
+    let soonest: Option<String> = sqlx::query_scalar(
+        "select min(snoozed_until) from projects where snoozed_until is not null",
+    )
+    .fetch_optional(app.db.read())
+    .await?
+    .flatten();
     let Some(soonest) = soonest else {
         return Ok(MAX_WAIT);
     };

@@ -9,8 +9,8 @@
 //! and token-owner state before one native prompt.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use patterm_protocol::agents::DeliveryOutcome;
@@ -176,7 +176,9 @@ impl Relay {
         message: &str,
     ) -> AppResult<Delivery> {
         let Some(from_process_id) = sender.process_id.clone() else {
-            return Err(AppError::refused("send_message: only agents can message a bot"));
+            return Err(AppError::refused(
+                "send_message: only agents can message a bot",
+            ));
         };
         let bot = super::settings::bot(&app.db, bot_id)
             .await?
@@ -214,7 +216,9 @@ impl Relay {
         };
         if process_id == from_process_id {
             self.release(bot_id, &from_process_id, slot);
-            return Err(AppError::refused("send_message: a bot cannot message itself"));
+            return Err(AppError::refused(
+                "send_message: a bot cannot message itself",
+            ));
         }
         // Built before the slot is taken, so a failed read has nothing to
         // refund.
@@ -261,8 +265,7 @@ impl Relay {
             )
             .await
         };
-        let outcome = match sent
-        {
+        let outcome = match sent {
             Ok(Typed::Sent) => Outcome::Delivered,
             Ok(Typed::Queued(detail)) => Outcome::Queued(detail),
             Ok(Typed::Uncertain) => {
@@ -305,8 +308,7 @@ impl Relay {
         process_id: &str,
         text: &str,
     ) -> AppResult<crate::routines::launch::Handoff> {
-        let source_scope =
-            inbox::scope_for_project(&app.db, run.project_id.as_deref()).await?;
+        let source_scope = inbox::scope_for_project(&app.db, run.project_id.as_deref()).await?;
         if let Some(scope) = source_scope.clone()
             && inbox::hold_for(
                 &app.db,
@@ -343,7 +345,8 @@ impl Relay {
         let body = format!("{}\n{text}", heading(&app.db, process_id).await?);
         let scopes: Vec<String> = source_scope.into_iter().collect();
         let sent = if app.bots.active_voice(&bot_process).is_some() {
-            if !scopes.is_empty() && !allow_bot_scopes(app, bot_id, &scopes, Some(&fallback)).await?
+            if !scopes.is_empty()
+                && !allow_bot_scopes(app, bot_id, &scopes, Some(&fallback)).await?
             {
                 return Err(AppError::refused(
                     "the target bot is no longer accepting reports from this project",
@@ -458,37 +461,37 @@ impl Relay {
         }
         let gate = {
             let mut tx = app.db.begin().await?;
-            let decision = if let Some(bot_id) = inbox::bot_for_in(&mut tx, owner_process_id).await?
-            {
-                let scopes = timer_scopes_in(&mut tx, &bot_id, watched).await?;
-                if let Some(primary) = scopes.first().cloned() {
-                    let held = inbox::hold_for_in(
-                        &mut tx,
-                        &bot_id,
-                        Input {
-                            kind: Kind::Timer,
-                            source_process_id: None,
-                            source_scope: primary,
-                            source_scopes: scopes.clone(),
-                            title: format!("Timer {timer_id} fired"),
-                            body: text.to_owned(),
-                            dedupe_key: Some(format!("timer:{timer_id}")),
-                        },
-                    )
-                    .await?;
-                    if held {
-                        Gate::Held(bot_id)
+            let decision =
+                if let Some(bot_id) = inbox::bot_for_in(&mut tx, owner_process_id).await? {
+                    let scopes = timer_scopes_in(&mut tx, &bot_id, watched).await?;
+                    if let Some(primary) = scopes.first().cloned() {
+                        let held = inbox::hold_for_in(
+                            &mut tx,
+                            &bot_id,
+                            Input {
+                                kind: Kind::Timer,
+                                source_process_id: None,
+                                source_scope: primary,
+                                source_scopes: scopes.clone(),
+                                title: format!("Timer {timer_id} fired"),
+                                body: text.to_owned(),
+                                dedupe_key: Some(format!("timer:{timer_id}")),
+                            },
+                        )
+                        .await?;
+                        if held {
+                            Gate::Held(bot_id)
+                        } else {
+                            Gate::SendScoped(scopes)
+                        }
+                    } else if inbox::hold_allowed_in(&mut tx, &bot_id).await? {
+                        Gate::Dropped
                     } else {
-                        Gate::SendScoped(scopes)
+                        Gate::Plain
                     }
-                } else if inbox::hold_allowed_in(&mut tx, &bot_id).await? {
-                    Gate::Dropped
                 } else {
                     Gate::Plain
-                }
-            } else {
-                Gate::Plain
-            };
+                };
             if matches!(decision, Gate::Held(_)) {
                 tx.commit().await?;
             }
@@ -524,8 +527,13 @@ impl Relay {
             if scopes.is_empty() {
                 return Ok(true);
             }
-            check_bot_scopes_in(&mut conn, &bot_id, &scopes, resolved.routine_fallback.is_some())
-                .await?
+            check_bot_scopes_in(
+                &mut conn,
+                &bot_id,
+                &scopes,
+                resolved.routine_fallback.is_some(),
+            )
+            .await?
         };
         if !allowed
             && fallback_live
@@ -664,12 +672,7 @@ impl Relay {
             if !bot.enabled || !bot.digests || !notification_allowed(&bot, Some(&scope)) {
                 continue;
             }
-            if app
-                .bots
-                .current_process(&app.db, &bot.id)
-                .await?
-                .is_none()
-            {
+            if app.bots.current_process(&app.db, &bot.id).await?.is_none() {
                 continue;
             }
             let input = notification_input(&notification, &scope);
@@ -772,12 +775,8 @@ impl Relay {
                     .is_some_and(|listed| listed.total > 0))
         {
             for (notification, scope) in allowed {
-                let _ = inbox::hold_for(
-                    &app.db,
-                    bot_id,
-                    notification_input(&notification, &scope),
-                )
-                .await;
+                let _ = inbox::hold_for(&app.db, bot_id, notification_input(&notification, &scope))
+                    .await;
             }
             self.schedule_flush(app, bot_id);
             return;

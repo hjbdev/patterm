@@ -94,9 +94,7 @@ pub fn next_run(schedule: Schedule<'_>, after: i64) -> Option<i64> {
         .to_zoned_datetime(zone.clone());
     let start = today.date();
     for offset in 0..=7 {
-        let day = start
-            .checked_add(jiff::Span::new().days(offset))
-            .ok()?;
+        let day = start.checked_add(jiff::Span::new().days(offset)).ok()?;
         let weekday = i64::from(day.weekday().to_sunday_zero_offset());
         if !schedule.days.contains(&weekday) {
             continue;
@@ -129,12 +127,7 @@ pub fn render_prompt(template: &str, values: PromptValues<'_>) -> String {
         return template.to_owned();
     };
     let today = scheduled.to_zoned_datetime(zone.clone());
-    let date = format!(
-        "{}-{:02}-{:02}",
-        today.year(),
-        today.month(),
-        today.day()
-    );
+    let date = format!("{}-{:02}-{:02}", today.year(), today.month(), today.day());
     let start_of_day = format!("{date} 00:00");
     let local = |at: Option<i64>| {
         at.and_then(|at| format_in(at, &zone))

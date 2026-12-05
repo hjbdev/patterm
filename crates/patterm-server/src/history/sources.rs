@@ -172,10 +172,11 @@ pub async fn import_inputs(db: &Database, secrets: &[String]) -> AppResult<Impor
     )
     .fetch_all(db.read())
     .await?;
-    let worktrees: Vec<WorktreeRow> =
-        sqlx::query_as("select id, project_id, worktree_path, repo_path, created_at from worktrees")
-            .fetch_all(db.read())
-            .await?;
+    let worktrees: Vec<WorktreeRow> = sqlx::query_as(
+        "select id, project_id, worktree_path, repo_path, created_at from worktrees",
+    )
+    .fetch_all(db.read())
+    .await?;
     let projects: Vec<(String, String)> = sqlx::query_as("select id, path from projects")
         .fetch_all(db.read())
         .await?;

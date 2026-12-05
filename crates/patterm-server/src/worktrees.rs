@@ -72,10 +72,14 @@ pub async fn create(
         .filter(|branch| !branch.is_empty());
     // Git would read either as an option.
     if base_ref.is_empty() || base_ref.starts_with('-') {
-        return Err(AppError::refused("base_ref cannot start with \"-\"".to_owned()));
+        return Err(AppError::refused(
+            "base_ref cannot start with \"-\"".to_owned(),
+        ));
     }
     if branch.is_some_and(|branch| branch.starts_with('-')) {
-        return Err(AppError::refused("branch cannot start with \"-\"".to_owned()));
+        return Err(AppError::refused(
+            "branch cannot start with \"-\"".to_owned(),
+        ));
     }
     let project = projects::find(&app.db, project_id).await?;
     let requested = input.repo_path.unwrap_or(project.path);
@@ -194,9 +198,11 @@ pub async fn list(db: &Database, project_id: &str) -> AppResult<Vec<Row>> {
 
 /// Every project's worktrees, oldest first.
 pub async fn list_all(db: &Database) -> AppResult<Vec<Row>> {
-    Ok(sqlx::query_as::<_, Row>(select_rows!("order by created_at"))
-        .fetch_all(db.read())
-        .await?)
+    Ok(
+        sqlx::query_as::<_, Row>(select_rows!("order by created_at"))
+            .fetch_all(db.read())
+            .await?,
+    )
 }
 
 pub async fn find(db: &Database, worktree_id: &str) -> AppResult<Row> {
@@ -204,7 +210,12 @@ pub async fn find(db: &Database, worktree_id: &str) -> AppResult<Row> {
         .bind(worktree_id)
         .fetch_optional(db.read())
         .await?
-        .ok_or_else(|| AppError::http(StatusCode::NOT_FOUND, format!("unknown worktree: {worktree_id}")))
+        .ok_or_else(|| {
+            AppError::http(
+                StatusCode::NOT_FOUND,
+                format!("unknown worktree: {worktree_id}"),
+            )
+        })
 }
 
 /// Forgets a worktree. Sessions and processes that worked in it lose the

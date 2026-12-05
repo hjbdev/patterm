@@ -142,11 +142,7 @@ struct Fields {
 }
 
 impl Fields {
-    fn new(
-        tool: &'static str,
-        args: Map<String, Value>,
-        accepted: &[&str],
-    ) -> AppResult<Self> {
+    fn new(tool: &'static str, args: Map<String, Value>, accepted: &[&str]) -> AppResult<Self> {
         if let Some(unknown) = args.keys().find(|key| !accepted.contains(&key.as_str())) {
             return Err(AppError::refused(format!(
                 "invalid arguments for {tool}: {unknown} is not an accepted argument"
@@ -331,7 +327,10 @@ async fn preview(app: &App, caller: &Caller, args: &Map<String, Value>) -> AppRe
     }
     if !issues.is_empty() {
         issues.truncate(8);
-        return Err(AppError::refused(format!("html_preview: {}", issues.join("; "))));
+        return Err(AppError::refused(format!(
+            "html_preview: {}",
+            issues.join("; ")
+        )));
     }
     #[allow(
         clippy::cast_possible_truncation,
@@ -355,11 +354,7 @@ async fn preview(app: &App, caller: &Caller, args: &Map<String, Value>) -> AppRe
     }
     let appearance =
         crate::settings::read::<patterm_protocol::settings::AppearanceSettings>(&app.db).await?;
-    let fonts = page::font_css(
-        &appearance,
-        &app.config.renderer_dir.join("figure-fonts"),
-    )
-    .await;
+    let fonts = page::font_css(&appearance, &app.config.renderer_dir.join("figure-fonts")).await;
     let prepared = page::prepare(&page::replace_images(html, &urls), &fonts);
     let drawn = preview::capture(app, prepared, width)
         .await

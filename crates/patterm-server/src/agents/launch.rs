@@ -90,11 +90,7 @@ pub fn display_name(harness: &str) -> &'static str {
 }
 
 /// The context to send and, for a bot, the digest of its base instructions.
-async fn context_of(
-    app: &App,
-    plan: &Plan,
-    figures: bool,
-) -> AppResult<(String, Option<String>)> {
+async fn context_of(app: &App, plan: &Plan, figures: bool) -> AppResult<(String, Option<String>)> {
     match plan.session_role.as_str() {
         "assistant" | "bot" => {
             let bot_id = plan.bot_id.as_deref().unwrap_or(ASSISTANT_BOT_ID);
@@ -674,12 +670,7 @@ struct Registered {
     predecessor: Option<String>,
 }
 
-async fn register(
-    app: &App,
-    plan: &Plan,
-    identity: &str,
-    name: &str,
-) -> AppResult<Registered> {
+async fn register(app: &App, plan: &Plan, identity: &str, name: &str) -> AppResult<Registered> {
     let session_id = format!("session_{}", uuid::Uuid::new_v4());
     let now = now_iso();
     let actor = plan.actor_id.clone().unwrap_or_else(|| "user".to_owned());
@@ -695,8 +686,13 @@ async fn register(
     };
     let mut tx = app.db.begin().await?;
     if let Some(resume) = &plan.resume {
-        refuse_attached(&mut tx, &plan.harness, &resume.resume_id, plan.replacing.as_ref())
-            .await?;
+        refuse_attached(
+            &mut tx,
+            &plan.harness,
+            &resume.resume_id,
+            plan.replacing.as_ref(),
+        )
+        .await?;
     }
     let process_id = match &plan.replacing {
         Some(replacing) => {

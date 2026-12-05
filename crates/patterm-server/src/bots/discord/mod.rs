@@ -364,7 +364,9 @@ impl Discord {
     ) -> AppResult<Value> {
         let connection = lock(&self.connections).get(bot_id).cloned();
         let Some(connection) = connection else {
-            return Err(AppError::refused("discord_reply: Discord isn't set up for this bot"));
+            return Err(AppError::refused(
+                "discord_reply: Discord isn't set up for this bot",
+            ));
         };
         if !matches!(*lock(&connection.status), GatewayStatus::Connected { .. }) {
             return Err(AppError::refused(
@@ -1031,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)] // ring is the provider Laravel installs and the workspace enables.
+    #[allow(deprecated)] // ring is the TLS crypto provider the workspace enables.
     fn only_one_connection_wins_a_shared_application() {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let discord = Discord::new();

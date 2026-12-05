@@ -1,4 +1,4 @@
-//! The user's external MCP servers (M7): the registry, their credentials,
+//! The user's external MCP servers: the registry, their credentials,
 //! code-mode namespaces, the helper ops and each harness's launch entries.
 
 pub mod credentials;

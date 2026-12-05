@@ -99,7 +99,6 @@ pub(super) const GIVE_UP_AFTER: Duration = Duration::from_secs(30 * 60);
 
 pub(super) const NOT_AVAILABLE: &str = "Not available yet";
 
-
 /// How a local agent took a message typed into it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Delivery {
@@ -109,9 +108,9 @@ pub enum Delivery {
 }
 
 /// Types a message into a local agent, submitted, as the TypeScript
-/// server's `sendAgentInput` did. M4 part 2 provides it with
-/// [`Peers::provide_deliver`]; until then `agents.message` answers 503 and
-/// the sender keeps the message queued.
+/// server's `sendAgentInput` did. Wired at startup with
+/// [`Peers::provide_deliver`]; before wiring, `agents.message` answers 503
+/// and the sender keeps the message queued.
 pub type Deliver =
     Arc<dyn Fn(String, String) -> BoxFuture<'static, AppResult<Delivery>> + Send + Sync>;
 
@@ -145,7 +144,8 @@ pub struct RoutineCall {
 pub type ServeRoutine =
     Arc<dyn Fn(RoutineCall) -> BoxFuture<'static, AppResult<Value>> + Send + Sync>;
 
-pub(super) type Receiving = Shared<Pin<Box<dyn Future<Output = Result<Value, (u16, String)>> + Send>>>;
+pub(super) type Receiving =
+    Shared<Pin<Box<dyn Future<Output = Result<Value, (u16, String)>> + Send>>>;
 
 /// The messaging state a [`Peers`] holds.
 #[derive(Default)]
@@ -241,7 +241,6 @@ pub struct SendResult {
     pub detail: Option<String>,
 }
 
-
 /// A message from a local agent bounced. `notifications::peer_message_bounced`
 /// raises the owner's notification from it, as the TypeScript server's
 /// `deliveryFailed` did: for `process_id`, with `title` and `body`.
@@ -251,4 +250,3 @@ pub struct PeerMessageBounced {
     pub title: String,
     pub body: String,
 }
-

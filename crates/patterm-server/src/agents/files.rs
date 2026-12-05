@@ -107,7 +107,9 @@ pub async fn root(db: &Database, process_id: &str) -> AppResult<PathBuf> {
         .await
         .map_err(|_| AppError::refused("Agent working directory is unavailable"))?;
     if !metadata.is_dir() {
-        return Err(AppError::refused("Agent working directory is not a directory"));
+        return Err(AppError::refused(
+            "Agent working directory is not a directory",
+        ));
     }
     Ok(root)
 }
@@ -522,10 +524,14 @@ async fn resolve_reference(root: &Path, reference: &str) -> AppResult<ResolvedRe
         )));
     }
     if !metadata.is_file() {
-        return Err(AppError::refused(format!("File reference is not a file: {relative}")));
+        return Err(AppError::refused(format!(
+            "File reference is not a file: {relative}"
+        )));
     }
     if metadata.len() > MAX_REFERENCE_BYTES {
-        return Err(AppError::refused(format!("File reference is too large: {relative}")));
+        return Err(AppError::refused(format!(
+            "File reference is too large: {relative}"
+        )));
     }
     Ok(ResolvedReference {
         path,

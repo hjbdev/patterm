@@ -29,7 +29,9 @@ pub fn register(operations: &mut Operations) {
         Access::Controller,
         async |caller: Caller, request: BrowserNavigate| -> AppResult<BrowserNavigated> {
             if url::Url::parse(&request.url).is_err() {
-                return Err(AppError::refused("Only http and https pages open in the browser"));
+                return Err(AppError::refused(
+                    "Only http and https pages open in the browser",
+                ));
             }
             let session = session_for(&caller.app.db, &request.process_id).await?;
             let starting = caller

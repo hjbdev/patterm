@@ -122,8 +122,15 @@ impl Agents {
                 }
                 Err(Failed::Uncertain(error)) => {
                     // It may be running: never sent again, shown unconfirmed.
-                    release_held(&app.db, process_id, &row, &hash, Some(&error), "unconfirmed")
-                        .await?;
+                    release_held(
+                        &app.db,
+                        process_id,
+                        &row,
+                        &hash,
+                        Some(&error),
+                        "unconfirmed",
+                    )
+                    .await?;
                     self.queue_changed(app, process_id).await;
                 }
                 Err(Failed::Busy(_)) => {
@@ -275,12 +282,7 @@ impl Agents {
     /// with it, so it can never be sent again there. The target must be the
     /// same live, acknowledged session, and the earlier rows must share its
     /// bot, role and project, all checked in the writer transaction.
-    pub async fn adopt_held(
-        &self,
-        app: &App,
-        session_id: &str,
-        process_id: &str,
-    ) -> AppResult<()> {
+    pub async fn adopt_held(&self, app: &App, session_id: &str, process_id: &str) -> AppResult<()> {
         macro_rules! earlier {
             () => {
                 "select earlier.process_id from sessions earlier
@@ -366,11 +368,13 @@ impl Agents {
         db: &Database,
         process_id: &str,
     ) -> AppResult<Vec<QueuedMessage>> {
-        let rows: Vec<Held> =
-            sqlx::query_as(concat!(held_select!(), " where process_id = ? order by seq"))
-                .bind(process_id)
-                .fetch_all(db.read())
-                .await?;
+        let rows: Vec<Held> = sqlx::query_as(concat!(
+            held_select!(),
+            " where process_id = ? order by seq"
+        ))
+        .bind(process_id)
+        .fetch_all(db.read())
+        .await?;
         Ok(rows
             .into_iter()
             .map(|row| {
@@ -392,4 +396,3 @@ impl Agents {
             .collect())
     }
 }
-

@@ -397,12 +397,7 @@ pub async fn window_history(
 }
 
 /// One row per response: every caller sums them.
-async fn buckets(
-    reader: &Reader,
-    pool: &Pool,
-    from: i64,
-    to: i64,
-) -> AppResult<Vec<UsageRow>> {
+async fn buckets(reader: &Reader, pool: &Pool, from: i64, to: i64) -> AppResult<Vec<UsageRow>> {
     Ok(reader
         .usage_rows(pool.providers, &iso_ms(from), &iso_ms(to))
         .await
@@ -803,10 +798,7 @@ async fn labels(
 }
 
 /// Sessions' titles, roles, and routine names.
-async fn session_labels(
-    db: &Database,
-    ids: &[String],
-) -> AppResult<HashMap<String, SessionLabel>> {
+async fn session_labels(db: &Database, ids: &[String]) -> AppResult<HashMap<String, SessionLabel>> {
     if ids.is_empty() {
         return Ok(HashMap::new());
     }

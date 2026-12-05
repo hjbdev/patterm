@@ -150,9 +150,7 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                     script.log.lock().expect("log").push(op.to_owned());
                     match op {
                         "memory" => {
-                            if let Some(seen) =
-                                script.memory_seen.lock().expect("memory").take()
-                            {
+                            if let Some(seen) = script.memory_seen.lock().expect("memory").take() {
                                 let _ = seen.send(());
                             }
                             let release = script.memory_release.lock().expect("memory").take();
@@ -172,9 +170,7 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                                 log.push(text.to_owned());
                                 log.push(format!("native:{native_id}"));
                             }
-                            if let Some(seen) =
-                                script.prompt_seen.lock().expect("prompt").take()
-                            {
+                            if let Some(seen) = script.prompt_seen.lock().expect("prompt").take() {
                                 let _ = seen.send(());
                             }
                             let release = script.prompt_release.lock().expect("prompt").take();
@@ -315,7 +311,10 @@ async fn hold_claim(db: &Database, scope: &str, body: &str) -> AppResult<String>
         .await?
     );
     inbox::set_focus(db, "assistant", false).await?;
-    Ok(inbox::claim(db, "assistant").await?.expect("claim").digest_id)
+    Ok(inbox::claim(db, "assistant")
+        .await?
+        .expect("claim")
+        .digest_id)
 }
 
 #[tokio::test]
@@ -333,25 +332,21 @@ async fn discord_token_rotation_clears_reply_targets_and_rejects_old_writes() {
             &[],
         )
         .await?;
-        crate::bots::discord::tokens::rotate(&app.db, &vault, "assistant", Some(&old), key)
-            .await?;
-        crate::bots::discord::tokens::rotate(&app.db, &vault, "assistant", Some(&new), key)
-            .await?;
+        crate::bots::discord::tokens::rotate(&app.db, &vault, "assistant", Some(&old), key).await?;
+        crate::bots::discord::tokens::rotate(&app.db, &vault, "assistant", Some(&new), key).await?;
         assert!(
             crate::settings::read_raw(&app.db, key).await?.is_none(),
             "rotation clears the old target"
         );
         let mut tx = app.db.begin().await?;
         let current_old =
-            crate::bots::discord::tokens::current_in(&mut tx, &vault, "assistant", &old)
-                .await?;
+            crate::bots::discord::tokens::current_in(&mut tx, &vault, "assistant", &old).await?;
         assert!(
             !current_old,
             "an old connection cannot write after rotation"
         );
         let current_new =
-            crate::bots::discord::tokens::current_in(&mut tx, &vault, "assistant", &new)
-                .await?;
+            crate::bots::discord::tokens::current_in(&mut tx, &vault, "assistant", &new).await?;
         tx.commit().await?;
         assert!(current_new, "the replacement token owns the target");
         Ok::<_, AppError>(())
@@ -749,7 +744,10 @@ async fn focus_off_flushes_held_digest_once() {
         );
         inbox::set_focus(&app.db, "assistant", false).await?;
         app.bots_relay.flush_bot(&app, "assistant").await;
-        assert_eq!(inbox::list(&app.db, "assistant", None, 0, 0).await?.total, 0);
+        assert_eq!(
+            inbox::list(&app.db, "assistant", None, 0, 0).await?.total,
+            0
+        );
         Ok::<_, AppError>(())
     }
     .await

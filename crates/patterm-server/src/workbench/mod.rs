@@ -226,11 +226,7 @@ impl Workbench {
     /// `workbench.read` for a paired host: this host's own projects since
     /// the version it holds, as `current`, `patches`, or a versioned full
     /// snapshot `{ epoch, version, projects }`.
-    pub async fn read_local(
-        &self,
-        app: &App,
-        since: Option<(String, u64)>,
-    ) -> AppResult<Value> {
+    pub async fn read_local(&self, app: &App, since: Option<(String, u64)>) -> AppResult<Value> {
         self.flush(app).await?;
         let state = self.state.lock().await;
         let (epoch, version) = (self.epoch.clone(), state.local_version);

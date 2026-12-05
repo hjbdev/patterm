@@ -395,10 +395,7 @@ pub fn forget(peers: &Peers, host_id: &str) {
 
 /// This host's workbench with the connected paired hosts' records whose
 /// agents show here.
-pub async fn merge(
-    app: &App,
-    mut snapshot: WorkbenchSnapshot,
-) -> AppResult<WorkbenchSnapshot> {
+pub async fn merge(app: &App, mut snapshot: WorkbenchSnapshot) -> AppResult<WorkbenchSnapshot> {
     let peers = &app.peers;
     peers.relay().bind_app(app);
     let remotes: Vec<(String, Arc<Vec<ProjectWorkbench>>)> = {

@@ -229,10 +229,7 @@ async fn scan_one(
 /// Scans for harnesses and records what it found, one row per harness,
 /// keeping when each was first found. The timeline records a scan only
 /// when it changed something, since onboarding scans again while open.
-pub async fn discover(
-    app: &App,
-    environment: &HashMap<String, String>,
-) -> AppResult<Discovery> {
+pub async fn discover(app: &App, environment: &HashMap<String, String>) -> AppResult<Discovery> {
     let found = scan(environment).await;
     let now = crate::time::now_iso();
     let mut tx = app.db.begin().await?;

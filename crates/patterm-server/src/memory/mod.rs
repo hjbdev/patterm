@@ -88,13 +88,12 @@ impl MemoryCaller {
         if role == Role::Bot && caller.bot_id.is_none() {
             return Ok(None);
         }
-        let project_id = if role == Role::Agent
-            && callers::is_user_project(db, &caller.project_id).await?
-        {
-            Some(caller.project_id.clone())
-        } else {
-            None
-        };
+        let project_id =
+            if role == Role::Agent && callers::is_user_project(db, &caller.project_id).await? {
+                Some(caller.project_id.clone())
+            } else {
+                None
+            };
         Ok(Some(Self {
             role,
             bot: if role == Role::Bot {
@@ -321,11 +320,7 @@ pub async fn read(
 /// memory, or the changes after `since`, the revision the conversation last
 /// received. Empty when nothing changed. Changes that don't fit become the
 /// whole memory.
-pub async fn pushed(
-    db: &Database,
-    caller: &MemoryCaller,
-    since: Option<i64>,
-) -> AppResult<Pushed> {
+pub async fn pushed(db: &Database, caller: &MemoryCaller, since: Option<i64>) -> AppResult<Pushed> {
     if !enabled(db, caller).await? {
         return Ok(Pushed {
             enabled: false,
@@ -584,7 +579,11 @@ pub async fn write(
         .collect();
     if input.mode == WriteMode::Compress {
         let after = next.iter().map(format_note).collect::<Vec<_>>().join("\n");
-        let before = sources.iter().map(format_note).collect::<Vec<_>>().join("\n");
+        let before = sources
+            .iter()
+            .map(format_note)
+            .collect::<Vec<_>>()
+            .join("\n");
         if after.len() >= before.len() {
             return Err(AppError::refused(
                 "Compression must reduce the rendered size. Write one shorter summary, or zero lines to forget the group.",
@@ -630,15 +629,21 @@ pub async fn write(
         .await?;
         ids.push(row.id.clone());
     }
-    let status = if next.is_empty() { "forgotten" } else { "replaced" };
+    let status = if next.is_empty() {
+        "forgotten"
+    } else {
+        "replaced"
+    };
     for row in &sources {
-        sqlx::query("update assistant_memory set status = ?, replaced_by = ?, revision = ? where id = ?")
-            .bind(status)
-            .bind(next.first().map(|row| row.id.as_str()))
-            .bind(revision)
-            .bind(&row.id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "update assistant_memory set status = ?, replaced_by = ?, revision = ? where id = ?",
+        )
+        .bind(status)
+        .bind(next.first().map(|row| row.id.as_str()))
+        .bind(revision)
+        .bind(&row.id)
+        .execute(&mut *tx)
+        .await?;
     }
     settings::write_raw_in(&mut tx, MEMORY_REVISION_KEY, &revision.to_string()).await?;
     tx.commit().await?;
@@ -718,9 +723,10 @@ fn factor(importance: &str) -> f64 {
 /// Active notes, freshest for their importance first.
 async fn ranked(db: &Database, caller: &MemoryCaller) -> AppResult<Vec<Note>> {
     let now = Timestamp::now().as_millisecond() as f64;
-    let mut rows: Vec<Note> = sqlx::query_as("select * from assistant_memory where status = 'active'")
-        .fetch_all(db.read())
-        .await?;
+    let mut rows: Vec<Note> =
+        sqlx::query_as("select * from assistant_memory where status = 'active'")
+            .fetch_all(db.read())
+            .await?;
     let age = |row: &Note| {
         let at = row
             .fact_at

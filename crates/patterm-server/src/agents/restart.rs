@@ -449,14 +449,12 @@ struct WorktreeRow {
 }
 
 async fn project_worktrees(db: &Database, project_id: &str) -> AppResult<Vec<WorktreeRow>> {
-    Ok(
-        sqlx::query_as::<_, WorktreeRow>(
-            "select id, worktree_path from worktrees where project_id = ?",
-        )
-        .bind(project_id)
-        .fetch_all(db.read())
-        .await?,
+    Ok(sqlx::query_as::<_, WorktreeRow>(
+        "select id, worktree_path from worktrees where project_id = ?",
     )
+    .bind(project_id)
+    .fetch_all(db.read())
+    .await?)
 }
 
 /// How deep `root` is when it is a live directory containing `target`.
@@ -512,11 +510,7 @@ pub(super) async fn worktree_for_directory(
 
 /// True when the directory lies in the project or one of its registered
 /// worktrees once symlinks are resolved, so a link can't lead outside.
-async fn within_project(
-    db: &Database,
-    project_id: &str,
-    directory: &Path,
-) -> AppResult<bool> {
+async fn within_project(db: &Database, project_id: &str, directory: &Path) -> AppResult<bool> {
     let Ok(target) = directory.canonicalize() else {
         return Ok(false);
     };

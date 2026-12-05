@@ -2,10 +2,8 @@
 //! `SendMessageAction`) and `report_to_parent`.
 //!
 //! A `host:process` target goes to an agent on a paired host through
-//! `cross_host::send`. Messages to the assistant and to bots, Focus-mode
-//! inboxes and routine reports arrive with bots (M7). Until then the
-//! assistant and bots are refused as the TypeScript server refused them
-//! without its relay.
+//! `cross_host::send`. Messages to the assistant and to bots route through
+//! Focus-mode inboxes and routine reports when applicable.
 
 use patterm_protocol::routines::RoutineReportStatus;
 use schemars::JsonSchema;
@@ -99,16 +97,22 @@ struct StayQuiet {
 async fn stay_quiet(call: Call, args: StayQuiet) -> AppResult<Value> {
     let sender = &call.caller;
     let Some(process_id) = sender.process_id.as_deref() else {
-        return Err(AppError::refused("stay_quiet: only local agents can call this"));
+        return Err(AppError::refused(
+            "stay_quiet: only local agents can call this",
+        ));
     };
     if sender.session_role == "remote" {
-        return Err(AppError::refused("stay_quiet: only local agents can call this"));
+        return Err(AppError::refused(
+            "stay_quiet: only local agents can call this",
+        ));
     }
     let reason = match args.reason {
         Some(reason) => {
             let reason = crate::util::js_trim(&reason);
             if reason.is_empty() || reason.encode_utf16().count() > 200 {
-                return Err(AppError::refused("stay_quiet: reason must be 1–200 characters"));
+                return Err(AppError::refused(
+                    "stay_quiet: reason must be 1–200 characters",
+                ));
             }
             Some(reason.to_owned())
         }
@@ -172,12 +176,13 @@ async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
     let sender_is_assistant = sender.is_assistant();
     // A local process may carry this host's own prefix. Strip it before the
     // aliases and bot lookup; a paired host's address was handled above.
-    let target =
-        crate::cross_host::local_process_id(&call.app.db, &args.target_process_id).await?;
+    let target = crate::cross_host::local_process_id(&call.app.db, &args.target_process_id).await?;
     let target = target.as_str();
     let target_id = if target == "assistant" {
         let Some(assistant) = assistant.clone() else {
-            return Err(AppError::refused("send_message: the assistant is not running"));
+            return Err(AppError::refused(
+                "send_message: the assistant is not running",
+            ));
         };
         assistant
     } else {
@@ -214,7 +219,9 @@ async fn send_message(call: Call, args: SendMessage) -> AppResult<Value> {
     };
     if assistant.as_deref() == Some(target_id.as_str()) {
         if sender_is_assistant {
-            return Err(AppError::refused("send_message: the assistant cannot message itself"));
+            return Err(AppError::refused(
+                "send_message: the assistant cannot message itself",
+            ));
         }
         return to_bot(&call.app, sender, ASSISTANT_BOT_ID, &args.message).await;
     }
@@ -462,7 +469,9 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> AppResult<Value> 
         }
     }
     let timers = &call.app.timers;
-    let taken = timers.take_report_callbacks(&call.app, parent, None).await?;
+    let taken = timers
+        .take_report_callbacks(&call.app, parent, None)
+        .await?;
     let text = std::iter::once(format!("{heading}\n{}", args.body))
         .chain(taken.texts.iter().cloned())
         .collect::<Vec<_>>()

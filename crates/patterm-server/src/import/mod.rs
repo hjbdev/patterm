@@ -112,9 +112,8 @@ pub async fn run(options: Options) -> anyhow::Result<Report> {
 
     if let Err(error) = fs::rename(&partial, &target) {
         let _ = fs::remove_dir_all(&partial);
-        return Err(error).with_context(|| {
-            format!("moving {} to {}", partial.display(), target.display())
-        });
+        return Err(error)
+            .with_context(|| format!("moving {} to {}", partial.display(), target.display()));
     }
 
     if let Some(lock) = source_lock {
@@ -159,7 +158,7 @@ fn check_flags(options: &Options, source: &Path, target: &Path, live: &Path) -> 
     );
     if !cutover && (paths_overlap(source, live) || paths_overlap(target, live)) {
         bail!(
-            "{} is the live data directory. Import from a copy, or follow the M8 runbook, which passes --cutover --ts-stopped",
+            "{} is the live data directory. Import from a copy, or follow the cutover runbook (IMPORT.md), which passes --cutover --ts-stopped",
             live.display()
         );
     }
@@ -202,8 +201,8 @@ fn read_key_override(path: Option<&Path>, source: &Path) -> anyhow::Result<Optio
         meta.len() <= 4096,
         "the exported key file is larger than 4096 bytes"
     );
-    let bytes = fs::read(&path)
-        .with_context(|| format!("reading the exported key {}", path.display()))?;
+    let bytes =
+        fs::read(&path).with_context(|| format!("reading the exported key {}", path.display()))?;
     crate::secrets::vault::check_plain_key_file(&bytes)
         .map_err(|error| anyhow::anyhow!("the exported key is invalid: {error}"))?;
     Ok(Some(bytes))
@@ -371,8 +370,7 @@ mod tests {
         fs::write(&exported, key_file(false, [7; 32])).unwrap();
         fs::set_permissions(&exported, fs::Permissions::from_mode(0o600)).unwrap();
 
-        let error = read_key_override(None, &source)
-            .expect_err("a wrapped source needs an export");
+        let error = read_key_override(None, &source).expect_err("a wrapped source needs an export");
         assert!(error.to_string().contains("Electron-wrapped"));
         let key = read_key_override(Some(&exported), &source)
             .unwrap()
@@ -434,8 +432,8 @@ mod tests {
         let exported = root.path().join("exported.secrets.key");
         fs::write(&exported, key_file(false, [7; 32])).unwrap();
         fs::set_permissions(&exported, fs::Permissions::from_mode(0o644)).unwrap();
-        let error = read_key_override(Some(&exported), &source)
-            .expect_err("a public export is refused");
+        let error =
+            read_key_override(Some(&exported), &source).expect_err("a public export is refused");
         assert_eq!(
             error.to_string(),
             "the exported key must not be group- or other-accessible"

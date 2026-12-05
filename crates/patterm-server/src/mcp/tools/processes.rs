@@ -1,6 +1,6 @@
 //! Agents' shells and commands: start, list, read, type into, stop, close.
-//! Integrated agents' conversations are read and prompted from M4; paired
-//! hosts' agents are listed from M7.
+//! Integrated agents' conversations are read and prompted here, and paired
+//! hosts' agents are listed alongside local ones.
 
 use std::time::Duration;
 
@@ -92,14 +92,20 @@ pub fn register(registry: &mut Registry) {
         )
         .destructive()
         .handle(async |call: Call, args: ProcessId| {
-            let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+            let process_id = call
+                .caller
+                .process_for(&call.app.db, &args.process_id)
+                .await?;
             processes::restart(&call.app, &process_id).await
         });
     registry
         .tool("stop_process", "cli.process", "Stop a process.")
         .destructive()
         .handle(async |call: Call, args: ProcessId| {
-            let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+            let process_id = call
+                .caller
+                .process_for(&call.app.db, &args.process_id)
+                .await?;
             processes::stop(&call.app, &process_id).await
         });
     registry
@@ -274,7 +280,11 @@ struct Rename {
 /// A request to the process's terminal.
 async fn request(app: &App, method: &str, process_id: &str, params: Value) -> AppResult<Value> {
     app.terminals
-        .request(method, &processes::pty_for(&app.db, process_id).await?, params)
+        .request(
+            method,
+            &processes::pty_for(&app.db, process_id).await?,
+            params,
+        )
         .await
         .map_err(HostError::into_http)
 }
@@ -417,7 +427,10 @@ async fn list(call: Call, args: List) -> AppResult<Value> {
 }
 
 async fn status(call: Call, args: ProcessId) -> AppResult<Value> {
-    let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+    let process_id = call
+        .caller
+        .process_for(&call.app.db, &args.process_id)
+        .await?;
     let mut status = serde_json::to_value(listing::find(&call.app.db, &process_id).await?)?;
     if !processes::is_integrated(&call.app.db, &process_id).await?
         && let (Value::Object(fields), Value::Object(terminal)) = (
@@ -514,14 +527,13 @@ const CONVERSATION_OUTPUT_HINT: &str = "Use get_conversation_output for the late
 /// `conversation`, or its terminal's output in `mode`.
 async fn read_output(app: &App, process_id: &str, mode: &str) -> AppResult<Map<String, Value>> {
     if processes::is_integrated(&app.db, process_id).await? {
-        let (status, activity) =
-            sqlx::query_as::<_, (String, Option<String>)>(
-                "select status, activity from processes where id = ?",
-            )
-            .bind(process_id)
-            .fetch_optional(app.db.read())
-            .await?
-            .unwrap_or_else(|| ("unknown".to_owned(), None));
+        let (status, activity) = sqlx::query_as::<_, (String, Option<String>)>(
+            "select status, activity from processes where id = ?",
+        )
+        .bind(process_id)
+        .fetch_optional(app.db.read())
+        .await?
+        .unwrap_or_else(|| ("unknown".to_owned(), None));
         let content = crate::conversations::conversation_text(app, process_id).await?;
         let mut fields = normalize(
             &json!({ "content": content, "status": status }),
@@ -545,13 +557,19 @@ async fn read_output(app: &App, process_id: &str, mode: &str) -> AppResult<Map<S
 }
 
 async fn output(call: Call, args: Output) -> AppResult<Map<String, Value>> {
-    let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+    let process_id = call
+        .caller
+        .process_for(&call.app.db, &args.process_id)
+        .await?;
     let fields = read_output(&call.app, &process_id, args.mode.as_str()).await?;
     Ok(limit(fields, args.max_bytes, args.max_lines))
 }
 
 async fn search(call: Call, args: Search) -> AppResult<Value> {
-    let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+    let process_id = call
+        .caller
+        .process_for(&call.app.db, &args.process_id)
+        .await?;
     let limit = usize::try_from(args.limit).unwrap_or(usize::MAX);
     if processes::is_integrated(&call.app.db, &process_id).await? {
         let content = crate::conversations::conversation_text(&call.app, &process_id).await?;
@@ -581,7 +599,10 @@ async fn search(call: Call, args: Search) -> AppResult<Value> {
 }
 
 async fn ports(call: Call, args: ProcessId) -> AppResult<Value> {
-    let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+    let process_id = call
+        .caller
+        .process_for(&call.app.db, &args.process_id)
+        .await?;
     if processes::is_integrated(&call.app.db, &process_id).await? {
         return Ok(json!({
             "ports": [],
@@ -678,7 +699,10 @@ fn key_text(key: &str) -> String {
 }
 
 async fn send_input(call: Call, args: SendInput) -> AppResult<Value> {
-    let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+    let process_id = call
+        .caller
+        .process_for(&call.app.db, &args.process_id)
+        .await?;
     let submit = args.submit.unwrap_or(false);
     // User input, or a parent answering its child, ends the waiting
     // episode. Other agents typing into a process leave its notices open.
@@ -755,7 +779,10 @@ async fn rename(call: Call, args: Rename) -> AppResult<Value> {
             "A name needs 1 to 500 characters",
         ));
     }
-    let process_id = call.caller.process_for(&call.app.db, &args.process_id).await?;
+    let process_id = call
+        .caller
+        .process_for(&call.app.db, &args.process_id)
+        .await?;
     let mut tx = call.app.db.begin().await?;
     let session: Option<(String, Option<String>)> = sqlx::query_as(
         "select id, display_name from sessions where process_id = ? or id = ?

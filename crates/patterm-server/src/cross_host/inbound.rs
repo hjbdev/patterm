@@ -78,9 +78,7 @@ pub async fn receive(app: &App, caller: &PeerCaller, params: Value) -> AppResult
                         key: owned,
                         token,
                     };
-                    receive_once(&recv_app, &caller, input)
-                        .await
-                        .map_err(shown)
+                    receive_once(&recv_app, &caller, input).await.map_err(shown)
                 });
                 let task: Pin<Box<dyn Future<Output = _> + Send>> = Box::pin(async move {
                     handle
@@ -231,13 +229,19 @@ async fn receive_once(app: &App, caller: &PeerCaller, input: Incoming) -> AppRes
     let me = hosts::identity(&app.db).await?.name;
     // Authorise and claim on the writer before handing off to terminal input.
     let mut tx = app.db.begin().await?;
-    let admission = if let Some(answer) =
-        known_in(&mut tx, caller, &input.peer_message_id).await?
-    {
+    let admission = if let Some(answer) = known_in(&mut tx, caller, &input.peer_message_id).await? {
         Admission::Reply(answer)
     } else if !projects::linked_on(&mut *tx, &caller.host_id, &input.project_id).await? {
         let error = format!("That project is no longer linked with {me}.");
-        claim_in(&mut tx, caller, &input, MessageStatus::Bounced, Some(&error), None).await?;
+        claim_in(
+            &mut tx,
+            caller,
+            &input,
+            MessageStatus::Bounced,
+            Some(&error),
+            None,
+        )
+        .await?;
         Admission::Reply(reply(MessageStatus::Bounced, Some(error)))
     } else {
         // Only agents receive messages. Typing one into a shell or command
@@ -278,10 +282,20 @@ async fn receive_once(app: &App, caller: &PeerCaller, input: Incoming) -> AppRes
                 } else {
                     let Some(deliver) = app.peers.messaging().deliver.get().cloned() else {
                         // The sender keeps it queued and tries again.
-                        return Err(AppError::http(StatusCode::SERVICE_UNAVAILABLE, NOT_AVAILABLE));
+                        return Err(AppError::http(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            NOT_AVAILABLE,
+                        ));
                     };
-                    claim_in(&mut tx, caller, &input, MessageStatus::Queued, None, project)
-                        .await?;
+                    claim_in(
+                        &mut tx,
+                        caller,
+                        &input,
+                        MessageStatus::Queued,
+                        None,
+                        project,
+                    )
+                    .await?;
                     Admission::Deliver(session_id, deliver)
                 }
             } else {
@@ -361,14 +375,7 @@ async fn receive_once(app: &App, caller: &PeerCaller, input: Incoming) -> AppRes
     // Only the claim that is still queued records the outcome; anything
     // else settled it first and its answer stands.
     let mut tx = app.db.begin().await?;
-    let settled = if settle_in(
-        &mut *tx,
-        &input.peer_message_id,
-        status,
-        error.as_deref(),
-    )
-    .await?
-    {
+    let settled = if settle_in(&mut *tx, &input.peer_message_id, status, error.as_deref()).await? {
         TimelineEvent {
             event_type: "message.received",
             project_id: Some(&input.project_id),
@@ -499,7 +506,8 @@ async fn context_read(
             format!("{tool} cannot run for another host."),
         )
     })?;
-    checked.map_err(|problem| AppError::refused(format!("invalid arguments for {tool}: {problem}")))?;
+    checked
+        .map_err(|problem| AppError::refused(format!("invalid arguments for {tool}: {problem}")))?;
     let actor = ContextActor::user(&app.db, project_id).await?;
     let raw = operations::run_as_user(app, tool, &actor, arguments).await?;
     Ok(serde_json::from_str(raw.get())?)
@@ -512,11 +520,10 @@ pub async fn remote_caller(
     caller: &PeerCaller,
     project_id: &str,
 ) -> AppResult<Caller> {
-    let project_path: Option<String> =
-        sqlx::query_scalar("select path from projects where id = ?")
-            .bind(project_id)
-            .fetch_optional(db.read())
-            .await?;
+    let project_path: Option<String> = sqlx::query_scalar("select path from projects where id = ?")
+        .bind(project_id)
+        .fetch_optional(db.read())
+        .await?;
     Ok(Caller {
         session_id: format!("remote:{}", caller.host_id),
         project_id: project_id.to_owned(),

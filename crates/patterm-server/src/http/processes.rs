@@ -30,10 +30,7 @@ pub fn routes() -> ApiRouter {
         .put("/api/processes/{process}/status-label", set_status_label)
         .post("/api/processes/{process}/snooze", snooze)
         .delete("/api/processes/{process}/snooze", unsnooze)
-        .delete(
-            "/api/processes/{process}/snooze/reminder",
-            dismiss_reminder,
-        )
+        .delete("/api/processes/{process}/snooze/reminder", dismiss_reminder)
 }
 
 /// Pins a label on an agent, by ID or name, or clears it with `null`.
@@ -58,10 +55,7 @@ async fn snooze(
 }
 
 /// Wakes it now and drops its reminder.
-async fn unsnooze(
-    State(app): State<App>,
-    Path(id): Path<String>,
-) -> AppResult<Json<AgentSnoozed>> {
+async fn unsnooze(State(app): State<App>, Path(id): Path<String>) -> AppResult<Json<AgentSnoozed>> {
     crate::snooze::unsnooze_agent(&app, &id).await?;
     Ok(Json(AgentSnoozed { snoozed: false }))
 }
@@ -110,9 +104,6 @@ async fn stop(State(app): State<App>, Path(id): Path<String>) -> AppResult<Json<
     Ok(Json(processes::stop(&app, &id).await?))
 }
 
-async fn close(
-    State(app): State<App>,
-    Path(id): Path<String>,
-) -> AppResult<Json<ClosedProcesses>> {
+async fn close(State(app): State<App>, Path(id): Path<String>) -> AppResult<Json<ClosedProcesses>> {
     Ok(Json(processes::close(&app, &id).await?))
 }

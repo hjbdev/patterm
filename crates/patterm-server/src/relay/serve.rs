@@ -207,12 +207,7 @@ pub async fn socket(app: &App, caller: &PeerCaller, params: Value) -> AppResult<
     run_socket(app, caller, &request.op, request.args).await
 }
 
-async fn run_socket(
-    app: &App,
-    caller: &PeerCaller,
-    op: &str,
-    args: Value,
-) -> AppResult<Value> {
+async fn run_socket(app: &App, caller: &PeerCaller, op: &str, args: Value) -> AppResult<Value> {
     if !allowlist::operation_allowed(op) {
         return Err(forbidden(NOT_RELAYED));
     }
@@ -292,8 +287,7 @@ fn peer_client(peers: &Peers, sockets: &Sockets, caller: &PeerCaller) -> AppResu
     };
     if selected != Some(client) {
         sockets.disconnect_peer(client);
-        return selected
-            .ok_or_else(|| AppError::http(StatusCode::CONFLICT, "The link closed."));
+        return selected.ok_or_else(|| AppError::http(StatusCode::CONFLICT, "The link closed."));
     }
     let peers = peers.clone();
     let sockets = sockets.clone();

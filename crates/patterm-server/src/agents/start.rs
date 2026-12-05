@@ -199,10 +199,11 @@ async fn directory(
     worktree_id: Option<&str>,
 ) -> AppResult<String> {
     if let Some(worktree_id) = worktree_id {
-        let path: Option<String> = sqlx::query_scalar("select worktree_path from worktrees where id = ?")
-            .bind(worktree_id)
-            .fetch_optional(db.read())
-            .await?;
+        let path: Option<String> =
+            sqlx::query_scalar("select worktree_path from worktrees where id = ?")
+                .bind(worktree_id)
+                .fetch_optional(db.read())
+                .await?;
         return path.ok_or_else(|| AppError::refused(format!("unknown worktree: {worktree_id}")));
     }
     let path: Option<String> = sqlx::query_scalar("select path from projects where id = ?")

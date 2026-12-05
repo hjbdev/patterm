@@ -93,7 +93,12 @@ pub async fn save(app: &App, input: SaveMcpServer) -> AppResult<McpServerView> {
     // An edit can drop the server's credentials; doing it between token
     // writes keeps an old endpoint's refresh from landing afterwards.
     let (row, reset) = match input.id.clone() {
-        Some(id) => external.tokens.exclusive(&id, servers::save(app, input)).await?,
+        Some(id) => {
+            external
+                .tokens
+                .exclusive(&id, servers::save(app, input))
+                .await?
+        }
         None => servers::save(app, input).await?,
     };
     // A changed endpoint drops its credentials; drop a sign-in in progress

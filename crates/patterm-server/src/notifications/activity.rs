@@ -15,9 +15,9 @@
 //!
 //! A turn's notice goes through `triage` when quiet routine turns are on.
 //!
-//! Not yet here, each with the service that brings it: parent request
-//! routing (`ParentRequestService`), and a bot's reply as the notice's text
-//! (`TurnDigests`, M7).
+//! Related notification flows live in parent request routing
+//! (`agents::requests::ParentRequests`) and bot turn digests
+//! (`notifications::triage::TurnDigests`).
 
 use jiff::Timestamp;
 use patterm_protocol::notifications::{NotificationKind, NotificationSettings, NotificationSource};

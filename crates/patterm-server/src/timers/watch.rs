@@ -253,7 +253,11 @@ pub(super) async fn output_watched(
 
 /// The last line holding `pattern` that the process's terminal keeps, or
 /// that an Integrated agent's conversation text holds.
-pub(super) async fn find_output_line(app: &App, process_id: &str, pattern: &str) -> AppResult<Option<String>> {
+pub(super) async fn find_output_line(
+    app: &App,
+    process_id: &str,
+    pattern: &str,
+) -> AppResult<Option<String>> {
     if crate::processes::is_integrated(&app.db, process_id).await? {
         // A conversation its host no longer serves has nothing left to match.
         let Ok(text) = crate::conversations::conversation_text(app, process_id).await else {
@@ -287,7 +291,10 @@ pub(super) async fn find_output_line(app: &App, process_id: &str, pattern: &str)
     Ok(Some(last["text"].as_str().unwrap_or(pattern).to_owned()))
 }
 
-pub(super) async fn watched_process(db: &Database, process_id: &str) -> AppResult<Option<WatchedRow>> {
+pub(super) async fn watched_process(
+    db: &Database,
+    process_id: &str,
+) -> AppResult<Option<WatchedRow>> {
     Ok(sqlx::query_as(
         "select processes.id, processes.status, processes.activity, processes.created_at,
                 processes.updated_at, processes.exit_code,
@@ -304,4 +311,3 @@ pub(super) async fn watched_process(db: &Database, process_id: &str) -> AppResul
     .fetch_optional(db.read())
     .await?)
 }
-

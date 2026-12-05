@@ -415,7 +415,8 @@ pub async fn help_code_mode(
                 json!({ "server": PATTERM_SERVER, "namespace": PATTERM_SERVER, "tools": summaries }),
             );
         }
-        let entry = find(server).ok_or_else(|| AppError::refused(format!("Unknown MCP server: {server}")))?;
+        let entry = find(server)
+            .ok_or_else(|| AppError::refused(format!("Unknown MCP server: {server}")))?;
         let hub = call.app.external.get()?.hub.clone();
         let tools = hub
             .list_tools(&entry.id, false)
@@ -665,11 +666,7 @@ struct RunError {
 /// Runs `code` with the caller's tools under `patterm`, for at most
 /// `timeout_seconds` of running time. Dropping the future stops the run
 /// and the calls it is waiting on.
-pub async fn execute(
-    call: Call,
-    code: &str,
-    timeout_seconds: u32,
-) -> AppResult<Box<RawValue>> {
+pub async fn execute(call: Call, code: &str, timeout_seconds: u32) -> AppResult<Box<RawValue>> {
     let timeout_seconds = timeout_seconds.clamp(1, MAX_TIMEOUT_SECONDS);
     let names: Vec<&'static str> = reachable(&call.tools, &call.caller)
         .map(|tool| tool.name)
@@ -1091,15 +1088,13 @@ async fn run_external(
     }
     .await;
     let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    crate::util::lock(&trace)
-        .calls
-        .push(Traced {
-            server: entry.name.clone(),
-            tool: tool.to_owned(),
-            ok: outcome.is_ok(),
-            ms,
-            error: outcome.as_ref().err().map(ToString::to_string),
-        });
+    crate::util::lock(&trace).calls.push(Traced {
+        server: entry.name.clone(),
+        tool: tool.to_owned(),
+        ok: outcome.is_ok(),
+        ms,
+        error: outcome.as_ref().err().map(ToString::to_string),
+    });
     let result = outcome.map_err(HostValue::from)?;
     crate::util::lock(&images).extend(result.images);
     Ok(HostValue::from_json(&result.value))
