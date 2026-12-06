@@ -269,8 +269,9 @@ pub struct ProseConversation {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Serialize, FromRow)]
+#[derive(Debug, Clone, Serialize, FromRow, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export_to = "history.ts")]
 pub struct ImportBatch {
     pub id: String,
     pub trigger: String,
@@ -288,8 +289,9 @@ pub struct ImportBatch {
     pub error_count: i64,
 }
 
-#[derive(Debug, Clone, Serialize, FromRow)]
+#[derive(Debug, Clone, Serialize, FromRow, TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export_to = "history.ts")]
 pub struct ImportFile {
     pub id: String,
     pub source_id: Option<String>,
@@ -303,7 +305,8 @@ pub struct ImportFile {
     pub last_imported_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export_to = "history.ts")]
 pub struct ImportStatus {
     pub batches: Vec<ImportBatch>,
     pub files: Vec<ImportFile>,

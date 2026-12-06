@@ -323,6 +323,25 @@ pub const ROUTES: &[Route] = &[
         "settings_notifications_update",
     ),
     route("POST", "/api/notifications/test", "notifications_test"),
+    // BROWSER_TOOLS: usage and telemetry settings, reached by `?host=`.
+    route("GET", "/api/usage", "usage_summary"),
+    route(
+        "GET",
+        "/api/settings/usage-plans",
+        "settings_usage_plans_get",
+    ),
+    route(
+        "PUT",
+        "/api/settings/usage-plans",
+        "settings_usage_plans_update",
+    ),
+    route("GET", "/api/settings/telemetry", "settings_telemetry_get"),
+    route(
+        "PUT",
+        "/api/settings/telemetry",
+        "settings_telemetry_update",
+    ),
+    route("POST", "/api/telemetry/feedback", "telemetry_feedback"),
 ];
 
 /// A socket operation a paired host may send, as `client.socket`.
@@ -512,6 +531,7 @@ mod tests {
             );
         }
         for (method, path) in [
+            ("GET", "/api/history/import-status"),
             ("POST", "/api/history/import"),
             ("POST", "/api/history/reset-imports"),
             ("POST", "/api/history/delete"),

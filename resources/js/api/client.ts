@@ -14,8 +14,8 @@ import type { CloseRequestAnswer, CloseRequestAnswered, NotificationListQuery, N
 import type { PushPublicKey, PushSubscribe, PushSubscriptionSummary, PushUnsubscribe, PushUnsubscribed } from './generated/push';
 import type { HarnessList, HarnessModelCatalog, HarnessPresetSettings, OpenCodeServiceRestarted, TranscriptImage } from './generated/harnesses';
 import type { FigureSettings, StoredFigure, TemplateHistory, TemplatePage, TemplatePageQuery } from './generated/figures';
-import type { ConversationList, ConversationPage, Families, FamilySearch, MediaData, MediaList } from './generated/history';
-import type { HistoryFamiliesQuery, HistoryListQuery, HistoryPageQuery, HistoryResume, HistoryResumed, HistorySearchQuery, MediaQuery } from './generated/historyQueries';
+import type { ConversationList, ConversationPage, Families, FamilySearch, ImportStatus, MediaData, MediaList } from './generated/history';
+import type { HistoryFamiliesQuery, HistoryImport, HistoryImportEnqueued, HistoryImportQueueSnapshot, HistoryListQuery, HistoryPageQuery, HistoryResetImports, HistoryResume, HistoryResumed, HistorySearchQuery, MediaQuery } from './generated/historyQueries';
 import type { CommandContext, CommandList, CommandResult, RunCommand } from './generated/palette';
 import type { ClosedProcesses, CreateProcess, CreatedProcess, RenameProcess, StoppedProcess, UpdateProcess, UpdatedProcess } from './generated/processes';
 import type { CreatedProject, LogoCandidates, NewProject, Project } from './generated/projects';
@@ -75,8 +75,8 @@ export function setUnauthorizedHandler(handler: () => void): void {
 
 // One transport per backend: the typed route on a Rust page, the legacy MCP
 // tool elsewhere. A failed call is never retried on the other transport.
-const legacy = <T>(tool: string, args: unknown = {}): Promise<T> =>
-  window.patterm.call(tool, args) as Promise<T>;
+const legacy = <T>(tool: string, args: unknown = {}, host?: Host): Promise<T> =>
+  window.patterm.call(tool, args, host ?? undefined) as Promise<T>;
 
 // A failed request's message: the Rust server sends `message`, the
 // TypeScript server `error`.
@@ -434,7 +434,18 @@ export const browserApi = {
 // This host's imported conversation history. A paired host's records keep
 // using its tools until pairing moves to the typed API; a TypeScript-served
 // page keeps the tool path for this host too.
+export type HistoryImportStatus = ImportStatus & { queue?: HistoryImportQueueSnapshot };
+
 export const historyApi = {
+  importStatus: (host?: Host) => !host && typedApi()
+    ? apiRequest<HistoryImportStatus>('GET', '/api/history/import-status')
+    : legacy<HistoryImportStatus>('history_import_status', {}, host),
+  import: (input: HistoryImport = {}, host?: Host) => !host && typedApi()
+    ? apiRequest<HistoryImportEnqueued>('POST', '/api/history/import', input)
+    : legacy<HistoryImportEnqueued>('history_import', input, host),
+  resetImports: (input: HistoryResetImports = { reimport: true }, host?: Host) => !host && typedApi()
+    ? apiRequest<HistoryImportEnqueued>('POST', '/api/history/reset-imports', input)
+    : legacy<HistoryImportEnqueued>('history_reset_imports', input, host),
   list: (projectId: string, input: HistoryListQuery = {}) => typedApi()
     ? apiRequest<ConversationList>('GET', `${project(projectId)}/history${query(input)}`)
     : legacy<ConversationList>('history_list', { project_id: projectId, ...input }),
@@ -460,28 +471,28 @@ export const historyApi = {
 };
 
 export const usageApi = {
-  summary: (days: number) => typedApi()
-    ? apiRequest<UsageSummary>('GET', `/api/usage${query({ days })}`)
-    : legacy<UsageSummary>('usage_summary', { days }),
-  plans: () => typedApi()
-    ? apiRequest<UsagePlanSettings>('GET', '/api/settings/usage-plans')
-    : legacy<UsagePlanSettings>('settings_usage_plans_get'),
-  updatePlans: (settings: UsagePlanSettings) => typedApi()
-    ? apiRequest<UsagePlanSettings>('PUT', '/api/settings/usage-plans', settings)
-    : legacy<UsagePlanSettings>('settings_usage_plans_update', settings)
+  summary: (days: number, host?: Host) => typedApi()
+    ? apiRequest<UsageSummary>('GET', on(`/api/usage${query({ days })}`, host))
+    : legacy<UsageSummary>('usage_summary', { days }, host),
+  plans: (host?: Host) => typedApi()
+    ? apiRequest<UsagePlanSettings>('GET', on('/api/settings/usage-plans', host))
+    : legacy<UsagePlanSettings>('settings_usage_plans_get', {}, host),
+  updatePlans: (settings: UsagePlanSettings, host?: Host) => typedApi()
+    ? apiRequest<UsagePlanSettings>('PUT', on('/api/settings/usage-plans', host), settings)
+    : legacy<UsagePlanSettings>('settings_usage_plans_update', settings, host)
 };
 
 export const telemetryApi = {
-  settings: () => typedApi()
-    ? apiRequest<TelemetrySettings>('GET', '/api/settings/telemetry')
-    : legacy<TelemetrySettings>('settings_telemetry_get'),
-  update: (settings: TelemetrySettingsUpdate) => typedApi()
-    ? apiRequest<TelemetrySettings>('PUT', '/api/settings/telemetry', settings)
-    : legacy<TelemetrySettings>('settings_telemetry_update', settings),
+  settings: (host?: Host) => typedApi()
+    ? apiRequest<TelemetrySettings>('GET', on('/api/settings/telemetry', host))
+    : legacy<TelemetrySettings>('settings_telemetry_get', {}, host),
+  update: (settings: TelemetrySettingsUpdate, host?: Host) => typedApi()
+    ? apiRequest<TelemetrySettings>('PUT', on('/api/settings/telemetry', host), settings)
+    : legacy<TelemetrySettings>('settings_telemetry_update', settings, host),
   record: (report: TelemetryRecord) => typedApi()
     ? apiRequest<TelemetryAccepted>('POST', '/api/telemetry/record', report)
     : legacy<TelemetryAccepted>('telemetry_record', report),
-  feedback: (feedback: TelemetryFeedback) => typedApi()
-    ? apiRequest<TelemetryAccepted>('POST', '/api/telemetry/feedback', feedback)
-    : legacy<TelemetryAccepted>('telemetry_feedback', feedback)
+  feedback: (feedback: TelemetryFeedback, host?: Host) => typedApi()
+    ? apiRequest<TelemetryAccepted>('POST', on('/api/telemetry/feedback', host), feedback)
+    : legacy<TelemetryAccepted>('telemetry_feedback', feedback, host)
 };

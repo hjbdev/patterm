@@ -3,10 +3,11 @@
 //! bindings are in `history.ts`.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use ts_rs::TS;
 
 /// An agent CLI whose history Patterm imports.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export_to = "historyQueries.ts")]
 pub enum HistoryProvider {
@@ -127,4 +128,129 @@ pub struct MediaQuery {
     pub limit: Option<u32>,
     #[ts(optional)]
     pub offset: Option<u32>,
+}
+
+/// `POST /api/history/import`: queue a manual, startup, or watcher import.
+#[derive(Clone, Debug, Default, Deserialize, TS)]
+#[serde(default)]
+#[ts(export_to = "historyQueries.ts")]
+pub struct HistoryImport {
+    #[ts(optional)]
+    pub provider: Option<HistoryProvider>,
+    #[ts(optional)]
+    pub path: Option<String>,
+    #[ts(optional)]
+    pub project_id: Option<String>,
+    #[ts(optional, type = "\"manual\" | \"startup\" | \"watcher\"")]
+    pub trigger: Option<String>,
+}
+
+/// `POST /api/history/reset-imports`: clear imported history and optionally re-import.
+#[derive(Clone, Debug, Deserialize, TS)]
+#[serde(default)]
+#[ts(export_to = "historyQueries.ts")]
+pub struct HistoryResetImports {
+    #[serde(default = "default_reimport")]
+    #[ts(optional, as = "Option<bool>")]
+    pub reimport: bool,
+}
+
+fn default_reimport() -> bool {
+    true
+}
+
+impl Default for HistoryResetImports {
+    fn default() -> Self {
+        Self { reimport: true }
+    }
+}
+
+/// Reply returned when a history import or reset job is queued.
+#[derive(Clone, Debug, Serialize, TS)]
+#[ts(export_to = "historyQueries.ts")]
+pub struct HistoryImportEnqueued {
+    pub job_id: String,
+    pub status: String,
+    #[ts(type = "number | null")]
+    pub position: Option<usize>,
+    #[ts(type = "number")]
+    pub queue_depth: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export_to = "historyQueries.ts")]
+pub enum HistoryImportQueueJobStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Stale,
+}
+
+#[derive(Clone, Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "historyQueries.ts")]
+pub struct HistoryImportProgress {
+    pub batch_id: String,
+    pub current_file: Option<String>,
+    #[ts(type = "number")]
+    pub files_seen: u64,
+    #[ts(type = "number")]
+    pub files_imported: u64,
+    #[ts(type = "number")]
+    pub conversations_imported: u64,
+    #[ts(type = "number")]
+    pub messages_imported: u64,
+    #[ts(type = "number")]
+    pub skipped_count: u64,
+    #[ts(type = "number")]
+    pub error_count: u64,
+}
+
+#[derive(Clone, Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "historyQueries.ts")]
+pub struct HistoryImportQueueJob {
+    pub id: String,
+    pub action: String,
+    pub status: HistoryImportQueueJobStatus,
+    pub trigger: Option<String>,
+    pub provider: Option<HistoryProvider>,
+    pub path: Option<String>,
+    pub project_id: Option<String>,
+    pub queued_at: String,
+    pub started_at: Option<String>,
+    pub finished_at: Option<String>,
+    #[ts(type = "number | null")]
+    pub elapsed_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub position: Option<usize>,
+    pub error: Option<String>,
+    pub progress: Option<HistoryImportProgress>,
+    #[ts(type = "unknown | null")]
+    pub result: Option<Value>,
+}
+
+#[derive(Clone, Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "historyQueries.ts")]
+pub struct HistoryImportQueueCounts {
+    #[ts(type = "number")]
+    pub queued: usize,
+    #[ts(type = "number")]
+    pub running: usize,
+    #[ts(type = "number")]
+    pub recent_failures: usize,
+}
+
+#[derive(Clone, Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "historyQueries.ts")]
+pub struct HistoryImportQueueSnapshot {
+    pub running: Option<HistoryImportQueueJob>,
+    pub queued: Vec<HistoryImportQueueJob>,
+    pub recent: Vec<HistoryImportQueueJob>,
+    pub counts: HistoryImportQueueCounts,
 }

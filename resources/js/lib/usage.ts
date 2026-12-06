@@ -92,15 +92,13 @@ export interface UsagePlanSettings {
   runawayAlerts: boolean;
 }
 
-// This host's settings come from the API; a paired host's from its tools.
+// This host's settings come from the API; a paired host's relay through the same typed route.
 export async function loadUsagePlanSettings(host?: string | null): Promise<UsagePlanSettings> {
-  if (!host) return await usageApi.plans();
-  return await window.patterm.call('settings_usage_plans_get', {}, host) as UsagePlanSettings;
+  return await usageApi.plans(host);
 }
 
 export async function saveUsagePlanSettings(settings: UsagePlanSettings, host?: string | null): Promise<UsagePlanSettings> {
-  if (!host) return await usageApi.updatePlans(settings);
-  return await window.patterm.call('settings_usage_plans_update', settings, host) as UsagePlanSettings;
+  return await usageApi.updatePlans(settings, host);
 }
 
 export function formatMoney(value: number, currency: string): string {
@@ -271,10 +269,7 @@ export function useUsage(days: Ref<UsageRange>, host?: Ref<string | null>) {
   async function refresh(): Promise<void> {
     const current = ++request;
     try {
-      const remote = host?.value;
-      const result = remote
-        ? await window.patterm.call('usage_summary', { days: days.value }, remote) as UsageSummary
-        : await usageApi.summary(days.value);
+      const result = await usageApi.summary(days.value, host?.value);
       if (current !== request) return;
       summary.value = result;
       error.value = '';

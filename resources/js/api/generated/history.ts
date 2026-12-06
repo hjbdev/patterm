@@ -60,6 +60,12 @@ export type FamilySearch = { conversations: Array<FamilyHit>,
  */
 semantic: boolean, };
 
+export type ImportBatch = { id: string, trigger: string, provider: string | null, sourceId: string | null, projectId: string | null, startedAt: string, finishedAt: string | null, status: string, filesSeen: number, filesImported: number, conversationsImported: number, messagesImported: number, skippedCount: number, errorCount: number, };
+
+export type ImportFile = { id: string, sourceId: string | null, batchId: string | null, provider: string, path: string, sourceKind: string, status: string, warning: string | null, error: string | null, lastImportedAt: string | null, };
+
+export type ImportStatus = { batches: Array<ImportBatch>, files: Array<ImportFile>, };
+
 export type Media = { kind: string, mime: string, sha256: string, sizeBytes: number | null, name: string | null, };
 
 /**

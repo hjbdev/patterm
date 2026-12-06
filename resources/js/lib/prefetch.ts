@@ -41,7 +41,7 @@ const roundTrips: number[] = [];
 let observing = false;
 function recordRoundTrips(entries: PerformanceEntryList): void {
   for (const entry of entries as PerformanceResourceTiming[]) {
-    if (!entry.name.includes('/api/rpc') || !entry.responseStart || !entry.requestStart) continue;
+    if (!entry.name.includes('/api/') || !entry.responseStart || !entry.requestStart) continue;
     roundTrips.push(entry.responseStart - entry.requestStart);
     if (roundTrips.length > 20) roundTrips.shift();
   }

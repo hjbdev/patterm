@@ -272,7 +272,7 @@ function createBrowserApi(): Window['patterm'] {
     },
     terminalTakeControl: (args) => terminalRequest('take-control', args),
     bootstrap: () => rpc('patterm:bootstrap'),
-    debugLog: (event) => { void rpc('patterm:debug:log', event).catch(() => {}); },
+    debugLog: (event) => { if (!typedApi) void rpc('patterm:debug:log', event).catch(() => {}); },
     help: (tool) => rpc('patterm:mcp:help', { tool }),
     call: (tool, args, host) => rpc('patterm:mcp:call', { tool, arguments: args, ...(host ? { host } : {}) }),
     integratedCall: (tool, args) => socketRequest('patterm:integrated:call', { tool, arguments: args }),

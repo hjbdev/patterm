@@ -133,24 +133,19 @@ function appOwner(instance: ComponentInternalInstance): string | null {
   return null;
 }
 
-// This host's telemetry goes through the API; a paired host's through its tools.
+// Telemetry settings and feedback go through the typed routes (and relay for paired hosts).
 export async function loadTelemetrySettings(host?: string | null): Promise<TelemetrySettings> {
-  if (!host) return await telemetryApi.settings();
-  return await window.patterm.call('settings_telemetry_get', {}, host) as TelemetrySettings;
+  return await telemetryApi.settings(host);
 }
 
 export async function saveTelemetrySettings(settings: TelemetrySettingsUpdate, host?: string | null): Promise<TelemetrySettings> {
-  const saved = host
-    ? await window.patterm.call('settings_telemetry_update', settings, host) as TelemetrySettings
-    : await telemetryApi.update(settings);
+  const saved = await telemetryApi.update(settings, host);
   if (!host) window.dispatchEvent(new CustomEvent('patterm:telemetry-changed', { detail: saved }));
   return saved;
 }
 
 export async function sendTelemetryFeedback(feedback: { sentiment: 'like' | 'dislike'; feature?: string; note: string }, host?: string | null): Promise<boolean> {
-  const result = host
-    ? await window.patterm.call('telemetry_feedback', feedback, host) as { accepted: boolean }
-    : await telemetryApi.feedback(feedback);
+  const result = await telemetryApi.feedback(feedback, host);
   return result.accepted;
 }
 

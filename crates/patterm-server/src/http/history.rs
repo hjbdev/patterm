@@ -8,18 +8,21 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use patterm_history::{
     ConversationList, ConversationPage, ConversationSearch, Families, FamiliesQuery, FamilySearch,
-    GetQuery, ListQuery, MediaData, MediaList, Provider, ResumedConversation,
+    GetQuery, ImportBatch, ImportFile, ImportRequest, ListQuery, MediaData, MediaList, Provider,
+    ResumedConversation, Trigger,
 };
 use patterm_protocol::history::{
-    HistoryFamiliesQuery, HistoryListQuery, HistoryPageQuery, HistoryProvider, HistoryResume,
+    HistoryFamiliesQuery, HistoryImport, HistoryImportEnqueued, HistoryImportQueueSnapshot,
+    HistoryListQuery, HistoryPageQuery, HistoryProvider, HistoryResetImports, HistoryResume,
     HistoryResumed, HistorySearchQuery, MediaQuery,
 };
 use regex::Regex;
+use serde::Serialize;
 
 use super::{ApiJson, ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
-use crate::history::sources;
+use crate::history::{Action, sources};
 
 pub fn routes() -> ApiRouter {
     ApiRouter::new()
@@ -29,7 +32,17 @@ pub fn routes() -> ApiRouter {
         .get("/api/projects/{project}/media", media)
         .get("/api/projects/{project}/media/{sha256}", media_data)
         .get("/api/history/conversations/{conversation}", conversation)
+        .get("/api/history/import-status", import_status)
+        .post("/api/history/import", trigger_import)
+        .post("/api/history/reset-imports", reset_imports)
         .post("/api/history/resume", resume)
+}
+
+#[derive(Serialize)]
+struct HistoryImportStatus {
+    batches: Vec<ImportBatch>,
+    files: Vec<ImportFile>,
+    queue: HistoryImportQueueSnapshot,
 }
 
 static SHA256: LazyLock<Regex> =
@@ -240,4 +253,77 @@ async fn media_data(
         .map_err(failed)?
         .map(Json)
         .ok_or_else(gone)
+}
+
+async fn import_status(State(app): State<App>) -> AppResult<Json<HistoryImportStatus>> {
+    let history = app.history.get()?;
+    let queue = history.queue.public_snapshot();
+    let active: Vec<String> = history.queue.active_batch().into_iter().collect();
+    let status = history
+        .history
+        .reader()
+        .import_status(20, &active)
+        .await
+        .map_err(failed)?;
+    Ok(Json(HistoryImportStatus {
+        batches: status.batches,
+        files: status.files,
+        queue,
+    }))
+}
+
+async fn trigger_import(
+    State(app): State<App>,
+    ApiJson(input): ApiJson<HistoryImport>,
+) -> AppResult<Json<HistoryImportEnqueued>> {
+    let trigger = match input.trigger.as_deref() {
+        None | Some("manual") => Trigger::Manual,
+        Some("startup") => Trigger::Startup,
+        Some("watcher") => Trigger::Watcher,
+        Some(_) => {
+            return Err(AppError::http(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "trigger must be manual, startup, or watcher",
+            ));
+        }
+    };
+    if let Some(ref path) = input.path
+        && (path.trim().is_empty() || path.len() > 4096)
+    {
+        return Err(AppError::http(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "path must be 1 to 4096 bytes",
+        ));
+    }
+    let history = app.history.get()?;
+    let enqueued = history.queue.enqueue(Action::Import(ImportRequest {
+        provider: provider(input.provider),
+        path: input.path,
+        project_id: input.project_id,
+        trigger,
+    }));
+    if enqueued.status == "stopped" {
+        return Err(AppError::http(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "History import queue is not running",
+        ));
+    }
+    Ok(Json(enqueued))
+}
+
+async fn reset_imports(
+    State(app): State<App>,
+    ApiJson(input): ApiJson<HistoryResetImports>,
+) -> AppResult<Json<HistoryImportEnqueued>> {
+    let history = app.history.get()?;
+    let enqueued = history.queue.enqueue(Action::ResetImports {
+        reimport: input.reimport,
+    });
+    if enqueued.status == "stopped" {
+        return Err(AppError::http(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "History import queue is not running",
+        ));
+    }
+    Ok(Json(enqueued))
 }

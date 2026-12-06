@@ -86,7 +86,7 @@ import { newConversationShortcut } from '../lib/newConversation';
 import { harnessLabel } from '../lib/harnesses';
 import type { HarnessLaunchInput } from '../lib/harnessLaunches';
 import { publishedIntegratedControls } from '../lib/integratedControlsRegistry';
-import { lastContextRead, type SessionContext } from '../lib/projectContext';
+import { contextCall, lastContextRead, type SessionContext } from '../lib/projectContext';
 import { topicGeneration } from '../lib/serverQuery';
 import { launchParams, launchSummary, presetLabel, resumeInPlace, worktreeLabel } from '../lib/paletteSources';
 import { displayPath } from '../lib/projectOverview';
@@ -849,7 +849,7 @@ async function execute(command: CommandDescriptor, input: Record<string, unknown
         recordRun(command);
         open.value = false;
         runInBackground(command, async () => {
-          const target = await createPaletteDocument(kind, projectId, window.patterm.call);
+          const target = await createPaletteDocument(kind, projectId, (name, { project_id, ...rest }) => contextCall(name, String(project_id ?? projectId), rest));
           return { navigate: target };
         });
         return;

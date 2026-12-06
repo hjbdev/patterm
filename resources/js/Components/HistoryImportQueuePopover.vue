@@ -75,80 +75,15 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { Check, ListChecks, Loader2, RefreshCw } from 'lucide-vue-next';
 import { toast } from 'vue-sonner';
+import { historyApi, type HistoryImportStatus } from '../api/client';
+import type { ImportBatch, ImportFile } from '../api/generated/history';
+import type { HistoryImportQueueJob, HistoryImportQueueSnapshot, HistoryProvider } from '../api/generated/historyQueries';
 import { APPEARANCE_SETTINGS_CHANGED_EVENT, normalizeAppearanceSettings, type AppearanceSettings } from '../appearance/AppearanceSettings';
 import { Button } from './ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from './ui/popover';
 
-type QueueJobStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' | 'stale';
-type QueueJobAction = 'import' | 'reset_imports';
-
-interface ImportProgress {
-  batchId: string;
-  currentFile: string | null;
-  filesSeen: number;
-  filesImported: number;
-  conversationsImported: number;
-  messagesImported: number;
-  skippedCount: number;
-  errorCount: number;
-}
-
-interface QueueJob {
-  id: string;
-  action: QueueJobAction;
-  status: QueueJobStatus;
-  trigger: string | null;
-  provider: string | null;
-  path: string | null;
-  queuedAt: string;
-  startedAt: string | null;
-  finishedAt: string | null;
-  elapsedMs: number | null;
-  position: number | null;
-  error: string | null;
-  progress: ImportProgress | null;
-  result: unknown | null;
-}
-
-interface QueueSnapshot {
-  running: QueueJob | null;
-  queued: QueueJob[];
-  recent: QueueJob[];
-  counts: { queued: number; running: number; recentFailures: number };
-}
-
-interface ImportBatch {
-  id: string;
-  trigger: string;
-  provider: string | null;
-  sourceId: string | null;
-  startedAt: string;
-  finishedAt: string | null;
-  status: string;
-  filesSeen: number;
-  filesImported: number;
-  conversationsImported: number;
-  messagesImported: number;
-  skippedCount: number;
-  errorCount: number;
-}
-
-interface ImportFile {
-  id: string;
-  provider: string;
-  path: string;
-  sourceKind: string;
-  status: string;
-  warning: string | null;
-  error: string | null;
-}
-
-interface ImportStatusResponse {
-  batches: ImportBatch[];
-  files: ImportFile[];
-  queue?: QueueSnapshot;
-}
-
+type QueueJob = HistoryImportQueueJob;
+type QueueSnapshot = HistoryImportQueueSnapshot;
 
 const emit = defineEmits<{ imported: [] }>();
 
@@ -157,7 +92,7 @@ const emptyQueue = (): QueueSnapshot => ({ running: null, queued: [], recent: []
 const open = ref(false);
 const loading = ref(false);
 const error = ref('');
-const status = ref<ImportStatusResponse>({ batches: [], files: [], queue: emptyQueue() });
+const status = ref<HistoryImportStatus>({ batches: [], files: [], queue: emptyQueue() });
 const historyImportToasts = ref(true);
 const ignoredProblemFileIds = ref(new Set<string>());
 const expandedPaths = ref(new Set<string>());
@@ -205,7 +140,7 @@ async function loadStatus(): Promise<void> {
   loading.value = true;
   error.value = '';
   try {
-    const response = await window.patterm.call('history_import_status', {}) as ImportStatusResponse;
+    const response = await historyApi.importStatus();
     if (current !== requestId) return;
     const nextStatus = { batches: response.batches ?? [], files: response.files ?? [], queue: response.queue ?? emptyQueue() };
     processQueueNotifications(nextStatus.queue);
@@ -376,7 +311,7 @@ function toggleExpandedPath(path: string): void {
 
 async function retryProblemFile(file: ImportFile): Promise<void> {
   try {
-    await window.patterm.call('history_import', { provider: file.provider, path: file.path, trigger: 'manual' });
+    await historyApi.import({ provider: file.provider as HistoryProvider, path: file.path, trigger: 'manual' });
     void loadStatus();
   } catch (caught) {
     toast.error('Could not queue retry', { description: caught instanceof Error ? caught.message : String(caught) });

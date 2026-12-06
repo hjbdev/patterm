@@ -11,7 +11,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use patterm_history::{History, ImportRequest, Progress, Provider, Trigger};
 use patterm_protocol::changes::ChangeTopic;
-use serde::Serialize;
+use patterm_protocol::history::{
+    HistoryImportEnqueued, HistoryImportProgress, HistoryImportQueueCounts, HistoryImportQueueJob,
+    HistoryImportQueueJobStatus, HistoryImportQueueSnapshot, HistoryProvider,
+};
 use serde_json::{Value, json};
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
@@ -91,6 +94,10 @@ impl Action {
         }
     }
 
+    fn is_private(&self) -> bool {
+        matches!(self, Self::AdmitAlert(_) | Self::AdmitSummary(_))
+    }
+
     /// Watcher imports of one provider and path share a key.
     fn coalesce_key(&self) -> Option<(Option<Provider>, Option<String>)> {
         let request = self.request()?;
@@ -98,40 +105,27 @@ impl Action {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Status {
-    Queued,
-    Running,
-    Succeeded,
-    Failed,
+type Status = HistoryImportQueueJobStatus;
+
+fn history_provider(provider: Provider) -> HistoryProvider {
+    match provider {
+        Provider::Claude => HistoryProvider::Claude,
+        Provider::Codex => HistoryProvider::Codex,
+        Provider::Opencode => HistoryProvider::Opencode,
+        Provider::Agy => HistoryProvider::Agy,
+    }
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ImportProgress {
-    pub batch_id: String,
-    pub current_file: Option<String>,
-    pub files_seen: u64,
-    pub files_imported: u64,
-    pub conversations_imported: u64,
-    pub messages_imported: u64,
-    pub skipped_count: u64,
-    pub error_count: u64,
-}
-
-impl From<&Progress<'_>> for ImportProgress {
-    fn from(progress: &Progress<'_>) -> Self {
-        Self {
-            batch_id: progress.batch_id.to_owned(),
-            current_file: progress.current_file.map(str::to_owned),
-            files_seen: progress.totals.files_seen,
-            files_imported: progress.totals.files_imported,
-            conversations_imported: progress.totals.conversations_imported,
-            messages_imported: progress.totals.messages_imported,
-            skipped_count: progress.totals.skipped_count,
-            error_count: progress.totals.error_count,
-        }
+fn progress_dto(progress: &Progress<'_>) -> HistoryImportProgress {
+    HistoryImportProgress {
+        batch_id: progress.batch_id.to_owned(),
+        current_file: progress.current_file.map(str::to_owned),
+        files_seen: progress.totals.files_seen,
+        files_imported: progress.totals.files_imported,
+        conversations_imported: progress.totals.conversations_imported,
+        messages_imported: progress.totals.messages_imported,
+        skipped_count: progress.totals.skipped_count,
+        error_count: progress.totals.error_count,
     }
 }
 
@@ -143,7 +137,7 @@ struct Job {
     started_at: Option<String>,
     finished_at: Option<String>,
     error: Option<String>,
-    progress: Option<ImportProgress>,
+    progress: Option<HistoryImportProgress>,
     result: Option<Value>,
     follow_ups: u32,
 }
@@ -164,14 +158,18 @@ impl Job {
         }
     }
 
-    fn snapshot(&self, position: Option<usize>) -> JobSnapshot {
+    fn snapshot(&self, position: Option<usize>) -> HistoryImportQueueJob {
         let request = self.action.request();
-        JobSnapshot {
+        HistoryImportQueueJob {
             id: self.id.clone(),
-            action: self.action.name(),
+            action: self.action.name().to_owned(),
             status: self.status,
-            trigger: request.map_or("manual", |request| request.trigger.as_str()),
-            provider: request.and_then(|request| request.provider),
+            trigger: Some(
+                request
+                    .map_or("manual", |request| request.trigger.as_str())
+                    .to_owned(),
+            ),
+            provider: request.and_then(|request| request.provider.map(history_provider)),
             path: request.and_then(|request| request.path.clone()),
             project_id: match &self.action {
                 Action::Import(request) => request.project_id.clone(),
@@ -202,51 +200,6 @@ fn now_ms() -> i64 {
 fn parse_ms(iso: &str) -> i64 {
     iso.parse::<jiff::Timestamp>()
         .map_or(0, |timestamp| timestamp.as_millisecond())
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct JobSnapshot {
-    pub id: String,
-    pub action: &'static str,
-    pub status: Status,
-    pub trigger: &'static str,
-    pub provider: Option<Provider>,
-    pub path: Option<String>,
-    pub project_id: Option<String>,
-    pub queued_at: String,
-    pub started_at: Option<String>,
-    pub finished_at: Option<String>,
-    pub elapsed_ms: Option<i64>,
-    pub position: Option<usize>,
-    pub error: Option<String>,
-    pub progress: Option<ImportProgress>,
-    pub result: Option<Value>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct QueueSnapshot {
-    pub running: Option<JobSnapshot>,
-    pub queued: Vec<JobSnapshot>,
-    pub recent: Vec<JobSnapshot>,
-    pub counts: Counts,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Counts {
-    pub queued: usize,
-    pub running: usize,
-    pub recent_failures: usize,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Enqueued {
-    pub job_id: String,
-    pub status: &'static str,
-    pub position: Option<usize>,
-    pub queue_depth: usize,
 }
 
 #[derive(Default)]
@@ -308,7 +261,7 @@ impl ImportQueue {
         crate::util::lock(&self.state)
     }
 
-    pub fn enqueue(&self, action: Action) -> Enqueued {
+    pub fn enqueue(&self, action: Action) -> HistoryImportEnqueued {
         self.submit(action, None)
     }
 
@@ -331,12 +284,12 @@ impl ImportQueue {
         &self,
         action: Action,
         waiter: Option<oneshot::Sender<Result<Value, String>>>,
-    ) -> Enqueued {
+    ) -> HistoryImportEnqueued {
         let mut state = self.state();
         if self.is_stopped() {
-            return Enqueued {
+            return HistoryImportEnqueued {
                 job_id: String::new(),
-                status: "stopped",
+                status: "stopped".to_owned(),
                 position: None,
                 queue_depth: state.depth(),
             };
@@ -376,26 +329,45 @@ impl ImportQueue {
         let queue_depth = state.depth();
         drop(state);
         self.work.notify_one();
-        Enqueued {
+        HistoryImportEnqueued {
             job_id,
-            status,
+            status: status.to_owned(),
             position,
             queue_depth,
         }
     }
 
-    pub fn snapshot(&self) -> QueueSnapshot {
+    pub fn snapshot(&self) -> HistoryImportQueueSnapshot {
+        self.snapshot_filtered(true)
+    }
+
+    pub fn public_snapshot(&self) -> HistoryImportQueueSnapshot {
+        self.snapshot_filtered(false)
+    }
+
+    fn snapshot_filtered(&self, include_private: bool) -> HistoryImportQueueSnapshot {
         let state = self.state();
-        let running = state.active.as_ref().map(|job| job.snapshot(None));
-        let queued: Vec<JobSnapshot> = state
+        let visible = |job: &&Job| include_private || !job.action.is_private();
+        let running = state
+            .active
+            .as_ref()
+            .filter(|job| visible(job))
+            .map(|job| job.snapshot(None));
+        let queued: Vec<HistoryImportQueueJob> = state
             .queued
             .iter()
+            .filter(visible)
             .enumerate()
             .map(|(index, job)| job.snapshot(Some(index + 1)))
             .collect();
-        let recent: Vec<JobSnapshot> = state.recent.iter().map(|job| job.snapshot(None)).collect();
-        QueueSnapshot {
-            counts: Counts {
+        let recent: Vec<HistoryImportQueueJob> = state
+            .recent
+            .iter()
+            .filter(visible)
+            .map(|job| job.snapshot(None))
+            .collect();
+        HistoryImportQueueSnapshot {
+            counts: HistoryImportQueueCounts {
                 queued: queued.len(),
                 running: usize::from(running.is_some()),
                 recent_failures: recent
@@ -558,7 +530,7 @@ impl ImportQueue {
         let mut report = move |progress: &Progress<'_>| {
             let mut state = crate::util::lock(&state);
             if let Some(active) = state.active.as_mut() {
-                active.progress = Some(progress.into());
+                active.progress = Some(progress_dto(progress));
             }
         };
         let outcome = history

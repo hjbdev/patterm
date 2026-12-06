@@ -22,6 +22,7 @@ fn export_bindings() {
         FamilySearch::export_all,
         MediaList::export_all,
         MediaData::export_all,
+        ImportStatus::export_all,
     ] {
         export(&config).expect("history binding");
     }

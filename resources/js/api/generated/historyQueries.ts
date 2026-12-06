@@ -11,6 +11,26 @@ export type HistoryFamiliesQuery = { provider?: HistoryProvider,
 limit?: number, offset?: number, };
 
 /**
+ * `POST /api/history/import`: queue a manual, startup, or watcher import.
+ */
+export type HistoryImport = { provider?: HistoryProvider, path?: string, project_id?: string, trigger?: "manual" | "startup" | "watcher", };
+
+/**
+ * Reply returned when a history import or reset job is queued.
+ */
+export type HistoryImportEnqueued = { job_id: string, status: string, position: number | null, queue_depth: number, };
+
+export type HistoryImportProgress = { batchId: string, currentFile: string | null, filesSeen: number, filesImported: number, conversationsImported: number, messagesImported: number, skippedCount: number, errorCount: number, };
+
+export type HistoryImportQueueCounts = { queued: number, running: number, recentFailures: number, };
+
+export type HistoryImportQueueJob = { id: string, action: string, status: HistoryImportQueueJobStatus, trigger: string | null, provider: HistoryProvider | null, path: string | null, projectId: string | null, queuedAt: string, startedAt: string | null, finishedAt: string | null, elapsedMs: number | null, position: number | null, error: string | null, progress: HistoryImportProgress | null, result: unknown | null, };
+
+export type HistoryImportQueueJobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "stale";
+
+export type HistoryImportQueueSnapshot = { running: HistoryImportQueueJob | null, queued: Array<HistoryImportQueueJob>, recent: Array<HistoryImportQueueJob>, counts: HistoryImportQueueCounts, };
+
+/**
  * `GET /api/projects/{project}/history`: conversations, newest first.
  */
 export type HistoryListQuery = { provider?: HistoryProvider, session_id?: string,
@@ -38,6 +58,11 @@ limit?: number, offset?: number, };
  * An agent CLI whose history Patterm imports.
  */
 export type HistoryProvider = "claude" | "codex" | "opencode" | "agy";
+
+/**
+ * `POST /api/history/reset-imports`: clear imported history and optionally re-import.
+ */
+export type HistoryResetImports = { reimport?: boolean, };
 
 /**
  * `POST /api/history/resume`: continue an imported conversation as a live
