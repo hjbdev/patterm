@@ -12,6 +12,8 @@ pub const BODY_LIMIT: usize = 1_000;
 /// The internal project that owns the assistant and workspace routine runs.
 pub const ASSISTANT_PROJECT_ID: &str = "project_assistant";
 const ROUTINE_REPORT_KEY: &str = "routine-report:";
+const AUTOMATION_REPORT_KEY: &str = "automation-report:";
+const AUTOMATION_FAIL_KEY: &str = "automation-fail:";
 /// An update notice opens Settings › About, where the update is installed.
 pub const UPDATE_NOTICE_KEY: &str = "update:";
 
@@ -187,10 +189,19 @@ pub fn notification_url(
     // A routine's report opens on the Routines page, which keeps it after
     // the run's agent stops.
     if let Some(run) = dedupe_key
-        .and_then(|key| key.strip_prefix(ROUTINE_REPORT_KEY))
+        .and_then(|key| {
+            key.strip_prefix(ROUTINE_REPORT_KEY)
+                .or_else(|| key.strip_prefix(AUTOMATION_REPORT_KEY))
+        })
         .filter(|run| !run.is_empty())
     {
         return format!("/routines?report={}", encode(run));
+    }
+    if let Some(automation_id) = dedupe_key
+        .and_then(|key| key.strip_prefix(AUTOMATION_FAIL_KEY))
+        .filter(|id| !id.is_empty())
+    {
+        return format!("/routines?automation={}", encode(automation_id));
     }
     if dedupe_key.is_some_and(|key| key.starts_with(UPDATE_NOTICE_KEY)) {
         return "/settings?tab=about".to_owned();

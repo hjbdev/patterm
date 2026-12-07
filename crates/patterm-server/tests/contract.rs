@@ -1685,7 +1685,6 @@ async fn projects_round_trip() {
             .header("origin", ORIGIN)
             .json(body)
     };
-
     // Personal is listed while it's the only project.
     let listed: serde_json::Value = get("/api/projects".into()).await.assert_ok().json();
     assert_eq!(listed[0]["id"], "project_personal");
@@ -7682,7 +7681,6 @@ async fn routines_round_trip() {
             .header("origin", ORIGIN)
             .json(body)
     };
-
     send(
         "POST",
         "/api/routines".into(),
@@ -10183,4 +10181,586 @@ async fn semantic_status_follows_the_disk_and_refuses_a_late_install() {
             "a late install left {name}"
         );
     }
+}
+
+#[tokio::test]
+async fn bot_chat_send_chat_message_and_messages_pagination() {
+    use patterm_protocol::bots::{BotMessageChannel, BotMessageRole};
+    use patterm_protocol::mcp::CORE_TOOLS;
+    use patterm_server::bots::messages as bot_messages;
+    use patterm_server::mcp::Caller;
+
+    let server = server(None).await;
+    let fixture = tempfile::Builder::new()
+        .prefix("patterm-bot-chat-")
+        .rand_bytes(6)
+        .tempdir()
+        .expect("fixture root");
+    let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
+    let socket = server._data.path().join("mcp.sock");
+
+    let avatars = r#"{"kind":"mark","look":{"color":"graphite","shape":"circle","finish":"soft","marking":"none","eyes":"sparkle","mouth":"smile","cheeks":false,"hat":"none","accent":"violet","idle":"blink"}}"#;
+    let setup_sql = format!(
+        "{}
+         insert or ignore into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_assistant', 'Assistant', '{root}/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
+         insert into settings (key, value, updated_at) values (
+           'bots.v1',
+           '{{\"bots\":[
+             {{\"id\":\"assistant\",\"name\":\"Assistant\",\"avatar\":{avatars},\"purview\":{{\"kind\":\"all\"}},\"enabled\":true,\"focus\":true}},
+             {{\"id\":\"helper\",\"name\":\"Helper\",\"avatar\":{avatars},\"purview\":{{\"kind\":\"all\"}},\"enabled\":true}}
+           ]}}',
+           '2026-12-01T00:00:00.000Z'
+         ) on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at;
+         insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, created_at, updated_at) values
+           ('process_bot_asst', 'project_assistant', null, 'agent', 'Assistant', 'running', '{root}/assistant', '2026-12-01T01:00:05.000Z', '2026-12-01T01:00:05.000Z'),
+           ('process_bot_helper', 'project_alpha', null, 'agent', 'Helper', 'running', '{root}/alpha', '2026-12-01T01:00:06.000Z', '2026-12-01T01:00:06.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, cwd, mcp_identity, display_name) values
+           ('session_bot_asst', 'project_assistant', 'process_bot_asst', 'claude', 'assistant', 'assistant', '2026-12-01T01:00:05.000Z', '{root}/assistant', 'identity-assistant', 'Assistant'),
+           ('session_bot_helper', 'project_alpha', 'process_bot_helper', 'claude', 'bot', 'helper', '2026-12-01T01:00:06.000Z', '{root}/alpha', 'identity-helper', 'Helper');",
+        mcp_fixture(&root)
+    );
+    run_sql(&server.app.db, &setup_sql).await.expect("fixture");
+
+    // Verify tool visibility and removed timer_set.
+    assert!(CORE_TOOLS.contains(&"send_chat_message"));
+    let tools = &server.app.mcp_tools;
+    let caller = |role: &str, bot_id: Option<&str>| Caller {
+        session_id: "session".to_owned(),
+        project_id: "project_alpha".to_owned(),
+        process_id: None,
+        session_role: role.to_owned(),
+        bot_id: bot_id.map(str::to_owned),
+        harness: Some("claude".to_owned()),
+        cwd: None,
+        worktree_id: None,
+        title: None,
+        parent_process_id: None,
+        project_path: None,
+    };
+    let listed = |c: Option<&Caller>| -> Vec<&'static str> {
+        tools.listed(c).map(|t| t.name).collect()
+    };
+    assert!(!listed(None).contains(&"timer_set"));
+    for timer_tool in [
+        "timer_fire_when_reported_any",
+        "timer_fire_when_reported_all",
+        "timer_fire_when_idle_any",
+        "timer_fire_when_idle_all",
+        "wait_for_pattern",
+        "timer_list",
+        "timer_cancel",
+    ] {
+        assert!(listed(None).contains(&timer_tool), "missing {timer_tool}");
+    }
+    assert!(listed(Some(&caller("assistant", Some("assistant")))).contains(&"send_chat_message"));
+    assert!(listed(Some(&caller("bot", Some("helper")))).contains(&"send_chat_message"));
+    assert!(listed(Some(&Caller::opencode_bridge())).contains(&"send_chat_message"));
+    assert!(!listed(Some(&caller("orchestrator", None))).contains(&"send_chat_message"));
+    assert!(!listed(Some(&caller("child", None))).contains(&"send_chat_message"));
+
+    for auto_tool in [
+        "automation_create",
+        "automation_list",
+        "automation_get",
+        "automation_update",
+        "automation_delete",
+        "automation_run_now",
+        "automation_runs",
+    ] {
+        assert!(!CORE_TOOLS.contains(&auto_tool), "{auto_tool} must not be core");
+        assert!(listed(None).contains(&auto_tool), "missing {auto_tool}");
+    }
+
+    let mcp =
+        patterm_server::mcp::McpSocket::start(&socket, server.app.0.clone()).expect("MCP socket");
+
+    // Non-bot agent cannot invoke send_chat_message at runtime.
+    let denied = mcp_request(
+        &socket,
+        &json!({
+            "tool": "send_chat_message",
+            "identity": "identity-orch",
+            "args": { "text": "sneaky" }
+        }),
+    )
+    .await;
+    assert!(
+        denied["error"]
+            .as_str()
+            .is_some_and(|e| e.to_lowercase().contains("only bots")),
+        "expected non-bot refusal, got {denied}"
+    );
+
+    // Seed an earlier voice call marker first to verify chronological keyset paging.
+    bot_messages::append(
+        &server.app,
+        bot_messages::NewMessage {
+            bot_id: "assistant",
+            role: BotMessageRole::Event,
+            channel: BotMessageChannel::Voice,
+            text: "Voice call · 1m 12s",
+            metadata: Default::default(),
+            session_id: None,
+            turn_started_at: None,
+        },
+    )
+    .await
+    .expect("append voice pill");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+    // Bot sending messages writes bot_messages + raises TurnFinished notifications.
+    let sent1 = mcp_request(
+        &socket,
+        &json!({
+            "tool": "send_chat_message",
+            "identity": "identity-assistant",
+            "args": { "text": "First bot reply" }
+        }),
+    )
+    .await;
+    assert_eq!(sent1["result"]["ok"], json!(true), "{sent1}");
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    let sent2 = mcp_request(
+        &socket,
+        &json!({
+            "tool": "send_chat_message",
+            "identity": "identity-assistant",
+            "args": { "text": "Second bot reply" }
+        }),
+    )
+    .await;
+    assert_eq!(sent2["result"]["ok"], json!(true), "{sent2}");
+
+    let notices: serde_json::Value = server
+        .app
+        .get("/api/notifications")
+        .header("host", HOST)
+        .await
+        .assert_ok()
+        .json();
+    let has_turn_finished = notices["items"]
+        .as_array()
+        .is_some_and(|items| {
+            items.iter().any(|n| {
+                n["kind"] == "turn_finished"
+                    && n["body"]
+                        .as_str()
+                        .is_some_and(|b| b.contains("Second bot reply"))
+            })
+        });
+    assert!(has_turn_finished, "expected TurnFinished notification: {notices}");
+
+    let page1: serde_json::Value = server
+        .app
+        .get("/api/bots/assistant/messages?limit=2")
+        .header("host", HOST)
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(page1["hasMore"], json!(true), "{page1}");
+    let items1 = page1["messages"].as_array().expect("messages");
+    assert_eq!(items1.len(), 2);
+    assert_eq!(items1[0]["text"], json!("First bot reply"));
+    assert_eq!(items1[1]["text"], json!("Second bot reply"));
+
+    let cursor = page1["nextBefore"].as_str().expect("nextBefore");
+    let page2: serde_json::Value = server
+        .app
+        .get(&format!("/api/bots/assistant/messages?limit=2&before={cursor}"))
+        .header("host", HOST)
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(page2["hasMore"], json!(false), "{page2}");
+    let items2 = page2["messages"].as_array().expect("messages");
+    assert_eq!(items2.len(), 1);
+    assert_eq!(items2[0]["channel"], json!("voice"));
+    assert_eq!(items2[0]["role"], json!("event"));
+    assert_eq!(items2[0]["text"], json!("Voice call · 1m 12s"));
+
+    mcp.stop();
+}
+
+#[tokio::test]
+async fn automations_round_trip_psychoscript_and_creation_approvals() {
+    use patterm_protocol::harness_host::PermissionReply;
+    use patterm_protocol::mcp_servers::McpToolPolicy;
+
+    let server = server(None).await;
+    let app = &server.app;
+    let fixture = tempfile::Builder::new()
+        .prefix("patterm-automations-")
+        .rand_bytes(6)
+        .tempdir()
+        .expect("fixture root");
+    let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
+    let socket = server._data.path().join("mcp.sock");
+
+    let avatars = r#"{"kind":"mark","look":{"color":"graphite","shape":"circle","finish":"soft","marking":"none","eyes":"sparkle","mouth":"smile","cheeks":false,"hat":"none","accent":"violet","idle":"blink"}}"#;
+    let setup_sql = format!(
+        "{}
+         insert or ignore into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_assistant', 'Assistant', '{root}/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace');
+         insert into settings (key, value, updated_at) values (
+           'bots.v1',
+           '{{\"bots\":[{{\"id\":\"assistant\",\"name\":\"Assistant\",\"avatar\":{avatars},\"purview\":{{\"kind\":\"all\"}},\"enabled\":true,\"focus\":true}}]}}',
+           '2026-12-01T00:00:00.000Z'
+         ) on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at;",
+        mcp_fixture(&root)
+    );
+    run_sql(&app.db, &setup_sql).await.expect("fixture");
+
+    let get = |path: &str| app.get(path).header("host", HOST);
+    let send = |method: &str, path: String, body: serde_json::Value| {
+        let request = match method {
+            "POST" => app.post(path),
+            "PUT" => app.put(path),
+            _ => app.delete(path),
+        };
+        request
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(body)
+    };
+    send(
+        "PUT",
+        "/api/bots/assistant/focus".into(),
+        json!({ "enabled": true }),
+    )
+    .await
+    .assert_ok();
+
+    // Static AST scanner rejects dynamic access, capability aliasing, and eval/Function.
+    for bad_code in [
+        "const k = 'todo_list'; return await patterm[k]({});",
+        "const p = patterm; return await p.todo_list({});",
+        "return eval('1 + 1');",
+        "const F = Function; return F('return 1')();",
+    ] {
+        send(
+            "POST",
+            "/api/automations".into(),
+            json!({
+                "name": "Unsafe",
+                "trigger": { "type": "every", "every": "5m" },
+                "action": { "type": "code", "code": bad_code },
+                "target": { "type": "wake_bot", "bot_id": "assistant" }
+            }),
+        )
+        .await
+        .assert_status(422);
+    }
+
+    // Create a pure Psychoscript automation persisting state and firing on run 2.
+    let code = "const n = (state.count ?? 0) + 1; state.count = n; return n < 2 ? null : { prompt: 'Threshold ' + n, state };";
+    let created: serde_json::Value = send(
+        "POST",
+        "/api/automations".into(),
+        json!({
+            "name": "Counter check",
+            "trigger": { "type": "every", "every": "5m" },
+            "action": { "type": "code", "code": code },
+            "target": { "type": "wake_bot", "bot_id": "assistant" }
+        }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    let auto_id = created["id"].as_str().expect("id").to_owned();
+    assert_eq!(created["status"], json!("active"));
+    assert_eq!(created["approved_capabilities"], json!([]));
+    assert!(created["script_hash"].as_str().is_some());
+    assert!(created["next_run_at"].as_str().is_some());
+
+    // Script code is immutable in place.
+    send(
+        "PUT",
+        format!("/api/automations/{auto_id}"),
+        json!({ "action": { "type": "code", "code": "return 'tampered';" } }),
+    )
+    .await
+    .assert_status(422);
+
+    // Pause and resume update status and next_run_at.
+    let paused: serde_json::Value = send(
+        "PUT",
+        format!("/api/automations/{auto_id}"),
+        json!({ "status": "paused", "name": "Renamed check" }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    assert_eq!(paused["status"], json!("paused"));
+    assert_eq!(paused["name"], json!("Renamed check"));
+    assert!(paused["next_run_at"].is_null());
+
+    let resumed: serde_json::Value = send(
+        "PUT",
+        format!("/api/automations/{auto_id}"),
+        json!({ "status": "active" }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    assert_eq!(resumed["status"], json!("active"));
+    assert!(resumed["next_run_at"].as_str().is_some());
+
+    // Run 1 -> quiet, state.count = 1.
+    let run1: serde_json::Value = send(
+        "POST",
+        format!("/api/automations/{auto_id}/run"),
+        json!({}),
+    )
+    .await
+    .assert_ok()
+    .json();
+    assert_eq!(run1["outcome"], json!("quiet"));
+    assert_eq!(run1["state_changed"], json!(true));
+    get(&format!("/api/automations/{auto_id}"))
+        .await
+        .assert_ok()
+        .assert_json_path("run_count", 1)
+        .assert_json_path("state.count", 1)
+        .assert_json_path("last_outcome", "quiet");
+
+    // Run 2 -> fired ("Threshold 2"), state.count = 2, delivered to bot inbox.
+    let run2: serde_json::Value = send(
+        "POST",
+        format!("/api/automations/{auto_id}/run"),
+        json!({}),
+    )
+    .await
+    .assert_ok()
+    .json();
+    let run2_id = run2["id"].as_str().expect("run2 id").to_owned();
+    assert_eq!(run2["outcome"], json!("fired"));
+    assert_eq!(run2["output"], json!("Threshold 2"));
+    assert_eq!(run2["state_changed"], json!(true));
+    get(&format!("/api/automations/{auto_id}"))
+        .await
+        .assert_ok()
+        .assert_json_path("run_count", 2)
+        .assert_json_path("state.count", 2)
+        .assert_json_path("last_outcome", "fired");
+
+    let held_body: Option<String> = sqlx::query_scalar(
+        "select body from assistant_inbox where bot_id = 'assistant' order by created_at desc limit 1",
+    )
+    .fetch_optional(app.db.read())
+    .await
+    .expect("assistant inbox");
+    assert_eq!(held_body.as_deref(), Some("Threshold 2"));
+
+    // Run log & single-run lookup endpoints.
+    let runs_res: serde_json::Value = get(&format!("/api/automations/{auto_id}/runs"))
+        .await
+        .assert_ok()
+        .json();
+    assert_eq!(runs_res["runs"].as_array().map(Vec::len), Some(2));
+    get(&format!("/api/automation-runs/{run2_id}"))
+        .await
+        .assert_ok()
+        .assert_json_path("outcome", "fired");
+    get(&format!("/api/automation-runs?automation_id={auto_id}&limit=10"))
+        .await
+        .assert_ok()
+        .assert_json_path("runs.0.id", json!(run2_id));
+
+    // One-shot At trigger transitions active -> done when fired.
+    let once: serde_json::Value = send(
+        "POST",
+        "/api/automations".into(),
+        json!({
+            "name": "One-shot check",
+            "trigger": { "type": "at", "at": "+10m" },
+            "action": { "type": "code", "code": "return 'One shot fired';" },
+            "target": { "type": "wake_bot", "bot_id": "assistant" }
+        }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    let once_id = once["id"].as_str().expect("once id").to_owned();
+    let once_run: serde_json::Value = send(
+        "POST",
+        format!("/api/automations/{once_id}/run"),
+        json!({}),
+    )
+    .await
+    .assert_ok()
+    .json();
+    assert_eq!(once_run["outcome"], json!("fired"));
+    get(&format!("/api/automations/{once_id}"))
+        .await
+        .assert_ok()
+        .assert_json_path("status", "done")
+        .assert_json_path("next_run_at", json!(null));
+
+    // Delete removes automation.
+    send("DELETE", format!("/api/automations/{auto_id}"), json!({}))
+        .await
+        .assert_ok()
+        .assert_exact_json(json!({ "ok": true }));
+    get(&format!("/api/automations/{auto_id}"))
+        .await
+        .assert_status(404);
+
+    // MCP automation_create: Allow-policy tool saves silently; Deny fails fast;
+    // shell triggers ask_automation approval request and honors Reject vs Once.
+    let mcp = patterm_server::mcp::McpSocket::start(&socket, app.0.clone()).expect("MCP socket");
+
+    let allowed = mcp_request(
+        &socket,
+        &json!({
+            "tool": "automation_create",
+            "identity": "identity-orch",
+            "args": {
+                "name": "Todo poll",
+                "trigger": { "type": "every", "every": "10m" },
+                "action": { "type": "code", "code": "const res = await patterm.todo_list({}); return res.items?.length ? 'Todos open' : null;" }
+            }
+        }),
+    )
+    .await;
+    assert!(allowed.get("error").is_none(), "expected silent save, got {allowed}");
+    assert_eq!(
+        allowed["result"]["approved_capabilities"],
+        json!(["patterm.todo_list"])
+    );
+
+    patterm_server::mcp::permissions::set_tool_policy(
+        &app.db,
+        "patterm",
+        "todo_list",
+        Some(McpToolPolicy::Deny),
+    )
+    .await
+    .expect("deny policy");
+
+    let denied = mcp_request(
+        &socket,
+        &json!({
+            "tool": "automation_create",
+            "identity": "identity-orch",
+            "args": {
+                "name": "Blocked todo poll",
+                "trigger": { "type": "every", "every": "10m" },
+                "action": { "type": "code", "code": "return await patterm.todo_list({});" }
+            }
+        }),
+    )
+    .await;
+    assert!(
+        denied["error"]
+            .as_str()
+            .is_some_and(|e| {
+                let lower = e.to_lowercase();
+                lower.contains("blocked") || lower.contains("deny") || lower.contains("denied")
+            }),
+        "expected policy denial, got {denied}"
+    );
+
+    // Shell capability requires owner approval: Reject aborts creation.
+    let socket_clone = socket.clone();
+    let reject_handle = tokio::spawn(async move {
+        mcp_request(
+            &socket_clone,
+            &json!({
+                "tool": "automation_create",
+                "identity": "identity-orch",
+                "args": {
+                    "name": "Shell watch rejected",
+                    "trigger": { "type": "every", "every": "5m" },
+                    "action": { "type": "code", "code": "const out = await shell('echo hi'); return out.stdout.trim();" }
+                }
+            }),
+        )
+        .await
+    });
+
+    let mut req_id = None;
+    for _ in 0..50 {
+        let pending = app.approvals.pending_for("process_10");
+        if let Some(first) = pending.first() {
+            assert_eq!(first.always, Some(false), "automation approval must not offer Always");
+            req_id = Some(first.id.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let req_id = req_id.expect("expected pending ask_automation request for process_10");
+    assert!(
+        app.approvals
+            .reply(
+                app,
+                "process_10",
+                &req_id,
+                &PermissionReply::Reject {
+                    message: Some("shell blocked".to_owned()),
+                },
+            )
+            .await
+            .expect("reply reject")
+    );
+    let reject_res = reject_handle.await.expect("reject join");
+    assert!(
+        reject_res["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("shell blocked") || e.contains("denied")),
+        "expected rejected automation error, got {reject_res}"
+    );
+
+    // Approve Once -> saves with ["shell"] capability and executes cleanly via Run now!
+    let socket_clone = socket.clone();
+    let allow_handle = tokio::spawn(async move {
+        mcp_request(
+            &socket_clone,
+            &json!({
+                "tool": "automation_create",
+                "identity": "identity-orch",
+                "args": {
+                    "name": "Shell watch approved",
+                    "trigger": { "type": "every", "every": "5m" },
+                    "action": { "type": "code", "code": "const out = await shell('echo hi-shell'); return out.stdout.trim();" },
+                    "target": { "type": "wake_bot", "bot_id": "assistant" }
+                }
+            }),
+        )
+        .await
+    });
+
+    let mut allow_req_id = None;
+    for _ in 0..50 {
+        let pending = app.approvals.pending_for("process_10");
+        if let Some(first) = pending.first() {
+            allow_req_id = Some(first.id.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let allow_req_id = allow_req_id.expect("expected pending approval for shell automation");
+    assert!(
+        app.approvals
+            .reply(app, "process_10", &allow_req_id, &PermissionReply::Once)
+            .await
+            .expect("reply once")
+    );
+    let allow_res = allow_handle.await.expect("allow join");
+    assert!(allow_res.get("error").is_none(), "expected approved save, got {allow_res}");
+    assert_eq!(allow_res["result"]["approved_capabilities"], json!(["shell"]));
+    let shell_auto_id = allow_res["result"]["id"].as_str().expect("id").to_owned();
+
+    let shell_run: serde_json::Value = send(
+        "POST",
+        format!("/api/automations/{shell_auto_id}/run"),
+        json!({}),
+    )
+    .await
+    .assert_ok()
+    .json();
+    assert_eq!(shell_run["outcome"], json!("fired"));
+    assert_eq!(shell_run["output"], json!("hi-shell"));
+
+    mcp.stop();
 }

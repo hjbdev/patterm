@@ -1,7 +1,7 @@
 //! The bot operation a browser sends over its socket: a restart writes to
 //! the bot's session, so only the client controlling it may ask.
 
-use patterm_protocol::bots::{BotRestart, BotState};
+use patterm_protocol::bots::{BotRestart, BotSendRequest, BotState};
 use patterm_protocol::harness_host::{RealtimeAudioChunk, RealtimeTransport};
 use serde::Deserialize;
 
@@ -19,6 +19,88 @@ pub fn register(operations: &mut Operations) {
                 .bots
                 .restart_process(&caller.app, &request.process_id, request.fresh)
                 .await
+        },
+    );
+    operations.add(
+        "patterm:bot:send",
+        Lane::Interruptible,
+        Access::Controller,
+        async |caller: Caller, request: BotSendRequest| -> AppResult<serde_json::Value> {
+            let process_id = request
+                .process_id
+                .as_deref()
+                .filter(|pid| !pid.trim().is_empty())
+                .ok_or_else(|| {
+                    AppError::http(
+                        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                        "process_id is required",
+                    )
+                })?;
+            let owner_bot = caller
+                .app
+                .bots
+                .bot_for(&caller.app.db, process_id)
+                .await?;
+            if owner_bot.as_deref() != Some(request.bot_id.as_str()) {
+                return Err(AppError::http(
+                    axum::http::StatusCode::CONFLICT,
+                    "Process does not belong to this bot",
+                ));
+            }
+            if request.text.trim().is_empty() && request.attachments.is_empty() {
+                return Err(AppError::refused("Message is empty"));
+            }
+            let attachment_meta: Vec<serde_json::Value> = request
+                .attachments
+                .iter()
+                .map(|attachment| {
+                    serde_json::json!({
+                        "path": attachment.path,
+                        "name": attachment.name,
+                        "mime": attachment.mime,
+                    })
+                })
+                .collect();
+            let session_id = caller.app.agents.session_of(process_id);
+            let delivery = caller
+                .app
+                .agents
+                .send_bot_input(
+                    &caller.app,
+                    process_id,
+                    request.text.clone(),
+                    request.attachments,
+                )
+                .await?;
+            let mut metadata = serde_json::Map::new();
+            if !attachment_meta.is_empty() {
+                metadata.insert(
+                    "attachments".to_owned(),
+                    serde_json::Value::Array(attachment_meta),
+                );
+            }
+            let body = if request.text.trim().is_empty() {
+                ""
+            } else {
+                request.text.trim()
+            };
+            let message = crate::bots::messages::append(
+                &caller.app,
+                crate::bots::messages::NewMessage {
+                    bot_id: &request.bot_id,
+                    role: patterm_protocol::bots::BotMessageRole::User,
+                    channel: patterm_protocol::bots::BotMessageChannel::Patterm,
+                    text: body,
+                    metadata,
+                    session_id: session_id.as_deref(),
+                    turn_started_at: None,
+                },
+            )
+            .await?;
+            Ok(serde_json::json!({
+                "message": message,
+                "delivery": delivery,
+            }))
         },
     );
     operations.add(

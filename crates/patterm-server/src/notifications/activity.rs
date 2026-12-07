@@ -40,8 +40,11 @@ fn working(activity: &str) -> bool {
     matches!(activity, "working" | "thinking")
 }
 
+const BOT_AUTO_NUDGE_PROMPT: &str = "[System notice] Your last turn ended without calling send_chat_message, discord_reply, or stay_quiet. Remember that your regular assistant text stays in your private work session and is not shown to the user. If you have a reply or update for the user, send it now with send_chat_message (or discord_reply for a Discord turn); otherwise call stay_quiet.";
+
 /// Tracks an Integrated agent's turns. Returns, when a turn ends, whether it
-/// reported or stayed quiet, so it isn't announced again as merely finished.
+/// reported, sent a bot chat/Discord message, or stayed quiet, so it isn't
+/// announced again as merely finished.
 pub async fn turn_activity(
     db: &Database,
     process_id: &str,
@@ -49,6 +52,18 @@ pub async fn turn_activity(
     activity: &str,
     snapshot: bool,
 ) -> AppResult<bool> {
+    Ok(turn_activity_detail(db, process_id, previous, activity, snapshot)
+        .await?
+        .0)
+}
+
+async fn turn_activity_detail(
+    db: &Database,
+    process_id: &str,
+    previous: &str,
+    activity: &str,
+    snapshot: bool,
+) -> AppResult<(bool, Option<String>)> {
     let mut tx = db.begin().await?;
     let started: Option<Option<String>> =
         sqlx::query_scalar("select turn_started_at from processes where id = ?")
@@ -56,7 +71,7 @@ pub async fn turn_activity(
             .fetch_optional(&mut *tx)
             .await?;
     let Some(started) = started else {
-        return Ok(false);
+        return Ok((false, None));
     };
     if working(activity) {
         if started.is_none() || (!snapshot && matches!(previous, "idle" | "error")) {
@@ -67,25 +82,27 @@ pub async fn turn_activity(
                 .await?;
             tx.commit().await?;
         }
-        return Ok(false);
+        return Ok((false, None));
     }
     let Some(started) = started.filter(|_| matches!(activity, "idle" | "error") && !snapshot)
     else {
-        return Ok(false);
+        return Ok((false, None));
     };
     sqlx::query("update processes set turn_started_at = null where id = ?")
         .bind(process_id)
         .execute(&mut *tx)
         .await?;
-    let reported: Option<i64> = sqlx::query_scalar(
+    let reported_or_sent: Option<i64> = sqlx::query_scalar(
         "select 1 from timeline_events
-         where event_type = 'agent.reported' and process_id = ? and created_at >= ? limit 1",
+         where event_type in ('agent.reported', 'bot.message_sent')
+           and process_id = ? and created_at >= ?
+         limit 1",
     )
     .bind(process_id)
     .bind(&started)
     .fetch_optional(&mut *tx)
     .await?;
-    let quiet = if reported.is_some() {
+    let quiet = if reported_or_sent.is_some() {
         true
     } else {
         quiet_mark_in(&mut tx, process_id, &started)
@@ -93,7 +110,7 @@ pub async fn turn_activity(
             .is_some_and(|(kind, _)| kind == "bot.stayed_quiet")
     };
     tx.commit().await?;
-    Ok(quiet)
+    Ok((quiet, Some(started)))
 }
 
 async fn quiet_mark_in(
@@ -246,7 +263,8 @@ async fn follow(app: &App, change: &ActivityChanged) -> AppResult<()> {
         change.activity.as_str(),
         change.snapshot,
     );
-    let reported = turn_activity(&app.db, process_id, previous, activity, snapshot).await?;
+    let (reported, turn_started_at) =
+        turn_activity_detail(&app.db, process_id, previous, activity, snapshot).await?;
     let compacting = compacting(&app.db, process_id).await?;
     // An automatic compaction is not a message, so it never wakes an agent.
     let woke = !compacting && crate::snooze::activity(app, process_id, previous, activity).await?;
@@ -317,6 +335,7 @@ async fn follow(app: &App, change: &ActivityChanged) -> AppResult<()> {
             }
         }
         "error" if !compacting => {
+            app.bots.clear_presence(app, process_id);
             super::raise(
                 app,
                 Raise {
@@ -341,6 +360,56 @@ async fn follow(app: &App, change: &ActivityChanged) -> AppResult<()> {
             let turn_ended =
                 !snapshot && !compacting && (working(previous) || awaiting_user(previous));
             if !turn_ended {
+                if !compacting {
+                    app.bots.clear_presence(app, process_id);
+                }
+                return Ok(());
+            }
+            if is_bot(&app.db, process_id).await? {
+                if !reported
+                    && !woke
+                    && !close_requests::pending(&app.db, process_id).await?
+                    && app.bots.active_voice(process_id).is_none()
+                    && app.bots.try_claim_auto_nudge(process_id)
+                {
+                    let session_id = app.agents.session_of(process_id);
+                    crate::timeline::TimelineEvent {
+                        event_type: "bot.auto_nudged",
+                        project_id: None,
+                        session_id: session_id.as_deref(),
+                        process_id: Some(process_id),
+                        actor: &crate::timeline::Actor {
+                            kind: crate::timeline::ActorKind::System,
+                            id: None,
+                        },
+                        metadata: serde_json::json!({
+                            "turn_started_at": turn_started_at,
+                        }),
+                    }
+                    .append(&app.db)
+                    .await?;
+                    if !app.bots.is_user_turn(process_id) {
+                        app.bots.clear_presence(app, process_id);
+                    }
+                    let nudge_app = app.clone();
+                    let nudge_process = process_id.to_owned();
+                    tokio::spawn(async move {
+                        if let Err(error) = nudge_app
+                            .agents
+                            .send_bot_nudge(&nudge_app, &nudge_process, BOT_AUTO_NUDGE_PROMPT)
+                            .await
+                        {
+                            tracing::debug!(
+                                process = %nudge_process,
+                                %error,
+                                "bot auto-nudge could not be sent"
+                            );
+                            nudge_app.bots.clear_presence(&nudge_app, &nudge_process);
+                        }
+                    });
+                } else {
+                    app.bots.clear_presence(app, process_id);
+                }
                 return Ok(());
             }
             // A turn that asked to be closed announces that instead of

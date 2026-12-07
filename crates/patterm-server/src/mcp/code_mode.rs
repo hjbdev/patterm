@@ -202,14 +202,14 @@ pub fn namespace_identifier(name: &str, used: &mut HashSet<String>) -> String {
 
 /// An external server as code mode shows it.
 #[derive(Clone)]
-struct ExternalServer {
-    id: String,
-    name: String,
-    namespace: String,
+pub(crate) struct ExternalServer {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) namespace: String,
 }
 
 /// The servers code mode offers, with their namespaces, in name order.
-async fn external_servers(app: &App) -> AppResult<Vec<ExternalServer>> {
+pub(crate) async fn external_servers(app: &App) -> AppResult<Vec<ExternalServer>> {
     let mut used = HashSet::from([PATTERM_SERVER.to_owned()]);
     Ok(servers::for_code_mode(app)
         .await?
@@ -509,7 +509,7 @@ fn client_refused(error: patterm_mcp_client::Error) -> AppError {
 }
 
 /// An external tool's policy: the owner's rule, else its default.
-async fn external_policy(
+pub(crate) async fn external_policy(
     db: &Database,
     server_id: &str,
     tool: &ExternalTool,
@@ -865,7 +865,7 @@ fn patterm_namespace(
 }
 
 /// Up to five tool names that contain `target` or that it contains.
-fn suggestions<S: AsRef<str> + Clone>(target: &str, names: &[S]) -> Vec<S> {
+pub(crate) fn suggestions<S: AsRef<str> + Clone>(target: &str, names: &[S]) -> Vec<S> {
     let target = target.to_lowercase();
     if target.is_empty() {
         return names.iter().take(5).cloned().collect();
@@ -882,7 +882,7 @@ fn suggestions<S: AsRef<str> + Clone>(target: &str, names: &[S]) -> Vec<S> {
 }
 
 /// A call's single arguments object, `{}` when it passed none.
-fn arguments(args: &[HostValue], label: &str) -> Result<Map<String, Value>, HostValue> {
+pub(crate) fn arguments(args: &[HostValue], label: &str) -> Result<Map<String, Value>, HostValue> {
     match args {
         [] | [HostValue::Undefined, ..] => Ok(Map::new()),
         [object @ HostValue::Object(_)] => Ok(match object.to_json() {
@@ -1214,7 +1214,7 @@ fn take_images(reply: &mut Value, images: &Images) {
 
 /// What a program sees of a failed call: the message of one it caused, or
 /// "Server Error" for a fault, which is reported.
-fn shown(error: AppError) -> String {
+pub(crate) fn shown(error: AppError) -> String {
     if error.status_code().is_client_error() {
         error.client_message()
     } else {

@@ -39,6 +39,7 @@
                 <DropdownMenuItem :disabled="busy" @select="restart(false)">Restart</DropdownMenuItem>
                 <DropdownMenuItem :disabled="busy" @select="restart(true)">New conversation</DropdownMenuItem>
                 <DropdownMenuSeparator />
+                <DropdownMenuItem :disabled="!row.session?.processId" @select="workLogOpen = true">Work log</DropdownMenuItem>
                 <DropdownMenuItem :disabled="!projectId" @select="openPeek({ kind: 'context' })">Session context</DropdownMenuItem>
                 <!-- A paired host's bot is set up on that host. -->
                 <DropdownMenuItem v-if="!row.bot.host" @select="openSettings">Bot settings</DropdownMenuItem>
@@ -55,24 +56,22 @@
           <Button variant="ghost" size="sm" class="h-6 shrink-0 px-2 text-xs" @click="toggleFocus(false)">{{ relay.focus.enabled ? 'End focus' : 'Deliver' }}</Button>
         </div>
         <p v-if="error && row.session?.processId" role="alert" class="shrink-0 border-b border-white/[0.06] px-4 py-1.5 text-xs text-destructive">{{ error }}</p>
+        <div v-if="row.session?.processId && !live && mode === 'chat'" class="flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] px-4 py-1.5 text-xs text-muted-foreground" role="status">
+          <span>{{ row.bot.name }} has stopped.</span>
+          <Button size="sm" variant="outline" class="h-6 px-2 text-xs" :disabled="busy" @click="restart(false)">Start again</Button>
+        </div>
         <div class="relative min-h-0 min-w-0 flex-1">
           <!-- The transcript fades in under the header, as on an agent's page. -->
           <div v-if="live" class="pointer-events-none absolute inset-x-0 top-0 z-10 h-8 bg-gradient-to-b from-background to-transparent" aria-hidden="true" />
-          <!-- Helpers' reports and Patterm's notes to the bot stay out of view.
+          <!-- Dedicated user-facing bot chat; full work log opens on demand.
                The chat stays mounted during a voice call, so its draft survives. -->
           <div v-if="row.session?.processId" v-show="mode === 'chat'" class="h-full">
-            <IntegratedConversation
+            <BotChat
+              :bot-id="row.bot.id"
+              :bot-name="row.bot.name"
               :process-id="row.session.processId"
-              hide-background
-              compact-composer
-              :addressee="row.bot.name"
-              :mention-agents="mentions.agents"
-              :mention-processes="mentions.processes"
-              :mention-launchers="mentionLaunchers"
-              :restartable="true"
-              :exited="!live"
-              :on-new-session="() => restart(true, true)"
-              :on-restart-session="() => restart(false, true)"
+              :live="live"
+              :busy="busy"
               class="h-full"
               @transcript="onTranscript"
             />
@@ -108,6 +107,31 @@
           <PeekPane v-if="peek && projectId && row.session" v-model:peek="peek" :project-id="projectId" :session-id="row.session.id" :process-id="row.session.processId" :summary="row.session.summary" @close="close" />
         </SheetContent>
       </Sheet>
+      <Sheet :open="workLogOpen && Boolean(row.session?.processId)" @update:open="open => { workLogOpen = open }">
+        <SheetContent side="right" hide-close aria-describedby="" class="flex w-[90vw] max-w-2xl flex-col gap-0 border-border/30 p-0 pt-[env(safe-area-inset-top)] max-sm:w-full max-sm:max-w-none" @close-auto-focus="returnFocus">
+          <div class="flex shrink-0 items-center justify-between border-b border-white/[0.06] px-4 py-3">
+            <SheetTitle class="text-sm font-medium">{{ row.bot.name }} · Work log</SheetTitle>
+            <Button variant="ghost" size="sm" class="h-7 px-2 text-xs text-muted-foreground" @click="workLogOpen = false">Close</Button>
+          </div>
+          <div v-if="workLogOpen && row.session?.processId" class="min-h-0 flex-1">
+            <IntegratedConversation
+              :process-id="row.session.processId"
+              hide-background
+              compact-composer
+              preserve-subscription
+              :addressee="row.bot.name"
+              :mention-agents="mentions.agents"
+              :mention-processes="mentions.processes"
+              :mention-launchers="mentionLaunchers"
+              :restartable="true"
+              :exited="!live"
+              :on-new-session="() => restart(true, true)"
+              :on-restart-session="() => restart(false, true)"
+              class="h-full"
+            />
+          </div>
+        </SheetContent>
+      </Sheet>
     </div>
   </div>
 </template>
@@ -119,6 +143,7 @@ import { useRoute, useRouter } from 'vue-router';
 import { AudioLines, Check, Globe, MessageSquare, MoreHorizontal } from 'lucide-vue-next';
 import AssistantVoice from '../Components/Assistant/AssistantVoice.vue';
 import BotAvatar from '../Components/BotAvatar.vue';
+import BotChat from '../Components/BotChat.vue';
 import IntegratedConversation from '../Components/IntegratedConversation.vue';
 import PeekPane from '../Components/peek/PeekPane.vue';
 import PinnedPanel from '../Components/tiling/PinnedPanel.vue';
@@ -162,6 +187,7 @@ const error = ref('');
 // Voice and Focus mode, for bots that have them turned on.
 const relay = computed(() => row.value ? botStates[row.value.bot.id] ?? null : null);
 const mode = ref<'chat' | 'voice'>('chat');
+const workLogOpen = ref(false);
 const transcript = shallowRef<TranscriptMessage[]>([]);
 const streamStatus = ref('');
 onMounted(startBotEvents);
@@ -170,7 +196,7 @@ onMounted(startBotEvents);
 const pageActive = ref(true);
 const showViewed = () => setViewedProcess(pageActive.value ? row.value?.session?.processId ?? null : null);
 watch(() => row.value?.session?.processId, showViewed);
-watch(() => row.value?.bot.id, () => { mode.value = 'chat'; });
+watch(() => row.value?.bot.id, () => { mode.value = 'chat'; workLogOpen.value = false; });
 // A call ends with voice turned off, a non-Codex profile, or a stopped bot.
 watch(() => !live.value || relay.value?.voice.available === false, (unavailable) => { if (unavailable) mode.value = 'chat'; });
 
@@ -358,7 +384,7 @@ onBeforeUnmount(() => {
 
 // A request for help in the bot's browser opens it, once per request, so
 // closing it sticks.
-const browser = useBrowserState(() => row.value?.session?.processId);
+const browser = useBrowserState(() => (live.value ? row.value?.session?.processId : null));
 const shownHelp = new Set<string>();
 watch(() => browser.value?.help?.requestedAt, (requestedAt) => {
   const processId = row.value?.session?.processId;

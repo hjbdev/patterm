@@ -17,6 +17,8 @@
 pub mod discord;
 mod handoff;
 pub mod inbox;
+pub mod messages;
+pub mod presence;
 pub mod relay;
 pub mod settings;
 pub mod socket;
@@ -118,6 +120,7 @@ pub struct Bots {
     /// Fresh calls wait until startup's orphan-voice sweep settles.
     voice_ready: AtomicBool,
     voice_ready_changed: tokio::sync::Notify,
+    presence: presence::Tracker,
 }
 
 /// Why bots may or may not launch. Each closer sets and clears only its own
@@ -142,6 +145,7 @@ impl Bots {
             voice: voice::Voice::default(),
             voice_ready: AtomicBool::new(false),
             voice_ready_changed: tokio::sync::Notify::new(),
+            presence: presence::Tracker::default(),
         }
     }
 

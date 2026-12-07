@@ -92,7 +92,7 @@ async fn reply(call: Call, args: ReplyArgs) -> AppResult<Value> {
     }
     call.app
         .discord
-        .reply(&call.app.db, &bot_id, &args.text, message_id)
+        .reply(&call.app, &bot_id, &args.text, message_id, &call.caller)
         .await
 }
 

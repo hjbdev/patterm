@@ -34,7 +34,8 @@ import type {
   McpCallbackPaste, McpCallbackUrl, McpImportResult, McpServerDeleted, McpServerList, McpServerView, McpSignedIn, McpSignInStart,
   McpTestResult, McpToolPermissions, SaveMcpServer, SetMcpToolPermission, StartMcpSignIn
 } from './generated/mcpServers';
-import type { BotRelayState, BotSettings, BotStart, BotState, BotStates, BotsOverview, DiscordBotStatus, SavedBots } from './generated/bots';
+import type { BotMessage, BotMessagesPage, BotMessagesQuery, BotPresence, BotRelayState, BotSettings, BotStart, BotState, BotStates, BotsOverview, DiscordBotStatus, SavedBots } from './generated/bots';
+import type { AutomationCreate, AutomationDeleted, AutomationList, AutomationLogQuery, AutomationRecord, AutomationRunRecord, AutomationRuns, AutomationUpdate } from './generated/automations';
 import type { RoutineChanges, RoutineDeleted, RoutineList, RoutineLogQuery, RoutineRecord, RoutineRunRecord, RoutineRuns } from './generated/routines';
 import type { SetTimer, Timer } from './generated/timers';
 import type { TelemetryAccepted, TelemetryFeedback, TelemetryRecord, TelemetrySettings, TelemetrySettingsUpdate } from './generated/telemetry';
@@ -297,6 +298,7 @@ export const botsApi = {
   saveSettings: (settings: BotSettings & { revision?: string }, host?: Host) => apiRequest<SavedBots>('PUT', on('/api/settings/bots', host), settings),
   states: () => apiRequest<BotStates>('GET', '/api/bots/state'),
   state: (botId: string) => apiRequest<BotRelayState>('GET', `/api/bots/${id(botId)}/state`),
+  messages: (botId: string, input: BotMessagesQuery = {}) => apiRequest<BotMessagesPage>('GET', `/api/bots/${id(botId)}/messages${query(input)}`),
   start: (botId: string, input: BotStart) => apiRequest<BotState>('POST', `/api/bots/${id(botId)}/start`, input),
   setFocus: (botId: string, enabled: boolean) => apiRequest<BotRelayState>('PUT', `/api/bots/${id(botId)}/focus`, { enabled }),
   discordStatus: (botId: string) => apiRequest<DiscordBotStatus>('GET', `/api/bots/${id(botId)}/discord`),
@@ -313,6 +315,18 @@ export const routinesApi = {
   runs: (routineId: string, limit?: number, host?: Host) => apiRequest<RoutineRuns>('GET', on(`/api/routines/${id(routineId)}/runs${query({ limit })}`, host)),
   log: (input: RoutineLogQuery = {}, host?: Host) => apiRequest<RoutineRuns>('GET', on(`/api/routine-runs${query(input)}`, host)),
   run: (runId: string, host?: Host) => apiRequest<RoutineRunRecord>('GET', on(`/api/routine-runs/${id(runId)}`, host))
+};
+
+export const automationsApi = {
+  list: (host?: Host) => apiRequest<AutomationList>('GET', on('/api/automations', host)),
+  get: (automationId: string, host?: Host) => apiRequest<AutomationRecord>('GET', on(`/api/automations/${id(automationId)}`, host)),
+  create: (input: AutomationCreate, host?: Host) => apiRequest<AutomationRecord>('POST', on('/api/automations', host), input),
+  update: (automationId: string, patch: AutomationUpdate, host?: Host) => apiRequest<AutomationRecord>('PUT', on(`/api/automations/${id(automationId)}`, host), patch),
+  delete: (automationId: string, host?: Host) => apiRequest<AutomationDeleted>('DELETE', on(`/api/automations/${id(automationId)}`, host)),
+  runNow: (automationId: string, host?: Host) => apiRequest<AutomationRunRecord>('POST', on(`/api/automations/${id(automationId)}/run`, host)),
+  runs: (automationId: string, limit?: number, host?: Host) => apiRequest<AutomationRuns>('GET', on(`/api/automations/${id(automationId)}/runs${query({ limit })}`, host)),
+  log: (input: AutomationLogQuery = {}, host?: Host) => apiRequest<AutomationRuns>('GET', on(`/api/automation-runs${query(input)}`, host)),
+  run: (runId: string, host?: Host) => apiRequest<AutomationRunRecord>('GET', on(`/api/automation-runs/${id(runId)}`, host))
 };
 
 const peer = (hostId: string) => `/api/hosts/peers/${id(hostId)}`;

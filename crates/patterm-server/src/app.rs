@@ -44,6 +44,7 @@ use crate::projects::LaunchFence;
 use crate::push::Push;
 use crate::push::presence::Presence;
 use crate::remote::{RemoteStatus, Tailscale};
+use crate::automations::Automations;
 use crate::routines::Routines;
 use crate::secrets::Secrets;
 use crate::snooze::ProjectSnoozes;
@@ -97,6 +98,7 @@ pub struct AppState {
     pub browsers: Browsers,
     pub updates: Updates,
     pub routines: Routines,
+    pub automations: Automations,
     pub snoozes: ProjectSnoozes,
     pub push: Push,
     pub presence: Presence,
@@ -179,6 +181,7 @@ impl AppState {
             browsers: Browsers::new(&config.data_dir.join("browser"), config.browser_idle_retire),
             updates,
             routines: Routines::new(&config.data_dir),
+            automations: Automations::new(&config.data_dir),
             snoozes: ProjectSnoozes::default(),
             push: Push::new(&config.data_dir, &config.public_origin),
             presence: Presence::default(),

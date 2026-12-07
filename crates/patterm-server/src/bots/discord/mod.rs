@@ -22,12 +22,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, watch};
 
-use crate::agent_messages::Typed;
 use crate::app::App;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::util::lock;
-use crate::{agent_messages, bots::settings, settings as stored_settings};
+use crate::{bots::settings, settings as stored_settings};
 
 /// Replies are pager-sized: bots are asked for 300 characters and the tool
 /// allows a little leeway before rejecting.
@@ -357,11 +356,13 @@ impl Discord {
     /// message's channel.
     pub async fn reply(
         &self,
-        db: &Database,
+        app: &App,
         bot_id: &str,
         text: &str,
         message_id: &str,
+        caller: &crate::mcp::Caller,
     ) -> AppResult<Value> {
+        let db = &app.db;
         let connection = lock(&self.connections).get(bot_id).cloned();
         let Some(connection) = connection else {
             return Err(AppError::refused(
@@ -411,6 +412,50 @@ impl Discord {
             .await
             .map_err(|error| AppError::refused(format!("discord_reply: {error}")))?;
         tracing::info!(bot = bot_id, length, "Discord reply sent");
+        let turn_started_at: Option<String> = match caller.process_id.as_deref() {
+            Some(pid) => sqlx::query_scalar("select turn_started_at from processes where id = ?")
+                .bind(pid)
+                .fetch_optional(app.db.read())
+                .await?
+                .flatten(),
+            None => None,
+        };
+        let mut metadata = serde_json::Map::new();
+        metadata.insert("discordMessageId".to_owned(), Value::from(sent.clone()));
+        metadata.insert("replyTo".to_owned(), Value::from(message_id.to_owned()));
+        let mirrored = crate::bots::messages::append(
+            app,
+            crate::bots::messages::NewMessage {
+                bot_id,
+                role: patterm_protocol::bots::BotMessageRole::Bot,
+                channel: patterm_protocol::bots::BotMessageChannel::Discord,
+                text,
+                metadata,
+                session_id: (!caller.session_id.is_empty()).then_some(caller.session_id.as_str()),
+                turn_started_at: turn_started_at.as_deref(),
+            },
+        )
+        .await?;
+        if let Some(pid) = caller.process_id.as_deref() {
+            app.bots.clear_turn_nudge(pid);
+            crate::timeline::TimelineEvent {
+                event_type: "bot.message_sent",
+                project_id: Some(&caller.project_id),
+                session_id: Some(&caller.session_id),
+                process_id: Some(pid),
+                actor: &crate::timeline::Actor {
+                    kind: crate::timeline::ActorKind::Agent,
+                    id: Some(caller.session_id.clone()),
+                },
+                metadata: json!({
+                    "channel": "discord",
+                    "message_id": &mirrored.id,
+                    "discord_message_id": &sent,
+                }),
+            }
+            .append(&app.db)
+            .await?;
+        }
         Ok(json!({"sent": true, "message_id": sent, "length": length}))
     }
 
@@ -629,11 +674,46 @@ impl Discord {
             return Err(AppError::refused(format!("{} isn't running", bot.name)));
         };
         let prompt = discord_prompt(&message.id, dm, &text, &attachments, reply_to.as_ref());
-        match agent_messages::type_into(app, &process_id, &prompt, false).await {
-            Ok(Typed::Sent | Typed::Queued(_) | Typed::Uncertain) => {
+        match app.agents.send_bot_user_text(app, &process_id, &prompt).await {
+            Ok(sent)
+                if matches!(
+                    sent.delivery,
+                    patterm_protocol::agents::DeliveryOutcome::Accepted
+                        | patterm_protocol::agents::DeliveryOutcome::Held
+                        | patterm_protocol::agents::DeliveryOutcome::Uncertain
+                ) =>
+            {
+                let mirrored_text = if text.trim().is_empty() && !attachments.is_empty() {
+                    "[Discord attachment]"
+                } else {
+                    text.as_str()
+                };
+                let mut metadata = serde_json::Map::new();
+                metadata.insert("discordMessageId".to_owned(), Value::from(message.id.clone()));
+                metadata.insert("dm".to_owned(), Value::from(dm));
+                metadata.insert(
+                    "authorId".to_owned(),
+                    Value::from(message.author.id.clone()),
+                );
+                if let Err(error) = crate::bots::messages::append(
+                    app,
+                    crate::bots::messages::NewMessage {
+                        bot_id,
+                        role: patterm_protocol::bots::BotMessageRole::User,
+                        channel: patterm_protocol::bots::BotMessageChannel::Discord,
+                        text: mirrored_text,
+                        metadata,
+                        session_id: app.agents.session_of(&process_id).as_deref(),
+                        turn_started_at: None,
+                    },
+                )
+                .await
+                {
+                    tracing::warn!(bot = bot_id, %error, "failed to mirror Discord message");
+                }
                 tracing::info!(bot = bot_id, "Discord message delivered");
             }
-            Ok(Typed::Dropped) => {
+            Ok(_) => {
                 tracing::info!(
                     bot = bot_id,
                     "Discord message dropped: the project is outside the bot's purview"

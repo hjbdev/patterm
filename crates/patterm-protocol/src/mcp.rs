@@ -26,6 +26,7 @@ pub const CORE_TOOLS: &[&str] = &[
     "worktree_create",
     "assistant_memory_search",
     "stay_quiet",
+    "send_chat_message",
     "parent_request_reply",
     "agent_request_reply",
     "discord_reply",
