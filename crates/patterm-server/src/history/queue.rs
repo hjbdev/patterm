@@ -9,7 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use patterm_history::{History, ImportRequest, Progress, Provider, Trigger};
+use patterm_history::{History, ImportRequest, Progress, Provider, SessionTitle, Trigger};
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::history::{
     HistoryImportEnqueued, HistoryImportProgress, HistoryImportQueueCounts, HistoryImportQueueJob,
@@ -35,6 +35,7 @@ pub enum Action {
     },
     DeleteConversation(String),
     DeleteProjectHistory(String),
+    SyncTitle(String),
     /// Purges a project's history and deletes its app records in one job, so
     /// no import can start between them.
     RemoveProject {
@@ -81,6 +82,7 @@ impl Action {
             Self::ResetImports { .. } => "reset_imports",
             Self::DeleteConversation(_) => "delete_conversation",
             Self::DeleteProjectHistory(_) => "delete_project_history",
+            Self::SyncTitle(_) => "sync_title",
             Self::RemoveProject { .. } => "remove_project",
             Self::AdmitAlert(_) => "admit_alert",
             Self::AdmitSummary(_) => "admit_summary",
@@ -481,6 +483,9 @@ impl ImportQueue {
                 app.usage.invalidate_history();
                 Ok(json!({ "deletedConversations": deleted }))
             }
+            Action::SyncTitle(session_id) => sync_title(app, history, session_id)
+                .await
+                .map(|retitled| json!({ "retitled": retitled })),
             Action::RemoveProject {
                 project_id,
                 project_name,
@@ -537,6 +542,27 @@ impl ImportQueue {
             .ingest(request, &inputs, &mut report)
             .await
             .map_err(|error| error.to_string())?;
+        // A rename can precede its first import. Refresh only new rows so
+        // reimporting messages cannot replace an already masked History title.
+        for mark in outcome
+            .resume_marks
+            .iter()
+            .filter(|mark| mark.newly_imported)
+        {
+            let result = async {
+                if let Some((project_id, title)) = session_title(app, &mark.session_id).await?
+                    && title.resume_id == mark.resume_id
+                    && title.harness == mark.provider.as_str()
+                {
+                    history.sync_session_titles(&project_id, &[title]).await?;
+                }
+                Ok::<_, anyhow::Error>(())
+            }
+            .await;
+            if let Err(error) = result {
+                tracing::warn!(session_id = %mark.session_id, %error, "could not set an imported conversation's title");
+            }
+        }
         serde_json::to_value(&outcome).map_err(|error| error.to_string())
     }
 
@@ -600,5 +626,61 @@ fn changed(result: &Value) -> bool {
     positive(&import["conversationsImported"])
         || positive(&import["conversationsRetired"])
         || positive(&result["deletedConversations"])
+        || positive(&result["retitled"])
         || result["deleted"] == json!(true)
+}
+
+/// Read committed names in queue order. A resumed conversation follows its
+/// newest session, and a working-directory link alone never changes a title.
+async fn session_title(
+    app: &App,
+    session_id: &str,
+) -> Result<Option<(String, SessionTitle)>, sqlx::Error> {
+    let title: Option<(String, String, String, String)> = sqlx::query_as(
+        "select s.project_id, s.harness, s.resume_id, s.display_name from sessions s
+         where s.id = ? and s.display_name is not null and s.harness is not null and s.resume_id <> ''
+           and not exists (
+               select 1 from sessions newer
+               where newer.project_id = s.project_id and newer.harness = s.harness
+                 and newer.resume_id = s.resume_id
+                 and (newer.started_at, newer.id) > (s.started_at, s.id)
+           )",
+    )
+    .bind(session_id)
+    .fetch_optional(app.db.read())
+    .await?;
+    Ok(title.map(|(project_id, harness, resume_id, display_name)| {
+        (
+            project_id,
+            SessionTitle {
+                harness,
+                resume_id,
+                display_name: Some(display_name),
+                ..SessionTitle::default()
+            },
+        )
+    }))
+}
+
+async fn sync_title(app: &App, history: &History, session_id: &str) -> Result<usize, String> {
+    let Some((project_id, title)) = session_title(app, session_id)
+        .await
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(0);
+    };
+    let known = app
+        .secrets
+        .known_values(&app.db)
+        .await
+        .map_err(|error| error.to_string())?;
+    let redacted = history
+        .redact_titles(&known)
+        .await
+        .map_err(|error| error.to_string())?;
+    let changed = history
+        .sync_session_titles(&project_id, &[title])
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(changed.len() + redacted as usize)
 }

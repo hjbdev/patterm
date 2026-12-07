@@ -4,7 +4,6 @@
 
 use std::time::Duration;
 
-use axum::http::StatusCode;
 use patterm_protocol::processes::CreateProcess;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -118,6 +117,7 @@ pub fn register(registry: &mut Registry) {
         });
     registry
         .tool("rename_process", "cli.process", "Rename a process.")
+        .changes(&[])
         .handle(rename);
 }
 
@@ -769,52 +769,21 @@ async fn send_input(call: Call, args: SendInput) -> AppResult<Value> {
     Ok(json!({ "ok": true, "tail": tail }))
 }
 
-/// An agent's rename gives way to the user's: once the user has named an
-/// agent, it keeps that name.
 async fn rename(call: Call, args: Rename) -> AppResult<Value> {
-    let trimmed = args.name.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 500 {
-        return Err(AppError::http(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "A name needs 1 to 500 characters",
-        ));
-    }
     let process_id = call
         .caller
         .process_for(&call.app.db, &args.process_id)
         .await?;
-    let mut tx = call.app.db.begin().await?;
-    let session: Option<(String, Option<String>)> = sqlx::query_as(
-        "select id, display_name from sessions where process_id = ? or id = ?
-         order by started_at desc limit 1",
+    if processes::rename(
+        &call.app,
+        &process_id,
+        &args.name,
+        processes::RenameSource::Agent,
     )
-    .bind(&process_id)
-    .bind(&process_id)
-    .fetch_optional(&mut *tx)
-    .await?;
-    if let Some((session_id, display_name)) = session {
-        if display_name.is_some() {
-            return Ok(json!({ "renamed": false, "reason": "user_override" }));
-        }
-        sqlx::query("update sessions set auto_title = ? where id = ?")
-            .bind(trimmed)
-            .bind(&session_id)
-            .execute(&mut *tx)
-            .await?;
+    .await?
+    {
+        Ok(json!("ok"))
+    } else {
+        Ok(json!({ "renamed": false, "reason": "user_override" }))
     }
-    let renamed = sqlx::query("update processes set name = ?, updated_at = ? where id = ?")
-        .bind(trimmed)
-        .bind(now_iso())
-        .bind(&process_id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    if renamed == 0 {
-        return Err(AppError::http(
-            StatusCode::NOT_FOUND,
-            format!("unknown process: {process_id}"),
-        ));
-    }
-    tx.commit().await?;
-    Ok(json!("ok"))
 }

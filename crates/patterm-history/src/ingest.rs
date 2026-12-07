@@ -107,6 +107,10 @@ pub struct Progress<'a> {
 pub struct ResumeMark {
     pub session_id: String,
     pub resume_id: String,
+    #[serde(skip)]
+    pub provider: Provider,
+    #[serde(skip)]
+    pub newly_imported: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1103,6 +1107,7 @@ impl Run<'_, '_> {
         let id = existing
             .clone()
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        let newly_imported = existing.is_none();
         let now = js::now_iso();
         let messages = &conversation.messages;
         let appended_from = match existing {
@@ -1157,8 +1162,12 @@ impl Run<'_, '_> {
             let mark = ResumeMark {
                 session_id: session_id.clone(),
                 resume_id: conversation.provider_conversation_id.clone(),
+                provider: conversation.provider,
+                newly_imported,
             };
-            if !self.resume_marks.contains(&mark) {
+            if !self.resume_marks.iter().any(|previous| {
+                previous.session_id == mark.session_id && previous.resume_id == mark.resume_id
+            }) {
                 self.resume_marks.push(mark);
             }
         }

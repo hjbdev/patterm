@@ -1336,6 +1336,128 @@ async fn auto_summary_settings_round_trip() {
         .assert_exact_json(&saved);
 }
 
+#[tokio::test]
+async fn renaming_an_agent_updates_its_workbench_title() {
+    let server = server(None).await;
+    let app = &server.app;
+    run_sql(
+        &app.db,
+        "insert into processes (id, project_id, kind, name, status, created_at, updated_at) values
+           ('process_1', 'project_personal', 'agent', 'Old name', 'running',
+             '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role,
+             started_at, display_name, auto_title, mcp_identity, resume_id) values
+           ('session_1', 'project_personal', 'process_1', 'codex', 'orchestrator',
+             '2026-12-01T00:00:00.000Z', 'Launch title', 'Generated title', 'rename-agent', 'native-thread')",
+    )
+    .await
+    .expect("fixture");
+
+    let data = server._data.path();
+    let history = app
+        .history
+        .start(
+            app,
+            data,
+            &patterm_server::history::HistoryHome::Isolated(data.join("home")),
+            false,
+        )
+        .await
+        .expect("history");
+    history
+        .history
+        .writer()
+        .upsert_conversation(&patterm_history::NewConversation {
+            id: "history_thread".into(),
+            provider: "codex".into(),
+            provider_conversation_id: Some("native-thread".into()),
+            project_id: Some("project_personal".into()),
+            title: Some("Native title".into()),
+            status: "imported".into(),
+            metadata: "{}".into(),
+            created_at: "2026-12-01T00:00:00Z".into(),
+            imported_at: "2026-12-01T00:00:00Z".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("imported conversation");
+    let socket = data.join("mcp.sock");
+    let mcp = patterm_server::mcp::McpSocket::start(&socket, app.0.clone()).expect("MCP socket");
+    let agent_rename = async |name: &str| {
+        mcp_request(
+            &socket,
+            &json!({ "tool": "session_rename", "identity": "rename-agent", "args": { "name": name } }),
+        )
+        .await
+    };
+    let read = async || {
+        let workbench: serde_json::Value = app
+            .get("/api/workbench")
+            .header("host", HOST)
+            .await
+            .assert_ok()
+            .json();
+        workbench
+    };
+    let before = read().await;
+    assert_eq!(
+        before["projects"][0]["projectSessions"][0]["title"],
+        "Launch title"
+    );
+    assert_eq!(
+        agent_rename("Agent's title").await,
+        json!({ "result": { "renamed": true } })
+    );
+    assert_eq!(
+        agent_rename("Agent's next title").await,
+        json!({ "result": { "renamed": true } })
+    );
+    app.put("/api/settings/auto-summaries")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "titles": false }))
+        .await
+        .assert_ok();
+    assert_eq!(
+        read().await["projects"][0]["projectSessions"][0]["title"],
+        "Agent's next title"
+    );
+    app.put("/api/processes/process_1/name")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "name": "Owner's title" }))
+        .await
+        .assert_ok();
+    let after = read().await;
+    assert_eq!(
+        after["projects"][0]["projectSessions"][0]["title"],
+        "Owner's title"
+    );
+    assert!(after["version"].as_u64().unwrap() > before["version"].as_u64().unwrap());
+    assert_eq!(
+        agent_rename("Attempt to override").await,
+        json!({ "result": { "renamed": false, "reason": "user_override" } })
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            let page: serde_json::Value = app
+                .get("/api/history/conversations/history_thread")
+                .header("host", HOST)
+                .await
+                .assert_ok()
+                .json();
+            if page["conversation"]["title"] == "Owner's title" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("history receives the owner's title");
+    mcp.stop();
+    history.stop().await;
+}
+
 #[derive(serde::Deserialize)]
 struct Args {
     process_id: String,

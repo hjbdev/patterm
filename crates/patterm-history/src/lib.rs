@@ -210,9 +210,13 @@ impl History {
 
     /// Retitles conversations from their sessions, masking stored values in
     /// the titles before they are written and indexed.
-    pub async fn sync_session_titles(&self, sessions: &[SessionTitle]) -> Result<Vec<String>> {
+    pub async fn sync_session_titles(
+        &self,
+        project_id: &str,
+        sessions: &[SessionTitle],
+    ) -> Result<Vec<String>> {
         self.writer
-            .sync_session_titles(sessions, &self.redactor)
+            .sync_session_titles(project_id, sessions, &self.redactor)
             .await
     }
 

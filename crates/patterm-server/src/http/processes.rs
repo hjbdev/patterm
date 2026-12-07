@@ -89,7 +89,7 @@ async fn rename(
     Path(id): Path<String>,
     ApiJson(input): ApiJson<RenameProcess>,
 ) -> AppResult<Json<RenameProcess>> {
-    processes::rename(&app, &id, &input.name).await?;
+    processes::rename(&app, &id, &input.name, processes::RenameSource::User).await?;
     Ok(Json(input))
 }
 
