@@ -52,11 +52,18 @@ curl -fsSL https://github.com/hjbdev/patterm/releases/latest/download/install.sh
 patterm
 ```
 
+Upgrading an existing TypeScript Patterm install on Linux:
+
+```sh
+curl -fsSL https://github.com/hjbdev/patterm/releases/latest/download/install.sh | bash -s -- --migrate
+```
+
 Install and sign in to the agent CLIs you want to use separately. Add a project
 folder, then use **+** to open a new conversation (or Ctrl+N in the desktop
 app and installed browser app). Choose a CLI, project and
-model, attach files if needed, and send the first message. Releases bundle
-Node, Electron and the terminal engine; check for updates in Settings › About.
+model, attach files if needed, and send the first message. Linux releases ship
+the native Rust binaries and desktop shell (using the system WebKitGTK); check
+for updates in Settings › About.
 
 For Antigravity, install the [official CLI](https://antigravity.google/docs/install/)
 and run `agy acp --login` on the machine hosting Patterm, then choose
@@ -129,9 +136,9 @@ previous version, and if an update fails its health check it names the version
 to go back to. To roll back an update that migrated the databases:
 
 1. Use **Quit Patterm**. If Patterm won't start, stop it from a shell with
-   `systemctl --user stop patterm.service 'patterm-terminal@*.service' 'patterm-integrated-*'`.
+   `systemctl --user stop patterm.service 'patterm-host-*' 'patterm-terminal@*.service' 'patterm-integrated-*'`.
    Either way, check that
-   `systemctl --user list-units 'patterm.service' 'patterm-terminal@*' 'patterm-integrated-*'`
+   `systemctl --user list-units 'patterm.service' 'patterm-host-*' 'patterm-terminal@*' 'patterm-integrated-*'`
    lists nothing still active.
 2. Restore the newest `backups/pre-migration-*` set in the data directory
    (`~/.local/share/patterm-server` unless you chose another), following steps

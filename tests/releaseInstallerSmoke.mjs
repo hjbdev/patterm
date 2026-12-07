@@ -291,11 +291,23 @@ case "$1" in
     ${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve('scripts/release/verify-minisign.mjs'))} "$(tail -n 1 "$key")" "$manifest" "$signature" >/dev/null
     ;;
   install-service)
+    port="8787"
+    origin="http://127.0.0.1:8787"
     data="\${PATTERM_DATA_DIR:-$HOME/.local/share/patterm-server}"
-    while (( $# )); do case "$1" in --output-dir) out="$2"; shift ;; --data-dir) data="$2"; shift ;; esac; shift; done
+    while (( $# )); do case "$1" in --output-dir) out="$2"; shift ;; --data-dir) data="$2"; shift ;; --port) port="$2"; shift ;; --public-origin) origin="$2"; shift ;; esac; shift; done
     mkdir -p "$out"
     printf '[Service]\\nExecStart=%s/target/release/patterm-server\\nEnvironmentFile=%s/patterm.env\\n' "$PWD" "$out" > "$out/patterm.service"
-    printf 'PATTERM_PORT="8787"\\nPATTERM_PUBLIC_ORIGIN="http://127.0.0.1:8787"\\nPATTERM_DATA_DIR="%s"\\n' "$data" > "$out/patterm.env"
+    printf 'PATTERM_PORT="%s"\\nPATTERM_PUBLIC_ORIGIN="%s"\\nPATTERM_DATA_DIR="%s"\\n' "$port" "$origin" "$data" > "$out/patterm.env"
+    ;;
+  import)
+    echo "import $*" >> "$CALLS"
+    echo "import-env PATTERM_DATA_DIR=\${PATTERM_DATA_DIR:-}" >> "$CALLS"
+    if [[ -n "\${IMPORT_FAIL:-}" ]]; then echo "synthetic import failure" >&2; exit 1; fi
+    src="$2"; dst="$3"
+    mkdir -p "$dst"
+    printf 'rust-migrated' > "$dst/app.db"
+    mv "$src" "\${src}.ts-backup-20261207-120000"
+    mv "$dst" "$src"
     ;;
   *) echo "unexpected server command: $*" >&2; exit 1 ;;
 esac
@@ -365,8 +377,57 @@ esac
     fs.writeFileSync(path.join(dataHome, '.local/share/patterm-server/app.db'), 'typescript');
     result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, [], { HOME: dataHome, XDG_DATA_HOME: dataShare, XDG_CONFIG_HOME: path.join(root, 'data-config') });
     assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /--migrate/);
     assert.match(result.stderr, /M4 data exchange|M8 data exchange/);
     assert.equal(fs.existsSync(path.join(dataShare, 'patterm/current')), false);
+
+    // Failed --migrate data import leaves the TypeScript install, unit, and
+    // data untouched and restarts the stopped TypeScript service.
+    const tsConfigEnvDir = path.join(tsConfig, 'patterm');
+    const tsUnitDir = path.join(tsConfig, 'systemd/user');
+    fs.mkdirSync(tsConfigEnvDir, { recursive: true });
+    fs.mkdirSync(tsUnitDir, { recursive: true });
+    fs.writeFileSync(path.join(tsConfigEnvDir, 'patterm.env'), 'PATTERM_PORT="9901"\nPATTERM_PUBLIC_ORIGIN="https://patterm.example.ts.net"\n');
+    fs.writeFileSync(path.join(tsUnitDir, 'patterm.service'), '[Service]\nExecStart=/usr/bin/node /opt/patterm/dist/server/server/main.js\n');
+    const exportedKey = path.join(root, 'exported-secrets.key');
+    fs.writeFileSync(exportedKey, '{"version":1,"wrapped":false,"key":"AAAA"}', { mode: 0o600 });
+
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate', '--reserve-gib', '4', '--secrets-key', exportedKey], {
+      HOME: tsHome, XDG_DATA_HOME: tsShare, XDG_CONFIG_HOME: tsConfig, ACTIVE: '0', IMPORT_FAIL: '1'
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /data migration failed/);
+    assert.equal(fs.readlinkSync(path.join(tsShare, 'patterm/current')), 'versions/0.9.0');
+    assert.equal(fs.readFileSync(path.join(tsHome, '.local/share/patterm-server/app.db'), 'utf8'), 'typescript');
+    assert.equal(fs.existsSync(path.join(tsHome, '.local/share/patterm-server/.patterm-rust')), false);
+    assert.match(fs.readFileSync(path.join(tsUnitDir, 'patterm.service'), 'utf8'), /dist\/server\/server\/main\.js/);
+    assert.match(result.calls, /stop patterm\.service/);
+    assert.match(result.calls, /start patterm\.service/, 'restarts untouched TS service after failed import');
+    assert.match(result.calls, /--cutover --ts-stopped --swap --reserve-gib 4 --secrets-key /);
+
+    // Successful --migrate stops the TS service, runs M8 import --swap,
+    // writes .patterm-rust, preserves PATTERM_PORT/PUBLIC_ORIGIN, swaps
+    // current, and restarts patterm.service on the Rust binary.
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate', '--reserve-gib', '4', '--secrets-key', exportedKey], {
+      HOME: tsHome, XDG_DATA_HOME: tsShare, XDG_CONFIG_HOME: tsConfig, ACTIVE: '0'
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readlinkSync(path.join(tsShare, 'patterm/current')), 'versions/1.2.0');
+    assert.equal(fs.readFileSync(path.join(tsHome, '.local/share/patterm-server/app.db'), 'utf8'), 'rust-migrated');
+    assert.equal(fs.existsSync(path.join(tsHome, '.local/share/patterm-server/.patterm-rust')), true);
+    assert.equal(fs.readFileSync(path.join(tsHome, '.local/share/patterm-server.ts-backup-20261207-120000/app.db'), 'utf8'), 'typescript');
+    assert.match(fs.readFileSync(path.join(tsUnitDir, 'patterm.service'), 'utf8'), /target\/release\/patterm-server/);
+    assert.match(fs.readFileSync(path.join(tsConfigEnvDir, 'patterm.env'), 'utf8'), /PATTERM_PORT="9901"/);
+    assert.match(fs.readFileSync(path.join(tsConfigEnvDir, 'patterm.env'), 'utf8'), /PATTERM_PUBLIC_ORIGIN="https:\/\/patterm\.example\.ts\.net"/);
+    assert.match(result.stdout, /\.ts-backup-\*/);
+    assert.match(result.calls, new RegExp(`import-env PATTERM_DATA_DIR=${fs.realpathSync(path.join(tsHome, '.local/share/patterm-server')).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+
+    // Re-running --migrate after migration is refused and points to --update.
+    result = await runInstaller(`file://${path.join(releases, '1.2.0')}`, ['--migrate'], {
+      HOME: tsHome, XDG_DATA_HOME: tsShare, XDG_CONFIG_HOME: tsConfig, ACTIVE: '0'
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /already on a Rust release.*--update/);
 
     result = await runInstaller(`file://${path.join(releases, '1.2.0')}`);
     assert.equal(result.status, 0, result.stderr);

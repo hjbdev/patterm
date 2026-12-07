@@ -56,12 +56,10 @@ jobs:
         include:
           - arch: x64
             runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
           - arch: arm64
             runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -71,33 +69,28 @@ jobs:
         with:
           node-version-file: .node-version
           cache: pnpm
-      - name: Build the static sidecar
+      - name: Install Rust Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y musl-tools
-          rustup target add ${{ matrix.target }}
+          sudo apt-get install -y build-essential cmake libclang-dev pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libsoup-3.0-dev libdbus-1-dev libx11-dev
       - uses: ./.github/actions/cache-rust
         with:
-          target: ${{ matrix.target }}
-      - name: Build and test the static sidecar
+          variant: release-rust
+      - name: Build the Rust release binaries
         run: |
-          cargo build --release --locked --target ${{ matrix.target }} -p patterm-terminal -p patterm-mcp-shim
-          cargo test --release --locked --target ${{ matrix.target }} -p patterm-terminal
+          cargo build --release --locked -p patterm-server -p patterm-host -p patterm-shell -p patterm-mcp-shim
+          cargo test --release --locked -p patterm-terminal
       - run: pnpm install --frozen-lockfile
-      - name: Build the application
-        run: |
-          pnpm run build:main
-          pnpm exec tsc -p tsconfig.server.json
-          pnpm run build:renderer
-          pnpm run build:mcp
+      - name: Build the renderer
+        run: pnpm run build:renderer
       - name: Package
-        run: scripts/release/package.sh --version "${GITHUB_REF_NAME#v}" --arch ${{ matrix.arch }} --sidecar target/${{ matrix.target }}/release/patterm-terminal-core --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/release"
+        run: scripts/release/package-rust.sh --version "${GITHUB_REF_NAME#v}" --arch ${{ matrix.arch }} --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/release"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux-${{ matrix.arch }}
           path: |
             ${{ runner.temp }}/release/patterm-*
-            ${{ runner.temp }}/release/install.sh
+            ${{ runner.temp }}/release/install-rust.sh
           if-no-files-found: error
           retention-days: 7
           compression-level: 0
@@ -230,12 +223,14 @@ jobs:
           node scripts/release/verify-minisign.mjs "$(tail -n 1 scripts/release/minisign.pub)" release/manifest.json release/manifest.json.minisig
       - name: Prepare the installer scripts
         run: |
-          # Both architectures render the same install.sh as the one in their tarballs.
+          # Both architectures render the same install-rust.sh as the tarball's scripts/install-release.sh.
+          # Publish it as both install.sh (the documented curl URL) and install-rust.sh.
+          cp release/install-rust.sh release/install.sh
           cp scripts/release/uninstall.sh release/uninstall.sh
           cp scripts/release/install.ps1 release/install.ps1
           cp scripts/release/install-macos.sh release/install-macos.sh
-          if grep -n '@PATTERM_REPO@\|@MINISIGN_PUBLIC_KEY@' release/install.sh; then exit 1; fi
-          (cd release && sha256sum install.sh uninstall.sh install.ps1 install-macos.sh > scripts.sha256)
+          if grep -n '@PATTERM_REPO@\|@MINISIGN_PUBLIC_KEY@' release/install.sh release/install-rust.sh; then exit 1; fi
+          (cd release && sha256sum install.sh install-rust.sh uninstall.sh install.ps1 install-macos.sh > scripts.sha256)
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
@@ -246,4 +241,4 @@ jobs:
           shopt -s nullglob
           desktop=(release/*.zip release/*.zip.sha256)
           gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file scripts/release/notes.md --title "Patterm ${GITHUB_REF_NAME#v}" "${prerelease[@]}" \
-            release/*.tar.gz release/*.tar.gz.sha256 release/manifest.json release/manifest.json.minisig release/install.sh release/install.ps1 release/install-macos.sh release/uninstall.sh release/scripts.sha256 "${desktop[@]}"
+            release/*.tar.gz release/*.tar.gz.sha256 release/manifest.json release/manifest.json.minisig release/install.sh release/install-rust.sh release/install.ps1 release/install-macos.sh release/uninstall.sh release/scripts.sha256 "${desktop[@]}"
