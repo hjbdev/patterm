@@ -204,6 +204,9 @@ pub struct Bot {
     pub requests: bool,
     #[serde(default)]
     pub discord: BotDiscord,
+    /// Keep a direct shortcut to this bot on the desktop left rail.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 fn codex() -> HarnessId {
@@ -400,7 +403,7 @@ pub struct BotFocusUpdate {
 }
 
 /// A change to a bot that clients show live.
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export_to = "bots.ts")]
 pub enum BotEvent {

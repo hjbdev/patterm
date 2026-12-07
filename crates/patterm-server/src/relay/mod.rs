@@ -354,8 +354,62 @@ pub async fn event(
             Ok(())
         }
         "conversation.event" => conversations::event(app, host_id, generation, payload).await,
+        "bot.event" => forward_bot_event(app, host_id, generation, payload).await,
         _ => Ok(()),
     }
+}
+
+/// Forwards a local bot state, message, or presence event to connected peers.
+pub fn announce_bot_event(peers: &Peers, event: &patterm_protocol::bots::BotEvent) {
+    let connected = peers.connected_hosts();
+    if connected.is_empty() {
+        return;
+    }
+    let Ok(payload) = serde_json::to_value(event) else {
+        return;
+    };
+    for host_id in connected {
+        peers.emit(&host_id, "bot.event", Some(payload.clone()));
+    }
+}
+
+/// Qualifies a peer's `bot.event` for this host's browsers and broadcasts it
+/// locally without announcing it back across the link.
+async fn forward_bot_event(
+    app: &App,
+    host_id: &str,
+    generation: u64,
+    payload: Option<Value>,
+) -> AppResult<()> {
+    let peers = &app.peers;
+    if peers.generation(host_id) != Some(generation) {
+        return Ok(());
+    }
+    let Some(payload) = payload else {
+        return Ok(());
+    };
+    let names = names(app).await?;
+    let Some((peer_name, _, show)) = names
+        .peers
+        .iter()
+        .find(|(_, candidate, _)| candidate == host_id)
+    else {
+        return Ok(());
+    };
+    if !show {
+        return Ok(());
+    }
+    let view = view(&app.db, peer_name, host_id, &names.me).await?;
+    if peers.generation(host_id) != Some(generation) {
+        return Ok(());
+    }
+    let qualified = view.qualify(payload);
+    let Ok(event) = serde_json::from_value::<patterm_protocol::bots::BotEvent>(qualified) else {
+        return Ok(());
+    };
+    app.sockets
+        .broadcast(&patterm_protocol::socket::ServerEvent::AssistantEvent(event));
+    Ok(())
 }
 
 /// This host's last browser stopped watching these paired hosts' processes:

@@ -30,7 +30,7 @@ pub fn register(registry: &mut Registry) {
             "Prefer action { type: 'code', code } (Psychoscript) for checks that run on a schedule: return null when idle (0 LLM tokens), return a prompt string or { prompt, state, done } when the target should wake.",
             "Scripts can use a persistent `state` object across ticks. Only capabilities found by static scan (`shell`, `fetch`, `patterm.<tool>`, `<mcp>.<tool>`) are available at runtime; `shell`, `fetch`, or `ask`-policy tools prompt the owner once at creation time.",
             "Use trigger { type: 'at', at: '+5m' } (or an ISO timestamp) for one-shot reminders (replaces timer_set), { type: 'every', every: '5m' } for fixed intervals (10s–30d), or { type: 'cron', cron: '30 9 * * mon-fri' } for wall-clock cron schedules.",
-            "automation_update refuses changing a script automation's code in place; delete and recreate to modify script code.",
+            "automation_update refuses changing a script automation's code, args, or project scope in place; delete and recreate to modify them.",
         ])
         .unavailable(is_remote)
         .handle(create);
@@ -61,7 +61,7 @@ pub fn register(registry: &mut Registry) {
         .tool(
             "automation_update",
             "cli.automations",
-            "Pause, resume, rename, reschedule, or retarget an automation (script code is immutable).",
+            "Pause, resume, rename, reschedule, or retarget an automation (script code, args, and project scope are immutable).",
         )
         .idempotent()
         .unavailable(is_remote)
@@ -170,9 +170,20 @@ fn present<'de, D: serde::Deserializer<'de>>(
 
 async fn create(call: Call, args: CreateArgs) -> AppResult<Value> {
     let caller = &call.caller;
-    let project_id = caller
-        .project_for(&call.app.db, args.project_id.as_deref())
-        .await?;
+    // Non-assistant bots must name a user project in their purview rather than
+    // attaching automations to their hidden internal project or workspace scope.
+    let project_id = if caller.is_bot() {
+        let Some(pid) = args.project_id.as_deref() else {
+            return Err(AppError::refused(
+                "Bots must pass a project_id within their purview",
+            ));
+        };
+        caller.project_for(&call.app.db, Some(pid)).await?
+    } else {
+        caller
+            .project_for(&call.app.db, args.project_id.as_deref())
+            .await?
+    };
     let creator = if caller.is_assistant() {
         Creator::Bot {
             bot_id: ASSISTANT_BOT_ID.to_owned(),
@@ -347,13 +358,10 @@ async fn record_visible(
     }
     if caller.is_bot() {
         let bot_id = caller.bot_id.as_deref().unwrap_or(ASSISTANT_BOT_ID);
-        if record.created_by.id.as_deref() == Some(bot_id) {
-            return Ok(true);
+        if let Some(pid) = record.project_id.as_deref() {
+            return Ok(bot_purview(db, bot_id).await?.allows(pid));
         }
-        return match record.project_id.as_deref() {
-            Some(pid) => Ok(bot_purview(db, bot_id).await?.allows(pid)),
-            None => Ok(false),
-        };
+        return Ok(record.created_by.id.as_deref() == Some(bot_id));
     }
     Ok(record.project_id.as_deref() == Some(caller.project_id.as_str()))
 }

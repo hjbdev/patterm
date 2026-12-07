@@ -29,6 +29,7 @@ pub struct AuthorizedCode {
 
 /// Scans `code` and verifies every referenced capability against `Policies`,
 /// caller visibility, and (when required for agent callers) owner approval.
+#[allow(clippy::too_many_arguments)]
 pub async fn authorize_code(
     app: &App,
     tools: &Tools,
@@ -36,6 +37,8 @@ pub async fn authorize_code(
     name: &str,
     trigger_summary: &str,
     code: &str,
+    args: Option<&serde_json::Value>,
+    cwd: Option<&str>,
 ) -> AppResult<AuthorizedCode> {
     let externals = external_servers(app).await?;
     let known_ns: HashSet<String> = externals
@@ -44,8 +47,9 @@ pub async fn authorize_code(
         .collect();
     let ScanResult {
         capabilities,
-        script_hash,
+        script_hash: _,
     } = scan::scan_script(code, &known_ns)?;
+    let script_hash = scan::script_inputs_hash(code, args);
 
     let policies = Policies::load(&app.db).await?;
     let mut needs_approval = false;
@@ -81,7 +85,16 @@ pub async fn authorize_code(
             )
         })?;
         app.approvals
-            .ask_automation(app, process_id, name, trigger_summary, &capabilities, code)
+            .ask_automation(
+                app,
+                process_id,
+                name,
+                trigger_summary,
+                &capabilities,
+                code,
+                args,
+                cwd,
+            )
             .await
             .map_err(AppError::refused)?;
     }

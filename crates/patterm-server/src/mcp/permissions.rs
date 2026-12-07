@@ -272,7 +272,9 @@ impl Approvals {
     }
 
     /// Asks the user to approve creating a Psychoscript automation that uses
-    /// `shell`, `fetch`, or an `ask`-policy MCP/Patterm tool.
+    /// `shell`, `fetch`, or an `ask`-policy MCP/Patterm tool, binding the
+    /// approval view to the script source, input `args`, and working directory.
+    #[allow(clippy::too_many_arguments)]
     pub async fn ask_automation(
         &self,
         app: &App,
@@ -281,9 +283,18 @@ impl Approvals {
         trigger_summary: &str,
         capabilities: &[String],
         script: &str,
+        args: Option<&Value>,
+        cwd: Option<&str>,
     ) -> Result<(), String> {
         let id = format!("{APPROVAL_ID_PREFIX}{}", uuid::Uuid::new_v4());
         let (decide, decision) = oneshot::channel();
+        let command = match args.filter(|value| !value.is_null()) {
+            Some(args) => {
+                let pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+                format!("// args:\n{pretty}\n\n{script}")
+            }
+            None => script.to_owned(),
+        };
         let permission = Permission {
             id: id.clone(),
             action: format!("Approve automation: {name}"),
@@ -295,8 +306,8 @@ impl Approvals {
             once_label: Some("Approve automation".to_owned()),
             reject_label: Some("Deny".to_owned()),
             detail: Some(trigger_summary.to_owned()),
-            command: Some(script.to_owned()),
-            cwd: None,
+            command: Some(command),
+            cwd: cwd.map(str::to_owned),
             patch: None,
             plan: None,
             feedback: Some(true),

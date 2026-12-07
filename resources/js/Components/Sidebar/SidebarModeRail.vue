@@ -30,7 +30,50 @@
       </Tooltip>
     </div>
 
-    <span class="flex-1" />
+    <template v-if="pinnedBots.length">
+      <div class="my-2 h-px w-6 shrink-0 bg-white/[0.08]" aria-hidden="true" />
+      <div aria-label="Pinned bots" class="flex min-h-0 w-full flex-1 flex-col items-center gap-1.5 overflow-y-auto overflow-x-hidden py-0.5 [scrollbar-width:none]">
+        <ContextMenu v-for="row in pinnedBots" :key="row.bot.id">
+          <ContextMenuTrigger as-child :disabled="Boolean(row.bot.host)">
+            <div class="flex shrink-0 items-center justify-center">
+              <Tooltip>
+                <TooltipTrigger as-child>
+                  <button
+                    type="button"
+                    :data-pinned-bot-id="row.bot.id"
+                    class="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                    :class="activeBotId === row.bot.id ? 'bg-white/[0.12] text-foreground ring-1 ring-inset ring-white/[0.16]' : 'text-muted-foreground hover:bg-white/[0.06] hover:text-foreground'"
+                    :aria-label="row.bot.name"
+                    :aria-current="activeBotId === row.bot.id ? 'page' : undefined"
+                    @click="openBot(row.bot.id)"
+                  >
+                    <span v-if="activeBotId === row.bot.id" class="absolute -left-2 top-1/2 h-4 w-1 -translate-y-1/2 rounded-r-full bg-primary" aria-hidden="true" />
+                    <BotAvatar :avatar="row.bot.avatar" :size="24" :activity="row.activity" />
+                    <UnreadDot v-if="botUnread(row)" class="absolute right-1 top-1" :urgency="botUnread(row)" />
+                    <span v-if="row.waitingHelper" class="absolute bottom-1 right-1 h-2 w-2 rounded-full bg-amber-400" aria-hidden="true" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="right" class="bg-popover text-popover-foreground">
+                  <p class="font-medium">{{ row.bot.name }}<span v-if="row.bot.host" class="ml-1.5 font-normal text-muted-foreground">{{ row.bot.host }}</span></p>
+                  <p class="text-xs text-muted-foreground">{{ botLine(row) }}</p>
+                </TooltipContent>
+              </Tooltip>
+            </div>
+          </ContextMenuTrigger>
+          <ContextMenuContent class="w-44">
+            <ContextMenuItem @select="unpinBot(row.bot.id)">
+              <PinOff class="h-4 w-4" />
+              <span>Unpin from rail</span>
+            </ContextMenuItem>
+            <ContextMenuItem @select="openBotSettings(row.bot.id)">
+              <Settings2 class="h-4 w-4" />
+              <span>Bot settings</span>
+            </ContextMenuItem>
+          </ContextMenuContent>
+        </ContextMenu>
+      </div>
+    </template>
+    <span v-else class="flex-1" />
 
     <!-- Bottom utility actions -->
     <div class="flex shrink-0 flex-col items-center gap-1 border-t border-white/[0.06] pt-2">
@@ -99,19 +142,24 @@
 
 <script setup lang="ts">
 import { computed, watch, type Component } from 'vue';
-import { useRoute } from 'vue-router';
-import { AlertTriangle, Bot, CalendarClock, Folders, Gauge, ListChecks, MessagesSquare, Search, Settings } from 'lucide-vue-next';
+import { useRoute, useRouter } from 'vue-router';
+import { AlertTriangle, Bot, CalendarClock, Folders, Gauge, ListChecks, MessagesSquare, PinOff, Search, Settings, Settings2 } from 'lucide-vue-next';
+import { toast } from 'vue-sonner';
 import { useBots } from '../../Composables/useBots';
-import { unreadUrgency } from '../../Composables/useNotifications';
+import { unreadUrgency, type NotificationUrgency } from '../../Composables/useNotifications';
 import { useOnboarding } from '../../Composables/useOnboarding';
 import { activeAgentSessions, buildAgentTabFamilies, type AgentTabFamily } from '../../lib/agentTabs';
 import { allAgents as allAgentsState, allAgentsHiding, buildAllAgentsView, listedProjects } from '../../lib/allAgents';
+import { botHomeProjectId, botLine, type BotRow } from '../../lib/bots';
 import { activeProcesses, ownedProcessesForSessions } from '../../lib/processTabs';
 import { familyAttention } from '../../lib/sidebarTree';
 import { isSnoozed } from '../../lib/snooze';
 import { useUpdates } from '../../lib/updates';
 import type { ProjectWorkbench } from '../../types';
+import BotAvatar from '../BotAvatar.vue';
 import NotificationTray from '../NotificationTray.vue';
+import UnreadDot from '../UnreadDot.vue';
+import { ContextMenu, ContextMenuContent, ContextMenuItem, ContextMenuTrigger } from '../ui/context-menu';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
 import { showSidebar, useSidebarFit } from './sidebarLayout';
 import { setSidebarMode, sidebarMode, type SidebarMode } from './sidebarMode';
@@ -131,14 +179,15 @@ const emit = defineEmits<{
 
 const UTILITY = 'flex h-9 w-9 items-center justify-center rounded-xl text-muted-foreground transition-colors hover:bg-white/[0.06] hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
 
-const { rows: botRows } = useBots();
+const route = useRoute();
+const router = useRouter();
+const { rows: botRows, hidden: botListHidden, setBotPinned } = useBots();
 const { narrow } = useSidebarFit();
 const onboarding = useOnboarding();
 
 // What Threads lists, counted as its "Needs you" counts it: families in
 // shown, awake projects with anyone at a prompt, stopped, asking to close, or
 // with an urgent unread on them or a process they own.
-const { hidden: botListHidden } = useBots();
 const threads = computed(() => {
   const view = buildAllAgentsView(props.projects, allAgentsHiding(allAgentsState, props.projects).hidden);
   const sessions = activeAgentSessions(view.sessions.filter((session) => !botListHidden.value.sessions.has(session.id)));
@@ -152,8 +201,32 @@ const attentionView = {
 };
 const waiting = computed(() => threads.value.families.filter((family) => familyAttention(attentionView, family)).length);
 const open = computed(() => threads.value.families.length);
-const botsWaiting = computed(() => botRows.value.filter((row) => row.session?.asking || row.waitingHelper).length);
-const botsUnread = computed(() => botRows.value.some((row) => unreadUrgency(row.session?.processId)));
+const activeBotId = computed(() => route.name === 'bot' ? String(route.params.botId) : null);
+const pinnedBots = computed(() => botRows.value.filter((row) => row.bot.pinned));
+const unpinnedBots = computed(() => botRows.value.filter((row) => !row.bot.pinned));
+function botUnread(row: BotRow): NotificationUrgency | null {
+  return activeBotId.value === row.bot.id ? null : unreadUrgency(row.session?.processId);
+}
+const botsWaiting = computed(() => unpinnedBots.value.filter((row) => row.session?.asking || row.waitingHelper).length);
+const botsUnread = computed(() => unpinnedBots.value.some((row) => Boolean(botUnread(row))));
+
+function openBot(botId: string): void {
+  const currentProjectId = typeof route.params.projectId === 'string' ? route.params.projectId : null;
+  const projectIds = listedProjects(props.projects).map((project) => project.project.id);
+  const bot = botRows.value.find((row) => row.bot.id === botId)?.bot;
+  const projectId = (currentProjectId && projectIds.includes(currentProjectId) ? currentProjectId : null) || botHomeProjectId(bot, projectIds);
+  void router.push(projectId ? { name: 'bot', params: { projectId, botId } } : { name: 'botLink', params: { botId } });
+}
+
+function unpinBot(botId: string): void {
+  void setBotPinned(botId, false).catch((caught) => {
+    toast.error(caught instanceof Error ? caught.message : String(caught));
+  });
+}
+
+function openBotSettings(botId: string): void {
+  void router.push({ name: 'settings', query: { tab: 'bots', bot: botId } });
+}
 
 interface ModeItem { mode: SidebarMode; label: string; icon: Component; hint?: string; badge?: { count: number; tone: 'amber' | 'primary' }; dot?: 'amber' | 'primary' }
 const modes = computed<ModeItem[]>(() => [
@@ -186,7 +259,6 @@ function choose(mode: SidebarMode): void {
 // History lists one project's conversations, so going there from anywhere,
 // such as the command palette or a search result, opens it in Projects.
 // Choosing Threads while there still shows the threads.
-const route = useRoute();
 watch(() => route.name, (name) => {
   if (name === 'history' && sidebarMode.mode === 'threads') setSidebarMode('projects');
 }, { immediate: true });

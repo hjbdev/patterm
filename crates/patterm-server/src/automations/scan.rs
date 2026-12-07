@@ -4,7 +4,7 @@
 //! capabilities it touches (`shell`, `fetch`, `patterm.<tool>`, `<mcp>.<tool>`),
 //! rejects dynamic/aliased capability evasion, and computes the script SHA-256.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -41,6 +41,55 @@ const RESERVED_PREFIX: &str = "__patterm_auto_";
 /// Computes lowercase SHA-256 hex digest of a script source string.
 pub fn script_hash(code: &str) -> String {
     hex::encode(Sha256::digest(code.as_bytes()))
+}
+
+/// Computes lowercase SHA-256 hex digest binding a script source string and its
+/// static input `args` together so modifying either changes the hash.
+pub fn script_inputs_hash(code: &str, args: Option<&serde_json::Value>) -> String {
+    match args.filter(|value| !value.is_null()) {
+        Some(args) => {
+            let mut hasher = Sha256::new();
+            hasher.update(code.as_bytes());
+            hasher.update(b"\n--args--\n");
+            hasher.update(canonical_json(args).as_bytes());
+            hex::encode(hasher.finalize())
+        }
+        None => script_hash(code),
+    }
+}
+
+fn canonical_json(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::Object(map) => {
+            let sorted: BTreeMap<&str, String> = map
+                .iter()
+                .map(|(k, v)| (k.as_str(), canonical_json(v)))
+                .collect();
+            let mut out = String::from("{");
+            for (idx, (k, v)) in sorted.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_default());
+                out.push(':');
+                out.push_str(v);
+            }
+            out.push('}');
+            out
+        }
+        serde_json::Value::Array(items) => {
+            let mut out = String::from("[");
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonical_json(item));
+            }
+            out.push(']');
+            out
+        }
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
 }
 
 /// Parses and statically scans `code` against `known_external_namespaces`.

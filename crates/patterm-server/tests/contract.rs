@@ -7968,6 +7968,7 @@ async fn bots_round_trip() {
     let overview: serde_json::Value = get("/api/settings/bots").await.json();
     assert_eq!(overview["bots"][0]["id"], json!("assistant"));
     assert_eq!(overview["bots"][0]["purview"], json!({ "kind": "all" }));
+    assert_eq!(overview["bots"][0]["pinned"], json!(false));
     assert_eq!(overview["voices"].as_array().map(Vec::len), Some(9));
     assert_eq!(overview["remote"], json!([]));
     assert_eq!(overview["states"][0]["bot_id"], json!("assistant"));
@@ -7991,10 +7992,10 @@ async fn bots_round_trip() {
 
     put(json!({ "bots": "everyone" })).await.assert_status(422);
 
-    // Leaving the assistant out keeps it.
+    // Leaving the assistant out keeps it; pinned persists on each bot.
     let saved: serde_json::Value = put(json!({
         "bots": [{
-            "id": "helper", "name": "Helper", "enabled": false, "harness": "codex",
+            "id": "helper", "name": "Helper", "enabled": false, "pinned": true, "harness": "codex",
             "avatar": { "kind": "emoji", "emoji": "🦊", "look": {
                 "color": "graphite", "shape": "circle", "finish": "soft", "marking": "none", "eyes": "sparkle",
                 "mouth": "smile", "cheeks": false, "hat": "none", "accent": "violet", "idle": "blink",
@@ -8012,6 +8013,8 @@ async fn bots_round_trip() {
         .filter_map(|bot| bot["id"].as_str())
         .collect();
     assert_eq!(ids, ["assistant", "helper"]);
+    assert_eq!(saved["bots"][0]["pinned"], json!(false));
+    assert_eq!(saved["bots"][1]["pinned"], json!(true));
     assert_eq!(saved["userName"], json!("Sam"));
 
     // A save sends only what it changes: the name alone keeps the bots,
@@ -10763,4 +10766,471 @@ async fn automations_round_trip_psychoscript_and_creation_approvals() {
     assert_eq!(shell_run["output"], json!("hi-shell"));
 
     mcp.stop();
+}
+
+/// Review regression checks:
+/// - Fix 1: `ask_automation` includes `args` + `cwd`, and `automation_update` refuses mutating `args` or `project_id` on script automations.
+/// - Fix 2: Bot-created automations lose visibility and fail on execution when their project is removed from the bot's purview.
+/// - Fix 3: Pausing an automation while a run is mid-flight keeps it `paused` with `next_run_at = null` after completion.
+/// - Fix 5: `{{since}}` on a prompt automation resolves from the last successful report rather than a subsequent failed run.
+#[tokio::test]
+async fn automations_review_regressions() {
+    use patterm_protocol::harness_host::PermissionReply;
+    let server = server(None).await;
+    let app = &server.app;
+    let fixture = tempfile::Builder::new()
+        .prefix("patterm-auto-reg-")
+        .rand_bytes(6)
+        .tempdir()
+        .expect("fixture root");
+    let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
+    std::fs::create_dir_all(fixture.path().join("alpha")).expect("alpha dir");
+    std::fs::create_dir_all(fixture.path().join("assistant")).expect("assistant dir");
+    let socket = server._data.path().join("mcp.sock");
+
+    let avatar = r#"{"kind":"face","look":{"color":"graphite","shape":"circle","finish":"soft","marking":"none","eyes":"sparkle","mouth":"smile","cheeks":false,"hat":"none","accent":"violet","idle":"blink"}}"#;
+    let asst_avatar = r#"{"kind":"mark","look":{"color":"graphite","shape":"circle","finish":"soft","marking":"none","eyes":"sparkle","mouth":"smile","cheeks":false,"hat":"none","accent":"violet","idle":"blink"}}"#;
+    let setup_sql = format!(
+        "{}
+         insert or ignore into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_assistant', 'Assistant', '{root}/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant'),
+           ('project_bot_scoped', 'Bot Scoped', '{root}/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'bot');
+         insert into settings (key, value, updated_at) values (
+           'bots.v1',
+           '{{\"bots\":[{{\"id\":\"assistant\",\"name\":\"Assistant\",\"avatar\":{asst_avatar},\"purview\":{{\"kind\":\"all\"}},\"enabled\":true,\"focus\":true}},{{\"id\":\"scoped\",\"name\":\"Scoped\",\"harness\":\"claude\",\"avatar\":{avatar},\"purview\":{{\"kind\":\"projects\",\"projectIds\":[\"project_alpha\"]}},\"enabled\":true,\"focus\":true}}]}}',
+           '2026-12-01T00:00:00.000Z'
+         ) on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at;
+         insert or ignore into processes (id, project_id, kind, name, status, cwd, created_at, updated_at) values
+           ('process_bot_scoped', 'project_bot_scoped', 'agent', 'Scoped', 'running', '{root}/assistant', '2026-12-01T01:00:05.000Z', '2026-12-01T01:00:05.000Z');
+         insert or ignore into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, cwd, mcp_identity, display_name) values
+           ('session_bot_scoped', 'project_bot_scoped', 'process_bot_scoped', 'claude', 'bot', 'scoped', '2026-12-01T01:00:05.000Z', '{root}/assistant', 'identity-scoped', 'Scoped');
+         insert into todos (id, project_id, title, notes, status, created_by_actor, revision, created_at, updated_at) values
+           ('todo_alpha_1', 'project_alpha', 'Alpha item', '', 'open', 'user', 1, '2026-12-01T02:00:00.000Z', '2026-12-01T02:00:00.000Z');",
+        mcp_fixture(&root)
+    );
+    run_sql(&app.db, &setup_sql).await.expect("fixture");
+
+    let get = |path: &str| app.get(path).header("host", HOST);
+    let send = |method: &str, path: String, body: serde_json::Value| {
+        let request = match method {
+            "POST" => app.post(path),
+            "PUT" => app.put(path),
+            _ => app.delete(path),
+        };
+        request
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .json(body)
+    };
+    send(
+        "PUT",
+        "/api/bots/assistant/focus".into(),
+        json!({ "enabled": true }),
+    )
+    .await
+    .assert_ok();
+    send(
+        "PUT",
+        "/api/bots/scoped/focus".into(),
+        json!({ "enabled": true }),
+    )
+    .await
+    .assert_ok();
+
+    let mcp = patterm_server::mcp::McpSocket::start(&socket, app.0.clone()).expect("MCP socket");
+
+    // Fix 1: creation approval shows `args` & `cwd`, and `automation_update` rejects changing `args` or `project_id`.
+    let socket_clone = socket.clone();
+    let create_handle = tokio::spawn(async move {
+        mcp_request(
+            &socket_clone,
+            &json!({
+                "tool": "automation_create",
+                "identity": "identity-orch",
+                "args": {
+                    "name": "Args bound shell",
+                    "project_id": "project_alpha",
+                    "trigger": { "type": "every", "every": "5m" },
+                    "action": {
+                        "type": "code",
+                        "code": "const out = await shell('echo ' + args.msg); return out.stdout.trim();",
+                        "args": { "msg": "hi-arg" }
+                    },
+                    "target": { "type": "wake_bot", "bot_id": "assistant" }
+                }
+            }),
+        )
+        .await
+    });
+
+    let mut req = None;
+    for _ in 0..50 {
+        if let Some(first) = app.approvals.pending_for("process_10").into_iter().next() {
+            req = Some(first);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let req = req.expect("pending ask_automation approval");
+    assert!(
+        req.command
+            .as_deref()
+            .is_some_and(|c| c.contains("hi-arg") && c.contains("args.msg")),
+        "approval card must include bound args and script: {:?}",
+        req.command
+    );
+    assert_eq!(
+        req.cwd.as_deref(),
+        Some(fixture.path().join("alpha").to_str().unwrap()),
+        "approval card must surface working directory"
+    );
+    assert!(
+        app.approvals
+            .reply(app, "process_10", &req.id, &PermissionReply::Once)
+            .await
+            .expect("approve once")
+    );
+    let created_args = create_handle.await.expect("join create");
+    assert!(created_args.get("error").is_none(), "expected created_args ok, got {created_args}");
+    let args_auto_id = created_args["result"]["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    let mutate_args = mcp_request(
+        &socket,
+        &json!({
+            "tool": "automation_update",
+            "identity": "identity-orch",
+            "args": {
+                "automation_id": args_auto_id,
+                "action": {
+                    "type": "code",
+                    "code": "const out = await shell('echo ' + args.msg); return out.stdout.trim();",
+                    "args": { "msg": "tampered" }
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(
+        mutate_args["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("args are immutable")),
+        "expected immutable args error, got {mutate_args}"
+    );
+
+    let mutate_project_mcp = mcp_request(
+        &socket,
+        &json!({
+            "tool": "automation_update",
+            "identity": "identity-orch",
+            "args": {
+                "automation_id": args_auto_id,
+                "project_id": "project_beta"
+            }
+        }),
+    )
+    .await;
+    assert!(
+        mutate_project_mcp["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("outside the current caller scope")),
+        "expected caller scope error, got {mutate_project_mcp}"
+    );
+
+    let mutate_project_http: serde_json::Value = send(
+        "PUT",
+        format!("/api/automations/{args_auto_id}"),
+        json!({ "project_id": "project_beta" }),
+    )
+    .await
+    .assert_status(422)
+    .json();
+    assert!(
+        mutate_project_http["message"]
+            .as_str()
+            .is_some_and(|e| e.contains("project scope is immutable")),
+        "expected immutable project scope error, got {mutate_project_http}"
+    );
+
+    // Fix 2: Bot-created automations require explicit project_id and obey live purview.
+    let bot_no_project = mcp_request(
+        &socket,
+        &json!({
+            "tool": "automation_create",
+            "identity": "identity-scoped",
+            "args": {
+                "name": "Scoped omitted project",
+                "trigger": { "type": "every", "every": "5m" },
+                "action": { "type": "code", "code": "return null;" }
+            }
+        }),
+    )
+    .await;
+    assert!(
+        bot_no_project["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("must pass a project_id")),
+        "expected project_id requirement for non-assistant bot, got {bot_no_project}"
+    );
+
+    let bot_proj = mcp_request(
+        &socket,
+        &json!({
+            "tool": "automation_create",
+            "identity": "identity-scoped",
+            "args": {
+                "name": "Scoped project reader",
+                "project_id": "project_alpha",
+                "trigger": { "type": "every", "every": "5m" },
+                "action": {
+                    "type": "code",
+                    "code": "const t = await patterm.todo_list({ project_id: 'project_alpha' }); return 'Count:' + t.items.length;"
+                }
+            }
+        }),
+    )
+    .await;
+    assert!(bot_proj.get("error").is_none(), "{bot_proj}");
+    let bot_proj_id = bot_proj["result"]["id"].as_str().expect("id").to_owned();
+
+    // Run succeeds while project_alpha is in scoped bot's purview.
+    send("POST", format!("/api/automations/{bot_proj_id}/run"), json!({}))
+        .await
+        .assert_ok()
+        .assert_json_path("output", "Count:1");
+
+    // Revoke project_alpha from scoped bot's purview.
+    let cur_bots: serde_json::Value = get("/api/settings/bots").await.assert_ok().json();
+    let updated_bots: Vec<serde_json::Value> = cur_bots["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            let mut b = b.clone();
+            if b["id"] == "scoped" {
+                b["purview"] = json!({ "kind": "none" });
+            }
+            b
+        })
+        .collect();
+    send(
+        "PUT",
+        "/api/settings/bots".into(),
+        json!({
+            "bots": updated_bots,
+            "userName": cur_bots["userName"],
+            "revision": cur_bots["revision"]
+        }),
+    )
+    .await
+    .assert_ok();
+
+    let revoked_get = mcp_request(
+        &socket,
+        &json!({
+            "tool": "automation_get",
+            "identity": "identity-scoped",
+            "args": { "automation_id": bot_proj_id }
+        }),
+    )
+    .await;
+    assert!(
+        revoked_get["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("outside the current caller scope")),
+        "expected scope refusal after purview revocation, got {revoked_get}"
+    );
+
+    let revoked_proj_run: serde_json::Value = send(
+        "POST",
+        format!("/api/automations/{bot_proj_id}/run"),
+        json!({}),
+    )
+    .await
+    .assert_ok()
+    .json();
+    assert_eq!(revoked_proj_run["outcome"], json!("failed"));
+    assert!(
+        revoked_proj_run["output"]
+            .as_str()
+            .is_some_and(|o| o.contains("no longer has access")),
+        "{revoked_proj_run}"
+    );
+
+    // Fix 3: Pausing an automation while a run is mid-flight preserves Paused + next_run_at=null.
+    let slow: serde_json::Value = send(
+        "POST",
+        "/api/automations".into(),
+        json!({
+            "name": "Slow run pause test",
+            "trigger": { "type": "every", "every": "5m" },
+            "action": { "type": "code", "code": "const out = await shell('sleep 0.35 && echo done-slow'); return out.stdout.trim();" },
+            "target": { "type": "wake_bot", "bot_id": "assistant" }
+        }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    let slow_id = slow["id"].as_str().expect("slow id").to_owned();
+    let run_app = app.clone();
+    let run_id_clone = slow_id.clone();
+    let run_fut = tokio::spawn(async move { run_app.automations.run_now(&run_app, &run_id_clone).await });
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    send(
+        "PUT",
+        format!("/api/automations/{slow_id}"),
+        json!({ "status": "paused" }),
+    )
+    .await
+    .assert_ok()
+    .assert_json_path("status", "paused");
+
+    let finished_slow = run_fut.await.expect("join slow").expect("run_now ok");
+    assert_eq!(finished_slow.outcome, Some(patterm_protocol::automations::AutomationOutcome::Fired));
+    let after_slow: serde_json::Value = get(&format!("/api/automations/{slow_id}")).await.assert_ok().json();
+    assert_eq!(after_slow["status"], json!("paused"));
+    assert!(after_slow["next_run_at"].is_null(), "concurrent pause must stay paused with null next_run_at: {after_slow}");
+
+    // Fix 5: WakeBot prompt {{since}} skips failed runs and resolves to last successful report.
+    run_sql(
+        &app.db,
+        "insert into automations (
+            id, project_id, name, status, trigger_json, timezone, action_type, action_json,
+            target_json, approved_capabilities, run_count, consecutive_failures, next_run_at,
+            last_run_at, created_by_type, created_at, updated_at
+         ) values (
+            'auto_since_cursor', null, 'Since cursor', 'paused',
+            '{\"type\":\"cron\",\"cron\":\"0 9 * * *\"}', 'UTC', 'prompt',
+            '{\"type\":\"prompt\",\"prompt\":\"SINCE={{since}} PREV={{last_run_at}}\"}',
+            '{\"type\":\"wake_bot\",\"bot_id\":\"assistant\"}', '[]', 2, 1, null,
+            '2026-12-04T09:00:01.000Z', 'user', '2026-12-01T00:00:00.000Z', '2026-12-04T09:00:01.000Z'
+         );
+         insert into automation_runs (
+            id, automation_id, scheduled_for, started_at, reported_at, finished_at, status, outcome, output, state_changed, created_at
+         ) values
+           ('run_good', 'auto_since_cursor', '2026-12-03T09:00:00.000Z', '2026-12-03T09:00:01.000Z', '2026-12-03T09:05:00.000Z', '2026-12-03T09:05:00.000Z', 'reported', 'fired', 'ok', 0, '2026-12-03T09:00:00.000Z'),
+           ('run_bad', 'auto_since_cursor', '2026-12-04T09:00:00.000Z', '2026-12-04T09:00:01.000Z', null, '2026-12-04T09:00:05.000Z', 'failed', 'failed', 'boom', 0, '2026-12-04T09:00:00.000Z');",
+    )
+    .await
+    .expect("seed since cursor");
+    let since_run: serde_json::Value = send(
+        "POST",
+        "/api/automations/auto_since_cursor/run".into(),
+        json!({}),
+    )
+    .await
+    .assert_ok()
+    .json();
+    let rendered = since_run["output"].as_str().expect("rendered output");
+    assert!(rendered.contains("SINCE=2026-12-03 09:05"), "expected since=last successful run, got {rendered}");
+    assert!(rendered.contains("PREV=2026-12-04 09:00"), "expected prev=last attempt, got {rendered}");
+
+    mcp.stop();
+}
+
+/// Fix 4: Live bot messages, presence, and state updates on a paired host relay
+/// across the peer link to browsers viewing that paired bot locally.
+#[tokio::test]
+async fn paired_bot_chat_live_events_relay_across_hosts() {
+    async fn boot_tcp_server() -> (Server, u16, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let origin = format!("http://127.0.0.1:{port}");
+        let srv = server_with(port, None, None).await;
+        let routes = srv.app.clone().into_router();
+        patterm_server::relay::start(&srv.app.peers, srv.app.sockets.clone(), routes.clone());
+        srv.app.peers.start(&srv.app).await.expect("peers start");
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                routes.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+        });
+        (srv, port, origin)
+    }
+
+    let (host_a, port_a, origin_a) = boot_tcp_server().await;
+    let (host_b, port_b, _) = boot_tcp_server().await;
+
+    patterm_server::pairing::actions::rename(&host_b.app, "workstation")
+        .await
+        .expect("rename host B");
+    let host_b_id = patterm_server::pairing::hosts::identity(&host_b.app.db)
+        .await
+        .expect("host B identity")
+        .host_id;
+    let code = patterm_server::pairing::actions::create_pairing_code(&host_b.app)
+        .await
+        .expect("pairing code")
+        .code;
+    patterm_server::pairing::actions::pair(
+        &host_a.app,
+        patterm_protocol::hosts::PairHost {
+            url: format!("http://127.0.0.1:{port_b}"),
+            code,
+        },
+    )
+    .await
+    .expect("pair A -> B");
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !host_a.app.peers.connected(&host_b_id) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("peer link connected");
+
+    let mut client = Client::connect(port_a, Some(&origin_a))
+        .await
+        .expect("ws client on A");
+
+    host_b.app.bots.mark_user_turn(
+        &host_b.app,
+        "assistant",
+        "process_b1",
+    );
+    patterm_server::bots::messages::append(
+        &host_b.app,
+        patterm_server::bots::messages::NewMessage {
+            bot_id: "assistant",
+            role: patterm_protocol::bots::BotMessageRole::Bot,
+            channel: patterm_protocol::bots::BotMessageChannel::Patterm,
+            text: "Paired reply arrived live!",
+            metadata: serde_json::Map::new(),
+            session_id: Some("session_b1"),
+            turn_started_at: None,
+        },
+    )
+    .await
+    .expect("append bot message on B");
+
+    let mut saw_presence = false;
+    let mut saw_message = false;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while (!saw_presence || !saw_message) && tokio::time::Instant::now() < deadline {
+        if let Some(Message::Text(text)) = client.message().await {
+            let val: serde_json::Value = serde_json::from_str(&text).expect("event json");
+            if val["event"] == "assistant-event" {
+                let payload = &val["payload"];
+                if payload["type"] == "presence" && payload["presence"]["botId"] == "workstation:assistant" {
+                    saw_presence = true;
+                }
+                if payload["type"] == "message"
+                    && payload["message"]["botId"] == "workstation:assistant"
+                    && payload["message"]["sessionId"] == "workstation:session_b1"
+                    && payload["message"]["text"] == "Paired reply arrived live!"
+                {
+                    saw_message = true;
+                }
+            }
+        }
+    }
+    assert!(saw_presence, "expected qualified BotEvent::Presence over relay");
+    assert!(saw_message, "expected qualified BotEvent::Message over relay");
 }

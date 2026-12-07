@@ -35,7 +35,11 @@ focus: boolean,
 /**
  * The bot may answer agents' requests waiting for the user.
  */
-requests: boolean, discord: BotDiscord, };
+requests: boolean, discord: BotDiscord,
+/**
+ * Keep a direct shortcut to this bot on the desktop left rail.
+ */
+pinned: boolean, };
 
 export type BotAvatar = { kind: BotAvatarKind, look: ProfileLook,
 /**

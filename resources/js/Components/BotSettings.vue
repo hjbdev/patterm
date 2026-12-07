@@ -29,6 +29,7 @@
         <template #title>
           <BotAvatar :avatar="bot.avatar" :size="20" />
           <span class="truncate">{{ bot.name }}</span>
+          <Pin v-if="bot.pinned" class="h-3 w-3 shrink-0 text-muted-foreground" aria-label="Pinned to rail" />
         </template>
         <template #meta>{{ harnessLabel(bot.harness) }} · {{ settingsSummary(catalog, bot.harness, bot) }} · {{ purviewLabel(bot.purview) }} · {{ statusLabel(bot.id) }}</template>
         <template #actions>
@@ -79,6 +80,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { Pin } from 'lucide-vue-next';
 import { useBots } from '../Composables/useBots';
 import { useWorkbench } from '../Composables/useWorkbench';
 import { harnessApi, projectsApi, typedApi } from '../api/client';
@@ -313,7 +315,7 @@ async function createBot(): Promise<void> {
     id: `bot_${randomId()}`, name, harness: fields.harness, ...profile,
     avatar: { kind: 'face', look: randomLook(Math.floor(Math.random() * 2 ** 32)), emoji: null, picture: null },
     purview: { kind: 'none' }, instructions: '', enabled: true, memory: true, memoryBudgetTokens: 4000,
-    voice: { enabled: false, voice: null, profile: 'codex', acknowledgements: 'default' }, digests: false, focus: false, requests: false
+    voice: { enabled: false, voice: null, profile: 'codex', acknowledgements: 'default' }, digests: false, focus: false, requests: false, pinned: false
   };
   creating.value = true;
   try {

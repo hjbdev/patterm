@@ -289,6 +289,9 @@ impl Automations {
         validate_target(app, &target, input.project_id.as_deref()).await?;
 
         let trigger_summary = format_trigger(&trigger, &timezone);
+        let workdir =
+            resolve_workdir(&app.db, input.project_id.as_deref(), &app.automations.data_dir).await;
+        let workdir_str = workdir.to_string_lossy();
         let (action, script_hash, approved_capabilities) = match &input.action {
             AutomationAction::Code { code, args } => {
                 let auth = authorize_code(
@@ -298,6 +301,8 @@ impl Automations {
                     name,
                     &trigger_summary,
                     code,
+                    args.as_ref(),
+                    Some(workdir_str.as_ref()),
                 )
                 .await?;
                 (
@@ -427,13 +432,28 @@ impl Automations {
             None => existing.project_id.clone(),
         };
 
+        if matches!(cur_action, AutomationAction::Code { .. }) && project_id != existing.project_id
+        {
+            return Err(AppError::refused(
+                "Automation project scope is immutable for script automations; delete and recreate the automation to change project_id",
+            ));
+        }
+
         let next_action = match patch.action {
             Some(AutomationAction::Code { code, args }) => {
                 match cur_action {
-                    AutomationAction::Code { code: existing_code, .. } => {
+                    AutomationAction::Code {
+                        code: existing_code,
+                        args: existing_args,
+                    } => {
                         if code != existing_code {
                             return Err(AppError::refused(
                                 "Automation scripts are immutable; delete and recreate the automation to change code",
+                            ));
+                        }
+                        if args_norm(args.as_ref()) != args_norm(existing_args.as_ref()) {
+                            return Err(AppError::refused(
+                                "Automation script args are immutable; delete and recreate the automation to change args",
                             ));
                         }
                         AutomationAction::Code { code, args }
@@ -839,7 +859,6 @@ async fn execute_row(
     let started_at = now_iso();
     let run_id = format!("run_{}", uuid::Uuid::new_v4());
 
-    let trigger: AutomationTrigger = serde_json::from_str(&row.trigger_json)?;
     let action: AutomationAction = serde_json::from_str(&row.action_json)?;
     let target: AutomationTarget = serde_json::from_str(&row.target_json)?;
     let caps: Vec<String> = serde_json::from_str(&row.approved_capabilities)?;
@@ -854,42 +873,56 @@ async fn execute_row(
         DirectPrompt(String),
     }
 
-    let step = match action {
-        AutomationAction::Code { ref code, ref args } => {
-            let workdir = resolve_workdir(&app.db, row.project_id.as_deref(), &app.automations.data_dir).await;
-            let caller = build_script_caller(&app.db, &row).await;
-            let outcome = code::run_script(
-                app,
-                ExecutionInput {
-                    automation_id: &row.id,
-                    name: &row.name,
-                    code,
-                    args: args.as_ref(),
-                    state: state_val.as_ref(),
-                    approved_capabilities: &caps,
-                    run_count: row.run_count,
-                    last_run_at: row.last_run_at.as_deref(),
-                    workdir: &workdir,
-                    caller,
-                    timeout: None,
-                },
-            )
-            .await?;
-            Step::Script(outcome)
-        }
-        AutomationAction::Prompt { ref prompt } => {
-            let now_ms = Timestamp::now().as_millisecond();
-            let last_ms = row.last_run_at.as_deref().and_then(parse_iso);
-            let rendered = render_prompt(
-                prompt,
-                PromptValues {
-                    scheduled_for: now_ms,
-                    timezone: &row.timezone,
-                    last_run_at: last_ms,
-                    since: last_ms,
-                },
-            );
-            Step::DirectPrompt(rendered)
+    let step = if let Some(reason) = verify_bot_creator_access(&app.db, &row).await? {
+        Step::Script(TickOutcome::Failed {
+            error: reason,
+            policy_or_config: true,
+            logs: None,
+        })
+    } else {
+        match action {
+            AutomationAction::Code { ref code, ref args } => {
+                let workdir = resolve_workdir(
+                    &app.db,
+                    row.project_id.as_deref(),
+                    &app.automations.data_dir,
+                )
+                .await;
+                let caller = build_script_caller(&app.db, &row).await;
+                let outcome = code::run_script(
+                    app,
+                    ExecutionInput {
+                        automation_id: &row.id,
+                        name: &row.name,
+                        code,
+                        args: args.as_ref(),
+                        state: state_val.as_ref(),
+                        approved_capabilities: &caps,
+                        run_count: row.run_count,
+                        last_run_at: row.last_run_at.as_deref(),
+                        workdir: &workdir,
+                        caller,
+                        timeout: None,
+                    },
+                )
+                .await?;
+                Step::Script(outcome)
+            }
+            AutomationAction::Prompt { ref prompt } => {
+                let now_ms = Timestamp::now().as_millisecond();
+                let (previous_at, since_at) =
+                    prompt_cursors(&app.db, &row.id, &target, row.last_run_at.as_deref()).await?;
+                let rendered = render_prompt(
+                    prompt,
+                    PromptValues {
+                        scheduled_for: now_ms,
+                        timezone: &row.timezone,
+                        last_run_at: previous_at.as_deref().and_then(parse_iso),
+                        since: since_at.as_deref().and_then(parse_iso),
+                    },
+                );
+                Step::DirectPrompt(rendered)
+            }
         }
     };
 
@@ -1023,40 +1056,94 @@ async fn execute_row(
     }
 
     let now_ms = Timestamp::now().as_millisecond();
-    let cur_status = AutomationStatus::parse(&row.status).unwrap_or(AutomationStatus::Active);
-    let is_one_shot = matches!(trigger, AutomationTrigger::At { .. });
+    let excerpt = final_output.as_deref().map(excerpt_of);
 
-    let (next_status, next_run_at) = if manual {
-        if script_done || mark_target_gone_done || (is_one_shot && final_outcome == Some(AutomationOutcome::Fired)) {
-            (AutomationStatus::Done, None)
-        } else {
-            (cur_status, row.next_run_at.clone())
-        }
-    } else if script_done || mark_target_gone_done || is_one_shot {
+    // Atomic live-state check + state/counters/run log commit + quiet run pruning.
+    let mut tx = app.db.begin().await?;
+    #[derive(sqlx::FromRow)]
+    struct LiveAutomationState {
+        status: String,
+        trigger_json: String,
+        timezone: String,
+        expires_at: Option<String>,
+        next_run_at: Option<String>,
+        consecutive_failures: i64,
+        state_json: Option<String>,
+    }
+    let live: Option<LiveAutomationState> = sqlx::query_as(
+        "select status, trigger_json, timezone, expires_at, next_run_at,
+                consecutive_failures, state_json
+         from automations where id = ?",
+    )
+    .bind(&row.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(live) = live else {
+        tx.rollback().await?;
+        events::data_changed(app, &[ChangeTopic::Routines]).await;
+        return Ok(AutomationRunRecord {
+            id: run_id,
+            automation_id: row.id,
+            scheduled_for,
+            started_at: Some(started_at),
+            reported_at: None,
+            finished_at: if spawned_process.is_some() {
+                None
+            } else {
+                Some(finished_at)
+            },
+            duration_ms: Some(duration_ms),
+            status: final_status,
+            outcome: final_outcome,
+            output: final_output,
+            state_changed,
+            report_status: None,
+            needs_you: false,
+            excerpt,
+            report: None,
+            live: spawned_process.is_some(),
+            session_id: spawned_session,
+            process_id: spawned_process,
+            project_id: row.project_id,
+        });
+    };
+
+    let live_trigger: AutomationTrigger = serde_json::from_str(&live.trigger_json)?;
+    let live_status = AutomationStatus::parse(&live.status).unwrap_or(AutomationStatus::Active);
+    let is_one_shot = matches!(live_trigger, AutomationTrigger::At { .. });
+
+    let (next_status, next_run_at) = if script_done
+        || mark_target_gone_done
+        || (!manual && is_one_shot)
+        || (manual && is_one_shot && final_outcome == Some(AutomationOutcome::Fired))
+    {
         (AutomationStatus::Done, None)
-    } else if cur_status == AutomationStatus::Active {
-        match next_run_at(&trigger, &row.timezone, row.expires_at.as_deref(), now_ms)? {
-            Some(next) => (AutomationStatus::Active, Some(next)),
-            None => (AutomationStatus::Done, None),
+    } else if live_status == AutomationStatus::Active {
+        if manual {
+            (AutomationStatus::Active, live.next_run_at.clone())
+        } else {
+            match next_run_at(&live_trigger, &live.timezone, live.expires_at.as_deref(), now_ms)? {
+                Some(next) => (AutomationStatus::Active, Some(next)),
+                None => (AutomationStatus::Done, None),
+            }
         }
     } else {
-        (cur_status, None)
+        // Respect concurrent pauses (`Paused`) or completions (`Done`).
+        (live_status, None)
     };
 
     let next_failures = match final_outcome {
-        Some(AutomationOutcome::Failed) => row.consecutive_failures.saturating_add(1),
-        Some(AutomationOutcome::Skipped) => row.consecutive_failures,
+        Some(AutomationOutcome::Failed) => live.consecutive_failures.saturating_add(1),
+        Some(AutomationOutcome::Skipped) => live.consecutive_failures,
         _ => 0,
     };
     let next_state_json = if state_changed {
         next_state.as_ref().map(serde_json::to_string).transpose()?
     } else {
-        row.state_json.clone()
+        live.state_json.clone()
     };
-    let excerpt = final_output.as_deref().map(excerpt_of);
 
-    // Atomic state + counters + run log commit + quiet run pruning.
-    let mut tx = app.db.begin().await?;
     sqlx::query(
         "update automations
          set status = ?, state_json = ?, run_count = run_count + 1,
@@ -1585,15 +1672,85 @@ async fn resolve_workdir(db: &Database, project_id: Option<&str>, fallback: &Pat
     fallback.to_path_buf()
 }
 
+fn args_norm(value: Option<&Value>) -> Option<&Value> {
+    value.filter(|value| !value.is_null())
+}
+
+async fn verify_bot_creator_access(db: &Database, row: &AutomationRow) -> AppResult<Option<String>> {
+    if row.created_by_type != "bot" {
+        return Ok(None);
+    }
+    let Some(bot_id) = row.created_by_id.as_deref() else {
+        return Ok(Some("Automation creator bot ID is missing".to_owned()));
+    };
+    let Some(bot) = crate::bots::settings::bot(db, bot_id).await? else {
+        return Ok(Some(format!("Bot '{bot_id}' no longer exists")));
+    };
+    if !bot.enabled {
+        return Ok(Some(format!("Bot '{bot_id}' is disabled")));
+    }
+    if bot_id != ASSISTANT_BOT_ID
+        && let Some(pid) = row.project_id.as_deref()
+        && !bot.purview.allows(pid)
+    {
+        return Ok(Some(format!(
+            "Bot '{bot_id}' no longer has access to project '{pid}'"
+        )));
+    }
+    Ok(None)
+}
+
+async fn prompt_cursors(
+    db: &Database,
+    automation_id: &str,
+    target: &AutomationTarget,
+    fallback_last: Option<&str>,
+) -> AppResult<(Option<String>, Option<String>)> {
+    let previous: Option<String> = sqlx::query_scalar::<_, Option<String>>(
+        "select started_at from automation_runs
+         where automation_id = ? and started_at is not null
+         order by started_at desc limit 1",
+    )
+    .bind(automation_id)
+    .fetch_optional(db.read())
+    .await?
+    .flatten()
+    .or_else(|| fallback_last.map(str::to_owned));
+
+    let since: Option<String> = match target {
+        AutomationTarget::SpawnAgent { .. } => sqlx::query_scalar::<_, Option<String>>(
+            "select reported_at from automation_runs
+             where automation_id = ? and status = 'reported'
+               and report_status in ('completed', 'no_findings')
+               and reported_at is not null
+             order by reported_at desc limit 1",
+        )
+        .bind(automation_id)
+        .fetch_optional(db.read())
+        .await?
+        .flatten(),
+        _ => sqlx::query_scalar::<_, Option<String>>(
+            "select coalesce(reported_at, finished_at) from automation_runs
+             where automation_id = ? and status = 'reported' and outcome = 'fired'
+               and coalesce(reported_at, finished_at) is not null
+             order by coalesce(reported_at, finished_at) desc limit 1",
+        )
+        .bind(automation_id)
+        .fetch_optional(db.read())
+        .await?
+        .flatten(),
+    };
+    Ok((previous, since))
+}
+
 async fn build_script_caller(db: &Database, row: &AutomationRow) -> Caller {
     if row.created_by_type == "bot"
         && let Some(bot_id) = row.created_by_id.as_deref()
     {
         let is_assistant = bot_id == ASSISTANT_BOT_ID;
-        let project_id = row
-            .project_id
-            .clone()
-            .unwrap_or_else(|| crate::bots::project_id(bot_id));
+        // Keep the bot's own hidden project so ContextActor/project_for always
+        // enforce live bot.purview rather than implicitly trusting row.project_id.
+        let project_id = crate::bots::project_id(bot_id);
         let path: Option<String> =
             sqlx::query_scalar("select path from projects where id = ?")
                 .bind(&project_id)
@@ -1873,4 +2030,130 @@ async fn hydrate_record(db: &Database, row: AutomationRow) -> AppResult<Automati
         created_at: row.created_at,
         updated_at: row.updated_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::Database;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn prompt_cursors_keeps_last_successful_report_after_failed_run() {
+        let dir = tempdir().expect("tempdir");
+        let db = Database::open(&dir.path().join("app.db"))
+            .await
+            .expect("db");
+        db.migrate().await.expect("migrate");
+
+        sqlx::query(
+            "insert into routines (id, name, days, time, timezone, prompt, harness, created_by_type, created_at, updated_at)
+             values ('daily', 'Daily', '[1,2,3,4,5]', '09:00', 'UTC', 'Check since {{since}}', 'codex', 'user', '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z')",
+        )
+        .execute(db.write())
+        .await
+        .expect("routine");
+
+        sqlx::query(
+            "insert into routine_runs (id, routine_id, scheduled_for, started_at, reported_at, status, report_status, created_at) values
+             ('good', 'daily', '2026-12-03T09:00:00Z', '2026-12-03T09:00:01Z', '2026-12-03T09:05:00Z', 'reported', 'completed', '2026-12-03T09:00:00Z'),
+             ('bad', 'daily', '2026-12-04T09:00:00Z', '2026-12-04T09:00:01Z', null, 'failed', null, '2026-12-04T09:00:00Z')",
+        )
+        .execute(db.write())
+        .await
+        .expect("runs");
+
+        migrate_legacy_routines(&db)
+            .await
+            .expect("migrate legacy routines");
+
+        let target = AutomationTarget::SpawnAgent {
+            harness: patterm_protocol::routines::RoutineHarness::Codex,
+            preset: None,
+            model: None,
+            reasoning: None,
+            service_tier: None,
+            worktree_id: None,
+            delivery: RoutineDelivery::Notification,
+            delivery_bot_id: None,
+        };
+        let (previous, since) = prompt_cursors(&db, "daily", &target, Some("2026-12-04T09:00:01Z"))
+            .await
+            .expect("cursors");
+        assert_eq!(previous.as_deref(), Some("2026-12-04T09:00:01Z"));
+        assert_eq!(since.as_deref(), Some("2026-12-03T09:05:00Z"));
+    }
+
+    #[tokio::test]
+    async fn build_script_caller_enforces_live_bot_purview() {
+        let dir = tempdir().expect("tempdir");
+        let db = Database::open(&dir.path().join("app.db"))
+            .await
+            .expect("db");
+        db.migrate().await.expect("migrate");
+
+        sqlx::query(
+            "insert into projects (id, name, path, created_at, updated_at, kind) values
+             ('project_alpha', 'Alpha', '/tmp/alpha', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'workspace'),
+             ('project_bot_scoped', 'Scoped', '/tmp/scoped', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'bot');
+             insert into settings (key, value, updated_at) values (
+               'bots.v1',
+               '{\"bots\":[{\"id\":\"scoped\",\"name\":\"Scoped\",\"harness\":\"claude\",\"avatar\":{\"kind\":\"mark\",\"look\":{\"color\":\"graphite\",\"shape\":\"circle\",\"finish\":\"soft\",\"marking\":\"none\",\"eyes\":\"sparkle\",\"mouth\":\"smile\",\"cheeks\":false,\"hat\":\"none\",\"accent\":\"violet\",\"idle\":\"blink\"}},\"purview\":{\"kind\":\"none\"},\"enabled\":true}]}',
+               '2026-12-01T00:00:00Z'
+             ) on conflict(key) do update set value = excluded.value, updated_at = excluded.updated_at;",
+        )
+        .execute(db.write())
+        .await
+        .expect("seed");
+
+        let row = AutomationRow {
+            id: "auto_1".to_owned(),
+            project_id: Some("project_alpha".to_owned()),
+            project_name: Some("Alpha".to_owned()),
+            name: "Bot check".to_owned(),
+            status: "active".to_owned(),
+            trigger_json: "{}".to_owned(),
+            timezone: "UTC".to_owned(),
+            expires_at: None,
+            action_type: "code".to_owned(),
+            action_json: "{}".to_owned(),
+            target_json: "{}".to_owned(),
+            script_hash: None,
+            approved_capabilities: "[]".to_owned(),
+            state_json: None,
+            run_count: 0,
+            consecutive_failures: 0,
+            next_run_at: None,
+            last_run_at: None,
+            last_outcome: None,
+            last_output: None,
+            created_by_type: "bot".to_owned(),
+            created_by_id: Some("scoped".to_owned()),
+            created_by_process_id: None,
+            created_by_remote_name: None,
+            created_by_remote_process_id: None,
+            created_at: "2026-12-01T00:00:00Z".to_owned(),
+            updated_at: "2026-12-01T00:00:00Z".to_owned(),
+        };
+
+        let caller = build_script_caller(&db, &row).await;
+        assert_eq!(caller.project_id, "project_bot_scoped");
+        assert!(caller.is_bot());
+
+        let actor_err = crate::context::ContextActor::of(&db, &caller, Some("project_alpha"))
+            .await
+            .expect_err("revoked purview must refuse project_alpha");
+        assert!(actor_err.to_string().contains("outside this bot's projects"));
+
+        let default_actor = crate::context::ContextActor::of(&db, &caller, None)
+            .await
+            .expect("omitting project_id stays confined to bot's own project");
+        assert_eq!(default_actor.project_id, "project_bot_scoped");
+
+        let access_err = verify_bot_creator_access(&db, &row)
+            .await
+            .expect("access check")
+            .expect("expected refusal after purview revocation");
+        assert!(access_err.contains("no longer has access"));
+    }
 }

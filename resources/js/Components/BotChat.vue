@@ -733,6 +733,7 @@ function applySnapshotPayload(raw: Record<string, unknown>): void {
 function applyStreamEvent(event: AgentStreamEvent): void {
   if (props.processId !== event.processId) return;
   if (event.epoch && streamEpoch && event.epoch !== streamEpoch) {
+    void loadInitialMessages();
     void refreshSnapshot();
     return;
   }

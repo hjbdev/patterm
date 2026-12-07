@@ -259,9 +259,10 @@ const waitingCount = computed(() => sidebar.tabs.value.filter((tab) => !tabSnooz
 
 const activeBotId = computed(() => route.name === 'bot' ? String(route.params.botId) : null);
 const shownBots = computed(() => {
-  if (sidebar.allAgents.value) return botRows.value;
+  const unpinned = botRows.value.filter((row) => !row.bot.pinned);
+  if (sidebar.allAgents.value) return unpinned;
   const projectId = sidebar.projectId.value;
-  return projectId ? botRows.value.filter((row) => botShownIn(row.bot, projectId)) : [];
+  return projectId ? unpinned.filter((row) => botShownIn(row.bot, projectId)) : [];
 });
 function botUnread(row: BotRow): NotificationUrgency | null {
   return activeBotId.value === row.bot.id ? null : unreadUrgency(row.session?.processId);

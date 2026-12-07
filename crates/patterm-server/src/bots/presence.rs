@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 
 use patterm_protocol::bots::{BotEvent, BotPresence, BotPresenceCategory};
 use patterm_protocol::conversation::{Change, Message, MessageKind, Role, Tool};
-use patterm_protocol::socket::ServerEvent;
 
 use serde::{Deserialize, Serialize};
 
@@ -267,10 +266,7 @@ impl Tracker {
 }
 
 fn emit_presence(app: &App, presence: BotPresence) {
-    app.sockets
-        .broadcast(&ServerEvent::AssistantEvent(BotEvent::Presence {
-            presence,
-        }));
+    super::broadcast_event(app, BotEvent::Presence { presence });
 }
 
 fn emit_inactive(app: &App, bot_id: String) {

@@ -41,7 +41,8 @@
                 <DropdownMenuSeparator />
                 <DropdownMenuItem :disabled="!row.session?.processId" @select="workLogOpen = true">Work log</DropdownMenuItem>
                 <DropdownMenuItem :disabled="!projectId" @select="openPeek({ kind: 'context' })">Session context</DropdownMenuItem>
-                <!-- A paired host's bot is set up on that host. -->
+                <!-- A paired host's bot is set up and pinned on that host. -->
+                <DropdownMenuItem v-if="!row.bot.host" @select="togglePinned(!row.bot.pinned)">{{ row.bot.pinned ? 'Unpin from rail' : 'Pin to rail' }}</DropdownMenuItem>
                 <DropdownMenuItem v-if="!row.bot.host" @select="openSettings">Bot settings</DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
@@ -177,7 +178,7 @@ import { nextWaiting } from '../lib/sidebarTree';
 
 const route = useRoute();
 const router = useRouter();
-const { rows } = useBots();
+const { rows, setBotPinned } = useBots();
 const { projects, botProjects, assistantProject, remoteAssistantProjects, harnesses } = useWorkbench();
 const row = computed(() => rows.value.find((candidate) => candidate.bot.id === route.params.botId) ?? null);
 const live = computed(() => Boolean(row.value?.session && !row.value.session.exitedAt));
@@ -210,6 +211,13 @@ async function toggleFocus(enabled: boolean): Promise<void> {
   if (!bot) return;
   error.value = '';
   try { await setBotFocus(bot.id, enabled); } catch (caught) { error.value = caught instanceof Error ? caught.message : String(caught); }
+}
+
+async function togglePinned(pinned: boolean): Promise<void> {
+  const bot = row.value?.bot;
+  if (!bot || bot.host) return;
+  error.value = '';
+  try { await setBotPinned(bot.id, pinned); } catch (caught) { error.value = caught instanceof Error ? caught.message : String(caught); }
 }
 
 // The bot's own hidden project, where its session context lives.

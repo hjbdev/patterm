@@ -67,6 +67,8 @@ export interface Bot {
   requests: boolean;
   // Missing from paired hosts on an older version.
   discord?: BotDiscord;
+  // Keep a direct shortcut to this bot on the desktop left rail.
+  pinned?: boolean;
   // A paired host's bot: its ID is qualified with the host's name, such as
   // `workstation:assistant`, and it is set up on that host.
   host?: string;
@@ -92,6 +94,7 @@ export function plainBot(bot: Bot): Bot {
     ...bot,
     avatar: { ...bot.avatar, look: { ...bot.avatar.look } },
     voice: { ...bot.voice },
+    pinned: Boolean(bot.pinned),
     ...(bot.discord ? { discord: { enabled: bot.discord.enabled, allowedUserIds: [...bot.discord.allowedUserIds] } } : {}),
     purview: bot.purview.kind === 'projects' ? { kind: 'projects', projectIds: [...bot.purview.projectIds] } : { kind: bot.purview.kind }
   };

@@ -8,7 +8,6 @@
 use patterm_protocol::bots::{
     BotEvent, BotMessage, BotMessageChannel, BotMessageRole, BotMessagesPage, BotMessagesQuery,
 };
-use patterm_protocol::socket::ServerEvent;
 use serde_json::{Map, Value};
 
 use crate::app::App;
@@ -101,10 +100,12 @@ fn parse_metadata(raw: &str) -> Map<String, Value> {
 /// Persists a message to `bot_messages` and broadcasts it to connected clients.
 pub async fn append(app: &App, new: NewMessage<'_>) -> AppResult<BotMessage> {
     let message = insert_db(&app.db, new).await?;
-    app.sockets
-        .broadcast(&ServerEvent::AssistantEvent(BotEvent::Message {
+    super::broadcast_event(
+        app,
+        BotEvent::Message {
             message: message.clone(),
-        }));
+        },
+    );
     Ok(message)
 }
 
@@ -156,10 +157,12 @@ pub async fn update(
 ) -> AppResult<Option<BotMessage>> {
     let updated = update_db(&app.db, id, text, merge).await?;
     if let Some(message) = &updated {
-        app.sockets
-            .broadcast(&ServerEvent::AssistantEvent(BotEvent::MessageUpdated {
+        super::broadcast_event(
+            app,
+            BotEvent::MessageUpdated {
                 message: message.clone(),
-            }));
+            },
+        );
     }
     Ok(updated)
 }
