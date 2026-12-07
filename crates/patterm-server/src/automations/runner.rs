@@ -634,6 +634,9 @@ impl Automations {
         };
         let run = execute_row(app, row, now_iso(), true).await;
         drop(guard);
+        if run.is_ok() {
+            self.wake();
+        }
         run
     }
 
@@ -818,9 +821,13 @@ async fn next_due_and_dispatch(app: &App) -> AppResult<Duration> {
         if let Some(guard) = app.automations.try_claim(&id, true) {
             let task_app = app.clone();
             tokio::spawn(async move {
-                let _guard = guard;
-                if let Err(error) = execute_row(&task_app, row, scheduled_for, false).await {
-                    tracing::warn!(automation = %id, %error, "scheduled automation tick failed");
+                let result = execute_row(&task_app, row, scheduled_for, false).await;
+                drop(guard);
+                match result {
+                    Ok(_) => task_app.automations.wake(),
+                    Err(error) => {
+                        tracing::warn!(automation = %id, %error, "scheduled automation tick failed");
+                    }
                 }
             });
         }
@@ -1066,12 +1073,13 @@ async fn execute_row(
         trigger_json: String,
         timezone: String,
         expires_at: Option<String>,
+        target_json: String,
         next_run_at: Option<String>,
         consecutive_failures: i64,
         state_json: Option<String>,
     }
     let live: Option<LiveAutomationState> = sqlx::query_as(
-        "select status, trigger_json, timezone, expires_at, next_run_at,
+        "select status, trigger_json, timezone, expires_at, target_json, next_run_at,
                 consecutive_failures, state_json
          from automations where id = ?",
     )
@@ -1111,26 +1119,33 @@ async fn execute_row(
 
     let live_trigger: AutomationTrigger = serde_json::from_str(&live.trigger_json)?;
     let live_status = AutomationStatus::parse(&live.status).unwrap_or(AutomationStatus::Active);
-    let is_one_shot = matches!(live_trigger, AutomationTrigger::At { .. });
+    let schedule_changed = live.trigger_json != row.trigger_json
+        || live.timezone != row.timezone
+        || live.expires_at != row.expires_at
+        || live.next_run_at != row.next_run_at;
+    let target_changed = live.target_json != row.target_json;
+    let started_one_shot = matches!(
+        serde_json::from_str::<AutomationTrigger>(&row.trigger_json)?,
+        AutomationTrigger::At { .. }
+    );
 
-    let (next_status, next_run_at) = if script_done
-        || mark_target_gone_done
-        || (!manual && is_one_shot)
-        || (manual && is_one_shot && final_outcome == Some(AutomationOutcome::Fired))
-    {
+    let (next_status, next_run_at) = if script_done || (mark_target_gone_done && !target_changed) {
         (AutomationStatus::Done, None)
-    } else if live_status == AutomationStatus::Active {
-        if manual {
-            (AutomationStatus::Active, live.next_run_at.clone())
-        } else {
-            match next_run_at(&live_trigger, &live.timezone, live.expires_at.as_deref(), now_ms)? {
-                Some(next) => (AutomationStatus::Active, Some(next)),
-                None => (AutomationStatus::Done, None),
-            }
-        }
-    } else {
+    } else if live_status != AutomationStatus::Active {
         // Respect concurrent pauses (`Paused`) or completions (`Done`).
         (live_status, None)
+    } else if schedule_changed {
+        // Preserve a schedule concurrently saved while this run was in flight.
+        (AutomationStatus::Active, live.next_run_at.clone())
+    } else if started_one_shot && (!manual || final_outcome == Some(AutomationOutcome::Fired)) {
+        (AutomationStatus::Done, None)
+    } else if manual {
+        (AutomationStatus::Active, live.next_run_at.clone())
+    } else {
+        match next_run_at(&live_trigger, &live.timezone, live.expires_at.as_deref(), now_ms)? {
+            Some(next) => (AutomationStatus::Active, Some(next)),
+            None => (AutomationStatus::Done, None),
+        }
     };
 
     let next_failures = match final_outcome {

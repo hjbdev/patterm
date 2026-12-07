@@ -11093,6 +11093,68 @@ async fn automations_review_regressions() {
     assert_eq!(after_slow["status"], json!("paused"));
     assert!(after_slow["next_run_at"].is_null(), "concurrent pause must stay paused with null next_run_at: {after_slow}");
 
+    // Round 2 regression (manual Fired): saving a future one-shot while a recurring manual run
+    // is in flight must preserve status=active and the new next_run_at.
+    let manual_sentinel = std::env::temp_dir().join(format!(
+        "patterm-auto-manual-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let manual_sentinel_posix = manual_sentinel.to_string_lossy().replace('\\', "/");
+    let manual_edit: serde_json::Value = send(
+        "POST",
+        "/api/automations".into(),
+        json!({
+            "name": "Concurrent manual edit test",
+            "trigger": { "type": "every", "every": "5m" },
+            "action": {
+                "type": "code",
+                "code": format!("await shell(\": > '{manual_sentinel_posix}' && sleep 0.4\"); return 'manual-fired';")
+            },
+            "target": { "type": "wake_bot", "bot_id": "assistant" }
+        }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    let manual_id = manual_edit["id"].as_str().expect("manual id").to_owned();
+    let run_app = app.clone();
+    let run_id_clone = manual_id.clone();
+    let manual_fut = tokio::spawn(async move { run_app.automations.run_now(&run_app, &run_id_clone).await });
+    for _ in 0..250 {
+        if manual_sentinel.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(manual_sentinel.exists(), "manual shell run never entered flight");
+    let updated_manual: serde_json::Value = send(
+        "PUT",
+        format!("/api/automations/{manual_id}"),
+        json!({
+            "trigger": { "type": "at", "at": "+10m" },
+            "status": "active"
+        }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    let expected_manual_next = updated_manual["next_run_at"]
+        .as_str()
+        .expect("updated manual next_run_at")
+        .to_owned();
+    let finished_manual = manual_fut.await.expect("join manual").expect("manual run_now ok");
+    assert_eq!(
+        finished_manual.outcome,
+        Some(patterm_protocol::automations::AutomationOutcome::Fired)
+    );
+    get(&format!("/api/automations/{manual_id}"))
+        .await
+        .assert_ok()
+        .assert_json_path("status", "active")
+        .assert_json_path("trigger.type", "at")
+        .assert_json_path("next_run_at", json!(expected_manual_next));
+    let _ = std::fs::remove_file(&manual_sentinel);
+
     // Fix 5: WakeBot prompt {{since}} skips failed runs and resolves to last successful report.
     run_sql(
         &app.db,
@@ -11126,6 +11188,90 @@ async fn automations_review_regressions() {
     let rendered = since_run["output"].as_str().expect("rendered output");
     assert!(rendered.contains("SINCE=2026-12-03 09:05"), "expected since=last successful run, got {rendered}");
     assert!(rendered.contains("PREV=2026-12-04 09:00"), "expected prev=last attempt, got {rendered}");
+
+    // Round 2 regression (scheduled Quiet): saving a future one-shot while a scheduled
+    // recurring tick is in flight must preserve status=active and the new next_run_at.
+    let sched_sentinel = std::env::temp_dir().join(format!(
+        "patterm-auto-sched-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let sched_sentinel_posix = sched_sentinel.to_string_lossy().replace('\\', "/");
+    let sched_edit: serde_json::Value = send(
+        "POST",
+        "/api/automations".into(),
+        json!({
+            "name": "Concurrent scheduled edit test",
+            "trigger": { "type": "every", "every": "5m" },
+            "action": {
+                "type": "code",
+                "code": format!("await shell(\": > '{sched_sentinel_posix}' && sleep 0.4\"); return null;")
+            },
+            "target": { "type": "wake_bot", "bot_id": "assistant" }
+        }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    let sched_id = sched_edit["id"].as_str().expect("sched id").to_owned();
+    sqlx::query("update automations set next_run_at = '2020-01-01T00:00:00.000Z' where id = ?")
+        .bind(&sched_id)
+        .execute(app.db.write())
+        .await
+        .expect("backdate next_run_at");
+
+    let sched_handle = tokio::spawn(patterm_server::automations::Automations::run(app.0.clone()));
+    app.automations.ready();
+
+    for _ in 0..250 {
+        if sched_sentinel.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(sched_sentinel.exists(), "scheduled tick never entered flight");
+    let updated_sched: serde_json::Value = send(
+        "PUT",
+        format!("/api/automations/{sched_id}"),
+        json!({
+            "trigger": { "type": "at", "at": "+10m" },
+            "status": "active"
+        }),
+    )
+    .await
+    .assert_ok()
+    .json();
+    let expected_sched_next = updated_sched["next_run_at"]
+        .as_str()
+        .expect("updated sched next_run_at")
+        .to_owned();
+
+    let mut quiet_recorded = false;
+    for _ in 0..250 {
+        let runs: serde_json::Value = get(&format!("/api/automations/{sched_id}/runs"))
+            .await
+            .assert_ok()
+            .json();
+        if runs["runs"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|r| r["outcome"] == "quiet"))
+        {
+            quiet_recorded = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(quiet_recorded, "scheduled quiet run never completed");
+    get(&format!("/api/automations/{sched_id}"))
+        .await
+        .assert_ok()
+        .assert_json_path("status", "active")
+        .assert_json_path("trigger.type", "at")
+        .assert_json_path("next_run_at", json!(expected_sched_next));
+
+    app.automations.shut_down();
+    app.automations.drain().await;
+    sched_handle.await.expect("scheduler loop join");
+    let _ = std::fs::remove_file(&sched_sentinel);
 
     mcp.stop();
 }
