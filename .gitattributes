@@ -5,5 +5,3 @@
 install.sh text eol=lf
 update.sh text eol=lf
 build.sh text eol=lf
-# Vendored upstream source stays byte for byte as released.
-crates/patterm-llama/vendor/** -whitespace

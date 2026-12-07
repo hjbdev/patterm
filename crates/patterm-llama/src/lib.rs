@@ -1,40 +1,17 @@
-//! Text embeddings from a GGUF model with a vendored, statically linked
-//! llama.cpp, on the CPU.
-//!
-//! The vendored tree is llama.cpp tag v0.7.0 (757cad021b357f417065ddbc41a6e8f87c1f8136),
-//! pruned to what the CPU build needs. Its files are unmodified.
+//! Text embeddings from a GGUF model via `llama-cpp-4`, statically linked on
+//! the CPU.
 
-use std::ffi::{CString, c_char, c_float};
+use std::mem::ManuallyDrop;
+use std::num::NonZeroU32;
 use std::path::Path;
-use std::ptr::NonNull;
-use std::sync::{Arc, Once};
+use std::sync::{Arc, OnceLock};
 
-#[repr(C)]
-struct RawModel {
-    _private: [u8; 0],
-}
-
-#[repr(C)]
-struct RawContext {
-    _private: [u8; 0],
-}
-
-unsafe extern "C" {
-    fn patterm_llama_init();
-    fn patterm_llama_load(path: *const c_char) -> *mut RawModel;
-    fn patterm_llama_context(model: *mut RawModel, length: i32, threads: i32) -> *mut RawContext;
-    fn patterm_llama_embed(
-        model: *mut RawModel,
-        context: *mut RawContext,
-        text: *const c_char,
-        bytes: i32,
-        limit: i32,
-        out: *mut c_float,
-    ) -> i32;
-    fn llama_model_n_embd_out(model: *const RawModel) -> i32;
-    fn llama_model_free(model: *mut RawModel);
-    fn llama_free(context: *mut RawContext);
-}
+use llama_cpp_4::context::LlamaContext;
+use llama_cpp_4::context::params::{LlamaContextParams, LlamaFlashAttnType};
+use llama_cpp_4::llama_backend::LlamaBackend;
+use llama_cpp_4::llama_batch::LlamaBatch;
+use llama_cpp_4::model::params::{LlamaLoadMode, LlamaModelParams};
+use llama_cpp_4::model::{AddBos, LlamaModel, Special};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -50,33 +27,38 @@ pub enum Error {
     Embed,
 }
 
-static INIT: Once = Once::new();
+static BACKEND: OnceLock<Result<LlamaBackend, ()>> = OnceLock::new();
+
+fn backend() -> Result<&'static LlamaBackend, ()> {
+    BACKEND
+        .get_or_init(|| {
+            let mut backend = LlamaBackend::init().map_err(|_| ())?;
+            backend.void_logs();
+            Ok(backend)
+        })
+        .as_ref()
+        .map_err(|&()| ())
+}
 
 /// A loaded model. Contexts share it.
 pub struct Model {
-    raw: NonNull<RawModel>,
+    inner: LlamaModel,
     size: usize,
 }
 
-// llama.cpp only reads a model after loading it, from any thread.
-unsafe impl Send for Model {}
-unsafe impl Sync for Model {}
-
 impl Model {
     pub fn load(path: &Path) -> Result<Arc<Self>, Error> {
-        INIT.call_once(|| unsafe { patterm_llama_init() });
         let load = || Error::Load(path.display().to_string());
-        let c_path = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| load())?;
-        let raw = NonNull::new(unsafe { patterm_llama_load(c_path.as_ptr()) }).ok_or_else(load)?;
-        let size = unsafe { llama_model_n_embd_out(raw.as_ptr()) };
-        let model = Self {
-            raw,
-            size: usize::try_from(size).unwrap_or(0),
-        };
-        if model.size == 0 {
+        let backend = backend().map_err(|()| load())?;
+        let params = LlamaModelParams::default()
+            .with_n_gpu_layers(0)
+            .with_load_mode(LlamaLoadMode::Mmap);
+        let inner = LlamaModel::load_from_file(backend, path, &params).map_err(|_| load())?;
+        let size = usize::try_from(inner.n_embd_out()).unwrap_or(0);
+        if size == 0 {
             return Err(load());
         }
-        Ok(Arc::new(model))
+        Ok(Arc::new(Self { inner, size }))
     }
 
     /// Floats in each embedding.
@@ -85,23 +67,19 @@ impl Model {
     }
 }
 
-impl Drop for Model {
-    fn drop(&mut self) {
-        unsafe { llama_model_free(self.raw.as_ptr()) }
-    }
-}
-
 /// An inference context of a fixed token length. One embedding runs at a
 /// time, so it is `Send` but not `Sync`.
 pub struct Context {
-    raw: NonNull<RawContext>,
+    ctx: ManuallyDrop<LlamaContext<'static>>,
     model: Arc<Model>,
-    length: i32,
+    length: u16,
 }
 
+// SAFETY: A `LlamaContext` is used exclusively through `&mut self` (one
+// embedding at a time) and keeps its `Arc<Model>` alive until after drop.
 unsafe impl Send for Context {}
 
-/// The bridge reserves this many tokens of a context's length.
+/// Reserve this many tokens of a context's length for BOS/EOS and slack.
 const MIN_CONTEXT: u16 = 4;
 
 impl Context {
@@ -109,11 +87,35 @@ impl Context {
         if length <= MIN_CONTEXT {
             return Err(Error::ContextTooShort);
         }
-        let length = i32::from(length);
-        let raw = unsafe { patterm_llama_context(model.raw.as_ptr(), length, i32::from(threads)) };
+        let backend = backend().map_err(|()| Error::Context)?;
+        let n_ctx = NonZeroU32::new(u32::from(length)).ok_or(Error::Context)?;
+        // The batch is one token longer than the context, as node-llama-cpp
+        // sizes it for sliding-window models.
+        let n_batch = u32::from(length) + 1;
+        let n_threads = i32::from(threads);
+        let params = LlamaContextParams::default()
+            .with_n_ctx(Some(n_ctx))
+            .with_n_batch(n_batch)
+            .with_n_ubatch(n_batch)
+            .with_n_threads(n_threads)
+            .with_n_threads_batch(n_threads)
+            .with_embeddings(true)
+            .with_flash_attn_type(LlamaFlashAttnType::Auto)
+            .with_no_perf(true)
+            .with_swa_full(false)
+            .with_kv_unified(false);
+
+        let model = model.clone();
+        // SAFETY: `model` is stored behind an `Arc` in `Self` at a stable heap
+        // address, and `Drop` drops `self.ctx` before `self.model` is dropped.
+        let model_ref: &'static LlamaModel = unsafe { &*std::ptr::from_ref(&model.inner) };
+        let ctx = model_ref
+            .new_context(backend, params)
+            .map_err(|_| Error::Context)?;
+
         Ok(Self {
-            raw: NonNull::new(raw).ok_or(Error::Context)?,
-            model: model.clone(),
+            ctx: ManuallyDrop::new(ctx),
+            model,
             length,
         })
     }
@@ -121,28 +123,49 @@ impl Context {
     /// The model's pooled, unnormalised vector for `text`, cut to the
     /// context's length, or `None` when the text has no tokens.
     pub fn embed(&mut self, text: &str) -> Result<Option<Vec<f32>>, Error> {
-        let bytes = i32::try_from(text.len()).map_err(|_| Error::TooLong)?;
-        let mut out = vec![0.0; self.model.size];
-        let status = unsafe {
-            patterm_llama_embed(
-                self.model.raw.as_ptr(),
-                self.raw.as_ptr(),
-                text.as_ptr().cast(),
-                bytes,
-                self.length,
-                out.as_mut_ptr(),
-            )
-        };
-        match status {
-            1 => Ok(Some(out)),
-            0 => Ok(None),
-            _ => Err(Error::Embed),
+        if i32::try_from(text.len()).is_err() {
+            return Err(Error::TooLong);
         }
+
+        let mut tokens = self
+            .model
+            .inner
+            .str_to_token_with_special(text, AddBos::Never, Special::Plaintext)
+            .map_err(|_| Error::Embed)?;
+        if tokens.is_empty() {
+            return Ok(None);
+        }
+
+        let max_tokens = usize::from(self.length - MIN_CONTEXT);
+        tokens.truncate(max_tokens);
+
+        let bos = self.model.inner.token_bos();
+        if self.model.inner.add_bos_token() && bos.0 >= 0 && tokens.first() != Some(&bos) {
+            tokens.insert(0, bos);
+        }
+        let eos = self.model.inner.token_eos();
+        if self.model.inner.add_eos_token() && eos.0 >= 0 && tokens.last() != Some(&eos) {
+            tokens.push(eos);
+        }
+
+        self.ctx
+            .clear_kv_cache_seq(Some(0), Some(0), None)
+            .map_err(|_| Error::Embed)?;
+
+        let mut batch = LlamaBatch::new(tokens.len(), 1);
+        batch
+            .add_sequence(&tokens, 0, false)
+            .map_err(|_| Error::Embed)?;
+        self.ctx.decode(&mut batch).map_err(|_| Error::Embed)?;
+
+        let embedding = self.ctx.embeddings_seq_ith(0).map_err(|_| Error::Embed)?;
+        Ok(Some(embedding.to_vec()))
     }
 }
 
 impl Drop for Context {
     fn drop(&mut self) {
-        unsafe { llama_free(self.raw.as_ptr()) }
+        // SAFETY: `self.ctx` is dropped exactly once here, before `self.model`.
+        unsafe { ManuallyDrop::drop(&mut self.ctx) };
     }
 }

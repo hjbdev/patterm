@@ -155,11 +155,11 @@ const linked = [
     note: "The C library that Rust's musl targets bundle."
   },
   {
-    name: 'llama.cpp and ggml (vendored)',
-    version: 'v0.7.0',
+    name: 'llama.cpp and ggml (bundled in llama-cpp-sys-4)',
+    version: '0.12.0',
     license: 'MIT',
     files: ['llama.cpp.LICENSE'],
-    note: "Vendored unmodified in crates/patterm-llama/vendor/llama.cpp, pruned to the CPU build, and linked into the Rust server's optional semantic history search."
+    note: "Bundled by llama-cpp-sys-4 (CPU-only static build) and linked into the Rust server's optional semantic history search."
   }
 ];
 // Libraries the desktop shell (crates/patterm-shell) uses from the system,
