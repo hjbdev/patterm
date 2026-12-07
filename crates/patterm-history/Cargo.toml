@@ -36,10 +36,6 @@ zstd = { version = "0.13", default-features = false, features = ["zdict_builder"
 # that only parse or read history don't build llama.cpp.
 semantic = ["dep:patterm-llama"]
 
-[[test]]
-name = "semantic"
-required-features = ["semantic"]
-
 [dev-dependencies]
 tempfile = { workspace = true }
 

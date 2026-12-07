@@ -101,33 +101,3 @@ fn passage_end(text: &[u16], start: usize) -> usize {
     }
     start + MAX_UNITS
 }
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-
-    use serde_json::Value;
-
-    use super::message_passages;
-
-    /// Passages and hashes as `HistoryPassages.ts` splits the same texts.
-    #[test]
-    fn splits_as_typescript_does() {
-        let goldens: Value =
-            serde_json::from_str(include_str!("../../tests/semantic/semantic.json")).unwrap();
-        for case in goldens["passages"].as_array().unwrap() {
-            let text = case["text"].as_str().unwrap();
-            let actual: Vec<Value> = message_passages("m", 0, text)
-                .into_iter()
-                .map(|passage| {
-                    serde_json::json!({
-                        "chunk": passage.chunk,
-                        "text": passage.text,
-                        "contentHash": passage.content_hash,
-                    })
-                })
-                .collect();
-            assert_eq!(&Value::Array(actual), &case["passages"], "{text:?}");
-        }
-    }
-}

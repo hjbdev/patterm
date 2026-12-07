@@ -1,9 +1,0 @@
-{
-  "extends": "../../../../tsconfig.tests.json",
-  "compilerOptions": {
-    "rootDir": "../../../..",
-    "outDir": "../../../../dist/history-goldens",
-    "incremental": false
-  },
-  "include": ["capture.ts"]
-}

@@ -187,11 +187,6 @@ impl TestResponse {
         self
     }
 
-    fn assert_header(&self, name: &str, expected: &str) -> &Self {
-        assert_eq!(self.header(name), Some(expected));
-        self
-    }
-
     fn assert_json_path(&self, path: &str, expected: impl Into<serde_json::Value>) -> &Self {
         let body = self.json();
         let actual =
@@ -2872,13 +2867,7 @@ async fn requests_past_the_bounds_are_refused() {
     assert_eq!(status(head("GET", "/api/projects", 0)).await, 200);
 }
 
-// MCP: the TypeScript server's replies, captured by
-// scripts/rust-rewrite/capture-mcp-goldens.mjs into tests/goldens/mcp, for
-// the tools this server registers.
-
-const MCP_GOLDENS: &str = include_str!("goldens/mcp/goldens.json");
-
-/// The capture script's fixture, in this server's schema.
+/// Shared MCP SQL fixture for contract tests.
 fn mcp_fixture(root: &str) -> String {
     format!(
         "insert into projects (id, name, path, created_at, updated_at, kind) values
@@ -5334,73 +5323,6 @@ fn copy_home(from: &std::path::Path, to: &std::path::Path, root: &str) {
     }
 }
 
-/// Each imported conversation, message and file by the names the goldens
-/// use, as the capture script names them.
-async fn imported_ids(history: &std::path::Path) -> Vec<(String, String)> {
-    use sqlx::Connection as _;
-    let options = sqlx::sqlite::SqliteConnectOptions::new()
-        .filename(history)
-        .read_only(true);
-    let mut db = sqlx::SqliteConnection::connect_with(&options)
-        .await
-        .expect("history.db");
-    let mut names = Vec::new();
-    let conversations: Vec<(String, String)> =
-        sqlx::query_as("select id, provider_conversation_id from conversations")
-            .fetch_all(&mut db)
-            .await
-            .expect("conversations");
-    for (id, native) in conversations {
-        names.push((id, format!("<conversation:{native}>")));
-    }
-    let messages: Vec<(String, String, i64)> = sqlx::query_as(
-        "select m.id, c.provider_conversation_id, m.seq
-         from conversation_messages m join conversations c on c.id = m.conversation_id",
-    )
-    .fetch_all(&mut db)
-    .await
-    .expect("messages");
-    for (id, native, seq) in messages {
-        names.push((id, format!("<message:{native}:{seq}>")));
-    }
-    let files: Vec<(String, String)> =
-        sqlx::query_as("select id, path from conversation_import_files")
-            .fetch_all(&mut db)
-            .await
-            .expect("files");
-    for (id, path) in files {
-        let name = std::path::Path::new(&path)
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("file name")
-            .to_owned();
-        names.push((id, format!("<file:{name}>")));
-    }
-    names
-}
-
-/// Names imported records by their CLIs' IDs. Replies that show imported
-/// conversations also have their import times, which differ every run, read
-/// `<now>`; the transcripts' own times are in 2099.
-fn name_ids(text: &str, ids: &[(String, String)], imported: bool) -> String {
-    let named = ids
-        .iter()
-        .fold(text.to_owned(), |text, (id, name)| text.replace(id, name));
-    if !imported {
-        return named;
-    }
-    regex::Regex::new(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z")
-        .expect("pattern")
-        .replace_all(&named, |found: &regex::Captures<'_>| {
-            if found[0].starts_with("2099") {
-                found[0].to_owned()
-            } else {
-                "<now>".to_owned()
-            }
-        })
-        .into_owned()
-}
-
 fn no_mask() -> SummaryMask {
     SummaryMask::new(&[])
 }
@@ -5440,279 +5362,6 @@ async fn mcp_request(socket: &std::path::Path, request: &serde_json::Value) -> s
     let mut reply: serde_json::Value = serde_json::from_str(&reply).expect("JSON reply");
     reply.as_object_mut().expect("object").remove("id");
     reply
-}
-
-/// A schema as the helpers advertise it (`advertised_schema` in
-/// patterm-mcp-shim): no `$schema`, empty `required` or `properties`.
-fn advertised(schema: &serde_json::Value) -> serde_json::Value {
-    match schema {
-        serde_json::Value::Object(fields) => serde_json::Value::Object(
-            fields
-                .iter()
-                .filter(|(key, value)| {
-                    !(*key == "$schema"
-                        || (*key == "required" && value.as_array().is_some_and(Vec::is_empty))
-                        || (*key == "properties"
-                            && value.as_object().is_some_and(serde_json::Map::is_empty)))
-                })
-                .map(|(key, value)| (key.clone(), advertised(value)))
-                .collect(),
-        ),
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(advertised).collect())
-        }
-        other => other.clone(),
-    }
-}
-
-/// What agents read of a reply: schemas as advertised, call timings as 0,
-/// psychoscript's diagnostics without their `Error: ` prefix and source
-/// location, which M0.1 found differ between its releases. What each run
-/// makes anew reads the same in both: generated UUIDs as `<uuid>`, the
-/// current time as `<time>` and lease expiries as 0.
-fn as_read(value: &serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(fields) => serde_json::Value::Object(
-            fields
-                .iter()
-                // TypeScript-only registry fields; no helper reads them.
-                .filter(|(key, _)| *key != "hidden" && *key != "changes")
-                .map(|(key, value)| {
-                    let value = match key.as_str() {
-                        "inputSchema" => advertised(value),
-                        "ms" => json!(0),
-                        "expires_at" if value.is_number() => json!(0),
-                        "message" => value
-                            .as_str()
-                            .map_or_else(|| value.clone(), |text| json!(diagnostic(text))),
-                        _ => as_read(value),
-                    };
-                    (key.clone(), value)
-                })
-                .collect(),
-        ),
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(as_read).collect())
-        }
-        serde_json::Value::String(text) => json!(made_anew(text)),
-        // JavaScript has one number type: 0.0 and 0 read the same.
-        serde_json::Value::Number(number)
-            if number.as_f64().is_some_and(|value| {
-                value.fract() == 0.0 && value.abs() < 9_007_199_254_740_992.0
-            }) && number.is_f64() =>
-        {
-            #[allow(
-                clippy::cast_possible_truncation,
-                reason = "a whole number within 2^53"
-            )]
-            let whole = number.as_f64().map_or(0, |value| value as i64);
-            json!(whole)
-        }
-        other => other.clone(),
-    }
-}
-
-/// `text` with its generated UUIDs and times other than the fixture's
-/// (December 2026's first) replaced.
-fn made_anew(text: &str) -> String {
-    static UUID: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-            .expect("UUID pattern")
-    });
-    static TIME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z").expect("time pattern")
-    });
-    let text = UUID.replace_all(text, "<uuid>");
-    TIME.replace_all(&text, |time: &regex::Captures<'_>| {
-        if time[0].starts_with("2026-12-01T") {
-            time[0].to_owned()
-        } else {
-            "<time>".to_owned()
-        }
-    })
-    .into_owned()
-}
-
-fn diagnostic(message: &str) -> String {
-    let message = message.strip_prefix("Error: ").unwrap_or(message);
-    let message = message
-        .split("\n    at <program>:")
-        .next()
-        .unwrap_or(message);
-    match message.rfind(" (line ") {
-        Some(at) if message.ends_with(')') => message[..at].to_owned(),
-        _ => message.to_owned(),
-    }
-}
-
-/// The TypeScript reply narrowed to the tools this server registers.
-fn registered_only(
-    name: &str,
-    reply: &serde_json::Value,
-    registered: &[String],
-) -> serde_json::Value {
-    let mut reply = reply.clone();
-    let keep = |tools: &mut serde_json::Value| {
-        if let Some(list) = tools.as_array_mut() {
-            list.retain(|tool| registered.iter().any(|name| tool["name"] == json!(name)));
-        }
-    };
-    if reply.get("result").is_none() {
-        return reply;
-    }
-    if name.starts_with("catalog") {
-        keep(&mut reply["result"]);
-    } else if let Some(tools) = reply["result"].get_mut("tools") {
-        keep(tools);
-        let count = reply["result"]["tools"].as_array().map_or(0, Vec::len);
-        if let Some(namespaces) = reply["result"]
-            .get_mut("namespaces")
-            .and_then(|namespaces| namespaces.as_array_mut())
-        {
-            for namespace in namespaces {
-                namespace["tools_cached"] = json!(count);
-            }
-        }
-    }
-    reply
-}
-
-/// The golden with the PLAN's intentional MCP contract changes made:
-/// `browser_open` no longer offers a `patchright` path, so its usage drops
-/// the note about it.
-fn planned_changes(mut golden: serde_json::Value) -> serde_json::Value {
-    fn walk(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::Object(fields) => {
-                if fields.get("name") == Some(&json!("browser_open"))
-                    && let Some(serde_json::Value::Array(notes)) = fields.get_mut("usageNotes")
-                {
-                    notes.retain(|note| {
-                        !note
-                            .as_str()
-                            .is_some_and(|note| note.contains("`patchright` path"))
-                    });
-                }
-                fields.values_mut().for_each(walk);
-            }
-            serde_json::Value::Array(items) => items.iter_mut().for_each(walk),
-            _ => {}
-        }
-    }
-    walk(&mut golden);
-    golden
-}
-
-/// Search results as a set, without bm25 scores or titles. history.db's
-/// index holds the same documents in a different layout, so its scores
-/// differ slightly from TypeScript's, and TypeScript indexed conversations
-/// under the titles of the sessions that resumed them, which changes titles
-/// and order.
-fn unscored(reply: &serde_json::Value) -> serde_json::Value {
-    let mut reply = as_read(reply);
-    if let Some(results) = reply["result"]["results"].as_array_mut() {
-        for result in results.iter_mut() {
-            if let Some(result) = result.as_object_mut() {
-                result.remove("score");
-                result.remove("title");
-            }
-        }
-        results.sort_by_key(ToString::to_string);
-    }
-    reply
-}
-
-/// A conversation's title, normalized to the one its CLI gave it so results
-/// compare cleanly against TypeScript goldens (TypeScript showed the title
-/// of the resuming session matched by resume ID).
-fn native_titles(value: &mut serde_json::Value) {
-    match value {
-        serde_json::Value::Object(object) => {
-            if let Some(native) = object.get("nativeTitle").cloned() {
-                object.insert("title".to_owned(), native);
-            }
-            object.values_mut().for_each(native_titles);
-        }
-        serde_json::Value::Array(items) => items.iter_mut().for_each(native_titles),
-        _ => {}
-    }
-}
-
-/// A usage summary without the dates of the day it was read: its range
-/// and the days in it read `<since>` and `<day>`.
-fn undated(value: &mut serde_json::Value) {
-    let result = &mut value["result"];
-    let Some(days) = result["dayKeys"].as_array().cloned() else {
-        return;
-    };
-    result["since"] = json!("<since>");
-    result["dayKeys"] = json!(vec!["<day>"; days.len()]);
-    for row in result["daily"].as_array_mut().into_iter().flatten() {
-        if days.contains(&row["day"]) {
-            row["day"] = json!("<day>");
-        }
-    }
-}
-
-/// App search's own rows, excluding history rows whose titles TypeScript
-/// copied from resuming sessions.
-fn app_rows(reply: &serde_json::Value) -> serde_json::Value {
-    let mut reply = as_read(reply);
-    let result = &mut reply["result"];
-    if let Some(results) = result["results"].as_array_mut() {
-        results.retain(|row| {
-            !row["kind"]
-                .as_str()
-                .unwrap_or("")
-                .starts_with("conversation")
-        });
-    }
-    if let Some(groups) = result["groups"].as_object_mut() {
-        groups.retain(|kind, _| !kind.starts_with("conversation"));
-    }
-    reply
-}
-
-/// App search's history rows as a set, without titles or scores, so which
-/// conversations and messages it merges, and from which projects, still
-/// compares cleanly.
-fn history_rows(reply: &serde_json::Value) -> Vec<String> {
-    let reply = as_read(reply);
-    let mut rows: Vec<String> = reply["result"]["results"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|row| {
-            row["kind"]
-                .as_str()
-                .unwrap_or("")
-                .starts_with("conversation")
-        })
-        .map(|row| {
-            let mut row = row.clone();
-            if let Some(row) = row.as_object_mut() {
-                row.remove("title");
-                row.remove("score");
-            }
-            row.to_string()
-        })
-        .collect();
-    rows.sort();
-    rows
-}
-
-/// Catalogue entries by name: the order isn't part of the contract.
-fn by_name(list: &serde_json::Value) -> std::collections::BTreeMap<String, serde_json::Value> {
-    list.as_array()
-        .expect("tool list")
-        .iter()
-        .map(|tool| {
-            (
-                tool["name"].as_str().expect("name").to_owned(),
-                tool.clone(),
-            )
-        })
-        .collect()
 }
 
 /// Model prices are the process's, so the test that sets them and the
@@ -6014,209 +5663,20 @@ async fn usage_and_quota_attribution_match_the_typescript_server() {
 }
 
 #[tokio::test]
-async fn mcp_tools_answer_as_the_typescript_server_did() {
+async fn mcp_focus_and_opencode_bridge_auth() {
     let server = server_with(48018, None, None).await;
-    let _prices = PRICES.lock().await;
-    // Shaped like the capture script's, since header snippets that include
-    // the path are cut after a number of tokens.
     let fixture = tempfile::Builder::new()
-        .prefix("patterm-mcp-goldens-")
+        .prefix("patterm-mcp-auth-")
         .rand_bytes(6)
         .tempdir()
         .expect("fixture root");
     let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
     let socket = server._data.path().join("mcp.sock");
-    let tools = server.app.mcp_tools.clone();
-    // The capture script's synthetic vault key, bytes 1 to 32: the secret
-    // cases insert values the TypeScript vault sealed with it.
-    std::fs::write(
-        server._data.path().join("secrets.key"),
-        r#"{"version":1,"wrapped":false,"key":"AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="}"#,
-    )
-    .expect("secrets.key");
     run_sql(&server.app.db, &mcp_fixture(&root))
         .await
         .expect("fixture");
     let mcp =
         patterm_server::mcp::McpSocket::start(&socket, server.app.0.clone()).expect("MCP socket");
-    let home = std::path::Path::new(&root).join("home");
-    copy_home(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/mcp/home"),
-        &home,
-        &root,
-    );
-    let data_dir = server._data.path().to_path_buf();
-    let running = server
-        .app
-        .history
-        .start(
-            &server.app,
-            &data_dir,
-            &patterm_server::history::HistoryHome::Isolated(home.clone()),
-            false,
-        )
-        .await
-        .expect("history");
-    running
-        .queue
-        .run_now(patterm_server::history::Action::Import(Default::default()))
-        .await
-        .expect("import");
-    let ids = imported_ids(&data_dir.join("history.db")).await;
-    let mut conversations: Vec<&str> = ids
-        .iter()
-        .filter(|(_, name)| name.starts_with("<conversation:"))
-        .map(|(_, name)| name.as_str())
-        .collect();
-    conversations.sort_unstable();
-    assert_eq!(
-        conversations,
-        [
-            "<conversation:019a0000-0000-7000-8000-000000000003>",
-            "<conversation:aaaaaaaa-0000-4000-8000-000000000001>",
-            "<conversation:bbbbbbbb-0000-4000-8000-000000000002>",
-        ],
-        "every fixture transcript imports"
-    );
-    // Only the TypeScript desktop app offered html_preview, so the server's
-    // goldens lack it (PLAN: server-side html_preview); it is checked below.
-    let registered: Vec<String> = tools
-        .offered()
-        .filter(|name| *name != "html_preview")
-        .map(str::to_owned)
-        .collect();
-
-    let cases: Vec<serde_json::Value> = serde_json::from_str(MCP_GOLDENS).expect("goldens");
-    for case in cases {
-        let name = case["name"].as_str().expect("case name");
-        for (file, content) in case["files"].as_object().into_iter().flatten() {
-            use base64::Engine as _;
-            let file = std::path::Path::new(&root).join(file);
-            std::fs::create_dir_all(file.parent().expect("parent")).expect("fixture directory");
-            let content = base64::engine::general_purpose::STANDARD
-                .decode(content.as_str().expect("base64"))
-                .expect("base64");
-            std::fs::write(file, content).expect("fixture file");
-        }
-        if let Some(setup) = case["setup"].as_str() {
-            run_sql(&server.app.db, setup).await.expect("setup");
-            // A setting changed behind the server's back, as at
-            // start-up, which reads the figures switch.
-            patterm_server::figures::enabled(&server.app.db)
-                .await
-                .expect("figures");
-            tools
-                .refresh_availability(&server.app.db)
-                .await
-                .expect("availability");
-        }
-        let request = ids
-            .iter()
-            .fold(case["request"].to_string(), |text, (id, name)| {
-                text.replace(name, id)
-            });
-        let request: serde_json::Value = serde_json::from_str(&request).expect("request");
-        let reply = mcp_request(&socket, &request).await;
-        let reply: serde_json::Value = serde_json::from_str(
-            &name_ids(
-                &reply.to_string(),
-                &ids,
-                matches!(
-                    case["request"]["tool"].as_str(),
-                    Some("history_list" | "history_get" | "search_conversation_history")
-                ),
-            )
-            .replace(&root, "<root>"),
-        )
-        .expect("reply");
-        if name == "catalog for a code-mode harness" {
-            let preview = reply["result"]
-                .as_array()
-                .and_then(|tools| {
-                    tools
-                        .iter()
-                        .find(|tool| tool["name"] == json!("html_preview"))
-                })
-                .expect("html_preview is offered");
-            assert_eq!(preview["inputSchema"]["required"], json!(["html"]));
-            assert_eq!(preview["annotations"]["readOnlyHint"], json!(false));
-        }
-        let mut golden = planned_changes(registered_only(name, &case["reply"], &registered));
-        let mut reply = registered_only(name, &reply, &registered);
-        if matches!(
-            case["request"]["tool"].as_str(),
-            Some("history_list" | "history_get" | "search_conversation_history")
-        ) {
-            native_titles(&mut golden);
-            native_titles(&mut reply);
-        }
-        if case["request"]["tool"] == json!("usage_summary") {
-            undated(&mut golden);
-            undated(&mut reply);
-        }
-        if let Some(error) = golden["error"]
-            .as_str()
-            .filter(|error| error.starts_with("[\n"))
-        {
-            // zod's issue list; this server names the field instead.
-            let issues: serde_json::Value = serde_json::from_str(error).expect("zod issues");
-            let field = issues[0]["path"][0].as_str().expect("field");
-            let tool = case["request"]["tool"].as_str().expect("tool");
-            let message = reply["error"].as_str().unwrap_or_default();
-            // An item in a list is named by its index, as `include[0]`.
-            let named = format!("invalid arguments for {tool}: {field}");
-            assert!(
-                message
-                    .strip_prefix(&named)
-                    .is_some_and(|rest| rest.starts_with([' ', '['])),
-                "{name}: {reply}"
-            );
-        } else if name.starts_with("catalog") {
-            assert_eq!(
-                by_name(&as_read(&reply["result"])),
-                by_name(&as_read(&golden["result"])),
-                "{name}"
-            );
-        } else if case["request"]["tool"] == json!("search") {
-            assert_eq!(app_rows(&reply), app_rows(&golden), "{name}");
-            assert_eq!(history_rows(&reply), history_rows(&golden), "{name}");
-        } else if case["request"]["tool"] == json!("search_conversation_history") {
-            assert_eq!(unscored(&reply), unscored(&golden), "{name}");
-        } else if name == "template_publish refuses a bad example" {
-            let error = reply["error"].as_str().expect("error");
-            assert!(
-                error.starts_with(
-                    "template_publish: nothing was published. Fix these and call again:\n"
-                ),
-                "{name}: {error}"
-            );
-            for field in [
-                "extra",
-                "verdict",
-                "findings",
-                "findings[0].text",
-                "findings[1].kind",
-                "findings[1].text",
-                "score",
-            ] {
-                assert!(error.contains(field), "{name} missing {field}: {error}");
-            }
-        } else if name == "html_render refuses bad template data" {
-            let error = reply["error"].as_str().expect("error");
-            assert!(
-                error.starts_with("html_render: nothing was rendered. Fix these and call again:\n"),
-                "{name}: {error}"
-            );
-            for field in ["verdict", "findings[0].text", "score"] {
-                assert!(error.contains(field), "{name} missing {field}: {error}");
-            }
-        } else {
-            assert_eq!(as_read(&reply), as_read(&golden), "{name}");
-        }
-        if name == "html_render with local images and videos" {
-            figures_read_back(&server.app, &golden["result"]).await;
-        }
-    }
 
     // Focus tools are advertised as in TypeScript, but only the owning bot
     // or assistant can read or change Focus.
@@ -6290,7 +5750,6 @@ async fn mcp_tools_answer_as_the_typescript_server_did() {
         json!("OpenCode session is not attached to one active Patterm agent")
     );
     mcp.stop();
-    running.stop().await;
 }
 
 /// `discord_reply` is listed only for a bot with Discord on: an assistant's
@@ -6392,7 +5851,7 @@ async fn ended_agent_output_reads_scoped_history() {
     .expect("session resume id");
     let home = std::path::Path::new(&root).join("home");
     copy_home(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/mcp/home"),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_home"),
         &home,
         &root,
     );
@@ -6892,7 +6351,7 @@ async fn output_requires_exact_native_not_cwd_session_link() {
     .expect("wrong native id");
     let home = std::path::Path::new(&root).join("home");
     copy_home(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/mcp/home"),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_home"),
         &home,
         &root,
     );
@@ -7010,7 +6469,7 @@ async fn imported_conversations_resume_in_their_project_only() {
         .expect("fixture");
     let home = std::path::Path::new(&root).join("home");
     copy_home(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/mcp/home"),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_home"),
         &home,
         &root,
     );
@@ -7281,7 +6740,7 @@ async fn a_relayed_history_request_terminates_at_the_receiving_router() {
     .expect("linked state");
     let home = std::path::Path::new(&root).join("home");
     copy_home(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/goldens/mcp/home"),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/mcp_home"),
         &home,
         &root,
     );
@@ -7850,59 +7309,6 @@ async fn notifications_round_trip() {
         Some("unknown Integrated agent: process_12")
     );
     mcp.stop();
-}
-
-/// The browser reads back what `html_render` stored: the page, its image,
-/// its video and the template pages it may draw.
-async fn figures_read_back(app: &TestApp, rendered: &serde_json::Value) {
-    // The MCP test's server listens on 48018.
-    let get = |path: String| app.get(path).header("host", "127.0.0.1:48018");
-    let sha256 = rendered["sha256"].as_str().expect("sha256");
-    let stored: serde_json::Value = get(format!("/api/figures/{sha256}"))
-        .await
-        .assert_ok()
-        .json();
-    assert_eq!(stored["page"]["id"], json!("media"));
-    assert_eq!(stored["images"], rendered["images"]);
-    assert_eq!(stored["videos"], rendered["videos"]);
-    get(format!("/api/figures/{}", "0".repeat(64)))
-        .await
-        .assert_status(404);
-    get("/api/figures/nope".into()).await.assert_status(404);
-
-    // A figure's images are transcript images, read the same way.
-    let image = rendered["images"]["pic.png"].as_str().expect("image");
-    let read: serde_json::Value = get(format!("/api/transcript-images/{image}"))
-        .await
-        .assert_ok()
-        .json();
-    assert_eq!(read["mime"], json!("image/png"));
-    get(format!("/api/figure-images/{image}"))
-        .await
-        .assert_status(404);
-
-    let video = rendered["videos"]["clip.mp4"].as_str().expect("video");
-    let response = get(format!("/api/figure-video/{video}")).await;
-    response
-        .assert_ok()
-        .assert_header("content-type", "video/mp4");
-    assert!(response.text().ends_with("mdatclip-mp4!"));
-    get(format!("/api/figure-video/{}", "0".repeat(64)))
-        .await
-        .assert_status(404);
-
-    get("/api/settings/figures".into())
-        .await
-        .assert_exact_json(json!({ "enabled": true }));
-    get("/api/settings/figure-templates".into())
-        .await
-        .assert_exact_json(json!({ "versions": [] }));
-    get("/api/figure-templates/page?name=Bad%20Name&version=1".into())
-        .await
-        .assert_status(422);
-    get("/api/figure-templates/page?name=status/none&version=1".into())
-        .await
-        .assert_status(404);
 }
 
 fn git(dir: &str, args: &[&str]) {

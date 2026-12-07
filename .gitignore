@@ -12,7 +12,7 @@ debug-pty-logs/
 .worktrees/
 .claude/
 # The MCP contract test's synthetic Claude Code transcripts.
-!/crates/patterm-server/tests/goldens/mcp/home/.claude/
+!/crates/patterm-server/tests/fixtures/mcp_home/.claude/
 .env*
 *.key
 minisign.key

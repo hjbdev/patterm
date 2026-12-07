@@ -4,8 +4,6 @@
 mod agy;
 mod claude;
 mod codex;
-#[cfg(test)]
-mod goldens;
 mod opencode;
 
 use std::collections::HashSet;

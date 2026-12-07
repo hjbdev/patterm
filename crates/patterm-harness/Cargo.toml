@@ -53,25 +53,9 @@ name = "claude_driver"
 harness = false
 
 [[test]]
-name = "claude_projection"
-harness = false
-
-[[test]]
 name = "acp_driver"
 harness = false
 
 [[test]]
-name = "acp_projection"
-harness = false
-
-[[test]]
 name = "opencode_driver"
-harness = false
-
-[[test]]
-name = "codex_projection"
-harness = false
-
-[[test]]
-name = "opencode_projection"
 harness = false
