@@ -10,7 +10,8 @@
 # before stopping patterm.service. Terminal and agent hosts are independent
 # transient units, so they keep running across the switch.
 #
-# Usage: install-rust.sh [--version VERSION] [--update]
+# Usage: install-rust.sh [--version VERSION] [--update] [--migrate]
+#                        [--secrets-key FILE] [--reserve-gib N]
 #        install-rust.sh --version VERSION --update --package FILE
 #                        --sha256 SHA256 --manifest FILE --signature FILE
 set -euo pipefail
@@ -29,7 +30,7 @@ CURRENT="$PATTERM_HOME/current"
 HEALTH_TIMEOUT=600
 
 usage() {
-  printf 'Usage: install-rust.sh [--version VERSION] [--update]\n\n--version  Install this version, such as 1.2.0, instead of the latest stable release.\n--update   Replace the running service and restart it.\n' >&2
+  printf 'Usage: install-rust.sh [--version VERSION] [--update] [--migrate [--secrets-key FILE] [--reserve-gib N]]\n\n--version      Install this version, such as 1.2.0, instead of the latest stable release.\n--update       Replace the running Rust service and restart it.\n--migrate      Migrate an existing TypeScript install and data directory to the Rust release.\n--secrets-key  Plain secrets.key exported from an Electron desktop install (with --migrate).\n--reserve-gib  Free disk reserve in GiB kept during data migration (with --migrate).\n' >&2
 }
 
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -101,12 +102,15 @@ in_use() {
   return 1
 }
 
-VERSION="" UPDATE=false
+VERSION="" UPDATE=false MIGRATE=false SECRETS_KEY="" RESERVE_GIB=""
 PACKAGE="" SHA256="" MANIFEST="" SIGNATURE=""
 while (( $# )); do
   case "$1" in
     --version) VERSION="${2:-}"; VERSION="${VERSION#v}"; [[ -n "$VERSION" ]] || { usage; exit 1; }; shift 2 ;;
     --update) UPDATE=true; shift ;;
+    --migrate) MIGRATE=true; shift ;;
+    --secrets-key) SECRETS_KEY="${2:-}"; [[ -n "$SECRETS_KEY" ]] || { usage; exit 1; }; shift 2 ;;
+    --reserve-gib) RESERVE_GIB="${2:-}"; [[ "$RESERVE_GIB" =~ ^[0-9]+$ ]] || fail '--reserve-gib must be a non-negative integer'; shift 2 ;;
     --package) PACKAGE="${2:-}"; shift 2 ;;
     --sha256) SHA256="${2:-}"; shift 2 ;;
     --manifest) MANIFEST="${2:-}"; shift 2 ;;
@@ -121,6 +125,15 @@ if [[ -n "$PACKAGE$SHA256$MANIFEST$SIGNATURE" ]]; then
   IN_APP=true
   [[ -n "$PACKAGE" && -n "$SHA256" && -n "$MANIFEST" && -n "$SIGNATURE" && -n "$VERSION" ]] \
     || fail 'an in-app install needs --version, --package, --sha256, --manifest and --signature'
+fi
+if $MIGRATE && $IN_APP; then
+  fail '--migrate cannot be combined with an in-app package update'
+fi
+if [[ -n "$SECRETS_KEY$RESERVE_GIB" ]] && ! $MIGRATE; then
+  fail '--secrets-key and --reserve-gib require --migrate'
+fi
+if [[ -n "$SECRETS_KEY" && ! -f "$SECRETS_KEY" ]]; then
+  fail "--secrets-key file does not exist: $SECRETS_KEY"
 fi
 [[ "$PUBLIC_KEY" != @* ]] || fail 'run the install-rust.sh attached to a release'
 [[ "$REPO" != @* || -n "${PATTERM_RELEASE_URL:-}" ]] \
@@ -142,8 +155,8 @@ SERVICE_ACTIVE=false
 if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet patterm.service; then
   SERVICE_ACTIVE=true
 fi
-if $SERVICE_ACTIVE && ! $UPDATE; then
-  fail 'the background service is running; rerun with --update to replace and restart it'
+if $SERVICE_ACTIVE && ! $UPDATE && ! $MIGRATE; then
+  fail 'the background service is running; rerun with --update (or --migrate from TypeScript) to replace and restart it'
 fi
 if $IN_APP && ! $SERVICE_ACTIVE; then
   fail 'an in-app update needs the patterm service running'
@@ -154,23 +167,44 @@ ORIGIN="$(env_file_value PATTERM_PUBLIC_ORIGIN)"
 DATA_DIR="$(env_file_value PATTERM_DATA_DIR)"
 DATA_DIR="${DATA_DIR:-${PATTERM_DATA_DIR:-$HOME/.local/share/patterm-server}}"
 
-# A Rust release replaces only a Rust install and Rust data. The TypeScript
-# release uses the same paths, and its data needs the separately verified M8
-# exchange before the Rust server may open it.
+# A Rust release replaces only a Rust install and Rust data unless --migrate
+# is passed to run the verified M8 cutover exchange before switching units.
 CURRENT_IS_RUST=false
 [[ -x "$CURRENT/target/release/patterm-server" ]] && CURRENT_IS_RUST=true
-if [[ -e "$CURRENT" && $CURRENT_IS_RUST == false ]]; then
-  fail "an existing TypeScript Patterm install was found in $PATTERM_HOME; run the documented M8 data exchange before installing the Rust release"
-fi
+HAS_TS_INSTALL=false
+[[ -e "$CURRENT" && $CURRENT_IS_RUST == false ]] && HAS_TS_INSTALL=true
+HAS_TS_UNIT=false
 if [[ -f "$UNIT_DIR/patterm.service" ]] && ! grep -q 'target/release/patterm-server' "$UNIT_DIR/patterm.service"; then
-  fail "the existing patterm.service unit is not a Rust release; run the documented M8 data exchange before installing the Rust release"
+  HAS_TS_UNIT=true
 fi
+HAS_TS_DATA=false
 if [[ -f "$DATA_DIR/app.db" && $CURRENT_IS_RUST == false && ! -f "$DATA_DIR/.patterm-rust" ]]; then
-  fail "the data in $DATA_DIR was not created by a Rust release; run the documented M8 data exchange before installing the Rust release"
+  HAS_TS_DATA=true
+fi
+
+if ! $MIGRATE; then
+  if $HAS_TS_INSTALL; then
+    fail "an existing TypeScript Patterm install was found in $PATTERM_HOME; rerun with --migrate (or run the documented M8 data exchange) before installing the Rust release"
+  fi
+  if $HAS_TS_UNIT; then
+    fail "the existing patterm.service unit is not a Rust release; rerun with --migrate (or run the documented M8 data exchange) before installing the Rust release"
+  fi
+  if $HAS_TS_DATA; then
+    fail "the data in $DATA_DIR was not created by a Rust release; rerun with --migrate (or run the documented M8 data exchange) before installing the Rust release"
+  fi
+else
+  if ! $HAS_TS_INSTALL && ! $HAS_TS_UNIT && ! $HAS_TS_DATA; then
+    if $CURRENT_IS_RUST; then
+      fail 'this install is already on a Rust release; rerun with --update instead'
+    fi
+    fail 'no existing TypeScript Patterm install or data was found to migrate; rerun without --migrate'
+  fi
 fi
 
 DOWNLOADS="$(mktemp -d)"
 STAGING=""
+IMPORT_STAGE=""
+DATA_MIGRATED=false
 SWAPPED=false
 APP_STARTED=false
 SERVICE_STOPPED=false
@@ -179,18 +213,31 @@ TARGET=""
 RELEASE_VERSION=""
 cleanup() {
   local status=$?
-  if (( status != 0 )) && $SWAPPED && ! $APP_STARTED; then
-    if [[ -n "$PREVIOUS_TARGET" ]]; then swap_current "$PREVIOUS_TARGET"; else rm -f "$CURRENT"; fi
-    if [[ -d "$DOWNLOADS/service-backup" ]]; then
-      for file in "$ENV_DIR/patterm.env" "$UNIT_DIR/patterm.service"; do
-        [[ ! -f "$DOWNLOADS/service-backup/$(basename "$file")" ]] \
-          || cp -p "$DOWNLOADS/service-backup/$(basename "$file")" "$file"
-      done
-      systemctl --user daemon-reload >/dev/null 2>&1 || true
-      if $SERVICE_STOPPED; then systemctl --user start patterm.service >/dev/null 2>&1 || true; fi
+  if (( status != 0 )); then
+    if $DATA_MIGRATED; then
+      if ! $APP_STARTED; then
+        printf 'error: installation failed after migrating %s. Do not start the old TypeScript server against it; restore the untouched .ts-backup-* directory beside %s if you need to roll back.\n' "$DATA_DIR" "$DATA_DIR" >&2
+      fi
+    else
+      if $SWAPPED && ! $APP_STARTED; then
+        if [[ -n "$PREVIOUS_TARGET" ]]; then swap_current "$PREVIOUS_TARGET"; else rm -f "$CURRENT"; fi
+        if [[ -d "$DOWNLOADS/service-backup" ]]; then
+          for file in "$ENV_DIR/patterm.env" "$UNIT_DIR/patterm.service"; do
+            [[ ! -f "$DOWNLOADS/service-backup/$(basename "$file")" ]] \
+              || cp -p "$DOWNLOADS/service-backup/$(basename "$file")" "$file"
+          done
+          systemctl --user daemon-reload >/dev/null 2>&1 || true
+        fi
+      fi
+      if $SERVICE_STOPPED && ! $APP_STARTED; then
+        systemctl --user start patterm.service >/dev/null 2>&1 || true
+      fi
     fi
   fi
   rm -rf "$DOWNLOADS" ${STAGING:+"$STAGING"}
+  if ! $DATA_MIGRATED && [[ -n "$IMPORT_STAGE" ]]; then
+    rm -rf "$IMPORT_STAGE" "${IMPORT_STAGE}.partial"
+  fi
   exit "$status"
 }
 trap cleanup EXIT
@@ -246,7 +293,9 @@ wait_healthy() {
     if curl --fail --silent --max-time 2 --output /dev/null "$health"; then return 0; fi
     if (( waited >= HEALTH_TIMEOUT )) || systemctl --user is-failed --quiet patterm.service; then
       printf 'error: patterm.service is not healthy at %s. Check: journalctl --user -u patterm.service -n 100\n' "$health" >&2
-      if [[ -n "$PREVIOUS_TARGET" ]]; then
+      if $DATA_MIGRATED; then
+        printf 'The migrated Rust data in %s is kept. Do not start the old TypeScript server against it; to roll back, stop patterm.service, restore the .ts-backup-* directory beside %s, and restore %s/patterm.service.ts-backup and %s/patterm.env.ts-backup.\n' "$DATA_DIR" "$DATA_DIR" "$UNIT_DIR" "$ENV_DIR" >&2
+      elif [[ -n "$PREVIOUS_TARGET" ]]; then
         printf 'The new version is kept because it may have migrated the databases. To recover, restore the pre-upgrade backup set, then point %s at %s.\n' "$CURRENT" "$PREVIOUS_TARGET" >&2
       else
         printf 'The first start failed; check the logs before reinstalling.\n' >&2
@@ -307,7 +356,7 @@ fi
 
 INSTALLED_VERSION=""
 [[ -f "$CURRENT/BUILD" ]] && INSTALLED_VERSION="$(sed -n 's/^version=//p' "$CURRENT/BUILD")"
-if [[ -n "$INSTALLED_VERSION" ]] && version_lt "$RELEASE_VERSION" "$INSTALLED_VERSION"; then
+if [[ -n "$INSTALLED_VERSION" ]] && ! { $MIGRATE && ! $CURRENT_IS_RUST; } && version_lt "$RELEASE_VERSION" "$INSTALLED_VERSION"; then
   fail "Patterm $INSTALLED_VERSION is newer than $RELEASE_VERSION. Restore that release's matching pre-upgrade backup set before running it."
 fi
 
@@ -357,10 +406,6 @@ rm -rf "$TARGET"
 mv "$NEW" "$TARGET"
 
 [[ -n "$PREVIOUS_TARGET" ]] || { if [[ -L "$CURRENT" ]]; then PREVIOUS_TARGET="$(readlink "$CURRENT")"; fi; }
-if [[ -n "$PREVIOUS_TARGET" ]]; then write_previous "$PREVIOUS_TARGET"; fi
-if [[ ! -f "$DATA_DIR/.patterm-rust" ]]; then
-  (umask 077; mkdir -p "$DATA_DIR"; printf 'rust-release\n' > "$DATA_DIR/.patterm-rust")
-fi
 
 mkdir -p "$DOWNLOADS/service-backup"
 for file in "$ENV_DIR/patterm.env" "$UNIT_DIR/patterm.service"; do
@@ -369,6 +414,27 @@ done
 if $SERVICE_ACTIVE; then
   systemctl --user stop patterm.service
   SERVICE_STOPPED=true
+fi
+
+if $MIGRATE; then
+  [[ ! -f "$ENV_DIR/patterm.env" ]] || install -m 0600 "$ENV_DIR/patterm.env" "$ENV_DIR/patterm.env.ts-backup"
+  [[ ! -f "$UNIT_DIR/patterm.service" ]] || install -m 0600 "$UNIT_DIR/patterm.service" "$UNIT_DIR/patterm.service.ts-backup"
+fi
+if $MIGRATE && $HAS_TS_DATA; then
+  IMPORT_SOURCE="$(realpath -e -- "$DATA_DIR")"
+  IMPORT_STAGE="${IMPORT_SOURCE}.rust-migrate.$$"
+  declare -a IMPORT_ARGS=(import "$IMPORT_SOURCE" "$IMPORT_STAGE" --cutover --ts-stopped --swap)
+  [[ -z "$RESERVE_GIB" ]] || IMPORT_ARGS+=(--reserve-gib "$RESERVE_GIB")
+  [[ -z "$SECRETS_KEY" ]] || IMPORT_ARGS+=(--secrets-key "$SECRETS_KEY")
+  printf 'Migrating TypeScript data in %s (this may take several minutes for large histories)...\n' "$DATA_DIR"
+  PATTERM_DATA_DIR="$IMPORT_SOURCE" "$TARGET/target/release/patterm-server" "${IMPORT_ARGS[@]}" \
+    || fail 'data migration failed; the existing TypeScript data and service were not replaced'
+  DATA_MIGRATED=true
+fi
+
+if [[ -n "$PREVIOUS_TARGET" ]]; then write_previous "$PREVIOUS_TARGET"; fi
+if [[ ! -f "$DATA_DIR/.patterm-rust" ]]; then
+  (umask 077; mkdir -p "$DATA_DIR"; printf 'rust-release\n' > "$DATA_DIR/.patterm-rust")
 fi
 
 SWAPPED=true
@@ -398,4 +464,7 @@ else
     *":$BIN_DIR:"*) ;;
     *) printf 'Add %s to your PATH to run patterm by name.\n' "$BIN_DIR" ;;
   esac
+fi
+if $DATA_MIGRATED; then
+  printf 'Your untouched TypeScript data backup is saved as %s.ts-backup-* — remove it once you have verified the Rust install.\n' "$DATA_DIR"
 fi
