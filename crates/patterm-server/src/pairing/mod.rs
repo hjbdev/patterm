@@ -1,5 +1,4 @@
-//! Paired hosts and the peer link between them: peer protocol v3
-//! (`docs/rust-rewrite/PEER-V3.md`).
+//! Paired hosts and the peer link between them (peer protocol v3).
 //!
 //! One WebSocket per pair at `/api/peer/link`. The host that paired dials;
 //! the other accepts. Both send `hello` first, and nothing else is read

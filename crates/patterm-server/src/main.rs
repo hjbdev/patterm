@@ -4,7 +4,7 @@
 //! - `patterm-server migrate` backs up `app.db` and runs its pending migrations.
 //! - `patterm-server migrate:status` lists what has run and what is pending.
 //! - `patterm-server import SOURCE TARGET` imports a TypeScript data
-//!   directory (see `docs/rust-rewrite/IMPORT.md`) and prints its report.
+//!   directory and prints its report.
 //! - `patterm-server install-service --output-dir DIR` renders the systemd
 //!   user unit and environment file for a Rust server install.
 //! - `patterm-server verify-release ...` verifies a local release manifest,

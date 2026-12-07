@@ -1,7 +1,6 @@
 //! Agents on paired hosts: addresses such as `workstation:process_7`,
 //! reads of another host's agents in a linked project, and durable
-//! messages between agents. The TypeScript `CrossHostService`, with peer
-//! protocol v3's bounds (`docs/rust-rewrite/PEER-V3.md`, "Messages").
+//! messages between agents. Implements peer protocol v3's message bounds.
 //!
 //! The sending host keeps each message `queued` until the other host
 //! answers, so a host being offline delays it but never loses it. One

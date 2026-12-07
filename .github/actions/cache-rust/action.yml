@@ -21,6 +21,21 @@ runs:
         key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
         restore-keys: |
           electron-${{ runner.os }}-${{ runner.arch }}-
+    - name: Ensure Rust toolchain meets workspace MSRV
+      shell: bash
+      run: |
+        if ! node -e '
+          const fs = require("node:fs");
+          const cp = require("node:child_process");
+          const req = fs.readFileSync("Cargo.toml", "utf8").match(/^rust-version\s*=\s*"([^"]+)"/m)?.[1];
+          const cur = cp.execFileSync("rustc", ["--version"], { encoding: "utf8" }).match(/rustc\s+(\d+\.\d+(?:\.\d+)?)/)?.[1];
+          const parse = (v) => v.split(".").map(Number);
+          const [a, b] = [parse(cur), parse(req)];
+          const ok = a[0] > b[0] || (a[0] === b[0] && (a[1] > b[1] || (a[1] === b[1] && (a[2] ?? 0) >= (b[2] ?? 0))));
+          process.exit(ok ? 0 : 1);
+        '; then
+          rustup update stable --no-self-update
+        fi
     - name: Identify the Rust toolchain
       id: toolchain
       shell: bash

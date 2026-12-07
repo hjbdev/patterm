@@ -5,3 +5,4 @@
 install.sh text eol=lf
 update.sh text eol=lf
 build.sh text eol=lf
+THIRD_PARTY_NOTICES.md linguist-generated=true

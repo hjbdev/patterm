@@ -1,6 +1,6 @@
 //! What a paired host's owner UI may run on this host: the default-deny
-//! tables for `client.api` and `client.socket`
-//! (`docs/rust-rewrite/PEER-V3.md`, "Owner UI plane").
+//! tables for `client.api` and `client.socket` on peer protocol v3's owner UI
+//! plane.
 //!
 //! They are ported from the TypeScript server, each entry naming where it
 //! came from:

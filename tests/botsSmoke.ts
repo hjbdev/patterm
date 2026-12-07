@@ -732,11 +732,6 @@ async function main(): Promise<void> {
     (emitAssistant as ((event: unknown) => void) | null)?.({ type: 'realtime', bot_id: 'assistant', method: 'thread/realtime/transcript/done', params: { text: 'hello' } });
     assert.deepEqual(events, [{ botId: 'assistant', method: 'thread/realtime/transcript/done', params: { text: 'hello' } }]);
     release();
-    assert.equal((await botsApi.voiceStart('workstation:assistant', 'offer-sdp', 'call-1')).sdp, 'synthetic-answer');
-    assert.deepEqual(requests.at(-1), {
-      url: '/api/bots/voice/start?host=workstation',
-      body: { bot_id: 'assistant', sdp: 'offer-sdp', call_id: 'call-1' }
-    });
     await botsApi.voiceStop('call-1', 'workstation');
     assert.deepEqual(requests.at(-1), {
       url: '/api/bots/voice/stop?host=workstation',

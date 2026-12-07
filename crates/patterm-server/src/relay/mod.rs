@@ -1,6 +1,5 @@
-//! The owner UI plane of peer protocol v3 (`docs/rust-rewrite/PEER-V3.md`,
-//! Part B): a paired host's agents, terminals and records shown and driven
-//! from this host's browsers.
+//! The owner UI plane of peer protocol v3: a paired host's agents, terminals
+//! and records shown and driven from this host's browsers.
 //!
 //! - [`allowlist`]: what may cross, default-deny, each entry naming its
 //!   TypeScript origin.

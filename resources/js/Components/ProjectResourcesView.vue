@@ -2,8 +2,8 @@
   <div class="h-full overflow-auto bg-background p-6">
     <div class="mx-auto max-w-6xl space-y-5">
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <h1 class="text-xl font-semibold tracking-tight">Worktrees</h1>
-        <div class="flex gap-1">
+        <h1 v-if="!phoneLayout" class="text-xl font-semibold tracking-tight">Worktrees</h1>
+        <div class="flex gap-1" :class="phoneLayout && 'ml-auto'">
           <Tooltip>
             <TooltipTrigger as-child>
               <Button variant="ghost" size="icon" class="h-8 w-8 text-muted-foreground" aria-label="Link worktree" @click="openForm('link')"><Link2 class="h-4 w-4" /></Button>
@@ -62,6 +62,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
 import type { ProjectWorkbench } from '../types';
 import { useWorkbench } from '../Composables/useWorkbench';
 import { pickServerDirectory } from '../lib/directoryPicker';
+import { phoneLayout } from '../lib/phoneLayout';
 import { processesApi, typedApi, worktreesApi } from '../api/client';
 import EmptyState from './EmptyState.vue';
 import { Button } from './ui/button';
