@@ -49,6 +49,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Renaming a session on the Rust server now updates the sidebar and its linked History title. Agents can rename sessions named at launch, and turning off generated titles preserves names chosen by an agent or the owner.
 - Fixed paired-host typed API routing and unified 401 handling in the UI, `GoalLog` timestamp ordering, voice state machine / control-watch / Focus inbox SQL races, and prompt, relay, history, and OpenCode wiring issues caught during the rewrite review.
 - `discord_reply` is listed only when Discord is on for the calling bot, and for an identity-free catalogue only while some bot has it on; the handler still checks the live setting before sending.
 - Stopping a paired Integrated agent no longer waits behind a prompt still awaiting its native acknowledgement, and leaving that agent's tab while the host is offline no longer restores a hidden subscription or control when the host returns. A remaining local observer is never given control the owning host did not grant.

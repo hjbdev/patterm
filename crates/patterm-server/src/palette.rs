@@ -349,7 +349,7 @@ async fn run_process_command(
             let name = text(input, "name")
                 .or_else(|| text(input, "value"))
                 .ok_or_else(|| AppError::refused("Name is required"))?;
-            processes::rename(app, process_id, &name).await?;
+            processes::rename(app, process_id, &name, processes::RenameSource::User).await?;
         }
         "close-finished" if !confirmed => {
             return Err(AppError::refused(
