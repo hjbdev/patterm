@@ -61,7 +61,7 @@ test('launcher dispatches GUI and headless launches without restarting services'
   }
 });
 
-test('updates stage before stopping the app and preserve terminal hosts and installed settings', { skip: linuxOnly }, () => {
+test('updates stage before stopping the app, migrate TypeScript installs, and preserve settings', { skip: linuxOnly }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-update-'));
   try {
     const source = path.join(root, 'source');
@@ -69,89 +69,189 @@ test('updates stage before stopping the app and preserve terminal hosts and inst
     const installed = path.join(home, '.local/share/patterm-desktop');
     const data = path.join(root, 'server-data');
     const configHome = path.join(home, '.config');
-    for (const directory of ['scripts', 'deploy', 'dist/mcp', 'dist/server/server', 'dist/renderer', 'node_modules/.bin', 'target/debug', 'target/release']) {
+    const unitDir = path.join(configHome, 'systemd/user');
+    const envFile = path.join(configHome, 'patterm/patterm.env');
+    const secretsKey = path.join(root, 'exported.key');
+    for (const directory of ['scripts/release', 'dist/renderer', 'target/debug', 'target/release']) {
       fs.mkdirSync(path.join(source, directory), { recursive: true });
     }
-    for (const file of ['install.sh', 'update.sh', 'scripts/install-service.mjs', 'scripts/patterm.sh', 'scripts/start-tailscale-service.mjs', 'deploy/patterm.service', 'deploy/patterm-terminal@.service']) {
+    for (const file of ['install.sh', 'update.sh', 'scripts/release/patterm-rust.sh']) {
       fs.copyFileSync(file, path.join(source, file));
     }
     fs.writeFileSync(path.join(source, 'package.json'), '{"version":"new"}\n');
     for (const file of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) fs.writeFileSync(path.join(source, file), 'notice');
-    for (const file of ['dist/mcp/patterm-mcp.js', 'dist/server/server/main.js', 'dist/renderer/index.html']) fs.writeFileSync(path.join(source, file), 'new');
+    fs.writeFileSync(path.join(source, 'dist/renderer/index.html'), 'new');
+    fs.writeFileSync(secretsKey, '0123456789abcdef0123456789abcdef', { mode: 0o600 });
+
     const executable = (filename, script) => fs.writeFileSync(filename, `#!/bin/bash\n${script}\n`, { mode: 0o755 });
-    executable(path.join(source, 'node_modules/.bin/electron'), 'exit 0');
-    for (const profile of ['debug', 'release']) executable(path.join(source, `target/${profile}/patterm-terminal-core`), `echo ${profile}`);
+    const makeServerStub = (profile, tag) => executable(path.join(source, `target/${profile}/patterm-server`), `
+# profile=${profile} tag=${tag}
+cmd="\${1:-}"; shift || true
+if [[ "$cmd" == install-service ]]; then
+  out="" app_root="" data_dir="" port="8787" origin="http://127.0.0.1:8787"
+  while (( $# )); do
+    case "$1" in
+      --output-dir) out="$2"; shift 2 ;;
+      --app-root) app_root="$2"; shift 2 ;;
+      --data-dir) data_dir="$2"; shift 2 ;;
+      --port) port="$2"; shift 2 ;;
+      --public-origin) origin="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  mkdir -p "$out"
+  cat > "$out/patterm.env" <<EOF
+PATTERM_DATA_DIR="$data_dir"
+PATTERM_PORT="$port"
+PATTERM_PUBLIC_ORIGIN="$origin"
+EOF
+  cat > "$out/patterm.service" <<EOF
+[Service]
+WorkingDirectory=$app_root
+ExecStart=$app_root/target/release/patterm-server
+EOF
+  exit 0
+fi
+if [[ "$cmd" == import ]]; then
+  src="$1"; stage="$2"
+  echo "import data=$PATTERM_DATA_DIR args=$*" >> "$CALLS"
+  [[ "$PATTERM_DATA_DIR" == "$src" ]] || { echo "PATTERM_DATA_DIR mismatch" >&2; exit 2; }
+  [[ ! -e "$src/.patterm-rust" ]] || { echo "marker present before import" >&2; exit 2; }
+  mkdir -p "$stage"
+  if [[ "\${IMPORT_STATUS:-0}" != 0 ]]; then
+    exit "$IMPORT_STATUS"
+  fi
+  printf 'rust-db\\n' > "$stage/app.db"
+  mv "$src" "\${src}.ts-backup-20261207-140000"
+  mv "$stage" "$src"
+  exit 0
+fi
+exit 1`);
+
+    for (const profile of ['debug', 'release']) {
+      makeServerStub(profile, 'v1');
+      for (const bin of ['patterm-host', 'patterm-mcp']) {
+        executable(path.join(source, `target/${profile}/${bin}`), `echo ${profile}-${bin}`);
+      }
+    }
     executable(path.join(source, 'build.sh'), 'echo "build $*" >> "$CALLS"\nexit "${BUILD_STATUS:-0}"');
     fs.mkdirSync(path.join(root, 'bin'));
-    executable(path.join(root, 'bin/pnpm'), 'echo "pnpm $*" >> "$CALLS"\nexit "${SERVER_BUILD_STATUS:-0}"');
     executable(path.join(root, 'bin/systemctl'), 'echo "systemctl $*" >> "$CALLS"\nif [[ "$2" == start ]]; then exit "${START_STATUS:-0}"; fi');
     executable(path.join(root, 'bin/update-desktop-database'), 'exit 0');
     executable(path.join(root, 'bin/curl'), 'echo "curl ${@: -1}" >> "$CALLS"\nexit "${HEALTH_STATUS:-0}"');
-    fs.mkdirSync(installed, { recursive: true });
+
+    // Seed an existing TypeScript install, unit, env, and data directory.
+    fs.mkdirSync(path.join(installed, 'dist/server/server'), { recursive: true });
+    fs.writeFileSync(path.join(installed, 'dist/server/server/main.js'), 'legacy-ts');
     fs.writeFileSync(path.join(installed, 'old-app'), 'retained until update succeeds');
-    fs.mkdirSync(path.join(data, 'terminal-hosts/old'), { recursive: true });
-    fs.writeFileSync(path.join(data, 'terminal-hosts/old/terminal-core'), 'running old host');
+    fs.mkdirSync(data, { recursive: true });
+    fs.writeFileSync(path.join(data, 'app.db'), 'ts-db');
     fs.mkdirSync(path.join(configHome, 'patterm'), { recursive: true });
-    const envFile = path.join(configHome, 'patterm/patterm.env');
+    fs.mkdirSync(unitDir, { recursive: true });
     fs.writeFileSync(envFile, `PATTERM_PORT="9797"\nPATTERM_PUBLIC_ORIGIN="http://localhost:9797"\nPATTERM_DATA_DIR="${data}"\n`);
+    fs.writeFileSync(path.join(unitDir, 'patterm.service'), `[Service]\nExecStart=/usr/bin/node ${installed}/dist/server/server/main.js\n`);
+
     const log = path.join(root, 'calls');
     const run = (extra = {}, args = []) => {
       fs.writeFileSync(log, '');
       const result = spawnSync('bash', [path.join(source, 'update.sh'), ...args], {
-        encoding: 'utf8', env: { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, HOME: home, XDG_DATA_HOME: path.join(home, '.local/share'), XDG_CONFIG_HOME: configHome, CALLS: log, ...extra }
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, HOME: home, XDG_DATA_HOME: path.join(home, '.local/share'), XDG_CONFIG_HOME: configHome, CALLS: log, ...extra },
       });
       return { ...result, calls: fs.readFileSync(log, 'utf8') };
     };
-    const failed = run({ BUILD_STATUS: '1' });
-    assert.notEqual(failed.status, 0);
-    assert.doesNotMatch(failed.calls, /systemctl/);
-    assert.equal(fs.readFileSync(path.join(installed, 'old-app'), 'utf8'), 'retained until update succeeds');
+
+    // Refuses to replace a TypeScript install without --migrate.
+    const refused = run();
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.stderr, /--migrate/);
+    assert.equal(refused.calls, '');
+
+    // Rejects unknown flags and migrate-only flags without --migrate.
     assert.notEqual(run({}, ['--verbose']).status, 0);
-    fs.renameSync(path.join(source, 'dist/mcp/patterm-mcp.js'), path.join(source, 'dist/mcp/hidden.js'));
-    const incomplete = run();
+    assert.notEqual(run({}, ['--reserve-gib', '4']).status, 0);
+
+    // Failed build leaves the TypeScript install untouched without calling systemctl.
+    const failedBuild = run({ BUILD_STATUS: '1' }, ['--migrate']);
+    assert.notEqual(failedBuild.status, 0);
+    assert.doesNotMatch(failedBuild.calls, /systemctl/);
+    assert.equal(fs.readFileSync(path.join(installed, 'old-app'), 'utf8'), 'retained until update succeeds');
+
+    // Missing required Rust binary fails before systemctl.
+    fs.renameSync(path.join(source, 'target/release/patterm-mcp'), path.join(source, 'target/release/patterm-mcp.hidden'));
+    const incomplete = run({}, ['--migrate']);
     assert.notEqual(incomplete.status, 0);
     assert.doesNotMatch(incomplete.calls, /systemctl/);
     assert.equal(fs.readFileSync(path.join(installed, 'old-app'), 'utf8'), 'retained until update succeeds');
-    fs.renameSync(path.join(source, 'dist/mcp/hidden.js'), path.join(source, 'dist/mcp/patterm-mcp.js'));
-    let result = run();
+    fs.renameSync(path.join(source, 'target/release/patterm-mcp.hidden'), path.join(source, 'target/release/patterm-mcp'));
+
+    // Failed data import restores the TypeScript service and leaves data/app untouched.
+    const failedImport = run({ IMPORT_STATUS: '1' }, ['--migrate', '--reserve-gib', '4']);
+    assert.notEqual(failedImport.status, 0);
+    assert.match(failedImport.stderr, /data migration failed/);
+    assert.equal(fs.readFileSync(path.join(data, 'app.db'), 'utf8'), 'ts-db');
+    assert.equal(fs.existsSync(path.join(data, '.patterm-rust')), false);
+    assert.equal(fs.readFileSync(path.join(installed, 'old-app'), 'utf8'), 'retained until update succeeds');
+    assert.match(failedImport.calls, /systemctl --user stop patterm\.service\nimport .*\nsystemctl --user daemon-reload\nsystemctl --user start patterm\.service\n$/);
+    assert.equal(fs.readdirSync(root).filter((name) => name.includes('.rust-migrate.')).length, 0);
+
+    // Successful --migrate converts data, switches to the Rust server, and preserves settings.
+    let result = run({}, ['--migrate', '--reserve-gib', '4', '--secrets-key', secretsKey]);
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.calls, 'build \nsystemctl --user is-active --quiet patterm.service\nsystemctl --user stop patterm.service\nsystemctl --user daemon-reload\nsystemctl --user start patterm.service\ncurl http://127.0.0.1:9797/health\n');
-    assert.equal(fs.readFileSync(path.join(installed, 'dist/server/server/main.js'), 'utf8'), 'new');
-    assert.match(fs.readFileSync(path.join(installed, 'resources/native/patterm-terminal-core'), 'utf8'), /release/, 'the desktop app gets the release sidecar by default');
+    assert.match(result.calls, /^build \nsystemctl --user is-active --quiet patterm\.service\nsystemctl --user stop patterm\.service\nimport /);
+    assert.match(result.calls, new RegExp(`--cutover --ts-stopped --swap --reserve-gib 4 --secrets-key ${secretsKey}`));
+    assert.match(result.calls, /systemctl --user daemon-reload\nsystemctl --user start patterm\.service\ncurl http:\/\/127\.0\.0\.1:9797\/health\n$/);
+    assert.equal(fs.readFileSync(path.join(data, 'app.db'), 'utf8'), 'rust-db\n');
+    assert.ok(fs.existsSync(path.join(data, '.patterm-rust')));
+    assert.ok(fs.existsSync(`${data}.ts-backup-20261207-140000/app.db`));
+    assert.ok(fs.existsSync(path.join(unitDir, 'patterm.service.ts-backup')));
+    assert.ok(fs.existsSync(path.join(configHome, 'patterm/patterm.env.ts-backup')));
     assert.equal(fs.existsSync(path.join(installed, 'old-app')), false);
     assert.equal(fs.readFileSync(path.join(`${installed}.previous`, 'old-app'), 'utf8'), 'retained until update succeeds');
-    assert.match(fs.readFileSync(path.join(installed, 'BUILD'), 'utf8'), /^version=new\ncommit=/);
-    assert.equal(fs.readFileSync(path.join(data, 'terminal-hosts/old/terminal-core'), 'utf8'), 'running old host');
+    assert.match(fs.readFileSync(path.join(installed, 'target/release/patterm-server'), 'utf8'), /# profile=release tag=v1/);
+    assert.match(fs.readFileSync(path.join(installed, 'BUILD'), 'utf8'), /^version=new\ncommit=.*\nprofile=release\n/m);
     const config = fs.readFileSync(envFile, 'utf8');
     assert.match(config, /^PATTERM_PORT="9797"$/m);
-    assert.match(config, /^PATTERM_TERMINAL_SERVICE="patterm-terminal"$/m);
+    assert.match(config, /^PATTERM_PUBLIC_ORIGIN="http:\/\/localhost:9797"$/m);
     assert.ok(config.includes(`PATTERM_DATA_DIR="${data}"`));
-    assert.ok(config.includes(`PATTERM_SIDECAR="${installed}/target/release/patterm-terminal-core"`));
-    assert.ok(fs.existsSync(path.join(configHome, 'systemd/user/patterm-terminal@.service')));
+    assert.match(fs.readFileSync(path.join(unitDir, 'patterm.service'), 'utf8'), new RegExp(`ExecStart=${installed}/target/release/patterm-server`));
     assert.deepEqual(fs.readdirSync(path.dirname(installed)).sort(), ['applications', 'patterm-desktop', 'patterm-desktop.previous']);
-    fs.writeFileSync(path.join(source, 'dist/server/server/main.js'), 'newer');
+
+    // Once on Rust, --migrate is rejected.
+    const alreadyMigrated = run({}, ['--migrate']);
+    assert.notEqual(alreadyMigrated.status, 0);
+    assert.match(alreadyMigrated.stderr, /already on the Rust server/);
+
+    // Subsequent Rust->Rust update: failed start keeps the replaced build for manual rollback.
+    makeServerStub('release', 'v2');
     result = run({ START_STATUS: '1' });
     assert.notEqual(result.status, 0);
-    assert.equal(fs.readFileSync(path.join(installed, 'dist/server/server/main.js'), 'utf8'), 'newer');
+    assert.match(fs.readFileSync(path.join(installed, 'target/release/patterm-server'), 'utf8'), /tag=v2/);
     assert.match(result.stdout, /Do not run it against migrated databases/);
     const previous = fs.readdirSync(path.dirname(installed)).find((entry) => entry.includes('.staging.') && entry.endsWith('.previous'));
     assert.ok(previous);
-    assert.equal(fs.readFileSync(path.join(path.dirname(installed), previous, 'dist/server/server/main.js'), 'utf8'), 'new');
+    assert.match(fs.readFileSync(path.join(path.dirname(installed), previous, 'target/release/patterm-server'), 'utf8'), /tag=v1/);
     assert.ok(result.stderr.includes(`with ${path.join(path.dirname(installed), previous)} and`), 'a failed start points the rollback at the build it replaced');
     assert.equal(result.calls.match(/systemctl --user start/g).length, 1);
     fs.rmSync(path.join(path.dirname(installed), previous), { recursive: true });
-    fs.writeFileSync(path.join(source, 'dist/server/server/main.js'), 'newest');
+
     // A service that starts but never serves keeps the replaced build for a rollback.
+    makeServerStub('release', 'v3');
     result = run({ HEALTH_STATUS: '1' });
     assert.notEqual(result.status, 0);
     assert.match(result.stderr, /not healthy at http:\/\/127\.0\.0\.1:9797\/health/);
     assert.match(result.stderr, /To roll back/);
-    assert.equal(fs.readFileSync(path.join(`${installed}.previous`, 'dist/server/server/main.js'), 'utf8'), 'newer');
+    assert.match(fs.readFileSync(path.join(`${installed}.previous`, 'target/release/patterm-server'), 'utf8'), /tag=v2/);
+
+    // --debug builds and installs the debug profile into target/release/.
+    makeServerStub('debug', 'dbg1');
     result = run({}, ['--debug']);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.calls, /^build --debug\n/);
-    assert.match(fs.readFileSync(path.join(installed, 'resources/native/patterm-terminal-core'), 'utf8'), /debug/, '--debug keeps the debug sidecar for the desktop app');
-    assert.ok(fs.readFileSync(envFile, 'utf8').includes(`PATTERM_SIDECAR="${installed}/target/release/patterm-terminal-core"`), 'the service keeps the release sidecar');
+    assert.match(fs.readFileSync(path.join(installed, 'target/release/patterm-server'), 'utf8'), /# profile=debug tag=dbg1/);
+    assert.match(fs.readFileSync(path.join(installed, 'target/release/patterm-host'), 'utf8'), /debug-patterm-host/);
+    assert.match(fs.readFileSync(path.join(installed, 'BUILD'), 'utf8'), /^profile=debug$/m);
+    assert.match(fs.readFileSync(envFile, 'utf8'), /^PATTERM_PORT="9797"$/m);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

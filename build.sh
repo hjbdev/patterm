@@ -22,16 +22,26 @@ if ! command_exists pnpm; then
 fi
 
 if ! command_exists cargo; then
-  printf 'error: cargo is required to build the terminal sidecar\n' >&2
+  printf 'error: cargo is required to build Patterm\n' >&2
   exit 1
 fi
 
 cd "$SCRIPT_DIR"
 
 pnpm install --frozen-lockfile
-# build:server builds the renderer, MCP shim and release sidecar for both apps.
-pnpm run build:main
-pnpm run build:server
-if $DEBUG; then pnpm run build:sidecar; fi
+pnpm run build:renderer
 
-printf 'Production build complete.\n'
+CARGO_ARGS=(build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim)
+if ! $DEBUG; then
+  CARGO_ARGS+=(--release)
+fi
+if command_exists pkg-config && pkg-config --exists webkit2gtk-4.1 gtk+-3.0 libsoup-3.0; then
+  CARGO_ARGS+=(-p patterm-shell)
+fi
+cargo "${CARGO_ARGS[@]}"
+
+if $DEBUG; then
+  printf 'Debug build complete.\n'
+else
+  printf 'Production build complete.\n'
+fi

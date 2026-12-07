@@ -37,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Linux releases (`.github/workflows/release.yml`) and the repo-root source installer (`build.sh`, `install.sh`, `update.sh`) now build, package, and deploy the Rust server (`patterm-server`, `patterm-host`, `patterm-mcp`, and `patterm-shell`) with `install.sh` / `update.sh --migrate` (plus optional `--secrets-key` and `--reserve-gib`) automating the one-time cutover from TypeScript installs while keeping untouched `.ts-backup-*` data and unit backups.
 - The Rust server runs on plain `axum` and `sqlx` (`database::Database` single-writer + multi-reader pools, squashed `.sql` migrations, explicit `Arc<AppState>` (`App`), and `events::dispatch`), with unified `ApiRouter` route registration and `patterm-protocol` `schemars` + `tool_family` metadata.
 - Simplified and deduplicated the Rust rewrite and UI: dropped `patterm-staging` and redundant helper/validation shims in favor of `jiff`, `ignore`, compiled `jsonschema`, shared util/hex helpers, and focused submodules across `agents/prompts`, `routines`, `timers`, `pairing`, and `cross_host`.
 - Settings › Telemetry and the About update prompt on Rust-served pages now show field-level validation errors (`AppError::Validation`) next to the field, instead of one generic failure; JSON bodies keep the same typed limits and MCP callers keep their action-level checks.
