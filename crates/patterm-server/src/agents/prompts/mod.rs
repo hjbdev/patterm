@@ -85,6 +85,14 @@ pub struct Resolved {
     /// native acceptance.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub routine_fallback: Option<crate::routines::launch::Fallback>,
+    /// Distinguishes user chat / Discord turns from silent background wakeups
+    /// on bots (`BotPresence` typing indicator).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot_turn_origin: Option<crate::bots::presence::TurnOrigin>,
+    /// Automatic 1-shot nudge sent when a bot turn ends without calling
+    /// `send_chat_message`, `discord_reply`, or `stay_quiet`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_bot_nudge: bool,
 }
 
 impl Resolved {
@@ -503,6 +511,12 @@ impl Agents {
                 {
                     return Err(Failed::Dropped);
                 }
+                if !resolved.is_bot_nudge
+                    && resolved.bot_turn_origin == Some(crate::bots::presence::TurnOrigin::User)
+                    && let Ok(Some(bot_id)) = app.bots.bot_for(&app.db, process_id).await
+                {
+                    app.bots.mark_user_turn(app, &bot_id, process_id);
+                }
                 app.harnesses
                     .command(&session_id, Command::Prompt(resolved.prompt(message_id)))
                     .await
@@ -565,6 +579,48 @@ impl Agents {
             Resolved {
                 text: text.to_owned(),
                 preserve_attention,
+                bot_turn_origin: Some(crate::bots::presence::TurnOrigin::Background),
+                ..Resolved::default()
+            },
+        )
+        .await
+    }
+
+    /// Direct user message to a bot (e.g., mirrored Discord DM/mention) that
+    /// enables live user-turn typing presence and resets auto-nudge state.
+    pub async fn send_bot_user_text(
+        &self,
+        app: &App,
+        process_id: &str,
+        text: &str,
+    ) -> AppResult<AgentSent> {
+        self.send(
+            app,
+            process_id,
+            Resolved {
+                text: text.to_owned(),
+                bot_turn_origin: Some(crate::bots::presence::TurnOrigin::User),
+                ..Resolved::default()
+            },
+        )
+        .await
+    }
+
+    /// One-shot automatic nudge asking a bot to either call `send_chat_message`
+    /// (`discord_reply` for Discord) or `stay_quiet` without resetting the nudge guard.
+    pub async fn send_bot_nudge(
+        &self,
+        app: &App,
+        process_id: &str,
+        text: &str,
+    ) -> AppResult<AgentSent> {
+        self.send(
+            app,
+            process_id,
+            Resolved {
+                text: text.to_owned(),
+                preserve_attention: true,
+                is_bot_nudge: true,
                 ..Resolved::default()
             },
         )
@@ -588,6 +644,7 @@ impl Agents {
                 text: text.to_owned(),
                 source_scopes,
                 routine_fallback,
+                bot_turn_origin: Some(crate::bots::presence::TurnOrigin::Background),
                 ..Resolved::default()
             },
         )
@@ -724,6 +781,8 @@ impl Agents {
             process_id,
             Some(&resolved.text),
             resolved.preserve_attention,
+            resolved.bot_turn_origin,
+            resolved.is_bot_nudge,
         )
         .await;
     }
@@ -733,7 +792,15 @@ impl Agents {
     /// text: that would outlive the admission and could carry revoked
     /// content into a later native command.
     async fn focus_admitted(&self, app: &App, process_id: &str) {
-        self.admitted_inner(app, process_id, None, false).await;
+        self.admitted_inner(
+            app,
+            process_id,
+            None,
+            false,
+            Some(crate::bots::presence::TurnOrigin::Background),
+            false,
+        )
+        .await;
     }
 
     async fn admitted_inner(
@@ -742,7 +809,30 @@ impl Agents {
         process_id: &str,
         title_prompt: Option<&str>,
         preserve_attention: bool,
+        bot_turn_origin: Option<crate::bots::presence::TurnOrigin>,
+        is_bot_nudge: bool,
     ) {
+        if !is_bot_nudge {
+            match bot_turn_origin {
+                Some(crate::bots::presence::TurnOrigin::User) => {
+                    if let Ok(Some(bot_id)) = app.bots.bot_for(&app.db, process_id).await {
+                        app.bots.mark_user_turn(app, &bot_id, process_id);
+                    } else {
+                        app.bots.clear_turn_nudge(process_id);
+                    }
+                }
+                Some(crate::bots::presence::TurnOrigin::Background) => {
+                    if let Ok(Some(bot_id)) = app.bots.bot_for(&app.db, process_id).await {
+                        app.bots.mark_background_turn(app, &bot_id, process_id);
+                    } else {
+                        app.bots.clear_turn_nudge(process_id);
+                    }
+                }
+                None => {
+                    app.bots.clear_turn_nudge(process_id);
+                }
+            }
+        }
         // New work starts a new failure episode.
         if let Err(error) = crate::notifications::activity::prompt_dispatched(app, process_id).await
         {

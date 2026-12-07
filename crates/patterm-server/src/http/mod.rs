@@ -2,6 +2,7 @@
 
 mod agent_files;
 mod agents;
+mod automations;
 mod body;
 mod bots;
 pub(crate) mod browser;
@@ -151,6 +152,7 @@ pub fn router_with_channels(app: App) -> (Router, Vec<String>) {
         .merge(context::routes())
         .merge(timers::routes())
         .merge(routines::routes())
+        .merge(automations::routes())
         .merge(harnesses::routes())
         .merge(search::routes())
         .merge(figures::routes())

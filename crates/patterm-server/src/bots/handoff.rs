@@ -84,7 +84,10 @@ pub async fn build(
         helpers,
         ..Handoff::default()
     };
-    if let (Some(prior), Some(history)) = (prior, history) {
+    let message_turns = recent_bot_message_turns(db, bot_id).await;
+    if !message_turns.is_empty() {
+        handoff.turns = message_turns;
+    } else if let (Some(prior), Some(history)) = (prior, history) {
         match recent_turns(history, project_id, &prior).await {
             Ok(Some((conversation_id, turns))) => {
                 handoff.conversation_id = Some(clean(&conversation_id));
@@ -97,6 +100,36 @@ pub async fn build(
         }
     }
     Ok((!handoff.turns.is_empty() || !handoff.helpers.is_empty()).then_some(handoff))
+}
+
+async fn recent_bot_message_turns(db: &Database, bot_id: &str) -> Vec<String> {
+    let Ok(recent) =
+        crate::bots::messages::recent_text(db, bot_id, i64::try_from(TURN_LIMIT).unwrap_or(20))
+            .await
+    else {
+        return Vec::new();
+    };
+    let mut turns = VecDeque::new();
+    let mut used = 0;
+    for msg in recent.into_iter().rev() {
+        let text = clean(&msg.text);
+        if text.is_empty() {
+            continue;
+        }
+        let label = match msg.role {
+            patterm_protocol::bots::BotMessageRole::User => "User",
+            patterm_protocol::bots::BotMessageRole::Bot => "Assistant",
+            patterm_protocol::bots::BotMessageRole::Event => continue,
+        };
+        let line = format!("{label}: {}", clip(&text));
+        let length = line.encode_utf16().count();
+        if used + length + 1 > CHAR_BUDGET {
+            break;
+        }
+        used += length + 1;
+        turns.push_front(line);
+    }
+    turns.into()
 }
 
 /// The earlier conversation's newest user and assistant turns, oldest

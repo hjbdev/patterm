@@ -500,6 +500,7 @@ fn default_assistant(legacy: Option<&Legacy>, presets: &HarnessPresetSettings) -
         focus: true,
         requests: false,
         discord: Default::default(),
+        pinned: false,
     }
 }
 

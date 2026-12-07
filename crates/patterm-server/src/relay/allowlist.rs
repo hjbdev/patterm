@@ -206,6 +206,7 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/api/settings/bots", "settings_bots_get"),
     route("PUT", "/api/settings/bots", "settings_bots_update"),
     route("GET", "/api/bots/{bot}/state", "bot_state"),
+    route("GET", "/api/bots/{bot}/messages", "bot_messages"),
     route("POST", "/api/bots/{bot}/start", "bot_start"),
     route("PUT", "/api/bots/{bot}/focus", "bot_set_focus_mode"),
     // BROWSER_TOOLS: DISCORD_TOOLS. A paired host's bot saves and reads its
@@ -225,6 +226,31 @@ pub const ROUTES: &[Route] = &[
     route("GET", "/api/routines/{routine}/runs", "routine_runs"),
     route("GET", "/api/routine-runs", "routine_log"),
     route("GET", "/api/routine-runs/{run}", "routine_run"),
+    route("GET", "/api/automations", "automation_list"),
+    route("POST", "/api/automations", "automation_create"),
+    route("GET", "/api/automations/{automation}", "automation_get"),
+    route(
+        "PUT",
+        "/api/automations/{automation}",
+        "automation_update",
+    ),
+    route(
+        "DELETE",
+        "/api/automations/{automation}",
+        "automation_delete",
+    ),
+    route(
+        "POST",
+        "/api/automations/{automation}/run",
+        "automation_run_now",
+    ),
+    route(
+        "GET",
+        "/api/automations/{automation}/runs",
+        "automation_runs",
+    ),
+    route("GET", "/api/automation-runs", "automation_log"),
+    route("GET", "/api/automation-runs/{run}", "automation_run"),
     // BROWSER_TOOLS: status labels.
     route(
         "GET",
@@ -398,6 +424,7 @@ pub const OPERATIONS: &[Operation] = &[
     operation("patterm:agent:close-answer", "close_request_answer"),
     // allowedTools extras: bots restart over the socket under control.
     operation("patterm:bot:restart", "bot_restart"),
+    operation("patterm:bot:send", "bot_send"),
     // allowedTools extras: SECRET_CONTROL_TOOLS.
     operation("patterm:secrets:save", "secret_save"),
     operation("patterm:secrets:remove", "secret_remove"),

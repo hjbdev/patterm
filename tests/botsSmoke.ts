@@ -61,6 +61,7 @@ async function main(): Promise<void> {
   assert.equal(seeded.voice.enabled, true);
   assert.equal(seeded.digests, true);
   assert.equal(seeded.focus, true);
+  assert.equal(seeded.pinned, false);
   // Its settings from before it was a bot carry over.
   const legacySettings = { enabled: false, voice: 'cove', presetId: 'preset_codex_fast', forwardNotifications: false, voiceProfile: 'patterm', voiceAcknowledgements: 'off', userName: 'Sam', memoryEnabled: true, memoryBudgetTokens: 8000 };
   const legacy = readBotSettings({}, legacySettings);
@@ -95,6 +96,8 @@ async function main(): Promise<void> {
   assert.equal(restartNeed(fable, { ...fable, model: 'opus' }), 'settings');
   assert.equal(restartNeed(fable, { ...fable, instructions: 'Be terse.' }), 'settings');
   assert.equal(restartNeed(fable, { ...fable, avatar: { ...fable.avatar, look: randomLook(2) } }), null);
+  assert.equal(restartNeed(fable, { ...fable, pinned: true }), null);
+  assert.equal(parseBotSettings({ bots: [{ ...fable, pinned: true }] }, seeded, presets).bots[1]?.pinned, true);
   // From Settings, a browser takes control of the bot's session before it
   // restarts it, and lets go afterwards; the desktop restarts directly.
   const calls: string[] = [];
@@ -151,7 +154,7 @@ async function main(): Promise<void> {
   delete globals.window;
   // Bots saved before these options read with them off.
   const older = readBotSettings({ bots: [{ id: 'b1', name: 'Fable', presetId: 'preset_default_claude', avatar: { kind: 'face', look, emoji: null, picture: null }, purview: { kind: 'none' }, instructions: '', memory: true }] }).bots[1]!;
-  assert.deepEqual([older.enabled, older.voice.enabled, older.digests, older.focus, older.memoryBudgetTokens], [true, false, false, false, 4000]);
+  assert.deepEqual([older.enabled, older.voice.enabled, older.digests, older.focus, older.memoryBudgetTokens, older.pinned], [true, false, false, false, 4000, false]);
 
   // Purview: none, chosen projects, or all.
   assert.equal(purviewAllows({ kind: 'none' }, 'p'), false);

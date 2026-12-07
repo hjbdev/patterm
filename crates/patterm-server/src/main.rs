@@ -19,6 +19,7 @@ use axum::serve::ListenerExt as _;
 use patterm_server::access::ServerAccess;
 use patterm_server::agents::Agents;
 use patterm_server::app::{App, AppOverrides, AppState, init_logging};
+use patterm_server::automations::{Automations, migrate_legacy_routines};
 use patterm_server::config::ServerConfig;
 use patterm_server::mcp::McpSocket;
 use patterm_server::peer::CheckedListener;
@@ -366,6 +367,9 @@ async fn start(serving: bool) -> anyhow::Result<(ServerConfig, RuntimeLock, App,
     if ran > 0 {
         tracing::info!(migrations = ran, "migrated app.db");
     }
+    migrate_legacy_routines(&app.db)
+        .await
+        .context("migrating legacy routines to automations failed")?;
     Ok((config, lock, app, plan))
 }
 
@@ -460,9 +464,11 @@ async fn serve() -> anyhow::Result<u8> {
     // CLIs are found, so runs see which agents survived, overdue ones can
     // launch theirs, and bots that are still running are kept.
     tokio::spawn(Routines::run(app.clone()));
+    tokio::spawn(Automations::run(app.clone()));
     let ready_app = app.clone();
     patterm_server::harnesses::start(&app, move || {
         ready_app.routines.ready();
+        ready_app.automations.ready();
         ready_app.bots.ready(&ready_app);
         patterm_server::bots::relay::Relay::start(&ready_app);
         patterm_server::bots::discord::Discord::start(&ready_app);
@@ -545,16 +551,21 @@ async fn serve() -> anyhow::Result<u8> {
     // the MCP socket and secrets they're given still work. A stuck harness
     // could hold one, so the wait is bounded.
     app.routines.shut_down();
+    app.automations.shut_down();
     app.bots.shut_down();
     app.discord.shut_down();
     let drained = tokio::join!(
         tokio::time::timeout(DRAIN, app.routines.drain()),
+        tokio::time::timeout(DRAIN, app.automations.drain()),
         tokio::time::timeout(DRAIN, app.bots.drain()),
     );
     if drained.0.is_err() {
         tracing::warn!("routine launches were still under way at shutdown");
     }
     if drained.1.is_err() {
+        tracing::warn!("automation runs were still under way at shutdown");
+    }
+    if drained.2.is_err() {
         tracing::warn!("bot launches were still under way at shutdown");
     }
     // The stopping flag is published after the launches drain, as before;

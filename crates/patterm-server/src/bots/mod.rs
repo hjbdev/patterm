@@ -17,6 +17,8 @@
 pub mod discord;
 mod handoff;
 pub mod inbox;
+pub mod messages;
+pub mod presence;
 pub mod relay;
 pub mod settings;
 pub mod socket;
@@ -118,6 +120,7 @@ pub struct Bots {
     /// Fresh calls wait until startup's orphan-voice sweep settles.
     voice_ready: AtomicBool,
     voice_ready_changed: tokio::sync::Notify,
+    presence: presence::Tracker,
 }
 
 /// Why bots may or may not launch. Each closer sets and clears only its own
@@ -142,6 +145,7 @@ impl Bots {
             voice: voice::Voice::default(),
             voice_ready: AtomicBool::new(false),
             voice_ready_changed: tokio::sync::Notify::new(),
+            presence: presence::Tracker::default(),
         }
     }
 
@@ -977,13 +981,27 @@ async fn relay_state(
     })
 }
 
+/// Broadcasts a bot event to local browsers and relays live bot state,
+/// chat messages, and typing presence across paired hosts.
+pub(crate) fn broadcast_event(app: &App, event: BotEvent) {
+    if matches!(
+        event,
+        BotEvent::State { .. }
+            | BotEvent::Message { .. }
+            | BotEvent::MessageUpdated { .. }
+            | BotEvent::Presence { .. }
+    ) {
+        crate::relay::announce_bot_event(&app.peers, &event);
+    }
+    app.sockets.broadcast(&ServerEvent::AssistantEvent(event));
+}
+
 /// Tells clients a bot's state changed. A failure to read it only costs
 /// the live update; clients read it again on their next refresh.
 async fn emit(app: &App, bot_id: &str) {
     let sent = async {
         let state = app.bots.relay_state(&app.db, bot_id).await?;
-        app.sockets
-            .broadcast(&ServerEvent::AssistantEvent(BotEvent::State { state }));
+        broadcast_event(app, BotEvent::State { state });
         Ok::<_, AppError>(())
     }
     .await;

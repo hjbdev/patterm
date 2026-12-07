@@ -5,19 +5,22 @@
 //! `cross_host::send`. Messages to the assistant and to bots route through
 //! Focus-mode inboxes and routine reports when applicable.
 
+use patterm_protocol::bots::{BotMessageChannel, BotMessageRole};
+use patterm_protocol::notifications::{NotificationKind, NotificationSource};
 use patterm_protocol::routines::RoutineReportStatus;
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::agent_messages::{self, Typed};
 use crate::app::App;
 use crate::bots::inbox::{self, Input, Kind};
+use crate::bots::messages::NewMessage;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
 use crate::mcp::callers::bot_purview;
 use crate::mcp::{Availability, Call, Caller, Registry};
-use crate::notifications;
+use crate::notifications::{self, Dedupe, Raise, Selection};
 use crate::timeline::{Actor, ActorKind, TimelineEvent};
 
 /// The assistant is the built-in bot.
@@ -77,6 +80,124 @@ pub fn register(registry: &mut Registry) {
         .open_world(false)
         .unavailable(not_local)
         .handle(stay_quiet);
+
+    registry
+        .tool(
+            "send_chat_message",
+            "cli.coordination",
+            "Send a message to the user in Patterm's bot chat UI.",
+        )
+        .usage(&[
+            "Only bots and the global assistant can call this. Your regular assistant text stays in your private work session and is not shown in the main chat view.",
+            "Call this once you have something worth telling the user, or call stay_quiet on background wakeups when no user update is needed.",
+            "Do not use this to answer Discord messages when discord_reply was requested for that turn.",
+        ])
+        .open_world(false)
+        .unavailable(not_bot_caller)
+        .handle(send_chat_message);
+}
+
+fn not_bot_caller(caller: Option<&Caller>, _availability: &Availability) -> Option<String> {
+    match caller {
+        None => None,
+        Some(caller) if caller.session_id.is_empty() && caller.session_role != "remote" => None,
+        Some(caller) if caller.is_bot() || caller.is_assistant() => None,
+        Some(_) => Some("Only bots and the global assistant can call send_chat_message".to_owned()),
+    }
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SendChatMessage {
+    #[schemars(length(min = 1))]
+    text: String,
+}
+
+async fn send_chat_message(call: Call, args: SendChatMessage) -> AppResult<Value> {
+    let sender = &call.caller;
+    if sender.session_role == "remote" || (!sender.is_bot() && !sender.is_assistant()) {
+        return Err(AppError::refused(
+            "send_chat_message: only local bots and the global assistant can call this",
+        ));
+    }
+    let text = args.text.trim();
+    if text.is_empty() {
+        return Err(AppError::refused("send_chat_message: text is empty"));
+    }
+    let bot_id = if sender.is_assistant() {
+        ASSISTANT_BOT_ID.to_owned()
+    } else if let Some(bot_id) = sender.bot_id.clone() {
+        bot_id
+    } else if let Some(process_id) = sender.process_id.as_deref() {
+        bot_of(&call.app.db, process_id)
+            .await?
+            .ok_or_else(|| AppError::refused("send_chat_message: caller is not a bot session"))?
+    } else {
+        return Err(AppError::refused(
+            "send_chat_message: caller is not a bot session",
+        ));
+    };
+    let turn_started_at: Option<String> = match sender.process_id.as_deref() {
+        Some(process_id) => sqlx::query_scalar("select turn_started_at from processes where id = ?")
+            .bind(process_id)
+            .fetch_optional(call.app.db.read())
+            .await?
+            .flatten(),
+        None => None,
+    };
+    let message = crate::bots::messages::append(
+        &call.app,
+        NewMessage {
+            bot_id: &bot_id,
+            role: BotMessageRole::Bot,
+            channel: BotMessageChannel::Patterm,
+            text,
+            metadata: Map::new(),
+            session_id: (!sender.session_id.is_empty()).then_some(sender.session_id.as_str()),
+            turn_started_at: turn_started_at.as_deref(),
+        },
+    )
+    .await?;
+    if let Some(process_id) = sender.process_id.as_deref() {
+        call.app.bots.clear_turn_nudge(process_id);
+        TimelineEvent {
+            event_type: "bot.message_sent",
+            project_id: Some(&sender.project_id),
+            session_id: Some(&sender.session_id),
+            process_id: Some(process_id),
+            actor: &sender_actor(sender),
+            metadata: json!({
+                "channel": "patterm",
+                "message_id": &message.id,
+            }),
+        }
+        .append(&call.app.db)
+        .await?;
+        notifications::resolve(
+            &call.app,
+            Selection {
+                process_id: Some(process_id),
+                kinds: &[NotificationKind::TurnFinished],
+                ..Selection::default()
+            },
+        )
+        .await?;
+        notifications::raise(
+            &call.app,
+            Raise {
+                process_id: Some(process_id),
+                body: Some(text),
+                body_limit: Some(120),
+                dedupe: Dedupe::Key(format!("bot:message:{}", message.id)),
+                ..Raise::new(
+                    NotificationSource::Integrated,
+                    NotificationKind::TurnFinished,
+                )
+            },
+        )
+        .await?;
+    }
+    Ok(json!({ "ok": true, "message_id": message.id }))
 }
 
 fn not_local(caller: Option<&Caller>, _availability: &Availability) -> Option<String> {
@@ -132,6 +253,7 @@ async fn stay_quiet(call: Call, args: StayQuiet) -> AppResult<Value> {
     }
     .append(&call.app.db)
     .await?;
+    call.app.bots.clear_turn_nudge(process_id);
     notifications::quiet(&call.app, process_id).await?;
     Ok(json!({ "ok": true, "quiet": true }))
 }
@@ -381,7 +503,22 @@ async fn report_to_parent(call: Call, args: ReportToParent) -> AppResult<Value> 
         .process_id
         .as_deref()
         .ok_or_else(|| AppError::refused("report_to_parent: caller has no process"))?;
-    // A routine run reports to the scheduler that started it.
+    // An automation or routine run reports to the scheduler that started it.
+    if let Some(reported) = call
+        .app
+        .automations
+        .report(
+            &call.app,
+            process_id,
+            args.status,
+            args.title.as_deref(),
+            &args.body,
+        )
+        .await?
+    {
+        notifications::reported(&call.app, process_id).await?;
+        return Ok(serde_json::to_value(reported)?);
+    }
     let routine_report = call
         .app
         .routines

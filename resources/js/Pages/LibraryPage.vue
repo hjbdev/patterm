@@ -42,7 +42,7 @@ import { CalendarClock, Gauge, ListChecks, Settings } from 'lucide-vue-next';
 import { useOnboarding } from '../Composables/useOnboarding';
 import LibraryRows from '../Components/LibraryRows.vue';
 import { phoneLayout } from '../lib/phoneLayout';
-import { listRoutines, type RoutineRecord } from '../lib/routines';
+import { listAutomations, type AutomationRecord } from '../lib/automations';
 import { useUpdates } from '../lib/updates';
 
 const ROW = 'flex min-h-12 w-full items-center gap-3 rounded-lg px-3 py-1.5 text-left text-[15px] transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
@@ -50,10 +50,10 @@ const ICON = 'h-[18px] w-[18px] shrink-0 text-muted-foreground';
 const DETAIL = 'block truncate text-[13px] text-muted-foreground';
 const COUNT = 'shrink-0 text-sm tabular-nums text-muted-foreground';
 
-// How many routines are switched on.
-const routines = ref<RoutineRecord[]>([]);
-listRoutines().then((list) => { routines.value = list; }, () => undefined);
-const routineCount = computed(() => routines.value.filter((routine) => routine.enabled).length);
+// How many automations are active.
+const automations = ref<AutomationRecord[]>([]);
+listAutomations().then((list) => { automations.value = list; }, () => undefined);
+const routineCount = computed(() => automations.value.filter((item) => item.status === 'active').length);
 
 const updates = useUpdates();
 const updateAvailable = computed(() => updates.value?.status === 'available');

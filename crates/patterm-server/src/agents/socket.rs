@@ -380,6 +380,33 @@ impl Agents {
         Ok(sent)
     }
 
+    /// Sends a user message from the bot chat composer (`patterm:bot:send`),
+    /// resolving uploaded attachments and marking the turn as user-initiated.
+    pub async fn send_bot_input(
+        &self,
+        app: &App,
+        process_id: &str,
+        text: String,
+        attachments: Vec<patterm_protocol::agents::AgentAttachment>,
+    ) -> AppResult<AgentSent> {
+        let (_, attachments) = super::files::resolve(app, process_id, &[], &attachments).await?;
+        let sent = self
+            .send(
+                app,
+                process_id,
+                Resolved {
+                    text,
+                    attachments,
+                    bot_turn_origin: Some(crate::bots::presence::TurnOrigin::User),
+                    ..Resolved::default()
+                },
+            )
+            .await?;
+        crate::notifications::close_requests::clear(app, process_id).await?;
+        user_moved_on(app, process_id).await;
+        Ok(sent)
+    }
+
     pub async fn reply_permission(
         &self,
         app: &App,

@@ -40,6 +40,12 @@ jiff = { workspace = true }
 memchr = "2.8"
 minisign-verify = { workspace = true }
 nix = { workspace = true, features = ["process", "signal"] }
+oxc_allocator = "=0.159.0"
+oxc_ast = "=0.159.0"
+oxc_ast_visit = "=0.159.0"
+oxc_parser = "=0.159.0"
+oxc_span = "=0.159.0"
+oxc_syntax = "=0.159.0"
 percent-encoding = { workspace = true }
 psychoscript = { workspace = true }
 pulldown-cmark = { workspace = true }

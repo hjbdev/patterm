@@ -5,7 +5,8 @@ import { buildAgentTabFamilies } from './agentTabs';
 import { activityLookup, type RowActivity } from './rowActivity';
 import { topicChanged, topicRead } from './serverQuery';
 import { botsApi, typedApi } from '../api/client';
-import type { BotSettings as WireBotSettings } from '../api/generated/bots';
+import type { AgentAttachment, AgentSent } from '../api/generated/agents';
+import type { BotMessage, BotSettings as WireBotSettings } from '../api/generated/bots';
 import type { ProjectWorkbench, SessionRecord } from '../types';
 
 // Bots: persistent, single-instance agents with a face, set up in Settings ›
@@ -66,6 +67,8 @@ export interface Bot {
   requests: boolean;
   // Missing from paired hosts on an older version.
   discord?: BotDiscord;
+  // Keep a direct shortcut to this bot on the desktop left rail.
+  pinned?: boolean;
   // A paired host's bot: its ID is qualified with the host's name, such as
   // `workstation:assistant`, and it is set up on that host.
   host?: string;
@@ -91,6 +94,7 @@ export function plainBot(bot: Bot): Bot {
     ...bot,
     avatar: { ...bot.avatar, look: { ...bot.avatar.look } },
     voice: { ...bot.voice },
+    pinned: Boolean(bot.pinned),
     ...(bot.discord ? { discord: { enabled: bot.discord.enabled, allowedUserIds: [...bot.discord.allowedUserIds] } } : {}),
     purview: bot.purview.kind === 'projects' ? { kind: 'projects', projectIds: [...bot.purview.projectIds] } : { kind: bot.purview.kind }
   };
@@ -166,6 +170,23 @@ export async function restartBot(processId: string, fresh = false): Promise<void
   await (window.patterm.socketCall
     ? window.patterm.socketCall('patterm:bot:restart', args)
     : window.patterm.integratedCall ? window.patterm.integratedCall('bot_restart', args) : window.patterm.call('bot_restart', args));
+}
+
+export async function sendBotMessage(args: {
+  bot_id: string;
+  process_id: string;
+  text: string;
+  attachments?: AgentAttachment[];
+}): Promise<{ message: BotMessage; delivery: AgentSent }> {
+  if (!window.patterm.socketCall) {
+    throw new Error('Bot messaging requires an active socket connection');
+  }
+  return await window.patterm.socketCall('patterm:bot:send', {
+    bot_id: args.bot_id,
+    process_id: args.process_id,
+    text: args.text,
+    ...(args.attachments?.length ? { attachments: args.attachments } : {}),
+  }) as { message: BotMessage; delivery: AgentSent };
 }
 
 // Restarts a running bot from a page that isn't showing its conversation,

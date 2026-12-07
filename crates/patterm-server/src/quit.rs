@@ -11,7 +11,11 @@ use crate::processes;
 pub async fn quit(app: &App) -> AppResult<()> {
     // No run or bot starts, or is used up by a launch that fails, while
     // the hosts go; launches already under way finish first.
-    tokio::join!(app.routines.quit(), app.bots.quit());
+    tokio::join!(
+        app.routines.quit(),
+        app.automations.quit(),
+        app.bots.quit()
+    );
     app.terminals.begin_stopping();
     app.harnesses.begin_stopping();
     if let Err(error) = app.supervisor.stop_all().await {
@@ -19,6 +23,7 @@ pub async fn quit(app: &App) -> AppResult<()> {
         app.terminals.end_stopping();
         app.harnesses.end_stopping();
         app.routines.quit_failed();
+        app.automations.quit_failed();
         app.bots.quit_failed();
         return Err(AppError::http(
             StatusCode::INTERNAL_SERVER_ERROR,

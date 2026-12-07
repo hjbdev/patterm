@@ -35,6 +35,9 @@
             <Textarea id="bot-about" v-model="about" rows="3" maxlength="2000" class="min-h-16 text-xs" placeholder="Looks after the website and keeps me posted on deploys." @update:model-value="later('about', saveAbout)" @blur="now('about')" />
           </template>
         </SettingsRow>
+        <SettingsRow label="Pin to rail" description="Keep a direct shortcut to this bot on the left rail." html-for="bot-pinned" :save-key="`${scope}.profile.pinned`" toggle>
+          <Switch id="bot-pinned" :model-value="Boolean(bot.pinned)" @update:model-value="save('profile.pinned', { pinned: Boolean($event) })" />
+        </SettingsRow>
       </SettingsSection>
 
       <SettingsSection title="Avatar" :scope="`${scope}.avatar`" keywords="face emoji picture">

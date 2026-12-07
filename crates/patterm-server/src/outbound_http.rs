@@ -226,6 +226,11 @@ impl OutboundRequest {
         self
     }
 
+    pub fn body(mut self, body: impl Into<Bytes>) -> Self {
+        self.body = Ok(body.into());
+        self
+    }
+
     fn build_reqwest(self) -> Result<reqwest::RequestBuilder, OutboundError> {
         let body = self.body?;
         let req_method = reqwest::Method::from_bytes(self.method.as_str().as_bytes())
