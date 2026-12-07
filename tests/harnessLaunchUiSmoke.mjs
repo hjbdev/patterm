@@ -24,13 +24,20 @@ test('launch tabs open before native readiness; independent completions preserve
     export { useWorkbench } from './resources/js/Composables/useWorkbench';`, resolveDir: process.cwd() },
     outfile: output, bundle: true, platform: 'node', format: 'cjs', external: ['vue', 'vue-router'],
     plugins: [{ name: 'page-stubs', setup(builder) { builder.onLoad({ filter: /\.vue$/ }, () => ({ contents: 'export default {}', loader: 'js' })); } }] });
-  const calls = [], native = [];
+  const calls = [], urls = [], native = [];
   let failRefresh = false, refreshGate = null;
   const projects = ['p1', 'p2'].map(id => ({ project: { id }, projectSessions: [], processes: [] }));
   globalThis.window = { patterm: {
     workbench: async () => { if (failRefresh) throw new Error('offline'); if (refreshGate) await refreshGate.promise; return { projects: structuredClone(projects) }; },
-    call: (tool, args) => { assert.equal(tool, 'harness_launch'); const pending = deferred(); calls.push(args); native.push(pending); return pending.promise; }
   }, addEventListener() {} };
+  // Launches go to the server's typed route; a rejection is a dropped connection.
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    assert.equal(init.method, 'POST');
+    const pending = deferred(); calls.push(JSON.parse(init.body)); urls.push(url); native.push(pending);
+    const value = await pending.promise;
+    return { ok: true, status: 200, json: async () => value };
+  };
   const fixture = createRequire(import.meta.url)(output);
   const router = fixture.createWorkbenchRouter(createMemoryHistory());
   await router.push('/projects/p1');
@@ -60,6 +67,7 @@ test('launch tabs open before native readiness; independent completions preserve
     assert.equal(router.currentRoute.value.name, 'launch');
     assert.equal(router.currentRoute.value.params.launchId, firstId);
     assert.equal(calls.length, 1);
+    assert.equal(urls[0], '/api/agents', 'A local launch names no host');
     assert.equal(sidebarLayout.drawerOpen, false, 'Project-to-launch navigation closes the narrow sidebar');
     assert.equal(fixture.lastProjectLocation('p1').name, 'project', 'Temporary routes do not become saved project locations');
 
@@ -89,6 +97,7 @@ test('launch tabs open before native readiness; independent completions preserve
     // A paired-host target still opens in the initiating project's merged view.
     launchHarness({ projectId: 'p1', targetProjectId: 'workstation:remote', harness: 'claude', host: 'workstation' }); await tick();
     assert.equal(calls[4].project_id, 'workstation:remote');
+    assert.equal(urls[4], '/api/agents?host=workstation', 'The selected linked peer is explicit');
     assert.equal(router.currentRoute.value.params.projectId, 'p1');
     await settle(4, 'workstation:claude');
     assert.equal(router.currentRoute.value.params.sessionId, 'workstation:claude');
@@ -136,7 +145,7 @@ test('launch tabs open before native readiness; independent completions preserve
     await tick(); await tick();
     assert.equal(router.currentRoute.value.params.sessionId, 'handoff');
     assert.equal(store.launches.length, 0, 'Navigation handoff retires the observed launch');
-  } finally { stopSidebarWatch?.(); app.unmount(); delete globalThis.window; fs.unlinkSync(output); }
+  } finally { stopSidebarWatch?.(); app.unmount(); delete globalThis.window; globalThis.fetch = realFetch; fs.unlinkSync(output); }
 });
 
 // An open tab keeps the build it loaded. After a redeploy, a page it never
@@ -152,9 +161,14 @@ test('a launch view that cannot load still opens the agent, unless the user move
   const native = [];
   const projects = [{ project: { id: 'p1' }, projectSessions: [{ id: 'current' }], processes: [] }];
   globalThis.window = { patterm: {
-    workbench: async () => ({ projects: structuredClone(projects) }),
-    call: () => { const pending = deferred(); native.push(pending); return pending.promise; }
+    workbench: async () => ({ projects: structuredClone(projects) })
   }, addEventListener() {} };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    const pending = deferred(); native.push(pending);
+    const value = await pending.promise;
+    return { ok: true, status: 200, json: async () => value };
+  };
   const fixture = createRequire(import.meta.url)(output);
   const router = fixture.createWorkbenchRouter(createMemoryHistory());
   router.onError(() => {});
@@ -182,7 +196,7 @@ test('a launch view that cannot load still opens the agent, unless the user move
     await router.push('/projects/p1/todos');
     await settle(1, 'later');
     assert.equal(router.currentRoute.value.name, 'todos', 'Moving on before the launch finishes keeps the user there');
-  } finally { app.unmount(); delete globalThis.window; fs.unlinkSync(output); }
+  } finally { app.unmount(); delete globalThis.window; globalThis.fetch = realFetch; fs.unlinkSync(output); }
 });
 
 test('new conversation launches pass profile, overrides, and worktree for both local and remote targets', () => {

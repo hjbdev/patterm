@@ -14,20 +14,20 @@ const libSource = fs.readFileSync(new URL('../resources/js/lib/directoryPicker.t
 const lib = { exports: {} };
 new Function('module', 'exports', 'require', transpile(libSource))(lib, lib.exports, (name) => name === 'vue' ? vue : serverPath.exports);
 
-// Run the real DirectoryBrowser setup against a controllable RPC.
+// Run the real DirectoryBrowser setup against a controllable typed API.
 const component = fs.readFileSync(new URL('../resources/js/Components/DirectoryBrowser.vue', import.meta.url), 'utf8');
 const source = component.match(/<script setup lang="ts">([\s\S]*?)<\/script>/)[1];
 const parsed = ts.createSourceFile('browser.ts', source, ts.ScriptTarget.Latest, true);
 const executable = parsed.statements.filter((statement) => !ts.isImportDeclaration(statement)).map((statement) => statement.getFullText(parsed)).join('\n');
-const setup = new Function('computed', 'nextTick', 'onMounted', 'ref', 'watch', 'defineProps', 'defineEmits', 'focusElement', 'DRIVES_PATH', 'directoryPlaceholder', 'displayServerPath', 'splitDirectoryQuery', 'withTrailingSlash', 'window',
+const setup = new Function('computed', 'nextTick', 'onMounted', 'ref', 'watch', 'defineProps', 'defineEmits', 'focusElement', 'DRIVES_PATH', 'directoryPlaceholder', 'displayServerPath', 'splitDirectoryQuery', 'withTrailingSlash', 'projectsApi', 'window',
   `${transpile(executable)}\nreturn { query, current, error, visible, onKeydown, drives, placeholder };`);
 
 function mount() {
   const calls = [];
   const selected = [];
-  const window = { patterm: { call: (_tool, args) => new Promise((resolve, reject) => calls.push({ args, resolve, reject })) } };
+  const projectsApi = { directories: (args) => new Promise((resolve, reject) => calls.push({ args, resolve, reject })) };
   const browser = setup(vue.computed, vue.nextTick, () => {}, vue.ref, vue.watch, () => ({}), () => (event, path) => { if (event === 'select') selected.push(path); },
-    () => {}, lib.exports.DRIVES_PATH, lib.exports.directoryPlaceholder, lib.exports.displayServerPath, lib.exports.splitDirectoryQuery, lib.exports.withTrailingSlash, window);
+    () => {}, lib.exports.DRIVES_PATH, lib.exports.directoryPlaceholder, lib.exports.displayServerPath, lib.exports.splitDirectoryQuery, lib.exports.withTrailingSlash, projectsApi, {});
   const enter = () => browser.onKeydown({ key: 'Enter', preventDefault() {} });
   const tab = () => browser.onKeydown({ key: 'Tab', preventDefault() {} });
   return { browser, calls, selected, enter, tab };
@@ -96,10 +96,10 @@ test('the typed filter goes to the server', async () => {
   const { browser, calls } = mount();
   browser.query.value = '/srv/rep';
   await vue.nextTick();
-  assert.deepEqual(calls.at(-1).args, { path: '/srv/', filter: 'rep', show_hidden: false });
+  assert.deepEqual(calls.at(-1).args, { path: '/srv/', filter: 'rep', showHidden: false });
   browser.query.value = '/srv/.con';
   await vue.nextTick();
-  assert.deepEqual(calls.at(-1).args, { path: '/srv/', filter: '.con', show_hidden: true });
+  assert.deepEqual(calls.at(-1).args, { path: '/srv/', filter: '.con', showHidden: true });
 });
 
 test('typed Windows paths split at either separator', () => {
@@ -144,7 +144,7 @@ test('a Windows server is browsed with backslashes and reaches other drives', as
 
   browser.query.value = 'C:\\';
   await vue.nextTick();
-  assert.deepEqual(calls.at(-1).args, { path: 'C:\\', filter: '', show_hidden: false });
+  assert.deepEqual(calls.at(-1).args, { path: 'C:\\', filter: '', showHidden: false });
   calls.at(-1).resolve(windowsListing('C:\\', lib.exports.DRIVES_PATH, ['Users']));
   await vue.nextTick();
   assert.equal(browser.placeholder.value, 'C:\\path\\to\\repo');
@@ -152,12 +152,12 @@ test('a Windows server is browsed with backslashes and reaches other drives', as
 
   browser.query.value = 'C:\\Us';
   await vue.nextTick();
-  assert.deepEqual(calls.at(-1).args, { path: 'C:\\', filter: 'Us', show_hidden: false }, 'filters the folder before the last backslash');
+  assert.deepEqual(calls.at(-1).args, { path: 'C:\\', filter: 'Us', showHidden: false }, 'filters the folder before the last backslash');
 
   // The drive root's parent is the drive list, which can be browsed but never picked.
   browser.query.value = lib.exports.DRIVES_PATH;
   await vue.nextTick();
-  assert.deepEqual(calls.at(-1).args, { path: lib.exports.DRIVES_PATH, filter: '', show_hidden: false });
+  assert.deepEqual(calls.at(-1).args, { path: lib.exports.DRIVES_PATH, filter: '', showHidden: false });
   calls.at(-1).resolve({ path: lib.exports.DRIVES_PATH, parent: null, home, entries: [{ name: 'C:', path: 'C:\\', git: false }, { name: 'D:', path: 'D:\\', git: false }], truncated: false });
   await vue.nextTick();
   assert.equal(browser.drives.value, true);

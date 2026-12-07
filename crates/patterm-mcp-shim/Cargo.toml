@@ -1,0 +1,33 @@
+[package]
+name = "patterm-mcp-shim"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Harnesses launch `patterm-mcp`; the TypeScript server looks for it beside
+# the terminal sidecar.
+[[bin]]
+name = "patterm-mcp"
+path = "src/main.rs"
+
+[dependencies]
+patterm-protocol = { workspace = true }
+
+anyhow = { workspace = true }
+# The bridge's TLS: ring, the provider the server uses.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+serde_json = { workspace = true }
+# The bridge's HTTP client: blocking, like the rest of the shim, so it needs
+# no async runtime.
+ureq = { version = "3.5.2", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[lints]
+workspace = true

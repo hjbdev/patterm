@@ -8,6 +8,7 @@ import { FIGURE_FRAME_PATH, FIGURE_FRAME_SCHEME, storedFigureData, type StoredFi
 import type { FontSettings } from '../../../app/Services/FontFamilies';
 import type { TranscriptMessage } from '../../../app/Services/TranscriptProjection';
 import { transcriptImageData } from './transcriptImages';
+import { figuresApi } from '../api/client';
 
 // Sending answers belongs to the live conversation. History and other
 // read-only transcripts provide nothing, so pages there cannot answer.
@@ -55,14 +56,26 @@ export function guardFigureFocus(): void {
 }
 const TYPING_MS = 2000;
 
+function blobDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => typeof reader.result === 'string' && reader.result.startsWith('data:image/') ? resolve(reader.result) : reject(new Error('Not an image'));
+    reader.onerror = () => reject(reader.error ?? new Error('Image read failed'));
+    reader.readAsDataURL(blob);
+  });
+}
+
 // A page's stored local images as data URLs; the frame cannot read anything
-// from Patterm, so each image travels inside the page.
-export async function figureImageUrls(images: Record<string, string>): Promise<Map<string, string>> {
+// from Patterm, so each image travels inside the page. A paired host's page
+// reads its images there, by hashes qualified with its name.
+export async function figureImageUrls(images: Record<string, string>, host?: string | null): Promise<Map<string, string>> {
   const urls = new Map<string, string>();
-  await Promise.all(Object.entries(images).map(async ([requested, sha256]) => {
+  await Promise.all(Object.entries(images).map(async ([requested, stored]) => {
+    const sha256 = host && !stored.includes(':') ? `${host}:${stored}` : stored;
     try {
-      const image = await transcriptImageData(sha256);
-      urls.set(requested, `data:${image.mime};base64,${image.data}`);
+      urls.set(requested, window.patterm.figureImage
+        ? await blobDataUrl(await window.patterm.figureImage(sha256))
+        : await transcriptImageData(sha256).then((image) => `data:${image.mime};base64,${image.data}`));
     } catch {
       // A pruned image stays a broken image in the page.
     }
@@ -147,7 +160,9 @@ export function figureTemplatePage(name: string, version: number, host?: string 
   const key = `${host ?? ''}:${name}@${version}`;
   let page = templatePages.get(key);
   if (!page) {
-    page = (window.patterm.call('figure_template_page', { name, version }, host ?? undefined) as Promise<{ html?: unknown }>).then((result) => {
+    // A paired host's template is read on that host.
+    const read: Promise<{ html?: unknown }> = figuresApi.templatePage({ name, version }, host);
+    page = read.then((result) => {
       if (typeof result?.html !== 'string') throw new Error('This template is not saved here');
       return result.html;
     });
@@ -170,7 +185,8 @@ export function figureStoredPage(sha256: string, host?: string | null): Promise<
     storedFigures.set(key, cached);
     return cached;
   }
-  const loading = (window.patterm.call('figure_get', { sha256 }, host ?? undefined) as Promise<unknown>).then((result) => {
+  const read: Promise<unknown> = figuresApi.stored(sha256, host);
+  const loading = read.then((result) => {
     const figure = storedFigureData(result);
     if (!figure) throw new Error('This page is not saved on this host');
     return figure;

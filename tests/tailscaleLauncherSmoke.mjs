@@ -31,11 +31,11 @@ test('Tailscale discovery and route checks reject unsafe or conflicting configur
 test('Tailscale launcher prepares a fresh service, preserves settings, and avoids live restarts', { skip: linuxOnly }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-tailscale-'));
   try {
-    for (const dir of ['scripts', 'deploy', 'bin', 'config/patterm', 'dist/server/server', 'dist/renderer', 'dist/mcp', 'native/terminal-core/target/release']) {
+    for (const dir of ['scripts', 'deploy', 'bin', 'config/patterm', 'dist/server/server', 'dist/renderer', 'dist/mcp', 'target/release']) {
       fs.mkdirSync(path.join(root, dir), { recursive: true });
     }
     for (const file of ['scripts/start-tailscale-service.mjs', 'scripts/install-service.mjs', 'deploy/patterm.service', 'deploy/patterm-terminal@.service']) fs.copyFileSync(file, path.join(root, file));
-    for (const file of ['dist/server/server/main.js', 'dist/renderer/index.html', 'dist/mcp/patterm-mcp.js', 'native/terminal-core/target/release/patterm-terminal-core']) fs.writeFileSync(path.join(root, file), '', { mode: 0o755 });
+    for (const file of ['dist/server/server/main.js', 'dist/renderer/index.html', 'dist/mcp/patterm-mcp.js', 'target/release/patterm-terminal-core']) fs.writeFileSync(path.join(root, file), '', { mode: 0o755 });
     const stub = `#!${process.execPath}
 const args = process.argv.slice(2).join(' ');
 const tool = process.argv[1].split('/').pop();

@@ -1,7 +1,10 @@
 import { computed, onMounted, onScopeDispose, shallowRef, watch } from 'vue';
+import { semanticApi, typedApi } from '../api/client';
 import { topicChanged, topicRead, useTopicRefresh } from './serverQuery';
 
 // Mirrors SemanticSearchState in app/Services/SemanticSearch/SemanticSearchService.ts.
+// The TypeScript service has two index phases Rust doesn't, so the shared
+// shape stays the wider one.
 export interface SemanticSearchState {
   enabled: boolean;
   model: {
@@ -29,25 +32,58 @@ export interface SemanticSearchState {
 const state = shallowRef<SemanticSearchState | null>(null);
 let reads = 0;
 
+// One transport: typed on a Rust local page, the legacy tool elsewhere. A
+// paired host always goes through the legacy call so its own settings remain
+// that host's; the Rust routes are owner-local and never relay.
+const readState = async (host?: string | null): Promise<SemanticSearchState> =>
+  !host && typedApi()
+    ? await semanticApi.status()
+    : await window.patterm.call('settings_semantic_search_get', {}, host ?? undefined) as SemanticSearchState;
+
+const updateState = (enabled: boolean, host?: string | null): Promise<SemanticSearchState> =>
+  !host && typedApi()
+    ? semanticApi.update({ enabled })
+    : window.patterm.call('settings_semantic_search_update', { enabled }, host ?? undefined) as Promise<SemanticSearchState>;
+
+const installState = (host?: string | null): Promise<SemanticSearchState> =>
+  !host && typedApi()
+    ? semanticApi.install()
+    : window.patterm.call('settings_semantic_search_install', {}, host ?? undefined) as Promise<SemanticSearchState>;
+
+const cancelState = (host?: string | null): Promise<SemanticSearchState> =>
+  !host && typedApi()
+    ? semanticApi.cancel()
+    : window.patterm.call('settings_semantic_search_cancel_install', {}, host ?? undefined) as Promise<SemanticSearchState>;
+
+const rebuildState = (host?: string | null): Promise<SemanticSearchState> =>
+  !host && typedApi()
+    ? semanticApi.rebuild()
+    : window.patterm.call('settings_semantic_search_rebuild', {}, host ?? undefined) as Promise<SemanticSearchState>;
+
+const removeState = (host?: string | null): Promise<SemanticSearchState> =>
+  !host && typedApi()
+    ? semanticApi.remove()
+    : window.patterm.call('settings_semantic_search_remove', { confirmed: true }, host ?? undefined) as Promise<SemanticSearchState>;
+
 async function load(): Promise<void> {
   const read = ++reads;
   try {
-    const next = await topicRead('semantic-search', ['settings_semantic_search_get'], async () => await window.patterm.call('settings_semantic_search_get', {}) as SemanticSearchState);
+    const next = await topicRead('semantic-search', ['settings_semantic_search_get'], () => readState());
     if (read === reads) state.value = next;
   } catch { /* The next announcement retries. */ }
 }
 
-async function act(tool: string, args: Record<string, unknown> = {}, host?: string | null): Promise<SemanticSearchState> {
-  const next = await window.patterm.call(tool, args, host ?? undefined) as SemanticSearchState;
+async function apply(next: Promise<SemanticSearchState>, host?: string | null): Promise<SemanticSearchState> {
+  const value = await next;
   if (!host) {
     reads++;
     topicChanged('semantic-search');
-    state.value = next;
+    state.value = value;
   }
-  return next;
+  return value;
 }
 
-function needsRemotePoll(value: SemanticSearchState | null): boolean {
+function needsPoll(value: SemanticSearchState | null): boolean {
   if (!value) return false;
   if (value.model.install.status === 'downloading' || value.model.install.status === 'verifying') return true;
   return value.index.state === 'starting'
@@ -59,10 +95,70 @@ function needsRemotePoll(value: SemanticSearchState | null): boolean {
 
 export function useSemanticSearch(host?: string | null) {
   if (!host) {
-    useTopicRefresh(['semantic-search'], () => void load());
-    onMounted(() => { void load(); });
-    return { state, refresh: load };
+    const typed = typedApi();
+    let timer: ReturnType<typeof setInterval> | null = null;
+    let pending = false;
+    let dirty = false;
+    let disposed = false;
+    const clearPoll = (): void => {
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+    };
+    // One fresh read at a time. A real topic announcement that arrives during
+    // a read sets `dirty`, so the transition is read again rather than dropped
+    // or fetched twice concurrently.
+    const refresh = async (notify = false): Promise<void> => {
+      if (disposed) return;
+      if (pending) {
+        // Ordinary timer ticks skip a read that is already running; only a
+        // real topic notice asks for one follow-up after it.
+        if (notify) dirty = true;
+        return;
+      }
+      pending = true;
+      try {
+        do {
+          dirty = false;
+          const read = ++reads;
+          try {
+            const next = await readState();
+            if (!disposed && read === reads) state.value = next;
+          } catch { /* Keep the last state until the next read succeeds. */ }
+        } while (dirty && !disposed);
+      } finally {
+        pending = false;
+      }
+    };
+    const syncPoll = (value: SemanticSearchState | null): void => {
+      // The TypeScript/Electron backend announces progress on the topic; only
+      // the typed Rust page needs bounded polling.
+      const active = !disposed && typed && needsPoll(value);
+      if (active && !timer) {
+        timer = setInterval(() => void refresh(), 1500);
+      } else if (!active) {
+        clearPoll();
+      }
+    };
+    useTopicRefresh(['semantic-search'], () => {
+      if (typed) void refresh(true);
+      else void load();
+    });
+    watch(state, syncPoll);
+    onScopeDispose(() => {
+      disposed = true;
+      clearPoll();
+    });
+    onMounted(() => {
+      // A typed mount reads fresh, so an install started before the panel
+      // opened is not hidden by a cached absent status.
+      if (typed) void refresh();
+      else void load();
+    });
+    return { state, refresh: typed ? refresh : load };
   }
+
   const remoteState = shallowRef<SemanticSearchState | null>(null);
   let remoteReads = 0;
   let pendingReads = 0;
@@ -80,13 +176,13 @@ export function useSemanticSearch(host?: string | null) {
     const read = ++remoteReads;
     pendingReads++;
     try {
-      const next = await window.patterm.call('settings_semantic_search_get', {}, host) as SemanticSearchState;
+      const next = await readState(host);
       if (!disposed && read === remoteReads) remoteState.value = next;
     } catch { /* The user can retry from the panel. */ }
     finally { pendingReads--; }
   };
   const syncPoll = (value: SemanticSearchState | null): void => {
-    const active = !disposed && needsRemotePoll(value);
+    const active = !disposed && needsPoll(value);
     if (active && !timer) {
       timer = setInterval(() => { if (pendingReads === 0) void refresh(); }, 1500);
     } else if (!active) {
@@ -111,8 +207,17 @@ export function useSemanticSearch(host?: string | null) {
   };
 }
 
-export const setSemanticSearchEnabled = (enabled: boolean, host?: string | null) => act('settings_semantic_search_update', { enabled }, host);
-export const installEmbeddingModel = (host?: string | null) => act('settings_semantic_search_install', {}, host);
-export const cancelEmbeddingModelInstall = (host?: string | null) => act('settings_semantic_search_cancel_install', {}, host);
-export const rebuildSemanticIndex = (host?: string | null) => act('settings_semantic_search_rebuild', {}, host);
-export const removeEmbeddingModel = (host?: string | null) => act('settings_semantic_search_remove', { confirmed: true }, host);
+export const setSemanticSearchEnabled = (enabled: boolean, host?: string | null): Promise<SemanticSearchState> =>
+  apply(updateState(enabled, host), host);
+
+export const installEmbeddingModel = (host?: string | null): Promise<SemanticSearchState> =>
+  apply(installState(host), host);
+
+export const cancelEmbeddingModelInstall = (host?: string | null): Promise<SemanticSearchState> =>
+  apply(cancelState(host), host);
+
+export const rebuildSemanticIndex = (host?: string | null): Promise<SemanticSearchState> =>
+  apply(rebuildState(host), host);
+
+export const removeEmbeddingModel = (host?: string | null): Promise<SemanticSearchState> =>
+  apply(removeState(host), host);

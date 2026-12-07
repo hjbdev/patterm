@@ -1,4 +1,13 @@
 import { pickServerDirectory } from './lib/directoryPicker';
+import { agentsApi, commandsApi, errorMessage, harnessApi, notificationsApi, pushApi, setUnauthorizedHandler, settingsApi, timersApi, workbenchApi } from './api/client';
+import type { AgentSubscribed, ConversationEvents } from './api/generated/agents';
+import type { HarnessPresetSettings } from './api/generated/harnesses';
+import type { NotificationListQuery, NotificationRead, NotificationResolve, NotificationSettings } from './api/generated/notifications';
+import type { CommandContext, RunCommand } from './api/generated/palette';
+import type { PushSubscribe, PushUnsubscribe } from './api/generated/push';
+import type { AppearanceSettings } from './api/generated/settings';
+import type { AutoSummarySettingsPatch } from './api/client';
+import type { SetTimer } from './api/generated/timers';
 
 type ConnectionState = 'connecting' | 'connected' | 'disconnected';
 type ControlState = { processId: string; controlling: boolean };
@@ -9,6 +18,11 @@ type ServerSession = { password_set: boolean; signed_in: boolean; tailnet: boole
 // the server could not be reached. The server puts it in the page; a page
 // served without it, such as the dev server's, asks.
 export const browserSession: Promise<ServerSession | null> = window.patterm ? Promise.resolve(null) : embeddedSession() ?? readSession();
+
+// The Rust server advertises its typed API in the page it serves. A
+// TypeScript-served page and Electron have no marker, so they keep the MCP
+// tool calls. Read once, before any request chooses a transport.
+const typedApi = document.querySelector<HTMLMetaElement>('meta[name="patterm-typed-api"]')?.content === '1';
 
 if (!window.patterm) window.patterm = createBrowserApi();
 
@@ -46,9 +60,12 @@ async function reloadIfSignedOut(): Promise<boolean> {
 async function postJson(url: string, body: unknown): Promise<unknown> {
   const response = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(60_000) });
   const payload = await response.json() as { error?: string };
-  if (!response.ok || payload.error) throw new Error(payload.error ?? `Request failed (${response.status})`);
+  if (!response.ok || payload.error) throw new Error(errorMessage(payload, response.status));
   return payload;
 }
+
+// A session expiry (401) from any typed API call reloads to show sign-in.
+setUnauthorizedHandler(() => { void reloadIfSignedOut(); });
 
 if (window.patterm.runtime === 'browser' && import.meta.env.PROD && 'serviceWorker' in navigator) {
   window.addEventListener('load', () => {
@@ -67,17 +84,19 @@ function createBrowserApi(): Window['patterm'] {
   let stopped = false;
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
   const subscriptions = new Set<string>();
-  const conversationSubscriptions = new Set<string>();
+  // Why each agent is subscribed: its conversation stream, control, or both.
+  const agentSubscriptions = new Map<string, Set<'stream' | 'control'>>();
   const controls = new Map<string, boolean>();
   const frames = new Set<(payload: Uint8Array) => void>();
   const lifecycle = new Set<(payload: unknown) => void>();
   const workbenchPatches = new Set<(patch: unknown) => void>();
   const dataChanges = new Set<(topics: string[]) => void>();
-  const conversations = new Set<(payload: unknown) => void>();
+  const agentEvents = new Set<(payload: ConversationEvents) => void>();
   const connections = new Set<(state: ConnectionState) => void>();
   const controlListeners = new Set<(state: ControlState) => void>();
   const notificationListeners = new Set<(change: unknown) => void>();
   const assistantListeners = new Set<(event: unknown) => void>();
+  const voiceAudioListeners = new Set<(event: unknown) => void>();
   let presence: unknown = null;
 
   function setState(next: ConnectionState): void {
@@ -97,8 +116,8 @@ function createBrowserApi(): Window['patterm'] {
       for (const processId of subscriptions) {
         void terminalRequest('subscribe', { process_id: processId, subscribed: true }).then(() => terminalRequest('refresh', { process_id: processId }));
       }
-      for (const processId of conversationSubscriptions) {
-        void socketRequest('patterm:conversation:subscribe', { process_id: processId, subscribed: true }).catch(() => {});
+      for (const processId of agentSubscriptions.keys()) {
+        void socketRequest('patterm:agent:subscribe', { process_id: processId, subscribed: true }).catch(() => {});
       }
       if (presence) void socketRequest('patterm:presence:update', presence).catch(() => {});
       for (const handler of notificationListeners) handler({ type: 'reconnected' });
@@ -138,8 +157,10 @@ function createBrowserApi(): Window['patterm'] {
         for (const handler of notificationListeners) handler(message.payload);
       } else if (message.event === 'assistant-event') {
         for (const handler of assistantListeners) handler(message.payload);
-      } else if (message.event === 'conversation-event') {
-        for (const handler of conversations) handler(message.payload);
+      } else if (message.event === 'voice-audio') {
+        for (const handler of voiceAudioListeners) handler(message.payload);
+      } else if (message.event === 'conversation-events') {
+        for (const handler of agentEvents) handler(message.payload as ConversationEvents);
       }
     };
     current.onclose = () => {
@@ -161,6 +182,7 @@ function createBrowserApi(): Window['patterm'] {
   // drag, so the browser's user-activation window normally still applies.
   function handleTerminalClientRequest(request: TerminalClientRequest): void {
     if (request.kind === 'clipboard') {
+      if (window.pattermShell) return window.pattermShell.writeClipboard(request.text);
       // navigator.clipboard only exists on secure (HTTPS or localhost) pages.
       if (!navigator.clipboard) console.warn('Terminal copy needs an HTTPS page');
       else void navigator.clipboard.writeText(request.text).catch((error: unknown) => console.warn('Terminal copy was blocked by the browser', error));
@@ -211,7 +233,7 @@ function createBrowserApi(): Window['patterm'] {
     });
     if (response.status === 401) void reloadIfSignedOut();
     const payload = await response.json() as { result?: unknown; error?: string };
-    if (!response.ok || payload.error) throw new Error(payload.error ?? `Request failed (${response.status})`);
+    if (!response.ok || payload.error) throw new Error(errorMessage(payload, response.status));
     return payload.result;
   }
 
@@ -241,6 +263,7 @@ function createBrowserApi(): Window['patterm'] {
 
   return {
     runtime: 'browser',
+    typedApi,
     connectionState: () => state,
     onConnectionChanged: (handler) => { handler(state); return listen(connections, handler); },
     onTerminalControl: (handler) => {
@@ -249,21 +272,26 @@ function createBrowserApi(): Window['patterm'] {
     },
     terminalTakeControl: (args) => terminalRequest('take-control', args),
     bootstrap: () => rpc('patterm:bootstrap'),
-    debugLog: (event) => { void rpc('patterm:debug:log', event).catch(() => {}); },
+    debugLog: (event) => { if (!typedApi) void rpc('patterm:debug:log', event).catch(() => {}); },
     help: (tool) => rpc('patterm:mcp:help', { tool }),
     call: (tool, args, host) => rpc('patterm:mcp:call', { tool, arguments: args, ...(host ? { host } : {}) }),
     integratedCall: (tool, args) => socketRequest('patterm:integrated:call', { tool, arguments: args }),
+    socketCall: (channel, args) => socketRequest(channel, args),
     pickDirectory: (initial) => pickServerDirectory(initial),
     pickFileOrDirectory: async () => window.prompt('File or directory path on the server'),
     showItemInFolder: (filename) => navigator.clipboard.writeText(filename),
     readClipboardText: () => navigator.clipboard.readText(),
-    readClipboardPaste: async () => ({ text: await navigator.clipboard.readText(), hasImage: false, formats: ['text/plain'] }),
-    writeClipboardText: (text) => navigator.clipboard.writeText(text),
+    // WebKitGTK's readText() returns nothing for another app's text, so the
+    // shell reads its clipboard natively.
+    readClipboardPaste: async () => window.pattermShell
+      ? { ...await window.pattermShell.readClipboard(), formats: [] }
+      : { text: await navigator.clipboard.readText(), hasImage: false, formats: ['text/plain'] },
+    writeClipboardText: async (text) => window.pattermShell ? window.pattermShell.writeClipboard(text) : navigator.clipboard.writeText(text),
     uploadFile: async (file, processId) => {
       if (file.size > 10 * 1024 * 1024) throw new Error('Files must be at most 10 MiB');
       const response = await fetch(`/api/upload?name=${encodeURIComponent(file.name)}${processId ? `&process_id=${encodeURIComponent(processId)}` : ''}`, { method: 'POST', body: file, signal: AbortSignal.timeout(60_000) });
-      const result = await response.json() as { path: string; error?: string };
-      if (!response.ok) throw new Error(result.error ?? 'Upload failed');
+      const result = await response.json() as { path: string; message?: string };
+      if (!response.ok) throw new Error(result.message ?? 'Upload failed');
       return result.path;
     },
     figureVideo: async (sha256) => {
@@ -274,43 +302,51 @@ function createBrowserApi(): Window['patterm'] {
     // The sidebar layout belongs to this browser, so the server's copy is
     // replaced in snapshots and dropped from patches.
     workbench: async (since) => {
-      const result = await rpc('patterm:workbench:snapshot', since) as Record<string, unknown> | null;
-      if (!result) return result;
+      const result = await workbenchApi.read(since) as Record<string, unknown>;
       if ('projects' in result) {
         const sidebarState = localRead('sidebar');
         return sidebarState ? { ...result, sidebarState } : result;
       }
       return Array.isArray(result.patches) ? { ...result, patches: result.patches.map(withoutSidebarState) } : result;
     },
-    workbenchRecord: (args) => rpc('patterm:workbench:record', args),
+    workbenchRecord: (args) => workbenchApi.record(args),
     sidebarStateUpdate: (value) => localWrite('sidebar', value),
-    timerSet: (args) => rpc('patterm:timers:set', args),
-    appearanceSettings: () => rpc('patterm:settings:appearance:get'),
-    autoSummarySettings: () => rpc('patterm:settings:summaries:get'),
-    autoSummarySettingsUpdate: (value) => rpc('patterm:settings:summaries:update', value),
-    autoSummaryTest: (value) => rpc('patterm:settings:summaries:test', value),
-    appearanceSettingsUpdate: (value) => rpc('patterm:settings:appearance:update', value),
-    harnessPresets: () => rpc('patterm:settings:harness-presets:get'),
-    harnessPresetsUpdate: (value) => rpc('patterm:settings:harness-presets:update', value),
-    harnessModels: () => rpc('patterm:harness:models:get'),
-    harnessModelsRefresh: () => rpc('patterm:harness:models:refresh'),
-    workspaceLayout: async () => localRead('layout') ?? await rpc('patterm:settings:workspace-layout:get'),
+    timerSet: (args) => timersApi.set(args as SetTimer),
+    appearanceSettings: () => settingsApi.appearance(),
+    autoSummarySettings: () => settingsApi.autoSummaries(),
+    autoSummarySettingsUpdate: (value, changed) => settingsApi.updateAutoSummaries((changed ?? value) as AutoSummarySettingsPatch),
+    autoSummaryTest: (value) => settingsApi.testAutoSummaries(value as AutoSummarySettingsPatch),
+    appearanceSettingsUpdate: (value) => settingsApi.updateAppearance(value as AppearanceSettings),
+    idleCompactionSettings: () => settingsApi.idleCompaction(),
+    idleCompactionSettingsUpdate: (value) => settingsApi.updateIdleCompaction(value),
+    harnessPresets: () => harnessApi.presets(),
+    harnessPresetsUpdate: (value) => harnessApi.updatePresets(value as HarnessPresetSettings),
+    harnessModels: () => harnessApi.models(),
+    harnessModelsRefresh: () => harnessApi.refreshModels(),
+    transcriptImage: (sha256) => harnessApi.transcriptImage(sha256),
+    workspaceLayout: async () => localRead('layout') ?? await settingsApi.layout(),
     workspaceLayoutUpdate: (value) => localWrite('layout', value),
-    commandsList: (context) => rpc('patterm:commands:list', context),
+    // One transport per backend: the typed route on a Rust page, the
+    // TypeScript server's command RPC elsewhere.
+    commandsList: (context) => typedApi
+      ? commandsApi.list(context as CommandContext)
+      : rpc('patterm:commands:list', context),
     commandsRun: async (payload) => {
-      const result = await rpc('patterm:commands:run', payload) as { rendererAction?: string };
+      const result = typedApi
+        ? await commandsApi.run(payload as RunCommand)
+        : await rpc('patterm:commands:run', payload) as { rendererAction?: string };
       if (result.rendererAction === 'quit') finishQuit();
       return result;
     },
     onWorkbenchPatch: (handler) => listen(workbenchPatches, handler),
     onDataChanged: (handler) => listen(dataChanges, handler),
-    notificationState: () => rpc('patterm:notifications:state'),
-    notificationsList: (args) => rpc('patterm:notifications:list', args),
-    notificationsRead: (args) => rpc('patterm:notifications:read', args),
-    notificationsResolve: (args) => rpc('patterm:notifications:resolve', args),
-    notificationTest: () => rpc('patterm:notifications:test'),
-    notificationSettings: () => rpc('patterm:settings:notifications:get'),
-    notificationSettingsUpdate: (value) => rpc('patterm:settings:notifications:update', value),
+    notificationState: () => notificationsApi.state(),
+    notificationsList: (args) => notificationsApi.list((args ?? {}) as NotificationListQuery),
+    notificationsRead: (args) => notificationsApi.read(args as NotificationRead),
+    notificationsResolve: (args) => notificationsApi.resolve(args as NotificationResolve),
+    notificationTest: () => notificationsApi.test(),
+    notificationSettings: () => notificationsApi.settings(),
+    notificationSettingsUpdate: (value) => notificationsApi.updateSettings(value as NotificationSettings),
     // Presence is tied to this socket, so it is resent after a reconnect.
     presenceUpdate: async (state) => {
       presence = state;
@@ -319,19 +355,15 @@ function createBrowserApi(): Window['patterm'] {
     },
     onNotificationsChanged: (handler) => listen(notificationListeners, handler),
     onAssistantEvent: (handler) => listen(assistantListeners, handler),
-    pushKey: () => rpc('patterm:push:key'),
-    pushSubscribe: (subscription) => rpc('patterm:push:subscribe', subscription),
-    pushUnsubscribe: (args) => rpc('patterm:push:unsubscribe', args),
-    pushSubscriptions: () => rpc('patterm:push:list'),
+    onVoiceAudio: (handler) => listen(voiceAudioListeners, handler),
+    voiceAudio: (args) => socketRequest('patterm:voice:audio', args),
+    ...(window.pattermShell ? { onNavigate: window.pattermShell.onNavigate } : {}),
+    pushKey: () => pushApi.key(),
+    pushSubscribe: (subscription) => pushApi.subscribe(subscription as PushSubscribe),
+    pushUnsubscribe: (args) => pushApi.unsubscribe(args as PushUnsubscribe),
+    pushSubscriptions: () => pushApi.subscriptions(),
     serverAccess: async () => (await readSession()) ?? Promise.reject(new Error('Patterm is unreachable')),
     serverPasswordUpdate: (args) => postJson('/api/access/password', args) as Promise<{ password_set: boolean }>,
-    serverRemoteAccess: async () => {
-      const response = await fetch('/api/access/remote', { cache: 'no-store' });
-      const payload = await response.json() as RemoteAccessView & { error?: string };
-      if (!response.ok || payload.error) throw new Error(payload.error ?? `Request failed (${response.status})`);
-      return payload;
-    },
-    serverRemoteAccessUpdate: (input) => postJson('/api/access/remote', input) as Promise<RemoteAccessView & { restarting: boolean }>,
     signIn: async (password) => { await postJson('/api/login', { password }); },
     signOut: async () => { await postJson('/api/logout', {}); window.location.reload(); },
     terminalInput: (args) => terminalRequest('input', args),
@@ -346,14 +378,32 @@ function createBrowserApi(): Window['patterm'] {
       if (state !== 'connected') return Promise.resolve({ ok: false, disconnected: true });
       return terminalRequest('subscribe', args);
     },
-    conversationSubscribe: (args) => {
-      const payload = args as { process_id: string; subscribed: boolean };
-      if (payload.subscribed) conversationSubscriptions.add(payload.process_id);
-      else conversationSubscriptions.delete(payload.process_id);
-      if (state !== 'connected') return Promise.resolve({ ok: false, disconnected: true });
-      return socketRequest('patterm:conversation:subscribe', args);
+    agentConversation: (processId) => agentsApi.conversation(processId),
+    agentOlder: (processId, cursor) => agentsApi.older(processId, cursor),
+    agentDelivery: (processId, messageId) => agentsApi.delivery(processId, messageId),
+    agentTaskOutput: (processId, taskId, input) => agentsApi.taskOutput(processId, taskId, input),
+    // One server subscription serves both reasons, so it ends only when the
+    // last one does. A reconnect subscribes again; the pane re-reads itself.
+    agentSubscribe: async (args, reason) => {
+      const reasons = agentSubscriptions.get(args.process_id) ?? new Set();
+      if (args.subscribed) {
+        reasons.add(reason);
+        agentSubscriptions.set(args.process_id, reasons);
+      } else {
+        reasons.delete(reason);
+        if (reasons.size) return { controlling: controls.get(args.process_id) ?? false };
+        agentSubscriptions.delete(args.process_id);
+        controls.delete(args.process_id);
+      }
+      if (state !== 'connected') {
+        // A dropped socket already ended the server's subscription.
+        if (!args.subscribed) return { controlling: false };
+        throw new Error('Terminal is disconnected');
+      }
+      return await socketRequest('patterm:agent:subscribe', args) as AgentSubscribed;
     },
-    onConversationEvent: (handler) => listen(conversations, handler),
+    agentCall: async (operation, args) => socketRequest(`patterm:agent:${operation}`, args) as never,
+    onAgentEvents: (handler) => listen(agentEvents, handler),
     terminalSelect: (args) => terminalRequest('select', args),
     terminalSelectionText: (args) => terminalRequest('selection-text', args),
     terminalSearch: (args) => terminalRequest('search', args),

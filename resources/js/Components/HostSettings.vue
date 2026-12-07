@@ -255,7 +255,7 @@ function toggleLocalAssistant(enabled: boolean): void {
   if (!current || current.enabled === enabled) return;
   const next = botSettings.value.bots.map((bot) => bot.id === current.id ? { ...plainBot(bot), enabled } : plainBot(bot));
   void autosave('hosts.localAssistant', async () => {
-    botSettings.value = await saveBots({ bots: next, userName: botSettings.value.userName });
+    botSettings.value = await saveBots({ bots: next, userName: botSettings.value.userName, revision: botSettings.value.revision });
   });
 }
 

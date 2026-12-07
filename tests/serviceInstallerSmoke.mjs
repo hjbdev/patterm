@@ -141,7 +141,7 @@ test('a release install names its bundled Node and files through the current sym
     assert.ok(unit.includes(`ExecStart="${current}/runtime/node" "${current}/dist/server/server/main.js"\n`));
     const environment = readEnvironment(fs.readFileSync(path.join(output, 'patterm.env'), 'utf8'));
     assert.equal(environment.PATTERM_NODE, `${current}/runtime/node`);
-    assert.equal(environment.PATTERM_SIDECAR, `${current}/native/terminal-core/target/release/patterm-terminal-core`);
+    assert.equal(environment.PATTERM_SIDECAR, `${current}/target/release/patterm-terminal-core`);
     assert.equal(environment.PATTERM_MCP_SHIM, `${current}/dist/mcp/patterm-mcp.js`);
     assert.equal(environment.PATH, '/usr/bin:/bin', 'the bundled Node stays off PATH');
     const inside = run(path.join(home, '.local/share/patterm/data'), path.join(directory, 'inside'));

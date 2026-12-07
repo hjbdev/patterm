@@ -36,8 +36,8 @@ jobs:
           cache: pnpm
       - name: Build and test the sidecar
         run: |
-          cargo build --release --locked --manifest-path native/terminal-core/Cargo.toml
-          cargo test --release --locked --manifest-path native/terminal-core/Cargo.toml
+          cargo build --release --locked -p patterm-terminal -p patterm-mcp-shim
+          cargo test --release --locked -p patterm-terminal
       - run: pnpm install --frozen-lockfile
       - name: Build application
         run: |
@@ -49,7 +49,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
           $version = $env:RELEASE_TAG.Substring(1)
-          node scripts/release/package-windows.mjs --version $version --sidecar native/terminal-core/target/release/patterm-terminal-core.exe --out "${{ runner.temp }}/release"
+          node scripts/release/package-windows.mjs --version $version --sidecar target/release/patterm-terminal-core.exe --out "${{ runner.temp }}/release"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: windows-release

@@ -23,6 +23,7 @@
 </template>
 
 <script setup lang="ts">
+import { processesApi } from '../../api/client';
 import { computed, ref, watch } from 'vue';
 import { ChevronRight, Globe, Maximize2, Square } from 'lucide-vue-next';
 import RowStatus from '../RowStatus.vue';
@@ -63,7 +64,7 @@ const busy = ref(false), error = ref('');
 async function stop(): Promise<void> {
   busy.value = true;
   error.value = '';
-  try { await window.patterm.call('stop_process', { process_id: props.process.id }); }
+  try { await processesApi.stop(props.process.id); }
   catch (cause) { error.value = cause instanceof Error ? cause.message : String(cause); }
   finally { busy.value = false; }
 }

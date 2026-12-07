@@ -131,7 +131,7 @@ node scripts/benchmarks/terminalRenderer.mjs BASELINE_RENDERER resources/js/term
 The Rust harness is the ignored `benchmark_terminal_frames` test:
 
 ```sh
-cargo test --release --manifest-path native/terminal-core/Cargo.toml benchmark_terminal_frames -- --ignored --nocapture --test-threads=1
+cargo test --release -p patterm-terminal benchmark_terminal_frames -- --ignored --nocapture --test-threads=1
 ```
 
 Run each suite sequentially and keep the host free of other builds. The JSON output retains samples for comparison. If sharing an existing dependency directory in a worktree, `pnpm --config.verify-deps-before-run=false run bench:terminal` avoids an automatic dependency installation.

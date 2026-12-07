@@ -14,6 +14,15 @@ const { conversationFailure } = require('../dist/tests/resources/js/lib/conversa
 const { harnessLabel } = require('../dist/tests/resources/js/lib/harnessLabels.js');
 const { CONVERSATION_HOST, hostOfProcessId } = require('../dist/tests/resources/js/lib/agentMentions.js');
 const { isOpenCodeVersionMismatch, OPENCODE_VERSION_MISMATCH } = require('../dist/tests/app/Services/OpenCodeServiceErrors.js');
+const agentApi = require('../dist/tests/resources/js/lib/agentConversation.js');
+
+// The pane reaches the server through lib/agentConversation, which reads
+// `window.patterm` synchronously on each call; each harness's calls see its own.
+function agentApiFor(windowMock) {
+  return Object.fromEntries(Object.entries(agentApi)
+    .filter(([name, value]) => typeof value === 'function' && name !== 'readConversation' && name !== 'readControls')
+    .map(([name, fn]) => [name, (...args) => { globalThis.window = windowMock; return fn(...args); }]));
+}
 
 // The pane keeps provider/business logic in helpers and services. This harness
 // runs its real <script setup> with controllable browser APIs, timers, and
@@ -128,7 +137,12 @@ function createHarness({ processId = 'process_a', exited = false, restartable = 
       workspaceHandlers.push(handler);
       return () => workspaceHandlers.splice(workspaceHandlers.indexOf(handler), 1);
     },
-    ...helpers
+    ...helpers,
+    ...agentApiFor(windowMock),
+    // The restart is a typed route; recorded with the tool calls it replaced.
+    harnessApi: { restartOpenCode: () => windowMock.patterm.call('opencode_service_restart', {}) },
+    readAgentConversation: (...args) => { globalThis.window = windowMock; return agentApi.readConversation(...args); },
+    readAgentControls: (...args) => { globalThis.window = windowMock; return agentApi.readControls(...args); }
   };
   const setup = new Function(...Object.keys(bindings), `${outputText}
 return {
@@ -265,6 +279,30 @@ test('a live window past every shown row starts again from its own cursor', asyn
   void harness.pane.loadOlder();
   await flush();
   assert.deepEqual(pending(harness, 'integrated_history').at(-1).args, { process_id: 'gap', cursor: 'after-gap' });
+  harness.scope.stop();
+});
+
+test('an expired archive cursor resets to a fresh snapshot without retrying', async () => {
+  const harness = createHarness({ processId: 'expired-archive' });
+  await mountSettled(harness, {
+    ...emptyConversation(), provider: 'claude', history_truncated: true,
+    history_cursor: { next: 'archive:old' },
+    messages: { data: [{ id: 'live', role: 'assistant', kind: 'text', text: 'live' }] }
+  });
+  void harness.pane.loadOlder();
+  await flush();
+  pending(harness, 'integrated_history').at(-1).reject(new Error('get_conversation_output: cursor expired; read again without before'));
+  await flush();
+  assert.equal(harness.pane.historyError.value, '');
+  assert.equal(harness.pane.historyCursor.value, null);
+  assert.equal(pending(harness, 'integrated_history').length, 0, 'the expired cursor is not retried');
+  await resolveGets(harness, {
+    ...emptyConversation(), provider: 'claude', history_truncated: true,
+    history_cursor: { next: 'archive:fresh' },
+    messages: { data: [{ id: 'live', role: 'assistant', kind: 'text', text: 'live' }] }
+  });
+  assert.equal(harness.pane.historyCursor.value, 'archive:fresh');
+  assert.equal(pending(harness, 'integrated_history').length, 0, 'a fresh cursor does not auto-load in the same refresh');
   harness.scope.stop();
 });
 
@@ -832,7 +870,8 @@ test('typed forms validate, submit native values, and honour conditional fields'
   assert.deepEqual(reply.args, {
     process_id: 'forms_A',
     form_id: 'frm_1',
-    answer: { name: 'Patterm', count: 3, enabled: true, labels: ['a', 'custom'] }
+    answer: { name: 'Patterm', count: 3, enabled: true, labels: ['a', 'custom'] },
+    action: 'accept'
   }, 'form replies keep native value types and skip hidden fields');
   reply.resolve({ ok: true });
   await flush();

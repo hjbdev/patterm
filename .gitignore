@@ -7,10 +7,12 @@ out/
 *.log
 *.tmp
 # Also a symlink with mr-boxington (mbx), so no trailing slash.
-native/terminal-core/target
+/target
 debug-pty-logs/
 .worktrees/
 .claude/
+# The MCP contract test's synthetic Claude Code transcripts.
+!/crates/patterm-server/tests/fixtures/mcp_home/.claude/
 .env*
 *.key
 minisign.key

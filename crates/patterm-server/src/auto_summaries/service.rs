@@ -1,0 +1,1101 @@
+//! The automatic summary scheduler (TypeScript `AutoSummaryService`).
+//!
+//! Enrolment comes from the owner writing to an Integrated agent. Each sweep
+//! prepares one bounded history slice per enrolled agent, calls the selected
+//! harness CLI outside every history snapshot and APP transaction, then hands
+//! the parsed result to the history queue for ordered admission. The visible
+//! recap, status and generated title are updated by that admission.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use patterm_harness::auto_summary::{
+    SummaryContext, SummaryMode, SummaryOutput, SummaryRequest, SummaryRunner, SummaryUsage,
+};
+use patterm_history::{SummaryIdentity, SummaryMask};
+use patterm_protocol::auto_summaries::{AutoSummarySettings, SummaryProvider};
+use patterm_protocol::changes::ChangeTopic;
+use serde_json::{Value, json};
+use tokio::sync::Notify;
+use tokio::task::JoinHandle;
+
+use super::history::{
+    AutoSummaryHistory, Coverage, SummaryAdmission, SummaryBatch, SummaryCancellation,
+    SummaryTarget,
+};
+use crate::app::App;
+use crate::database::Database;
+use crate::error::{AppError, AppResult};
+use crate::events::{self, ActivityChanged, DataChanged};
+use crate::history::Action;
+use crate::time::now_iso;
+
+const TICK: Duration = Duration::from_secs(1);
+/// A thread with no due work is rechecked this often, which picks up
+/// history imported while a thread was quiet.
+const IDLE_RECOVERY: Duration = Duration::from_secs(10);
+/// A new history revision waits for a quiet slice before it is summarised.
+const BATCH_QUIET: Duration = Duration::from_secs(2);
+/// Small changes during an active turn wait for a settled turn or this long.
+const TURN_QUIET: Duration = Duration::from_secs(60);
+const SMALL_BATCH_BYTES: usize = 2_000;
+const JOB_LIMIT: usize = 2;
+const FAILURE_MESSAGE: &str = "Auto-summary failed. Test the summariser in Settings.";
+const REFUSED_BUSY: &str = "Summarisers are busy. Try again shortly.";
+
+/// A running scheduler. One per server, from the container.
+#[derive(Default)]
+pub struct AutoSummaries {
+    state: Mutex<State>,
+    wake: Arc<Notify>,
+    done: Arc<Notify>,
+    stop: SummaryCancellation,
+    settings_epoch: AtomicU64,
+    runner: OnceLock<SummaryRunner>,
+    opencode: OnceLock<patterm_harness::opencode::OpenCodeDaemon>,
+    loop_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl std::fmt::Debug for AutoSummaries {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AutoSummaries")
+            .field(
+                "running",
+                &self
+                    .loop_task
+                    .lock()
+                    .map(|task| task.is_some())
+                    .unwrap_or(false),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Default)]
+struct State {
+    pending: HashMap<String, Pending>,
+    in_flight: usize,
+    last_error: Option<String>,
+    last_error_at: Option<String>,
+    dirty: bool,
+    last_sweep: Option<Instant>,
+    next_due: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct Pending {
+    changed: Instant,
+    attempted: Option<Instant>,
+    retry_at: Instant,
+    failures: u32,
+    cancel: Option<SummaryCancellation>,
+    batch_started: Option<Instant>,
+    source_revision: Option<i64>,
+}
+
+impl Pending {
+    fn new(now: Instant) -> Self {
+        Self {
+            changed: now,
+            attempted: None,
+            retry_at: now,
+            failures: 0,
+            cancel: None,
+            batch_started: None,
+            source_revision: None,
+        }
+    }
+}
+
+/// Stops one thread's provider call and any result already queued for
+/// admission (both share the same [`SummaryCancellation`]).
+fn stop_pending(pending: &mut Pending) {
+    if let Some(cancel) = pending.cancel.take() {
+        cancel.cancel();
+    }
+}
+
+/// An enrolled agent and the session that owns its current history.
+#[derive(Debug, sqlx::FromRow)]
+struct Thread {
+    process_id: String,
+    project_id: String,
+    name: String,
+    activity: String,
+    auto_summary: Option<String>,
+    session_id: String,
+    harness: String,
+    resume_id: Option<String>,
+    display_name: Option<String>,
+    auto_title: Option<String>,
+    last_title: Option<String>,
+}
+
+impl Thread {
+    fn identity(&self) -> SummaryIdentity<'_> {
+        SummaryIdentity {
+            project_id: &self.project_id,
+            provider: &self.harness,
+            session_id: &self.session_id,
+            resume_id: self.resume_id.as_deref(),
+        }
+    }
+}
+
+/// What the owner asked the Regenerate dialog to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    Inspect,
+    Rebuild,
+    Cancel,
+    Resume,
+}
+
+impl Operation {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "inspect" => Some(Self::Inspect),
+            "rebuild" => Some(Self::Rebuild),
+            "cancel" => Some(Self::Cancel),
+            "resume" => Some(Self::Resume),
+            _ => None,
+        }
+    }
+
+    fn changes(self) -> bool {
+        self != Self::Inspect
+    }
+}
+
+struct SummaryJob {
+    process_id: String,
+    target: Target,
+    batch: SummaryBatch,
+    settings: AutoSummarySettings,
+    stamp: Option<String>,
+    cancel: SummaryCancellation,
+}
+
+impl AutoSummaries {
+    /// Starts the scheduler and the registered OpenCode daemon client. Safe
+    /// to call once, after history and agents are available.
+    pub async fn start(&self, app: &App) -> AppResult<()> {
+        if crate::util::lock(&self.loop_task).is_some() {
+            return Ok(());
+        }
+        if self.runner.get().is_none() {
+            let environment = crate::shell_environment::resolved().await;
+            let _ = self.runner.set(SummaryRunner::new(&environment));
+        }
+        if self.opencode.get().is_none()
+            && let Some(daemon) = registered_opencode(&app.config)
+        {
+            let _ = self.opencode.set(daemon);
+        }
+        let bg_app = app.clone();
+        let handle = tokio::spawn(async move { bg_app.auto_summaries.run(&bg_app).await });
+        *crate::util::lock(&self.loop_task) = Some(handle);
+        Ok(())
+    }
+
+    pub(crate) fn waker(&self) -> Arc<Notify> {
+        Arc::clone(&self.wake)
+    }
+
+    pub(crate) fn settings_stamp(&self) -> String {
+        self.settings_epoch.load(Ordering::SeqCst).to_string()
+    }
+
+    /// Stops scheduling, cancels provider calls, and waits for the jobs that
+    /// were in flight to release their admission.
+    pub async fn stop(&self) {
+        if !self.stop.cancel() {
+            return;
+        }
+        {
+            let mut state = self.state();
+            for pending in state.pending.values_mut() {
+                stop_pending(pending);
+            }
+        }
+        self.wake.notify_waiters();
+        let task = crate::util::lock(&self.loop_task).take();
+        if let Some(mut task) = task
+            && tokio::time::timeout(Duration::from_secs(5), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            tracing::warn!("the auto-summary scheduler did not stop in time");
+        }
+        let settled = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let notified = self.done.notified();
+                if self.in_flight() == 0 {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
+        if settled.is_err() {
+            tracing::warn!("auto-summary provider calls were still running at shutdown");
+        }
+    }
+
+    /// The owner wrote to an agent: it belongs to summaries from now on.
+    pub fn touch(&self, process_id: &str) {
+        let mut state = self.state();
+        state
+            .pending
+            .entry(process_id.to_owned())
+            .or_insert_with(|| Pending::new(Instant::now()));
+        state.dirty = true;
+        drop(state);
+        self.wake.notify_one();
+    }
+
+    fn mark_dirty(&self) {
+        let mut state = self.state();
+        state.dirty = true;
+        drop(state);
+        self.wake.notify_one();
+    }
+
+    /// A setting save or cancellation invalidates every prepared result.
+    pub fn settings_changed(&self) {
+        self.settings_epoch.fetch_add(1, Ordering::SeqCst);
+        let mut state = self.state();
+        for pending in state.pending.values_mut() {
+            stop_pending(pending);
+        }
+        state.pending.clear();
+        state.last_error = None;
+        state.last_error_at = None;
+        state.dirty = true;
+        drop(state);
+        self.wake.notify_one();
+    }
+
+    pub fn runtime(&self) -> (u32, Option<String>, Option<String>) {
+        let state = self.state();
+        (
+            u32::try_from(state.in_flight).unwrap_or(u32::MAX),
+            state.last_error.clone(),
+            state.last_error_at.clone(),
+        )
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        crate::util::lock(&self.state)
+    }
+
+    fn in_flight(&self) -> usize {
+        self.state().in_flight
+    }
+
+    async fn run(&self, app: &App) {
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                _ = self.wake.notified() => {
+                    self.state().dirty = true;
+                }
+            }
+            if self.stop.is_cancelled() {
+                break;
+            }
+            if self.due() {
+                self.sweep(app).await;
+            }
+        }
+    }
+
+    fn due(&self) -> bool {
+        let now = Instant::now();
+        let mut state = self.state();
+        let due = state.dirty
+            || state.next_due.is_none_or(|next_due| next_due <= now)
+            || state
+                .last_sweep
+                .is_none_or(|last| now.duration_since(last) >= IDLE_RECOVERY);
+        if due {
+            state.dirty = false;
+            state.last_sweep = Some(now);
+            state.next_due = None;
+        }
+        due
+    }
+
+    async fn sweep(&self, app: &App) {
+        let Ok((settings, stamp)) = super::settings_with_stamp(app).await else {
+            self.defer(Instant::now() + TICK);
+            return;
+        };
+        if !settings.enabled {
+            self.defer(Instant::now() + IDLE_RECOVERY);
+            return;
+        }
+        let threads = match threads(&app.db).await {
+            Ok(threads) => threads,
+            Err(error) => {
+                tracing::debug!(%error, "auto-summary threads could not be read");
+                self.defer(Instant::now() + TICK);
+                return;
+            }
+        };
+        self.prune(&threads);
+        let now = Instant::now();
+        let mut earliest = now + TICK;
+        let attempts: HashMap<String, Option<Instant>> = self
+            .state()
+            .pending
+            .iter()
+            .map(|(id, pending)| (id.clone(), pending.attempted))
+            .collect();
+        let mut ordered = threads;
+        ordered.sort_by_key(|thread| attempts.get(&thread.process_id).copied().flatten());
+        for thread in ordered {
+            if self.in_flight() >= JOB_LIMIT {
+                earliest = earliest.min(now + TICK);
+                break;
+            }
+            if awaiting_user(&thread.activity) {
+                self.cancel_thread(&thread.process_id);
+                continue;
+            }
+            if has_in_flight_job(&self.state(), &thread.process_id) {
+                continue;
+            }
+            if let Some(at) = self.due_at(&thread.process_id, &settings, now) {
+                earliest = earliest.min(at);
+                continue;
+            }
+            let Some((batch, coverage)) = self.prepare(app, &thread).await else {
+                continue;
+            };
+            if let Some(coverage) = coverage {
+                self.publish_coverage(app, &thread.process_id, coverage)
+                    .await;
+            }
+            let Some(batch) = batch else {
+                continue;
+            };
+            let now = Instant::now();
+            match self.decide(&thread, &batch, now) {
+                Decision::Wait(at) => {
+                    earliest = earliest.min(at);
+                    continue;
+                }
+                Decision::Run => {}
+            }
+            self.launch(app, &thread, batch, settings.clone(), stamp.clone());
+        }
+        self.defer(earliest);
+    }
+
+    fn defer(&self, at: Instant) {
+        let mut state = self.state();
+        state.next_due = Some(match state.next_due {
+            Some(current) => current.min(at),
+            None => at,
+        });
+    }
+
+    fn due_at(
+        &self,
+        process_id: &str,
+        settings: &AutoSummarySettings,
+        now: Instant,
+    ) -> Option<Instant> {
+        let state = self.state();
+        let pending = state.pending.get(process_id)?;
+        if pending.cancel.is_some() {
+            return Some(now + TICK);
+        }
+        let interval = Duration::from_secs(u64::from(settings.interval_seconds));
+        let interval_due = pending
+            .attempted
+            .map(|attempted| attempted + interval)
+            .unwrap_or(now);
+        let due = pending.retry_at.max(interval_due);
+        (due > now).then_some(due)
+    }
+
+    fn prune(&self, threads: &[Thread]) {
+        let live: HashSet<&str> = threads
+            .iter()
+            .map(|thread| thread.process_id.as_str())
+            .collect();
+        let mut state = self.state();
+        state.pending.retain(|process_id, pending| {
+            if live.contains(process_id.as_str()) {
+                return true;
+            }
+            stop_pending(pending);
+            false
+        });
+    }
+
+    async fn prepare(
+        &self,
+        app: &App,
+        thread: &Thread,
+    ) -> Option<(Option<SummaryBatch>, Option<Coverage>)> {
+        let running = app.history.get().ok()?;
+        let known = app.secrets.known_values(&app.db).await.ok()?;
+        let mask = SummaryMask::new(&known);
+        let context = context(&app.db, thread).await.ok()?;
+        match AutoSummaryHistory::new(&running.history)
+            .prepare_with_coverage(&app.db, &thread.identity(), context, &mask)
+            .await
+        {
+            Ok(prepared) => Some(prepared),
+            Err(error) => {
+                tracing::debug!(process = %thread.process_id, %error, "an auto-summary batch could not be prepared");
+                None
+            }
+        }
+    }
+
+    /// Publishes a guarded coverage change, such as a rewritten history
+    /// marking the cursor stale, without touching the visible recap or
+    /// title.
+    async fn publish_coverage(&self, app: &App, process_id: &str, coverage: Coverage) {
+        if coverage != Coverage::Stale {
+            return;
+        }
+        let changed = sqlx::query(
+            "update processes set auto_summary_coverage = ?
+             where id = ? and auto_summary_coverage is not ?",
+        )
+        .bind(coverage.as_str())
+        .bind(process_id)
+        .bind(coverage.as_str())
+        .execute(app.db.write())
+        .await
+        .map(|done| done.rows_affected());
+        match changed {
+            Ok(rows) if rows > 0 => {
+                events::dispatch(
+                    app,
+                    DataChanged {
+                        topics: vec![ChangeTopic::Workbench],
+                    },
+                )
+                .await;
+            }
+            Ok(_) => {}
+            Err(error) => tracing::debug!(%error, "summary coverage could not be published"),
+        }
+    }
+
+    fn decide(&self, thread: &Thread, batch: &SummaryBatch, now: Instant) -> Decision {
+        let mut state = self.state();
+        let pending = state
+            .pending
+            .entry(thread.process_id.clone())
+            .or_insert_with(|| Pending::new(now));
+        if pending.source_revision != Some(batch.source_revision()) {
+            pending.source_revision = Some(batch.source_revision());
+            pending.changed = now;
+        }
+        if now.duration_since(pending.changed) < BATCH_QUIET {
+            return Decision::Wait(pending.changed + BATCH_QUIET);
+        }
+        let started = *pending.batch_started.get_or_insert(now);
+        if matches!(thread.activity.as_str(), "working" | "thinking")
+            && batch.text().len() < SMALL_BATCH_BYTES
+            && now.duration_since(started) < TURN_QUIET
+        {
+            return Decision::Wait(started + TURN_QUIET);
+        }
+        Decision::Run
+    }
+
+    fn launch(
+        &self,
+        app: &App,
+        thread: &Thread,
+        batch: SummaryBatch,
+        settings: AutoSummarySettings,
+        stamp: Option<String>,
+    ) {
+        let cancel = SummaryCancellation::default();
+        {
+            let mut state = self.state();
+            if state.in_flight >= JOB_LIMIT || has_in_flight_job(&state, &thread.process_id) {
+                return;
+            }
+            let pending = state
+                .pending
+                .entry(thread.process_id.clone())
+                .or_insert_with(|| Pending::new(Instant::now()));
+            pending.cancel = Some(cancel.clone());
+            pending.attempted = Some(Instant::now());
+            pending.batch_started = None;
+            state.in_flight += 1;
+        }
+        let target = Target {
+            process_id: thread.process_id.clone(),
+            project_id: thread.project_id.clone(),
+            session_id: thread.session_id.clone(),
+            harness: thread.harness.clone(),
+            resume_id: thread.resume_id.clone(),
+        };
+        let bg_app = app.clone();
+        let job = SummaryJob {
+            process_id: thread.process_id.clone(),
+            target,
+            batch,
+            settings,
+            stamp,
+            cancel,
+        };
+        tokio::spawn(async move {
+            bg_app.auto_summaries.run_job(&bg_app, job).await;
+        });
+    }
+
+    async fn run_job(&self, app: &App, job: SummaryJob) {
+        let SummaryJob {
+            process_id,
+            target,
+            batch,
+            settings,
+            stamp,
+            cancel,
+        } = job;
+        let interval = settings.interval_seconds;
+        let result = self.invoke(app, &settings, &batch, &cancel).await;
+        let output = match result {
+            Ok(output) => output,
+            Err(patterm_harness::auto_summary::SummaryError::Cancelled) => {
+                self.finish(&process_id, &cancel);
+                return;
+            }
+            Err(error) => {
+                tracing::debug!(process = %process_id, %error, "an auto-summary call failed");
+                self.failed(&process_id, interval);
+                self.finish(&process_id, &cancel);
+                return;
+            }
+        };
+        if cancel.is_cancelled() {
+            self.finish(&process_id, &cancel);
+            return;
+        }
+        record_usage(
+            &app.db,
+            Some(&target.project_id),
+            settings.provider,
+            &output.usage,
+        )
+        .await;
+        let result = match output.result {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::debug!(process = %process_id, %error, "an auto-summary reply did not validate");
+                self.failed(&process_id, interval);
+                self.finish(&process_id, &cancel);
+                return;
+            }
+        };
+        let Some(admission) = SummaryAdmission::from_batch(
+            &batch,
+            SummaryTarget {
+                process_id: &target.process_id,
+                session_id: &target.session_id,
+                harness: &target.harness,
+                resume_id: target.resume_id.as_deref(),
+            },
+            settings,
+            stamp,
+            result,
+        )
+        .map(|admission| admission.with_cancellation(cancel.clone())) else {
+            self.touch(&process_id);
+            self.finish(&process_id, &cancel);
+            return;
+        };
+        if cancel.is_cancelled() {
+            self.finish(&process_id, &cancel);
+            return;
+        }
+        let queue = match app.history.get() {
+            Ok(running) => Some(running.queue.clone()),
+            Err(error) => {
+                tracing::debug!(%error, "auto-summary admission has no history queue");
+                None
+            }
+        };
+        if let Some(queue) = queue {
+            match queue.run_now(Action::AdmitSummary(admission)).await {
+                Ok(outcome) if outcome["admitted"] == json!(true) => self.touch(&process_id),
+                Ok(_) => {}
+                Err(_) => {
+                    tracing::debug!(process = %process_id, "auto-summary admission failed");
+                    self.failed(&process_id, interval);
+                    self.touch(&process_id);
+                }
+            }
+        }
+        self.finish(&process_id, &cancel);
+    }
+
+    async fn invoke(
+        &self,
+        app: &App,
+        settings: &AutoSummarySettings,
+        batch: &SummaryBatch,
+        cancel: &SummaryCancellation,
+    ) -> Result<SummaryOutput, patterm_harness::auto_summary::SummaryError> {
+        let provider = settings.provider;
+        let Some(runner) = self.runner.get() else {
+            return Err(patterm_harness::auto_summary::SummaryError::Unavailable(
+                provider,
+            ));
+        };
+        let executable = crate::harnesses::executable(&app.db, super::harness(provider))
+            .await
+            .ok()
+            .flatten();
+        let stop = self.stop.clone();
+        let stopped = async {
+            tokio::select! {
+                _ = cancel.cancelled() => {}
+                _ = stop.cancelled() => {}
+            }
+        };
+        runner
+            .run(
+                SummaryRequest {
+                    executable: executable.as_deref(),
+                    settings,
+                    text: batch.text(),
+                    mode: SummaryMode::Summary,
+                    context: batch.context(),
+                    opencode: self.opencode.get(),
+                },
+                stopped,
+            )
+            .await
+    }
+
+    fn finish(&self, process_id: &str, cancel: &SummaryCancellation) {
+        let mut state = self.state();
+        state.in_flight = state.in_flight.saturating_sub(1);
+        if let Some(pending) = state.pending.get_mut(process_id)
+            && pending
+                .cancel
+                .as_ref()
+                .is_some_and(|current| current.same(cancel))
+        {
+            pending.cancel = None;
+        }
+        state.dirty = true;
+        drop(state);
+        self.done.notify_waiters();
+        self.wake.notify_one();
+    }
+
+    fn failed(&self, process_id: &str, interval_seconds: u16) {
+        let mut state = self.state();
+        let pending = state
+            .pending
+            .entry(process_id.to_owned())
+            .or_insert_with(|| Pending::new(Instant::now()));
+        pending.failures = pending.failures.saturating_add(1);
+        let backoff = u64::from(interval_seconds)
+            .saturating_mul(1 << pending.failures.min(5))
+            .min(600);
+        pending.retry_at = Instant::now() + Duration::from_secs(backoff);
+        state.last_error = Some(FAILURE_MESSAGE.to_owned());
+        state.last_error_at = Some(now_iso());
+        state.dirty = true;
+        drop(state);
+        self.wake.notify_one();
+    }
+
+    fn cancel_thread(&self, process_id: &str) -> bool {
+        let mut state = self.state();
+        if !has_in_flight_job(&state, process_id) {
+            return false;
+        }
+        if let Some(mut pending) = state.pending.remove(process_id) {
+            stop_pending(&mut pending);
+        }
+        state.dirty = true;
+        drop(state);
+        self.wake.notify_one();
+        true
+    }
+
+    /// Runs the Settings test with the setting the panel is about to save.
+    pub async fn test(&self, db: &Database, settings: AutoSummarySettings) -> AppResult<()> {
+        if self.in_flight() >= JOB_LIMIT {
+            return Err(AppError::refused(REFUSED_BUSY));
+        }
+        let provider = settings.provider;
+        let Some(runner) = self.runner.get() else {
+            return Err(AppError::refused(super::provider_reason(provider)));
+        };
+        let executable = crate::harnesses::executable(db, super::harness(provider)).await?;
+        let context = SummaryContext::default();
+        let stop = self.stop.clone();
+        self.begin_test();
+        let result = runner
+            .run(
+                SummaryRequest {
+                    executable: executable.as_deref(),
+                    settings: &settings,
+                    text: "patterm okay",
+                    mode: SummaryMode::Test,
+                    context: &context,
+                    opencode: self.opencode.get(),
+                },
+                stop.cancelled(),
+            )
+            .await;
+        self.end_test();
+        let output = result.map_err(|error| AppError::refused(error.to_string()))?;
+        record_usage(db, None, provider, &output.usage).await;
+        let result = output
+            .result
+            .map_err(|error| AppError::refused(error.to_string()))?;
+        if result.summary.trim().to_lowercase() != "patterm okay" {
+            return Err(AppError::refused(
+                "Summariser health check did not return the expected phrase.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn begin_test(&self) {
+        let mut state = self.state();
+        state.in_flight = state.in_flight.saturating_add(1);
+    }
+
+    fn end_test(&self) {
+        let mut state = self.state();
+        state.in_flight = state.in_flight.saturating_sub(1);
+        drop(state);
+        self.done.notify_waiters();
+    }
+
+    /// Inspect, rebuild, pause or resume one session's recap.
+    pub async fn control(
+        &self,
+        app: &App,
+        session_id: &str,
+        operation: Operation,
+        project_id: &str,
+    ) -> AppResult<Value> {
+        let thread = control_thread(&app.db, session_id, project_id).await?;
+        if operation.changes()
+            && let Some(resume_id) = thread.resume_id.as_deref()
+        {
+            let latest: Option<String> = sqlx::query_scalar(
+                "select id from sessions where project_id = ? and harness = ? and resume_id = ?
+                 order by started_at desc, rowid desc limit 1",
+            )
+            .bind(project_id)
+            .bind(&thread.harness)
+            .bind(resume_id)
+            .fetch_optional(app.db.read())
+            .await?;
+            if latest.as_deref() != Some(session_id) {
+                return Err(AppError::refused(
+                    "Open the latest resumed session to change its summary.",
+                ));
+            }
+        }
+        let running = app
+            .history
+            .get()
+            .map_err(|_| AppError::refused("Imported conversation history is not ready yet."))?;
+        let summary = AutoSummaryHistory::new(&running.history);
+        let identity = thread.identity();
+        let mut snapshot = summary.snapshot().await?;
+        let source = snapshot
+            .source(&identity)
+            .await?
+            .ok_or_else(|| AppError::refused("Imported conversation history is not ready yet."))?;
+        drop(snapshot);
+
+        let enabled = super::settings(&app.db).await?.enabled;
+        match operation {
+            Operation::Inspect => {}
+            Operation::Rebuild => {
+                if !enabled {
+                    return Err(AppError::refused(
+                        "Enable auto-summaries before rebuilding.",
+                    ));
+                }
+                summary.rebuild(&app.db, &identity).await?;
+                sqlx::query("insert or ignore into auto_summary_enrollments values (?)")
+                    .bind(&thread.process_id)
+                    .execute(app.db.write())
+                    .await?;
+            }
+            Operation::Resume => {
+                if !enabled {
+                    return Err(AppError::refused("Enable auto-summaries before resuming."));
+                }
+                summary.resume(&app.db, &identity).await?;
+            }
+            Operation::Cancel => summary.cancel(&app.db, &identity).await?,
+        }
+        if operation.changes() && !self.cancel_thread(&thread.process_id) {
+            // The control changed what the scheduler should do even when no
+            // call was running, such as a pause or a rebuild.
+            self.mark_dirty();
+        }
+
+        let mut snapshot = summary.snapshot().await?;
+        let state = snapshot
+            .state(&app.db, &identity, &source)
+            .await?
+            .ok_or_else(|| AppError::refused("Imported conversation history is not ready yet."))?;
+        drop(snapshot);
+        let coverage = Coverage::of(&source, &state);
+        sqlx::query(
+            "update processes set auto_summary_coverage = ?
+             where id = ? and auto_summary_coverage is not ?",
+        )
+        .bind(coverage.as_str())
+        .bind(&thread.process_id)
+        .bind(coverage.as_str())
+        .execute(app.db.write())
+        .await?;
+        Ok(json!({
+            "coverage": coverage.as_str(),
+            "totalMessages": source.message_count,
+            "processedMessages": state.position,
+            "estimatedCalls": ((source.total_bytes + 5999) / 6000).max((source.message_count + 63) / 64),
+            "rebuilding": state.rebuild_end.is_some(),
+            "paused": state.paused,
+            "enabled": enabled,
+        }))
+    }
+}
+
+enum Decision {
+    Wait(Instant),
+    Run,
+}
+
+struct Target {
+    process_id: String,
+    project_id: String,
+    session_id: String,
+    harness: String,
+    resume_id: Option<String>,
+}
+
+/// An activity change can end a turn or leave an agent waiting on the owner.
+pub async fn activity_changed(app: &App, event: &ActivityChanged) {
+    let waiting = awaiting_user(&event.activity);
+    if !matches!(
+        event.previous.as_str(),
+        "permission" | "question" | "working" | "thinking"
+    ) && !waiting
+    {
+        return;
+    }
+    if waiting {
+        // The owner must answer before this thread can be summarised.
+        // Cancel now rather than waiting for the next sweep, which may
+        // be at its job limit or not due.
+        app.auto_summaries.cancel_thread(&event.process_id);
+    } else {
+        // Moving off a request lets the thread be prepared again.
+        app.auto_summaries.touch(&event.process_id);
+    }
+}
+
+fn awaiting_user(activity: &str) -> bool {
+    matches!(activity, "permission" | "question")
+}
+
+fn has_in_flight_job(state: &State, process_id: &str) -> bool {
+    state
+        .pending
+        .get(process_id)
+        .is_some_and(|pending| pending.cancel.is_some())
+}
+
+async fn threads(db: &Database) -> AppResult<Vec<Thread>> {
+    Ok(sqlx::query_as(
+        "select p.id as process_id, p.project_id, p.name, p.activity, p.auto_summary,
+           s.id as session_id, s.harness, s.resume_id, s.display_name, s.auto_title, s.last_title
+         from auto_summary_enrollments e
+         join processes p on p.id = e.process_id
+         join sessions s on s.id = (select id from sessions where process_id = p.id
+                                     order by started_at desc, rowid desc limit 1)
+         where p.parent_process_id is null and p.kind = 'agent' and p.status != 'closed'
+           and not exists (select 1 from sessions newer
+             where s.resume_id is not null and newer.resume_id = s.resume_id
+               and newer.project_id = s.project_id and newer.harness = s.harness
+               and (newer.started_at > s.started_at
+                 or (newer.started_at = s.started_at and newer.rowid > s.rowid)))",
+    )
+    .fetch_all(db.read())
+    .await?)
+}
+
+async fn context(db: &Database, thread: &Thread) -> AppResult<SummaryContext> {
+    let references: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+        "select r.title, r.identifier from session_references sr
+         join external_references r on r.id = sr.reference_id
+         where sr.session_id = ? order by r.created_at limit 5",
+    )
+    .bind(&thread.session_id)
+    .fetch_all(db.read())
+    .await?;
+    let todos: Vec<(String, String)> = sqlx::query_as(
+        "select t.title, t.status from todo_assignments a join todos t on t.id = a.todo_id
+         where a.session_id = ? order by t.created_at limit 5",
+    )
+    .bind(&thread.session_id)
+    .fetch_all(db.read())
+    .await?;
+    let references = references
+        .into_iter()
+        .map(|(title, identifier)| {
+            [identifier, title]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(": ")
+        })
+        .collect();
+    let todos = todos
+        .into_iter()
+        .map(|(title, status)| format!("{title} ({status})"))
+        .collect();
+    let name = thread
+        .display_name
+        .as_deref()
+        .filter(|name| !name.is_empty())
+        .unwrap_or(&thread.name);
+    // The history batch masks each field and then caps it. Clipping here
+    // first could cut through a known vault value and leave its prefix
+    // unmatchable.
+    Ok(SummaryContext {
+        thread_name: Some(Some(name.to_owned())),
+        references: Some(references),
+        todos: Some(todos),
+        previous_summary: Some(
+            thread
+                .auto_summary
+                .as_deref()
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned),
+        ),
+        previous_title: Some(
+            thread
+                .auto_title
+                .as_deref()
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned),
+        ),
+        native_title: Some(
+            thread
+                .last_title
+                .as_deref()
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned),
+        ),
+        ..SummaryContext::default()
+    })
+}
+
+async fn control_thread(db: &Database, session_id: &str, project_id: &str) -> AppResult<Thread> {
+    sqlx::query_as(
+        "select p.id as process_id, p.project_id, p.name, p.activity, p.auto_summary,
+           s.id as session_id, s.harness, s.resume_id, s.display_name, s.auto_title, s.last_title
+         from sessions s join processes p on p.id = s.process_id
+         where s.id = ? and s.project_id = ? and p.project_id = ?
+           and p.kind = 'agent' and p.parent_process_id is null and p.status != 'closed'",
+    )
+    .bind(session_id)
+    .bind(project_id)
+    .bind(project_id)
+    .fetch_optional(db.read())
+    .await?
+    .ok_or_else(|| AppError::refused("Summary session not found."))
+}
+
+async fn record_usage(
+    db: &Database,
+    project_id: Option<&str>,
+    provider: SummaryProvider,
+    usage: &[SummaryUsage],
+) {
+    if usage.is_empty() {
+        return;
+    }
+    let provider = provider.as_str();
+    let occurred_at = now_iso();
+    let recorded: AppResult<()> = async {
+        let mut tx = db.begin().await?;
+        for entry in usage {
+            sqlx::query(
+                "insert into auto_summary_usage
+                   (project_id, provider, model, occurred_at, input_tokens, cache_read_tokens,
+                    cache_write_tokens, cache_write_1h_tokens, output_tokens, reasoning_tokens,
+                    cost_usd)
+                 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(project_id)
+            .bind(provider)
+            .bind(&entry.model)
+            .bind(&occurred_at)
+            .bind(entry.input_tokens)
+            .bind(entry.cache_read_tokens)
+            .bind(entry.cache_write_tokens)
+            .bind(entry.cache_write_1h_tokens)
+            .bind(entry.output_tokens)
+            .bind(entry.reasoning_tokens)
+            .bind(entry.reported_cost)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = recorded {
+        tracing::warn!(%error, "auto-summary token usage could not be recorded");
+    }
+}
+
+fn registered_opencode(
+    config: &crate::config::ServerConfig,
+) -> Option<patterm_harness::opencode::OpenCodeDaemon> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let state_home = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home.join(".local/state"));
+    let token = patterm_harness::opencode::BridgeToken::persistent(&config.data_dir).ok()?;
+    let mut env: Vec<(String, String)> = crate::hosts::child_environment().into_iter().collect();
+    env.sort();
+    let mcp = Box::new(|| patterm_harness::opencode::McpInstall {
+        shim: Vec::new(),
+        socket: String::new(),
+        servers: Vec::new(),
+    });
+    Some(patterm_harness::opencode::OpenCodeDaemon::new(
+        patterm_harness::opencode::DaemonConfig::new(state_home, home, env, token, mcp),
+    ))
+}

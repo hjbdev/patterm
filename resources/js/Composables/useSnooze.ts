@@ -1,5 +1,6 @@
 import { reactive, ref } from 'vue';
 import { toast } from 'vue-sonner';
+import { processesApi } from '../api/client';
 import { agentLabel } from '../lib/agentTabs';
 import type { SessionRecord } from '../types';
 
@@ -49,7 +50,7 @@ export async function snoozeConfirmed(): Promise<void> {
   if (snoozeDialog.busy) return;
   snoozeDialog.busy = true;
   try {
-    await window.patterm.call('agent_snooze', { process_id: snoozeDialog.processId, ...(snoozeDialog.reminder.trim() ? { reminder: snoozeDialog.reminder } : {}) });
+    await processesApi.snooze(snoozeDialog.processId, snoozeDialog.reminder.trim() ? { reminder: snoozeDialog.reminder } : {});
     snoozeDialog.open = false;
   } catch (caught) {
     toast.error(caught instanceof Error ? caught.message : 'Could not snooze the agent');
@@ -59,11 +60,11 @@ export async function snoozeConfirmed(): Promise<void> {
 }
 
 export function unsnooze(processId: string): void {
-  void window.patterm.call('agent_unsnooze', { process_id: processId })
+  void processesApi.unsnooze(processId)
     .catch((caught: unknown) => toast.error(caught instanceof Error ? caught.message : 'Could not wake the agent'));
 }
 
 export function dismissReminder(processId: string): void {
-  void window.patterm.call('agent_snooze_reminder_dismiss', { process_id: processId })
+  void processesApi.dismissReminder(processId)
     .catch((caught: unknown) => toast.error(caught instanceof Error ? caught.message : 'Could not dismiss the reminder'));
 }

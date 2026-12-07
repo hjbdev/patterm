@@ -1,0 +1,61 @@
+[package]
+name = "patterm-harness"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Types only: Patterm runs its own JSON-RPC loop over agy's stdio (M0.4).
+agent-client-protocol-schema = { version = "=1.22.0", default-features = false }
+base64 = { workspace = true }
+# The history parsers read a subagent's transcript for the task drawer.
+patterm-history = { path = "../patterm-history", default-features = false }
+patterm-protocol = { workspace = true }
+hex = { workspace = true }
+jiff = { workspace = true }
+# OpenCode's daemon speaks plain HTTP on loopback or the tailnet, one
+# connection per request, so no pool or TLS is wanted.
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+percent-encoding = { workspace = true }
+# agy's private transcript and workflow files are free text.
+regex = { workspace = true }
+serde = { workspace = true }
+# preserve_order: native tool inputs and results keep the key order the
+# client shows and that pretty-printed results are compared by.
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+libc = "0.2"
+tempfile = { workspace = true }
+# Codex app-server's WebSocket on a Unix socket.
+tokio-tungstenite = { version = "0.29", default-features = false, features = ["handshake"] }
+
+[lints]
+workspace = true
+
+# Each driver test binary also plays its fake CLI, so it has its own main.
+[[test]]
+name = "codex_driver"
+harness = false
+
+[[test]]
+name = "claude_driver"
+harness = false
+
+[[test]]
+name = "acp_driver"
+harness = false
+
+[[test]]
+name = "opencode_driver"
+harness = false

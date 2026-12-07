@@ -1,4 +1,5 @@
 import { toast } from 'vue-sonner';
+import { harnessApi } from '../api/client';
 import { isOpenCodeVersionMismatch } from '../../../app/Services/OpenCodeServiceErrors';
 
 // Shows a launch failure. When OpenCode's shared server is older than its CLI,
@@ -20,7 +21,7 @@ export function toastLaunchError(caught: unknown, fallback: string, retry?: () =
 async function restartAndRetry(retry: () => Promise<void> | void): Promise<void> {
   const id = toast.loading('Restarting the OpenCode server…');
   try {
-    await window.patterm.call('opencode_service_restart', {});
+    await harnessApi.restartOpenCode();
   } catch (caught) {
     toast.error(caught instanceof Error ? caught.message : 'Could not restart the OpenCode server', { id });
     return;

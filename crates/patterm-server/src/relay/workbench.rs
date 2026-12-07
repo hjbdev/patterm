@@ -1,0 +1,606 @@
+//! Paired hosts' records in this host's workbench.
+//!
+//! Each connected host's own workbench is read with `workbench.read {bots,
+//! since}`, which answers `current`, the patches since the version this host
+//! holds, or a versioned full snapshot. A new peer, an unknown epoch, a gap
+//! or a failed apply reads the full snapshot. `workbench.changed` asks for
+//! another read. The records are qualified with the host's name and merged
+//! into this host's workbench, whose own diff then reaches the browsers: a
+//! linked project gains the other host's processes, and another project
+//! shows on its own.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use patterm_protocol::changes::ChangeTopic;
+use patterm_protocol::socket::ServerEvent;
+use patterm_protocol::workbench::{ProjectWorkbench, RemoteProject, WorkbenchSnapshot};
+use serde_json::{Value, json};
+
+use super::{READ_TIMEOUT, ids::View, names, view};
+use crate::app::App;
+use crate::error::AppResult;
+use crate::events::{self, DataChanged};
+use crate::pairing::Peers;
+
+/// Paired hosts' workbenches and bots, by host ID.
+#[derive(Default)]
+pub struct Remotes {
+    hosts: HashMap<String, Remote>,
+    bots: HashMap<String, Vec<Value>>,
+    fetching: HashSet<String>,
+    refetch: HashSet<String>,
+}
+
+struct Remote {
+    epoch: String,
+    version: u64,
+    /// The host's projects as it sent them, unqualified, kept for
+    /// incremental patches.
+    raw_projects: Vec<Value>,
+    projects: Arc<Vec<ProjectWorkbench>>,
+}
+
+enum Applied {
+    Changed,
+    Unchanged,
+    Resync,
+}
+
+/// Reads the host's workbench and bots again, after a connect or its
+/// `workbench.changed`. Reads for one host don't overlap; a request that
+/// arrives during one reads again once it ends.
+pub async fn refresh(app: &App, host_id: &str) {
+    let peers = &app.peers;
+    {
+        let state = peers.relay();
+        let mut inner = state.lock();
+        let remotes = &mut inner.workbenches;
+        if !remotes.fetching.insert(host_id.to_owned()) {
+            remotes.refetch.insert(host_id.to_owned());
+            return;
+        }
+    }
+    let mut changed = false;
+    loop {
+        match read(app, host_id).await {
+            Ok(read) => changed |= read,
+            Err(error) => {
+                tracing::debug!(
+                    host = host_id,
+                    ?error,
+                    "a paired host's workbench could not be read"
+                );
+            }
+        }
+        let state = peers.relay();
+        let mut inner = state.lock();
+        let remotes = &mut inner.workbenches;
+        if !remotes.refetch.remove(host_id) || !peers.connected(host_id) {
+            remotes.fetching.remove(host_id);
+            break;
+        }
+    }
+    if changed {
+        crate::workbench::Workbench::invalidate(app).await;
+    }
+}
+
+/// One read, on the host's link generation now. What it brings applies
+/// only while that generation is current, so a late reply can't put back
+/// records its link's close removed.
+async fn read(app: &App, host_id: &str) -> Result<bool, crate::pairing::PeerError> {
+    let peers = &app.peers;
+    let Some(generation) = peers.generation(host_id) else {
+        return Ok(false);
+    };
+    let since = {
+        let state = peers.relay();
+        let inner = state.lock();
+        inner.workbenches.hosts.get(host_id).map_or(
+            Value::Null,
+            |remote| json!({ "epoch": remote.epoch, "version": remote.version }),
+        )
+    };
+    let (workbench, bots) = tokio::join!(
+        peers.request_via(
+            host_id,
+            generation,
+            "workbench.read",
+            Some(json!({ "bots": true, "since": since })),
+            READ_TIMEOUT
+        ),
+        peers.request_via(host_id, generation, "bots.read", None, READ_TIMEOUT),
+    );
+    let workbench = workbench?;
+    let mut changed = match apply(peers, host_id, generation, &workbench) {
+        Applied::Resync => {
+            {
+                let state = peers.relay();
+                let mut inner = state.lock();
+                if inner.current(host_id, generation) {
+                    inner.workbenches.hosts.remove(host_id);
+                }
+            }
+            let full = peers
+                .request_via(
+                    host_id,
+                    generation,
+                    "workbench.read",
+                    Some(json!({ "bots": true, "since": null })),
+                    READ_TIMEOUT,
+                )
+                .await?;
+            matches!(apply(peers, host_id, generation, &full), Applied::Changed)
+        }
+        Applied::Changed => true,
+        Applied::Unchanged => false,
+    };
+    let bots = match bots {
+        Ok(Value::Array(bots)) => bots,
+        _ => Vec::new(),
+    };
+    let bots_changed = {
+        let state = peers.relay();
+        let mut inner = state.lock();
+        if !inner.current(host_id, generation) {
+            return Ok(changed);
+        }
+        let previous = inner
+            .workbenches
+            .bots
+            .get(host_id)
+            .cloned()
+            .unwrap_or_default();
+        if bots.is_empty() {
+            inner.workbenches.bots.remove(host_id);
+        } else {
+            inner
+                .workbenches
+                .bots
+                .insert(host_id.to_owned(), bots.clone());
+        }
+        previous != bots
+    };
+    if bots_changed {
+        // Clients here read the bots again (TS `botsChanged`).
+        events::dispatch(
+            app,
+            DataChanged {
+                topics: vec![ChangeTopic::Settings],
+            },
+        )
+        .await;
+        changed = true;
+    }
+    Ok(changed)
+}
+
+fn apply(peers: &Peers, host_id: &str, generation: u64, read: &Value) -> Applied {
+    let (Some(epoch), Some(version)) = (read["epoch"].as_str(), read["version"].as_u64()) else {
+        return Applied::Unchanged;
+    };
+    let state = peers.relay();
+    let mut inner = state.lock();
+    // Under the lock that a closing generation changes before `forget`
+    // removes its records, so its late reply can't put them back.
+    if !inner.current(host_id, generation) {
+        return Applied::Unchanged;
+    }
+    let hosts = &mut inner.workbenches.hosts;
+    if read["current"] == Value::Bool(true) {
+        let Some(remote) = hosts.get_mut(host_id) else {
+            return Applied::Resync;
+        };
+        if remote.epoch != epoch {
+            return Applied::Resync;
+        }
+        remote.version = version;
+        return Applied::Unchanged;
+    }
+    if let Some(projects) = read["projects"].as_array() {
+        let raw_projects = projects.clone();
+        let parsed = parse_projects(host_id, &raw_projects);
+        hosts.insert(
+            host_id.to_owned(),
+            Remote {
+                epoch: epoch.to_owned(),
+                version,
+                raw_projects,
+                projects: parsed,
+            },
+        );
+        return Applied::Changed;
+    }
+    let Some(patches) = read["patches"].as_array() else {
+        return Applied::Unchanged;
+    };
+    let Some(remote) = hosts.get(host_id) else {
+        return Applied::Resync;
+    };
+    if remote.epoch != epoch {
+        return Applied::Resync;
+    }
+    let mut current = remote.version;
+    let mut raw_projects = remote.raw_projects.clone();
+    for patch in patches {
+        if patch["epoch"].as_str() != Some(epoch) || patch["from"].as_u64() != Some(current) {
+            return Applied::Resync;
+        }
+        let Some(next) = apply_projects(raw_projects, &patch["changes"]["projects"]) else {
+            return Applied::Resync;
+        };
+        raw_projects = next;
+        let Some(to) = patch["to"].as_u64() else {
+            return Applied::Resync;
+        };
+        current = to;
+    }
+    if current != version {
+        return Applied::Resync;
+    }
+    let parsed = parse_projects(host_id, &raw_projects);
+    hosts.insert(
+        host_id.to_owned(),
+        Remote {
+            epoch: epoch.to_owned(),
+            version,
+            raw_projects,
+            projects: parsed,
+        },
+    );
+    Applied::Changed
+}
+
+fn parse_projects(host_id: &str, raw: &[Value]) -> Arc<Vec<ProjectWorkbench>> {
+    let parsed = raw
+        .iter()
+        .filter_map(
+            |project| match serde_json::from_value::<ProjectWorkbench>(project.clone()) {
+                Ok(parsed) => Some(parsed),
+                Err(error) => {
+                    tracing::debug!(host = host_id, %error, "a paired host's project could not be read");
+                    None
+                }
+            },
+        )
+        .collect();
+    Arc::new(parsed)
+}
+
+/// A `projects` patch applied, as the client applies it
+/// (`resources/js/lib/workbenchPatch.ts`). `None` when it doesn't read.
+fn apply_projects(current: Vec<Value>, patch: &Value) -> Option<Vec<Value>> {
+    if patch.is_null() {
+        return Some(current);
+    }
+    let project_id = |project: &Value| project["project"]["id"].as_str().map(str::to_owned);
+    let removed: HashSet<&str> = strings(&patch["remove"]).collect();
+    let changes: HashMap<&str, &Value> = patch["change"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|change| Some((change["id"].as_str()?, change)))
+        .collect();
+    let mut projects = Vec::with_capacity(current.len());
+    for mut entry in current {
+        let id = project_id(&entry)?;
+        if removed.contains(id.as_str()) {
+            continue;
+        }
+        if let Some(change) = changes.get(id.as_str()) {
+            if !change["project"].is_null() {
+                entry["project"] = change["project"].clone();
+            }
+            for list in ["projectSessions", "processes", "worktrees", "timers"] {
+                let items = entry[list].as_array().cloned().unwrap_or_default();
+                entry[list] = Value::Array(apply_keyed(items, &change[list])?);
+            }
+        }
+        projects.push(entry);
+    }
+    for added in patch["add"].as_array().into_iter().flatten() {
+        let item = added["item"].clone();
+        let at = match added["after"].as_str() {
+            None => 0,
+            Some(after) => projects
+                .iter()
+                .position(|project| project_id(project).as_deref() == Some(after))
+                .map_or(0, |index| index + 1),
+        };
+        projects.insert(at, item);
+    }
+    if let Some(order) = patch["order"].as_array() {
+        let mut by_id: HashMap<String, Value> = projects
+            .into_iter()
+            .filter_map(|project| Some((project_id(&project)?, project)))
+            .collect();
+        projects = order
+            .iter()
+            .filter_map(|id| by_id.remove(id.as_str()?))
+            .collect();
+    }
+    Some(projects)
+}
+
+fn apply_keyed(items: Vec<Value>, patch: &Value) -> Option<Vec<Value>> {
+    if patch.is_null() {
+        return Some(items);
+    }
+    if let Some(replace) = patch["replace"].as_array() {
+        return Some(replace.clone());
+    }
+    let key = |item: &Value| item["id"].as_str().map(str::to_owned);
+    let removed: HashSet<&str> = strings(&patch["remove"]).collect();
+    let mut next: Vec<Value> = items
+        .into_iter()
+        .filter(|item| key(item).is_none_or(|id| !removed.contains(id.as_str())))
+        .collect();
+    for upsert in patch["upsert"].as_array().into_iter().flatten() {
+        let item = upsert["item"].clone();
+        let id = key(&item)?;
+        if let Some(index) = next
+            .iter()
+            .position(|existing| key(existing).as_deref() == Some(&id))
+        {
+            next[index] = item;
+            continue;
+        }
+        let at = match upsert["after"].as_str() {
+            None => 0,
+            Some(after) => next
+                .iter()
+                .position(|existing| key(existing).as_deref() == Some(after))
+                .map_or(0, |index| index + 1),
+        };
+        next.insert(at, item);
+    }
+    if let Some(order) = patch["order"].as_array() {
+        let mut by_id: HashMap<String, Value> = next
+            .into_iter()
+            .filter_map(|item| Some((key(&item)?, item)))
+            .collect();
+        next = order
+            .iter()
+            .filter_map(|id| by_id.remove(id.as_str()?))
+            .collect();
+    }
+    Some(next)
+}
+
+fn strings(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
+/// The host's link closed: its records and bots leave.
+pub fn forget(peers: &Peers, host_id: &str) {
+    let removed = {
+        let state = peers.relay();
+        let mut inner = state.lock();
+        let remotes = &mut inner.workbenches;
+        remotes.refetch.remove(host_id);
+        let bots = remotes.bots.remove(host_id).is_some();
+        remotes.hosts.remove(host_id).is_some() || bots
+    };
+    if removed && let Some(app) = peers.relay().app() {
+        tokio::spawn(async move {
+            crate::workbench::Workbench::invalidate(&app).await;
+        });
+    }
+}
+
+/// This host's workbench with the connected paired hosts' records whose
+/// agents show here.
+pub async fn merge(app: &App, mut snapshot: WorkbenchSnapshot) -> AppResult<WorkbenchSnapshot> {
+    let peers = &app.peers;
+    peers.relay().bind_app(app);
+    let remotes: Vec<(String, Arc<Vec<ProjectWorkbench>>)> = {
+        let state = peers.relay();
+        let inner = state.lock();
+        inner
+            .workbenches
+            .hosts
+            .iter()
+            .map(|(host_id, remote)| (host_id.clone(), Arc::clone(&remote.projects)))
+            .collect()
+    };
+    if remotes.is_empty() {
+        return Ok(snapshot);
+    }
+    let names = names(app).await?;
+    for (name, host_id, show_agents) in &names.peers {
+        if !show_agents || !peers.connected(host_id) {
+            continue;
+        }
+        let Some((_, projects)) = remotes.iter().find(|(id, _)| id == host_id) else {
+            continue;
+        };
+        let view = view(&app.db, name, host_id, &names.me).await?;
+        for project in projects.iter() {
+            let remote_id = project.project.project.id.as_str();
+            let linked = view
+                .links
+                .iter()
+                .find(|(_, remote)| remote == remote_id)
+                .map(|(local, _)| local.clone());
+            let qualified = qualify_project(&view, project.clone());
+            match linked {
+                Some(local_id) => {
+                    let Some(local) = snapshot
+                        .projects
+                        .iter_mut()
+                        .find(|local| local.project.project.id == local_id)
+                    else {
+                        continue;
+                    };
+                    local.project.remotes.push(RemoteProject {
+                        host: name.clone(),
+                        project_id: qualified.project.project.id.clone(),
+                        context_revision: qualified.project.context_revision,
+                    });
+                    local.project_sessions.extend(qualified.project_sessions);
+                    local.processes.extend(qualified.processes);
+                    local.worktrees.extend(qualified.worktrees);
+                    local.timers.extend(qualified.timers);
+                }
+                None => {
+                    // Another host's Personal project goes with the Personal
+                    // projects, ahead of repositories.
+                    let at = if qualified.project.project.kind
+                        == patterm_protocol::projects::ProjectKind::Personal
+                    {
+                        snapshot
+                            .projects
+                            .iter()
+                            .position(|project| {
+                                project.project.project.kind
+                                    != patterm_protocol::projects::ProjectKind::Personal
+                            })
+                            .unwrap_or(snapshot.projects.len())
+                    } else {
+                        snapshot.projects.len()
+                    };
+                    snapshot.projects.insert(at, qualified);
+                }
+            }
+        }
+    }
+    Ok(snapshot)
+}
+
+fn qualify_opt(view: &View, id: &mut Option<String>) {
+    if let Some(value) = id.as_deref() {
+        *id = Some(view.qualify_id(value));
+    }
+}
+
+/// One of the peer's projects with its IDs as this host shows them.
+fn qualify_project(view: &View, mut project: ProjectWorkbench) -> ProjectWorkbench {
+    project.project.project.id = format!("{}:{}", view.peer, project.project.project.id);
+    project.project.project.host = Some(view.peer.clone());
+    project.project.remotes.clear();
+    for process in &mut project.processes {
+        process.id = view.qualify_id(&process.id);
+        qualify_opt(view, &mut process.parent_process_id);
+        qualify_opt(view, &mut process.pty_process_id);
+        qualify_opt(view, &mut process.worktree_id);
+        process.host = Some(view.peer.clone());
+    }
+    for worktree in &mut project.worktrees {
+        worktree.id = view.qualify_id(&worktree.id);
+        worktree.host = Some(view.peer.clone());
+    }
+    for timer in &mut project.timers {
+        timer.id = view.qualify_id(&timer.id);
+        qualify_opt(view, &mut timer.owner_process_id);
+        for id in &mut timer.watched {
+            *id = view.qualify_id(id);
+        }
+    }
+    for session in &mut project.project_sessions {
+        if super::ids::is_record_id(&session.id) {
+            session.id = view.qualify_id(&session.id);
+        }
+        qualify_opt(view, &mut session.parent_id);
+        qualify_opt(view, &mut session.parent_process_id);
+        qualify_opt(view, &mut session.process_id);
+        qualify_opt(view, &mut session.worktree_id);
+        qualify_opt(view, &mut session.bot_id);
+        qualify_opt(view, &mut session.owner_bot_id);
+        session.host = Some(view.peer.clone());
+    }
+    project
+}
+
+/// `workbench.read {bots, since}`: this host's own records. `bots` keeps
+/// hidden assistant and bot projects when true, and omits them otherwise.
+pub async fn serve_read(app: &App, params: Value) -> AppResult<Value> {
+    let with_bots = params["bots"].as_bool().unwrap_or(false);
+    let since = match (
+        params["since"]["epoch"].as_str(),
+        params["since"]["version"].as_u64(),
+    ) {
+        (Some(epoch), Some(version)) => Some((epoch.to_owned(), version)),
+        _ => None,
+    };
+    app.workbench.read_local(app, since, with_bots).await
+}
+
+/// This host's own records changed: paired hosts showing them read again.
+pub fn announce(peers: &Peers) {
+    for host_id in peers.connected_hosts() {
+        peers.emit(&host_id, "workbench.changed", None);
+    }
+}
+
+/// This host's todos, scratchpads or links changed: tell paired hosts, so
+/// their open views of them refresh.
+pub async fn announce_topics(app: &App, event: &DataChanged) {
+    if !event.topics.contains(&ChangeTopic::Context) {
+        return;
+    }
+    for host_id in app.peers.connected_hosts() {
+        app.peers.emit(
+            &host_id,
+            "data.changed",
+            Some(json!({ "topics": ["context"] })),
+        );
+    }
+}
+
+/// A paired host's todos, scratchpads or links changed: refresh this
+/// host's views without announcing the change back. Unknown topics are
+/// ignored.
+pub fn data_changed(peers: &Peers, payload: Option<&Value>) {
+    let shared = payload
+        .and_then(|payload| payload["topics"].as_array())
+        .into_iter()
+        .flatten()
+        .any(|topic| topic == "context");
+    if shared && let Some(sockets) = peers.relay().sockets() {
+        sockets.broadcast(&ServerEvent::DataChanged {
+            topics: vec![ChangeTopic::Context],
+        });
+    }
+}
+
+/// Paired hosts' turned-on bots, for the hosts whose agents show here,
+/// as `bots.read` gave them. Their IDs are qualified with the host's name.
+pub async fn remote_bots(app: &App) -> AppResult<Vec<Value>> {
+    let peers = &app.peers;
+    let bots: HashMap<String, Vec<Value>> = peers.relay().lock().workbenches.bots.clone();
+    let names = names(app).await?;
+    let mut listed = Vec::new();
+    for (name, host_id, show_agents) in &names.peers {
+        let Some(host_bots) = bots.get(host_id) else {
+            continue;
+        };
+        if !show_agents || !peers.connected(host_id) {
+            continue;
+        }
+        let view = view(&app.db, name, host_id, &names.me).await?;
+        for bot in host_bots {
+            let mut bot = bot.clone();
+            if let Some(id) = bot["id"].as_str() {
+                bot["id"] = Value::String(format!("{name}:{id}"));
+            }
+            if let Some(ids) = bot["purview"]["projectIds"].as_array_mut() {
+                for id in ids.iter_mut() {
+                    if let Some(remote) = id.as_str() {
+                        *id = Value::String(view.qualify_project(remote));
+                    }
+                }
+            }
+            bot["host"] = Value::String(name.clone());
+            // A paired host's instructions stay there, as `bots.read` sent
+            // them only so this list could keep the other fields.
+            bot["instructions"] = Value::String(String::new());
+            listed.push(bot);
+        }
+    }
+    Ok(listed)
+}

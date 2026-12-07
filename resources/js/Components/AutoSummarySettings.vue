@@ -56,6 +56,7 @@ import SettingsSection from './settings/SettingsSection.vue';
 import { useSettingsHost } from './settings/settingsHost';
 import { autosave } from '../Composables/useSettingsAutosave';
 import { harnessModels } from '../lib/serverQuery';
+import { harnessApi, settingsApi, typedApi } from '../api/client';
 
 interface CatalogModel { id: string; label: string; reasoning: string[]; defaultReasoning: string | null; }
 interface ProviderCatalog { error: string | null; models: CatalogModel[]; }
@@ -81,7 +82,34 @@ const error = ref('');
 const lastError = ref<string | null>(null);
 const testPassed = ref(false);
 let saved = '';
-let revision = 0;
+type Settings = ReturnType<typeof autoSummarySettingsInput.parse>;
+
+// The fields this panel changed since its last load or save, with model and
+// reasoning keyed per provider, so another panel's saves to other fields
+// survive this one.
+function changedFields(before: Settings, after: Settings): Record<string, unknown> {
+  const changed: Record<string, unknown> = {};
+  for (const key of Object.keys(after) as Array<keyof Settings>) {
+    const value: unknown = after[key];
+    const previous: unknown = before[key];
+    if (value && typeof value === 'object' && previous && typeof previous === 'object') {
+      const old = previous as Record<string, unknown>;
+      const fields = Object.entries(value).filter(([field, item]) => old[field] !== item);
+      if (fields.length) changed[key] = Object.fromEntries(fields);
+    } else if (value !== previous) changed[key] = value;
+  }
+  return changed;
+}
+function applyChanges(settings: Settings, changes: Record<string, unknown>): Settings {
+  const next: Record<string, unknown> = { ...settings };
+  for (const [key, value] of Object.entries(changes)) {
+    const current = next[key];
+    next[key] = value && typeof value === 'object' && current && typeof current === 'object'
+      ? { ...(current as Record<string, unknown>), ...(value as Record<string, unknown>) }
+      : value;
+  }
+  return next as Settings;
+}
 const selectedProvider = computed(() => providers.value.find((item) => item.provider === draft.value.provider));
 const selectedAvailable = computed(() => selectedProvider.value?.available === true);
 const enableDisabled = computed(() => loading.value || busy.value || (!selectedAvailable.value && !draft.value.enabled));
@@ -125,12 +153,16 @@ watch(() => JSON.stringify(draft.value), () => { testPassed.value = false; });
 onMounted(async () => {
   try {
     const [result, models] = await Promise.all([
-      (host
-        ? window.patterm.call('settings_summaries_get', {}, host)
-        : window.patterm.autoSummarySettings()) as Promise<{ settings: unknown; providers: typeof providers.value; lastError: string | null }>,
+      (typedApi()
+        ? settingsApi.autoSummaries(host ?? undefined)
+        : host
+          ? window.patterm.call('settings_summaries_get', {}, host)
+          : window.patterm.autoSummarySettings()) as Promise<{ settings: unknown; providers: typeof providers.value; lastError: string | null }>,
       // The model list is optional; the model can still be typed without it.
       Promise.resolve().then(() => host
-        ? window.patterm.call('harness_models', {}, host) as Promise<{ providers?: typeof catalog.value }>
+        ? (typedApi()
+          ? harnessApi.models(host) as Promise<{ providers?: typeof catalog.value }>
+          : window.patterm.call('harness_models', {}, host) as Promise<{ providers?: typeof catalog.value }>)
         : harnessModels<{ providers?: typeof catalog.value }>()).catch(() => null)
     ]);
     draft.value = autoSummarySettingsInput.parse(result.settings);
@@ -158,18 +190,32 @@ function onModelChange(): void {
   const level = draft.value.reasoning[provider];
   if (level && selectedModel.value && !reasoningOptions.value.includes(level)) draft.value.reasoning[provider] = null;
 }
-async function save() {
+let saveChain: Promise<void> = Promise.resolve();
+
+async function flushSave(): Promise<void> {
   if (!saved || loading.value) return;
-  if (JSON.stringify(draft.value) === saved) return;
   const payload = autoSummarySettingsInput.parse(draft.value);
-  const current = ++revision;
-  const response = autoSummarySettingsInput.parse(await (host
-    ? window.patterm.call('settings_summaries_update', payload, host)
-    : window.patterm.autoSummarySettingsUpdate(payload)));
-  // A newer change is already on its way; keep it rather than the older response.
-  if (current !== revision) return;
-  draft.value = response;
-  saved = JSON.stringify(draft.value);
+  const before = autoSummarySettingsInput.parse(JSON.parse(saved));
+  const changed = changedFields(before, payload);
+  if (!Object.keys(changed).length) return;
+  // A typed Rust host merges the changed fields. The TypeScript server
+  // and Electron keep their legacy whole-value call, including a paired
+  // TypeScript host.
+  const response = autoSummarySettingsInput.parse(await (typedApi()
+    ? settingsApi.updateAutoSummaries(changed, host ?? undefined)
+    : host
+      ? window.patterm.call('settings_summaries_update', payload, host)
+      : window.patterm.autoSummarySettingsUpdate(payload, changed)));
+  saved = JSON.stringify(response);
+  // Keep raw edits made while this request was in flight on top of the reply.
+  draft.value = applyChanges(response, changedFields(payload, draft.value));
+}
+
+function save(): Promise<void> {
+  if (!saved || loading.value) return Promise.resolve();
+  const next = saveChain.catch(() => {}).then(flushSave);
+  saveChain = next;
+  return next;
 }
 function persist(key: string): void {
   void autosave(key, save);
@@ -194,7 +240,11 @@ async function test() {
   testPassed.value = false;
   try {
     const payload = autoSummarySettingsInput.parse(draft.value);
-    await (host ? window.patterm.call('settings_summaries_test', payload, host) : window.patterm.autoSummaryTest(payload));
+    await (typedApi()
+      ? settingsApi.testAutoSummaries(payload, host ?? undefined)
+      : host
+        ? window.patterm.call('settings_summaries_test', payload, host)
+        : window.patterm.autoSummaryTest(payload));
     testPassed.value = true;
   }
   catch (caught) { error.value = caught instanceof Error ? caught.message : 'Summariser test failed.'; }

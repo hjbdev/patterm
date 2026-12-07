@@ -2,8 +2,8 @@
   <div class="h-full overflow-auto bg-background p-6">
     <div class="mx-auto max-w-6xl space-y-5">
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <h1 class="text-xl font-semibold tracking-tight">Worktrees</h1>
-        <div class="flex gap-1">
+        <h1 v-if="!phoneLayout" class="text-xl font-semibold tracking-tight">Worktrees</h1>
+        <div class="flex gap-1" :class="phoneLayout && 'ml-auto'">
           <Tooltip>
             <TooltipTrigger as-child>
               <Button variant="ghost" size="icon" class="h-8 w-8 text-muted-foreground" aria-label="Link worktree" @click="openForm('link')"><Link2 class="h-4 w-4" /></Button>
@@ -62,6 +62,8 @@ import { Tooltip, TooltipContent, TooltipTrigger } from './ui/tooltip';
 import type { ProjectWorkbench } from '../types';
 import { useWorkbench } from '../Composables/useWorkbench';
 import { pickServerDirectory } from '../lib/directoryPicker';
+import { phoneLayout } from '../lib/phoneLayout';
+import { processesApi, typedApi, worktreesApi } from '../api/client';
 import EmptyState from './EmptyState.vue';
 import { Button } from './ui/button';
 import { Input } from './ui/input';
@@ -100,11 +102,19 @@ async function browse(): Promise<void> {
 
 async function submit(): Promise<void> {
   await run(async () => {
-    await window.patterm.call(`worktree_${formMode.value}`, {
-      project_id: props.project.project.id,
-      ...(formMode.value === 'create' ? { name: name.value.trim() } : {}),
-      ...(path.value.trim() ? { worktree_path: path.value.trim() } : {})
-    });
+    const projectId = props.project.project.id;
+    const worktreePath = path.value.trim();
+    if (remoteHost.value && !typedApi()) {
+      await window.patterm.call(`worktree_${formMode.value}`, {
+        project_id: projectId,
+        ...(formMode.value === 'create' ? { name: name.value.trim() } : {}),
+        ...(worktreePath ? { worktree_path: worktreePath } : {})
+      });
+    } else if (formMode.value === 'create') {
+      await worktreesApi.create(projectId, { name: name.value.trim(), ...(worktreePath ? { worktree_path: worktreePath } : {}) });
+    } else {
+      await worktreesApi.link(projectId, { worktree_path: worktreePath });
+    }
     await refresh();
     formOpen.value = false;
   });
@@ -112,7 +122,10 @@ async function submit(): Promise<void> {
 
 async function openShell(worktreeId: string): Promise<void> {
   await run(async () => {
-    const result = await window.patterm.call('process_create', { project_id: props.project.project.id, worktree_id: worktreeId }) as { pty_process_id?: string };
+    const input = { project_id: props.project.project.id, worktree_id: worktreeId };
+    const result = remoteHost.value && !typedApi()
+      ? await window.patterm.call('process_create', input) as { pty_process_id?: string }
+      : await processesApi.create(input);
     await refresh();
     if (result.pty_process_id) emit('selectTerminal', result.pty_process_id);
   });
@@ -120,7 +133,8 @@ async function openShell(worktreeId: string): Promise<void> {
 
 async function unlink(worktreeId: string): Promise<void> {
   await run(async () => {
-    await window.patterm.call('worktree_abandon', { worktree_id: worktreeId });
+    if (remoteHost.value && !typedApi()) await window.patterm.call('worktree_abandon', { worktree_id: worktreeId });
+    else await worktreesApi.abandon(worktreeId);
     await refresh();
   });
 }

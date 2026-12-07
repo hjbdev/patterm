@@ -20,8 +20,8 @@ export function hasContextDraft(projectId: string, kind: ContextKind, id: string
 // edits are mirrored to sessionStorage so a reload or failed save keeps the draft.
 export function useContextRecord(kind: Ref<ContextKind>, projectId: Ref<string>, recordId: Ref<string>, options: { onChanged?: () => void } = {}) {
   const record = ref<Todo | Scratchpad | null>(null), title = ref(''), body = ref(''), status = ref(''), priority = ref('medium');
-  const error = ref(''), saveError = ref(''), saving = ref(false), dirty = ref(false);
-  const todo = computed(() => record.value && 'notes' in record.value ? record.value : null);
+  const error = ref(''), saveError = ref(''), saving = ref(false), removing = ref(false), dirty = ref(false);
+  const todo = computed(() => record.value && 'priority' in record.value ? record.value : null);
   const isTodo = computed(() => kind.value === 'todo');
   // `edits` counts changes made in this tab, so a refresh that started before
   // one can tell its response is out of date.
@@ -68,7 +68,7 @@ export function useContextRecord(kind: Ref<ContextKind>, projectId: Ref<string>,
     dirty.value = false;
     saveError.value = '';
     clearTimeout(timer);
-    if (!recordId.value) return;
+    if (removing.value || !recordId.value) return;
     const project = projectId.value, namespace = kind.value, id = recordId.value;
     // Read after any save of this record lands, so a saved draft isn't recovered.
     await pendingSaves.get(draftKeyFor(project, namespace, id));
@@ -79,7 +79,7 @@ export function useContextRecord(kind: Ref<ContextKind>, projectId: Ref<string>,
       // change it.
       const read = fresh ? contextCall : contextRead;
       const result = { ...await read<Todo | Scratchpad>(`${namespace}_get`, project, { [`${namespace}_id`]: id, ...(namespace === 'scratchpad' ? { mode: 'full', limit: 1000 } : {}) }) };
-      if (!('notes' in result) && result.total_lines && result.total_lines > 1000) {
+      if (!('priority' in result) && result.total_lines && result.total_lines > 1000) {
         const chunks = [result.body ?? ''];
         for (let start = 1000; start < result.total_lines; start += 1000) {
           if (generation !== readGeneration) return;
@@ -95,7 +95,7 @@ export function useContextRecord(kind: Ref<ContextKind>, projectId: Ref<string>,
       loadedFrom = { project, namespace };
       record.value = result;
       title.value = result.title;
-      body.value = 'notes' in result ? result.notes : result.body ?? '';
+      body.value = 'priority' in result ? result.notes ?? '' : result.body ?? '';
       status.value = result.status;
       priority.value = 'priority' in result ? result.priority : 'medium';
       const draft = readDraft();
@@ -124,7 +124,7 @@ export function useContextRecord(kind: Ref<ContextKind>, projectId: Ref<string>,
     if (loading || !record.value) return;
     edits++;
     const original = record.value;
-    dirty.value = title.value !== original.title || body.value !== ('notes' in original ? original.notes : original.body ?? '') || status.value !== original.status || ('priority' in original && priority.value !== original.priority);
+    dirty.value = title.value !== original.title || body.value !== ('priority' in original ? original.notes ?? '' : original.body ?? '') || status.value !== original.status || ('priority' in original && priority.value !== original.priority);
     if (!dirty.value) {
       removeDraft();
       clearTimeout(timer);
@@ -185,14 +185,20 @@ export function useContextRecord(kind: Ref<ContextKind>, projectId: Ref<string>,
     }
   }
   async function remove() {
-    if (!record.value || !window.confirm(`Delete “${record.value.title}”?`)) return false;
+    if (!record.value || removing.value || !window.confirm(`Delete “${record.value.title}”?`)) return false;
+    removing.value = true;
+    clearTimeout(timer);
+    dirty.value = false;
+    ++readGeneration;
     try {
       await contextCall(`${kind.value}_delete`, projectId.value, { [`${kind.value}_id`]: recordId.value, revision: record.value.revision });
+      record.value = null;
       removeDraft();
       options.onChanged?.();
       return true;
     }
     catch (cause) {
+      removing.value = false;
       error.value = String(cause);
       return false;
     }
@@ -204,15 +210,16 @@ export function useContextRecord(kind: Ref<ContextKind>, projectId: Ref<string>,
   function copyDraft() {
     return window.patterm.writeClipboardText(`# ${title.value}\n\n${body.value}`);
   }
-  // Refreshes from the server unless this tab holds unsaved edits.
+  // Refreshes from the server unless deleting or holding unsaved edits.
   function refresh() {
-    if (!dirty.value && !saving.value) void load();
+    if (!removing.value && !dirty.value && !saving.value) void load();
   }
   // Leaving a record saves its pending edits instead of waiting for the next visit.
   function flush() {
     if (dirty.value && !saveError.value && !saving.value) void save();
   }
   watch([projectId, kind, recordId], () => {
+    removing.value = false;
     error.value = '';
     flush();
     void load();
@@ -224,7 +231,7 @@ export function useContextRecord(kind: Ref<ContextKind>, projectId: Ref<string>,
     ++readGeneration;
   });
   const saveLabel = computed(() => saving.value ? 'Saving…' : dirty.value ? 'Unsaved' : 'Saved');
-  return { record, todo, title, body, status, priority, error, saveError, saving, dirty, saveLabel, save, relation, remove, reload, copyDraft, refresh };
+  return { record, todo, title, body, status, priority, error, saveError, saving, removing, dirty, saveLabel, save, relation, remove, reload, copyDraft, refresh };
 }
 
 // Loads every record that matches the filters, a page of 100 at a time, so

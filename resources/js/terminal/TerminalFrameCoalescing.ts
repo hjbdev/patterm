@@ -4,7 +4,7 @@ import { parseDamageFrame, type ParsedDamageFrame } from './TerminalRenderer';
 // snapshot. The renderer applies the parsed frames directly. Frames for
 // another PTY, such as the one just left, are dropped first, so their
 // snapshots can't hide this one's frames.
-export function coalesceTerminalFrames(payloads: Uint8Array[], processId: string | null, textDecoder?: TextDecoder): { frames: Array<ParsedDamageFrame | null>; byteLength: number } {
+export function coalesceTerminalFrames(payloads: Uint8Array[], processId: string | null, textDecoder?: TextDecoder): { frames: Array<ParsedDamageFrame | null>; byteLength: number; largestByteLength: number } {
   const parsed = payloads.map((payload) => ({ payload, frame: parseDamageFrame(payload, textDecoder) }))
     .filter(({ frame }) => !frame || frame.processId === processId);
   let latestSnapshotIndex = 0;
@@ -20,5 +20,9 @@ export function coalesceTerminalFrames(payloads: Uint8Array[], processId: string
   }
 
   const kept = parsed.slice(latestSnapshotIndex);
-  return { frames: kept.map(({ frame }) => frame), byteLength: kept.reduce((total, { payload }) => total + payload.byteLength, 0) };
+  return {
+    frames: kept.map(({ frame }) => frame),
+    byteLength: kept.reduce((total, { payload }) => total + payload.byteLength, 0),
+    largestByteLength: kept.reduce((largest, { payload }) => Math.max(largest, payload.byteLength), 0)
+  };
 }

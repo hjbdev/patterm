@@ -207,6 +207,8 @@ export class TerminalRenderer {
   private cursor: TerminalCursor = { col: 0, row: 0, visible: true, shape: 'block' };
   private resizeTarget: TerminalResizeTarget | null = null;
   private lastFrameDecision: TerminalFrameDecision | null = null;
+  // Snapshots drawn, not counting ones dropped as stale.
+  private snapshotsApplied = 0;
   private cssCellWidth = 9;
   private fontSizePx = 14;
   private fontFamily = DEFAULT_TERMINAL_FONT_FAMILY;
@@ -382,6 +384,10 @@ export class TerminalRenderer {
     return this.applyParsedDamageFrames(payloads.map((payload) => parseDamageFrame(payload, this.textDecoder)), expectedProcessId);
   }
 
+  appliedSnapshotCount(): number {
+    return this.snapshotsApplied;
+  }
+
   // Apply frames that the caller has already parsed, such as the pane's
   // coalesced batch, and render their damage once.
   applyParsedDamageFrames(frames: Array<ParsedDamageFrame | null>, expectedProcessId?: string): string | null {
@@ -429,6 +435,7 @@ export class TerminalRenderer {
     if (frame.frameKind === 'snapshot') {
       this.replaceGrid(frame.cols, frame.rows, frame.epoch);
       this.hasGrid = true;
+      this.snapshotsApplied += 1;
       for (let row = 0; row < frame.rows; row += 1) damagedRows.add(row);
       if (this.resizeTarget && frame.resizeSeq >= this.resizeTarget.resizeSeq) {
         this.resizeTarget = null;

@@ -1,0 +1,47 @@
+//! The owner's project context: `POST
+//! /api/projects/{id}/context/{operation}` runs a context operation, such
+//! as `todo_create` or `session_context`, as the owner in that project.
+//! The body holds the operation's arguments, as the MCP tool takes them;
+//! the reply is the tool's.
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use serde_json::Value;
+use serde_json::value::RawValue;
+
+use super::{ApiJson, ApiRouter};
+use crate::app::App;
+use crate::context::{ContextActor, operations};
+use crate::error::{AppError, AppResult};
+
+pub fn routes() -> ApiRouter {
+    ApiRouter::new().post("/api/projects/{project}/context/{operation}", run)
+}
+
+async fn run(
+    State(app): State<App>,
+    Path((project_id, operation)): Path<(String, String)>,
+    ApiJson(args): ApiJson<Value>,
+) -> AppResult<Json<Box<RawValue>>> {
+    let mut args = match args {
+        Value::Null => Value::Object(Default::default()),
+        args => args,
+    };
+    if let Value::Object(fields) = &mut args {
+        fields.insert("project_id".to_owned(), Value::String(project_id.clone()));
+    }
+    let Some(checked) = operations::validate(&operation, &args) else {
+        return Err(AppError::http(
+            StatusCode::NOT_FOUND,
+            format!("unknown context operation: {operation}"),
+        ));
+    };
+    checked.map_err(|problem| {
+        AppError::refused(format!("invalid arguments for {operation}: {problem}"))
+    })?;
+    let actor = ContextActor::user(&app.db, &project_id).await?;
+    Ok(Json(
+        operations::run_as_user(&app, &operation, &actor, args).await?,
+    ))
+}

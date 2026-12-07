@@ -1,0 +1,27 @@
+{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000001","model":"claude-haiku-5-5","permissionMode":"auto","tools":["Bash","Read"]}
+{"type":"system","subtype":"session_state_changed","state":"running","session_id":"00000000-0000-4000-8000-000000000001"}
+{"type":"command_lifecycle","command_uuid":"00000000-0000-4000-8000-0000000000a1","state":"started"}
+{"type":"user","uuid":"00000000-0000-4000-8000-0000000000a1","isReplay":true,"message":{"role":"user","content":"Say hello"},"parent_tool_use_id":null,"session_id":"00000000-0000-4000-8000-000000000001"}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_01","usage":{"input_tokens":3}}},"parent_tool_use_id":null,"session_id":"00000000-0000-4000-8000-000000000001","user_message_uuid":"00000000-0000-4000-8000-0000000000a1"}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}},"parent_tool_use_id":null,"session_id":"00000000-0000-4000-8000-000000000001"}
+{"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"signature_delta","signature":"c2ln"}},"parent_tool_use_id":null,"session_id":"00000000-0000-4000-8000-000000000001"}
+{"type":"assistant","message":{"id":"msg_01","role":"assistant","content":[{"type":"text","text":"Hello"},{"type":"tool_use","id":"toolu_01","name":"Bash","input":{"command":"ls"}}],"usage":{"input_tokens":3,"cache_read_input_tokens":1200,"cache_creation_input_tokens":40,"output_tokens":9}},"parent_tool_use_id":null,"session_id":"00000000-0000-4000-8000-000000000001","uuid":"00000000-0000-4000-8000-0000000000b1"}
+{"type":"control_request","request_id":"req_1","request":{"subtype":"can_use_tool","tool_name":"Bash","display_name":"Bash","description":"List files","input":{"command":"ls"},"permission_suggestions":[{"type":"addRules","rules":[{"toolName":"Bash","ruleContent":"ls"}],"behavior":"allow","destination":"session"}],"tool_use_id":"toolu_01","requires_user_interaction":false}}
+{"type":"control_request","request_id":"req_2","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Which colour?","header":"Colour","options":[{"label":"Red"},{"label":"Blue"}],"multiSelect":false}]},"tool_use_id":"toolu_02"}}
+{"type":"control_request","request_id":"req_3","request":{"subtype":"elicitation","mcp_server_name":"forms","message":"Pick a size","mode":"form","requested_schema":{"type":"object","properties":{"size":{"type":"string","enum":["s","m"]}}}}}
+{"type":"control_request","request_id":"req_4","request":{"subtype":"request_user_dialog","dialog":"login"}}
+{"type":"control_request","request_id":"req_5","request":{"subtype":"hook_callback","callback_id":"hook_0","input":{}}}
+{"type":"control_cancel_request","request_id":"req_3"}
+{"type":"control_response","response":{"subtype":"success","request_id":"patterm_initialize","response":{"models":[{"value":"default","displayName":"Default"}],"commands":[{"name":"compact"}],"current_permission_mode":"default"}}}
+{"type":"control_response","response":{"subtype":"error","request_id":"patterm_settings","error":"not supported"}}
+{"type":"system","subtype":"task_started","task_id":"task_1","task_type":"local_agent","description":"Explore the code","tool_use_id":"toolu_03"}
+{"type":"system","subtype":"task_progress","task_id":"task_1","last_tool_name":"Grep"}
+{"type":"system","subtype":"task_updated","task_id":"task_1","patch":{"status":"killed"}}
+{"type":"system","subtype":"task_notification","task_id":"task_1","status":"completed","summary":"Found it"}
+{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"task_1","task_type":"local_agent"}]}
+{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto","pre_tokens":150000,"post_tokens":12000}}
+{"type":"system","subtype":"local_command_output","content":"Set model to Haiku 5.5 (claude-haiku-5-5)"}
+{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":529}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","unifiedWindows":{"five_hour":{"utilization":0.25,"resetsAt":1764770000},"seven_day":{"utilization":0.5,"resetsAt":1765000000}}}}
+{"type":"result","subtype":"success","is_error":false,"result":"Hello","user_message_uuid":"00000000-0000-4000-8000-0000000000a1","stop_reason":"end_turn","num_turns":1,"total_cost_usd":0.0012,"modelUsage":{"claude-haiku-5-5":{"inputTokens":3,"outputTokens":9,"cacheReadInputTokens":1200,"cacheCreationInputTokens":40,"contextWindow":200000}}}
+{"type":"result","subtype":"error_during_execution","is_error":true}

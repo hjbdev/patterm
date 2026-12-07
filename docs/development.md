@@ -107,7 +107,7 @@ pnpm run build:main
 pnpm run build:renderer
 pnpm run build:mcp
 pnpm run build:sidecar:release
-node scripts/release/package-macos.mjs --version 0.1.0 --sidecar native/terminal-core/target/release/patterm-terminal-core --out out/release
+node scripts/release/package-macos.mjs --version 0.1.0 --sidecar target/release/patterm-terminal-core --out out/release
 MAC_PACKAGE_DIRECTORY=out/release node --test tests/macPackageSmoke.mjs
 ```
 
@@ -164,7 +164,7 @@ Build one locally after `pnpm run build:main`, `build:renderer`, `build:mcp`,
 and `build:sidecar:release`:
 
 ```powershell
-node scripts/release/package-windows.mjs --version 0.1.0-local.1 --sidecar native/terminal-core/target/release/patterm-terminal-core.exe --out release
+node scripts/release/package-windows.mjs --version 0.1.0-local.1 --sidecar target/release/patterm-terminal-core.exe --out release
 ```
 
 ## Bot guidance

@@ -20,7 +20,7 @@
           <span class="shrink-0 tabular-nums text-muted-foreground/60">{{ relativeTime(group.occurredAt, now) }}</span>
         </RouterLink>
         <div class="mt-2 grid grid-cols-3 gap-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
-          <TranscriptImage v-for="index in group.indexes" :key="`${items[index]!.conversationId}:${items[index]!.sha256}`" :image="gallery[index]!" :gallery="gallery" :project-id="projectId" fill />
+          <TranscriptImage v-for="index in group.indexes" :key="`${items[index]!.conversationId}:${items[index]!.sha256}`" :image="gallery[index]!" :gallery="gallery" :project-id="historyProjectId ?? undefined" fill />
         </div>
       </section>
       <p v-if="loaded && !items.length" class="px-2 py-10 text-center text-sm text-muted-foreground">{{ kind === 'pasted' ? 'No pasted images.' : kind === 'viewed' ? 'No images viewed by agents.' : 'No images in this project\'s conversations yet.' }}</p>
@@ -39,6 +39,7 @@ import { X } from 'lucide-vue-next';
 import { Button } from '../Components/ui/button';
 import TranscriptImage from '../Components/TranscriptImage.vue';
 import { useMedia } from '../Composables/useMedia';
+import { historyReadProjectId } from '../lib/historyProject';
 import { useWorkbench } from '../Composables/useWorkbench';
 import { agentLabel } from '../lib/agentTabs';
 import { relativeTime } from '../lib/format';
@@ -51,10 +52,15 @@ const route = useRoute(), router = useRouter();
 const { projects } = useWorkbench();
 const now = useContextClock();
 const projectId = computed(() => String(route.params.projectId));
+const queryHost = () => (typeof route.query.host === 'string' && route.query.host.trim() ? route.query.host.trim() : null);
+// An explicit host maps the local project to its linked project; a local tab
+// without one stays local.
+const historyProjectId = computed(() => historyReadProjectId(projects.value, projectId.value, queryHost()));
+const dataProjectId = computed(() => historyProjectId.value ?? '');
 const sessionId = computed(() => typeof route.query.session === 'string' ? route.query.session : undefined);
 const kind = ref<MediaItem['kind'] | null>(null);
 const views = [{ value: null, label: 'All' }, { value: 'pasted', label: 'Pasted' }, { value: 'viewed', label: 'Viewed' }] as const;
-const { items, gallery, total, loaded, loading, error, loadMore } = useMedia(reactive({ projectId, sessionId }), { kind, pageSize: 48 });
+const { items, gallery, total, loaded, loading, error, loadMore } = useMedia(reactive({ projectId: dataProjectId, sessionId }), { kind, pageSize: 48, navigationProjectId: () => projectId.value, navigationHost: queryHost, enabled: () => historyProjectId.value !== null });
 // Images arrive newest first; each run from one conversation sits under its title.
 const groups = computed(() => {
   const out: Array<{ key: string; title: string; occurredAt: string | null; start: number; indexes: number[] }> = [];
@@ -71,6 +77,7 @@ const sessionLabel = computed(() => {
 });
 
 function clearSession() {
-  void router.replace({ name: 'media', params: { projectId: projectId.value } });
+  const host = queryHost();
+  void router.replace({ name: 'media', params: { projectId: projectId.value }, ...(host ? { query: { host } } : {}) });
 }
 </script>

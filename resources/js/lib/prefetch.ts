@@ -1,4 +1,5 @@
 import { onScopeDispose, watch } from 'vue';
+import { readConversation } from './agentConversation';
 import { useWorkbench } from '../Composables/useWorkbench';
 import type { ConversationMessageRecord, ProjectWorkbench, SessionRecord } from '../types';
 import { archiveTranscript } from './historyTranscript';
@@ -40,7 +41,7 @@ const roundTrips: number[] = [];
 let observing = false;
 function recordRoundTrips(entries: PerformanceEntryList): void {
   for (const entry of entries as PerformanceResourceTiming[]) {
-    if (!entry.name.includes('/api/rpc') || !entry.responseStart || !entry.requestStart) continue;
+    if (!entry.name.includes('/api/') || !entry.responseStart || !entry.requestStart) continue;
     roundTrips.push(entry.responseStart - entry.requestStart);
     if (roundTrips.length > 20) roundTrips.shift();
   }
@@ -183,7 +184,7 @@ async function readTranscript(processId: string): Promise<void> {
   transcriptReads.push(read);
   let result: Record<string, unknown>;
   try {
-    result = await window.patterm.call('integrated_get', { process_id: processId, transcript_only: true }) as Record<string, unknown>;
+    result = await readConversation(processId, { transcriptOnly: true });
   } catch (error) {
     transcriptReads.splice(transcriptReads.indexOf(read), 1);
     throw error;

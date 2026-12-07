@@ -63,7 +63,7 @@
         <div v-if="!loaded" class="p-5 text-sm text-muted-foreground">Loading project…</div>
         <!-- A bot isn't part of the project beside it, so it stays mounted, and
              a voice call stays up, while it moves off one that stops listing. -->
-        <div v-else-if="!activeProject && route.name !== 'bot'" class="p-5 text-sm text-muted-foreground">Project not found. Select another project from the toolbar.</div>
+        <div v-else-if="!activeProject && route.name !== 'bot'" class="p-5 text-sm text-muted-foreground">{{ missingProjectHost ? `${missingProjectHost} isn't connected. Its projects come back when it reconnects.` : 'Project not found. Select another project from the toolbar.' }}</div>
         <template v-else>
           <PhonePageHeader v-if="mobile && phonePage && activeProject" :project-id="activeProject.project.id" :title="phonePage.title" :up="phonePage.up" />
           <div class="relative min-h-0 flex-1">
@@ -175,6 +175,14 @@ watch(() => route.name, (name) => {
 
 // Links into a bot's own project, such as its notification, open the bot
 // beside one of your projects it shows in instead.
+// A paired host's records leave when its link drops; its project IDs carry
+// its name, so the page can say which host went rather than "not found".
+const missingProjectHost = computed(() => {
+  const id = String(route.params.projectId ?? '');
+  const colon = id.indexOf(':');
+  return colon > 0 ? id.slice(0, colon) : null;
+});
+
 watch([() => route.params.projectId, () => route.params.sessionId, botProjects, projects, botsLoaded], () => {
   const own = botProjects.value.find((project) => project.project.id === route.params.projectId);
   if (!own) return;
@@ -562,6 +570,7 @@ interface SearchResultTarget {
   record_id?: string;
   conversation_id?: string | null;
   conversation_message_id?: string | null;
+  host?: string | null;
 }
 
 function navigateSearchResult(target: SearchResultTarget): void {
@@ -569,7 +578,8 @@ function navigateSearchResult(target: SearchResultTarget): void {
   if (!projectId) return;
   if (target.tab === 'history') {
     void router.push({ name: 'history', params: { projectId }, query: {
-      conversation: target.conversation_id ?? undefined, message: target.conversation_message_id ?? undefined
+      conversation: target.conversation_id ?? undefined, message: target.conversation_message_id ?? undefined,
+      ...(target.host ? { host: target.host } : {})
     } });
   } else if (target.terminal_process_id) {
     if (!mobile.value) void openDesktopTerminal(projectId, target.terminal_process_id);

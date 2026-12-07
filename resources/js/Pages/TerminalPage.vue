@@ -34,6 +34,40 @@
           @unpin="panels.unpin"
           @grab="(kind, event) => zone?.grabChip(kind, event)"
         />
+        <header
+          v-if="!phoneLayout && selectedProcess && activeProject && !integratedAgent"
+          class="mb-2 flex h-9 shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] px-1"
+        >
+          <div class="flex min-w-0 items-center gap-2">
+            <RowStatus :activity="processActivity(selectedProcess)" class="shrink-0" />
+            <span class="truncate text-sm font-medium text-foreground">{{ serverLabel(selectedProcess.name, processPort(selectedProcess)) }}</span>
+            <HostBadge v-if="selectedProcess.host" :host="selectedProcess.host" />
+          </div>
+          <div class="flex shrink-0 items-center gap-1">
+            <Button
+              variant="ghost"
+              size="sm"
+              class="h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-foreground"
+              title="Dock in drawer"
+              aria-label="Dock in drawer"
+              @click="dockInDrawer"
+            >
+              <Minimize2 class="h-3.5 w-3.5" />
+              <span>Dock in drawer</span>
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              class="h-7 gap-1 px-2 text-xs text-muted-foreground hover:text-destructive"
+              title="Close terminal"
+              aria-label="Close terminal"
+              @click="closeProcess(selectedProcess)"
+            >
+              <X class="h-3.5 w-3.5" />
+              <span>Close</span>
+            </Button>
+          </div>
+        </header>
         <div class="relative min-h-0 flex-1">
         <!-- The transcript fades in under the header rather than meeting it at a hard edge. -->
         <div v-if="integratedAgent && selectedAgent" class="pointer-events-none absolute inset-x-0 top-0 z-10 h-8 bg-gradient-to-b from-background to-transparent" aria-hidden="true" />
@@ -102,6 +136,14 @@ import { contextCall, type Scratchpad, type SessionWorktree } from '../lib/proje
 import { useWorkbench } from '../Composables/useWorkbench';
 import { useBots } from '../Composables/useBots';
 import { useTerminalPageNavigation } from '../Composables/useTerminalPageNavigation';
+import { Minimize2, X } from 'lucide-vue-next';
+import HostBadge from '../Components/HostBadge.vue';
+import RowStatus from '../Components/RowStatus.vue';
+import { closeProcess } from '../Components/Sidebar/sidebarActions';
+import { Button } from '../Components/ui/button';
+import { openTerminalDrawer } from '../Composables/useTerminalDrawer';
+import { processActivity } from '../lib/rowActivity';
+import { processPort, serverLabel } from '../lib/servers';
 import { touchScreen } from '../lib/touch';
 import { phoneLayout } from '../lib/phoneLayout';
 import { useSoftKeyboard } from '../Composables/useSoftKeyboard';
@@ -336,6 +378,14 @@ onBeforeUnmount(() => {
   stopWorkspaceRequests?.();
   peekedProcessId.value = null;
 });
+function dockInDrawer(): void {
+  const projectId = activeProject.value?.project.id;
+  const process = selectedProcess.value;
+  if (!projectId || !process) return;
+  openTerminalDrawer(process.id);
+  void router.push({ name: 'project', params: { projectId } });
+}
+
 async function capture(text: string) {
   const projectId = activeProject.value?.project.id, sessionId = selectedAgent.value?.id;
   if (!projectId || !text)

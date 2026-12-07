@@ -214,6 +214,7 @@ import { listedProjects } from '../../lib/allAgents';
 import { botHomeProjectId, botLine, botShownIn, type BotRow } from '../../lib/bots';
 import { hostLabel } from '../../lib/hosts';
 import { launchPointed } from '../../lib/launchPointer';
+import { newConversationShortcut } from '../../lib/newConversation';
 import { cn } from '@/lib/utils';
 import { Button } from '../ui/button';
 import { countInRing, describeActivity, memberLabel, subagentCountClass, type RowActivity } from '../../lib/rowActivity';
@@ -271,7 +272,7 @@ function openBot(botId: string): void {
   void router.push(projectId ? { name: 'bot', params: { projectId, botId } } : { name: 'botLink', params: { botId } });
 }
 
-const showNewChatShortcut = window.patterm.runtime !== 'browser' || Boolean(window.matchMedia?.('(display-mode: standalone)').matches);
+const showNewChatShortcut = newConversationShortcut();
 function openNewConversation(): void {
   const projectId = sidebar.projectId.value;
   if (!projectId) return;

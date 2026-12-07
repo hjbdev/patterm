@@ -102,7 +102,7 @@ const totals = computed(() => {
 });
 
 const max = computed(() => Math.max(1, ...days.value.map((day) => [...(totals.value.get(day)?.values() ?? [])].reduce((sum, value) => sum + value, 0))));
-const ticks = computed(() => niceTicks(max.value));
+const ticks = computed(() => niceTicks(max.value, props.metric === 'tokens'));
 const scaleMax = computed(() => ticks.value[ticks.value.length - 1] ?? max.value);
 
 const gap = computed(() => (days.value.length > 45 ? 1 : 2));
@@ -147,10 +147,12 @@ const tooltipStyle = computed(() => {
 
 const ariaLabel = computed(() => `${props.metric === 'cost' ? 'API cost' : 'Processed tokens'} per day: ${columns.value.filter((column) => column.total > 0).map((column) => `${shortDate(column.day)} ${format(column.total)}`).join(', ') || 'none'}`);
 
-function niceTicks(value: number): number[] {
+function niceTicks(value: number, integer = false): number[] {
   const rough = value / 3;
   const power = 10 ** Math.floor(Math.log10(rough));
-  const stepSize = [1, 2, 2.5, 5, 10].map((factor) => factor * power).find((candidate) => candidate >= rough) ?? rough;
+  const candidates = [1, 2, 2.5, 5, 10].map((factor) => factor * power);
+  const stepSize = candidates.find((candidate) => candidate >= rough && (!integer || candidate >= 1))
+    ?? (integer ? Math.max(1, Math.ceil(rough)) : rough);
   return [0, stepSize, stepSize * 2, stepSize * 3].filter((tick, index) => index < 3 || tick - stepSize < value);
 }
 

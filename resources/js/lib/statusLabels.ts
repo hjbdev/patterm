@@ -1,47 +1,44 @@
-import { STATUS_LABEL_COLORS, type StatusLabelColor } from '../../../app/Services/StatusLabelCommon';
+import { processesApi, statusLabelsApi } from '../api/client';
+import type { StatusLabel, StatusLabelColor, StatusLabelSettings } from '../api/generated/statusLabels';
 import { faceWash, facePalette } from './faces';
 import { topicChanged, topicRead } from './serverQuery';
 
 // Status labels: a short state pinned on an agent, such as "Waiting for
-// review", configured in Settings › Status labels. These shapes mirror
-// app/Services/StatusLabels, which the renderer can't import with its zod.
+// review", configured in Settings › Status labels. A paired host's labels
+// are read and edited there, through this server's relay.
 
-export { STATUS_LABEL_COLORS, type StatusLabelColor };
+export type { StatusLabel, StatusLabelColor, StatusLabelSettings };
 
-export interface StatusLabel {
-  id: string;
-  name: string;
-  color: StatusLabelColor;
-  description: string;
-  createdBy: 'user' | 'agent';
-}
-
-export interface StatusLabelSettings { labels: StatusLabel[] }
+// The face palette's hues and graphite, in the order pickers show them.
+export const STATUS_LABEL_COLORS = ['red', 'orange', 'amber', 'yellow', 'lime', 'green', 'teal', 'cyan', 'sky', 'blue', 'indigo', 'violet', 'purple', 'pink', 'graphite'] as const satisfies readonly StatusLabelColor[];
+// Fails to compile when the server adds a colour this list lacks.
+const everyColor: Exclude<StatusLabelColor, (typeof STATUS_LABEL_COLORS)[number]> extends never ? true : never = true;
+void everyColor;
 
 export const STATUS_LABEL_LIMIT = 30;
 
 export function readStatusLabels(host?: string | null): Promise<StatusLabelSettings> {
-  if (host) return window.patterm.call('settings_status_labels_get', {}, host) as Promise<StatusLabelSettings>;
-  return topicRead('settings', ['status_labels'], async () => await window.patterm.call('settings_status_labels_get', {}) as StatusLabelSettings);
+  if (host) return statusLabelsApi.list(host);
+  return topicRead('settings', ['status_labels'], () => statusLabelsApi.list());
 }
 
 // Settings edits one label at a time, so the server applies each edit to the
 // list as it is then, keeping labels agents added meanwhile.
 export async function saveStatusLabel(label: { id: string | null; name: string; color: StatusLabelColor; description: string }, host?: string | null): Promise<StatusLabelSettings> {
-  const saved = await window.patterm.call('settings_status_label_save', label, host ?? undefined) as StatusLabelSettings;
+  const saved = await statusLabelsApi.save(label, host);
   if (!host) topicChanged('settings');
   return saved;
 }
 
 export async function deleteStatusLabel(id: string, host?: string | null): Promise<StatusLabelSettings> {
-  const saved = await window.patterm.call('settings_status_label_delete', { id }, host ?? undefined) as StatusLabelSettings;
+  const saved = await statusLabelsApi.remove(id, host);
   if (!host) topicChanged('settings');
   return saved;
 }
 
 // Pins a label on an agent, by id, or clears it with null.
 export async function setAgentStatus(processId: string, labelId: string | null): Promise<void> {
-  await window.patterm.call('process_status_set', { process_id: processId, label: labelId });
+  await processesApi.setStatusLabel(processId, labelId);
 }
 
 // A pill's wash and a dot's fill in the label's colour.

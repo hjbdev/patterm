@@ -36,7 +36,7 @@
       <DialogContent hide-close class="block max-h-[85dvh] overflow-y-auto p-6 outline-none sm:max-w-2xl">
         <DialogTitle class="sr-only">Todo</DialogTitle>
         <DialogDescription class="sr-only">Edit this todo.</DialogDescription>
-        <TodoDetail v-if="shownId" :key="shownId" :project-id="projectId" :record-id="shownId" @open="open" @changed="refresh" @deleted="close">
+        <TodoDetail v-if="shownId" :key="shownId" :project-id="projectId" :record-id="shownId" @open="open" @changed="refresh" @deleted="closeDeleted">
           <template #header-end>
             <DialogClose as-child>
               <Button variant="ghost" size="icon" class="h-7 w-7 shrink-0 text-muted-foreground" aria-label="Close"><X class="h-4 w-4" /></Button>
@@ -69,6 +69,10 @@ const { assigneeName } = useAssignees();
 // todo so the content stays put while the dialog animates out.
 const shownId = ref(recordId.value);
 watch(recordId, id => { if (id) shownId.value = id; });
+function closeDeleted() {
+  shownId.value = '';
+  void close();
+}
 function shortTime(value: string | undefined) {
   if (!value) return '';
   const date = new Date(value), days = (Date.now() - date.getTime()) / 86_400_000;

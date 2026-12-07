@@ -3,7 +3,7 @@
     <template #description>Off unless you turn it on. Patterm then sends counts of the features you use to your own PostHog project, so you can find what you never use. It sends tool, page, and component names, settings you changed from their defaults (names only), and table row counts. It never sends prompts, terminal or conversation text, file paths, or project, branch, or agent names.</template>
     <p v-if="error" role="alert" class="text-xs text-destructive">{{ error }}</p>
     <SettingsSection title="PostHog" scope="telemetry">
-      <SettingsRow label="Project API key" description="Your PostHog project's key, which starts with phc_. Turning telemetry on needs one." html-for="telemetry-key" save-key="telemetry.key">
+      <SettingsRow label="Project API key" description="Your PostHog project's key, which starts with phc_. Turning telemetry on needs one." html-for="telemetry-key" save-key="telemetry.key" field="apiKey">
         <Input id="telemetry-key" :model-value="draft.apiKey" class="h-8 font-mono text-xs sm:max-w-sm" placeholder="phc_…" autocomplete="off" spellcheck="false" :disabled="!loaded" @update:model-value="(value) => { draft.apiKey = String(value).trim(); edited(); }" @blur="save('telemetry.key')" />
       </SettingsRow>
       <SettingsRow label="Region" html-for="telemetry-host" save-key="telemetry.host">

@@ -187,6 +187,7 @@ import { useHarnessLaunchesFor } from '../../Composables/useHarnessLaunch';
 import { ChevronRight, Plus, TerminalSquare } from 'lucide-vue-next';
 import { isFolderKey, layoutEntries, type LayoutEntry, type StripTab, type TabFolder } from '../../lib/tabStrip';
 import { launchPointed } from '../../lib/launchPointer';
+import { newConversationShortcut } from '../../lib/newConversation';
 import { focusArrivalInput } from '../../lib/arrivalFocus';
 import { phoneLayout } from '../../lib/phoneLayout';
 import { cn } from '@/lib/utils';
@@ -226,8 +227,7 @@ import type { ProjectSummary } from '../../types';
 const route = useRoute();
 const router = useRouter();
 const sidebar = useSidebar();
-const newConversationTitle = window.patterm.runtime !== 'browser' || Boolean(window.matchMedia?.('(display-mode: standalone)').matches)
-  ? 'New conversation (Ctrl+N)' : 'New conversation';
+const newConversationTitle = newConversationShortcut() ? 'New conversation (Ctrl+N)' : 'New conversation';
 
 function openNewConversation(projectId = sidebar.projectId.value): void {
   if (!projectId) return;

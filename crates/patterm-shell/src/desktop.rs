@@ -1,0 +1,107 @@
+//! What the page asks of the desktop through `window.pattermShell`.
+
+use gtk::gio;
+use gtk::glib;
+use gtk::prelude::*;
+use serde::Deserialize;
+
+use crate::APP_ID;
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Message {
+    Notify(Notification),
+    Badge { count: u32 },
+    ReadClipboard { id: u64 },
+    WriteClipboard { text: String },
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Notification {
+    /// The notification record's ID; a repeat replaces the earlier one.
+    id: String,
+    title: String,
+    #[serde(default)]
+    body: String,
+    pub urgency: Urgency,
+    /// The page to open when it is clicked.
+    url: String,
+}
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Urgency {
+    Low,
+    Normal,
+    High,
+}
+
+/// Clicking the notification runs the application's `open` action with its
+/// page, which `main` forwards to the client.
+pub fn notify(app: &gtk::Application, notification: &Notification) {
+    let shown = gio::Notification::new(&notification.title);
+    if !notification.body.is_empty() {
+        shown.set_body(Some(&notification.body));
+    }
+    shown.set_priority(match notification.urgency {
+        Urgency::Low => gio::NotificationPriority::Low,
+        Urgency::Normal => gio::NotificationPriority::Normal,
+        Urgency::High => gio::NotificationPriority::Urgent,
+    });
+    shown.set_default_action_and_target_value("app.open", Some(&notification.url.to_variant()));
+    app.send_notification(Some(&notification.id), &shown);
+}
+
+/// The unread count on the launcher icon, through the Unity LauncherEntry
+/// signal that KDE and several docks read. GNOME shows it only with an
+/// extension; the window title carries the count everywhere.
+pub fn set_badge(app: &gtk::Application, count: u32) {
+    let Some(connection) = app.dbus_connection() else {
+        return;
+    };
+    let properties = glib::VariantDict::new(None);
+    properties.insert("count", i64::from(count));
+    properties.insert("count-visible", count > 0);
+    let parameters = glib::Variant::tuple_from_iter([
+        format!("application://{APP_ID}.desktop").to_variant(),
+        properties.end(),
+    ]);
+    if let Err(error) = connection.emit_signal(
+        None,
+        "/",
+        "com.canonical.Unity.LauncherEntry",
+        "Update",
+        Some(&parameters),
+    ) {
+        tracing::warn!(%error, "could not update the launcher badge");
+    }
+}
+
+/// The clipboard's text, and whether it holds an image instead, which a
+/// terminal passes on to the agent CLI as Ctrl+V. WebKit's `readText()` returns
+/// nothing for another application's text.
+pub fn read_clipboard(reply: impl FnOnce(String, bool) + 'static) {
+    gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).request_text(move |clipboard, text| {
+        match text {
+            Some(text) => reply(text.into(), false),
+            None => reply(String::new(), clipboard.wait_is_image_available()),
+        }
+    });
+}
+
+/// Terminal copies arrive as server events, outside a key press, where
+/// WebKit's `writeText()` needs JavaScript clipboard access. Turning that on
+/// would let figure frames read the clipboard too.
+pub fn write_clipboard(text: &str) {
+    gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_text(text);
+}
+
+pub fn open_in_browser(url: &str) {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return;
+    }
+    tracing::info!("opening a link in the system browser");
+    if let Err(error) = gio::AppInfo::launch_default_for_uri(url, gio::AppLaunchContext::NONE) {
+        tracing::warn!(%error, "could not open the link");
+    }
+}

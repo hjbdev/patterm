@@ -1,4 +1,5 @@
 import { onBeforeUnmount, ref, shallowRef, watch, type Ref } from 'vue';
+import { usageApi } from '../api/client';
 
 export type UsageRange = 1 | 7 | 30 | 90;
 
@@ -91,12 +92,13 @@ export interface UsagePlanSettings {
   runawayAlerts: boolean;
 }
 
+// This host's settings come from the API; a paired host's relay through the same typed route.
 export async function loadUsagePlanSettings(host?: string | null): Promise<UsagePlanSettings> {
-  return await window.patterm.call('settings_usage_plans_get', {}, host ?? undefined) as UsagePlanSettings;
+  return await usageApi.plans(host);
 }
 
 export async function saveUsagePlanSettings(settings: UsagePlanSettings, host?: string | null): Promise<UsagePlanSettings> {
-  return await window.patterm.call('settings_usage_plans_update', settings, host ?? undefined) as UsagePlanSettings;
+  return await usageApi.updatePlans(settings, host);
 }
 
 export function formatMoney(value: number, currency: string): string {
@@ -267,7 +269,7 @@ export function useUsage(days: Ref<UsageRange>, host?: Ref<string | null>) {
   async function refresh(): Promise<void> {
     const current = ++request;
     try {
-      const result = await window.patterm.call('usage_summary', { days: days.value }, host?.value ?? undefined) as UsageSummary;
+      const result = await usageApi.summary(days.value, host?.value);
       if (current !== request) return;
       summary.value = result;
       error.value = '';

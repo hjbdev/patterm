@@ -1,0 +1,46 @@
+[package]
+name = "patterm-mcp-client"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Patterm's client for the user's external MCP servers: OAuth sign-in and
+# refresh, and connections through rmcp. Storage stays with the server,
+# behind `CredentialStore`.
+
+[dependencies]
+async-trait = "0.1.89"
+# The loopback sign-in listener.
+axum = { workspace = true }
+base64 = { workspace = true }
+futures-util = { workspace = true }
+# Decoding credentials in a server's URL, to redact them from errors.
+percent-encoding = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+rmcp = { version = "=3.12.1", default-features = false, features = ["client", "reqwest-tls-no-provider", "transport-streamable-http-client-reqwest", "transport-child-process"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls-no-provider"] }
+# ring, matching the workspace rustls provider; see `ensure_crypto`.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { workspace = true }
+# preserve_order: credential rows are written back in the key order they
+# were read, as the TypeScript server wrote them.
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2 = { workspace = true }
+# The SSE event type in rmcp's Streamable HTTP client trait.
+sse-stream = "0.2.6"
+# Comparing a callback's state without timing leaks.
+subtle = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = "2.5"
+
+[dev-dependencies]
+# Capturing logs under the server's filter in the secret check.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
+
+[lints]
+workspace = true

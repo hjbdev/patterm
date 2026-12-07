@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 // Writes THIRD_PARTY_NOTICES.md from the shipped dependencies: npm production
-// packages, Electron, development packages compiled into the app, the terminal
-// sidecar's runtime crates and static libraries, and source copied into the
-// repository. `--check` fails if the file is out of date or a
-// dependency's licence needs review.
+// packages, Electron, development packages compiled into the app, the runtime
+// crates of every Rust workspace member, static libraries, the system
+// libraries the desktop shell links, and source copied into the repository.
+// `--check` fails if the file is out of date or a dependency's licence needs
+// review.
 import { execFileSync, execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
@@ -20,12 +21,39 @@ const check = process.argv.includes('--check');
 const overrides = {
   '@radix-icons/vue': { license: 'MIT', file: 'radix-icons-vue.LICENSE' },
   '@vue/devtools-api': { license: 'MIT', file: 'vue-devtools-api.LICENSE' },
+  dlopen2: { license: 'MIT', file: 'dlopen2.LICENSE' },
+  'crc-catalog': { license: 'MIT', file: 'crc-catalog.LICENSE' },
   http_ece: { license: 'MIT', file: 'http_ece.LICENSE' },
   lru_map: { license: 'MIT', file: 'lru_map.LICENSE' },
   'simple-git': { license: 'MIT', file: 'simple-git.LICENSE' },
   '@simple-git/argv-parser': { license: 'MIT', file: 'simple-git.LICENSE' },
   'vaul-vue': { license: 'MIT', file: 'vaul-vue.LICENSE' },
-  'patchright-core': { license: 'Apache-2.0', file: 'patchright-core.LICENSE' }
+  'patchright-core': { license: 'Apache-2.0', file: 'patchright-core.LICENSE' },
+  'alloc-stdlib': { license: 'BSD-3-Clause', file: 'alloc-stdlib.LICENSE' },
+  'ts-rs': { license: 'MIT', file: 'ts-rs.LICENSE' },
+  'agent-client-protocol-schema': { license: 'Apache-2.0', file: 'agent-client-protocol-schema.LICENSE' },
+  // The oxc parser crates under psychoscript; the text is the oxc repository's.
+  oxc_allocator: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_ast: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_ast_visit: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_data_structures: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_diagnostics: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_ecmascript: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_estree: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_parser: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_regular_expression: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_semantic: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_span: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_str: { license: 'MIT', file: 'oxc.LICENSE' },
+  oxc_syntax: { license: 'MIT', file: 'oxc.LICENSE' },
+  // jsonschema's helper crates; the text is the jsonschema repository's.
+  'jsonschema-regex': { license: 'MIT', file: 'jsonschema.LICENSE' },
+  'jsonschema-value': { license: 'MIT', file: 'jsonschema.LICENSE' },
+  // The text is the Nugine/simd repository's.
+  vsimd: { license: 'MIT', file: 'vsimd.LICENSE' },
+  'uuid-simd': { license: 'MIT', file: 'vsimd.LICENSE' },
+  // Offered as Apache-2.0 OR GPL-2.0-only; Patterm uses it under Apache-2.0.
+  self_cell: { license: 'Apache-2.0', file: 'self_cell.LICENSE-APACHE' }
 };
 // JavaScript dependencies bundled into the renderer or MCP shim. Keep their
 // complete dependency graphs in the notices even though release installs omit them.
@@ -112,7 +140,7 @@ const prebuilt = [
     note: 'Compiled into the node-llama-cpp binaries, with nlohmann/json. They run the optional semantic search model on the CPU.'
   }
 ];
-// Libraries the Rust toolchain links statically into the musl sidecar.
+// Libraries linked statically into Patterm's Rust binaries.
 const linked = [
   {
     name: 'Rust standard library',
@@ -125,6 +153,33 @@ const linked = [
     license: 'MIT',
     files: ['musl.COPYRIGHT'],
     note: "The C library that Rust's musl targets bundle."
+  },
+  {
+    name: 'llama.cpp and ggml (bundled in llama-cpp-sys-4)',
+    version: '0.12.0',
+    license: 'MIT',
+    files: ['llama.cpp.LICENSE'],
+    note: "Bundled by llama-cpp-sys-4 (CPU-only static build) and linked into the Rust server's optional semantic history search."
+  }
+];
+// Libraries the desktop shell (crates/patterm-shell) uses from the system,
+// linked dynamically. Patterm does not ship them: the system's packages
+// provide them, with their own licence files.
+const system = [
+  {
+    name: 'WebKitGTK (webkit2gtk-4.1)',
+    license: 'LGPL-2.1-or-later AND BSD-2-Clause',
+    files: ['LGPL-2.1-or-later.txt'],
+    note: "The desktop shell's web engine, with JavaScriptCore. Its BSD-2-Clause and other notices ship with the system package."
+  },
+  { name: 'GTK 3', license: 'LGPL-2.1-or-later', files: ['LGPL-2.1-or-later.txt'], note: "The desktop shell's window toolkit." },
+  { name: 'GLib and GIO', license: 'LGPL-2.1-or-later', files: ['LGPL-2.1-or-later.txt'], note: 'Desktop notifications, the launcher badge, and opening links in the system browser.' },
+  { name: 'libsoup 3', license: 'LGPL-2.0-or-later', files: ['LGPL-2.0-or-later.txt'], note: "WebKitGTK's HTTP client." },
+  {
+    name: 'GStreamer',
+    license: 'LGPL-2.1-or-later',
+    files: ['LGPL-2.1-or-later.txt'],
+    note: 'Plays figure videos in the desktop shell. It loads its plugins from the system: gst-plugins-base, -good and -bad, and gst-libav, which decodes H.264 with the system FFmpeg under that build\'s licence.'
   }
 ];
 const notes = {
@@ -132,9 +187,10 @@ const notes = {
   '@shikijs/langs': 'It bundles TextMate grammars from many projects. Patterm highlights with the grammars in resources/js/lib/shiki.ts, and releases leave out the GPL-3.0 Ada, gnuplot, nginx, and Racket grammars. Each grammar\'s source and licence are listed at https://github.com/shikijs/textmate-grammars-themes/blob/main/packages/tm-grammars/README.md.',
   '@shikijs/themes': 'It bundles themes from many projects. Patterm uses only github-dark, and releases leave out the GPL-3.0 Aurora X theme. Each theme\'s source and licence are listed at https://github.com/shikijs/textmate-grammars-themes/blob/main/packages/tm-themes/README.md.',
   // Apache-2.0 requires stating that modified files were changed.
-  alacritty_terminal: 'Patterm ships a modified copy from native/terminal-core/vendor/alacritty_terminal. src/event_loop.rs is changed so that bytes read from the PTY just before a read error still reach the terminal and to reduce the per-PTY read buffer from 1 MiB to 64 KiB; the changes are marked "Changed by Patterm".',
+  alacritty_terminal: 'Patterm ships a modified copy from crates/patterm-terminal/vendor/alacritty_terminal. src/event_loop.rs is changed so that bytes read from the PTY just before a read error still reach the terminal and to reduce the per-PTY read buffer from 1 MiB to 64 KiB; the changes are marked "Changed by Patterm".',
   // MPL-2.0 requires telling recipients where to get the source.
   'node-llama-cpp': 'It runs EmbeddingGemma 2 (Apache-2.0) for optional semantic history search. Patterm does not ship the model; Settings downloads it from Hugging Face only when the owner asks.',
+  'option-ext': 'Patterm ships it unmodified. Its source is available from https://github.com/soc/option-ext.',
   'web-push': 'Patterm ships it unmodified. Its source is available from https://github.com/web-push-libs/web-push and in the installed node_modules/web-push directory.'
 };
 // Font binaries are vendored unchanged from pinned Fontsource packages.
@@ -157,10 +213,14 @@ const compareText = new Intl.Collator('en').compare;
 const compareVersion = new Intl.Collator('en', { numeric: true }).compare;
 
 function licenceTexts(dir) {
-  return readdirSync(dir)
+  const texts = readdirSync(dir)
     .filter((name) => licenceFile.test(name))
     .sort()
     .map((name) => readText(path.join(dir, name)));
+  // REUSE-style packages keep one file per licence in LICENSES/.
+  const reuse = path.join(dir, 'LICENSES');
+  if (texts.length || !existsSync(reuse)) return texts;
+  return readdirSync(reuse).sort().map((name) => readText(path.join(reuse, name)));
 }
 
 function npmPackages() {
@@ -235,29 +295,33 @@ function npmPackages() {
 
 function crates() {
   const cargoEnv = { ...process.env, PATH: `${path.join(os.homedir(), '.cargo/bin')}:${process.env.PATH}` };
-  const args = ['metadata', '--format-version', '1', '--locked', '--manifest-path', path.join(root, 'native/terminal-core/Cargo.toml')];
-  for (const platform of platforms) args.push('--filter-platform', platform);
-  const metadata = JSON.parse(execFileSync('cargo', args, { env: cargoEnv, encoding: 'utf8', maxBuffer: 64 << 20 }));
-  const nodes = new Map(metadata.resolve.nodes.map((node) => [node.id, node]));
-  const byId = new Map(metadata.packages.map((pkg) => [pkg.id, pkg]));
   const isProcMacro = (pkg) => pkg.targets.some((target) => target.kind.includes('proc-macro'));
-  // Follow normal dependencies only. Build scripts, dev dependencies, and
-  // procedural macros run while compiling and are not part of the binary.
-  const shipped = new Set();
-  const pending = [metadata.resolve.root];
-  while (pending.length) {
-    const id = pending.pop();
-    if (shipped.has(id)) continue;
-    shipped.add(id);
-    for (const dep of nodes.get(id).deps) {
-      if (dep.dep_kinds.some((kind) => kind.kind === null) && !isProcMacro(byId.get(dep.pkg))) pending.push(dep.pkg);
+  const shipped = new Map();
+  // One platform at a time: given several, cargo keeps every dependency whose
+  // target matches any of them, so a Linux-only crate's Windows dependencies
+  // would be listed too.
+  for (const platform of platforms) {
+    const args = ['metadata', '--format-version', '1', '--locked', '--manifest-path', path.join(root, 'Cargo.toml'), '--filter-platform', platform];
+    const metadata = JSON.parse(execFileSync('cargo', args, { env: cargoEnv, encoding: 'utf8', maxBuffer: 64 << 20 }));
+    const nodes = new Map(metadata.resolve.nodes.map((node) => [node.id, node]));
+    const byId = new Map(metadata.packages.map((pkg) => [pkg.id, pkg]));
+    // Follow normal dependencies only. Build scripts, dev dependencies, and
+    // procedural macros run while compiling and are not part of the binary.
+    // Every workspace member is Patterm's own code; list what they pull in.
+    const members = new Set(metadata.workspace_members);
+    const reached = new Set();
+    const pending = [...members];
+    while (pending.length) {
+      const id = pending.pop();
+      if (reached.has(id)) continue;
+      reached.add(id);
+      for (const dep of nodes.get(id).deps) {
+        if (dep.dep_kinds.some((kind) => kind.kind === null) && !isProcMacro(byId.get(dep.pkg))) pending.push(dep.pkg);
+      }
     }
+    for (const id of reached) if (!members.has(id)) shipped.set(id, byId.get(id));
   }
-  shipped.delete(metadata.resolve.root);
-  return [...shipped].map((id) => {
-    const pkg = byId.get(id);
-    return { name: pkg.name, version: pkg.version, license: pkg.license, dir: path.dirname(pkg.manifest_path) };
-  });
+  return [...shipped.values()].map((pkg) => ({ name: pkg.name, version: pkg.version, license: pkg.license, dir: path.dirname(pkg.manifest_path) }));
 }
 
 // A Windows checkout may hold text files with CRLF line endings.
@@ -277,15 +341,40 @@ function resolve(pkg, ecosystem) {
   return { ...pkg, ecosystem, license, texts, note: pkg.note ?? notes[pkg.name] };
 }
 
+function licenceTitle(text) {
+  const line = text.split('\n').map((entry) => entry.trim()).find(Boolean) ?? 'Licence text';
+  return line.length > 72 ? `${line.slice(0, 69)}...` : line;
+}
+
 function render(packages) {
-  // Packages with identical licence text share one copy of it.
+  // Group packages with identical licence + texts, and deduplicate individual
+  // licence texts shared across multiple groups (such as Apache-2.0).
+  const textKey = (text) => createHash('sha256').update(text.replace(/\s+/g, ' ')).digest('hex');
   const groups = new Map();
   for (const pkg of packages) {
-    const key = createHash('sha256').update(pkg.license).update('\0').update(pkg.texts.join('\n\n').replace(/\s+/g, ' ')).digest('hex');
-    if (!groups.has(key)) groups.set(key, { license: pkg.license, texts: pkg.texts, packages: [] });
+    const keys = pkg.texts.map(textKey);
+    const key = createHash('sha256').update(pkg.license).update('\0').update(keys.join('\0')).digest('hex');
+    if (!groups.has(key)) groups.set(key, { license: pkg.license, texts: pkg.texts, keys, packages: [] });
     groups.get(key).packages.push(pkg);
   }
   const ordered = [...groups.values()].sort((a, b) => compareText(a.license, b.license) || compareText(a.packages[0].name, b.packages[0].name));
+  const groupCount = new Map();
+  for (const group of ordered) {
+    for (const key of new Set(group.keys)) groupCount.set(key, (groupCount.get(key) ?? 0) + 1);
+  }
+  const shared = new Map();
+  const sharedList = [];
+  for (const group of ordered) {
+    group.keys.forEach((key, index) => {
+      if (groupCount.get(key) > 1 && !shared.has(key)) {
+        const id = sharedList.length + 1;
+        const text = group.texts[index];
+        const entry = { id, title: licenceTitle(text), text };
+        shared.set(key, entry);
+        sharedList.push(entry);
+      }
+    });
+  }
   const lines = [
     '# Third-party notices',
     '',
@@ -297,8 +386,18 @@ function render(packages) {
   for (const group of ordered) {
     lines.push(`## ${group.license}`, '');
     for (const pkg of group.packages) lines.push(`- ${[pkg.name, pkg.version].filter(Boolean).join(' ')} (${pkg.ecosystem})${pkg.note ? `. ${pkg.note}` : ''}`);
-    for (const text of group.texts) lines.push('', '```text', text, '```');
+    group.texts.forEach((text, index) => {
+      const ref = shared.get(group.keys[index]);
+      if (ref) lines.push('', `- Shared licence text ${ref.id} (${ref.title}) — see below.`);
+      else lines.push('', '```text', text, '```');
+    });
     lines.push('');
+  }
+  if (sharedList.length) {
+    lines.push('## Shared licence texts', '');
+    for (const entry of sharedList) {
+      lines.push(`### Shared licence text ${entry.id}: ${entry.title}`, '', '```text', entry.text, '```', '');
+    }
   }
   return lines.join('\n');
 }
@@ -314,6 +413,7 @@ const packages = [
   ...copied.map((entry) => bundled(entry, 'copied source')),
   ...fonts.map((entry) => bundled(entry, 'font')),
   ...linked.map((entry) => bundled(entry, 'statically linked')),
+  ...system.map((entry) => bundled(entry, 'system library')),
   ...prebuilt.map((entry) => bundled(entry, 'prebuilt binary'))
 ].sort(byName);
 const notices = render(packages);

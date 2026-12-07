@@ -1,27 +1,11 @@
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { toast } from 'vue-sonner';
+import { onboardingApi } from '../api/client';
+import type { OnboardingHarness, OnboardingStatus } from '../api/generated/onboarding';
+import type { HarnessSignIn } from '../api/generated/harnesses';
 import { topicChanged, topicGeneration } from '../lib/serverQuery';
 
-export type HarnessSignIn = 'signed_in' | 'signed_out' | 'unknown';
-
-export interface OnboardingHarness {
-  harness: string;
-  name: string;
-  installed: boolean;
-  version: string | null;
-  signIn: HarnessSignIn | null;
-  signInOptional: boolean;
-  signInCommand: string | null;
-  installUrl: string | null;
-}
-
-export interface OnboardingStatus {
-  show: boolean;
-  dismissed: boolean;
-  completed: boolean;
-  steps: { install: boolean; signIn: boolean; project: boolean; start: boolean };
-  harnesses: OnboardingHarness[];
-}
+export type { HarnessSignIn, OnboardingHarness, OnboardingStatus };
 
 const POLL_MS = 5_000;
 const DONE_MS = 2_500;
@@ -45,7 +29,7 @@ async function load(refresh: boolean): Promise<void> {
   }
   pending = (async () => {
     try {
-      const next = await window.patterm.call('onboarding_status', { refresh }) as OnboardingStatus;
+      const next = await onboardingApi.status(refresh);
       if (status.value?.show && !next.show && next.completed) {
         finished.value = true;
         setTimeout(() => { finished.value = false; }, DONE_MS);
@@ -87,7 +71,7 @@ function stop(): void {
 }
 
 async function setDismissed(dismissed: boolean): Promise<void> {
-  await window.patterm.call('onboarding_update', { dismissed });
+  await onboardingApi.update({ dismissed });
   topicChanged('settings');
 }
 

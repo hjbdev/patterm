@@ -240,7 +240,7 @@ export function install(args = process.argv.slice(2)) {
   const unitDir = preview ?? path.join(configHome, 'systemd/user');
   const configDir = preview ?? path.join(configHome, 'patterm');
   const envFile = path.join(configDir, 'patterm.env');
-  const sidecar = path.join(root, 'native/terminal-core/target/release/patterm-terminal-core');
+  const sidecar = path.join(root, 'target/release/patterm-terminal-core');
   const shim = path.join(root, 'dist/mcp/patterm-mcp.js');
   if (!preview) {
     for (const filename of [path.join(root, 'dist/server/server/main.js'), path.join(root, 'dist/renderer/index.html'), shim]) fs.accessSync(filename, fs.constants.R_OK);

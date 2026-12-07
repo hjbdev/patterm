@@ -52,7 +52,7 @@ if (gate) {
     const options = {
       appDataPath: path.join(directory, 'data'),
       historyHomeDir: directory,
-      sidecarPath: path.resolve('native/terminal-core/target/debug', windows ? 'patterm-terminal-core.exe' : 'patterm-terminal-core'),
+      sidecarPath: path.resolve('target/debug', windows ? 'patterm-terminal-core.exe' : 'patterm-terminal-core'),
       mcpShimPath: path.resolve('dist/mcp/patterm-mcp.js'),
       runtime: 'node' as const,
       terminalHosts: {

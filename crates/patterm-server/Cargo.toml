@@ -1,0 +1,83 @@
+[package]
+name = "patterm-server"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "patterm_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "patterm-server"
+path = "src/main.rs"
+
+[dependencies]
+patterm-harness = { path = "../patterm-harness" }
+patterm-history = { workspace = true, features = ["semantic"] }
+patterm-mcp-client = { path = "../patterm-mcp-client" }
+patterm-protocol = { workspace = true, features = ["schemars"] }
+
+# The vault reads the TypeScript server's AES-256-GCM secrets as they are.
+aes-gcm = { version = "0.11.1", default-features = false, features = ["aes", "alloc"] }
+anyhow = { workspace = true }
+async-trait = "0.1.89"
+axum = { workspace = true }
+base64 = { workspace = true }
+bytes = "1.12"
+futures-util = { workspace = true }
+hex = { workspace = true }
+hmac = { workspace = true }
+ignore = { workspace = true }
+md-5 = { workspace = true }
+# Figure templates' data schemas: drafts 7, 2019-09 and 2020-12, never
+# fetching remote references.
+jsonschema = { version = "0.64", default-features = false }
+jiff = { workspace = true }
+# The importer's search for plaintext in the staged database.
+memchr = "2.8"
+minisign-verify = { workspace = true }
+nix = { workspace = true, features = ["process", "signal"] }
+percent-encoding = { workspace = true }
+psychoscript = { workspace = true }
+pulldown-cmark = { workspace = true }
+rand = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+regex = { workspace = true }
+# The MCP proxy's upstream client streams. Pairing posts to and links with
+# another host over HTTPS. Neither follows redirects or the system proxy; TLS
+# goes through ring (`rustls` would add aws-lc).
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream"] }
+ring = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7"
+schemars = { workspace = true }
+scrypt = { workspace = true }
+serde = { workspace = true }
+# Tool schemas list arguments in declaration order.
+serde_json = { workspace = true, features = ["preserve_order", "raw_value"] }
+sha2 = { workspace = true }
+sqlx = { workspace = true, features = ["runtime-tokio", "migrate", "macros"] }
+subtle = { workspace = true }
+thiserror = { workspace = true }
+toml = { version = "0.8", default-features = false, features = ["parse"] }
+tokio = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { workspace = true }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tower-http = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+unicode-normalization = { workspace = true }
+unicode-segmentation = { workspace = true }
+url = "2.5"
+zip = { workspace = true }
+
+[dev-dependencies]
+futures-util = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

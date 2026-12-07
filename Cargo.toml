@@ -1,0 +1,102 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Everything but patterm-shell, which links the system WebKitGTK and GTK and
+# so builds only where their development packages are installed:
+# `mbx build -p patterm-shell`. Add each new crate here.
+default-members = [
+    "crates/patterm-harness",
+    "crates/patterm-history",
+    "crates/patterm-host",
+    "crates/patterm-mcp-client",
+    "crates/patterm-llama",
+    "crates/patterm-mcp-shim",
+    "crates/patterm-protocol",
+    "crates/patterm-server",
+    "crates/patterm-terminal",
+]
+# Vendored upstream code: built through [patch.crates-io], never formatted or
+# linted as Patterm's own.
+exclude = ["crates/patterm-terminal/vendor"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+publish = false
+
+# Cargo.lock holds SQLx 0.9.1 and its bundled SQLite (libsqlite3-sys 0.40,
+# SQLite 3.54.1).
+[workspace.dependencies]
+sqlx = { version = "=0.9.1", default-features = false, features = ["sqlite"] }
+jiff = "1.1.0"
+tokio = { version = "1.54", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+axum = { version = "0.8.9", features = ["ws"] }
+
+patterm-history = { path = "crates/patterm-history" }
+patterm-llama = { path = "crates/patterm-llama" }
+patterm-protocol = { path = "crates/patterm-protocol" }
+
+anyhow = "1.0.105"
+base64 = "0.22.1"
+futures-util = { version = "0.3.32", default-features = false, features = ["sink", "std"] }
+hex = "0.4"
+hmac = "0.12.1"
+# Gitignore rules for the @ file picker, as git and ripgrep read them.
+ignore = "0.4"
+md-5 = "0.11"
+minisign-verify = "0.3"
+nix = { version = "0.31.4", default-features = false, features = ["fs", "net", "user"] }
+percent-encoding = "2.3.2"
+# Notification text: Markdown read as plain text, as markdown-it did.
+pulldown-cmark = { version = "0.13", default-features = false }
+# Code mode's sandbox; M0.1 matched it against the TypeScript runtime.
+psychoscript = "=0.2.0"
+rand = "0.9.5"
+schemars = { version = "1.2.3", default-features = false, features = ["derive", "std"] }
+regex = "1.12"
+ring = "0.17"
+scrypt = { version = "0.11.0", default-features = false, features = ["std"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+sha2 = "0.10"
+subtle = "2.6.1"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio-tungstenite = "0.29"
+tower-http = { version = "0.7", features = ["compression-br", "compression-gzip"] }
+tracing = "0.1.44"
+ts-rs = "12.0.1"
+unicode-normalization = "0.1.26"
+unicode-segmentation = "1.13"
+# Chrome for Testing archives: deflate through flate2's Rust backend.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+
+[profile.dev]
+# Line tables keep backtraces readable; full debug info costs gigabytes per
+# worktree on a shared disk.
+debug = "line-tables-only"
+
+# scrypt at N = 2^15 takes seconds unoptimised, which stalls sign-in in
+# debug builds and tests.
+[profile.dev.package.scrypt]
+opt-level = 3
+[profile.dev.package.salsa20]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+
+# alacritty_terminal with a fix for final PTY output lost at child exit; see
+# crates/patterm-terminal/vendor/alacritty_terminal/Cargo.toml.
+[patch.crates-io]
+alacritty_terminal = { path = "crates/patterm-terminal/vendor/alacritty_terminal" }

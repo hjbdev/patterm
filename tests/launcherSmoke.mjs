@@ -69,7 +69,7 @@ test('updates stage before stopping the app and preserve terminal hosts and inst
     const installed = path.join(home, '.local/share/patterm-desktop');
     const data = path.join(root, 'server-data');
     const configHome = path.join(home, '.config');
-    for (const directory of ['scripts', 'deploy', 'dist/mcp', 'dist/server/server', 'dist/renderer', 'node_modules/.bin', 'native/terminal-core/target/debug', 'native/terminal-core/target/release']) {
+    for (const directory of ['scripts', 'deploy', 'dist/mcp', 'dist/server/server', 'dist/renderer', 'node_modules/.bin', 'target/debug', 'target/release']) {
       fs.mkdirSync(path.join(source, directory), { recursive: true });
     }
     for (const file of ['install.sh', 'update.sh', 'scripts/install-service.mjs', 'scripts/patterm.sh', 'scripts/start-tailscale-service.mjs', 'deploy/patterm.service', 'deploy/patterm-terminal@.service']) {
@@ -80,7 +80,7 @@ test('updates stage before stopping the app and preserve terminal hosts and inst
     for (const file of ['dist/mcp/patterm-mcp.js', 'dist/server/server/main.js', 'dist/renderer/index.html']) fs.writeFileSync(path.join(source, file), 'new');
     const executable = (filename, script) => fs.writeFileSync(filename, `#!/bin/bash\n${script}\n`, { mode: 0o755 });
     executable(path.join(source, 'node_modules/.bin/electron'), 'exit 0');
-    for (const profile of ['debug', 'release']) executable(path.join(source, `native/terminal-core/target/${profile}/patterm-terminal-core`), `echo ${profile}`);
+    for (const profile of ['debug', 'release']) executable(path.join(source, `target/${profile}/patterm-terminal-core`), `echo ${profile}`);
     executable(path.join(source, 'build.sh'), 'echo "build $*" >> "$CALLS"\nexit "${BUILD_STATUS:-0}"');
     fs.mkdirSync(path.join(root, 'bin'));
     executable(path.join(root, 'bin/pnpm'), 'echo "pnpm $*" >> "$CALLS"\nexit "${SERVER_BUILD_STATUS:-0}"');
@@ -126,7 +126,7 @@ test('updates stage before stopping the app and preserve terminal hosts and inst
     assert.match(config, /^PATTERM_PORT="9797"$/m);
     assert.match(config, /^PATTERM_TERMINAL_SERVICE="patterm-terminal"$/m);
     assert.ok(config.includes(`PATTERM_DATA_DIR="${data}"`));
-    assert.ok(config.includes(`PATTERM_SIDECAR="${installed}/native/terminal-core/target/release/patterm-terminal-core"`));
+    assert.ok(config.includes(`PATTERM_SIDECAR="${installed}/target/release/patterm-terminal-core"`));
     assert.ok(fs.existsSync(path.join(configHome, 'systemd/user/patterm-terminal@.service')));
     assert.deepEqual(fs.readdirSync(path.dirname(installed)).sort(), ['applications', 'patterm-desktop', 'patterm-desktop.previous']);
     fs.writeFileSync(path.join(source, 'dist/server/server/main.js'), 'newer');
@@ -151,7 +151,7 @@ test('updates stage before stopping the app and preserve terminal hosts and inst
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.calls, /^build --debug\n/);
     assert.match(fs.readFileSync(path.join(installed, 'resources/native/patterm-terminal-core'), 'utf8'), /debug/, '--debug keeps the debug sidecar for the desktop app');
-    assert.ok(fs.readFileSync(envFile, 'utf8').includes(`PATTERM_SIDECAR="${installed}/native/terminal-core/target/release/patterm-terminal-core"`), 'the service keeps the release sidecar');
+    assert.ok(fs.readFileSync(envFile, 'utf8').includes(`PATTERM_SIDECAR="${installed}/target/release/patterm-terminal-core"`), 'the service keeps the release sidecar');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

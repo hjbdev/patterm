@@ -73,8 +73,8 @@ assert.equal(service.list().presets[1]?.look, null);
 // A first message written in the launch menu reaches the launch.
 async function launchesCarryFirstMessage(): Promise<void> {
   const sent: Array<Record<string, unknown>> = [];
-  await harnessLaunches.start({ projectId: 'p1', targetProjectId: 'p1', harness: 'claude', preset: 'fable', initialPrompt: 'Fix the scroll' }, async (args) => { sent.push(args); return { session_id: 's1' }; }).finished;
-  await harnessLaunches.start({ projectId: 'p1', targetProjectId: 'p1', harness: 'claude' }, async (args) => { sent.push(args); return { session_id: 's2' }; }).finished;
+  await harnessLaunches.start({ projectId: 'p1', targetProjectId: 'p1', harness: 'claude', preset: 'fable', initialPrompt: 'Fix the scroll' }, async (args) => { sent.push(args); return { session_id: 's1', process_id: 'process_1', harness: 'claude', name: 'Claude' }; }).finished;
+  await harnessLaunches.start({ projectId: 'p1', targetProjectId: 'p1', harness: 'claude' }, async (args) => { sent.push(args); return { session_id: 's2', process_id: 'process_2', harness: 'claude', name: 'Claude' }; }).finished;
   assert.equal(sent[0]?.initial_prompt, 'Fix the scroll');
   assert.equal('initial_prompt' in sent[1]!, false);
 }

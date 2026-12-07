@@ -21,6 +21,21 @@ runs:
         key: electron-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
         restore-keys: |
           electron-${{ runner.os }}-${{ runner.arch }}-
+    - name: Ensure Rust toolchain meets workspace MSRV
+      shell: bash
+      run: |
+        if ! node -e '
+          const fs = require("node:fs");
+          const cp = require("node:child_process");
+          const req = fs.readFileSync("Cargo.toml", "utf8").match(/^rust-version\s*=\s*"([^"]+)"/m)?.[1];
+          const cur = cp.execFileSync("rustc", ["--version"], { encoding: "utf8" }).match(/rustc\s+(\d+\.\d+(?:\.\d+)?)/)?.[1];
+          const parse = (v) => v.split(".").map(Number);
+          const [a, b] = [parse(cur), parse(req)];
+          const ok = a[0] > b[0] || (a[0] === b[0] && (a[1] > b[1] || (a[1] === b[1] && (a[2] ?? 0) >= (b[2] ?? 0))));
+          process.exit(ok ? 0 : 1);
+        '; then
+          rustup update stable --no-self-update
+        fi
     - name: Identify the Rust toolchain
       id: toolchain
       shell: bash
@@ -33,12 +48,12 @@ runs:
           ~/.cargo/registry/cache
           ~/.cargo/registry/src
           ~/.cargo/git/db
-          native/terminal-core/target
+          target
         # Cargo validates restored artifacts; keep OS, architecture, target and
         # toolchain separate, and save fresh builds when sidecar sources change.
-        key: rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ inputs.variant }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('native/terminal-core/Cargo.lock', 'native/terminal-core/Cargo.toml') }}-${{ hashFiles('native/terminal-core/src/**', 'native/terminal-core/tests/**', 'native/terminal-core/vendor/**') }}
+        key: rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ inputs.variant }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/patterm-terminal/Cargo.toml') }}-${{ hashFiles('crates/patterm-terminal/src/**', 'crates/patterm-terminal/tests/**', 'crates/patterm-terminal/vendor/**') }}
         restore-keys: |
-          rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ inputs.variant }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('native/terminal-core/Cargo.lock', 'native/terminal-core/Cargo.toml') }}-
+          rust-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.target }}-${{ inputs.variant }}-${{ steps.toolchain.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/patterm-terminal/Cargo.toml') }}-
     - name: Preserve unchanged Rust source freshness on an exact cache hit
       if: steps.rust-cache.outputs.cache-hit == 'true'
       shell: bash
@@ -48,8 +63,8 @@ runs:
         node --input-type=module <<'JS'
         import fs from 'node:fs';
         import path from 'node:path';
-        const root = 'native/terminal-core';
-        const files = ['Cargo.toml', 'Cargo.lock'].map(file => path.join(root, file));
+        const root = 'crates/patterm-terminal';
+        const files = ['Cargo.toml', 'Cargo.lock', path.join(root, 'Cargo.toml')];
         for (const directory of ['src', 'tests', 'vendor']) {
           for (const entry of fs.readdirSync(path.join(root, directory), { recursive: true, withFileTypes: true })) {
             if (entry.isFile()) files.push(path.join(entry.parentPath, entry.name));

@@ -2,6 +2,7 @@ import { reactive } from 'vue';
 import { toast } from 'vue-sonner';
 import { EMPTY_TAB_LAYOUT, readLegacyTabLayout, type TabLayout } from '../lib/tabStrip';
 import { topicChanged, topicRead, useTopicRefresh } from '../lib/serverQuery';
+import { tabLayoutsApi } from '../api/client';
 
 // Each scope's tab layout as the server has it, shared by every view. An edit
 // is a change to the layout, not a new copy: it shows at once, on top of the
@@ -40,7 +41,7 @@ function stateFor(scope: string): ScopeState {
 }
 
 const body = ({ order, folders, filed }: TabLayout): TabLayout => ({ order, folders, filed });
-// A plain copy: Electron's IPC can't clone Vue's reactive proxies.
+// A plain copy of what's saved, without Vue's reactive proxies.
 const plain = (layout: TabLayout): TabLayout => JSON.parse(JSON.stringify(body(layout))) as TabLayout;
 
 function show(state: ScopeState): void {
@@ -55,7 +56,7 @@ function adopt(state: ScopeState, saved: Saved): void {
 }
 
 async function fetchSaved(scope: string, fresh = false): Promise<Saved> {
-  const read = async () => await window.patterm.call('settings_tab_layout_get', { scope }) as Saved;
+  const read = async (): Promise<Saved> => await tabLayoutsApi.get(scope);
   return fresh ? await read() : await topicRead('layout', ['settings_tab_layout_get', scope], read);
 }
 
@@ -105,7 +106,7 @@ async function write(scope: string): Promise<void> {
       for (let attempt = 0; ; attempt += 1) {
         const base = state.saved;
         try {
-          adopt(state, await window.patterm.call('settings_tab_layout_save', { scope, base_revision: base.revision, ...plain(edit(body(base))) }) as Saved);
+          adopt(state, await tabLayoutsApi.save(scope, { base_revision: base.revision, ...plain(edit(body(base))) }));
           break;
         } catch (caught) {
           const conflict = caught instanceof Error && caught.message.includes('changed elsewhere');

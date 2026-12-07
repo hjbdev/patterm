@@ -27,13 +27,16 @@
 </template>
 
 <script setup lang="ts">
+import { agentWrite, readConversation } from '../lib/agentConversation';
 import { computed, nextTick, onBeforeUnmount, ref, useId, watch } from 'vue';
 import { History } from 'lucide-vue-next';
 import AgentIcon from './AgentIcon.vue';
 import { Dialog, DialogContent, DialogTitle } from './ui/dialog';
 import { matchSegments, relativeTime } from '../lib/format';
 import type { ConversationRecord } from '../types';
-import { topicCall } from '../lib/serverQuery';
+import { topicCall, topicRead } from '../lib/serverQuery';
+import { historyApi, typedApi } from '../api/client';
+import type { HistoryProvider } from '../api/generated/historyQueries';
 import { useWorkbench } from '../Composables/useWorkbench';
 
 type ConversationResult = ConversationRecord & { sessionClosedAt?: string | null; match?: { messageId: string | null; preview: string | null; semantic?: boolean } };
@@ -83,11 +86,19 @@ onBeforeUnmount(() => clearTimeout(searchTimer));
 async function reload(): Promise<void> {
   const token = ++loadToken;
   const text = query.value.trim();
+  const projectId = historyProjectId.value;
   loading.value = true;
   error.value = '';
+  if (!projectId) {
+    loading.value = false;
+    results.value = [];
+    hasMore.value = false;
+    error.value = 'This project is not linked to the agent’s host.';
+    return;
+  }
   try {
     if (text) {
-      const result = await window.patterm.call('history_search', { query: text, project_id: props.projectId, provider: props.provider, resumable: true, limit: SEARCH_LIMIT }) as { conversations?: ConversationResult[] };
+      const result: { conversations?: ConversationResult[] } = await historyApi.search(projectId, { query: text, provider: props.provider as HistoryProvider, resumable: true, limit: SEARCH_LIMIT });
       if (token !== loadToken) return;
       results.value = result.conversations ?? [];
       hasMore.value = false;
@@ -123,12 +134,31 @@ async function loadMore(): Promise<void> {
   }
 }
 
-const { lifecycleRevision } = useWorkbench();
+const { lifecycleRevision, projects } = useWorkbench();
+const hostOf = (id: string | null | undefined): string | null => id?.includes(':') ? id.slice(0, id.indexOf(':')) : null;
+// A remote tab names its host in the process ID. Read that host's linked
+// project; a local tab stays local. A directly qualified project wins.
+const historyProjectId = computed<string | null>(() => {
+  if (props.projectId.includes(':')) return props.projectId;
+  const host = hostOf(props.processId);
+  if (!host) return props.projectId;
+  const project = projects.value.find(({ project }) => project.id === props.projectId)?.project;
+  return project?.remotes?.find((remote) => remote.host === host)?.projectId ?? null;
+});
+// Never offer a replacement on another host, or a local tab for a remote project.
+const replaceProcessId = computed<string | undefined>(() =>
+  historyProjectId.value && hostOf(historyProjectId.value) === hostOf(props.processId) ? props.processId : undefined);
+watch(historyProjectId, () => { if (open.value) void reload(); });
 
 async function listPage(offset: number): Promise<ConversationResult[]> {
+  const projectId = historyProjectId.value;
+  if (!projectId) return [];
   // Closing a session reorders resumable conversations without an import.
-  const args = { project_id: props.projectId, provider: props.provider, resumable: true, limit: PAGE_SIZE, offset };
-  const result = await topicCall<{ conversations?: ConversationResult[] }>('history', 'history_list', args, ['history_list', args, lifecycleRevision.value]);
+  const args = { project_id: projectId, provider: props.provider, resumable: true, limit: PAGE_SIZE, offset };
+  const key = ['history_list', args, lifecycleRevision.value];
+  const result: { conversations?: ConversationResult[] } = projectId.includes(':') && !typedApi()
+    ? await topicCall('history', 'history_list', args, key)
+    : await topicRead('history', key, () => historyApi.list(projectId, { provider: props.provider as HistoryProvider, resumable: true, limit: PAGE_SIZE, offset }));
   return result.conversations ?? [];
 }
 
@@ -158,21 +188,29 @@ async function resume(conversation: ConversationRecord | undefined): Promise<voi
   if (!conversation || busy.value) return;
   busy.value = true;
   error.value = '';
-  const processId = props.processId, projectId = props.projectId;
+  const processId = props.processId, startProjectId = props.projectId, projectId = historyProjectId.value;
+  if (!projectId) {
+    error.value = 'This project is not linked to the agent’s host.';
+    busy.value = false;
+    return;
+  }
   try {
     // History links move to the newest Patterm session after a resume. Read
     // the failed parent's native identity instead of trusting that linkage.
+    // The Rust server can't read an ended agent yet (M6); without it, the
+    // conversation resumes from history.
     const source = props.currentEnded
-      ? await window.patterm.call('integrated_get', { process_id: processId, transcript_only: true }) as { provider?: string; resume_id?: string }
+      ? await readConversation(processId, { transcriptOnly: true }).catch(() => null) as { provider?: string; resume_id?: string } | null
       : null;
     const ownConversation = source?.provider === conversation.provider && Boolean(source?.resume_id) && source?.resume_id === conversation.providerConversationId;
-    const result = ownConversation
-      ? await (window.patterm.integratedCall ?? window.patterm.call)('integrated_restart', { process_id: processId, project_id: projectId }) as { session_id?: unknown }
-      : await window.patterm.call('history_resume', {
+    const args = {
       conversation_id: conversation.id,
       project_id: projectId,
-      replace_process_id: processId
-    }) as { session_id?: unknown };
+      ...(replaceProcessId.value ? { replace_process_id: replaceProcessId.value } : {})
+    };
+    let result: { session_id?: unknown };
+    if (ownConversation) result = await agentWrite('restart', { process_id: processId, project_id: startProjectId });
+    else result = await historyApi.resume(args);
     open.value = false;
     if (typeof result?.session_id === 'string') props.onLaunched?.(result.session_id);
   } catch (cause) {

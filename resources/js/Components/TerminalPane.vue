@@ -6,8 +6,12 @@
         <X class="h-3.5 w-3.5" aria-hidden="true" />
       </button>
     </div>
-    <div v-if="browserRuntime && (connection !== 'connected' || (hasActiveTerminal && !controlling && !controlPending) || connectionError)" class="absolute left-3 right-3 top-3 z-10 flex items-center gap-3 rounded-md border bg-background/95 px-3 py-2 text-xs" role="status">
+    <div v-if="browserRuntime && (connection !== 'connected' || (hasActiveTerminal && !controlling && !controlPending) || connectionError || streamError || sizeNotice)" class="absolute left-3 right-3 top-3 z-10 flex items-center gap-3 rounded-md border bg-background/95 px-3 py-2 text-xs" role="status">
       <span v-if="connection !== 'connected'">Disconnected. Agents continue running. Reconnecting…</span>
+      <template v-else-if="streamError">
+        <span>{{ streamError }}</span>
+        <button class="ml-auto rounded border px-2 py-1" @click="streamError = ''">Dismiss</button>
+      </template>
       <template v-else-if="hasActiveTerminal && !controlling && !controlPending">
         <span>Viewing shared terminal</span>
         <button class="rounded border px-2 py-1 hover:bg-muted" @click="takeControl">Take control</button>
@@ -15,6 +19,10 @@
       <template v-else-if="connectionError">
         <span>{{ connectionError }}</span>
         <button class="ml-auto rounded border px-2 py-1" @click="connectionError = ''">Dismiss</button>
+      </template>
+      <template v-else-if="sizeNotice">
+        <span>{{ sizeNotice }}</span>
+        <button class="ml-auto rounded border px-2 py-1" @click="sizeNotice = ''">Dismiss</button>
       </template>
     </div>
     <textarea
@@ -111,6 +119,9 @@ const uploadsFiles = () => browserRuntime || Boolean(processId?.includes(':'));
 const connection = ref(window.patterm.connectionState?.() ?? 'connected');
 const controlling = ref(!browserRuntime);
 const connectionError = ref('');
+const sizeNotice = ref('');
+// Why the shown terminal stopped updating, until it updates again.
+const streamError = ref('');
 const canControl = () => !browserRuntime || (connection.value === 'connected' && controlling.value);
 let unsubscribeConnection: (() => void) | undefined;
 let unsubscribeControl: (() => void) | undefined;
@@ -127,7 +138,10 @@ const queuedFrames: Uint8Array[] = [];
 const frameDecoder = new TextDecoder();
 let frameFlushFrame: number | null = null;
 const MAX_QUEUED_TERMINAL_FRAMES = 12;
+// The bytes queued besides the largest frame. One frame up to the host's
+// limit always fits: its largest snapshot (120,000 cells) is about 1.9 MB.
 const MAX_QUEUED_TERMINAL_FRAME_BYTES = 750_000;
+const MAX_TERMINAL_FRAME_BYTES = 2_000_000;
 let cadenceFrame: number | null = null;
 let lastCadenceTimestamp: number | null = null;
 let lastFrameActivityAt = 0;
@@ -200,6 +214,7 @@ interface TerminalLifecycleFrame {
   processId?: string;
   event?: string;
   mouse?: Partial<TerminalMouseMode> | null;
+  message?: string;
 }
 
 interface TerminalStatusResult {
@@ -353,6 +368,8 @@ function detach(): void {
   stopCadenceSampler();
   invalidateCanvasRect();
   processId = null;
+  streamError.value = '';
+  sizeNotice.value = '';
   hasActiveTerminal.value = false;
   awaitingSnapshot.value = false;
   lastSentFrameIntervalMs = null;
@@ -380,6 +397,8 @@ function applyTarget(next: string): void {
   if (processId) renderer.stashGrid(processId);
   unsubscribeCurrentProcess();
   processId = next;
+  streamError.value = '';
+  sizeNotice.value = '';
   controlling.value = !browserRuntime;
   pendingInput.length = 0;
   controlPending.value = browserRuntime && connection.value === 'connected';
@@ -401,14 +420,15 @@ function applyTarget(next: string): void {
   resizeSeq += 1;
   // Resize before subscribing. The sidecar then emits one snapshot at the
   // final size instead of one for the subscription and another for the resize.
+  const attachSeq = resizeSeq;
   if (canControl()) void window.patterm.terminalResize({
     process_id: next,
     cols: measured.cols,
     rows: measured.rows,
     cell_width: measured.cellWidth,
     cell_height: measured.cellHeight,
-    resize_seq: resizeSeq
-  });
+    resize_seq: attachSeq
+  }).then((reply) => { if (next === processId) takeGrantedSize(reply, measured, attachSeq); });
   // A browser learns whether it controls the terminal only once subscribed,
   // so it sends its size with the subscription instead.
   subscribeCurrentProcess(browserRuntime ? { size: measured, key } : null);
@@ -819,7 +839,22 @@ function normalizeTerminalMouseMode(value: Partial<TerminalMouseMode> | null | u
 
 function handleTerminalLifecycle(payload: unknown): void {
   const frame = payload as TerminalLifecycleFrame | null;
-  if (!frame || frame.processId !== processId || frame.event !== 'mouse_mode') return;
+  if (!frame || frame.processId !== processId) return;
+  if (frame.event === 'stream_failed') {
+    // The host stopped streaming this terminal; showing it again subscribes
+    // afresh. Frames still queued came before the failure, so a snapshot
+    // among them mustn't clear its notice.
+    terminalFramesSubscribed = false;
+    awaitingSnapshot.value = false;
+    queuedFrames.length = 0;
+    if (frameFlushFrame !== null) {
+      cancelAnimationFrame(frameFlushFrame);
+      frameFlushFrame = null;
+    }
+    streamError.value = frame.message ?? 'This terminal stopped updating here. Reopen it to try again.';
+    return;
+  }
+  if (frame.event !== 'mouse_mode') return;
   terminalMouseMode = normalizeTerminalMouseMode(frame.mouse);
   if (terminalDebugEnabled()) debugLog('terminal-pane', 'mouse.mode', { processId, terminalMouseMode });
 }
@@ -933,6 +968,21 @@ function sendTerminalResize(size: { cols: number; rows: number; cellWidth: numbe
   void dispatchTerminalResize(size, resizeKey);
 }
 
+// The host shrinks a size over its cell limit, keeping the shape, and
+// replies with the size it took. Frames come in that size, so the renderer
+// waits for it instead, and a snapshot sent before this reply is asked again.
+function takeGrantedSize(reply: unknown, requested: TerminalGridSize, seq: number): void {
+  const granted = reply as { cols?: unknown; rows?: unknown } | null | undefined;
+  if (typeof granted?.cols !== 'number' || typeof granted.rows !== 'number') return;
+  const { cols, rows } = granted;
+  sizeNotice.value = cols * rows < requested.cols * requested.rows
+    ? `This pane is larger than a terminal can be, so the terminal is ${cols}×${rows}.`
+    : '';
+  if ((cols === requested.cols && rows === requested.rows) || seq !== resizeSeq || !processId) return;
+  renderer?.setResizeTarget({ ...requested, cols, rows }, seq);
+  void window.patterm.terminalRefresh({ process_id: processId });
+}
+
 async function dispatchTerminalResize(size: { cols: number; rows: number; cellWidth: number; cellHeight: number }, resizeKey: string): Promise<void> {
   if (!canControl()) return;
   if (!processId) return;
@@ -946,7 +996,7 @@ async function dispatchTerminalResize(size: { cols: number; rows: number; cellWi
   if (terminalDebugEnabled()) debugLog('terminal-pane', 'resize.send', { processId, size, resizeKey, resizeSeq: sentSeq, canvas: canvasMetrics(), renderer: renderer?.debugState() });
 
   try {
-    await window.patterm.terminalResize({
+    const reply = await window.patterm.terminalResize({
       process_id: processId,
       cols: size.cols,
       rows: size.rows,
@@ -954,6 +1004,7 @@ async function dispatchTerminalResize(size: { cols: number; rows: number; cellWi
       cell_height: size.cellHeight,
       resize_seq: sentSeq
     });
+    takeGrantedSize(reply, size, sentSeq);
   } finally {
     resizeInFlight = false;
     const next = pendingResize;
@@ -970,7 +1021,7 @@ function enqueueTerminalFrame(payload: Uint8Array): void {
   }
 
   queuedFrames.push(payload);
-  if (queuedFrames.length > MAX_QUEUED_TERMINAL_FRAMES || queuedFrameBytes() > MAX_QUEUED_TERMINAL_FRAME_BYTES) {
+  if (queuedFrames.length > MAX_QUEUED_TERMINAL_FRAMES || overFrameBudget(frameBytes(queuedFrames), largestFrameBytes(queuedFrames))) {
     queuedFrames.length = 0;
     void window.patterm.terminalRefresh({ process_id: processId });
     return;
@@ -1040,8 +1091,8 @@ function flushTerminalFrames(): void {
     return;
   }
 
-  const { frames, byteLength } = coalesceTerminalFrames(queuedFrames.splice(0, queuedFrames.length), processId, frameDecoder);
-  if (frames.length > MAX_QUEUED_TERMINAL_FRAMES || byteLength > MAX_QUEUED_TERMINAL_FRAME_BYTES) {
+  const { frames, byteLength, largestByteLength } = coalesceTerminalFrames(queuedFrames.splice(0, queuedFrames.length), processId, frameDecoder);
+  if (frames.length > MAX_QUEUED_TERMINAL_FRAMES || overFrameBudget(byteLength, largestByteLength)) {
     if (terminalDebugEnabled()) {
       debugLog('terminal-pane', 'frame.backpressure-refresh', {
         frameCount: frames.length,
@@ -1054,8 +1105,11 @@ function flushTerminalFrames(): void {
     return;
   }
 
+  const snapshotsBefore = renderer.appliedSnapshotCount();
   const appliedProcessId = renderer.applyParsedDamageFrames(frames, processId ?? undefined);
   if (frames.some((frame) => frame?.frameKind === 'snapshot' && frame.processId === processId)) awaitingSnapshot.value = false;
+  // Only a snapshot the renderer drew shows the stream is back.
+  if (renderer.appliedSnapshotCount() > snapshotsBefore) streamError.value = '';
   if (terminalDebugEnabled()) {
     debugLog('terminal-pane', 'frame.batch-applied-result', {
       frameCount: frames.length,
@@ -1070,8 +1124,14 @@ function flushTerminalFrames(): void {
   }
 }
 
-function queuedFrameBytes(): number {
-  return frameBytes(queuedFrames);
+// Past this the pane has fallen behind, so it drops the queue and asks for
+// a snapshot instead. A lone snapshot never trips it, which would loop.
+function overFrameBudget(byteLength: number, largestByteLength: number): boolean {
+  return largestByteLength > MAX_TERMINAL_FRAME_BYTES || byteLength - largestByteLength > MAX_QUEUED_TERMINAL_FRAME_BYTES;
+}
+
+function largestFrameBytes(frames: Uint8Array[]): number {
+  return frames.reduce((largest, frame) => Math.max(largest, frame.byteLength), 0);
 }
 
 function frameBytes(frames: Uint8Array[]): number {
@@ -1129,6 +1189,7 @@ function subscribeCurrentProcess(sized: { size: TerminalGridSize; key: string } 
 // A PTY that has already closed never sends a snapshot, so stop waiting.
 function subscribeFrames(targetProcessId: string, sized: { size: TerminalGridSize; key: string } | null = null): void {
   const subscription = sized ? { processId: targetProcessId, key: sized.key } : null;
+  const sentSeq = resizeSeq;
   if (subscription) sizedSubscription = subscription;
   window.patterm.terminalSubscribe({
     process_id: targetProcessId,
@@ -1136,14 +1197,17 @@ function subscribeFrames(targetProcessId: string, sized: { size: TerminalGridSiz
     ...(sized ? { cols: sized.size.cols, rows: sized.size.rows, cell_width: sized.size.cellWidth, cell_height: sized.size.cellHeight, resize_seq: resizeSeq } : {})
   }).then((reply) => {
     if (targetProcessId !== processId) return;
-    const result = reply as { ok?: boolean; resized?: boolean } | null | undefined;
+    const result = reply as { ok?: boolean; resized?: boolean; cols?: number; rows?: number } | null | undefined;
     if (result?.ok === false) awaitingSnapshot.value = false;
     // The control event precedes this reply, so input still waiting is
     // settled here even if that event was missed.
     settleControl();
     if (!subscription || sizedSubscription !== subscription) return;
     sizedSubscription = null;
-    if (result?.resized) return;
+    if (result?.resized) {
+      if (sized) takeGrantedSize(result, sized.size, sentSeq);
+      return;
+    }
     // The size was not applied, so send it now if this browser controls the terminal.
     lastResizeKey = null;
     lastSentResizeKey = null;

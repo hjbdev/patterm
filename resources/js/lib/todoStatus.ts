@@ -20,7 +20,7 @@ export function todoStatusOption(status: string) {
 }
 
 // Blocked is derived from dependencies, so it changes the icon but is not a selectable status.
-export function todoStatusDisplay(todo: Pick<Todo, 'status' | 'blocked'>) {
+export function todoStatusDisplay(todo: { status: string; blocked: boolean }) {
   return todo.blocked && todo.status !== 'completed' ? TODO_BLOCKED : todoStatusOption(todo.status);
 }
 

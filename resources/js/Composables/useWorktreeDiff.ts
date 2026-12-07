@@ -12,6 +12,7 @@ import {
   type WorktreeDiffFileContents,
   type WorktreeDiffSummary
 } from '../lib/worktreeDiff';
+import { worktreesApi } from '../api/client';
 
 // Agents keep editing while the viewer is open. The service caches each
 // summary for a moment, so the sidebar and viewer polls share git work.
@@ -31,11 +32,16 @@ export function loadDiffFile(worktreeId: string, scope: DiffScope, baseCommit: s
     fileContents.set(key, cached);
     return cached;
   }
-  const request = window.patterm.call('diff_file', { worktree_id: worktreeId, path: file.path, scope }) as Promise<WorktreeDiffFileContents>;
+  // A paired host's worktree, `host:id`, is read there.
+  const request: Promise<WorktreeDiffFileContents> = worktreesApi.diffFile(worktreeId, scope, file.path);
   fileContents.set(key, request);
   request.catch(() => { if (fileContents.get(key) === request) fileContents.delete(key); });
   while (fileContents.size > FILE_CACHE_SIZE) fileContents.delete(fileContents.keys().next().value!);
   return request;
+}
+
+function loadSummary(worktreeId: string, scope: DiffScope): Promise<WorktreeDiffSummary> {
+  return worktreesApi.diff(worktreeId, scope);
 }
 
 const FILTERS_KEY = 'patterm.diff.filters';
@@ -120,7 +126,7 @@ export function useWorktreeDiffViewer(worktreeId: Readonly<Ref<string>>) {
     const requestedScope = scope.value;
     loading.value = summary.value === null || summary.value.scope !== requestedScope;
     try {
-      const result = await window.patterm.call('diff_current', { worktree_id: worktreeId.value, scope: requestedScope }) as WorktreeDiffSummary;
+      const result = await loadSummary(worktreeId.value, requestedScope);
       if (current !== generation) return;
       error.value = '';
       // Most polls find nothing new; keep the same summary so nothing re-renders.
@@ -241,7 +247,7 @@ export function useWorktreeDiffTotals(worktreeIds: Ref<string[]>) {
     const ids = [...worktreeIds.value];
     const results = await Promise.all(ids.map(async (id): Promise<[string, WorktreeDiffTotalsState]> => {
       try {
-        const result = await window.patterm.call('diff_current', { worktree_id: id, scope: 'branch' }) as WorktreeDiffSummary;
+        const result = await loadSummary(id, 'branch');
         return [id, { totals: result.totals, error: '' }];
       } catch (cause) {
         return [id, { totals: null, error: errorMessage(cause) }];

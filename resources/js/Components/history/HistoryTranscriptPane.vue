@@ -43,7 +43,7 @@
           ref="transcript"
           :messages="transcriptMessages"
           :process-id="`history:${conversationId}`"
-          :project-id="projectId ?? conversation.projectId"
+          :project-id="mediaProjectId ?? projectId ?? conversation.projectId"
           :has-older="windowOffset > 0"
           :loading-older="loadingOlder"
           :active-message-id="focusedMessageId"
@@ -66,14 +66,15 @@ import ConversationTranscript from '../ConversationTranscript.vue';
 import { Button } from '../ui/button';
 import { archiveTranscript, isReasoningMessage, toolCallKey, type ArchiveDisplayCache } from '../../lib/historyTranscript';
 import { CONVERSATION_HOST, hostOfProcessId } from '../../lib/agentMentions';
-import { topicCall, trimQueries } from '../../lib/serverQuery';
+import { topicCall, topicRead, trimQueries } from '../../lib/serverQuery';
+import { historyApi, typedApi } from '../../api/client';
 import { harnessLabel } from '../../lib/harnesses';
 import { threadDuration, threadTitle } from '../../lib/historyFamilies';
 import { historyFamiliesKey } from '../../Composables/useHistoryFamilies';
 
 // One imported conversation, read from its newest messages back, or around a
 // message a search found.
-const props = defineProps<{ projectId: string | null; projectPath: string | null; conversationId: string | null; messageId?: string | null }>();
+const props = defineProps<{ projectId: string | null; mediaProjectId?: string | null; projectPath: string | null; conversationId: string | null; messageId?: string | null }>();
 
 const PAGE = 100;
 // Opened transcripts stay cached for going back, within this budget.
@@ -127,8 +128,12 @@ watch([positioning, loadingOlder, () => transcriptMessages.value.length], ([plac
   if (!placing && !loading && count === 0 && !error.value && conversation.value) void loadOlder();
 });
 
+// A paired host's conversation comes from its tools; this host's from the API.
 async function read(id: string, offset: number, limit: number, anchor?: string | null) {
-  const response = await topicCall('history', 'history_get', { conversation_id: id, anchor_message_id: anchor ?? undefined, limit, offset }) as { conversation?: ConversationRecord | null; messages?: ConversationMessageRecord[]; offset?: number };
+  const args = { conversation_id: id, anchor_message_id: anchor ?? undefined, limit, offset };
+  const response: { conversation?: ConversationRecord | null; messages?: ConversationMessageRecord[]; offset?: number } = id.includes(':') && !typedApi()
+    ? await topicCall('history', 'history_get', args)
+    : await topicRead('history', ['history_get', args], () => historyApi.conversation(id, { ...(anchor ? { anchor_message_id: anchor } : {}), limit, offset }));
   trimQueries('history_get', TRANSCRIPT_CACHE);
   return response;
 }

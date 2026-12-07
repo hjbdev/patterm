@@ -141,6 +141,7 @@ export function startNotifications(router: Router): void {
   if (started || !window.patterm?.onNotificationsChanged) return;
   started = true;
   const api = window.patterm;
+  const shell = window.pattermShell;
   const baseTitle = document.title;
 
   const visible = () => document.visibilityState === 'visible';
@@ -187,6 +188,29 @@ export function startNotifications(router: Router): void {
     document.title = total ? `${baseTitle} (${total})` : baseTitle;
     const badge = navigator as Navigator & { setAppBadge?(count?: number): Promise<void>; clearAppBadge?(): Promise<void> };
     void (total ? badge.setAppBadge?.(total) : badge.clearAppBadge?.())?.catch(() => {});
+    shell?.setBadge(total);
+  }
+
+  // The shell has no Web Push, so it shows the desktop notification the
+  // server would push (NotificationDelivery): after the same delay, unless it
+  // was read meanwhile or this window has the focus. Unlike the server, it
+  // ignores focus in other clients.
+  const desktopTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  function showOnDesktop(notification: NotificationRecord): void {
+    if (!shell) return;
+    cancelDesktop(notification.id);
+    if (notification.delivery !== 'all' || notification.held) return;
+    desktopTimers.set(notification.id, setTimeout(() => {
+      desktopTimers.delete(notification.id);
+      if (focused()) return;
+      const { id, title, host, body, urgency, url } = notification;
+      shell.notify({ id, title: host ? `${title} on ${host}` : title, body, urgency, url });
+    }, notification.urgency === 'high' ? 0 : 5_000));
+  }
+
+  function cancelDesktop(id: string): void {
+    clearTimeout(desktopTimers.get(id));
+    desktopTimers.delete(id);
   }
 
   function markViewedRead(): void {
@@ -227,9 +251,13 @@ export function startNotifications(router: Router): void {
     const change = raw as NotificationChange;
     if (change.type === 'raised') {
       show(change.notification);
+      showOnDesktop(change.notification);
       if (inView(change.notification)) void api.notificationsRead({ ids: [change.notification.id] }).catch(() => {});
     } else if (change.type === 'read' || change.type === 'resolved') {
-      for (const id of change.ids) dismissQuietly(id);
+      for (const id of change.ids) {
+        dismissQuietly(id);
+        cancelDesktop(id);
+      }
     }
     void refresh();
   });

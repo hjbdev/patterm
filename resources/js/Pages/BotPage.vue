@@ -77,7 +77,7 @@
               @transcript="onTranscript"
             />
           </div>
-          <AssistantVoice v-if="live && mode === 'voice'" :key="`voice-${row.bot.id}`" :transcript="transcript" :stream-status="streamStatus" :bot-id="row.bot.id" :bot-name="row.bot.name" wide @end="mode = 'chat'" />
+          <AssistantVoice v-if="live && mode === 'voice'" :key="`voice-${row.bot.id}`" :transcript="transcript" :stream-status="streamStatus" :bot-id="row.bot.id" :bot-name="row.bot.name" :process-id="row.session?.processId ?? undefined" wide @end="mode = 'chat'" />
           <div v-if="!row.session?.processId" class="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
             <BotAvatar :avatar="row.bot.avatar" :size="72" motion />
             <p class="text-sm text-muted-foreground">{{ busy || !row.session ? `Starting ${row.bot.name}…` : `${row.bot.name} has stopped.` }}</p>
@@ -135,6 +135,7 @@ import { usePinnedPanels, workspaceTiled } from '../Composables/usePinnedPanels'
 import { setViewedProcess } from '../Composables/useNotifications';
 import { useWorkbench } from '../Composables/useWorkbench';
 import { restartBot, startBot } from '../lib/bots';
+import { harnessApi, typedApi } from '../api/client';
 import { botStates, setBotFocus, startBotEvents } from '../lib/botRelay';
 import type { TranscriptMessage } from '../lib/integratedConversation';
 import { useBrowserState } from '../lib/browser';
@@ -217,11 +218,12 @@ watch(() => [row.value?.session?.processId, row.value?.bot.host ?? null] as cons
   if (host) {
     remoteHarnesses.value = [];
     remotePresets.value = [];
+    const typed = typedApi();
     void Promise.all([
-      window.patterm.call('harness_list', {}, host)
-        .then((result) => Array.isArray(result) ? result : (result as { harnesses?: HarnessInstallationRecord[] } | null)?.harnesses ?? [])
+      (typed ? harnessApi.list(host) : window.patterm.call('harness_list', {}, host))
+        .then((result) => Array.isArray(result) ? result as HarnessInstallationRecord[] : (result as { harnesses?: HarnessInstallationRecord[] } | null)?.harnesses ?? [])
         .catch(() => [] as HarnessInstallationRecord[]),
-      window.patterm.call('harness_presets', {}, host)
+      (typed ? harnessApi.presets(host) : window.patterm.call('harness_presets', {}, host))
         .then((result) => (result as { presets?: HarnessPreset[] } | null)?.presets ?? [])
         .catch(() => [] as HarnessPreset[])
     ]).then(([nextHarnesses, nextPresets]) => {

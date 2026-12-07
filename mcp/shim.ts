@@ -194,7 +194,8 @@ async function registryRequestRaw(request: ShimRequest, meta?: Record<string, un
   const id = nextRequestId++;
   const payload = `${JSON.stringify({ id, version: 2, ...request, ...(bridge && 'tool' in request
     ? { opencodeBridge: bridge, opencodeSessionId: sessionId }
-    : bridge && 'server' in request ? { opencodeBridge: bridge }
+    // The bridge's catalogue lists what any local OpenCode agent may call.
+    : bridge && ('server' in request || ('op' in request && (request.op === 'catalog' || request.op === 'catalog-subscribe'))) ? { opencodeBridge: bridge }
       : { identity: process.env.PATTERM_MCP_IDENTITY ?? null }) })}\n`;
   let onAbort: (() => void) | null = null;
   return new Promise((resolve, reject) => {
@@ -262,7 +263,7 @@ function isImage(value: unknown): value is { data: string; mimeType: string } {
 // routing peripheral Patterm tools and external MCP servers through code mode.
 // Legacy PATTERM_MCP_GATEWAY=1 is still honoured for running hosts.
 const CODE_MODE = process.env.PATTERM_MCP_CODEMODE === '1' || process.env.PATTERM_MCP_GATEWAY === '1';
-// Keep in step with native/terminal-core/src/bin/patterm_mcp.rs.
+// Keep in step with patterm_protocol::mcp::CORE_TOOLS (crates/patterm-protocol/src/mcp.rs).
 const CORE_TOOLS = new Set([
   'help',
   'execute',

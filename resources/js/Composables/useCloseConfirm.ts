@@ -1,3 +1,4 @@
+import { processesApi } from '../api/client';
 import { reactive } from 'vue';
 import { toast } from 'vue-sonner';
 
@@ -19,7 +20,7 @@ export async function closeConfirmed(): Promise<void> {
   if (closeConfirm.busy) return;
   closeConfirm.busy = true;
   try {
-    await window.patterm.call('close_process', { process_id: closeConfirm.processId });
+    await processesApi.close(closeConfirm.processId);
     closeConfirm.open = false;
   } catch (caught) {
     toast.error(caught instanceof Error ? caught.message : `Could not close ${closeConfirm.kind}`);

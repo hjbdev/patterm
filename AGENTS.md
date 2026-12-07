@@ -46,7 +46,7 @@ Prefer small, direct implementation steps that preserve this flow.
 - Vue renderer.
 - TypeScript app backend.
 - SQLite through Electron/Node's built-in `node:sqlite`.
-- Rust terminal sidecar in `native/terminal-core`.
+- Rust terminal sidecar in `crates/patterm-terminal`.
 - `alacritty_terminal` as the first-choice terminal engine.
 - Custom WebGPU terminal renderer with WebGL fallback.
 - `@pierre/diffs` for local diff review.
@@ -118,7 +118,7 @@ Harnesses without native code mode (Antigravity, Codex, and Claude) declare
 Patterm's core orchestration tools directly plus `help` and `execute`, running
 peripheral Patterm tools and code-mode external MCP servers inside a confined
 Psychoscript sandbox with per-tool permissions. OpenCode keeps its native code
-mode. Both shims, `mcp/shim.ts` and the native `patterm_mcp.rs`, implement the
+mode. Both shims, `mcp/shim.ts` and the native `patterm-mcp-shim`, implement the
 core tool filter and must stay in step.
 
 Every tool name is snake_case, so it reads the same in every harness. Never
@@ -219,8 +219,8 @@ node --test tests/serviceInstallerSmoke.mjs
 Use Rust checks directly when working only on the sidecar:
 
 ```sh
-cargo check --manifest-path native/terminal-core/Cargo.toml
-cargo fmt --manifest-path native/terminal-core/Cargo.toml
+cargo check -p patterm-terminal
+cargo fmt -p patterm-terminal
 ```
 
 ## Licences

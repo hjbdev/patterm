@@ -1,0 +1,1143 @@
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use patterm_protocol::conversation::{DeliveryStatus, Snapshot};
+use patterm_protocol::harness_host::{Harness, SessionInfo};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::net::UnixListener;
+use tokio::sync::oneshot;
+
+use super::*;
+use crate::access::ServerAccess;
+use crate::app::{App, AppOverrides, AppState};
+use crate::bots::inbox;
+use crate::config::ServerConfig;
+use crate::database::Database;
+use crate::error::AppResult;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptReply {
+    Accepted,
+    Busy,
+    Uncertain,
+    Refused,
+    Malformed,
+}
+
+#[derive(Default)]
+struct Script {
+    log: Mutex<Vec<String>>,
+    replies: Mutex<VecDeque<PromptReply>>,
+    memory_seen: Mutex<Option<oneshot::Sender<()>>>,
+    memory_release: Mutex<Option<oneshot::Receiver<()>>>,
+    prompt_seen: Mutex<Option<oneshot::Sender<()>>>,
+    prompt_release: Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+fn snapshot() -> Snapshot {
+    Snapshot {
+        revision: 0,
+        status: DeliveryStatus::Idle,
+        status_detail: None,
+        messages: Vec::new(),
+        history_cursor: None,
+        permissions: Vec::new(),
+        questions: Vec::new(),
+        forms: Vec::new(),
+        usage: None,
+        tasks: Vec::new(),
+        queue: Vec::new(),
+        goal: None,
+        controls: Default::default(),
+        last_turn_boundary_at: None,
+        mcp_failures: Vec::new(),
+        history_unavailable: None,
+    }
+}
+
+fn notification(
+    project_id: Option<&str>,
+    title: &str,
+) -> patterm_protocol::notifications::NotificationRecord {
+    patterm_protocol::notifications::NotificationRecord {
+        id: format!("notification_{title}"),
+        host: None,
+        project_id: project_id.map(str::to_owned),
+        process_id: None,
+        session_id: None,
+        source: patterm_protocol::notifications::NotificationSource::Runtime,
+        kind: patterm_protocol::notifications::NotificationKind::Message,
+        urgency: patterm_protocol::notifications::NotificationUrgency::Normal,
+        delivery: patterm_protocol::notifications::NotificationDelivery::InApp,
+        held: false,
+        audience: patterm_protocol::notifications::NotificationAudience::User,
+        routed_to_process_id: None,
+        title: title.to_owned(),
+        body: format!("{title} body"),
+        occurrences: 1,
+        created_at: String::new(),
+        updated_at: String::new(),
+        read_at: None,
+        resolved_at: None,
+        url: String::new(),
+        project_name: project_id.map(str::to_owned),
+        process_name: None,
+    }
+}
+
+async fn write_response(
+    write: &mut (impl AsyncWrite + Unpin),
+    id: Option<u64>,
+    result: Result<Value, String>,
+) {
+    let payload = serde_json::to_vec(&match result {
+        Ok(result) => json!({ "id": id, "result": result }),
+        Err(error) => json!({ "id": id, "error": error }),
+    })
+    .expect("response");
+    let length = u32::try_from(payload.len() + 1).expect("frame length");
+    let mut frame = Vec::with_capacity(payload.len() + 5);
+    frame.extend_from_slice(&length.to_le_bytes());
+    frame.push(0x01);
+    frame.extend_from_slice(&payload);
+    write.write_all(&frame).await.expect("frame");
+}
+
+async fn fake_host(path: &Path, script: Arc<Script>) {
+    let listener = UnixListener::bind(path).expect("fake host socket");
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("fake host controller");
+        let (read, mut write) = stream.into_split();
+        let mut reader = BufReader::new(read);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await.expect("request") == 0 {
+                break;
+            }
+            let request: Value = serde_json::from_str(&line).expect("request JSON");
+            let id = request["id"].as_u64();
+            let method = request["method"].as_str().unwrap_or_default();
+            let result = match method {
+                "harness.start" => {
+                    script.log.lock().expect("log").push("start".to_owned());
+                    Ok(serde_json::to_value(SessionInfo {
+                        session_id: "session_assistant".to_owned(),
+                        harness: Harness::Codex,
+                        native_id: "thread".to_owned(),
+                        epoch: "epoch".to_owned(),
+                        status: DeliveryStatus::Idle,
+                        ended: false,
+                        failure: None,
+                        saved: None,
+                        codex_instructions: None,
+                    })
+                    .expect("session info"))
+                }
+                "harness.subscribe" => {
+                    script.log.lock().expect("log").push("subscribe".to_owned());
+                    Ok(json!({
+                        "epoch": "epoch",
+                        "snapshot": serde_json::to_value(snapshot()).expect("snapshot"),
+                    }))
+                }
+                "harness.command" => {
+                    let command = &request["params"]["command"];
+                    let op = command["op"].as_str().unwrap_or_default();
+                    script.log.lock().expect("log").push(op.to_owned());
+                    match op {
+                        "memory" => {
+                            if let Some(seen) = script.memory_seen.lock().expect("memory").take() {
+                                let _ = seen.send(());
+                            }
+                            let release = script.memory_release.lock().expect("memory").take();
+                            if let Some(release) = release {
+                                let _ = release.await;
+                            }
+                            Ok(json!({}))
+                        }
+                        "prompt" | "focus_prompt" => {
+                            let text = command["text"].as_str().unwrap_or_default();
+                            let native_id = command["client_message_id"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned();
+                            {
+                                let mut log = script.log.lock().expect("log");
+                                log.push(text.to_owned());
+                                log.push(format!("native:{native_id}"));
+                            }
+                            if let Some(seen) = script.prompt_seen.lock().expect("prompt").take() {
+                                let _ = seen.send(());
+                            }
+                            let release = script.prompt_release.lock().expect("prompt").take();
+                            if let Some(release) = release {
+                                let _ = release.await;
+                            }
+                            match script.replies.lock().expect("replies").pop_front() {
+                                Some(PromptReply::Accepted) => {
+                                    Ok(json!({ "delivery": "accepted" }))
+                                }
+                                Some(PromptReply::Busy) => Ok(json!({
+                                    "delivery": "busy",
+                                    "turn_kind": "compaction",
+                                    "error": "busy",
+                                })),
+                                Some(PromptReply::Uncertain) => Ok(json!({
+                                    "delivery": "uncertain",
+                                    "error": "maybe",
+                                })),
+                                Some(PromptReply::Refused) => Err("refused".to_owned()),
+                                Some(PromptReply::Malformed) | None => Ok(json!({
+                                    "delivery": "nonsense",
+                                })),
+                            }
+                        }
+                        _ => Ok(json!({})),
+                    }
+                }
+                _ => Ok(json!({})),
+            };
+            write_response(&mut write, id, result).await;
+        }
+    });
+}
+
+async fn attach_host(
+    app: &App,
+    path: &Path,
+    generation: &str,
+    session_id: &str,
+    script: Arc<Script>,
+) {
+    fake_host(path, script).await;
+    let (connection, _frames) = crate::hosts::HostConnection::connect(path)
+        .await
+        .expect("connect fake host");
+    app.harnesses
+        .attach_test_host(generation, session_id, connection)
+        .await;
+}
+
+async fn test_app() -> (App, tempfile::TempDir, Arc<Script>) {
+    let data = tempfile::tempdir().expect("data directory");
+    let config = ServerConfig {
+        data_dir: data.path().to_path_buf(),
+        port: 45999,
+        public_origin: "http://127.0.0.1:45999".to_owned(),
+        owner_login: None,
+        renderer_dir: data.path().join("renderer"),
+        app_root: data.path().join("app"),
+        browser_idle_retire: None,
+        service_data_dir: false,
+        listen: vec![[127, 0, 0, 1].into()],
+        host_binary: data.path().join("patterm-host"),
+        mcp_binary: data.path().join("patterm-mcp"),
+        origin_from_env: false,
+        supervised: false,
+        history_home: crate::history::HistoryHome::Isolated(data.path().join("history-home")),
+    };
+    let access = ServerAccess::load(data.path()).expect("access");
+    let app = AppState::build(config, access, AppOverrides::default())
+        .await
+        .expect("app");
+    app.db.migrate().await.expect("migrate");
+    crate::projects::ensure_personal_project(&app.db, data.path())
+        .await
+        .expect("personal project");
+    let script = Arc::new(Script::default());
+    attach_host(
+        &app,
+        &data.path().join("fake-host.sock"),
+        "fake",
+        "session_assistant",
+        Arc::clone(&script),
+    )
+    .await;
+    (app, data, script)
+}
+
+async fn seed_wake(app: &App) -> AppResult<()> {
+    sqlx::query(
+        "insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_assistant', 'Assistant', '/tmp/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant'),
+           ('project_a', 'A', '/tmp/a', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'workspace')",
+    )
+    .execute(app.db.write())
+    .await?;
+    sqlx::query(
+        "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+           ('process_assistant', 'project_assistant', 'agent', 'Assistant', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+    )
+    .execute(app.db.write())
+    .await?;
+    sqlx::query(
+        "insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, cwd, mcp_identity, resume_id, runtime_state) values
+           ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z', '/tmp/assistant', 'identity-assistant', 'thread', '{\"hostKind\":\"harness\",\"hibernatedAt\":\"2026-12-01T00:00:00.000Z\"}')",
+    )
+    .execute(app.db.write())
+    .await?;
+    sqlx::query(
+        "insert into harness_installations (id, harness, executable_path, version, status, discovered_at, last_checked_at) values
+           ('codex', 'codex', '/bin/true', '1', 'available', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+    )
+    .execute(app.db.write())
+    .await?;
+    app.agents
+        .restore_hibernated("session_assistant", "process_assistant", "codex");
+    Ok(())
+}
+
+async fn hold_claim(db: &Database, scope: &str, body: &str) -> AppResult<String> {
+    use crate::bots::inbox::{self, Input, Kind};
+    inbox::set_focus(db, "assistant", true).await?;
+    assert!(
+        inbox::hold_for(
+            db,
+            "assistant",
+            Input {
+                kind: Kind::AgentMessage,
+                source_process_id: Some("process_sender".to_owned()),
+                source_scope: scope.to_owned(),
+                source_scopes: Vec::new(),
+                title: "Message".to_owned(),
+                body: body.to_owned(),
+                dedupe_key: None,
+            },
+        )
+        .await?
+    );
+    inbox::set_focus(db, "assistant", false).await?;
+    Ok(inbox::claim(db, "assistant")
+        .await?
+        .expect("claim")
+        .digest_id)
+}
+
+#[tokio::test]
+async fn discord_token_rotation_clears_reply_targets_and_rejects_old_writes() {
+    let (app, data, _) = test_app().await;
+    let vault = crate::secrets::vault::Vault::new(data.path().join("secrets.key"));
+    let key = "bot.discord.v1:assistant";
+    let old = "a".repeat(50);
+    let new = "b".repeat(50);
+    async {
+        crate::settings::write_raw(
+            &app,
+            key,
+            r#"{"recent":[{"id":"1","channel_id":"c","author_id":"u"}]}"#,
+            &[],
+        )
+        .await?;
+        crate::bots::discord::tokens::rotate(&app.db, &vault, "assistant", Some(&old), key).await?;
+        crate::bots::discord::tokens::rotate(&app.db, &vault, "assistant", Some(&new), key).await?;
+        assert!(
+            crate::settings::read_raw(&app.db, key).await?.is_none(),
+            "rotation clears the old target"
+        );
+        let mut tx = app.db.begin().await?;
+        let current_old =
+            crate::bots::discord::tokens::current_in(&mut tx, &vault, "assistant", &old).await?;
+        assert!(
+            !current_old,
+            "an old connection cannot write after rotation"
+        );
+        let current_new =
+            crate::bots::discord::tokens::current_in(&mut tx, &vault, "assistant", &new).await?;
+        tx.commit().await?;
+        assert!(current_new, "the replacement token owns the target");
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("rotation");
+}
+
+#[tokio::test]
+async fn routine_report_holds_for_focus_before_any_native_delivery() {
+    let (app, _data, script) = test_app().await;
+    async {
+        inbox::set_focus(&app.db, "assistant", true).await?;
+        let report = crate::routines::launch::Report {
+            run_id: "run_1".to_owned(),
+            routine_name: "Nightly".to_owned(),
+            project_id: None,
+            report: "done".to_owned(),
+        };
+        let outcome = app
+            .bots_relay
+            .deliver_routine_report(
+                &app,
+                "assistant",
+                &report,
+                "process_sender",
+                "[Routine report]",
+            )
+            .await?;
+        assert_eq!(outcome, crate::routines::launch::Handoff::Queued);
+        let listed = inbox::list(&app.db, "assistant", None, 100, 0).await?;
+        assert_eq!(listed.total, 1);
+        assert_eq!(
+            listed.items[0].dedupe_key.as_deref(),
+            Some("routine-report:run_1")
+        );
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("routine hold");
+    assert!(
+        script.log.lock().expect("log").is_empty(),
+        "a held report reaches no native host"
+    );
+}
+
+#[tokio::test]
+async fn notification_with_focus_on_is_held_not_prompted() {
+    let (app, _data, script) = test_app().await;
+    async {
+        seed_wake(&app).await?;
+        inbox::set_focus(&app.db, "assistant", true).await?;
+        let notification = patterm_protocol::notifications::NotificationRecord {
+            id: "notification_1".to_owned(),
+            host: None,
+            project_id: None,
+            process_id: None,
+            session_id: None,
+            source: patterm_protocol::notifications::NotificationSource::Runtime,
+            kind: patterm_protocol::notifications::NotificationKind::Message,
+            urgency: patterm_protocol::notifications::NotificationUrgency::Normal,
+            delivery: patterm_protocol::notifications::NotificationDelivery::InApp,
+            held: false,
+            audience: patterm_protocol::notifications::NotificationAudience::User,
+            routed_to_process_id: None,
+            title: "Hello".to_owned(),
+            body: "A message".to_owned(),
+            occurrences: 1,
+            created_at: String::new(),
+            updated_at: String::new(),
+            read_at: None,
+            resolved_at: None,
+            url: String::new(),
+            project_name: None,
+            process_name: None,
+        };
+        app.bots_relay
+            .handle_notification(&app, notification)
+            .await?;
+        let listed = inbox::list(&app.db, "assistant", None, 100, 0).await?;
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.items[0].kind, inbox::Kind::Notification);
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("notification hold");
+    assert!(
+        script.log.lock().expect("log").is_empty(),
+        "a held notification reaches no native host"
+    );
+}
+
+#[tokio::test]
+async fn timer_callback_to_focused_bot_holds_before_native_delivery() {
+    let (app, _data, script) = test_app().await;
+    async {
+        seed_wake(&app).await?;
+        inbox::set_focus(&app.db, "assistant", true).await?;
+        app.timers.activate();
+        app.timers
+            .set_delay(
+                &app,
+                0.0,
+                Some("process_assistant".to_owned()),
+                "timer body".to_owned(),
+                None,
+            )
+            .await?;
+        app.timers.fire_due_now(&app).await?;
+        let listed = inbox::list(&app.db, "assistant", None, 100, 0).await?;
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.items[0].kind, inbox::Kind::Timer);
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("timer hold");
+    assert!(
+        script.log.lock().expect("log").is_empty(),
+        "a held timer callback reaches no native host"
+    );
+}
+
+#[tokio::test]
+async fn child_notice_to_focused_bot_holds_before_native_delivery() {
+    let (app, _data, script) = test_app().await;
+    async {
+        seed_wake(&app).await?;
+        sqlx::query(
+            "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+               ('process_child', 'project_a', 'agent', 'Child', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+        )
+        .execute(app.db.write())
+        .await?;
+        inbox::set_focus(&app.db, "assistant", true).await?;
+        let typed = app
+            .agent_messages
+            .deliver(
+                &app,
+                "process_assistant",
+                "[report from process_child: completed]\nfound it",
+                "process_child",
+            )
+            .await
+            .map_err(crate::agent_messages::DeliveryError::into_http)?;
+        assert!(matches!(
+            typed,
+            crate::agent_messages::Typed::Queued(_)
+        ));
+        let listed = inbox::list(&app.db, "assistant", None, 100, 0).await?;
+        assert_eq!(listed.total, 1);
+        assert_eq!(listed.items[0].kind, inbox::Kind::AgentNotice);
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("notice hold");
+    assert!(
+        script.log.lock().expect("log").is_empty(),
+        "a held child notice reaches no native host"
+    );
+}
+
+#[tokio::test]
+async fn timer_holds_every_watched_project_and_withholds_after_revoke() {
+    let (app, _data, script) = test_app().await;
+    async {
+        seed_wake(&app).await?;
+        sqlx::query(
+            "insert into projects (id, name, path, kind, created_at, updated_at) values
+               ('project_b', 'B', '/tmp/b', 'workspace', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+             insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+               ('process_a', 'project_a', 'agent', 'A', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:01.000Z'),
+               ('process_b', 'project_b', 'agent', 'B', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:01.000Z');",
+        )
+        .execute(app.db.write())
+        .await?;
+        inbox::set_focus(&app.db, "assistant", true).await?;
+        app.timers.activate();
+        app.timers
+            .set_idle(
+                &app,
+                patterm_protocol::timers::TimerKind::IdleAny,
+                vec!["process_a".to_owned(), "process_b".to_owned()],
+                crate::timers::WaitOptions {
+                    owner_process_id: Some("process_assistant".to_owned()),
+                    body: "watch both".to_owned(),
+                    max_wait_seconds: None,
+                    label: None,
+                },
+            )
+            .await?;
+        app.timers.fire_due_now(&app).await?;
+        // Controls: a legacy unscoped notice TS really stored, and a
+        // legacy row whose single tagged scope must still work.
+        sqlx::query(
+            "insert into assistant_inbox
+               (id, bot_id, kind, source_process_id, source_scope, source_scopes, title, body,
+                created_at, updated_at)
+             values
+               ('legacy_null', 'assistant', 'agent_notice', null, null, null,
+                'Legacy null', 'legacy null body',
+                '2026-12-01T00:00:02.000Z', '2026-12-01T00:00:02.000Z'),
+               ('legacy_tagged', 'assistant', 'agent_notice', null, 'project:project_a', null,
+                'Legacy tagged', 'legacy tagged body',
+                '2026-12-01T00:00:03.000Z', '2026-12-01T00:00:03.000Z')",
+        )
+        .execute(app.db.write())
+        .await?;
+        let held = inbox::list(&app.db, "assistant", None, 100, 0).await?;
+        assert_eq!(held.total, 2);
+        assert!(
+            held.items
+                .iter()
+                .all(|item| item.body != "legacy null body"),
+            "an unscoped legacy row is not admitted"
+        );
+        let tagged = held
+            .items
+            .iter()
+            .find(|item| item.body == "legacy tagged body")
+            .expect("tagged legacy scope is preserved");
+        assert_eq!(tagged.source_scopes, ["project:project_a"]);
+        assert!(
+            held.items
+                .iter()
+                .any(|item| item.kind == inbox::Kind::Timer)
+        );
+
+        // B leaves the bot's accessible projects: the held digest must
+        // not show either excerpt, because it carries both sources.
+        sqlx::query("delete from processes where id = 'process_b'")
+            .execute(app.db.write())
+            .await?;
+        sqlx::query("delete from projects where id = 'project_b'")
+            .execute(app.db.write())
+            .await?;
+        let held = inbox::list(&app.db, "assistant", None, 100, 0).await?;
+        assert_eq!(held.total, 1);
+        assert_eq!(held.items[0].body, "legacy tagged body");
+        let claim = inbox::claim(&app.db, "assistant").await?.expect("claim");
+        let digest = inbox::list(&app.db, "assistant", Some(&claim.digest_id), 100, 0).await?;
+        assert_eq!(digest.total, 1);
+        assert_eq!(digest.items[0].body, "legacy tagged body");
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("timer scopes");
+    assert!(
+        script.log.lock().expect("log").is_empty(),
+        "a held timer reaches no native host"
+    );
+}
+
+#[tokio::test]
+async fn notification_batch_holds_scoped_prompt_until_purview_recheck() {
+    let (app, _data, script) = test_app().await;
+    script
+        .replies
+        .lock()
+        .expect("replies")
+        .push_back(PromptReply::Busy);
+    async {
+        seed_wake(&app).await?;
+        sqlx::query(
+            "insert into projects (id, name, path, kind, created_at, updated_at) values
+               ('project_b', 'B', '/tmp/b', 'workspace', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+        )
+        .execute(app.db.write())
+        .await?;
+        app.bots_relay
+            .handle_notification(&app, notification(Some("project_a"), "A notice"))
+            .await?;
+        app.bots_relay
+            .handle_notification(&app, notification(Some("project_b"), "B notice"))
+            .await?;
+        app.bots_relay.flush_pending_digest(&app, "assistant").await;
+        assert_eq!(count_op(&script, "prompt"), 1);
+        let payload: String = sqlx::query_scalar(
+            "select payload from integrated_held_prompts where process_id = 'process_assistant'",
+        )
+        .fetch_optional(app.db.write())
+        .await?
+        .expect("held notification digest");
+        let held: Resolved = serde_json::from_str(&payload).map_err(AppError::internal)?;
+        assert_eq!(
+            held.scope_set(),
+            ["project:project_a", "project:project_b"]
+        );
+
+        sqlx::query("delete from projects where id = 'project_b'")
+            .execute(app.db.write())
+            .await?;
+        app.agents
+            .deliver_held(&app, "process_assistant", false)
+            .await?;
+        let remaining: i64 = sqlx::query_scalar(
+            "select count(*) from integrated_held_prompts where process_id = 'process_assistant'",
+        )
+        .fetch_optional(app.db.write())
+        .await?
+        .unwrap_or(0);
+        assert_eq!(remaining, 0);
+        assert_eq!(
+            count_op(&script, "prompt"),
+            1,
+            "a revoked held notification must not reach the native host"
+        );
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("notification replay guard");
+}
+
+#[tokio::test]
+async fn direct_assistant_message_holds_without_timers_or_prompt() {
+    let (app, _data, script) = test_app().await;
+    async {
+        seed_wake(&app).await?;
+        sqlx::query(
+            "insert into projects (id, name, path, kind, created_at, updated_at) values
+               ('project_sender', 'Sender', '/tmp/sender', 'workspace', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+        )
+        .execute(app.db.write())
+        .await?;
+        sqlx::query(
+            "insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+               ('process_sender', 'project_sender', 'agent', 'Sender', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+        )
+        .execute(app.db.write())
+        .await?;
+        sqlx::query(
+            "insert into sessions (id, project_id, process_id, harness, session_role, started_at, cwd, mcp_identity, runtime_state) values
+               ('session_sender', 'project_sender', 'process_sender', 'codex', 'agent', '2026-12-01T00:00:00.000Z', '/tmp/sender', 'identity-sender', '{}')",
+        )
+        .execute(app.db.write())
+        .await?;
+        inbox::set_focus(&app.db, "assistant", true).await?;
+        let caller = crate::mcp::Caller {
+            session_id: "session_sender".to_owned(),
+            project_id: "project_sender".to_owned(),
+            process_id: Some("process_sender".to_owned()),
+            session_role: "agent".to_owned(),
+            bot_id: None,
+            harness: Some("codex".to_owned()),
+            cwd: Some("/tmp/sender".to_owned()),
+            worktree_id: None,
+            title: Some("Sender".to_owned()),
+            parent_process_id: None,
+            project_path: Some("/tmp/sender".to_owned()),
+        };
+        let delivered = app
+            .bots_relay
+            .deliver_agent_message(&app, &caller, "assistant", "hello")
+            .await?;
+        assert!(matches!(
+            delivered.outcome,
+            crate::bots::relay::Outcome::Queued(_)
+        ));
+        assert_eq!(inbox::list(&app.db, "assistant", None, 0, 0).await?.total, 1);
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("direct hold");
+    assert!(
+        script.log.lock().expect("log").is_empty(),
+        "a held direct message reaches no native host"
+    );
+}
+
+#[tokio::test]
+async fn focus_off_flushes_held_digest_once() {
+    let (app, _data, script) = test_app().await;
+    script
+        .replies
+        .lock()
+        .expect("replies")
+        .push_back(PromptReply::Accepted);
+    async {
+        seed_wake(&app).await?;
+        inbox::set_focus(&app.db, "assistant", true).await?;
+        assert!(
+            inbox::hold_for(
+                &app.db,
+                "assistant",
+                inbox::Input {
+                    kind: inbox::Kind::Notification,
+                    source_process_id: None,
+                    source_scope: "workspace".to_owned(),
+                    source_scopes: Vec::new(),
+                    title: "Held".to_owned(),
+                    body: "held body".to_owned(),
+                    dedupe_key: None,
+                },
+            )
+            .await?
+        );
+        inbox::set_focus(&app.db, "assistant", false).await?;
+        app.bots_relay.flush_bot(&app, "assistant").await;
+        assert_eq!(
+            inbox::list(&app.db, "assistant", None, 0, 0).await?.total,
+            0
+        );
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("focus flush");
+    assert_eq!(count_op(&script, "prompt"), 1);
+}
+
+fn count_op(script: &Script, op: &str) -> usize {
+    script
+        .log
+        .lock()
+        .expect("log")
+        .iter()
+        .filter(|entry| entry.as_str() == op)
+        .count()
+}
+
+#[tokio::test]
+async fn focus_dispatch_settles_native_outcomes_without_replay() {
+    let (app, _data, script) = test_app().await;
+    script
+        .replies
+        .lock()
+        .expect("replies")
+        .push_back(PromptReply::Accepted);
+    async {
+        seed_wake(&app).await?;
+        let process = "process_assistant";
+
+        // A generic held prompt wins over the digest, with no wake,
+        // Memory or Prompt.
+        sqlx::query(
+            "insert into integrated_held_prompts
+               (process_id, message_id, payload, payload_hash, turn_kind, state, created_at)
+             values ('process_assistant', 'held', '{}', 'hash', 'turn', 'held', '2026-12-01T00:00:00.000Z')",
+        )
+        .execute(app.db.write())
+        .await?;
+        let digest = hold_claim(&app.db, "workspace", "backlog body").await?;
+        assert_eq!(
+            app.agents
+                .focus_dispatch(&app, "assistant", process, &digest)
+                .await?,
+            FocusOutcome::Backlog
+        );
+        assert_eq!(count_op(&script, "prompt"), 0);
+        sqlx::query("delete from integrated_held_prompts where process_id = 'process_assistant'")
+            .execute(app.db.write())
+            .await?;
+        crate::bots::inbox::release(&app.db, "assistant", &digest).await?;
+
+        let digest = hold_claim(&app.db, "workspace", "accepted body").await?;
+        assert_eq!(
+            app.agents
+                .focus_dispatch(&app, "assistant", process, &digest)
+                .await?,
+            FocusOutcome::Accepted
+        );
+        let log = script.log.lock().expect("log").clone();
+        let position = |entry: &str| log.iter().position(|line| line == entry);
+        let start = position("start").expect("start");
+        let subscribe = position("subscribe").expect("subscribe");
+        let memory = position("memory").expect("memory");
+        let prompt = log.iter().position(|line| line.contains("not the user")).expect("prompt");
+        assert!(start < subscribe && subscribe < memory && memory < prompt, "{log:?}");
+        let native = log
+            .iter()
+            .find_map(|line| line.strip_prefix("native:"))
+            .expect("native id");
+        assert!(uuid::Uuid::parse_str(native).is_ok(), "{native}");
+        assert!(log.iter().any(|line| line.contains("held body") || line.contains("accepted body")), "{log:?}");
+
+        let digest = hold_claim(&app.db, "workspace", "busy body").await?;
+        script
+            .replies
+            .lock()
+            .expect("replies")
+            .push_back(PromptReply::Busy);
+        assert!(matches!(
+            app.agents
+                .focus_dispatch(&app, "assistant", process, &digest)
+                .await?,
+            FocusOutcome::Busy(_)
+        ));
+        // Busy is definitively not sent: the digest is released and a
+        // later attempt sends it.
+        let retry = crate::bots::inbox::claim(&app.db, "assistant")
+            .await?
+            .expect("busy retry claim");
+        script
+            .replies
+            .lock()
+            .expect("replies")
+            .push_back(PromptReply::Accepted);
+        assert_eq!(
+            app.agents
+                .focus_dispatch(&app, "assistant", process, &retry.digest_id)
+                .await?,
+            FocusOutcome::Accepted
+        );
+
+        let digest = hold_claim(&app.db, "workspace", "refused body").await?;
+        script
+            .replies
+            .lock()
+            .expect("replies")
+            .push_back(PromptReply::Refused);
+        assert!(matches!(
+            app.agents
+                .focus_dispatch(&app, "assistant", process, &digest)
+                .await?,
+            FocusOutcome::Rejected(_)
+        ));
+        let retry = crate::bots::inbox::claim(&app.db, "assistant")
+            .await?
+            .expect("refusal retry claim");
+        script
+            .replies
+            .lock()
+            .expect("replies")
+            .push_back(PromptReply::Accepted);
+        assert_eq!(
+            app.agents
+                .focus_dispatch(&app, "assistant", process, &retry.digest_id)
+                .await?,
+            FocusOutcome::Accepted
+        );
+
+        let digest = hold_claim(&app.db, "workspace", "uncertain body").await?;
+        script
+            .replies
+            .lock()
+            .expect("replies")
+            .push_back(PromptReply::Uncertain);
+        assert!(matches!(
+            app.agents
+                .focus_dispatch(&app, "assistant", process, &digest)
+                .await?,
+            FocusOutcome::Uncertain(_)
+        ));
+        assert!(
+            crate::bots::inbox::claim(&app.db, "assistant")
+                .await?
+                .is_none(),
+            "an uncertain digest is terminal"
+        );
+        crate::bots::inbox::recover(&app.db).await?;
+        let prompts = count_op(&script, "prompt");
+        assert_eq!(
+            app.agents
+                .focus_dispatch(&app, "assistant", process, &digest)
+                .await?,
+            FocusOutcome::NotAdmitted
+        );
+        assert_eq!(count_op(&script, "prompt"), prompts, "no replay");
+
+        let digest = hold_claim(&app.db, "workspace", "malformed body").await?;
+        script
+            .replies
+            .lock()
+            .expect("replies")
+            .push_back(PromptReply::Malformed);
+        assert!(matches!(
+            app.agents
+                .focus_dispatch(&app, "assistant", process, &digest)
+                .await?,
+            FocusOutcome::Uncertain(_)
+        ));
+
+        // A stale process with any digest never wakes or reaches Memory
+        // or Prompt.
+        let before = count_op(&script, "prompt");
+        assert_eq!(
+            app.agents
+                .focus_dispatch(
+                    &app,
+                    "assistant",
+                    "process_other",
+                    &format!("digest_{}", uuid::Uuid::new_v4())
+                )
+                .await?,
+            FocusOutcome::NotAdmitted
+        );
+        assert_eq!(count_op(&script, "prompt"), before);
+
+        // A persisted running row with no tracked route is refused
+        // before wake and memory, even though a host registration may
+        // still exist.
+        let digest = hold_claim(&app.db, "workspace", "untracked body").await?;
+        app.agents.forget("session_assistant");
+        let prompts = count_op(&script, "prompt");
+        assert_eq!(
+            app.agents
+                .focus_dispatch(&app, "assistant", process, &digest)
+                .await?,
+            FocusOutcome::NotAdmitted
+        );
+        assert_eq!(count_op(&script, "prompt"), prompts);
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("focus outcomes");
+}
+
+#[tokio::test]
+async fn focus_dispatch_revokes_project_during_memory_barrier() {
+    let (app, _data, script) = test_app().await;
+    async {
+        seed_wake(&app).await?;
+        let digest = hold_claim(&app.db, "project:project_a", "revoked body").await?;
+        let (memory_seen, memory_seen_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        *script.memory_seen.lock().expect("memory") = Some(memory_seen);
+        *script.memory_release.lock().expect("memory") = Some(release_rx);
+
+        let dispatch = app
+            .agents
+            .focus_dispatch(&app, "assistant", "process_assistant", &digest);
+        let revoke = async {
+            tokio::time::timeout(Duration::from_secs(2), memory_seen_rx)
+                .await
+                .expect("memory barrier")
+                .expect("memory sender");
+            sqlx::query("delete from projects where id = 'project_a'")
+                .execute(app.db.write())
+                .await?;
+            release.send(()).expect("release memory");
+            Ok::<_, AppError>(())
+        };
+        let (outcome, revoked) = tokio::join!(dispatch, revoke);
+        revoked?;
+        assert_eq!(outcome?, FocusOutcome::NotAdmitted);
+        assert_eq!(
+            count_op(&script, "prompt"),
+            0,
+            "revocation stops the prompt"
+        );
+        assert!(
+            crate::bots::inbox::list(&app.db, "assistant", None, 20, 0)
+                .await?
+                .total
+                == 0
+        );
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("revocation barrier");
+}
+
+#[tokio::test]
+async fn focus_dispatch_held_prompt_during_memory_still_goes_first() {
+    let (app, _data, script) = test_app().await;
+    async {
+        seed_wake(&app).await?;
+        let digest = hold_claim(&app.db, "workspace", "behind held body").await?;
+        let (memory_seen, memory_seen_rx) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        *script.memory_seen.lock().expect("memory") = Some(memory_seen);
+        *script.memory_release.lock().expect("memory") = Some(release_rx);
+
+        let dispatch = app
+            .agents
+            .focus_dispatch(&app, "assistant", "process_assistant", &digest);
+        let hold = async {
+            tokio::time::timeout(Duration::from_secs(2), memory_seen_rx)
+                .await
+                .expect("memory barrier")
+                .expect("memory sender");
+            sqlx::query(
+                "insert into integrated_held_prompts
+                   (process_id, message_id, payload, payload_hash, turn_kind, state, created_at)
+                 values ('process_assistant', 'late', '{}', 'hash', 'turn', 'held', '2026-12-01T00:00:00.000Z')",
+            )
+            .execute(app.db.write())
+            .await?;
+            release.send(()).expect("release memory");
+            Ok::<_, AppError>(())
+        };
+        let (outcome, held) = tokio::join!(dispatch, hold);
+        held?;
+        assert_eq!(outcome?, FocusOutcome::Backlog);
+        assert_eq!(count_op(&script, "prompt"), 0);
+        let waiting = crate::bots::inbox::list(&app.db, "assistant", None, 20, 0).await?;
+        assert_eq!(waiting.total, 1);
+        assert!(waiting.items[0].dispatch_started_at.is_none());
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("late held prompt");
+}
+
+#[tokio::test]
+async fn focus_dispatch_uses_the_distinct_op_for_opencode() {
+    let (app, _data, script) = test_app().await;
+    script
+        .replies
+        .lock()
+        .expect("replies")
+        .push_back(PromptReply::Accepted);
+    async {
+        seed_wake(&app).await?;
+        sqlx::query("update sessions set harness = 'opencode' where id = 'session_assistant'")
+            .execute(app.db.write())
+            .await?;
+        sqlx::query(
+            "insert into harness_installations (id, harness, executable_path, version, status, discovered_at, last_checked_at) values
+               ('opencode', 'opencode', '/bin/true', '1', 'available', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+        )
+        .execute(app.db.write())
+        .await?;
+        app.agents.forget("session_assistant");
+        app.agents
+            .restore_hibernated("session_assistant", "process_assistant", "opencode");
+        let digest = hold_claim(&app.db, "workspace", "opencode focus body").await?;
+        assert_eq!(
+            app.agents
+                .focus_dispatch(&app, "assistant", "process_assistant", &digest)
+                .await?,
+            FocusOutcome::Accepted
+        );
+        assert_eq!(count_op(&script, "focus_prompt"), 1);
+        assert_eq!(count_op(&script, "prompt"), 0);
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("OpenCode Focus op");
+}
+
+#[tokio::test]
+async fn focus_dispatch_crash_after_fence_is_terminal_uncertain() {
+    let (app, data, script) = test_app().await;
+    async {
+        seed_wake(&app).await?;
+        let digest = hold_claim(&app.db, "workspace", "crash body").await?;
+        let (prompt_seen, prompt_seen_rx) = oneshot::channel();
+        let (_release, release_rx) = oneshot::channel();
+        *script.prompt_seen.lock().expect("prompt") = Some(prompt_seen);
+        *script.prompt_release.lock().expect("prompt") = Some(release_rx);
+
+        let mut dispatch = Box::pin(app.agents.focus_dispatch(
+            &app,
+            "assistant",
+            "process_assistant",
+            &digest,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                seen = prompt_seen_rx => seen.expect("prompt reached the host"),
+                outcome = &mut dispatch => panic!("dispatch finished before the prompt: {outcome:?}"),
+            }
+        })
+        .await
+        .expect("the fake host never observed the prompt");
+        drop(dispatch);
+        assert_eq!(count_op(&script, "prompt"), 1);
+
+        let recovered = crate::bots::inbox::recover(&app.db).await?;
+        assert_eq!(recovered.uncertain, 1);
+        let second = Arc::new(Script::default());
+        attach_host(
+            &app,
+            &data.path().join("fake-host-2.sock"),
+            "fake-2",
+            "session_assistant",
+            Arc::clone(&second),
+        )
+        .await;
+        assert_eq!(
+            app.agents
+                .focus_dispatch(&app, "assistant", "process_assistant", &digest)
+                .await?,
+            FocusOutcome::NotAdmitted
+        );
+        assert_eq!(count_op(&second, "prompt"), 0, "no replay after restart");
+        assert_eq!(
+            crate::bots::inbox::list(&app.db, "assistant", None, 20, 0)
+                .await?
+                .total,
+            0
+        );
+        Ok::<_, AppError>(())
+    }
+    .await
+    .expect("crash recovery");
+}
+
+#[test]
+fn malformed_native_outcome_is_uncertain() {
+    assert!(matches!(
+        outcome(json!({ "delivery": "nonsense" })),
+        Err(Failed::Uncertain(_))
+    ));
+}

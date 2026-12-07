@@ -20,9 +20,9 @@
               :title="candidate.path"
               :aria-label="`Use ${candidate.path}`"
               :disabled="busy"
-              @click="save(candidate.data_url)"
+              @click="save(candidate.dataUrl)"
             >
-              <img :src="darkSvg(candidate.data_url)" alt="" class="h-8 w-8 object-contain" draggable="false" />
+              <img :src="darkSvg(candidate.dataUrl)" alt="" class="h-8 w-8 object-contain" draggable="false" />
             </button>
           </div>
         </div>
@@ -45,14 +45,14 @@ import { ref, watch } from 'vue';
 import { Button } from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog';
 import { darkSvg, rasterizeLogo, readFileAsDataUrl } from '../lib/projectLogo';
+import { projectsApi } from '../api/client';
+import type { LogoCandidate } from '../api/generated/projects';
 import type { ProjectSummary } from '../types';
-
-interface Candidate { path: string; data_url: string }
 
 const props = defineProps<{ project: ProjectSummary }>();
 const open = defineModel<boolean>('open', { default: false });
 
-const candidates = ref<Candidate[]>([]);
+const candidates = ref<LogoCandidate[]>([]);
 const loading = ref(false);
 const busy = ref(false);
 const error = ref('');
@@ -64,8 +64,7 @@ watch(open, async (isOpen) => {
   candidates.value = [];
   loading.value = true;
   try {
-    const result = await window.patterm.call('project_logo_candidates', { project_id: props.project.id }) as { candidates?: Candidate[] } | null;
-    candidates.value = result?.candidates ?? [];
+    candidates.value = (await projectsApi.logoCandidates(props.project.id)).candidates;
   } catch (caught) {
     error.value = message(caught);
   } finally {
@@ -93,7 +92,7 @@ async function write(logo: () => Promise<string | null>): Promise<void> {
   busy.value = true;
   error.value = '';
   try {
-    await window.patterm.call('project_set_logo', { project_id: props.project.id, logo: await logo() });
+    await projectsApi.setLogo(props.project.id, await logo());
     open.value = false;
   } catch (caught) {
     error.value = message(caught);

@@ -1,3 +1,4 @@
+import { processesApi } from '../api/client';
 import { reactive, watch } from 'vue';
 
 const HEIGHT_STORAGE_KEY = 'patterm.terminalDrawer.height';
@@ -56,9 +57,8 @@ export function resetDrawerHeight(): void {
 }
 
 export async function spawnDrawerShell(projectId: string, refresh: () => Promise<void>): Promise<string | null> {
-  const result = await window.patterm.call('process_create', { project_id: projectId }) as { process_id?: string; pty_process_id?: string } | null;
+  const { process_id: processId } = await processesApi.create({ project_id: projectId });
   await refresh();
-  const processId = typeof result?.process_id === 'string' ? result.process_id : null;
-  openTerminalDrawer(processId ?? undefined);
+  openTerminalDrawer(processId);
   return processId;
 }

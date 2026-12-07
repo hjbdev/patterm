@@ -22,6 +22,8 @@
 import { ref } from 'vue';
 import { toast } from 'vue-sonner';
 import { Button } from './ui/button';
+import { processesApi } from '../api/client';
+import { agentWrite } from '../lib/agentConversation';
 import type { CloseRequestRecord } from '../types';
 
 const props = defineProps<{ processId: string; request: CloseRequestRecord; subagents?: number | undefined }>();
@@ -29,11 +31,19 @@ const feedback = ref('');
 const busy = ref(false);
 
 // The workbench drops the request once it is answered, which unmounts the card.
+// Feedback becomes the agent's next prompt, so it goes over the socket, where
+// only the controlling client may send it. Any tab may close the agent or
+// keep it open without a reason.
 async function answer(decision: 'close' | 'keep_open'): Promise<void> {
   busy.value = true;
   const reason = feedback.value.trim();
   try {
-    await window.patterm.call('close_request_answer', { process_id: props.processId, decision, ...(decision === 'keep_open' && reason ? { feedback: reason } : {}) });
+    const feedback = decision === 'keep_open' && reason ? reason : null;
+    if (feedback || window.patterm.runtime === 'desktop') {
+      await agentWrite('close-answer', { process_id: props.processId, decision, ...(feedback ? { feedback } : {}) });
+    } else {
+      await processesApi.answerCloseRequest(props.processId, { decision });
+    }
   } catch (caught) {
     toast.error(caught instanceof Error ? caught.message : 'Could not answer the close request');
   } finally {

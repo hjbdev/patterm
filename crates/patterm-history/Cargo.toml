@@ -1,0 +1,43 @@
+[package]
+name = "patterm-history"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+# Look-around in the secret patterns, which the regex crate lacks.
+fancy-regex = "0.16"
+hex = { workspace = true }
+# The same bundled SQLite as sqlx; used directly to register history_text.
+libsqlite3-sys = { version = "=0.40.0", default-features = false }
+nix = { workspace = true }
+# Watches history sources for new transcripts.
+notify = { version = "8", default-features = false }
+patterm-llama = { workspace = true, optional = true }
+regex = { workspace = true }
+serde = { workspace = true }
+ts-rs = { workspace = true }
+# preserve_order: metadata is flattened for search in JSON.parse key order.
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2 = { workspace = true }
+sqlx = { workspace = true, features = ["runtime-tokio", "migrate", "macros"] }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+zstd = { version = "0.13", default-features = false, features = ["zdict_builder"] }
+
+[features]
+# Semantic search: embeddings through llama.cpp. Off by default, so crates
+# that only parse or read history don't build llama.cpp.
+semantic = ["dep:patterm-llama"]
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

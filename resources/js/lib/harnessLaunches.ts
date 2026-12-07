@@ -1,6 +1,8 @@
 import { shallowReactive } from 'vue';
 import { harnessLabel } from './harnessLabels';
 import type { ComposerChip } from './composerDocument';
+import type { LaunchAgent, LaunchedAgent } from '../api/generated/agents';
+import type { HarnessId } from '../api/generated/harnesses';
 
 export interface HarnessLaunchInput {
   projectId: string;
@@ -46,11 +48,11 @@ function update(id: string, fields: Partial<HarnessLaunch>): void {
   const index = launches.findIndex((launch) => launch.id === id);
   if (index >= 0) launches[index] = { ...launches[index]!, ...fields };
 }
-function start(input: HarnessLaunchInput, call: (args: Record<string, unknown>) => Promise<unknown>) {
+function start(input: HarnessLaunchInput, call: (args: LaunchAgent) => Promise<LaunchedAgent>) {
   const launch: HarnessLaunch = { id: `launch_${++sequence}`, input: { ...input }, state: 'starting' };
   launches.push(launch);
   const finished = Promise.resolve().then(() => call({
-    harness: launch.input.harness,
+    harness: launch.input.harness as HarnessId,
     project_id: launch.input.targetProjectId,
     ...(launch.input.preset ? { preset: launch.input.preset } : {}),
     ...(launch.input.model ? { model: launch.input.model } : {}),
@@ -59,8 +61,8 @@ function start(input: HarnessLaunchInput, call: (args: Record<string, unknown>) 
     ...(launch.input.initialPrompt ? { initial_prompt: launch.input.initialPrompt } : {}),
     ...(launch.input.initialAttachments?.length ? { initial_attachments: launch.input.initialAttachments } : {})
   })).then((result) => {
-    const sessionId = (result as { session_id?: unknown } | null)?.session_id;
-    if (typeof sessionId !== 'string' || !sessionId) throw new Error('The launch returned no session. Check the project’s agents before launching again.');
+    const sessionId = result?.session_id;
+    if (!sessionId) throw new Error('The launch returned no session. Check the project’s agents before launching again.');
     if (launch.input.initialPrompt) promptedSessions.add(sessionId);
     update(launch.id, { state: 'ready', sessionId });
     return sessionId;

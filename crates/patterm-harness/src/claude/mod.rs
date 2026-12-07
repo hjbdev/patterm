@@ -1,0 +1,704 @@
+//! Drives `claude -p` in stream-json mode, as `ClaudeIntegratedHost.ts` does.
+
+mod memory;
+mod process;
+pub mod projection;
+mod protocol;
+mod reports;
+mod turn;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, SystemTime};
+
+use serde_json::{Map, Value, json};
+use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+pub use memory::{memory_hook_settings, write_memory_settings};
+pub use protocol::*;
+
+use reports::native_mode;
+
+use crate::ndjson::{Child, Output};
+use crate::{
+    BoundedSet, Capture, Delivery, Event, FormAction, LimitReading, PermissionReply, lock,
+    write_private,
+};
+
+const INITIALIZE_REQUEST_ID: &str = "patterm_initialize";
+const SETTINGS_REQUEST_ID: &str = "patterm_settings";
+const TITLE_TIMEOUT: Duration = Duration::from_secs(8);
+const TASK_LIMIT: usize = 20;
+// Claude never sends a line this long; one would be a runaway tool result.
+const MAX_LINE: usize = 64 * 1024 * 1024;
+
+/// Everything the caller decides about a Claude launch. The caller writes the
+/// MCP config and any settings file; the driver writes only the context file
+/// and the memory hook file, and removes both when stopped.
+#[derive(Debug, Clone)]
+pub struct ClaudeLaunch {
+    pub executable: PathBuf,
+    pub cwd: PathBuf,
+    /// The complete environment for the CLI.
+    pub env: Vec<(String, String)>,
+    pub session_id: Uuid,
+    /// Resume `session_id` rather than start it.
+    pub resume: bool,
+    pub mcp_config: PathBuf,
+    /// Appended to Claude's system prompt.
+    pub context: String,
+    /// The owner-only file the context goes through, never argv. The
+    /// driver writes it at each launch and removes it when stopped.
+    pub context_file: PathBuf,
+    /// `--settings`, such as the memory prompt hook for the assistant and bots.
+    pub settings: Option<PathBuf>,
+    /// The file that hook takes; see [`ClaudeDriver::leave_memory`].
+    pub memory_hook: Option<PathBuf>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub capture: Option<Capture>,
+}
+
+/// What Patterm shows the agent doing. Prompts waiting on the user win, then
+/// any work, then a failure once nothing runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaudeStatus {
+    Idle,
+    Working,
+    Permission,
+    Question,
+    Failed,
+}
+
+/// A request Claude is waiting on a person to answer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClaudePending {
+    /// A tool permission, or ExitPlanMode's plan approval.
+    Permission {
+        request_id: String,
+        request: CanUseTool,
+    },
+    /// AskUserQuestion.
+    Question {
+        request_id: String,
+        request: CanUseTool,
+    },
+    /// An MCP server's elicitation form.
+    Form {
+        request_id: String,
+        request: Elicitation,
+    },
+}
+
+impl ClaudePending {
+    pub fn request_id(&self) -> &str {
+        match self {
+            Self::Permission { request_id, .. }
+            | Self::Question { request_id, .. }
+            | Self::Form { request_id, .. } => request_id,
+        }
+    }
+
+    fn belongs_to_subagent(&self) -> bool {
+        match self {
+            Self::Permission { request, .. } | Self::Question { request, .. } => {
+                request.from_subagent()
+            }
+            Self::Form { .. } => false,
+        }
+    }
+}
+
+/// Background work Claude reports.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaudeTask {
+    pub id: String,
+    pub label: String,
+    pub kind: Option<String>,
+    /// `running`, `pending`, `paused`, `completed`, `failed`, `stopped`, or a
+    /// newer status Claude reports.
+    pub status: String,
+    pub detail: Option<TaskDetail>,
+    pub stoppable: bool,
+    foreground: bool,
+    ambient: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TaskDetail {
+    Summary(String),
+    UsingTool(String),
+    Error(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClaudeUsage {
+    /// The main agent's latest request.
+    pub context_tokens: Option<u64>,
+    pub context_window: Option<u64>,
+    /// Totals for the current Claude process.
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+    pub last_model_activity_at: Option<SystemTime>,
+    /// Account quota windows by Claude's window type, such as `five_hour`.
+    pub limits: BTreeMap<String, LimitReading>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaudeControls {
+    pub model: String,
+    /// Patterm's name for it: Claude's `default` mode is `manual`.
+    pub mode: String,
+    /// None leaves the level to Claude, per model.
+    pub effort: Option<String>,
+    /// The level Claude resolved, for the Default label.
+    pub applied_effort: Option<String>,
+    /// The account's selectable models and slash commands from `initialize`.
+    /// Both carry the user's environment, so treat them as private.
+    pub models: Vec<Value>,
+    pub commands: Vec<Value>,
+    pub title: Option<String>,
+}
+
+/// Everything a reconnecting reader needs, as of `revision`.
+#[derive(Debug, Clone)]
+pub struct ClaudeSnapshot {
+    pub revision: u64,
+    pub running: bool,
+    pub status: ClaudeStatus,
+    /// Why the last turn failed, while the status is `Failed`.
+    pub status_detail: Option<String>,
+    pub last_turn_boundary_at: Option<SystemTime>,
+    pub controls: ClaudeControls,
+    pub pending: Vec<ClaudePending>,
+    pub tasks: Vec<ClaudeTask>,
+    /// Background agents that keep the agent working after its turn.
+    pub background_agents: usize,
+    pub usage: ClaudeUsage,
+    /// Native frame types Patterm does not handle, counted so protocol drift
+    /// shows up instead of being silently dropped.
+    pub unhandled: BTreeMap<String, u64>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ClaudeEvent {
+    /// Every frame Claude wrote, in order, before anything derived from it.
+    Native(Box<Inbound>),
+    /// A harness warning, not something the model said.
+    Stderr(String),
+    /// The CLI process ended or could not start. Its turn, prompts and
+    /// stoppable tasks went with it.
+    Exited {
+        failure: bool,
+        detail: Option<String>,
+    },
+    Status(ClaudeStatus),
+    Opened(Box<ClaudePending>),
+    /// Answered, withdrawn by Claude, or closed because its turn ended.
+    Closed {
+        request_id: String,
+    },
+    /// A result ended a main turn. `prompt` is the client uuid it settles.
+    TurnEnded {
+        prompt: Option<String>,
+        interrupted: bool,
+        error: Option<String>,
+    },
+    /// One turn ended and the next began with no idle in between.
+    TurnBoundary,
+    Controls,
+    Tasks,
+    Usage,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClaudeSetting {
+    Model(String),
+    /// None returns to the model's default level.
+    Effort(Option<String>),
+    /// Claude's mode name, such as `default`, `acceptEdits` or `plan`.
+    Mode(String),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClaudeError {
+    #[error("Message is empty")]
+    EmptyPrompt,
+    #[error("Claude process is not running")]
+    NotRunning,
+    #[error("Claude Code could not start: {0}")]
+    Spawn(#[source] std::io::Error),
+    #[error("Claude {0} is no longer pending")]
+    NotPending(&'static str),
+    #[error("Provide one answer for every question")]
+    AnswerCount,
+    #[error("Claude background task is no longer known")]
+    UnknownTask,
+    #[error("Could not leave memory for Claude's prompt hook")]
+    Memory(#[source] std::io::Error),
+}
+
+/// Where a prompt Patterm wrote stands, until Claude reports its fate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PromptFate {
+    Written,
+    Queued,
+    Started,
+}
+
+pub struct ClaudeDriver {
+    state: Arc<Mutex<State>>,
+}
+
+struct State {
+    launch: ClaudeLaunch,
+    weak: Weak<Mutex<State>>,
+    events: mpsc::UnboundedSender<Event<ClaudeEvent>>,
+    revision: u64,
+    // Derived events wait here while a native frame is handled, so the frame
+    // reaches readers first.
+    deferred: Option<Vec<ClaudeEvent>>,
+    child: Option<Child>,
+    generation: u64,
+    stopping: bool,
+    pending: Vec<ClaudePending>,
+    // Client uuids written but not yet acknowledged by a replay or reply,
+    // then the ones Claude acknowledged. A local transcript row is not
+    // native acceptance.
+    unacknowledged: HashSet<String>,
+    acknowledged: BoundedSet,
+    // A prompt Claude has not read yet keeps the agent working through an
+    // idle report that predates it.
+    prompts: HashMap<String, PromptFate>,
+    // Builds without command_lifecycle end every prompt with the turn's result.
+    lifecycle_reported: bool,
+    status: ClaudeStatus,
+    status_detail: Option<String>,
+    // Claude ends an interrupted turn with `error_during_execution`; this lets
+    // that result settle as idle, not failed. Only set while a turn runs.
+    interrupted: bool,
+    failed: bool,
+    // A main-agent turn runs, by lifecycle, model stream or tool call. Only
+    // its result or the process's exit ends it.
+    turn_active: bool,
+    session_state: Option<String>,
+    // Live background agents, for builds that do not report session state.
+    background_agent_level: Option<usize>,
+    last_turn_boundary_at: Option<SystemTime>,
+    controls: ClaudeControls,
+    title_requests: HashMap<String, oneshot::Sender<Option<String>>>,
+    tasks: Vec<ClaudeTask>,
+    usage: ClaudeUsage,
+    unhandled: BTreeMap<String, u64>,
+    // The whole memory as of the last update, left for the hook again after
+    // compaction, which may summarise earlier updates away.
+    memory_snapshot: String,
+    memory_refresh: bool,
+}
+
+impl ClaudeDriver {
+    /// Starts the CLI. Events arrive on the returned channel until the driver
+    /// is stopped; its only reader is the host that owns the driver, which
+    /// must keep draining it.
+    pub fn start(
+        launch: ClaudeLaunch,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<Event<ClaudeEvent>>), ClaudeError> {
+        let (events, receiver) = mpsc::unbounded_channel();
+        let state = Arc::new_cyclic(|weak| {
+            Mutex::new(State {
+                controls: ClaudeControls {
+                    model: launch.model.clone().unwrap_or_else(|| "default".into()),
+                    // Integrated sessions start in auto mode. Claude falls back
+                    // to manual when the model or account lacks auto, so the
+                    // mode shown is the one it reports.
+                    mode: "auto".into(),
+                    effort: launch.effort.clone(),
+                    applied_effort: None,
+                    models: Vec::new(),
+                    commands: Vec::new(),
+                    title: None,
+                },
+                launch,
+                weak: weak.clone(),
+                events,
+                revision: 0,
+                deferred: None,
+                child: None,
+                generation: 0,
+                stopping: false,
+                pending: Vec::new(),
+                unacknowledged: HashSet::new(),
+                acknowledged: BoundedSet::default(),
+                prompts: HashMap::new(),
+                lifecycle_reported: false,
+                status: ClaudeStatus::Idle,
+                status_detail: None,
+                interrupted: false,
+                failed: false,
+                turn_active: false,
+                session_state: None,
+                background_agent_level: None,
+                last_turn_boundary_at: None,
+                title_requests: HashMap::new(),
+                tasks: Vec::new(),
+                usage: ClaudeUsage::default(),
+                unhandled: BTreeMap::new(),
+                memory_snapshot: String::new(),
+                memory_refresh: false,
+            })
+        });
+        // Until the driver exists to clean up on drop, a failed start must
+        // remove the context file itself: the spawn can succeed and the
+        // first write still fail when the CLI exits at once.
+        let guard = StartGuard(Some(state));
+        lock(guard.state()).start_process(false)?;
+        Ok((
+            Self {
+                state: guard.disarm(),
+            },
+            receiver,
+        ))
+    }
+
+    pub fn snapshot(&self) -> ClaudeSnapshot {
+        lock(&self.state).snapshot()
+    }
+
+    pub fn delivery(&self, client_message_id: Uuid) -> Delivery {
+        if lock(&self.state)
+            .acknowledged
+            .contains(&client_message_id.to_string())
+        {
+            Delivery::Accepted
+        } else {
+            Delivery::Unknown
+        }
+    }
+
+    /// Writes a prompt, restarting the CLI with `--resume` if it has exited.
+    /// The client uuid makes a retry idempotent: Claude drops a uuid it has.
+    pub fn prompt(
+        &self,
+        client_message_id: Uuid,
+        content: Vec<UserContent>,
+    ) -> Result<(), ClaudeError> {
+        if content.is_empty() {
+            return Err(ClaudeError::EmptyPrompt);
+        }
+        let mut state = lock(&self.state);
+        if !state.child.as_ref().is_some_and(Child::writable) {
+            state.start_process(true)?;
+        }
+        let uuid = client_message_id.to_string();
+        let accepted = state.acknowledged.contains(&uuid);
+        if !accepted {
+            state.unacknowledged.insert(uuid.clone());
+        }
+        let session_id = state.launch.session_id.to_string();
+        state.write(&Outbound::User {
+            message: UserMessage {
+                role: "user",
+                content,
+            },
+            parent_tool_use_id: None,
+            session_id,
+            uuid: uuid.clone(),
+        })?;
+        // A retry of a prompt Claude already accepted starts nothing new.
+        if !accepted && !state.prompts.contains_key(&uuid) {
+            state.prompts.insert(uuid, PromptFate::Written);
+        }
+        state.update_status();
+        Ok(())
+    }
+
+    pub fn interrupt(&self) -> Result<(), ClaudeError> {
+        let mut state = lock(&self.state);
+        // An interrupt with no turn running produces no result to settle.
+        state.interrupted = state.turn_active || !state.prompts.is_empty();
+        state.control(ControlRequest::Interrupt)
+    }
+
+    pub fn configure(&self, setting: ClaudeSetting) -> Result<(), ClaudeError> {
+        let mut state = lock(&self.state);
+        match setting {
+            ClaudeSetting::Model(model) => {
+                state.control(ControlRequest::SetModel {
+                    model: model.clone(),
+                })?;
+                state.controls.model = model;
+                state.request_settings();
+            }
+            ClaudeSetting::Effort(effort) => {
+                state.controls.effort = effort.clone();
+                state.control(ControlRequest::ApplyFlagSettings {
+                    settings: FlagSettings {
+                        effort_level: effort,
+                    },
+                })?;
+                state.request_settings();
+            }
+            ClaudeSetting::Mode(mode) => {
+                state.control(ControlRequest::SetPermissionMode { mode: mode.clone() })?;
+                state.controls.mode = mode;
+            }
+        }
+        state.emit(ClaudeEvent::Controls);
+        Ok(())
+    }
+
+    pub fn answer_permission(
+        &self,
+        request_id: &str,
+        reply: PermissionReply,
+    ) -> Result<(), ClaudeError> {
+        let mut state = lock(&self.state);
+        let Some(ClaudePending::Permission { request, .. }) =
+            state.find_pending(request_id).cloned()
+        else {
+            return Err(ClaudeError::NotPending("permission request"));
+        };
+        // Plan approval mirrors the TUI: approve with manual or auto-accepted
+        // edits (a session mode change), or keep planning with feedback.
+        let plan_mode = request
+            .is_plan()
+            .then_some(if reply == PermissionReply::Always {
+                "acceptEdits"
+            } else {
+                "default"
+            });
+        let decision = match reply {
+            PermissionReply::Once | PermissionReply::Always => PermissionDecision::Allow {
+                updated_input: request.input.clone(),
+                updated_permissions: match plan_mode {
+                    Some(mode) => {
+                        Some(json!([{ "type": "setMode", "mode": mode, "destination": "session" }]))
+                    }
+                    None if reply == PermissionReply::Always => {
+                        request.permission_suggestions.clone()
+                    }
+                    None => None,
+                },
+            },
+            PermissionReply::Reject(feedback) => PermissionDecision::Deny {
+                message: feedback.filter(|text| !text.trim().is_empty()).map_or_else(
+                    || {
+                        if plan_mode.is_some() {
+                            "Keep planning"
+                        } else {
+                            "Rejected by user"
+                        }
+                        .to_owned()
+                    },
+                    |text| text.trim().to_owned(),
+                ),
+                interrupt: false,
+            },
+        };
+        let allowed = matches!(decision, PermissionDecision::Allow { .. });
+        state.reply(request_id, ControlReply::Permission(decision))?;
+        if let (true, Some(mode)) = (allowed, plan_mode) {
+            state.controls.mode = native_mode(mode);
+            state.emit(ClaudeEvent::Controls);
+        }
+        state.settle(request_id);
+        Ok(())
+    }
+
+    /// One answer per question, in order; a multi-select answer has several.
+    pub fn answer_question(
+        &self,
+        request_id: &str,
+        answers: &[Vec<String>],
+    ) -> Result<(), ClaudeError> {
+        let mut state = lock(&self.state);
+        let Some(ClaudePending::Question { request, .. }) = state.find_pending(request_id).cloned()
+        else {
+            return Err(ClaudeError::NotPending("question"));
+        };
+        let questions = request.questions().cloned().unwrap_or_default();
+        if answers.len() != questions.len() {
+            return Err(ClaudeError::AnswerCount);
+        }
+        // AskUserQuestion keys answers by the full question text, and joins a
+        // multi-select answer into one string.
+        let mut keyed = Map::new();
+        for (index, (question, answer)) in questions.iter().zip(answers).enumerate() {
+            let key = ["question", "header"]
+                .iter()
+                .find_map(|field| {
+                    question
+                        .get(field)
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| index.to_string());
+            keyed.insert(key, Value::String(answer.join(", ")));
+        }
+        let mut input = request.input.clone();
+        if let Some(object) = input.as_object_mut() {
+            object.insert("answers".into(), Value::Object(keyed));
+        }
+        state.reply(
+            request_id,
+            ControlReply::Permission(PermissionDecision::Allow {
+                updated_input: input,
+                updated_permissions: None,
+            }),
+        )?;
+        state.settle(request_id);
+        Ok(())
+    }
+
+    /// Answers an elicitation form. `content` is already shaped to the
+    /// form's schema and is sent only with `Accept`.
+    pub fn answer_form(
+        &self,
+        request_id: &str,
+        action: FormAction,
+        content: Map<String, Value>,
+    ) -> Result<(), ClaudeError> {
+        let mut state = lock(&self.state);
+        if !matches!(
+            state.find_pending(request_id),
+            Some(ClaudePending::Form { .. })
+        ) {
+            return Err(ClaudeError::NotPending("input request"));
+        }
+        let content = (action == FormAction::Accept).then_some(content);
+        state.reply(
+            request_id,
+            ControlReply::Form(FormResult {
+                action: action.as_str(),
+                content,
+            }),
+        )?;
+        state.settle(request_id);
+        Ok(())
+    }
+
+    pub fn stop_task(&self, task_id: &str) -> Result<(), ClaudeError> {
+        let mut state = lock(&self.state);
+        if !state.tasks.iter().any(|task| task.id == task_id) {
+            return Err(ClaudeError::UnknownTask);
+        }
+        state.control(ControlRequest::StopTask {
+            task_id: task_id.to_owned(),
+        })
+    }
+
+    /// Claude's own session title, generated and persisted as the TUI does.
+    /// A persisted title is kept; only a slash command such as `/rename` can
+    /// change it.
+    pub async fn title(&self, prompt: &str) -> Option<String> {
+        let prompt = prompt.trim();
+        let waiting = {
+            let mut state = lock(&self.state);
+            let wanted = state.child.is_some()
+                && !prompt.is_empty()
+                && (state.controls.title.is_none() || prompt.starts_with('/'));
+            if wanted {
+                state.request_title(prompt)
+            } else {
+                None
+            }
+        };
+        if let Some(receiver) = waiting
+            && let Ok(Some(title)) = receiver.await
+        {
+            let mut state = lock(&self.state);
+            state.controls.title = Some(title);
+            state.emit(ClaudeEvent::Controls);
+        }
+        lock(&self.state).controls.title.clone()
+    }
+
+    /// Leaves memory for the next prompt's hook. `snapshot` is the whole
+    /// memory, kept to leave again after compaction; `changes` are what to
+    /// add now. A refresh that is due goes out whole instead.
+    pub fn leave_memory(&self, snapshot: Option<String>, changes: &str) -> Result<(), ClaudeError> {
+        let mut state = lock(&self.state);
+        if let Some(snapshot) = snapshot {
+            state.memory_snapshot = snapshot;
+        }
+        if state.memory_refresh {
+            state.refresh_memory().map_err(ClaudeError::Memory)
+        } else {
+            state
+                .leave_memory(changes, false)
+                .map_err(ClaudeError::Memory)
+        }
+    }
+
+    /// Ends the CLI and removes the files the driver wrote.
+    pub fn stop(self) {
+        lock(&self.state).stop();
+    }
+}
+
+/// Stops a driver whose start did not finish, removing its files.
+struct StartGuard(Option<Arc<Mutex<State>>>);
+
+impl StartGuard {
+    fn state(&self) -> &Arc<Mutex<State>> {
+        self.0
+            .as_ref()
+            .unwrap_or_else(|| unreachable!("disarmed only on success"))
+    }
+
+    fn disarm(mut self) -> Arc<Mutex<State>> {
+        self.0
+            .take()
+            .unwrap_or_else(|| unreachable!("disarmed once"))
+    }
+}
+
+impl Drop for StartGuard {
+    fn drop(&mut self) {
+        if let Some(state) = &self.0 {
+            lock(state).stop();
+        }
+    }
+}
+
+impl Drop for ClaudeDriver {
+    fn drop(&mut self) {
+        lock(&self.state).stop();
+    }
+}
+
+impl State {
+    fn emit(&mut self, event: ClaudeEvent) {
+        if let Some(deferred) = &mut self.deferred {
+            deferred.push(event);
+            return;
+        }
+        self.revision += 1;
+        let _ = self.events.send(Event {
+            revision: self.revision,
+            event,
+        });
+    }
+
+    fn snapshot(&self) -> ClaudeSnapshot {
+        ClaudeSnapshot {
+            revision: self.revision,
+            running: self.child.is_some(),
+            status: self.status,
+            status_detail: (self.status == ClaudeStatus::Failed)
+                .then(|| self.status_detail.clone())
+                .flatten(),
+            last_turn_boundary_at: self.last_turn_boundary_at,
+            controls: self.controls.clone(),
+            pending: self.pending.clone(),
+            tasks: self.background_tasks().cloned().collect(),
+            background_agents: self.background_agent_count(),
+            usage: self.usage.clone(),
+            unhandled: self.unhandled.clone(),
+        }
+    }
+}

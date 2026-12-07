@@ -39,10 +39,17 @@
         <DialogTitle>Update to Patterm {{ confirmVersion }}?</DialogTitle>
         <DialogDescription>{{ updates?.restartDetail }}</DialogDescription>
       </DialogHeader>
+      <p v-if="confirmationStale" role="status" class="text-xs text-muted-foreground">
+        {{ confirmationMessage }}
+        <Button type="button" size="sm" variant="ghost" class="h-7 px-2" @click="refreshConfirm">Use the latest package</Button>
+      </p>
       <p v-if="applyError" role="alert" class="text-sm text-destructive">{{ applyError }}</p>
+      <ul v-else-if="applyFieldErrors.length" role="alert" class="space-y-1 text-sm text-destructive">
+        <li v-for="message in applyFieldErrors" :key="message">{{ message }}</li>
+      </ul>
       <DialogFooter>
         <Button variant="secondary" :disabled="applying" @click="confirmOpen = false">Cancel</Button>
-        <Button :disabled="applying" @click="apply">{{ applying ? 'Restarting…' : 'Restart and update' }}</Button>
+        <Button :disabled="applying || confirmationStale" @click="apply">{{ applying ? 'Restarting…' : 'Restart and update' }}</Button>
       </DialogFooter>
     </DialogContent>
   </Dialog>
@@ -50,6 +57,7 @@
 
 <script setup lang="ts">
 import { computed, reactive, ref } from 'vue';
+import { ApiRequestError } from '../api/client';
 import { autosave } from '../Composables/useSettingsAutosave';
 import { relativeTime } from '../lib/format';
 import { applyUpdate, checkForUpdates, saveUpdateSettings, useUpdates, type UpdateState } from '../lib/updates';
@@ -70,9 +78,11 @@ const checking = ref(false);
 const confirmOpen = ref(false);
 const applying = ref(false);
 const applyError = ref('');
-// Pinned when the dialog opens, so a newer release found meanwhile is never
-// installed without its own confirmation.
+const applyFieldErrors = ref<string[]>([]);
+// Pinned when the dialog opens, so a newer release or a reissued package
+// found meanwhile is never installed without its own confirmation.
 const confirmVersion = ref('');
+const confirmSha256 = ref('');
 // The notices run to hundreds of kilobytes, so both load only when opened.
 const loaders: Record<Document, () => Promise<{ default: string }>> = {
   licence: () => import('../../../LICENSE?raw'),
@@ -90,6 +100,19 @@ const aboutDescription = computed(() => {
 });
 
 const canApplyHere = computed(() => Boolean(updates.value?.canApply) && (!host || !updates.value?.requiresQuit));
+
+const confirmationStale = computed(() => {
+  const latest = updates.value?.latest;
+  return Boolean(confirmOpen.value && latest) &&
+    (latest?.version !== confirmVersion.value || (latest?.sha256 ?? '') !== confirmSha256.value);
+});
+
+const confirmationMessage = computed(() => {
+  const latest = updates.value?.latest;
+  if (!latest) return 'The available release changed while this dialog was open.';
+  if (latest.version !== confirmVersion.value) return `Patterm ${latest.version} is now the latest release.`;
+  return `A new package for Patterm ${confirmVersion.value} is available.`;
+});
 
 const updateStatus = computed(() => {
   const state = updates.value;
@@ -131,16 +154,29 @@ function save(field: keyof UpdateState['settings'], settings: UpdateState['setti
 }
 
 function openConfirm(): void {
-  confirmVersion.value = updates.value?.latest?.version ?? '';
+  const latest = updates.value?.latest;
+  confirmVersion.value = latest?.version ?? '';
+  confirmSha256.value = latest?.sha256 ?? '';
   applyError.value = '';
+  applyFieldErrors.value = [];
   confirmOpen.value = true;
+}
+
+function refreshConfirm(): void {
+  const latest = updates.value?.latest;
+  if (!latest) return;
+  confirmVersion.value = latest.version;
+  confirmSha256.value = latest.sha256 ?? '';
+  applyError.value = '';
+  applyFieldErrors.value = [];
 }
 
 async function apply(): Promise<void> {
   applying.value = true;
   applyError.value = '';
+  applyFieldErrors.value = [];
   try {
-    const { quit, state } = await applyUpdate(confirmVersion.value, host);
+    const { quit, state } = await applyUpdate(confirmVersion.value, confirmSha256.value, host);
     if (host) updates.value = state;
     // The desktop quits like Quit Patterm; a helper installs and reopens it.
     // A paired host or server restarts itself while this window stays open.
@@ -152,7 +188,9 @@ async function apply(): Promise<void> {
     confirmOpen.value = false;
     applying.value = false;
   } catch (caught) {
-    applyError.value = caught instanceof Error ? caught.message : String(caught);
+    const messages = caught instanceof ApiRequestError ? Object.values(caught.errors).flat() : [];
+    if (messages.length) applyFieldErrors.value = messages;
+    else applyError.value = caught instanceof Error ? caught.message : String(caught);
     applying.value = false;
   }
 }

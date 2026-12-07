@@ -6,7 +6,10 @@ import { defaultAgentCapabilities } from '../app/Agents/AgentProtocol';
 import { isSingleEmoji } from '../app/Bots/BotAvatar';
 import { ASSISTANT_BOT_ID, botInput, botSettingsInput, parseBotSettings, purviewAllows, readBotSettings, type Bot } from '../app/Bots/BotSettings';
 import type { HarnessPreset } from '../app/Harness/HarnessPresets';
-import { restartBotFromSettings, restartNeed } from '../resources/js/lib/bots';
+import { restartBotFromSettings, restartNeed, readBots, saveBots, startBot, botProcess, restartBot } from '../resources/js/lib/bots';
+import { botsApi } from '../resources/js/api/client';
+import { onBotRealtime, startBotEvents } from '../resources/js/lib/botRelay';
+import { AssistantVoiceSession } from '../resources/js/lib/assistantVoice';
 import { WorkbenchRepository } from '../app/Repositories/WorkbenchRepository';
 import { AgentContextService, BOT_CONTEXT_BYTES } from '../app/Services/AgentContextService';
 import { BotService, botProjectId } from '../app/Services/BotService';
@@ -109,6 +112,42 @@ async function main(): Promise<void> {
   globals.window = { patterm: { call: async (tool: string) => { calls.push(tool); } } };
   await restartBotFromSettings('proc-1');
   assert.deepEqual(calls, ['bot_restart']);
+  delete globals.window;
+
+  // The Rust browser reads, saves, starts, states and restarts a paired bot
+  // by its qualified ID through the typed routes and socket, not the tools.
+  const typedCalls: Array<{ url: string; method: string | undefined; body?: unknown }> = [];
+  const fetchBeforePairedBots = globalThis.fetch;
+  globalThis.fetch = (async (url: string, init?: { method?: string; body?: unknown }) => {
+    typedCalls.push({ url, method: init?.method, body: init?.body });
+    const value = url.includes('/state')
+      ? { bot_id: 'gpu:assistant', enabled: true, process_id: 'gpu:process_7', voice: { available: false, active: false }, focus: { enabled: false, since: null, pending: 0, allowed: false } }
+      : url.includes('/start')
+        ? { bot_id: 'gpu:assistant', process_id: 'gpu:process_7', session_id: 'gpu:session_1' }
+        : { bots: [], userName: null, states: [], voices: [], remote: [], revision: 'r' };
+    return { ok: true, status: 200, json: async () => value } as Response;
+  }) as typeof fetch;
+  globals.window = { patterm: {
+    typedApi: true,
+    socketCall: async (channel: string, args: unknown) => { typedCalls.push({ url: channel, method: undefined, body: args }); return { bot_id: 'gpu:assistant' }; }
+  } };
+  const paired = await readBots('gpu');
+  assert.deepEqual(paired.remote, []);
+  await saveBots({ bots: [], userName: null }, 'gpu');
+  assert.equal(await botProcess('gpu:assistant'), 'gpu:process_7');
+  await startBot('gpu:assistant', true);
+  await restartBot('gpu:process_7', true);
+  assert.deepEqual(typedCalls.map(call => [call.url, call.method]), [
+    ['/api/settings/bots?host=gpu', 'GET'],
+    ['/api/settings/bots?host=gpu', 'PUT'],
+    ['/api/bots/gpu%3Aassistant/state', 'GET'],
+    ['/api/bots/gpu%3Aassistant/start', 'POST'],
+    ['patterm:bot:restart', undefined]
+  ]);
+  assert.deepEqual(typedCalls[1]!.body, JSON.stringify({ bots: [], userName: null }));
+  assert.deepEqual(typedCalls[3]!.body, JSON.stringify({ fresh: true }));
+  assert.deepEqual(typedCalls[4]!.body, { process_id: 'gpu:process_7', fresh: true });
+  globalThis.fetch = fetchBeforePairedBots;
   delete globals.window;
   // Bots saved before these options read with them off.
   const older = readBotSettings({ bots: [{ id: 'b1', name: 'Fable', presetId: 'preset_default_claude', avatar: { kind: 'face', look, emoji: null, picture: null }, purview: { kind: 'none' }, instructions: '', memory: true }] }).bots[1]!;
@@ -651,6 +690,163 @@ async function main(): Promise<void> {
   }
   assert.equal(hiddenFromBot('Can you check the deploy?'), false);
   assert.equal(hiddenFromBot('[Notification from GitHub]\nWhy was the workflow cancelled?'), false, 'a pasted heading stays');
+
+  // The Rust browser's voice controls use the typed routes, and the same
+  // renderer receives the native realtime event through botState events.
+  const requests: Array<{ url: string; body: unknown }> = [];
+  const realFetch = globalThis.fetch;
+  const realWindow = (globalThis as { window?: unknown }).window;
+  let emitAssistant: ((event: unknown) => void) | null = null;
+  let connectionHandler: ((state: 'connecting' | 'connected' | 'disconnected') => void) | null = null;
+  (globalThis as { window?: unknown }).window = {
+    patterm: {
+      typedApi: true,
+      onAssistantEvent: (handler: (event: unknown) => void) => {
+        emitAssistant = handler;
+        return () => { emitAssistant = null; };
+      },
+      onConnectionChanged: (handler: (state: 'connecting' | 'connected' | 'disconnected') => void) => {
+        connectionHandler = handler;
+        return () => { connectionHandler = null; };
+      },
+      socketCall: (channel: string, args: unknown) => {
+        requests.push({ url: `socket:${channel}`, body: args });
+        return Promise.resolve({ sdp: null, call_id: (args as { call_id?: string }).call_id });
+      },
+      call: () => { throw new Error('legacy bot voice call used on a Rust page'); }
+    }
+  };
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const body = init?.body ? JSON.parse(String(init.body)) as unknown : null;
+    requests.push({ url, body });
+    return new Response(JSON.stringify(url.endsWith('/api/bots/state') ? { bots: [] } : { sdp: 'synthetic-answer', call_id: 'call-1', ok: true }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' }
+    });
+  }) as typeof fetch;
+  try {
+    startBotEvents();
+    const events: unknown[] = [];
+    const release = onBotRealtime('assistant', (event) => events.push(event));
+    (emitAssistant as ((event: unknown) => void) | null)?.({ type: 'realtime', bot_id: 'assistant', method: 'thread/realtime/transcript/done', params: { text: 'hello' } });
+    assert.deepEqual(events, [{ botId: 'assistant', method: 'thread/realtime/transcript/done', params: { text: 'hello' } }]);
+    release();
+    await botsApi.voiceStop('call-1', 'workstation');
+    assert.deepEqual(requests.at(-1), {
+      url: '/api/bots/voice/stop?host=workstation',
+      body: { call_id: 'call-1' }
+    });
+
+    // A mocked shell has no WebRTC: the same session captures PCM, sends it
+    // over the socket, and plays the PCM event the server returns.
+    const audio: Array<{ call_id: string; data: string; sample_rate: number; num_channels: number; samples_per_channel?: number }> = [];
+    let voiceHandler: ((event: unknown) => void) | null = null;
+    (globalThis as { window?: { patterm?: Record<string, unknown> } }).window!.patterm!.voiceAudio = (args: typeof audio[number]) => {
+      audio.push(args);
+      return Promise.resolve({ ok: true });
+    };
+    (globalThis as { window?: { patterm?: Record<string, unknown> } }).window!.patterm!.onVoiceAudio = (handler: (event: unknown) => void) => {
+      voiceHandler = handler;
+      return () => { voiceHandler = null; };
+    };
+    const savedNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+    const savedAudioContext = (globalThis as { AudioContext?: unknown }).AudioContext;
+    let stoppedTracks = 0;
+    const tracks = [{ enabled: true, stop() { stoppedTracks += 1; } }];
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { mediaDevices: { getUserMedia: async () => ({ getAudioTracks: () => tracks, getTracks: () => tracks }) } }
+    });
+    let processor: { onaudioprocess: ((event: { inputBuffer: { getChannelData(): Float32Array } }) => void) | null } | null = null;
+    let buffers = 0;
+    class FakeAudioContext {
+      sampleRate = 48_000;
+      destination = {};
+      currentTime = 0;
+      state = 'running';
+      createMediaStreamSource() { return { context: this, connect() {} }; }
+      createAnalyser() { return { fftSize: 512, connect() {}, getByteTimeDomainData() {} }; }
+      createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; }
+      createScriptProcessor() {
+        processor = { onaudioprocess: null, connect() {}, disconnect() {} } as never;
+        return processor!;
+      }
+      createBuffer(_channels: number, length: number) {
+        buffers += 1;
+        return { duration: length / 16_000, getChannelData: () => new Float32Array(length) };
+      }
+      createBufferSource() { return { buffer: null, connect() {}, start() {} }; }
+      resume() { return Promise.resolve(); }
+      close() { return Promise.resolve(); }
+    }
+    (globalThis as { AudioContext?: unknown }).AudioContext = FakeAudioContext;
+    try {
+      const statuses: string[] = [];
+      const session = new AssistantVoiceSession(
+        { id: 'assistant', name: 'Assistant' },
+        (status) => statuses.push(status)
+      );
+      await session.start();
+      assert.deepEqual(statuses, ['connecting', 'connected']);
+      assert.match(requests.find((request) => request.url === 'socket:patterm:voice:start')?.url ?? '', /socket:patterm:voice:start/);
+      processor!.onaudioprocess!({ inputBuffer: { getChannelData: () => new Float32Array([0, 0.5, -0.5]) } });
+      assert.equal(audio.length, 1);
+      assert.equal(audio[0]!.sample_rate, 24_000);
+      assert.equal(audio[0]!.num_channels, 1);
+      // Three 48 kHz samples become two 24 kHz samples, four PCM16 bytes.
+      assert.equal(audio[0]!.samples_per_channel, 2);
+      assert.equal(atob(audio[0]!.data).length, 4);
+      voiceHandler!({ callId: audio[0]!.call_id, data: audio[0]!.data, sampleRate: 24_000, numChannels: 1 });
+      assert.equal(buffers, 1);
+      // A settled close for an older call must not end this session; the
+      // close that names its own call does.
+      const settledClose = async (callId: unknown) => {
+        if (session.owns(callId)) await session.stop();
+      };
+      await settledClose('call-from-the-older-session');
+      assert.equal(statuses.at(-1), 'connected');
+      assert.equal(stoppedTracks, 0);
+      await settledClose(audio[0]!.call_id);
+      assert.equal(statuses.at(-1), 'ended');
+      assert.equal(stoppedTracks, 1);
+      assert.equal(voiceHandler, null);
+      assert.equal(requests.at(-1)?.url, '/api/bots/voice/stop');
+
+      // A dropped shell socket cannot receive a server close, so the session
+      // releases its own microphone and playback and offers a retry.
+      stoppedTracks = 0;
+      const dropped = new AssistantVoiceSession(
+        { id: 'assistant', name: 'Assistant' },
+        (status) => statuses.push(status)
+      );
+      await dropped.start();
+      connectionHandler!('disconnected');
+      assert.equal(statuses.at(-1), 'failed');
+      assert.equal(stoppedTracks, 1);
+      assert.equal(voiceHandler, null);
+      // The failed session asked to hang up so the server can settle too.
+      assert.equal(requests.at(-1)?.url, '/api/bots/voice/stop');
+      const goodSocket = (globalThis as { window?: { patterm?: Record<string, unknown> } }).window!.patterm!.socketCall;
+      (globalThis as { window?: { patterm?: Record<string, unknown> } }).window!.patterm!.socketCall = async () => {
+        throw new Error('synthetic startup failed');
+      };
+      try {
+        const failed = new AssistantVoiceSession({ id: 'assistant', name: 'Assistant' }, () => {});
+        await assert.rejects(failed.start(), /synthetic startup failed/);
+      } finally {
+        (globalThis as { window?: { patterm?: Record<string, unknown> } }).window!.patterm!.socketCall = goodSocket;
+      }
+    } finally {
+      if (savedNavigator) Object.defineProperty(globalThis, 'navigator', savedNavigator);
+      if (savedAudioContext === undefined) delete (globalThis as { AudioContext?: unknown }).AudioContext;
+      else (globalThis as { AudioContext?: unknown }).AudioContext = savedAudioContext;
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+    if (realWindow === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = realWindow;
+  }
 
   console.log('botsSmoke: ok');
 }

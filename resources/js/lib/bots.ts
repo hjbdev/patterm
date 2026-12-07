@@ -4,6 +4,8 @@ import { isBackgroundMessage } from './assistantFocus';
 import { buildAgentTabFamilies } from './agentTabs';
 import { activityLookup, type RowActivity } from './rowActivity';
 import { topicChanged, topicRead } from './serverQuery';
+import { botsApi, typedApi } from '../api/client';
+import type { BotSettings as WireBotSettings } from '../api/generated/bots';
 import type { ProjectWorkbench, SessionRecord } from '../types';
 
 // Bots: persistent, single-instance agents with a face, set up in Settings ›
@@ -69,13 +71,17 @@ export interface Bot {
   host?: string;
 }
 
-export interface BotSettings { bots: Bot[]; userName: string | null }
+// `revision` identifies what was read, so a save replacing the list is
+// refused if someone else saved since. Paired hosts don't send one.
+export interface BotSettings { bots: Bot[]; userName: string | null; revision?: string | undefined }
 export interface BotState { bot_id: string; process_id: string | null; session_id: string | null }
 
 // `remote` holds paired hosts' bots, which list here but are saved there.
 export function readBots(host?: string | null): Promise<BotSettings & { states: BotState[]; voices?: string[]; remote?: Bot[] }> {
-  if (host) return window.patterm.call('settings_bots_get', {}, host) as Promise<BotSettings & { states: BotState[]; voices?: string[]; remote?: Bot[] }>;
-  return topicRead('settings', ['bots'], async () => await window.patterm.call('settings_bots_get', {}) as BotSettings & { states: BotState[]; voices?: string[]; remote?: Bot[] });
+  if (host) return typedApi()
+    ? botsApi.settings(host) as Promise<BotSettings & { states: BotState[]; voices?: string[]; remote?: Bot[] }>
+    : window.patterm.call('settings_bots_get', {}, host) as Promise<BotSettings & { states: BotState[]; voices?: string[]; remote?: Bot[] }>;
+  return topicRead('settings', ['bots'], async () => await botsApi.settings() as BotSettings & { states: BotState[]; voices?: string[]; remote?: Bot[] });
 }
 
 // Electron IPC can't clone Vue's reactive proxies, so bots are copied out as
@@ -95,17 +101,23 @@ export function isAssistantBot(bot: Pick<Bot, 'id'> | null | undefined): boolean
 }
 
 export async function saveBots(settings: BotSettings, host?: string | null): Promise<BotSettings> {
-  const saved = await window.patterm.call('settings_bots_update', settings, host ?? undefined) as BotSettings;
+  const saved = host
+    ? typedApi()
+      ? await botsApi.saveSettings(settings as WireBotSettings, host) as BotSettings
+      : await window.patterm.call('settings_bots_update', settings, host) as BotSettings
+    : await botsApi.saveSettings(settings as WireBotSettings) as BotSettings;
   if (!host) topicChanged('settings');
   return saved;
 }
 
 export async function discordStatus(botId: string): Promise<DiscordBotStatus> {
+  if (typedApi()) return await botsApi.discordStatus(botId) as DiscordBotStatus;
   return await window.patterm.call('bot_discord_status', { bot_id: botId }) as DiscordBotStatus;
 }
 
 // Saves a bot's Discord bot token, or removes it with null.
 export async function saveDiscordToken(botId: string, token: string | null): Promise<DiscordBotStatus> {
+  if (typedApi()) return await botsApi.setDiscordToken(botId, token) as DiscordBotStatus;
   return await window.patterm.call('bot_discord_token_set', { bot_id: botId, token }) as DiscordBotStatus;
 }
 
@@ -116,15 +128,24 @@ export function parseDiscordIds(text: string): { ids: string[] } | { error: stri
   return invalid ? { error: `'${invalid.slice(0, 40)}' isn't a Discord user ID. Turn on Developer Mode in Discord, then right-click your name and choose Copy User ID.` } : { ids };
 }
 
+// A paired host's bot has a host-qualified ID, such as `workstation:assistant`.
+function isRemoteBot(botId: string): boolean {
+  return botId.includes(':');
+}
+
 // Starts a bot that isn't running, on a new conversation when `fresh`.
 export async function startBot(botId: string, fresh = false): Promise<void> {
-  await window.patterm.call('bot_start', { bot_id: botId, fresh });
+  if (!typedApi() && isRemoteBot(botId)) await window.patterm.call('bot_start', { bot_id: botId, fresh });
+  else await botsApi.start(botId, { fresh });
 }
 
 // The bot's running process, if it is running.
 export async function botProcess(botId: string): Promise<string | null> {
-  const state = await window.patterm.call('bot_state', { bot_id: botId }) as { process_id?: string | null };
-  return state.process_id ?? null;
+  if (!typedApi() && isRemoteBot(botId)) {
+    const state = await window.patterm.call('bot_state', { bot_id: botId }) as { process_id?: string | null };
+    return state.process_id ?? null;
+  }
+  return (await botsApi.state(botId)).process_id;
 }
 
 // What a running bot needs a restart for after its settings change: a new
@@ -138,10 +159,13 @@ export function restartNeed(before: Bot, after: Bot): 'harness' | 'settings' | n
 }
 
 // Restarts a running bot. Like sending it a message, this needs control of
-// its conversation, so a browser sends it over its socket.
+// its conversation, so a browser sends it over its socket. A paired host's
+// bot is restarted through that host's tools.
 export async function restartBot(processId: string, fresh = false): Promise<void> {
   const args = { process_id: processId, fresh };
-  await (window.patterm.integratedCall ? window.patterm.integratedCall('bot_restart', args) : window.patterm.call('bot_restart', args));
+  await (window.patterm.socketCall
+    ? window.patterm.socketCall('patterm:bot:restart', args)
+    : window.patterm.integratedCall ? window.patterm.integratedCall('bot_restart', args) : window.patterm.call('bot_restart', args));
 }
 
 // Restarts a running bot from a page that isn't showing its conversation,

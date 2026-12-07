@@ -192,7 +192,7 @@ async function main(): Promise<void> {
       ...descriptors.map((tool) => tool.name === 'whoami' ? { ...tool, usageNotes: ['Kept in full.'] } : tool),
       { name: 'execute', namespace: 'meta', description: 'Run JS in Patterm code mode.', inputSchema: { type: 'object', properties: { code: { type: 'string' } }, required: ['code'] } }
     ];
-    const native = path.resolve('native/terminal-core/target', process.env.PATTERM_NATIVE_PROFILE ?? 'debug', process.platform === 'win32' ? 'patterm-mcp.exe' : 'patterm-mcp');
+    const native = path.resolve('target', process.env.PATTERM_NATIVE_PROFILE ?? 'debug', process.platform === 'win32' ? 'patterm-mcp.exe' : 'patterm-mcp');
     const shims: Array<[string, string, string[]]> = [['JS', process.execPath, [executable]], ...(process.platform !== 'win32' && fs.existsSync(native) ? [['native', native, []] as [string, string, string[]]] : [])];
     if (shims.length === 1) console.log('mcp shim smoke: native shim not built, code mode checked on the JS shim only');
     for (const [label, command, args] of shims) {

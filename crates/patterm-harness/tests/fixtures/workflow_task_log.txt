@@ -1,0 +1,8 @@
+[phase] Research
+- [agent:1] Scout: started (child-0001)
+- [agent:1] Scout: done (child-0001): Found the entry point
+[phase] Write
+[agent:2] Writer (child-0002)
+- [agent:2] Writer: failed (child-0002): Ran out of time
+Output:
+Partial result
