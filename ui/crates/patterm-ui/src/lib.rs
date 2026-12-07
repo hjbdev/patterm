@@ -1,0 +1,105 @@
+//! Shared Rune UI crate targeting native Linux desktop and WebAssembly browsers.
+
+pub mod figure;
+pub mod net;
+pub mod state;
+pub mod terminal;
+pub mod views;
+
+use patterm_kit_imports::*;
+mod patterm_kit_imports {
+    pub use rune::{App, AppSpec, KeyEvent, Tx, Waker};
+    pub use rune_kit::diff::DiffMode;
+}
+
+use crate::net::{NetClient, default_server_url};
+use crate::state::{AppState, Tab};
+use crate::terminal::TerminalCompositor;
+
+const SCENES: &[(&str, fn(&mut AppState))] = &[
+    ("desktop", |s| {
+        s.tab = Tab::Conversation;
+        s.drawer_open = false;
+    }),
+    ("mobile", |s| {
+        s.tab = Tab::Conversation;
+        s.drawer_open = false;
+    }),
+    ("terminal", |s| {
+        s.tab = Tab::Terminal;
+    }),
+    ("diff", |s| {
+        s.tab = Tab::Diff;
+        s.toggle_diff_mode(DiffMode::Split);
+    }),
+    ("figure", |s| {
+        s.tab = Tab::Figure;
+    }),
+];
+
+fn app_spec() -> AppSpec<AppState> {
+    AppSpec {
+        title: "Patterm",
+        size: (1280.0, 800.0),
+        min_size: Some((360.0, 480.0)),
+        init: AppState::demo,
+        view: views::view,
+        scenes: SCENES,
+        fonts: rune_theme_opencode::FONTS,
+        families: rune_theme_opencode::FAMILIES,
+        setup: Some(|s: &mut AppState, waker: Waker| {
+            s.figure.set_waker(waker);
+        }),
+        poll: Some(|s: &mut AppState, now: f64, tx: &mut Tx| s.poll(now, tx)),
+        on_key: Some(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+            if s.tab == Tab::Diff {
+                s.diff_state.key(ev, tx)
+            } else {
+                false
+            }
+        }),
+    }
+}
+
+fn wire_live_network(handle: rune::AppHandle<AppState>) {
+    let url = default_server_url();
+    let event_handle = handle.clone();
+    handle.update(move |st, _tx| {
+        let h = event_handle.clone();
+        let net = NetClient::connect(
+            url,
+            std::sync::Arc::new(move |ev| {
+                h.update(move |st, tx| {
+                    st.on_net_event(ev, tx);
+                });
+            }),
+        );
+        st.attach_net(net);
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_native() {
+    let app = App::new(app_spec()).compositor(TerminalCompositor::new());
+    let handle = app.handle();
+    let started = std::sync::Once::new();
+    // `on_ready` is skipped by headless `--snap` runs, keeping snapshots 100% deterministic.
+    app.on_ready(move |_| {
+        let h = handle.clone();
+        started.call_once(move || {
+            wire_live_network(h);
+        });
+    })
+    .run();
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(start)]
+pub fn start() {
+    let app = App::new(app_spec())
+        .compositor(TerminalCompositor::new())
+        .full_viewport();
+    let handle = app.handle();
+    wire_live_network(handle);
+    app.run();
+}

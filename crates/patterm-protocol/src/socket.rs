@@ -8,7 +8,7 @@ use ts_rs::TS;
 use crate::changes::ChangeTopic;
 
 /// A request from the client. `id` comes back on its reply.
-#[derive(Clone, Debug, Deserialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[ts(export_to = "socket.ts")]
 pub struct SocketRequest {
     #[ts(type = "number")]
@@ -20,7 +20,7 @@ pub struct SocketRequest {
 }
 
 /// The reply to one request: its result, or an error to show.
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(untagged)]
 #[ts(export_to = "socket.ts")]
 pub enum SocketReply {
@@ -73,7 +73,7 @@ pub enum ServerEvent {
 }
 
 /// One PCM chunk returned to the shell's voice call.
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "socket.ts")]
 pub struct VoiceAudio {
@@ -87,7 +87,7 @@ pub struct VoiceAudio {
     pub samples_per_channel: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "socket.ts")]
 pub struct ControlChange {
@@ -95,7 +95,7 @@ pub struct ControlChange {
     pub controlling: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "socket.ts")]
 pub struct TerminalMouseMode {
@@ -105,7 +105,7 @@ pub struct TerminalMouseMode {
     pub mouse: MouseReporting,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "socket.ts")]
 pub struct TerminalStreamFailed {
@@ -126,7 +126,7 @@ pub struct MouseReporting {
     pub sgr: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "socket.ts")]
 pub struct TerminalClipboard {

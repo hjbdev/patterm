@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export PATH="$HOME/.cargo/bin:$PATH"
+
+UI_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+OUT_DIR="$UI_DIR/target/web"
+WASM_IN="$UI_DIR/target/wasm32-unknown-unknown/release/patterm_ui.wasm"
+
+if ! command -v wasm-bindgen >/dev/null 2>&1; then
+  echo "error: wasm-bindgen CLI not found on PATH (checked \$HOME/.cargo/bin)" >&2
+  exit 1
+fi
+
+LOCK_VER="$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' "$UI_DIR/Cargo.lock")"
+CLI_VER="$(wasm-bindgen --version | awk '{print $2}')"
+if [[ -n "$LOCK_VER" && "$LOCK_VER" != "$CLI_VER" ]]; then
+  echo "error: wasm-bindgen CLI ($CLI_VER) does not match Cargo.lock ($LOCK_VER)" >&2
+  echo "run: cargo install --locked wasm-bindgen-cli --version $LOCK_VER" >&2
+  exit 1
+fi
+
+echo "==> Building patterm-ui for wasm32-unknown-unknown (--release)..."
+cargo build --manifest-path "$UI_DIR/Cargo.toml" --target wasm32-unknown-unknown --release --lib
+
+mkdir -p "$OUT_DIR"
+
+echo "==> Running wasm-bindgen ($CLI_VER)..."
+wasm-bindgen \
+  --target web \
+  --out-dir "$OUT_DIR" \
+  --out-name app \
+  "$WASM_IN"
+
+cat >"$OUT_DIR/index.html" <<'HTML'
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Patterm (Rune WASM)</title>
+    <style>
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: #151515;
+        color: #fafafa;
+        font-family: system-ui, -apple-system, sans-serif;
+        overflow: hidden;
+      }
+      #boot-error {
+        padding: 16px;
+        color: #f87171;
+        font-family: ui-monospace, monospace;
+        font-size: 13px;
+        white-space: pre-wrap;
+      }
+    </style>
+  </head>
+  <body>
+    <script type="module">
+      import init from './app.js';
+      init().catch((err) => {
+        const pre = document.createElement('pre');
+        pre.id = 'boot-error';
+        pre.textContent = 'Patterm WASM boot failed:\n' + String(err);
+        document.body.appendChild(pre);
+      });
+    </script>
+  </body>
+</html>
+HTML
+
+echo "==> Bundle sizes in $OUT_DIR:"
+node - "$OUT_DIR" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const zlib = require("node:zlib");
+
+const outDir = process.argv[2];
+for (const name of ["app_bg.wasm", "app.js"]) {
+  const raw = fs.readFileSync(path.join(outDir, name));
+  const gz = zlib.gzipSync(raw, { level: 9 });
+  const br = zlib.brotliCompressSync(raw, {
+    params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11 },
+  });
+  const fmt = (n) => `${n.toLocaleString("en-US")} B (${(n / (1024 * 1024)).toFixed(2)} MiB)`;
+  console.log(`${name}:`);
+  console.log(`  raw:    ${fmt(raw.length)}`);
+  console.log(`  gzip:   ${fmt(gz.length)}`);
+  console.log(`  brotli: ${fmt(br.length)}`);
+}
+NODE

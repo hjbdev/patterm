@@ -1,0 +1,244 @@
+//! Cross-target network transport for talking to `patterm-server` (HTTP + `/api/events` WebSocket).
+
+#[cfg(not(target_arch = "wasm32"))]
+pub mod native;
+#[cfg(target_arch = "wasm32")]
+pub mod web;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+#[derive(Clone, Debug)]
+pub enum NetCommand {
+    SignIn {
+        password: String,
+    },
+    Rpc {
+        id: String,
+        tool: String,
+        arguments: Value,
+    },
+    HttpGet {
+        id: String,
+        path: String,
+    },
+    TerminalSubscribe {
+        process_id: String,
+        cols: u16,
+        rows: u16,
+        subscribe_seq: u32,
+    },
+    TerminalResize {
+        process_id: String,
+        cols: u16,
+        rows: u16,
+        resize_seq: u32,
+    },
+    TerminalInput {
+        process_id: String,
+        data: String,
+    },
+    TerminalControlClaim {
+        process_id: String,
+    },
+    Reconnect,
+}
+
+#[derive(Clone, Debug)]
+pub enum NetEvent {
+    AuthRequired {
+        detail: String,
+    },
+    Connected,
+    Disconnected {
+        reason: String,
+    },
+    RpcReply {
+        id: String,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    },
+    ServerPush {
+        kind: String,
+        payload: Value,
+    },
+    TerminalFrame(Vec<u8>),
+}
+
+pub type EventSink = Arc<dyn Fn(NetEvent) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct NetClient {
+    server_url: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    inner: native::NativeNet,
+    #[cfg(target_arch = "wasm32")]
+    inner: web::WebNet,
+}
+
+impl NetClient {
+    pub fn connect(server_url: String, sink: EventSink) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let inner = native::NativeNet::start(server_url.clone(), sink);
+            Self { server_url, inner }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let inner = web::WebNet::start(server_url.clone(), sink);
+            Self { server_url, inner }
+        }
+    }
+
+    pub fn server_url(&self) -> &str {
+        &self.server_url
+    }
+
+    pub fn send(&self, cmd: NetCommand) {
+        self.inner.send(cmd);
+    }
+}
+
+pub fn default_server_url() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::var("PATTERM_SERVER_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "http://127.0.0.1:8787".to_owned())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        String::new()
+    }
+}
+
+pub(crate) fn origin_of(server_url: &str) -> String {
+    let trimmed = server_url.trim().trim_end_matches('/');
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let host = rest.split('/').next().unwrap_or(rest);
+        format!("{scheme}://{host}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) fn ws_url_of(server_url: &str) -> String {
+    let origin = origin_of(server_url);
+    if let Some(rest) = origin.strip_prefix("https://") {
+        format!("wss://{rest}/api/events")
+    } else if let Some(rest) = origin.strip_prefix("http://") {
+        format!("ws://{rest}/api/events")
+    } else {
+        format!("{origin}/api/events")
+    }
+}
+
+pub(crate) fn build_ws_payload(
+    ws_id: u64,
+    cmd: &NetCommand,
+) -> Option<(String, String)> {
+    let (client_id, channel, args) = match cmd {
+        NetCommand::Rpc { id, tool, arguments } => {
+            (id.clone(), tool.as_str(), arguments.clone())
+        }
+        NetCommand::TerminalSubscribe {
+            process_id,
+            cols,
+            rows,
+            subscribe_seq,
+        } => (
+            format!("__term_sub:{process_id}"),
+            "patterm:terminal:subscribe",
+            json!({
+                "process_id": process_id,
+                "subscribed": true,
+                "cols": (*cols).max(1),
+                "rows": (*rows).max(1),
+                "resize_seq": subscribe_seq,
+            }),
+        ),
+        NetCommand::TerminalResize {
+            process_id,
+            cols,
+            rows,
+            resize_seq,
+        } => (
+            format!("__term_resize:{process_id}"),
+            "patterm:terminal:resize",
+            json!({
+                "process_id": process_id,
+                "cols": (*cols).max(1),
+                "rows": (*rows).max(1),
+                "resize_seq": resize_seq,
+            }),
+        ),
+        NetCommand::TerminalInput { process_id, data } => (
+            format!("__term_input:{process_id}"),
+            "patterm:terminal:input",
+            json!({
+                "process_id": process_id,
+                "kind": "text",
+                "text": data,
+            }),
+        ),
+        NetCommand::TerminalControlClaim { process_id } => (
+            format!("__term_claim:{process_id}"),
+            "patterm:terminal:take-control",
+            json!({ "process_id": process_id }),
+        ),
+        NetCommand::SignIn { .. } | NetCommand::HttpGet { .. } | NetCommand::Reconnect => {
+            return None;
+        }
+    };
+
+    let req = json!({
+        "id": ws_id,
+        "channel": channel,
+        "args": args,
+    });
+    Some((client_id, req.to_string()))
+}
+
+pub(crate) fn parse_ws_text(
+    text: &str,
+    pending: &mut HashMap<u64, String>,
+) -> Option<NetEvent> {
+    let val: Value = serde_json::from_str(text).ok()?;
+    if let Some(kind) = val.get("event").and_then(Value::as_str) {
+        let payload = val.get("payload").cloned().unwrap_or(Value::Null);
+        return Some(NetEvent::ServerPush {
+            kind: kind.to_owned(),
+            payload,
+        });
+    }
+
+    let ws_id = val.get("id").and_then(Value::as_u64);
+    let client_id = ws_id.and_then(|id| pending.remove(&id));
+
+    if let Some(err) = val.get("error").and_then(Value::as_str) {
+        return Some(NetEvent::RpcReply {
+            id: client_id.unwrap_or_else(|| "__ws_error".to_owned()),
+            ok: false,
+            result: None,
+            error: Some(err.to_owned()),
+        });
+    }
+
+    if let Some(result) = val.get("result") {
+        if let Some(id) = client_id {
+            return Some(NetEvent::RpcReply {
+                id,
+                ok: true,
+                result: Some(result.clone()),
+                error: None,
+            });
+        }
+    }
+
+    None
+}

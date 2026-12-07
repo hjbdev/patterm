@@ -1,0 +1,12 @@
+//! Binary v2/v3 terminal grid decoder and cross-backend `wgpu` cell/glyph compositor.
+
+pub mod compositor;
+pub mod protocol;
+
+pub use compositor::{TERM_SLOT, TerminalCompositor, cell_metrics_pt};
+pub use protocol::{TermCell, TermCursor, TermCursorShape, TerminalGrid};
+
+/// Supplies the active terminal grid for the GPU compositor without coupling `terminal` to `state`.
+pub trait TerminalProvider {
+    fn terminal_grid_for_compositor(&self) -> Option<&TerminalGrid>;
+}

@@ -1,0 +1,50 @@
+[package]
+name = "patterm-ui"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "patterm-ui"
+path = "src/main.rs"
+
+[dependencies]
+rune = { workspace = true, features = ["accessibility", "png", "svg"] }
+rune-kit = { workspace = true }
+rune-psychoscript = { workspace = true }
+rune-theme-opencode = { workspace = true }
+patterm-protocol = { workspace = true }
+bytemuck = { workspace = true }
+fontdue = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rune = { workspace = true, features = ["dbus", "metal-backend", "wayland-csd-frame", "wayland-csd-title", "x11"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "cookies", "rustls-tls"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rune = { workspace = true, features = ["webgl"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window",
+    "Location",
+    "Headers",
+    "RequestInit",
+    "RequestCredentials",
+    "Response",
+    "WebSocket",
+    "BinaryType",
+    "MessageEvent",
+    "CloseEvent",
+    "ErrorEvent",
+] }
