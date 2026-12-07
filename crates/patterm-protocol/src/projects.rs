@@ -30,6 +30,10 @@ pub enum ProjectKind {
     Workspace,
     /// For agents that belong to no repository, in Patterm's data directory.
     Personal,
+    /// Built-in assistant bot project.
+    Assistant,
+    /// Hidden project owning custom bots.
+    Bots,
 }
 
 /// Adds a folder as a project. Adding one that is already a project returns it.

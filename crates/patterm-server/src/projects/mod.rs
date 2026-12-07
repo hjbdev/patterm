@@ -38,10 +38,11 @@ struct Row {
 impl From<Row> for Project {
     fn from(row: Row) -> Self {
         Self {
-            kind: if row.kind == "personal" {
-                ProjectKind::Personal
-            } else {
-                ProjectKind::Workspace
+            kind: match row.kind.as_str() {
+                "personal" => ProjectKind::Personal,
+                "assistant" => ProjectKind::Assistant,
+                "bots" => ProjectKind::Bots,
+                _ => ProjectKind::Workspace,
             },
             id: row.id,
             name: row.name,
@@ -94,6 +95,18 @@ pub async fn list(db: &Database) -> AppResult<Vec<Project>> {
          order by kind = 'personal' desc, created_at asc",
     )
     .bind(show_personal)
+    .fetch_all(db.read())
+    .await?;
+    Ok(rows.into_iter().map(Project::from).collect())
+}
+
+/// Hidden assistant and bot projects included in workbench snapshots.
+pub async fn list_hidden(db: &Database) -> AppResult<Vec<Project>> {
+    let rows = sqlx::query_as::<_, Row>(
+        "select id, name, path, logo, kind, snoozed_until from projects
+         where kind in ('assistant', 'bots')
+         order by kind = 'assistant' desc, created_at asc",
+    )
     .fetch_all(db.read())
     .await?;
     Ok(rows.into_iter().map(Project::from).collect())

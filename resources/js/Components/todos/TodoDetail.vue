@@ -145,7 +145,7 @@
       <MarkdownField v-model="body" label="Notes" placeholder="Add notes…" min-height-class="min-h-16" />
     </section>
 
-    <ExternalReferences :key="record.id" :project-id="projectId" target-type="todo" :target-id="record.id" />
+    <ExternalReferences :key="record.id" :project-id="projectId" target-type="todo" :target-id="record.id" :paused="removing" />
     <p v-if="error" role="alert" class="text-sm text-destructive">{{ error }}</p>
   </div>
   <div v-else-if="error" role="alert" class="text-sm text-destructive">{{ error }}</div>
@@ -169,7 +169,7 @@ const props = defineProps<{ projectId: string; recordId: string }>();
 const emit = defineEmits<{ open: [id: string]; changed: []; deleted: [] }>();
 const now = useContextClock();
 const { sessions, assigneeName } = useAssignees();
-const { record, todo, title, body, status, priority, error, saveError, saving, saveLabel, save, relation, remove, reload, copyDraft, refresh } = useContextRecord(ref<'todo'>('todo'), toRef(props, 'projectId'), toRef(props, 'recordId'), { onChanged: () => emit('changed') });
+const { record, todo, title, body, status, priority, error, saveError, saving, removing, saveLabel, save, relation, remove, reload, copyDraft, refresh } = useContextRecord(ref<'todo'>('todo'), toRef(props, 'projectId'), toRef(props, 'recordId'), { onChanged: () => emit('changed') });
 useContextVersion(() => props.projectId, refresh);
 
 const statusDisplay = computed(() => todoStatusDisplay({ status: status.value, blocked: todo.value?.blocked ?? false }));

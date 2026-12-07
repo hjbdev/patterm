@@ -225,8 +225,14 @@ impl Workbench {
 
     /// `workbench.read` for a paired host: this host's own projects since
     /// the version it holds, as `current`, `patches`, or a versioned full
-    /// snapshot `{ epoch, version, projects }`.
-    pub async fn read_local(&self, app: &App, since: Option<(String, u64)>) -> AppResult<Value> {
+    /// snapshot `{ epoch, version, projects }`. When `with_bots` is false,
+    /// hidden assistant and bot projects are excluded.
+    pub async fn read_local(
+        &self,
+        app: &App,
+        since: Option<(String, u64)>,
+        with_bots: bool,
+    ) -> AppResult<Value> {
         self.flush(app).await?;
         let state = self.state.lock().await;
         let (epoch, version) = (self.epoch.clone(), state.local_version);
@@ -238,10 +244,11 @@ impl Workbench {
                     serde_json::json!({ "epoch": epoch, "version": version, "current": true }),
                 );
             }
-            if let Some(first) = state
-                .local_history
-                .iter()
-                .position(|patch| patch.from == held)
+            if with_bots
+                && let Some(first) = state
+                    .local_history
+                    .iter()
+                    .position(|patch| patch.from == held)
             {
                 let patches: Vec<&WorkbenchPatch> = state.local_history.range(first..).collect();
                 return Ok(
@@ -252,7 +259,25 @@ impl Workbench {
         let Some(local) = &state.local else {
             return Err(not_built());
         };
-        Ok(serde_json::json!({ "epoch": epoch, "version": version, "projects": local["projects"] }))
+        let projects = if with_bots {
+            local["projects"].clone()
+        } else {
+            Value::Array(
+                local["projects"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|entry| {
+                        !matches!(
+                            entry["project"]["kind"].as_str(),
+                            Some("assistant" | "bots")
+                        )
+                    })
+                    .cloned()
+                    .collect(),
+            )
+        };
+        Ok(serde_json::json!({ "epoch": epoch, "version": version, "projects": projects }))
     }
 
     async fn build(&self, app: &App) -> AppResult<WorkbenchSnapshot> {
@@ -280,7 +305,11 @@ impl Workbench {
         }
         let mut workbench = Vec::new();
         let mut status_labels = None;
-        for project in projects::list(&app.db).await? {
+        for project in projects::list(&app.db)
+            .await?
+            .into_iter()
+            .chain(projects::list_hidden(&app.db).await?)
+        {
             let project_sessions =
                 sessions::for_workbench(&app.db, &project.id, &since, &mut status_labels).await?;
             workbench.push(ProjectWorkbench {

@@ -51,7 +51,7 @@
           <MarkdownField ref="field" v-model="body" v-model:editing="editing" mono label="Content" placeholder="Click to start writing…" min-height-class="min-h-64" />
         </div>
         <div class="mt-12 border-t border-border/60 pt-5">
-          <ExternalReferences :key="record.id" :project-id="projectId" target-type="scratchpad" :target-id="record.id" />
+          <ExternalReferences :key="record.id" :project-id="projectId" target-type="scratchpad" :target-id="record.id" :paused="removing" />
         </div>
       </template>
       <p v-if="recordError" role="alert" class="mt-6 text-sm text-destructive">{{ recordError }}</p>
@@ -74,7 +74,7 @@ import { useContextClock, useContextVersion } from '../lib/projectContext';
 import { relativeTime } from '../lib/format';
 
 const { projectId, recordId, query, error, active, archived, loaded, listError, refresh, open, close, create, setArchived } = useScratchpadPage();
-const { record, title, body, status, error: recordError, saveError, saveLabel, save, remove, reload, copyDraft, refresh: refreshRecord } = useContextRecord(ref<'scratchpad'>('scratchpad'), projectId, recordId, { onChanged: () => void refresh() });
+const { record, title, body, status, error: recordError, saveError, removing, saveLabel, save, remove, reload, copyDraft, refresh: refreshRecord } = useContextRecord(ref<'scratchpad'>('scratchpad'), projectId, recordId, { onChanged: () => void refresh() });
 useContextVersion(() => projectId.value, refreshRecord);
 const now = useContextClock();
 const views = [{ value: 'active', label: 'Active' }, { value: 'archived', label: 'Archived' }] as const;

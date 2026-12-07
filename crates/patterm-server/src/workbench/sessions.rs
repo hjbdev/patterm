@@ -82,8 +82,8 @@ struct Row {
     auto_status: Option<String>,
 }
 
-/// A project's sessions: running, ended since `since`, or the agent behind
-/// a running process, oldest first.
+/// A project's sessions: running, ended since `since`, assigned to a todo,
+/// or the agent behind a running process, oldest first.
 pub async fn for_workbench(
     db: &Database,
     project_id: &str,
@@ -100,7 +100,8 @@ pub async fn for_workbench(
          ) ",
         select_sessions!(
             "where sessions.project_id = ? and (sessions.exited_at is null or sessions.exited_at >= ?
-               or sessions.process_id in (select id from ancestors))
+               or sessions.process_id in (select id from ancestors)
+               or exists (select 1 from todo_assignments where todo_assignments.session_id = sessions.id))
              order by sessions.started_at asc"
         )
     ))

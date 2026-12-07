@@ -433,6 +433,19 @@ async fn serve() -> anyhow::Result<u8> {
         .reconcile(&app, held)
         .await
         .context("reconciling agents failed")?;
+    // Timers start once both processes and agents are reconciled, so restored
+    // watchers see them as they are and overdue callbacks can deliver cleanly.
+    app.timers
+        .restore(&app.db)
+        .await
+        .context("restoring timers failed")?;
+    // A bot's overdue timer waits for the session that adopts it.
+    app.bots
+        .hold_at_start(&app)
+        .await
+        .context("holding bot timers at start failed")?;
+    app.timers.activate();
+    tokio::spawn(Timers::run(app.clone()));
     // Hibernated agents are known only once reconciled.
     tokio::spawn(patterm_server::agents::hibernation::run(app.clone()));
     // Turns running before this start count from their last change.
@@ -623,19 +636,6 @@ async fn start_terminals(app: &App) -> anyhow::Result<()> {
             "recovered interrupted Focus claims"
         );
     }
-    // Timers start once processes are reconciled, so restored watchers see
-    // them as they are, and overdue ones fire now.
-    app.timers
-        .restore(&app.db)
-        .await
-        .context("reconciling processes failed")?;
-    // A bot's overdue timer waits for the session that adopts it.
-    app.bots
-        .hold_at_start(app)
-        .await
-        .context("reconciling processes failed")?;
-    app.timers.activate();
-    tokio::spawn(Timers::run(app.clone()));
     // A project wake that fell due while the server was down happens now,
     // after reconciliation, as routines do.
     tokio::spawn(ProjectSnoozes::run(app.clone()));

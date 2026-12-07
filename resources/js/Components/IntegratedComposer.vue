@@ -380,10 +380,10 @@ const placeholder = computed(() => {
 // The editable element is the combobox that owns the menus.
 const editorAttributes = computed<Record<string, string>>(() => ({
   class: props.hero
-    ? 'block max-h-44 min-h-6 w-full overflow-y-auto bg-transparent px-1 py-1 text-[15px] leading-6 outline-none'
+    ? 'block max-h-44 min-h-6 w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent px-1 py-1 text-[15px] leading-6 outline-none'
     : props.compact
-    ? 'block max-h-44 min-h-8 w-full overflow-y-auto bg-transparent px-2.5 py-1.5 text-sm leading-5 outline-none'
-    : 'block max-h-44 min-h-14 w-full overflow-y-auto bg-transparent px-4 pb-1 pt-3 text-sm leading-5 outline-none',
+    ? 'block max-h-44 min-h-8 w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent px-2.5 py-1.5 text-sm leading-5 outline-none'
+    : 'block max-h-44 min-h-14 w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent px-4 pb-1 pt-3 text-sm leading-5 outline-none',
   'data-patterm-integrated-input': '',
   role: 'combobox',
   'aria-label': goalMode.value ? 'Goal: describe when the work is done' : 'Message agent',
@@ -792,6 +792,11 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
+.composer-editor :deep(.ProseMirror) {
+  white-space: pre-wrap;
+  word-wrap: break-word;
+}
+
 /* The placeholder sits where the first line of text will. */
 .composer-editor :deep(.ProseMirror p.is-editor-empty:first-child::before) {
   content: attr(data-placeholder);

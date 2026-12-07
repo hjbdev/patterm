@@ -29,22 +29,24 @@ const props = defineProps<{
   projectId: string;
   targetType: 'todo' | 'scratchpad' | 'session';
   targetId: string;
+  paused?: boolean;
 }>();
 const links = ref<Reference[]>([]), error = ref(''), busy = ref(false);
 const offset = ref(0), total = ref(0);
 let generation = 0;
 const target = () => ({ target_type: props.targetType, target_id: props.targetId });
 async function refresh() {
+  if (props.paused || !props.targetId) return;
   const current = ++generation;
   try {
     const result = await contextRead<{ items: Reference[]; total: number }>('reference_list', props.projectId, { ...target(), offset: offset.value, limit: 50 });
-    if (current === generation) {
+    if (current === generation && !props.paused) {
       links.value = result.items;
       total.value = result.total;
     }
   }
   catch (cause) {
-    if (current === generation) error.value = String(cause);
+    if (current === generation && !props.paused) error.value = String(cause);
   }
 }
 async function mutate(operation: string, args: Record<string, unknown>) {
@@ -78,5 +80,6 @@ watch(() => [props.projectId, props.targetId], () => {
   void refresh();
 }, { immediate: true });
 watch(offset, () => void refresh());
+watch(() => props.paused, (paused) => { if (paused) ++generation; });
 useContextVersion(() => props.projectId, () => void refresh());
 </script>

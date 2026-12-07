@@ -55,7 +55,7 @@ snoozedUntil: string | null,
  */
 host?: string, };
 
-export type ProjectKind = "workspace" | "personal";
+export type ProjectKind = "workspace" | "personal" | "assistant" | "bots";
 
 /**
  * Sets a project's logo, or removes it with `null`.

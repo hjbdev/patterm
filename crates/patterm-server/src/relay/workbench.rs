@@ -516,9 +516,10 @@ fn qualify_project(view: &View, mut project: ProjectWorkbench) -> ProjectWorkben
     project
 }
 
-/// `workbench.read {bots, since}`: this host's own records. The Rust
-/// server has no bot or assistant projects, so `bots` changes nothing.
+/// `workbench.read {bots, since}`: this host's own records. `bots` keeps
+/// hidden assistant and bot projects when true, and omits them otherwise.
 pub async fn serve_read(app: &App, params: Value) -> AppResult<Value> {
+    let with_bots = params["bots"].as_bool().unwrap_or(false);
     let since = match (
         params["since"]["epoch"].as_str(),
         params["since"]["version"].as_u64(),
@@ -526,7 +527,7 @@ pub async fn serve_read(app: &App, params: Value) -> AppResult<Value> {
         (Some(epoch), Some(version)) => Some((epoch.to_owned(), version)),
         _ => None,
     };
-    app.workbench.read_local(app, since).await
+    app.workbench.read_local(app, since, with_bots).await
 }
 
 /// This host's own records changed: paired hosts showing them read again.

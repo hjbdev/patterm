@@ -1,35 +1,39 @@
 <template>
   <SettingsSection title="Semantic search" description="Find conversations by meaning as well as by their words. The model and index stay on this host and run on its CPU." scope="history.semantic">
-    <SettingsRow label="Embedding model">
-      <template #description>{{ modelDescription }}</template>
-      <Button v-if="install?.status === 'downloading'" type="button" size="sm" variant="outline" :disabled="busy" @click="run(() => cancelEmbeddingModelInstall(host))">Cancel</Button>
-      <Button v-else-if="install?.status === 'installed'" type="button" size="sm" variant="outline" class="text-destructive hover:text-destructive" :disabled="busy" @click="remove">Remove…</Button>
-      <Button v-else type="button" size="sm" variant="outline" :disabled="busy || !state || install?.status === 'verifying'" @click="run(() => installEmbeddingModel(host))">{{ install?.status === 'error' ? 'Retry' : 'Install' }}</Button>
-      <template v-if="install?.status === 'downloading' || install?.status === 'error'" #below>
-        <div v-if="install.status === 'downloading'" class="h-1 overflow-hidden rounded-full bg-muted" role="progressbar" :aria-valuenow="percent" aria-valuemin="0" aria-valuemax="100" aria-label="Model download">
-          <div class="h-full bg-foreground/60 transition-[width] duration-300" :style="{ width: `${percent}%` }" />
-        </div>
-        <p v-else role="alert" class="text-xs text-destructive">{{ install.error }}</p>
-      </template>
-    </SettingsRow>
+    <p v-if="remoteLocalOnly" class="text-xs text-muted-foreground">Semantic search is managed directly on that host.</p>
+    <template v-else>
+      <SettingsRow label="Embedding model">
+        <template #description>{{ modelDescription }}</template>
+        <Button v-if="install?.status === 'downloading'" type="button" size="sm" variant="outline" :disabled="busy" @click="run(() => cancelEmbeddingModelInstall(host))">Cancel</Button>
+        <Button v-else-if="install?.status === 'installed'" type="button" size="sm" variant="outline" class="text-destructive hover:text-destructive" :disabled="busy" @click="remove">Remove…</Button>
+        <Button v-else type="button" size="sm" variant="outline" :disabled="busy || !state || install?.status === 'verifying'" @click="run(() => installEmbeddingModel(host))">{{ install?.status === 'error' ? 'Retry' : 'Install' }}</Button>
+        <template v-if="install?.status === 'downloading' || install?.status === 'error'" #below>
+          <div v-if="install.status === 'downloading'" class="h-1 overflow-hidden rounded-full bg-muted" role="progressbar" :aria-valuenow="percent" aria-valuemin="0" aria-valuemax="100" aria-label="Model download">
+            <div class="h-full bg-foreground/60 transition-[width] duration-300" :style="{ width: `${percent}%` }" />
+          </div>
+          <p v-else role="alert" class="text-xs text-destructive">{{ install.error }}</p>
+        </template>
+      </SettingsRow>
 
-    <SettingsRow label="Use semantic search" description="Adds related conversations to history search and the resume picker. Keyword search keeps working while the index builds." html-for="semantic-search-enabled" toggle :disabled="!installed && !state?.enabled">
-      <Switch id="semantic-search-enabled" :model-value="Boolean(state?.enabled)" :disabled="busy || (!installed && !state?.enabled)" @update:model-value="(value) => run(() => setSemanticSearchEnabled(value, host))" />
-    </SettingsRow>
+      <SettingsRow label="Use semantic search" description="Adds related conversations to history search and the resume picker. Keyword search keeps working while the index builds." html-for="semantic-search-enabled" toggle :disabled="!installed && !state?.enabled">
+        <Switch id="semantic-search-enabled" :model-value="Boolean(state?.enabled)" :disabled="busy || (!installed && !state?.enabled)" @update:model-value="(value) => run(() => setSemanticSearchEnabled(value, host))" />
+      </SettingsRow>
 
-    <SettingsRow v-if="installed || counts?.indexed" label="Index">
-      <template #description>{{ indexDescription }}</template>
-      <Button type="button" size="sm" variant="outline" :disabled="busy || !ready" @click="rebuild">Rebuild…</Button>
-      <template v-if="indexError" #below>
-        <p role="alert" class="text-xs text-destructive">{{ indexError }}</p>
-      </template>
-    </SettingsRow>
-    <p v-if="error" role="alert" class="text-xs text-destructive">{{ error }}</p>
+      <SettingsRow v-if="installed || counts?.indexed" label="Index">
+        <template #description>{{ indexDescription }}</template>
+        <Button type="button" size="sm" variant="outline" :disabled="busy || !ready" @click="rebuild">Rebuild…</Button>
+        <template v-if="indexError" #below>
+          <p role="alert" class="text-xs text-destructive">{{ indexError }}</p>
+        </template>
+      </SettingsRow>
+      <p v-if="error" role="alert" class="text-xs text-destructive">{{ error }}</p>
+    </template>
   </SettingsSection>
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, shallowRef } from 'vue';
+import { typedApi } from '../api/client';
 import { Button } from './ui/button';
 import { Switch } from './ui/switch';
 import SettingsRow from './settings/SettingsRow.vue';
@@ -38,7 +42,8 @@ import { useSettingsHost } from './settings/settingsHost';
 import { cancelEmbeddingModelInstall, installEmbeddingModel, rebuildSemanticIndex, removeEmbeddingModel, setSemanticSearchEnabled, useSemanticSearch, type SemanticSearchState } from '../lib/semanticSearch';
 
 const host = useSettingsHost().value;
-const { state } = useSemanticSearch(host);
+const remoteLocalOnly = Boolean(host && typedApi());
+const { state } = remoteLocalOnly ? { state: shallowRef<SemanticSearchState | null>(null) } : useSemanticSearch(host);
 const busy = ref(false);
 const error = ref('');
 
