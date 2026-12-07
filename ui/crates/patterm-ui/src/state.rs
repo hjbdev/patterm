@@ -1,7 +1,9 @@
 //! Application state, deterministic demo fixtures, and live server event sync.
 
+use std::collections::HashSet;
+
 use patterm_protocol::agents::AgentConversation;
-use patterm_protocol::conversation::{Change, MessageKind, Role};
+use patterm_protocol::conversation::{Change, Message, MessageKind, Role, Tool};
 use patterm_protocol::diffs::{DiffFileContents, DiffFileStatus, DiffScope, DiffSummary};
 use patterm_protocol::processes::ProcessKind;
 use patterm_protocol::socket::{ControlChange, TerminalStreamFailed};
@@ -9,6 +11,7 @@ use patterm_protocol::terminals::TerminalSubscribed;
 use patterm_protocol::workbench::{ProjectWorkbench, WorkbenchRead};
 use rune::TextEdit;
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
+use serde_json::Value;
 
 use crate::figure::FigureHost;
 use crate::net::{NetClient, NetCommand, NetEvent, default_server_url};
@@ -20,6 +23,12 @@ pub enum Tab {
     Terminal,
     Diff,
     Figure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MobileScreen {
+    Home,
+    Detail,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +91,9 @@ pub struct ChatRow {
     pub title: Option<String>,
     pub text: String,
     pub tool_name: Option<String>,
+    pub tool_target: Option<String>,
+    pub tool_command: Option<String>,
+    pub tool_failed: bool,
     pub streaming: bool,
 }
 
@@ -91,7 +103,9 @@ pub struct AppState {
     pub conn_detail: String,
     pub auth_error: Option<String>,
     pub tab: Tab,
+    pub mobile_screen: MobileScreen,
     pub drawer_open: bool,
+    pub project_menu_open: bool,
 
     pub projects: Vec<ProjectEntry>,
     pub sessions: Vec<SessionEntry>,
@@ -104,6 +118,7 @@ pub struct AppState {
     pub selected_worktree_id: Option<String>,
 
     pub messages: Vec<ChatRow>,
+    pub expanded_rows: HashSet<String>,
     pub conversation_status: String,
     pub inline_figure_open: bool,
     pub composer: TextEdit,
@@ -250,7 +265,9 @@ impl AppState {
             conn_detail: "Offline Demo".into(),
             auth_error: None,
             tab: Tab::Conversation,
+            mobile_screen: MobileScreen::Home,
             drawer_open: false,
+            project_menu_open: false,
             projects,
             sessions,
             processes,
@@ -260,6 +277,7 @@ impl AppState {
             selected_pty_id: Some("pty_1".into()),
             selected_worktree_id: Some("wt_spike".into()),
             messages,
+            expanded_rows: HashSet::new(),
             conversation_status: "streaming".into(),
             inline_figure_open: false,
             composer,
@@ -332,9 +350,29 @@ impl AppState {
         changed
     }
 
+    pub fn open_mobile_home(&mut self) {
+        self.mobile_screen = MobileScreen::Home;
+        self.drawer_open = false;
+        self.project_menu_open = false;
+    }
+
+    pub fn open_mobile_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.mobile_screen = MobileScreen::Detail;
+        self.drawer_open = false;
+        self.project_menu_open = false;
+    }
+
+    pub fn toggle_row_expanded(&mut self, key: &str) {
+        if !self.expanded_rows.remove(key) {
+            self.expanded_rows.insert(key.to_owned());
+        }
+    }
+
     pub fn select_project(&mut self, project_id: &str) {
         self.selected_project_id = Some(project_id.to_owned());
         self.drawer_open = false;
+        self.project_menu_open = false;
 
         if let Some(sess_id) = self
             .sessions
@@ -342,7 +380,7 @@ impl AppState {
             .find(|s| s.project_id == project_id)
             .map(|s| s.id.clone())
         {
-            self.select_session(&sess_id);
+            self.bind_session(&sess_id);
         }
         if let Some(pty_id) = self
             .processes
@@ -350,7 +388,7 @@ impl AppState {
             .find(|p| p.project_id == project_id && !p.pty_process_id.is_empty())
             .map(|p| p.pty_process_id.clone())
         {
-            self.select_pty(&pty_id);
+            self.bind_pty(&pty_id);
         }
         if let Some(wt_id) = self
             .worktrees
@@ -358,14 +396,20 @@ impl AppState {
             .find(|w| w.project_id == project_id)
             .map(|w| w.id.clone())
         {
-            self.select_worktree(&wt_id);
+            self.bind_worktree(&wt_id);
         }
     }
 
     pub fn select_session(&mut self, session_id: &str) {
-        self.selected_session_id = Some(session_id.to_owned());
+        self.bind_session(session_id);
         self.drawer_open = false;
+        self.project_menu_open = false;
         self.tab = Tab::Conversation;
+        self.mobile_screen = MobileScreen::Detail;
+    }
+
+    fn bind_session(&mut self, session_id: &str) {
+        self.selected_session_id = Some(session_id.to_owned());
 
         let proc_id = self
             .sessions
@@ -381,9 +425,15 @@ impl AppState {
     }
 
     pub fn select_pty(&mut self, pty_id: &str) {
-        self.selected_pty_id = Some(pty_id.to_owned());
+        self.bind_pty(pty_id);
         self.drawer_open = false;
+        self.project_menu_open = false;
         self.tab = Tab::Terminal;
+        self.mobile_screen = MobileScreen::Detail;
+    }
+
+    fn bind_pty(&mut self, pty_id: &str) {
+        self.selected_pty_id = Some(pty_id.to_owned());
 
         if let Some(net) = &self.net {
             if self.conn == ConnState::Live {
@@ -401,8 +451,15 @@ impl AppState {
     }
 
     pub fn select_worktree(&mut self, worktree_id: &str) {
-        self.selected_worktree_id = Some(worktree_id.to_owned());
+        self.bind_worktree(worktree_id);
         self.drawer_open = false;
+        self.project_menu_open = false;
+        self.tab = Tab::Diff;
+        self.mobile_screen = MobileScreen::Detail;
+    }
+
+    fn bind_worktree(&mut self, worktree_id: &str) {
+        self.selected_worktree_id = Some(worktree_id.to_owned());
         if let Some(net) = &self.net {
             if self.conn == ConnState::Live {
                 fetch_diff(net, worktree_id, self.diff_scope);
@@ -492,6 +549,9 @@ impl AppState {
             title: None,
             text: raw,
             tool_name: None,
+            tool_target: None,
+            tool_command: None,
+            tool_failed: false,
             streaming: false,
         });
     }
@@ -673,6 +733,9 @@ impl AppState {
                                 title: Some("Send failed".into()),
                                 text: err,
                                 tool_name: None,
+                                tool_target: None,
+                                tool_command: None,
+                                tool_failed: true,
                                 streaming: false,
                             });
                         }
@@ -844,15 +907,7 @@ impl AppState {
             .messages
             .into_iter()
             .enumerate()
-            .map(|(i, m)| ChatRow {
-                id: m.id,
-                role: m.role,
-                kind: m.kind,
-                title: m.title,
-                text: m.text,
-                tool_name: m.tool.map(|t| t.name),
-                streaming: streaming && i + 1 == len,
-            })
+            .map(|(i, m)| chat_row_from_message(m, streaming && i + 1 == len))
             .collect();
     }
 
@@ -866,15 +921,7 @@ impl AppState {
         for ev in events.events {
             match ev.change {
                 Change::Replace { message } => {
-                    let row = ChatRow {
-                        id: message.id.clone(),
-                        role: message.role,
-                        kind: message.kind,
-                        title: message.title,
-                        text: message.text,
-                        tool_name: message.tool.map(|t| t.name),
-                        streaming: false,
-                    };
+                    let row = chat_row_from_message(*message, false);
                     if let Some(existing) = self.messages.iter_mut().find(|r| r.id == row.id) {
                         *existing = row;
                     } else {
@@ -898,6 +945,9 @@ impl AppState {
                             title: None,
                             text: delta,
                             tool_name: None,
+                            tool_target: None,
+                            tool_command: None,
+                            tool_failed: false,
                             streaming: true,
                         });
                     }
@@ -1068,6 +1118,101 @@ fn url_encode_component(s: &str) -> String {
     out
 }
 
+fn chat_row_from_message(m: Message, streaming: bool) -> ChatRow {
+    let mut title = m.title;
+    let mut text = m.text;
+    let mut tool_name = None;
+    let mut tool_target = None;
+    let mut tool_command = None;
+    let mut tool_failed = false;
+
+    if let Some(tool) = m.tool {
+        let (label, target, cmd, output, failed) = classify_tool(&tool);
+        tool_name = Some(tool.name);
+        if title.is_none() {
+            title = Some(label);
+        }
+        tool_target = target;
+        tool_command = cmd;
+        tool_failed = failed;
+        if text.trim().is_empty() {
+            if let Some(out) = output {
+                text = out;
+            }
+        }
+    }
+
+    ChatRow {
+        id: m.id,
+        role: m.role,
+        kind: m.kind,
+        title,
+        text,
+        tool_name,
+        tool_target,
+        tool_command,
+        tool_failed,
+        streaming,
+    }
+}
+
+fn json_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
+    let obj = val.as_object()?;
+    for key in keys {
+        if let Some(s) = obj.get(*key).and_then(Value::as_str) {
+            if !s.trim().is_empty() {
+                return Some(s.trim());
+            }
+        }
+    }
+    None
+}
+
+fn classify_tool(tool: &Tool) -> (String, Option<String>, Option<String>, Option<String>, bool) {
+    let lower = tool.name.to_ascii_lowercase();
+    let input = tool.input.as_ref().unwrap_or(&Value::Null);
+    let state = tool.state.as_ref().unwrap_or(&Value::Null);
+    let result = tool.result.as_ref().unwrap_or(&Value::Null);
+
+    let cmd = json_str(input, &["commandLine", "CommandLine", "command", "cmd"]).map(str::to_owned);
+    let path = json_str(input, &["path", "Path", "file_path", "filePath", "target_file", "uri"])
+        .map(shorten_path);
+    let query = json_str(input, &["pattern", "query", "Query", "Pattern"]).map(str::to_owned);
+
+    let title = if lower.contains("run_command") || lower == "bash" || lower.contains("shell") {
+        "Run".to_owned()
+    } else if lower.contains("read_file") || lower == "read" || lower == "view_file" {
+        "Read".to_owned()
+    } else if lower.contains("edit_file") || lower == "edit" || lower.contains("write_file") || lower == "write" {
+        "Edit".to_owned()
+    } else if lower.contains("grep") || lower.contains("search") || lower == "glob" || lower.contains("find") {
+        "Search".to_owned()
+    } else if let (Some(srv), Some(t)) = (&tool.server, &tool.tool) {
+        format!("{srv}.{t}")
+    } else {
+        tool.name.clone()
+    };
+
+    let target = cmd.clone().or(path).or(query);
+    let output = json_str(result, &["output", "stdout", "stderr", "text", "error", "message"])
+        .or_else(|| json_str(state, &["output", "stdout", "stderr", "error"]))
+        .map(str::to_owned);
+    let failed = json_str(state, &["status"]) == Some("error")
+        || json_str(state, &["status"]) == Some("failed")
+        || json_str(result, &["error"]).is_some();
+
+    (title, target, cmd, output, failed)
+}
+
+fn shorten_path(path: &str) -> String {
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 3 {
+        path.to_owned()
+    } else {
+        parts[parts.len() - 3..].join("/")
+    }
+}
+
 fn build_demo_messages() -> Vec<ChatRow> {
     vec![
         ChatRow {
@@ -1075,26 +1220,47 @@ fn build_demo_messages() -> Vec<ChatRow> {
             role: Role::User,
             kind: MessageKind::Text,
             title: None,
-            text: "Build the Rune Phase 0 spike in an isolated worktree targeting desktop, WASM web, GPU terminal, diff review, and `@rune/ui` interactive figures.".into(),
+            text: "Build the Rune Phase 0 spike in an isolated worktree targeting desktop, WASM web, GPU terminal, diff review, and @rune/ui interactive figures.".into(),
             tool_name: None,
+            tool_target: None,
+            tool_command: None,
+            tool_failed: false,
             streaming: false,
         },
         ChatRow {
             id: "m2".into(),
             role: Role::Assistant,
             kind: MessageKind::Tool,
-            title: Some("run_command cargo check --target wasm32-unknown-unknown".into()),
-            text: "Finished `dev` profile in 0.66s (0 errors, 5 unit tests passing)".into(),
-            tool_name: Some("run_command".into()),
+            title: Some("Read".into()),
+            text: "pub struct WorkbenchSnapshot { pub projects: Vec<ProjectWorkbench>, ... }".into(),
+            tool_name: Some("read_file".into()),
+            tool_target: Some("crates/patterm-protocol/src/workbench.rs".into()),
+            tool_command: None,
+            tool_failed: false,
             streaming: false,
         },
         ChatRow {
             id: "m3".into(),
             role: Role::Assistant,
+            kind: MessageKind::Tool,
+            title: Some("Run".into()),
+            text: "Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.23s\nChecking patterm-ui v0.1.0\n0 warnings, 5 unit tests passing".into(),
+            tool_name: Some("run_command".into()),
+            tool_target: Some("cargo check --target wasm32-unknown-unknown".into()),
+            tool_command: Some("cargo check --manifest-path ui/Cargo.toml --target wasm32-unknown-unknown".into()),
+            tool_failed: false,
+            streaming: false,
+        },
+        ChatRow {
+            id: "m4".into(),
+            role: Role::Assistant,
             kind: MessageKind::Text,
             title: None,
             text: "## Rune UI Feasibility Summary\n\nThe shared `patterm-ui` crate targets both native Linux and `wasm32-unknown-unknown` from a single codebase:\n\n```rust\nCompositor::render(&mut self, f: &mut Frame<'_, AppState>) {\n    // Zero var<immediate> or storage buffers -> runs on WebGPU & WebGL2\n    f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {\n        if site.mark == TERM_SLOT { self.draw_slot(f.queue, pass, site); }\n    });\n}\n```\n\n- **Conversation**: `rune_kit::Markdown` streaming + `@mention` pill composer\n- **Terminal**: v3 binary damage decoder + `fontdue` `R8Unorm` atlas\n- **Diff & Figures**: `rune_kit::diff::DiffView` + `@rune/ui` PsychoScript VM".into(),
             tool_name: None,
+            tool_target: None,
+            tool_command: None,
+            tool_failed: false,
             streaming: true,
         },
     ]

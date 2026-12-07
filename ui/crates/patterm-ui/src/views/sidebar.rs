@@ -1,260 +1,334 @@
-//! Workbench sidebar listing projects, agent sessions, terminal processes, and worktrees.
+//! Desktop sidebar matching Patterm's borderless dark-zinc panel beside the floating card.
 
-use rune::{El, ScrollSpec, col, el, row, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit};
+use rune::{El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 
-use crate::state::{AppState, ConnState};
+use crate::state::{AppState, ConnState, Tab};
+use crate::theme::{self, icons};
 
-pub fn view(s: &AppState, k: &Kit, is_drawer: bool) -> El {
+pub fn view(s: &AppState) -> El {
+    let c = theme::c();
     let active_proj = s.selected_project_id.as_deref();
     let active_sess = s.selected_session_id.as_deref();
     let active_pty = s.selected_pty_id.as_deref();
     let active_wt = s.selected_worktree_id.as_deref();
-
-    let projects_list = col()
-        .key("sb-projects")
-        .gap(3.0)
-        .child(section_label("PROJECTS", k))
-        .children(s.projects.iter().map(|p| {
-            let selected = active_proj == Some(p.id.as_str());
-            let id = p.id.clone();
-            let mut r = row()
-                .key(format!("proj-{}", p.id))
-                .role("button")
-                .label(p.name.clone())
-                .w_full()
-                .px(8.0)
-                .py(6.0)
-                .radius(6.0)
-                .gap(6.0)
-                .center_y()
-                .fill(if selected { k.c.layer_02 } else { k.c.bg_base })
-                .on_press(move |st: &mut AppState| st.select_project(&id))
-                .child(
-                    text(p.name.clone())
-                        .font(if selected { k.ty.ui_medium } else { k.ty.ui })
-                        .color(if selected { k.c.text_base } else { k.c.text_weak })
-                        .grow(1.0)
-                        .truncate(),
-                );
-            if let Some(host) = &p.host {
-                r = r.child(
-                    text(host.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .single_line(),
-                );
-            }
-            r
-        }));
 
     let proj_sessions: Vec<_> = s
         .sessions
         .iter()
         .filter(|sess| active_proj.is_none_or(|pid| sess.project_id == pid))
         .collect();
-
-    let sessions_list = col()
-        .key("sb-sessions")
-        .gap(3.0)
-        .child(section_label("AGENTS", k))
-        .children(proj_sessions.into_iter().map(|sess| {
-            let selected = active_sess == Some(sess.id.as_str());
-            let id = sess.id.clone();
-            let dot_color = match sess.activity.as_str() {
-                "working" | "thinking" => k.c.success.icon,
-                "permission" | "question" => k.c.warning.icon,
-                "error" => k.c.danger.icon,
-                _ => k.c.text_muted,
-            };
-            let mut item = col()
-                .key(format!("sess-{}", sess.id))
-                .role("button")
-                .label(sess.title.clone())
-                .w_full()
-                .px(8.0)
-                .py(6.0)
-                .radius(6.0)
-                .gap(2.0)
-                .fill(if selected { k.c.layer_02 } else { k.c.bg_base })
-                .on_press(move |st: &mut AppState| st.select_session(&id))
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(el().w(6.0).h(6.0).radius(3.0).fill(dot_color))
-                        .child(
-                            text(sess.title.clone())
-                                .font(if selected { k.ty.ui_medium } else { k.ty.ui })
-                                .color(if selected { k.c.text_base } else { k.c.text_weak })
-                                .grow(1.0)
-                                .truncate(),
-                        ),
-                )
-                .child(
-                    row()
-                        .gap(6.0)
-                        .pl(12.0)
-                        .child(
-                            text(sess.harness.clone())
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .single_line(),
-                        )
-                        .children(sess.host.as_ref().map(|h| {
-                            text(format!("@{h}"))
-                                .font(k.ty.small)
-                                .color(k.c.text_muted)
-                                .single_line()
-                        }))
-                        .children(
-                            (sess.status == "running")
-                                .then(|| Badge::new(&sess.activity).variant(BadgeVariant::Subtle).build(k)),
-                        ),
-                );
-            if selected {
-                item = item.border(1.0, k.c.border_weak);
-            }
-            item
-        }));
-
     let proj_ptys: Vec<_> = s
         .processes
         .iter()
         .filter(|p| active_proj.is_none_or(|pid| p.project_id == pid))
         .collect();
-
-    let terminals_list = col()
-        .key("sb-terminals")
-        .gap(3.0)
-        .child(section_label("TERMINALS", k))
-        .children(proj_ptys.into_iter().map(|p| {
-            let selected = active_pty == Some(p.pty_process_id.as_str());
-            let pty_id = p.pty_process_id.clone();
-            row()
-                .key(format!("proc-{}", p.id))
-                .role("button")
-                .label(p.name.clone())
-                .w_full()
-                .px(8.0)
-                .py(5.0)
-                .radius(6.0)
-                .gap(6.0)
-                .center_y()
-                .fill(if selected { k.c.layer_02 } else { k.c.bg_base })
-                .on_press(move |st: &mut AppState| st.select_pty(&pty_id))
-                .child(text(">_").font(k.ty.mono).color(k.c.text_muted).single_line())
-                .child(
-                    text(p.name.clone())
-                        .font(k.ty.small)
-                        .color(if selected { k.c.text_base } else { k.c.text_weak })
-                        .grow(1.0)
-                        .truncate(),
-                )
-                .children(p.host.as_ref().map(|h| {
-                    text(h.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .single_line()
-                }))
-        }));
-
     let proj_worktrees: Vec<_> = s
         .worktrees
         .iter()
         .filter(|w| active_proj.is_none_or(|pid| w.project_id == pid))
         .collect();
 
-    let worktrees_list = col()
-        .key("sb-worktrees")
-        .gap(3.0)
-        .child(section_label("WORKTREES", k))
-        .children(proj_worktrees.into_iter().map(|w| {
-            let selected = active_wt == Some(w.id.as_str());
-            let wt_id = w.id.clone();
+    let active_project = s.active_project();
+    let proj_name = active_project
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "Projects".into());
+    let proj_host = active_project.and_then(|p| p.host.clone());
+
+    let mut switcher_col = col()
+        .key("sb-proj-header")
+        .w_full()
+        .gap(4.0)
+        .child(
             row()
-                .key(format!("wt-{}", w.id))
+                .key("sb-proj-toggle")
                 .role("button")
-                .label(w.branch.clone())
+                .label(format!("Switch project ({proj_name})"))
                 .w_full()
+                .h(34.0)
                 .px(8.0)
-                .py(5.0)
-                .radius(6.0)
-                .gap(6.0)
+                .gap(7.0)
+                .radius(8.0)
+                .continuous_corners()
                 .center_y()
-                .fill(if selected { k.c.layer_02 } else { k.c.bg_base })
-                .on_press(move |st: &mut AppState| {
-                    st.select_worktree(&wt_id);
-                    st.tab = crate::state::Tab::Diff;
+                .fill(c.frame)
+                .hover_fill(c.row_hover)
+                .press_fill(c.row_active)
+                .on_press(|st: &mut AppState| {
+                    st.project_menu_open = !st.project_menu_open;
                 })
+                .child(icon(&icons::FOLDER, 14.0).color(c.text_muted))
                 .child(
-                    text(w.branch.clone())
-                        .font(k.ty.small)
-                        .color(if selected { k.c.text_base } else { k.c.text_weak })
+                    text(proj_name)
+                        .font(TextStyle::new(14.0, 540.0).lh(18.0))
+                        .color(c.primary)
                         .grow(1.0)
                         .truncate(),
                 )
+                .children(proj_host.map(|h| {
+                    text(h)
+                        .font(TextStyle::new(11.5, 440.0).lh(14.0))
+                        .color(c.text_faint)
+                        .single_line()
+                }))
+                .children((!proj_sessions.is_empty()).then(|| {
+                    text(format!("{}", proj_sessions.len()))
+                        .font(TextStyle::new(12.0, 500.0).lh(14.0))
+                        .color(c.text_muted)
+                        .single_line()
+                }))
+                .child(icon(&icons::CHEVRON_DOWN, 14.0).color(c.text_muted)),
+        );
+
+    if s.project_menu_open {
+        let dropdown = col()
+            .key("sb-proj-dropdown")
+            .w_full()
+            .padding(4.0)
+            .gap(2.0)
+            .radius(9.0)
+            .continuous_corners()
+            .fill(c.popover)
+            .border(1.0, c.border_subtle)
+            .children(s.projects.iter().map(|p| {
+                let selected = active_proj == Some(p.id.as_str());
+                let id = p.id.clone();
+                row()
+                    .key(format!("sb-proj-{}", p.id))
+                    .role("button")
+                    .label(p.name.clone())
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(6.0)
+                    .radius(6.0)
+                    .center_y()
+                    .fill(if selected { c.row_active } else { c.popover })
+                    .hover_fill(c.row_hover)
+                    .on_press(move |st: &mut AppState| st.select_project(&id))
+                    .child(
+                        text(p.name.clone())
+                            .font(TextStyle::new(13.0, if selected { 520.0 } else { 440.0 }).lh(18.0))
+                            .color(if selected { c.primary } else { c.text_soft })
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    .children(p.host.as_ref().map(|h| {
+                        text(h.clone())
+                            .font(TextStyle::new(11.5, 400.0).lh(14.0))
+                            .color(c.text_faint)
+                            .single_line()
+                    }))
+                    .children(selected.then(|| icon(&icons::CHECK, 13.0).color(c.primary)))
+            }));
+        switcher_col = switcher_col.child(dropdown);
+    }
+
+    let sessions_list = col()
+        .key("sb-sessions")
+        .gap(2.0)
+        .children(proj_sessions.into_iter().map(|sess| {
+            let selected = s.tab == Tab::Conversation && active_sess == Some(sess.id.as_str());
+            let id = sess.id.clone();
+            let mut subtitle = sess.harness.clone();
+            if let Some(model) = &sess.model {
+                subtitle.push_str(" · ");
+                subtitle.push_str(model);
+            }
+            if let Some(host) = &sess.host {
+                subtitle.push_str(" · ");
+                subtitle.push_str(host);
+            }
+
+            row()
+                .key(format!("sess-{}", sess.id))
+                .role("button")
+                .label(sess.title.clone())
+                .w_full()
+                .px(8.0)
+                .py(7.0)
+                .gap(8.0)
+                .radius(8.0)
+                .continuous_corners()
+                .items_start()
+                .fill(if selected { c.row_active } else { c.frame })
+                .hover_fill(if selected { c.row_active } else { c.row_hover })
+                .on_press(move |st: &mut AppState| st.select_session(&id))
+                .child(col().pt(3.0).child(theme::status_dot(&sess.activity)))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(sess.title.clone())
+                                .font(TextStyle::new(13.8, if selected { 530.0 } else { 440.0 }).lh(19.0))
+                                .color(if selected { c.primary } else { c.text_soft })
+                                .truncate(),
+                        )
+                        .child(
+                            row()
+                                .gap(5.0)
+                                .center_y()
+                                .child(
+                                    icon(icons::harness_icon(&sess.harness), 11.5)
+                                        .color(c.text_faint),
+                                )
+                                .child(
+                                    text(subtitle)
+                                        .font(TextStyle::new(12.0, 400.0).lh(16.0))
+                                        .color(c.text_muted)
+                                        .truncate(),
+                                ),
+                        ),
+                )
         }));
 
-    let footer = col()
-        .key("sb-footer")
-        .pt(8.0)
-        .gap(6.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
-        .child(
-            text(s.conn_detail.clone())
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .truncate(),
-        )
-        .child(
-            row()
-                .gap(6.0)
-                .child(
-                    Button::new("Reconnect")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|st: &mut AppState| st.reconnect())
-                        .build(k),
-                )
-                .children((s.conn != ConnState::Demo).then(|| {
-                    Button::new("Demo")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Regular)
-                        .on_press(|st: &mut AppState| st.load_demo_data())
-                        .build(k)
-                })),
-        );
+    let terminals_list = (!proj_ptys.is_empty()).then(|| {
+        col()
+            .key("sb-terminals")
+            .gap(2.0)
+            .child(section_label("Terminals"))
+            .children(proj_ptys.into_iter().map(|p| {
+                let selected = s.tab == Tab::Terminal && active_pty == Some(p.pty_process_id.as_str());
+                let pty_id = p.pty_process_id.clone();
+                row()
+                    .key(format!("proc-{}", p.id))
+                    .role("button")
+                    .label(p.name.clone())
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .radius(8.0)
+                    .continuous_corners()
+                    .center_y()
+                    .fill(if selected { c.row_active } else { c.frame })
+                    .hover_fill(c.row_hover)
+                    .on_press(move |st: &mut AppState| st.select_pty(&pty_id))
+                    .child(icon(&icons::TERMINAL, 13.5).color(c.text_muted))
+                    .child(
+                        text(p.name.clone())
+                            .font(TextStyle::new(13.0, if selected { 520.0 } else { 440.0 }).lh(17.0))
+                            .color(if selected { c.primary } else { c.text_soft })
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    .children(p.host.as_ref().map(|h| {
+                        text(h.clone())
+                            .font(TextStyle::new(11.5, 400.0).lh(14.0))
+                            .color(c.text_faint)
+                            .single_line()
+                    }))
+            }))
+    });
+
+    let worktrees_list = (!proj_worktrees.is_empty()).then(|| {
+        col()
+            .key("sb-worktrees")
+            .gap(2.0)
+            .child(section_label("Worktrees"))
+            .children(proj_worktrees.into_iter().map(|w| {
+                let selected = s.tab == Tab::Diff && active_wt == Some(w.id.as_str());
+                let wt_id = w.id.clone();
+                row()
+                    .key(format!("wt-{}", w.id))
+                    .role("button")
+                    .label(w.branch.clone())
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .radius(8.0)
+                    .continuous_corners()
+                    .center_y()
+                    .fill(if selected { c.row_active } else { c.frame })
+                    .hover_fill(c.row_hover)
+                    .on_press(move |st: &mut AppState| st.select_worktree(&wt_id))
+                    .child(icon(&icons::BRANCH, 13.5).color(c.text_muted))
+                    .child(
+                        text(w.branch.clone())
+                            .font(TextStyle::new(13.0, if selected { 520.0 } else { 440.0 }).lh(17.0))
+                            .color(if selected { c.primary } else { c.text_soft })
+                            .grow(1.0)
+                            .truncate(),
+                    )
+            }))
+    });
 
     let scroll_body = col()
         .key("sb-scroll")
         .grow(1.0)
         .min_h(0.0)
         .w_full()
-        .gap(14.0)
+        .gap(16.0)
         .scroll(ScrollSpec::default())
-        .child(projects_list)
         .child(sessions_list)
-        .child(terminals_list)
-        .child(worktrees_list);
+        .children(terminals_list)
+        .children(worktrees_list);
+
+    let (conn_label, conn_dot) = match s.conn {
+        ConnState::Live => ("Live", c.success),
+        ConnState::Connecting => ("Connecting", c.warning),
+        ConnState::AuthRequired => ("Locked", c.warning),
+        ConnState::Disconnected => ("Offline", c.danger),
+        ConnState::Demo => ("Offline Demo", c.text_faint),
+    };
+
+    let footer = row()
+        .key("sb-footer")
+        .w_full()
+        .pt(8.0)
+        .px(6.0)
+        .gap(6.0)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell)
+        .child(el().w(6.5).h(6.5).radius(3.25).fill(conn_dot))
+        .child(
+            text(conn_label)
+                .font(TextStyle::new(12.0, 440.0).lh(15.0))
+                .color(c.text_muted)
+                .single_line(),
+        )
+        .child(spacer())
+        .children((s.conn != ConnState::Live).then(|| {
+            row()
+                .role("button")
+                .label("Reconnect")
+                .px(8.0)
+                .py(4.0)
+                .radius(6.0)
+                .fill(c.chip_bg)
+                .hover_fill(c.chip_hover)
+                .on_press(|st: &mut AppState| st.reconnect())
+                .child(
+                    text("Reconnect")
+                        .font(TextStyle::new(11.5, 500.0).lh(14.0))
+                        .color(c.text_soft)
+                        .single_line(),
+                )
+        }));
 
     col()
         .key("sidebar-panel")
-        .w(if is_drawer { 276.0 } else { 256.0 })
+        .w(258.0)
         .h_full()
         .min_h(0.0)
-        .padding(12.0)
+        .py(8.0)
+        .px(8.0)
         .gap(10.0)
-        .fill(k.c.layer_01)
-        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_weak)
+        .fill(c.frame)
+        .border_sides([0.0, 0.0, 0.0, 1.0], c.border_shell)
+        .child(switcher_col)
         .child(scroll_body)
         .child(footer)
 }
 
-fn section_label(label: &str, k: &Kit) -> El {
+fn section_label(label: &str) -> El {
+    let c = theme::c();
     text(label)
         .px(8.0)
-        .font(k.ty.small_medium)
-        .color(k.c.text_muted)
+        .pb(2.0)
+        .font(TextStyle::new(12.0, 500.0).lh(16.0))
+        .color(c.text_faint)
         .single_line()
 }

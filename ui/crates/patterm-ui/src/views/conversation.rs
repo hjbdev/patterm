@@ -1,152 +1,296 @@
-//! Streaming agent conversation view with markdown, tool calls, inline figure, and @mention composer.
+//! Streaming agent conversation view styled after Patterm's Vue transcript & floating composer.
 
 use patterm_protocol::conversation::{MessageKind, Role};
-use rune::{Cx, El, PillStyle, ScrollSpec, col, row, spacer, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Markdown, TextArea};
+use rune::{Cx, El, PillStyle, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune_kit::{Kit, Markdown, TextArea};
 
-use crate::state::AppState;
+use crate::state::{AppState, ChatRow, Tab};
+use crate::theme::{self, icons};
 
-pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
+pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
+    let c = theme::c();
     let session = s.active_session();
     let title = session
         .map(|it| it.title.clone())
-        .unwrap_or_else(|| "No active session".into());
-    let subtitle = session
-        .map(|it| {
-            let model = it.model.as_deref().unwrap_or("default");
-            format!("{} · {} · {}", it.harness, model, s.conversation_status)
-        })
-        .unwrap_or_default();
+        .unwrap_or_else(|| "Conversation".into());
+    let harness = session
+        .map(|it| it.harness.clone())
+        .unwrap_or_else(|| "agent".into());
+    let model = session
+        .and_then(|it| it.model.clone())
+        .unwrap_or_else(|| "default".into());
+    let activity = session
+        .map(|it| it.activity.clone())
+        .unwrap_or_else(|| "idle".into());
 
-    let header = row()
+    let active_proj_id = s.selected_project_id.as_deref();
+    let active_wt_branch = s
+        .selected_worktree_id
+        .as_deref()
+        .and_then(|id| s.worktrees.iter().find(|w| w.id == id))
+        .map(|w| w.branch.clone());
+    let proc_count = s
+        .processes
+        .iter()
+        .filter(|p| active_proj_id.is_none_or(|pid| p.project_id == pid))
+        .count();
+
+    let h_pad = if mobile { 12.0 } else { 24.0 };
+
+    let mut title_row = row()
+        .key("conv-title-row")
+        .w_full()
+        .gap(6.0)
+        .center_y();
+    if mobile {
+        title_row = title_row.child(super::mobile_back_btn());
+    }
+    title_row = title_row
+        .child(
+            text(title)
+                .font(TextStyle::new(if mobile { 16.0 } else { 15.5 }, 540.0).lh(21.0))
+                .color(c.primary)
+                .grow(1.0)
+                .truncate(),
+        )
+        .child(icon(icons::harness_icon(&harness), 13.5).color(c.text_muted))
+        .child(theme::status_dot(&activity));
+
+    let mut chips = row()
+        .key("conv-context-chips")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y();
+    chips = if mobile {
+        chips.scroll_x().scroll_edge_fade(14.0)
+    } else {
+        chips.flex_wrap()
+    };
+    if let Some(branch) = active_wt_branch {
+        chips = chips.child(theme::context_chip(
+            &icons::BRANCH,
+            branch,
+            false,
+            |st: &mut AppState| {
+                st.tab = Tab::Diff;
+            },
+        ));
+    }
+    if proc_count > 0 {
+        let label = if proc_count == 1 {
+            "1 terminal".to_owned()
+        } else {
+            format!("{proc_count} terminals")
+        };
+        chips = chips.child(theme::context_chip(
+            &icons::TERMINAL,
+            label,
+            false,
+            |st: &mut AppState| {
+                st.tab = Tab::Terminal;
+            },
+        ));
+    }
+    chips = chips.child(theme::context_chip(
+        &icons::CUBE,
+        if s.inline_figure_open {
+            "Hide figure"
+        } else {
+            "Figure"
+        },
+        s.inline_figure_open,
+        |st: &mut AppState| {
+            st.inline_figure_open = !st.inline_figure_open;
+        },
+    ));
+
+    let header = col()
         .key("conv-header")
         .w_full()
-        .px(16.0)
-        .py(10.0)
-        .gap(10.0)
-        .center_y()
-        .fill(k.c.layer_01)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
-        .child(
-            col()
-                .grow(1.0)
-                .gap(2.0)
-                .child(
-                    text(title)
-                        .font(k.ty.body_medium)
-                        .color(k.c.text_base)
-                        .truncate(),
-                )
-                .child(
-                    text(subtitle)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .truncate(),
-                ),
-        )
-        .child(
-            Button::new(if s.inline_figure_open {
-                "Hide Figure"
-            } else {
-                "Inline Figure"
-            })
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Regular)
-            .on_press(|st: &mut AppState| {
-                st.inline_figure_open = !st.inline_figure_open;
-            })
-            .build(k),
-        );
+        .max_w(800.0)
+        .self_center()
+        .px(h_pad)
+        .pt(if mobile { 6.0 } else { 14.0 })
+        .pb(10.0)
+        .gap(8.0)
+        .fill(c.surface)
+        .child(title_row)
+        .child(chips);
+
+    let md_style = theme::patterm_markdown_style(k);
+    let grouped_rows = render_grouped_messages(s, &md_style, mobile);
 
     let transcript = col()
-        .key("conv-transcript")
+        .key("conv-transcript-scroll")
         .grow(1.0)
+        .min_w(0.0)
         .min_h(0.0)
         .w_full()
-        .padding(16.0)
-        .gap(12.0)
         .scroll(ScrollSpec::stick_bottom())
-        .children(s.messages.iter().map(|m| render_row(m, k)))
-        .children(s.inline_figure_open.then(|| {
+        .scroll_edge_fade(16.0)
+        .child(
             col()
-                .key("conv-inline-figure")
-                .mt(4.0)
-                .child(s.figure.view(cx))
-        }));
+                .key("conv-transcript-col")
+                .w_full()
+                .max_w(800.0)
+                .self_center()
+                .px(if mobile { 14.0 } else { 24.0 })
+                .pt(8.0)
+                .pb(20.0)
+                .gap(16.0)
+                .children(grouped_rows)
+                .children(s.inline_figure_open.then(|| {
+                    col()
+                        .key("conv-inline-figure")
+                        .w_full()
+                        .min_w(0.0)
+                        .pt(4.0)
+                        .child(s.figure.view(cx))
+                })),
+        );
 
-    let pill_bg = k.c.info.bg;
-    let pill_fg = k.c.info.fg;
-    let pill_border = k.c.info.border;
+    let mention_chip_btn = |id: &'static str, label: &'static str| -> El {
+        row()
+            .role("button")
+            .label(format!("Insert {label}"))
+            .h(26.0)
+            .px(8.0)
+            .radius(6.0)
+            .center_y()
+            .fill(c.chip_bg)
+            .hover_fill(c.chip_hover)
+            .press_fill(c.chip_active)
+            .on_press(move |st: &mut AppState| st.insert_mention_pill(id, label))
+            .child(
+                text(label)
+                    .font(TextStyle::new(12.0, 440.0).lh(14.0))
+                    .color(c.text_muted)
+                    .single_line(),
+            )
+    };
 
-    let mention_bar = row()
-        .key("conv-mentions")
+    let wt_chip_btn = row()
+        .role("button")
+        .label("Insert worktree mention")
+        .h(26.0)
+        .px(8.0)
+        .radius(6.0)
+        .center_y()
+        .fill(c.chip_bg)
+        .hover_fill(c.chip_hover)
+        .press_fill(c.chip_active)
+        .on_press(|st: &mut AppState| {
+            let branch = st
+                .selected_worktree_id
+                .as_deref()
+                .and_then(|id| st.worktrees.iter().find(|w| w.id == id))
+                .map(|w| w.branch.clone())
+                .unwrap_or_else(|| "rune-ui-spike".into());
+            st.insert_mention_pill("wt:active", &format!("@{branch}"));
+        })
+        .child(
+            text(if mobile { "@wt" } else { "@worktree" })
+                .font(TextStyle::new(12.0, 440.0).lh(14.0))
+                .color(c.text_muted)
+                .single_line(),
+        );
+
+    let mut toolbar_row = row()
+        .key("conv-composer-bar")
+        .w_full()
+        .px(10.0)
+        .pb(8.0)
+        .pt(2.0)
         .gap(6.0)
         .center_y()
         .child(
-            text("Attach:")
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .single_line(),
-        )
-        .child(
-            Button::new("@patterm-ui")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.insert_mention_pill("pkg:patterm-ui", "@patterm-ui"))
-                .build(k),
-        )
-        .child(
-            Button::new("@worktree")
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| {
-                    let branch = st
-                        .selected_worktree_id
-                        .as_deref()
-                        .and_then(|id| st.worktrees.iter().find(|w| w.id == id))
-                        .map(|w| w.branch.clone())
-                        .unwrap_or_else(|| "rune-ui-spike".into());
-                    st.insert_mention_pill("wt:active", &format!("@{branch}"));
-                })
-                .build(k),
-        )
-        .child(spacer())
-        .child(
-            Button::new("Send")
-                .variant(ButtonVariant::Contrast)
-                .control_size(ControlSize::Regular)
-                .on_press(|st: &mut AppState| st.send_chat_message())
-                .build(k),
+            col()
+                .w(24.0)
+                .h(24.0)
+                .center()
+                .child(icon(icons::harness_icon(&harness), 14.0).color(c.text_muted)),
         );
 
-    let composer = col()
-        .key("conv-composer")
-        .w_full()
-        .px(16.0)
-        .py(10.0)
-        .gap(8.0)
-        .fill(k.c.layer_01)
-        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_weak)
+    if !mobile {
+        toolbar_row = toolbar_row.child(
+            text(model)
+                .font(TextStyle::new(12.5, 440.0).lh(16.0))
+                .color(c.text_muted)
+                .single_line(),
+        );
+    }
+
+    let mention_bg = c.mention_bg;
+    let mention_fg = c.mention_fg;
+    let mention_border = c.mention_border;
+
+    toolbar_row = toolbar_row
+        .child(mention_chip_btn("pkg:patterm-ui", "@patterm-ui"))
+        .child(wt_chip_btn)
+        .child(spacer())
         .child(
-            TextArea::new(&s.composer)
-                .placeholder("Message agent (Cmd/Ctrl+Enter to send)...")
-                .label("Message composer")
-                .width(None)
-                .auto_grow(2, 6)
-                .pill_style(move |_| {
-                    PillStyle::new()
-                        .bg(pill_bg)
-                        .fg(pill_fg)
-                        .ring(pill_border, 1.0)
-                        .radius(4.0)
-                        .pad_x(6.0)
-                        .margin_x(2.0)
-                })
-                .on_edit(|st: &mut AppState| &mut st.composer)
-                .on_submit(|st: &mut AppState, _| st.send_chat_message())
-                .build(k),
+            row()
+                .key("conv-send-btn")
+                .role("button")
+                .label("Send message")
+                .w(32.0)
+                .h(32.0)
+                .radius(16.0)
+                .center()
+                .fill(c.primary)
+                .hover_brightness(0.92)
+                .press_scale(0.94)
+                .on_press(|st: &mut AppState| st.send_chat_message())
+                .child(icon(&icons::ARROW_UP, 16.0).color(c.primary_fg)),
+        );
+
+    let composer_card = col()
+        .key("conv-composer-card")
+        .w_full()
+        .fill(c.composer_bg)
+        .border(1.0, c.border_subtle)
+        .radius(16.0)
+        .continuous_corners()
+        .shadow(2.0, 12.0, rune::Color::BLACK.alpha(0.35))
+        .child(
+            col()
+                .w_full()
+                .px(8.0)
+                .pt(6.0)
+                .pb(2.0)
+                .child(
+                    TextArea::new(&s.composer)
+                        .plain()
+                        .placeholder("Message agent...")
+                        .label("Message composer")
+                        .width(None)
+                        .auto_grow(1, 6)
+                        .pill_style(move |_| {
+                            PillStyle::new()
+                                .bg(mention_bg)
+                                .fg(mention_fg)
+                                .ring(mention_border, 1.0)
+                                .radius(5.0)
+                                .pad_x(6.0)
+                                .margin_x(2.0)
+                        })
+                        .on_edit(|st: &mut AppState| &mut st.composer)
+                        .on_submit(|st: &mut AppState, _| st.send_chat_message())
+                        .build(k),
+                ),
         )
-        .child(mention_bar);
+        .child(toolbar_row);
+
+    let composer_wrap = col()
+        .key("conv-composer-wrap")
+        .w_full()
+        .max_w(800.0)
+        .self_center()
+        .px(if mobile { 10.0 } else { 24.0 })
+        .pb(if mobile { 10.0 } else { 14.0 })
+        .pt(4.0)
+        .child(composer_card);
 
     col()
         .key("conv-pane")
@@ -155,106 +299,394 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         .min_h(0.0)
         .w_full()
         .h_full()
+        .fill(c.surface)
         .child(header)
         .child(transcript)
-        .child(composer)
+        .child(composer_wrap)
 }
 
-fn render_row(m: &crate::state::ChatRow, k: &Kit) -> El {
-    match m.kind {
-        MessageKind::Tool => col()
-            .key(format!("row-{}", m.id))
+fn render_grouped_messages(
+    s: &AppState,
+    md_style: &rune_kit::MarkdownStyle,
+    mobile: bool,
+) -> Vec<El> {
+    let mut out = Vec::new();
+    let msgs = &s.messages;
+    let mut i = 0;
+
+    while i < msgs.len() {
+        let kind = msgs[i].kind;
+        if kind == MessageKind::Tool || kind == MessageKind::Reasoning {
+            let start = i;
+            while i < msgs.len()
+                && (msgs[i].kind == MessageKind::Tool || msgs[i].kind == MessageKind::Reasoning)
+            {
+                i += 1;
+            }
+            let slice = &msgs[start..i];
+            if slice.len() == 1 {
+                out.push(render_single_quiet_row(s, &slice[0], false));
+            } else {
+                out.push(render_tool_group(s, slice));
+            }
+            continue;
+        }
+
+        out.push(render_text_or_notice(&msgs[i], md_style, mobile));
+        i += 1;
+    }
+
+    out
+}
+
+fn render_tool_group(s: &AppState, rows: &[ChatRow]) -> El {
+    let c = theme::c();
+    let group_key = format!("grp-{}", rows[0].id);
+    let open = s.expanded_rows.contains(&group_key);
+
+    let tool_count = rows.iter().filter(|r| r.kind == MessageKind::Tool).count();
+    let label = if tool_count > 0 {
+        let names: Vec<String> = rows
+            .iter()
+            .filter(|r| r.kind == MessageKind::Tool)
+            .filter_map(|r| r.title.clone().or_else(|| r.tool_name.clone()))
+            .take(3)
+            .collect();
+        let tail = if names.is_empty() {
+            format!("{tool_count} tools")
+        } else if tool_count > names.len() {
+            format!("{} (+{})", names.join(", "), tool_count - names.len())
+        } else {
+            names.join(", ")
+        };
+        ("Used ".to_owned(), tail)
+    } else {
+        ("Thought".to_owned(), String::new())
+    };
+
+    let toggle_key = group_key.clone();
+    let header = row()
+        .key(format!("hdr-{group_key}"))
+        .role("button")
+        .label(format!("{} {}", label.0, label.1))
+        .w_full()
+        .px(2.0)
+        .py(5.0)
+        .gap(5.0)
+        .radius(6.0)
+        .center_y()
+        .opacity(if open { 1.0 } else { 0.62 })
+        .hover_fill(c.row_hover)
+        .on_press(move |st: &mut AppState| st.toggle_row_expanded(&toggle_key))
+        .child(
+            text(label.0)
+                .font(TextStyle::new(13.0, 440.0).lh(18.0))
+                .color(c.text_muted)
+                .single_line(),
+        )
+        .children((!label.1.is_empty()).then(|| {
+            text(label.1)
+                .font(TextStyle::new(13.0, 500.0).lh(18.0))
+                .color(c.primary)
+                .shrink()
+                .truncate()
+        }))
+        .child(icon(
+            if open {
+                &icons::CHEVRON_DOWN
+            } else {
+                &icons::CHEVRON_RIGHT
+            },
+            13.0,
+        )
+        .color(c.text_muted));
+
+    let mut container = col().key(group_key).w_full().min_w(0.0).gap(4.0).child(header);
+    if open {
+        container = container.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .pl(14.0)
+                .gap(4.0)
+                .children(rows.iter().map(|r| render_single_quiet_row(s, r, true))),
+        );
+    }
+    container
+}
+
+fn render_single_quiet_row(s: &AppState, m: &ChatRow, nested: bool) -> El {
+    let c = theme::c();
+    let open = s.expanded_rows.contains(&m.id);
+    let key = m.id.clone();
+
+    if m.kind == MessageKind::Reasoning {
+        let toggle_key = key.clone();
+        let header = row()
+            .key(format!("reason-hdr-{key}"))
+            .role("button")
+            .label("Reasoning")
             .w_full()
-            .px(10.0)
-            .py(8.0)
+            .px(if nested { 8.0 } else { 2.0 })
+            .py(4.0)
+            .gap(6.0)
             .radius(6.0)
-            .gap(4.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_weak)
+            .center_y()
+            .opacity(if open || nested { 0.9 } else { 0.62 })
+            .hover_fill(c.row_hover)
+            .on_press(move |st: &mut AppState| st.toggle_row_expanded(&toggle_key))
             .child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        Badge::new(m.tool_name.as_deref().unwrap_or("tool"))
-                            .variant(BadgeVariant::Subtle)
-                            .mono()
-                            .build(k),
-                    )
-                    .children(m.title.as_ref().map(|t| {
-                        text(t.clone())
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_base)
-                            .truncate()
-                    })),
+                text("Thought")
+                    .font(TextStyle::new(13.0, 460.0).lh(18.0))
+                    .color(c.text_muted)
+                    .single_line(),
             )
-            .children((!m.text.is_empty()).then(|| {
+            .child(icon(
+                if open {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                },
+                13.0,
+            )
+            .color(c.text_muted));
+
+        let mut block = col().key(format!("row-{}", m.id)).w_full().min_w(0.0).child(header);
+        if open {
+            block = block.child(
                 text(m.text.clone())
-                    .font(k.ty.mono)
-                    .color(k.c.text_muted)
+                    .px(8.0)
+                    .py(4.0)
+                    .font(TextStyle::new(13.0, 400.0).lh(19.0))
+                    .color(c.text_muted)
                     .wrap()
-            })),
-        MessageKind::Notice => col()
+                    .selectable(true),
+            );
+        }
+        return block;
+    }
+
+    let title = m
+        .title
+        .clone()
+        .or_else(|| m.tool_name.clone())
+        .unwrap_or_else(|| "Tool".into());
+    let target = m.tool_target.clone().unwrap_or_default();
+    let has_detail = m.tool_command.is_some() || !m.text.trim().is_empty();
+    let toggle_key = key.clone();
+
+    let mut header = row()
+        .key(format!("tool-hdr-{key}"))
+        .role("button")
+        .label(format!("{title} {target}"))
+        .w_full()
+        .min_w(0.0)
+        .px(if nested { 8.0 } else { 2.0 })
+        .py(4.5)
+        .gap(8.0)
+        .radius(6.0)
+        .center_y()
+        .opacity(if open { 1.0 } else if nested { 0.85 } else { 0.62 })
+        .hover_fill(c.row_hover)
+        .on_press(move |st: &mut AppState| st.toggle_row_expanded(&toggle_key))
+        .child(
+            text(title)
+                .font(TextStyle::new(13.0, 460.0).lh(18.0))
+                .color(if m.tool_failed { c.danger } else { c.primary })
+                .single_line(),
+        );
+
+    if !target.is_empty() {
+        header = header.child(
+            text(target)
+                .font(TextStyle::new(13.0, 400.0).lh(18.0))
+                .color(c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    } else {
+        header = header.child(spacer());
+    }
+
+    if has_detail {
+        header = header.child(
+            icon(
+                if open {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                },
+                13.0,
+            )
+            .color(c.text_faint),
+        );
+    }
+
+    let mut container = col()
+        .key(format!("row-{}", m.id))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(header);
+
+    if open && has_detail {
+        let mut block = col()
+            .key(format!("tool-block-{}", m.id))
+            .w_full()
+            .min_w(0.0)
+            .radius(10.0)
+            .continuous_corners()
+            .fill(c.tool_block_bg)
+            .border(1.0, c.border_subtle);
+
+        if let Some(cmd) = &m.tool_command {
+            let has_out = !m.text.trim().is_empty();
+            let mut cmd_row = row()
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .items_start()
+                .fill(rune::Color::WHITE.alpha(0.025))
+                .child(
+                    text("$")
+                        .font(TextStyle::new(12.5, 500.0).mono().lh(19.0))
+                        .color(c.success)
+                        .single_line(),
+                )
+                .child(
+                    text(cmd.clone())
+                        .font(TextStyle::new(12.5, 400.0).mono().lh(19.0))
+                        .color(c.text_soft)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap()
+                        .selectable(true),
+                );
+            if has_out {
+                cmd_row = cmd_row.border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell);
+            }
+            block = block.child(cmd_row);
+        }
+
+        if !m.text.trim().is_empty() {
+            let preview = cap_lines(&m.text, 16);
+            block = block.child(
+                text(preview)
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .font(TextStyle::new(12.5, 400.0).mono().lh(19.0))
+                    .color(if m.tool_failed { c.danger } else { c.text_muted })
+                    .wrap()
+                    .selectable(true),
+            );
+        }
+
+        container = container.child(block);
+    }
+
+    container
+}
+
+fn render_text_or_notice(
+    m: &ChatRow,
+    md_style: &rune_kit::MarkdownStyle,
+    mobile: bool,
+) -> El {
+    let c = theme::c();
+    match m.kind {
+        MessageKind::Notice => row()
             .key(format!("row-{}", m.id))
             .w_full()
-            .padding(10.0)
-            .radius(6.0)
-            .fill(k.c.warning.bg)
-            .border(1.0, k.c.warning.border)
+            .min_w(0.0)
+            .py(2.0)
+            .gap(6.0)
+            .items_start()
+            .child(
+                col().pt(2.0).child(
+                    icon(&icons::WARNING, 13.0).color(if m.tool_failed {
+                        c.danger
+                    } else {
+                        c.warning
+                    }),
+                ),
+            )
             .child(
                 text(m.text.clone())
-                    .font(k.ty.small)
-                    .color(k.c.warning.fg)
-                    .wrap(),
+                    .font(TextStyle::new(12.5, 400.0).lh(18.0))
+                    .color(if m.tool_failed {
+                        c.danger
+                    } else {
+                        c.text_muted
+                    })
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap()
+                    .selectable(true),
             ),
-        MessageKind::Reasoning | MessageKind::Text => {
-            let is_user = m.role == Role::User;
-            let fill = if is_user {
-                k.c.layer_02
-            } else {
-                k.c.bg_base
-            };
-            let label = if is_user {
-                "You"
-            } else if m.kind == MessageKind::Reasoning {
-                "Reasoning"
-            } else {
-                "Agent"
-            };
-            let mut card = col()
+        _ if m.role == Role::User => row()
+            .key(format!("row-{}", m.id))
+            .w_full()
+            .justify_end()
+            .child(
+                col()
+                    .max_w(if mobile { 300.0 } else { 540.0 })
+                    .px(14.0)
+                    .py(9.5)
+                    .radius(14.0)
+                    .continuous_corners()
+                    .fill(c.muted)
+                    .child(
+                        text(m.text.clone())
+                            .font(TextStyle::new(14.0, 400.0).lh(21.0))
+                            .color(c.primary)
+                            .wrap()
+                            .selectable(true),
+                    ),
+            ),
+        _ => {
+            let mut body = col()
                 .key(format!("row-{}", m.id))
                 .w_full()
-                .padding(12.0)
-                .radius(8.0)
+                .min_w(0.0)
                 .gap(8.0)
-                .fill(fill);
-            if is_user {
-                card = card.border(1.0, k.c.border_weak);
+                .child(
+                    Markdown::new(&m.text)
+                        .streaming(m.streaming)
+                        .selectable(true)
+                        .scroll_wide(true)
+                        .wrap_anywhere(true)
+                        .render(md_style),
+                );
+            if m.streaming {
+                body = body.child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(el().w(6.0).h(6.0).radius(3.0).fill(c.success))
+                        .child(
+                            text("Working...")
+                                .font(TextStyle::new(12.0, 440.0).lh(16.0))
+                                .color(c.text_muted)
+                                .single_line(),
+                        ),
+                );
             }
-            card.child(
-                row()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        text(label)
-                            .font(k.ty.small_medium)
-                            .color(if is_user {
-                                k.c.text_accent
-                            } else {
-                                k.c.text_muted
-                            })
-                            .single_line(),
-                    )
-                    .children(
-                        m.streaming
-                            .then(|| Badge::new("streaming").variant(BadgeVariant::Accent).build(k)),
-                    ),
-            )
-            .child(
-                Markdown::new(&m.text)
-                    .streaming(m.streaming)
-                    .build(k),
-            )
+            body
         }
+    }
+}
+
+fn cap_lines(s: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = s.lines().collect();
+    if lines.len() <= max_lines {
+        s.to_owned()
+    } else {
+        let hidden = lines.len() - max_lines;
+        let tail = lines[lines.len() - max_lines..].join("\n");
+        format!("... ({hidden} earlier lines)\n{tail}")
     }
 }

@@ -4,6 +4,7 @@ pub mod figure;
 pub mod net;
 pub mod state;
 pub mod terminal;
+pub mod theme;
 pub mod views;
 
 use patterm_kit_imports::*;
@@ -13,7 +14,7 @@ mod patterm_kit_imports {
 }
 
 use crate::net::{NetClient, default_server_url};
-use crate::state::{AppState, Tab};
+use crate::state::{AppState, MobileScreen, Tab};
 use crate::terminal::TerminalCompositor;
 
 const SCENES: &[(&str, fn(&mut AppState))] = &[
@@ -21,19 +22,30 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.tab = Tab::Conversation;
         s.drawer_open = false;
     }),
+    ("mobile-home", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Home;
+        s.drawer_open = false;
+        s.project_menu_open = false;
+    }),
     ("mobile", |s| {
         s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
         s.drawer_open = false;
+        s.project_menu_open = false;
     }),
     ("terminal", |s| {
         s.tab = Tab::Terminal;
+        s.mobile_screen = MobileScreen::Detail;
     }),
     ("diff", |s| {
         s.tab = Tab::Diff;
+        s.mobile_screen = MobileScreen::Detail;
         s.toggle_diff_mode(DiffMode::Split);
     }),
     ("figure", |s| {
         s.tab = Tab::Figure;
+        s.mobile_screen = MobileScreen::Detail;
     }),
 ];
 

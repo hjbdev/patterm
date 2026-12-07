@@ -4,9 +4,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::{Cx, El, Tx, col, text};
-use rune_kit::{Badge, BadgeVariant, BarChart, MarkdownStyle};
+use rune_kit::{Badge, BadgeVariant, BarChart};
 use rune_psychoscript::{Data, HostNode, Metrics, Palette, Script, ScriptOptions, Sources, default_palette};
 use serde_json::Value;
+
+use crate::theme;
 
 const DEMO_FIGURE_JS: &str = include_str!("demo_figure.js");
 
@@ -33,8 +35,8 @@ impl FigureHost {
         let answers_sink = answers.clone();
 
         let mermaid_node = HostNode::new("mermaid", |args| {
-            let dark = args.dark();
-            let kit = rune_theme_opencode::kit(dark);
+            let p = theme::c();
+            let kit = theme::patterm_kit();
             let src = args
                 .content()
                 .or_else(|| args.string("src"))
@@ -44,17 +46,17 @@ impl FigureHost {
                 return Ok(col()
                     .padding(12.0)
                     .radius(8.0)
-                    .fill(kit.c.layer_02)
-                    .border(1.0, kit.c.border_weak)
+                    .fill(p.tool_block_bg)
+                    .border(1.0, p.border_subtle)
                     .child(text("Empty mermaid diagram").font(kit.ty.small).color(kit.c.text_muted)));
             }
-            let style = MarkdownStyle::from_kit(kit);
+            let style = theme::patterm_markdown_style(kit);
             let diagram = rune_kit::mermaid::render(src, &style).unwrap_or_else(|| {
                 col()
                     .padding(12.0)
                     .radius(8.0)
-                    .fill(kit.c.layer_02)
-                    .border(1.0, kit.c.border_weak)
+                    .fill(p.tool_block_bg)
+                    .border(1.0, p.border_subtle)
                     .child(
                         text(src)
                             .font(kit.ty.mono)
@@ -67,8 +69,7 @@ impl FigureHost {
         .props(|name| matches!(name, "src"));
 
         let bar_chart_node = HostNode::new("barChart", |args| {
-            let dark = args.dark();
-            let kit = rune_theme_opencode::kit(dark);
+            let kit = theme::patterm_kit();
             let key = args.string("key").unwrap_or("figure-bars").to_owned();
             let unit = args.string("unit").unwrap_or("").to_owned();
             let mut chart = BarChart::new(key);
@@ -93,8 +94,7 @@ impl FigureHost {
         .props(|name| matches!(name, "bars" | "horizontal" | "label" | "unit"));
 
         let badge_node = HostNode::new("badge", |args| {
-            let dark = args.dark();
-            let kit = rune_theme_opencode::kit(dark);
+            let kit = theme::patterm_kit();
             let label = args
                 .content()
                 .or_else(|| args.string("label"))
@@ -115,7 +115,7 @@ impl FigureHost {
         sources.insert("init.js", js);
 
         let options = ScriptOptions::new()
-            .palette(opencode_palette())
+            .palette(patterm_palette())
             .node(mermaid_node)
             .node(bar_chart_node)
             .node(badge_node)
@@ -183,26 +183,26 @@ impl FigureHost {
     }
 }
 
-fn opencode_palette() -> Palette {
+fn patterm_palette() -> Palette {
     let base = default_palette();
     Rc::new(move |name, dark| {
-        let kit = rune_theme_opencode::kit(dark);
+        let p = theme::c();
         Some(match name {
-            "bg" => kit.c.bg_base,
-            "card" => kit.c.layer_01,
-            "card-border" => kit.c.border_weak,
-            "text" => kit.c.text_base,
-            "text-secondary" => kit.c.text_muted,
-            "separator" => kit.c.border_weak,
-            "hover" => kit.c.hover,
-            "press" => kit.c.pressed,
-            "control-off" => kit.c.layer_02,
-            "control-track" => kit.c.border_base,
-            "indicator" => kit.c.bg_accent,
-            "accent" => kit.c.bg_accent,
-            "success" => kit.c.success.fg,
-            "warning" => kit.c.warning.fg,
-            "danger" => kit.c.danger.fg,
+            "bg" => p.surface,
+            "card" => p.composer_bg,
+            "card-border" => p.border_subtle,
+            "text" => p.primary,
+            "text-secondary" => p.text_muted,
+            "separator" => p.border_shell,
+            "hover" => p.row_hover,
+            "press" => p.row_active,
+            "control-off" => p.muted,
+            "control-track" => p.border_strong,
+            "indicator" => p.accent_blue,
+            "accent" => p.accent_blue,
+            "success" => p.success,
+            "warning" => p.warning,
+            "danger" => p.danger,
             _ => return base(name, dark),
         })
     })

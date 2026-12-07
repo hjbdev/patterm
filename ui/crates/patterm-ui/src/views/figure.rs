@@ -1,37 +1,47 @@
 //! Interactive `@rune/ui` PsychoScript figure view with VM telemetry and recorded `patterm.answer` responses.
 
-use rune::{Cx, El, ScrollSpec, col, row, spacer, text};
+use rune::{Cx, El, ScrollSpec, TextStyle, col, icon, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit};
 
 use crate::state::AppState;
+use crate::theme::{self, icons};
 
-pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
+pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
+    let c = theme::c();
     let figure_el = s.figure.view(cx);
     let metrics = s.figure.metrics();
     let answers = s.figure.answers();
 
-    let header = row()
+    let mut header = row()
         .key("fig-toolbar")
         .w_full()
-        .px(16.0)
+        .min_w(0.0)
+        .px(if mobile { 8.0 } else { 16.0 })
         .py(8.0)
         .gap(8.0)
         .center_y()
-        .fill(k.c.layer_01)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+        .fill(c.surface)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell);
+
+    if mobile {
+        header = header.child(super::mobile_back_btn());
+    }
+
+    header = header
+        .child(icon(&icons::CUBE, 15.0).color(c.text_muted))
         .child(
             text(s.figure.title().to_owned())
-                .font(k.ty.body_medium)
-                .color(k.c.text_base)
-                .single_line(),
+                .font(TextStyle::new(14.5, 540.0).lh(20.0))
+                .color(c.primary)
+                .truncate(),
         )
-        .child(
+        .children((!mobile).then(|| {
             Badge::new("rune-psychoscript")
                 .variant(BadgeVariant::Accent)
-                .build(k),
-        )
+                .build(k)
+        }))
         .child(spacer())
-        .child(
+        .children((!mobile).then(|| {
             text(format!(
                 "renders {} · vm calls {} · {:.1} ms",
                 metrics.renders,
@@ -39,9 +49,9 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                 metrics.vm_time.as_secs_f64() * 1000.0
             ))
             .font(k.ty.mono)
-            .color(k.c.text_muted)
-            .single_line(),
-        )
+            .color(c.text_muted)
+            .single_line()
+        }))
         .child(
             Button::new("Reset VM")
                 .variant(ButtonVariant::Outline)
@@ -55,9 +65,10 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         .w_full()
         .padding(14.0)
         .gap(8.0)
-        .radius(10.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak)
+        .radius(12.0)
+        .continuous_corners()
+        .fill(c.composer_bg)
+        .border(1.0, c.border_subtle)
         .child(
             row()
                 .gap(8.0)
@@ -65,7 +76,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                 .child(
                     text("Host Bridge Log (patterm.answer)")
                         .font(k.ty.small_medium)
-                        .color(k.c.text_base),
+                        .color(c.primary),
                 )
                 .child(spacer())
                 .children((!answers.is_empty()).then(|| {
@@ -79,7 +90,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         .children(if answers.is_empty() {
             vec![text("Click a decision button inside the sandboxed figure above to emit patterm.answer(...) events to the Rust host.")
                 .font(k.ty.small)
-                .color(k.c.text_muted)
+                .color(c.text_muted)
                 .wrap()]
         } else {
             answers
@@ -91,10 +102,10 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                         .w_full()
                         .px(10.0)
                         .py(6.0)
-                        .radius(6.0)
+                        .radius(8.0)
                         .gap(8.0)
                         .center_y()
-                        .fill(k.c.layer_02)
+                        .fill(c.muted)
                         .child(
                             Badge::new(a.id)
                                 .variant(BadgeVariant::Success)
@@ -104,13 +115,13 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                         .child(
                             text(a.label)
                                 .font(k.ty.small_medium)
-                                .color(k.c.text_base),
+                                .color(c.primary),
                         )
                         .child(spacer())
                         .child(
                             text(a.value.to_string())
                                 .font(k.ty.mono)
-                                .color(k.c.text_muted),
+                                .color(c.text_muted),
                         )
                 })
                 .collect()
@@ -121,11 +132,17 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         .grow(1.0)
         .min_h(0.0)
         .w_full()
-        .padding(16.0)
-        .gap(14.0)
         .scroll(ScrollSpec::default())
-        .child(figure_el)
-        .child(answers_card);
+        .child(
+            col()
+                .w_full()
+                .max_w(860.0)
+                .self_center()
+                .padding(if mobile { 12.0 } else { 20.0 })
+                .gap(14.0)
+                .child(figure_el)
+                .child(answers_card),
+        );
 
     col()
         .key("fig-pane")
@@ -134,6 +151,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         .min_h(0.0)
         .w_full()
         .h_full()
+        .fill(c.surface)
         .child(header)
         .child(scroll)
 }

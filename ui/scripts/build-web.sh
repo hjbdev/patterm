@@ -45,7 +45,7 @@ cat >"$OUT_DIR/index.html" <<'HTML'
         padding: 0;
         width: 100%;
         height: 100%;
-        background: #151515;
+        background: #080808;
         color: #fafafa;
         font-family: system-ui, -apple-system, sans-serif;
         overflow: hidden;

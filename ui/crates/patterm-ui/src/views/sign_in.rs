@@ -1,11 +1,13 @@
 //! Sign-in gate when the live `patterm-server` requires a password.
 
-use rune::{El, col, row, text};
+use rune::{El, TextStyle, col, row, text};
 use rune_kit::{Button, ButtonVariant, Callout, ControlSize, Kit, TextInput};
 
 use crate::state::AppState;
+use crate::theme;
 
 pub fn view(s: &AppState, k: &Kit) -> El {
+    let c = theme::c();
     let server_label = if s.server_url.is_empty() {
         "Current Origin".to_owned()
     } else {
@@ -14,24 +16,27 @@ pub fn view(s: &AppState, k: &Kit) -> El {
 
     let card = col()
         .key("sign-in-card")
-        .w(380.0)
+        .w_full()
+        .max_w(380.0)
         .padding(24.0)
-        .gap(14.0)
-        .radius(12.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak)
+        .gap(16.0)
+        .radius(14.0)
+        .continuous_corners()
+        .fill(c.surface)
+        .border(1.0, c.border_shell)
+        .shadow(4.0, 20.0, rune::Color::BLACK.alpha(0.5))
         .child(
             col()
                 .gap(4.0)
                 .child(
                     text("Sign in to Patterm")
-                        .font(k.ty.body_medium)
-                        .color(k.c.text_base),
+                        .font(TextStyle::new(16.0, 600.0).lh(22.0))
+                        .color(c.primary),
                 )
                 .child(
                     text(format!("Server: {server_label}"))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
+                        .font(TextStyle::new(12.5, 400.0).lh(17.0))
+                        .color(c.text_muted),
                 ),
         )
         .children(s.auth_error.as_ref().map(|err| {
@@ -72,7 +77,8 @@ pub fn view(s: &AppState, k: &Kit) -> El {
     col()
         .w_full()
         .h_full()
-        .fill(k.c.bg_base)
+        .padding(16.0)
+        .fill(c.frame)
         .center()
         .child(card)
 }

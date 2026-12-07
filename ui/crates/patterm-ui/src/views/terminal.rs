@@ -1,16 +1,32 @@
 //! Live GPU-composited terminal view backed by `TERM_SLOT` and v3 binary PTY frames.
 
-use rune::{El, Key, KeyEvent, el, row, col, spacer, text};
+use rune::{El, Key, KeyEvent, TextStyle, col, el, row, spacer, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit};
 
 use crate::state::AppState;
 use crate::terminal::{TERM_SLOT, cell_metrics_pt};
+use crate::theme::{self, icons};
 
-pub fn view(s: &AppState, k: &Kit) -> El {
+pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
+    let c = theme::c();
     let active_pty = s.selected_pty_id.as_deref();
-    let term_bg = rune::color::hex("#151515").unwrap_or(k.c.bg_base);
 
-    let pty_chips = row().gap(6.0).center_y().children(
+    let mut header = row()
+        .key("term-header")
+        .w_full()
+        .min_w(0.0)
+        .px(if mobile { 8.0 } else { 16.0 })
+        .py(8.0)
+        .gap(8.0)
+        .center_y()
+        .fill(c.surface)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell);
+
+    if mobile {
+        header = header.child(super::mobile_back_btn());
+    }
+
+    let pty_chips = row().gap(4.0).min_w(0.0).center_y().children(
         s.processes
             .iter()
             .filter(|p| {
@@ -18,19 +34,13 @@ pub fn view(s: &AppState, k: &Kit) -> El {
                     .as_deref()
                     .is_none_or(|pid| p.project_id == pid)
             })
-            .take(6)
+            .take(if mobile { 3 } else { 6 })
             .map(|p| {
                 let selected = active_pty == Some(p.pty_process_id.as_str());
                 let pty_id = p.pty_process_id.clone();
-                Button::new(p.name.clone())
-                    .variant(if selected {
-                        ButtonVariant::Neutral
-                    } else {
-                        ButtonVariant::Ghost
-                    })
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |st: &mut AppState| st.select_pty(&pty_id))
-                    .build(k)
+                theme::context_chip(&icons::TERMINAL, p.name.clone(), selected, move |st: &mut AppState| {
+                    st.select_pty(&pty_id);
+                })
             }),
     );
 
@@ -44,26 +54,18 @@ pub fn view(s: &AppState, k: &Kit) -> El {
             .build(k)
     };
 
-    let header = row()
-        .key("term-header")
-        .w_full()
-        .px(16.0)
-        .py(8.0)
-        .gap(8.0)
-        .center_y()
-        .fill(k.c.layer_01)
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_weak)
+    header = header
         .child(pty_chips)
         .child(spacer())
-        .child(
+        .children((!mobile).then(|| {
             text(format!(
                 "{}x{}",
                 s.terminal_grid.cols, s.terminal_grid.rows
             ))
-            .font(k.ty.mono)
-            .color(k.c.text_muted)
-            .single_line(),
-        )
+            .font(TextStyle::new(12.0, 440.0).mono().lh(16.0))
+            .color(c.text_muted)
+            .single_line()
+        }))
         .child(ctrl_badge)
         .children((!s.terminal_controlling).then(|| {
             Button::new("Take control")
@@ -83,7 +85,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         .role("region")
         .label("Interactive terminal surface")
         .effect(TERM_SLOT)
-        .effect_fallback(term_bg)
+        .effect_fallback(c.surface)
         .on_layout(|st: &mut AppState, rect| {
             let (cw, ch) = cell_metrics_pt(13.0);
             let cols = ((rect[2] - 20.0) / cw).floor().max(10.0) as u16;
@@ -104,7 +106,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         .grow(1.0)
         .min_h(0.0)
         .w_full()
-        .fill(term_bg)
+        .fill(c.surface)
         .child(canvas);
 
     col()
@@ -114,6 +116,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         .min_h(0.0)
         .w_full()
         .h_full()
+        .fill(c.surface)
         .child(header)
         .child(canvas_frame)
 }
