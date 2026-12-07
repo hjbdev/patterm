@@ -697,20 +697,61 @@ pub async fn stop_project(app: &App, project_id: &str) -> AppResult<()> {
     Ok(())
 }
 
-pub async fn rename(app: &App, process_id: &str, name: &str) -> AppResult<()> {
+#[derive(Clone, Copy)]
+pub enum RenameSource {
+    User,
+    Agent,
+}
+
+/// Returns false when an agent tries to replace an owner's title.
+pub async fn rename(app: &App, id: &str, name: &str, source: RenameSource) -> AppResult<bool> {
     let name = valid_name(name)?;
+    let mut tx = app.db.begin().await?;
+    let session: Option<(String, Option<String>, bool)> = sqlx::query_as(
+        "select id, process_id, title_set_by_user from sessions
+         where id = ?1 or process_id = ?1
+         order by id = ?1 desc, exited_at is null desc, started_at desc, id desc limit 1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let from_user = matches!(source, RenameSource::User);
+    if let Some((session_id, _, title_set_by_user)) = &session {
+        if *title_set_by_user && !from_user {
+            return Ok(false);
+        }
+        sqlx::query("update sessions set display_name = ?, title_set_by_user = ? where id = ?")
+            .bind(name)
+            .bind(from_user)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let process_id = session
+        .as_ref()
+        .and_then(|(_, process_id, _)| process_id.as_deref())
+        .unwrap_or(id);
     let renamed = sqlx::query("update processes set name = ?, updated_at = ? where id = ?")
         .bind(name)
         .bind(now_iso())
         .bind(process_id)
-        .execute(app.db.write())
+        .execute(&mut *tx)
         .await?
         .rows_affected();
-    if renamed == 0 {
-        return Err(not_found(process_id));
+    if renamed == 0 && session.is_none() {
+        return Err(not_found(id));
+    }
+    tx.commit().await?;
+    if let Some((session_id, _, _)) = session {
+        if let Ok(history) = app.history.get() {
+            history
+                .queue
+                .enqueue(crate::history::Action::SyncTitle(session_id.clone()));
+        }
+        crate::search::reindex_session(&app.db, &session_id).await;
     }
     events::data_changed(app, &[ChangeTopic::Workbench]).await;
-    Ok(())
+    Ok(true)
 }
 
 /// Matches running rows to what the hosts hold at start-up. A terminal the
