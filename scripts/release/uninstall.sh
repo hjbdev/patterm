@@ -46,8 +46,8 @@ if command -v systemctl >/dev/null 2>&1; then
   # Quit semantics: the web service, then every terminal and Integrated host.
   # A unit that isn't loaded fails to stop, so check what is still running instead.
   systemctl --user stop patterm.service 2>/dev/null || true
-  systemctl --user stop 'patterm-terminal@*.service' 'patterm-integrated-*' 2>/dev/null || true
-  if running="$(systemctl --user list-units --plain --no-legend --state=active,activating,deactivating,reloading 'patterm.service' 'patterm-terminal@*' 'patterm-integrated-*' 2>/dev/null)"; then
+  systemctl --user stop 'patterm-terminal@*.service' 'patterm-integrated-*' 'patterm-host-*' 2>/dev/null || true
+  if running="$(systemctl --user list-units --plain --no-legend --state=active,activating,deactivating,reloading 'patterm.service' 'patterm-terminal@*' 'patterm-integrated-*' 'patterm-host-*' 2>/dev/null)"; then
     if [[ -n "$running" ]]; then
       printf 'error: these Patterm units are still running, so nothing was removed:\n%s\nStop them, then run uninstall.sh again.\n' "$running" >&2
       exit 1
