@@ -7876,6 +7876,26 @@ async fn agent_files_search_and_resolve_prompt_files() {
         );
         assert!(std::fs::metadata(path).expect("original kept").is_file());
     }
+    // Rich Text in a code page Patterm can't read still goes as its source.
+    let japanese = br"{\rtf1\ansi\ansicpg932 \'82\'a0\par}";
+    let source = upload("Japanese.rtf", japanese.to_vec()).await;
+    let (_, attachments) = resolve(
+        app,
+        "process_files",
+        &[],
+        &[AgentAttachment {
+            path: source,
+            name: Some("Japanese.rtf".into()),
+            mime: None,
+        }],
+    )
+    .await
+    .expect("Rich Text source resolved");
+    assert_eq!(attachments[0].mime, "text/plain");
+    assert_eq!(
+        std::fs::read(&attachments[0].path).expect("source"),
+        japanese.to_vec()
+    );
 
     let archive = upload("Contract.docx", word_package("application/zip", "x")).await;
     let macros = upload(

@@ -71,11 +71,13 @@ export class UploadService {
     const name = suppliedName?.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 255) || path.basename(real);
     if (isZip(buffer) || isRtf(buffer)) {
       // A document goes to its agent as text; any other archive is refused, as before.
-      const { format, text } = await extractDocument(buffer).catch((error: unknown) => {
+      const extracted = await extractDocument(buffer).catch((error: unknown) => {
+        // Rich Text that can't be read, such as Japanese, goes as its source text, as before.
+        if (isRtf(buffer)) return null;
         if (error instanceof DocumentError && error.problem !== 'not-document') throw new Error(error.message);
         throw new Error(UNRECOGNISED);
       });
-      return this.documentText(real, name, format, text);
+      if (extracted) return this.documentText(real, name, extracted.format, extracted.text);
     }
     if (isCompoundFile(buffer) && /\.docx?$/i.test(name)) {
       throw new Error("Password-protected Word documents and older .doc files aren't supported. Save it as a Word document (.docx) without a password.");

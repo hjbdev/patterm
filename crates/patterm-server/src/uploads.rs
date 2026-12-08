@@ -176,17 +176,27 @@ impl Uploads {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
-        if documents::is_zip(&bytes) || documents::is_rtf(&bytes) {
-            // Any other archive is refused, as before.
-            let (format, text) = tokio::task::spawn_blocking(move || documents::extract(&bytes))
-                .await
-                .map_err(|_| DescribeError::Unavailable)?
-                .map_err(|error| match error {
-                    documents::DocumentError::NotDocument => DescribeError::Unrecognised,
-                    error => DescribeError::Document(error),
-                })?;
-            return self.document_text(real, name, format, &text).await;
-        }
+        let bytes = if documents::is_zip(&bytes) || documents::is_rtf(&bytes) {
+            let (bytes, extracted) = tokio::task::spawn_blocking(move || {
+                let extracted = documents::extract(&bytes);
+                (bytes, extracted)
+            })
+            .await
+            .map_err(|_| DescribeError::Unavailable)?;
+            match extracted {
+                Ok((format, text)) => return self.document_text(real, name, format, &text).await,
+                // Rich Text that can't be read, such as Japanese, goes as its
+                // source text, as before.
+                Err(_) if documents::is_rtf(&bytes) => bytes,
+                // Any other archive is refused, as before.
+                Err(documents::DocumentError::NotDocument) => {
+                    return Err(DescribeError::Unrecognised);
+                }
+                Err(error) => return Err(DescribeError::Document(error)),
+            }
+        } else {
+            bytes
+        };
         if documents::is_compound_file(&bytes) && is_word_name(&name) {
             return Err(DescribeError::LegacyWord);
         }
