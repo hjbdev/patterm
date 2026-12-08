@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Bots, the assistant included, no longer get the HTML figure tools: `html_render`, `html_preview` and the `template_*` tools leave their catalogue and `help`, and calls (direct or through `execute`) are refused, so bot chat stays plain text. Project agents keep them, and figures already saved in transcripts still render. `help` for one tool now refuses a tool unavailable to the caller, as its calls do.
 - Removed the `timer_set` MCP tool (folded into `automation_create` one-shot `at` triggers) while keeping reactive process-wait tools (`timer_fire_when_reported_*`, `timer_fire_when_idle_*`, `wait_for_pattern`).
 - Linux releases (`.github/workflows/release.yml`) and the repo-root source installer (`build.sh`, `install.sh`, `update.sh`) now build, package, and deploy the Rust server (`patterm-server`, `patterm-host`, `patterm-mcp`, and `patterm-shell`) with `install.sh` / `update.sh --migrate` (plus optional `--secrets-key` and `--reserve-gib`) automating the one-time cutover from TypeScript installs while keeping untouched `.ts-backup-*` data and unit backups.
 - The Rust server runs on plain `axum` and `sqlx` (`database::Database` single-writer + multi-reader pools, squashed `.sql` migrations, explicit `Arc<AppState>` (`App`), and `events::dispatch`), with unified `ApiRouter` route registration and `patterm-protocol` `schemars` + `tool_family` metadata.

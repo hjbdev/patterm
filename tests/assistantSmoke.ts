@@ -581,6 +581,18 @@ async function main(): Promise<void> {
     assert.ok(!registry.publicTools({ identity: null }).some(({ name }) => projectTools.includes(name)), 'an anonymous socket caller is not offered them');
     await assert.rejects(registry.call('assistant_project_list', {}, { remote: { host_id: 'h', host_name: 'peer', project_id: 'p' } }), /only the assistant/, 'a paired host cannot manage projects');
 
+    // Bots and the assistant answer in text: HTML figures stay with project agents.
+    agent('bot-b', 'p', 'bot');
+    for (const [identity, allowed] of [['mcp-worker-p', true], [liveIdentity.mcp_identity, false], ['mcp-bot-b', false]] as const) {
+      const catalog = registry.publicTools({ identity }).map(({ name }) => name);
+      assert.equal(catalog.includes('html_render'), allowed, `html_render in ${identity}'s catalogue`);
+      if (allowed) assert.equal(registry.helpPublic('html_render', { identity }).name, 'html_render');
+      else assert.throws(() => registry.helpPublic('html_render', { identity }), /not available to bots/, `${identity} cannot read html_render's help`);
+      const searched = await registry.callPublic('help', { query: 'html' }, { identity }) as { tools: Array<{ name: string }> };
+      assert.equal(searched.tools.some(({ name }) => name === 'html_render'), allowed, `help search for ${identity}`);
+      if (!allowed) await assert.rejects(registry.callPublic('html_render', { title: 'Card', html: '<p>x</p>' }, { identity }), /not available to bots/);
+    }
+
     const listProjects = async () => (await registry.callPublic('assistant_project_list', {}, assistantIdentity) as { projects: Array<{ project_id: string; name: string; path: string }> }).projects;
     assert.deepEqual((await listProjects()).map((project) => project.project_id), ['p', 'q'], 'lists workspace projects, not the assistant\'s own');
     assert.equal((await listProjects())[0]!.path, dir);
