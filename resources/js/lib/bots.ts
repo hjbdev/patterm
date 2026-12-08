@@ -177,7 +177,10 @@ export async function sendBotMessage(args: {
   process_id: string;
   text: string;
   attachments?: AgentAttachment[];
-}): Promise<{ message: BotMessage; delivery: AgentSent }> {
+  // The client's own ID for the message: a repeat send returns the stored
+  // message instead of delivering it again.
+  client_message_id?: string;
+}): Promise<{ message: BotMessage; delivery: AgentSent | null }> {
   if (!window.patterm.socketCall) {
     throw new Error('Bot messaging requires an active socket connection');
   }
@@ -186,7 +189,8 @@ export async function sendBotMessage(args: {
     process_id: args.process_id,
     text: args.text,
     ...(args.attachments?.length ? { attachments: args.attachments } : {}),
-  }) as { message: BotMessage; delivery: AgentSent };
+    ...(args.client_message_id ? { client_message_id: args.client_message_id } : {}),
+  }) as { message: BotMessage; delivery: AgentSent | null };
 }
 
 // Restarts a running bot from a page that isn't showing its conversation,

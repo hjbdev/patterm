@@ -26,6 +26,7 @@ import type { TerminalService } from '../app/Services/TerminalService';
 import { TimelineService } from '../app/Services/TimelineService';
 import { botHidden, botHomeProjectId, botLine, botLinkTarget, botRows, botShownIn, hiddenFromBot, isGlobalBot } from '../resources/js/lib/bots';
 import { randomLook } from '../resources/js/lib/faces';
+import { chatRows, localMessage, rowKey, upsertMessage, withLocalRows } from '../resources/js/lib/botChat';
 import type { ProjectWorkbench, SessionRecord } from '../resources/js/types';
 import { createTestMcpRegistry } from './fixtures/McpRegistryFixture';
 import { removeTree } from './fixtures/TempTree';
@@ -36,6 +37,34 @@ const bot = (id: string, name: string, extra: Partial<Bot> = {}): Bot => botInpu
 });
 
 async function main(): Promise<void> {
+  // Bot chat: a sent message keeps one row from the optimistic bubble to the
+  // server's copy, whichever of the reply and the live event lands first.
+  {
+    const at = (minute: number) => `2026-12-08T10:${String(minute).padStart(2, '0')}:00.000Z`;
+    const stored = (id: string, minute: number, role: 'user' | 'bot', clientMessageId?: string) => ({
+      id, botId: 'assistant', role, channel: 'patterm' as const, text: id, metadata: clientMessageId ? { clientMessageId } : {}, createdAt: at(minute)
+    });
+    const local = localMessage('assistant', 'c1', ' hi ', [{ path: '/tmp/a.png', name: 'a.png' }], at(3));
+    assert.equal(local.text, 'hi');
+    assert.equal(rowKey(local), 'c1');
+    let list = [stored('m1', 1, 'bot'), local];
+    const confirmed = stored('msg_9', 3, 'user', 'c1');
+    list = upsertMessage(list, confirmed);
+    assert.deepEqual(list.map((m) => m.id), ['m1', 'msg_9']);
+    // The second copy finds the row already there.
+    list = upsertMessage(list, confirmed);
+    assert.deepEqual(list.map((m) => m.id), ['m1', 'msg_9']);
+    assert.equal(rowKey(list[1]!), 'c1');
+    // A reload keeps sends still on their way and drops ones the server has.
+    const pendingRow = localMessage('assistant', 'c2', 'later', [], at(4));
+    assert.deepEqual(withLocalRows([stored('m1', 1, 'bot'), confirmed], [stored('m1', 1, 'bot'), local, pendingRow]).map((m) => m.id), ['m1', 'msg_9', 'local:c2']);
+    // Runs: same sender within five minutes joins; a quarter hour apart stamps.
+    const rows = chatRows([stored('a', 0, 'user'), stored('b', 2, 'user'), stored('c', 3, 'bot'), stored('d', 30, 'bot')], (iso) => iso.slice(0, 10), () => 'Today');
+    assert.deepEqual(rows.map((r) => [r.stamp, r.joinsAbove, r.endsRun]), [[true, false, false], [false, true, true], [false, false, true], [true, false, true]]);
+    assert.equal(rows[0]!.dayLabel, 'Today');
+    assert.equal(rows[3]!.dayLabel, '');
+  }
+
   // Avatars: one emoji, a small picture, and the kind's own field.
   assert.equal(isSingleEmoji('🦊'), true);
   assert.equal(isSingleEmoji('👩‍💻'), true, 'a joined emoji is one character');

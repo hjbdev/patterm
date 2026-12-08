@@ -8667,6 +8667,85 @@ async fn voice_start_over_socket_requires_the_controlling_client() {
     assert_eq!(empty_sdp["error"], "A WebRTC offer is required");
 }
 
+#[tokio::test]
+async fn bot_send_with_a_client_message_id_never_delivers_twice() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let server = server_with(port, None, None).await;
+    let app = &server.app;
+    app.0.bots.ready(&app.0);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    run_sql(
+        &app.db,
+        "insert or replace into settings (key, value, updated_at) values
+           ('bots.v1', json('{\"userName\":null,\"bots\":[{\"id\":\"assistant\",\"name\":\"Assistant\",\"enabled\":true,\"harness\":\"codex\",\"voice\":{\"enabled\":false},\"focus\":false,\"digests\":false,\"requests\":false,\"purview\":{\"kind\":\"all\"}}]}'), '2026-12-01T00:00:00.000Z');
+         insert into projects (id, name, path, created_at, updated_at, kind) values
+           ('project_assistant', 'Assistant', '/tmp/assistant', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z', 'assistant');
+         insert into processes (id, project_id, kind, name, status, activity, created_at, updated_at) values
+           ('process_assistant', 'project_assistant', 'agent', 'Assistant', 'running', 'idle', '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z');
+         insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at) values
+           ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z');
+         insert into bot_messages (id, bot_id, role, channel, text, metadata, created_at) values
+           ('msg_stored', 'assistant', 'user', 'patterm', 'hello', json('{\"clientMessageId\":\"client_1\"}'), '2026-12-01T00:00:01.000Z');",
+    )
+    .await
+    .expect("seed bot session");
+    let router = app.clone().into_router();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+    });
+    let mut first = Client::connect(port, Some(&origin)).await.expect("client");
+    first
+        .call(
+            "patterm:agent:subscribe",
+            json!({ "process_id": "process_assistant", "subscribed": true }),
+        )
+        .await;
+    let send = |client_message_id: &str| {
+        json!({
+            "bot_id": "assistant",
+            "process_id": "process_assistant",
+            "text": "hello",
+            "client_message_id": client_message_id,
+        })
+    };
+    let count = || async {
+        sqlx::query_scalar::<_, i64>("select count(*) from bot_messages where role = 'user'")
+            .fetch_one(app.db.read())
+            .await
+            .expect("count")
+    };
+
+    // A retry of a message that was stored returns it and delivers nothing:
+    // this bot has no live host, so a delivery would fail.
+    let retried = first.call("patterm:bot:send", send("client_1")).await;
+    assert_eq!(
+        retried["result"]["message"]["id"], "msg_stored",
+        "{retried}"
+    );
+    assert_eq!(retried["result"]["delivery"], serde_json::Value::Null);
+    assert_eq!(
+        retried["result"]["message"]["metadata"]["clientMessageId"],
+        "client_1"
+    );
+    assert_eq!(count().await, 1);
+
+    // A new message really is delivered; failing, it stores nothing, so the
+    // client can retry it.
+    let failed = first.call("patterm:bot:send", send("client_2")).await;
+    assert!(failed["error"].is_string(), "{failed}");
+    assert_eq!(count().await, 1);
+    let too_long = first.call("patterm:bot:send", send(&"x".repeat(129))).await;
+    assert_eq!(too_long["error"], "Client message ID is too long");
+}
+
 /// Direct assistant holds are internal: the caller/process/project tuple is
 /// re-read in the writer, the row and its non-counted mark commit together,
 /// no body enters the event, and active report timers are untouched.
