@@ -67,6 +67,17 @@ wasm-bindgen \
   --out-name app \
   "$WASM_IN"
 
+cat >"$OUT_DIR/boot.js" <<'JS'
+import init from './app.js';
+
+init().catch((err) => {
+  const pre = document.createElement('pre');
+  pre.id = 'boot-error';
+  pre.textContent = 'Patterm WASM boot failed:\n' + String(err);
+  document.body.appendChild(pre);
+});
+JS
+
 cat >"$OUT_DIR/index.html" <<'HTML'
 <!doctype html>
 <html lang="en">
@@ -96,15 +107,9 @@ cat >"$OUT_DIR/index.html" <<'HTML'
     </style>
   </head>
   <body>
-    <script type="module">
-      import init from './app.js';
-      init().catch((err) => {
-        const pre = document.createElement('pre');
-        pre.id = 'boot-error';
-        pre.textContent = 'Patterm WASM boot failed:\n' + String(err);
-        document.body.appendChild(pre);
-      });
-    </script>
+    <!-- An external module keeps the bundle compatible with Patterm's CSP
+         (`script-src 'self'`), which blocks inline scripts. -->
+    <script type="module" src="./boot.js"></script>
   </body>
 </html>
 HTML

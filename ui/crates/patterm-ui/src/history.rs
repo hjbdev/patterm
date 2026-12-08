@@ -12,12 +12,27 @@ mod imp {
         hist.state().ok()?.as_string()
     }
 
+    /// The page's exact current URL, including its base path.
+    ///
+    /// The app can be served from `/` or from a prefix such as
+    /// `/experimental/`. History entries copy this URL so a push or replace
+    /// keeps the prefix instead of resetting to `/`.
+    fn current_url() -> Option<String> {
+        let win = web_sys::window()?;
+        let loc = win.location();
+        let path = loc.pathname().ok()?;
+        let search = loc.search().ok().unwrap_or_default();
+        let hash = loc.hash().ok().unwrap_or_default();
+        Some(format!("{path}{search}{hash}"))
+    }
+
     pub fn install(on_popstate: impl Fn() + 'static) {
         let Some(win) = web_sys::window() else {
             return;
         };
         if let Ok(hist) = win.history() {
-            let _ = hist.replace_state_with_url(&JsValue::from_str("home"), "", None);
+            let url = current_url();
+            let _ = hist.replace_state_with_url(&JsValue::from_str("home"), "", url.as_deref());
         }
         let cb = Closure::<dyn FnMut(web_sys::PopStateEvent)>::new(move |_| {
             on_popstate();
@@ -39,7 +54,8 @@ mod imp {
             return;
         }
         if let Ok(hist) = win.history() {
-            let _ = hist.push_state_with_url(&JsValue::from_str("detail"), "", None);
+            let url = current_url();
+            let _ = hist.push_state_with_url(&JsValue::from_str("detail"), "", url.as_deref());
         }
     }
 
@@ -51,6 +67,7 @@ mod imp {
             return;
         };
         if let Ok(hist) = win.history() {
+            // Returns to the "home" entry, whose URL keeps the same base path.
             let _ = hist.back();
         }
     }
