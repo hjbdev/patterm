@@ -66,19 +66,15 @@ export interface ComposerSendPayload {
 
 const IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const TEXT_MIME = /^text\/|^application\/(json|ld\+json|toml|x-toml|yaml|x-yaml|xml)$/;
-const SUPPORTED_EXTENSIONS = new Set([
-  'c', 'cc', 'cjs', 'conf', 'cpp', 'css', 'csv', 'cts', 'env', 'go', 'gql', 'graphql', 'h', 'hh', 'hpp',
-  'htm', 'html', 'ini', 'java', 'js', 'json', 'jsx', 'log', 'md', 'mdx', 'mjs', 'mts', 'pdf', 'py', 'rb',
-  'rs', 'sass', 'scss', 'sh', 'sql', 'toml', 'ts', 'tsx', 'txt', 'xml', 'yaml', 'yml', 'zsh'
-]);
 const MIME_BY_EXTENSION: Record<string, string> = {
   gif: 'image/gif', jpeg: 'image/jpeg', jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
-  json: 'application/json', md: 'text/markdown', pdf: 'application/pdf', toml: 'application/toml',
+  json: 'application/json', markdown: 'text/markdown', md: 'text/markdown', pdf: 'application/pdf', toml: 'application/toml',
+  // Sent to agents as their text; the server checks each really is one.
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  odt: 'application/vnd.oasis.opendocument.text',
+  rtf: 'application/rtf',
   yaml: 'application/yaml', yml: 'application/yaml'
 };
-
-// The file picker's filter; drops and pastes are checked by attachmentMime.
-export const ATTACHMENT_ACCEPT = 'image/png,image/jpeg,image/gif,image/webp,.pdf,.md,.markdown,.txt,.json,.yaml,.yml,.toml,.ts,.tsx,.js,.jsx,.mjs,.cjs,.py,.rb,.go,.rs,.java,.c,.h,.cpp,.hpp,.sh,.zsh,.css,.scss,.html,.sql,.csv,.xml,.log,.ini,.conf,.env';
 
 function fileExtension(name: string): string {
   const index = name.lastIndexOf('.');
@@ -89,11 +85,11 @@ export function isImageMime(mime: string): boolean {
   return mime.startsWith('image/');
 }
 
-export function attachmentMime(file: { name: string; type: string }): string | null {
-  const extension = fileExtension(file.name);
+// Any file can be attached: the server reads its content and refuses, with a
+// reason, anything that isn't text, a supported image, a PDF or a document.
+export function attachmentMime(file: { name: string; type: string }): string {
   if (IMAGE_MIME.has(file.type) || TEXT_MIME.test(file.type)) return file.type;
-  if (SUPPORTED_EXTENSIONS.has(extension)) return file.type || MIME_BY_EXTENSION[extension] || 'application/octet-stream';
-  return null;
+  return file.type || MIME_BY_EXTENSION[fileExtension(file.name)] || 'application/octet-stream';
 }
 
 // A mention starts at `@` after whitespace or at the start of the text, so an
@@ -391,10 +387,6 @@ export async function addFiles(processId: string, incoming: File[], route?: stri
   for (const file of incoming) {
     const mime = attachmentMime(file);
     const id = randomId();
-    if (!mime) {
-      draft.attachments.push({ id, name: file.name, mime: file.type || 'application/octet-stream', size: file.size, image: false, status: 'error', error: `${file.name} is not a supported attachment type` });
-      continue;
-    }
     files.set(id, file);
     const attachment: ComposerAttachment = {
       id, name: file.name, mime, size: file.size, image: isImageMime(mime),

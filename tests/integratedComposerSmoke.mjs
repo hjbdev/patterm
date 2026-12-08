@@ -444,7 +444,7 @@ test('composer helpers insert and remove references without touching other text'
   assert.deepEqual(composer.rankCommands(commands, '').map(command => command.name), commands.map(command => command.name), 'an empty query keeps the provider order');
   assert.equal(composer.attachmentMime({ name: 'pixel.png', type: 'image/png' }), 'image/png');
   assert.equal(composer.attachmentMime({ name: 'notes.md', type: '' }), 'text/markdown');
-  assert.equal(composer.attachmentMime({ name: 'archive.zip', type: 'application/zip' }), null);
+  assert.equal(composer.attachmentMime({ name: 'backup.service', type: '' }), 'application/octet-stream', 'the server checks unknown files by content');
 });
 
 test('moving the caret inside an unchanged mention keeps the highlighted row', async () => {

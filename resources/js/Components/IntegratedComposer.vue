@@ -227,7 +227,7 @@
       </template>
       <slot name="meta" />
     </div>
-    <input ref="picker" type="file" multiple class="hidden" :accept="ATTACHMENT_ACCEPT" @change="onPick">
+    <input ref="picker" type="file" multiple class="hidden" @change="onPick">
   </form>
 </template>
 
@@ -245,7 +245,6 @@ import IntegratedGoalChip from './IntegratedGoalChip.vue';
 import HostBadge from './HostBadge.vue';
 import TabActivity from './TabActivity.vue';
 import {
-  ATTACHMENT_ACCEPT,
   addFiles,
   draftFor,
   formatBytes,

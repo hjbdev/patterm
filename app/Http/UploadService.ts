@@ -2,8 +2,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { pathContains } from '../Platform/PathIdentity';
+import { DocumentError, type Format, extractDocument, formatExtension, formatNoun, isCompoundFile, isRtf, isZip } from './Documents';
 
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const UNRECOGNISED = 'Attachment content is not text, a supported image, a PDF or a document (.docx, .odt or .rtf)';
 const MAX_STORED_BYTES = 256 * 1024 * 1024;
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -66,11 +68,47 @@ export class UploadService {
     if (!stat.isFile()) throw new Error('Attachment is not a file');
     if (stat.size > MAX_UPLOAD_BYTES) throw new Error('Attachments must be at most 10 MiB');
     const buffer = await fs.readFile(real);
-    const mime = sniffMime(buffer);
-    if (!mime) throw new Error('Attachment content is not text or a supported image or PDF');
-    if (!isSupportedAttachmentMime(mime)) throw new Error('Attachment content is not a supported type');
     const name = suppliedName?.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 255) || path.basename(real);
+    if (isZip(buffer) || isRtf(buffer)) {
+      // A document goes to its agent as text; any other archive is refused, as before.
+      const extracted = await extractDocument(buffer).catch((error: unknown) => {
+        // Rich Text that can't be read, such as Japanese, goes as its source text, as before.
+        if (isRtf(buffer)) return null;
+        if (error instanceof DocumentError && error.problem !== 'not-document') throw new Error(error.message);
+        throw new Error(UNRECOGNISED);
+      });
+      if (extracted) return this.documentText(real, name, extracted.format, extracted.text);
+    }
+    if (isCompoundFile(buffer) && /\.docx?$/i.test(name)) {
+      throw new Error("Password-protected Word documents and older .doc files aren't supported. Save it as a Word document (.docx) without a password.");
+    }
+    const mime = sniffMime(buffer);
+    if (!mime) throw new Error(UNRECOGNISED);
+    if (!isSupportedAttachmentMime(mime)) throw new Error('Attachment content is not a supported type');
     return { path: real, name, mime, size: stat.size, data: buffer.toString('base64') };
+  }
+
+  // A document's text for its agent: written beside the original
+  // (`<upload>.txt`, rewritten on every send) and sent as a text file under
+  // the document's own name, so every harness reads it the way it reads text.
+  // The original stays in the store, and the text says where.
+  private async documentText(original: string, name: string, format: Format, text: string): Promise<StoredUpload> {
+    const body = `Patterm extracted this text from the ${formatNoun(format)} "${name}" so you can read it. The original ${formatExtension(format)} is at ${original}.\n`
+      + "It has the document's body with headings, list and clause numbers and tables, with tracked changes accepted. "
+      + 'Images, comments, headers, footers and footnotes are left out.\n\n---\n\n'
+      + `${text || '(The document has no text.)'}\n`;
+    const derived = `${original}.txt`;
+    const temporary = path.join(path.dirname(original), `.${randomUUID()}.tmp`);
+    const bytes = Buffer.from(body);
+    try {
+      await fs.writeFile(temporary, bytes, { flag: 'wx', mode: 0o600 });
+      // Renaming replaces whatever was there, never following a link.
+      await fs.rename(temporary, derived);
+    } catch {
+      await fs.unlink(temporary).catch(() => {});
+      throw new Error('Attachment storage is unavailable');
+    }
+    return { path: derived, name, mime: 'text/plain', size: bytes.length, data: bytes.toString('base64') };
   }
 
   private async store(name: string, body: Buffer): Promise<string> {
