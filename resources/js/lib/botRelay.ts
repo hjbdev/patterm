@@ -95,18 +95,12 @@ function applyPresence(presence: BotPresence): void {
 // Presence arrives only as events, and background turns send none, so an
 // indicator whose closing event was missed while the socket was down would
 // otherwise stay up through later background work. The server's snapshot
-// puts it right; a bot it doesn't list, such as another host's, can't be
-// confirmed and stops showing activity until its next event.
+// puts this host's bots right; another host's keep their last event.
 function applyPresenceSnapshot(presences: readonly BotPresence[], seen: ReadonlyMap<string, number>): void {
-  const unchanged = (botId: string) => (presenceEvents.get(botId) ?? 0) === (seen.get(botId) ?? 0);
-  const listed = new Set<string>();
   for (const presence of presences) {
     if (!isBotPresence(presence)) continue;
-    listed.add(presence.botId);
-    if (unchanged(presence.botId)) botPresences[presence.botId] = presence;
-  }
-  for (const [botId, presence] of Object.entries(botPresences)) {
-    if (presence.active && !listed.has(botId) && unchanged(botId)) botPresences[botId] = { botId, active: false };
+    const { botId } = presence;
+    if ((presenceEvents.get(botId) ?? 0) === (seen.get(botId) ?? 0)) botPresences[botId] = presence;
   }
 }
 
