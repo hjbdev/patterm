@@ -18,7 +18,7 @@
             :class="cn(rowClass(activeBotId === row.bot.id), compact && 'items-center py-2', phone && 'min-h-[58px] items-center gap-3 rounded-xl px-2.5 py-2.5 text-[15.5px]')"
             @click="open(row.bot.id)"
           >
-            <BotAvatar :avatar="row.bot.avatar" :size="phone ? 32 : 24" :activity="row.activity" :class="!compact && !phone ? 'mt-0.5' : ''" />
+            <BotAvatar :avatar="row.bot.avatar" :size="phone ? 32 : 24" :activity="row.activity" :responding="row.responding" :class="!compact && !phone ? 'mt-0.5' : ''" />
             <template v-if="compact">
               <!-- A reply you haven't read shows its start under the name. -->
               <span class="min-w-0 flex-1">

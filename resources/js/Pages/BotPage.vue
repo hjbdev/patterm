@@ -11,7 +11,7 @@
              On a phone the bot is the Bots tab, so the tab bar is the way out. -->
         <header class="relative z-10 shrink-0 bg-background" :class="phoneLayout ? 'pb-1' : 'pb-3 pt-4'">
           <div class="mx-auto flex w-full items-center" :class="phoneLayout ? 'h-12 gap-1.5 pl-3 pr-1.5' : 'max-w-[var(--patterm-conversation-max-width,50rem)] gap-3 px-4'">
-            <BotAvatar :avatar="row.bot.avatar" :size="28" :activity="row.activity" motion />
+            <BotAvatar :avatar="row.bot.avatar" :size="28" :activity="row.activity" :responding="row.responding" motion />
             <div class="min-w-0 flex-1">
               <div class="truncate text-sm font-medium">{{ row.bot.name }}<span v-if="row.bot.host" class="ml-1.5 font-normal text-muted-foreground">{{ row.bot.host }}</span></div>
               <div class="truncate text-xs text-muted-foreground">{{ purviewLabel }}</div>

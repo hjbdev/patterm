@@ -1,7 +1,7 @@
 <template>
   <!-- A bot's face, emoji, picture or Patterm's mark, carrying the status a row's ring shows
-       for other agents: a comet circling it while the bot or any of its
-       hidden helpers works, the `?`, `✕` or `✓` mark when it needs
+       for other agents: a comet circling it while its chat shows it replying
+       (background turns and helpers' work leave it still), the `?`, `✕` or `✓` mark when it needs
        you, has an error or asked to close, and dimmed once it has exited. -->
   <span :class="cn('bot-avatar', props.class)" :data-dead="dead ? '' : undefined" :style="{ width: `${px}px`, height: `${px}px` }" :title="description ?? undefined">
     <span v-if="moving" class="bot-avatar-ring" :style="{ animationDelay: `${syncDelay()}ms` }" aria-hidden="true" />
@@ -23,17 +23,17 @@ import { computed } from 'vue';
 import { Sparkles } from 'lucide-vue-next';
 import { cn } from '@/lib/utils';
 import type { BotAvatar } from '../../../app/Bots/BotAvatar';
-import { describeActivity, isWorking, type RowActivity } from '../lib/rowActivity';
+import { describeActivity, type RowActivity } from '../lib/rowActivity';
 import { activityIcon, CLOSING_MARK } from '../lib/statusIcons';
 import ProfileFace from './ProfileFace.vue';
 import StatusIcon from './StatusIcon.vue';
 
-const props = withDefaults(defineProps<{ avatar?: BotAvatar; size?: number; activity?: RowActivity | null; motion?: boolean; class?: string }>(), { size: 20, activity: null, motion: false, class: '' });
+const props = withDefaults(defineProps<{ avatar?: BotAvatar; size?: number; activity?: RowActivity | null; responding?: boolean; motion?: boolean; class?: string }>(), { size: 20, activity: null, responding: false, motion: false, class: '' });
 
 const px = computed(() => props.size ?? 20);
 const animate = computed(() => props.motion ?? false);
 const self = computed(() => props.activity?.self ?? 'idle');
-const moving = computed(() => props.activity ? isWorking(props.activity) : false);
+const moving = computed(() => props.responding);
 const dead = computed(() => self.value === 'dead');
 const mark = computed(() => {
   if (self.value === 'closing') return CLOSING_MARK;

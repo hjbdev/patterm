@@ -641,6 +641,10 @@ async function main(): Promise<void> {
   const [row] = botRows({ bots: [bot('fable', 'Fable')], userName: null }, projects, [botsProject]);
   assert.equal(row!.session?.id, 'bot');
   assert.equal(row!.activity?.subagents.working, 1);
+  // Only the chat's typing presence turns the ring, not a working helper.
+  assert.equal(row!.responding, false);
+  assert.equal(botRows({ bots: [bot('fable', 'Fable')], userName: null }, projects, [botsProject], { fable: { botId: 'fable', active: true } })[0]!.responding, true);
+  assert.equal(botRows({ bots: [bot('fable', 'Fable')], userName: null }, projects, [botsProject], { fable: { botId: 'fable', active: false } })[0]!.responding, false);
   assert.equal(row!.waitingHelper?.id, 'deep');
   assert.equal(row!.waitingHelperProjectId, 'p');
   assert.equal(row!.line, 'A helper is waiting: Deploy to production?');

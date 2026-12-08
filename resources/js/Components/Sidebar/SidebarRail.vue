@@ -52,7 +52,7 @@
               :aria-current="activeBotId === botRow.bot.id ? 'page' : undefined"
               @click="openBot(botRow.bot.id)"
             >
-              <BotAvatar :avatar="botRow.bot.avatar" :size="20" :activity="botRow.activity" />
+              <BotAvatar :avatar="botRow.bot.avatar" :size="20" :activity="botRow.activity" :responding="botRow.responding" />
               <UnreadDot v-if="botUnread(botRow)" class="absolute right-0.5 top-0.5" :urgency="botUnread(botRow)" />
               <span v-if="botRow.waitingHelper" class="absolute bottom-0.5 right-0.5 h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden="true" />
             </button>
