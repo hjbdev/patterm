@@ -472,6 +472,41 @@ assert.equal(normaliseUsage({ lastModelActivityAt: 'yesterday' }), null);
   assert.equal(row?.kind === 'message' ? row.origin?.kind : null, 'agent');
 }
 
+{
+  const header = '[Patterm timer timer_123456abcdef (watch reviewers): condition met]';
+  const reply = 'The checks passed. Ready for verification.';
+  const callback = `${header}\n- process_7: reported completed\nRead the result and re-arm.`;
+  const footer = '\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-08T17:00:08+01:00.\n</ADDITIONAL_METADATA>';
+  const contaminated = `${reply}\n\n${callback}${footer}`;
+  const report = `[report from process_7: completed]\nReviewer report for process_7.\n\n${header}\n- process_7: still working`;
+  const rows = normaliseMessages([{ id: 'a', role: 'assistant', kind: 'text', text: contaminated }, { id: 'u', role: 'user', kind: 'text', text: report }]);
+  const [assistant, delivery] = groupTranscriptMessages(rows, 'agy');
+  assert.equal(assistant?.kind === 'message' && assistant.message.text, reply);
+  assert.ok(delivery?.kind === 'message');
+  assert.strictEqual(delivery.message, rows[1]);
+  assert.deepEqual(delivery.origin, { kind: 'agent', processId: 'process_7', status: 'completed', body: report.slice(report.indexOf('\n') + 1) });
+  assert.equal(rows[0]?.text, contaminated);
+  const [withTimer, standaloneTimer] = groupTranscriptMessages([rows[0]!, { ...rows[1]!, text: callback }], 'agy');
+  assert.equal(withTimer?.kind === 'message' && withTimer.message.text, reply);
+  assert.equal(standaloneTimer?.kind === 'message' && standaloneTimer.origin?.kind, 'patterm');
+  assert.deepEqual(groupTranscriptMessages(rows, 'claude'), groupTranscriptMessages(rows));
+
+  for (const [text, next] of [
+    [contaminated, undefined],
+    [contaminated, { ...rows[1]!, text: report.replace('123456abcdef', 'ffffffffffff') }],
+    [contaminated, { ...rows[1]!, text: `Ordinary user input\n\n${callback}` }],
+    [contaminated, { ...rows[1]!, text: `[report from process_7: completed]\n\n\`\`\`text\n${callback}\n\`\`\`` }],
+    [contaminated, { ...rows[1]!, delivery: { state: 'queued', messageId: 'u' } } as const],
+    [`${reply}\n\n${callback}`, rows[1]],
+    [`${contaminated}\nContinued reply.`, rows[1]],
+    [`Example:\n\n\`\`\`text\n\n${callback}${footer}`, rows[1]],
+    [`Example:\n\n> \n> ${callback.replaceAll('\n', '\n> ')}${footer}`, rows[1]]
+  ] as const) {
+    const [row] = groupTranscriptMessages([{ ...rows[0]!, text }, ...(next ? [next] : [])], 'agy');
+    assert.equal(row?.kind === 'message' && row.message.text, text);
+  }
+}
+
 // Antigravity tool shapes: invoke_subagent, run_command, read_file ranges, and
 // single-underscore / lazy MCP calls project into the shared tool families.
 {

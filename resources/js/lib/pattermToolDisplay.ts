@@ -131,6 +131,26 @@ interface ParsedOutput {
   text: string;
 }
 
+export interface NotifyUserRequest {
+  title: string;
+  message: string;
+  urgency: 'low' | 'normal' | 'high';
+  routedToParent: boolean;
+}
+
+// What a notify_user call asked the user, for its card in the conversation.
+export function notifyUserRequest(tool: TranscriptTool): NotifyUserRequest {
+  const args = unwrapMcpCall(tool.name, tool.input).args;
+  const out = objectOf(parseToolOutput(tool).json);
+  const urgency = str(args.urgency);
+  return {
+    title: str(args.title) ?? 'Needs your input',
+    message: str(args.message) ?? '',
+    urgency: urgency === 'low' || urgency === 'high' ? urgency : 'normal',
+    routedToParent: str(out.status) === 'routed_to_parent'
+  };
+}
+
 function parseToolOutput(tool: TranscriptTool): ParsedOutput {
   const raw = extractOutputText(tool);
   if (!raw) return { json: null, text: '' };

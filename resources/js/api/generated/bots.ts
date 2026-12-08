@@ -120,7 +120,14 @@ export type BotRestart = { process_id: string, fresh?: boolean, };
 /**
  * Sends a message to a bot from the user's chat composer (`patterm:bot:send`).
  */
-export type BotSendRequest = { bot_id: string, text: string, attachments?: Array<AgentAttachment>, process_id?: string, };
+export type BotSendRequest = { bot_id: string, text: string, attachments?: Array<AgentAttachment>, process_id?: string,
+/**
+ * The client's own ID for this message, a UUID, kept in its metadata as
+ * `clientMessageId` and used as the prompt's message ID. Sending again
+ * with the same ID returns the stored message instead of delivering it
+ * twice, so a send whose reply was lost can be retried safely.
+ */
+client_message_id?: string, };
 
 /**
  * Every bot, the assistant first.

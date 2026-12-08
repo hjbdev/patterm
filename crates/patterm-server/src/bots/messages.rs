@@ -147,6 +147,27 @@ pub async fn insert_db(db: &Database, new: NewMessage<'_>) -> AppResult<BotMessa
     })
 }
 
+/// The user's message a client sent with this `clientMessageId`, if it was
+/// stored.
+pub async fn find_by_client_id(
+    db: &Database,
+    bot_id: &str,
+    client_message_id: &str,
+) -> AppResult<Option<BotMessage>> {
+    let row = sqlx::query_as::<_, MessageRow>(
+        "select id, bot_id, role, channel, text, metadata, session_id, turn_started_at, created_at
+           from bot_messages
+          where bot_id = ? and role = 'user'
+            and json_extract(metadata, '$.clientMessageId') = ?
+          limit 1",
+    )
+    .bind(bot_id)
+    .bind(client_message_id)
+    .fetch_optional(db.read())
+    .await?;
+    Ok(row.map(MessageRow::into_protocol))
+}
+
 /// Updates an existing message's text and/or merges keys into its metadata and
 /// broadcasts `BotEvent::MessageUpdated`.
 pub async fn update(
