@@ -6,7 +6,7 @@ import { activityLookup, type RowActivity } from './rowActivity';
 import { topicChanged, topicRead } from './serverQuery';
 import { botsApi, typedApi } from '../api/client';
 import type { AgentAttachment, AgentSent } from '../api/generated/agents';
-import type { BotMessage, BotSettings as WireBotSettings } from '../api/generated/bots';
+import type { BotMessage, BotPresence, BotSettings as WireBotSettings } from '../api/generated/bots';
 import type { ProjectWorkbench, SessionRecord } from '../types';
 
 // Bots: persistent, single-instance agents with a face, set up in Settings ›
@@ -259,6 +259,9 @@ export interface BotRow {
   // The bot's live session, or its latest while it starts again.
   session: SessionRecord | null;
   activity: RowActivity | null;
+  // Whether its chat shows it typing a reply, which alone turns the face's
+  // ring; background turns and helpers' work leave it still.
+  responding: boolean;
   // A helper waiting on the user, which surfaces here too in case you hide
   // helpers or are looking at another project, and the project it runs in.
   waitingHelper: SessionRecord | null;
@@ -270,13 +273,14 @@ export interface BotRow {
 // Turned-off bots don't list. `botProjects` holds the bots' own projects,
 // the assistant's included; a bot's session is found there by its bot ID, so
 // the routine runs that share the assistant's project never count as it.
-export function botRows(settings: BotSettings, projects: readonly ProjectWorkbench[], botProjects: readonly ProjectWorkbench[]): BotRow[] {
+export function botRows(settings: BotSettings, projects: readonly ProjectWorkbench[], botProjects: readonly ProjectWorkbench[], presences: Readonly<Record<string, BotPresence | undefined>> = {}): BotRow[] {
   const own = botProjects.flatMap((project) => project.projectSessions);
   const all = [...own, ...projects.flatMap((project) => project.projectSessions)];
   return settings.bots.filter((bot) => bot.enabled).map((bot) => {
     const sessions = own.filter((session) => session.botId === bot.id);
     const session = sessions.find((candidate) => !candidate.exitedAt) ?? latest(sessions);
-    if (!session) return { bot, session: null, activity: null, waitingHelper: null, waitingHelperProjectId: null, line: null };
+    if (!session) return { bot, session: null, activity: null, responding: false, waitingHelper: null, waitingHelperProjectId: null, line: null };
+    const responding = !session.exitedAt && presences[bot.id]?.active === true;
     const helpers = helpersOf(session, all);
     // Helpers whose parents sit in other projects come back as roots; give
     // them the bot as their parent so one tree covers the bot's work.
@@ -285,7 +289,7 @@ export function botRows(settings: BotSettings, projects: readonly ProjectWorkben
     const waitingHelper = helpers.find((helper) => !helper.exitedAt && (helper.activity === 'permission' || helper.activity === 'question')) ?? null;
     const line = session.asking ?? (waitingHelper ? `A helper is waiting: ${waitingHelper.asking ?? 'it needs you'}` : null) ?? session.summary?.status ?? null;
     const waitingHelperProjectId = waitingHelper ? projects.find((project) => project.projectSessions.some((candidate) => candidate.id === waitingHelper.id))?.project.id ?? null : null;
-    return { bot, session, activity, waitingHelper, waitingHelperProjectId, line };
+    return { bot, session, activity, responding, waitingHelper, waitingHelperProjectId, line };
   });
 }
 

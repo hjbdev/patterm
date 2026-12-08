@@ -1,6 +1,7 @@
 import { computed, ref, shallowRef, watch, type ComputedRef } from 'vue';
 import { botHidden, botRows, plainBot, readBots, saveBots, type Bot, type BotRow, type BotSettings } from '../lib/bots';
 import type { SessionRecord } from '../types';
+import { botPresences, startBotEvents } from '../lib/botRelay';
 import { topicGeneration } from '../lib/serverQuery';
 import { useWorkbench } from './useWorkbench';
 
@@ -136,7 +137,7 @@ function ensureShared() {
     // Every bot, the assistant first while it is on, then paired hosts'.
     rows: computed(() => botRows({ ...settings.value, bots: allBots.value }, projects.value, [
       ...(assistantProject.value ? [assistantProject.value] : []), ...botProjects.value, ...remoteAssistantProjects.value
-    ])),
+    ], botPresences)),
     // What agent lists leave out: bot sessions, and their helpers too while
     // you hide agents started by bots. The assistant's agents list with
     // everyone else's.
@@ -146,6 +147,8 @@ function ensureShared() {
     uncounted: computed(() => botHidden(projects.value, botProjects.value, { helpers: false }))
   };
   void load();
+  // Rows turn each bot's ring from its chat presence, wherever they show.
+  startBotEvents();
   return shared;
 }
 

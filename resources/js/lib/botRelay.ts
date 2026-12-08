@@ -83,8 +83,14 @@ export function startBotEvents(): void {
   });
   // A backgrounded app can lose its socket while a voice call carries on
   // directly with OpenAI; catch up on whatever changed meanwhile.
-  window.patterm.onConnectionChanged?.((state) => { if (state === 'connected') void refreshBotStates(); });
-  void refreshBotStates();
+  window.patterm.onConnectionChanged?.((state) => { if (state === 'connected') resyncBotStates(); });
+  resyncBotStates();
+}
+
+// The snapshot is served only over the typed API; without it, or when the
+// read fails, the bots keep their last events.
+function resyncBotStates(): void {
+  if (typedApi()) void refreshBotStates().catch(() => undefined);
 }
 
 function applyPresence(presence: BotPresence): void {

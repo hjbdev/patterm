@@ -59,6 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A bot's face in the header and sidebar now circles only while its chat shows it replying. Background turns and helpers' work used to spin it while the chat sat idle.
 - Antigravity transcripts hide a stray timer callback and native clock footer from the end of an assistant reply when the next delivery confirms the same timer. The reply and the original report remain visible.
 
 - A bot chat no longer keeps showing “Thinking” or “Running tools” after its socket drops and reconnects, as on a phone coming back from the background. The indicator's closing update was lost with the socket, and background work sends none, so it stayed up through later background wakes. Bot states now carry each bot's live presence, and the chat resynchronises it on reconnect.

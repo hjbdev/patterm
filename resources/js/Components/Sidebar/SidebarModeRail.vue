@@ -48,7 +48,7 @@
                     @click="openBot(row.bot.id)"
                   >
                     <span v-if="activeBotId === row.bot.id" class="absolute -left-2 top-1/2 h-4 w-1 -translate-y-1/2 rounded-r-full bg-primary" aria-hidden="true" />
-                    <BotAvatar :avatar="row.bot.avatar" :size="24" :activity="row.activity" />
+                    <BotAvatar :avatar="row.bot.avatar" :size="24" :activity="row.activity" :responding="row.responding" />
                     <UnreadDot v-if="botUnread(row)" class="absolute right-1 top-1" :urgency="botUnread(row)" />
                     <span v-if="row.waitingHelper" class="absolute bottom-1 right-1 h-2 w-2 rounded-full bg-amber-400" aria-hidden="true" />
                   </button>
