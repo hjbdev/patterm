@@ -12,6 +12,7 @@ pub enum Tab {
     Terminal,
     Diff,
     Figure,
+    ProjectPages,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

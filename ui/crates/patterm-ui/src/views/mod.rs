@@ -2,10 +2,12 @@
 
 pub mod bots;
 pub mod conversation;
-pub mod conversation_cards;
 pub mod composer;
+pub mod context_sidebar;
+pub mod conversation_cards;
 pub mod diff;
 pub mod figure;
+pub mod project_pages;
 pub mod sidebar;
 pub mod sign_in;
 pub mod terminal;
@@ -57,6 +59,7 @@ fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                 .pr(8.0)
                 .child(workspace_card(s, k, cx, false)),
         )
+        .child(context_sidebar::view(s, k, cx))
 }
 
 fn mode_rail(s: &AppState) -> El {
@@ -85,7 +88,8 @@ fn mode_rail(s: &AppState) -> El {
                 .child(rail_btn(s, Tab::Bots, &rune_theme_opencode::icons::MODELS, "Bots"))
                 .child(rail_btn(s, Tab::Terminal, &icons::TERMINAL, "Terminals"))
                 .child(rail_btn(s, Tab::Diff, &icons::BRANCH, "Diff Review"))
-                .child(rail_btn(s, Tab::Figure, &icons::CUBE, "Figures")),
+                .child(rail_btn(s, Tab::Figure, &icons::CUBE, "Figures"))
+                .child(rail_btn(s, Tab::ProjectPages, &icons::FOLDER, "Project pages")),
         )
         .child(spacer())
         .child(
@@ -94,6 +98,42 @@ fn mode_rail(s: &AppState) -> El {
                 .items_center()
                 .pt(10.0)
                 .child(el().w(28.0).h(1.0).fill(c.border_shell))
+                .child(
+                    row()
+                        .key("rail-context")
+                        .role("button")
+                        .label("Toggle session context")
+                        .help("Session context")
+                        .w(36.0)
+                        .h(36.0)
+                        .radius(10.0)
+                        .continuous_corners()
+                        .center()
+                        .fill(if s.context.sidebar_open {
+                            c.rail_active
+                        } else {
+                            c.frame
+                        })
+                        .hover_fill(c.row_hover)
+                        .press_fill(c.row_active)
+                        .press_scale(0.94)
+                        .on_press(|st: &mut AppState| {
+                            st.context.sidebar_open = !st.context.sidebar_open;
+                            if st.context.sidebar_open {
+                                st.ensure_session_context_loaded();
+                                st.ensure_context_loaded();
+                            }
+                        })
+                        .child(
+                            icon(&context_sidebar::icons::TODO, 16.0).color(
+                                if s.context.sidebar_open {
+                                    c.primary
+                                } else {
+                                    c.text_muted
+                                },
+                            ),
+                        ),
+                )
                 .child(
                     row()
                         .w(36.0)
@@ -272,6 +312,33 @@ fn mobile_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         .child(spacer())
         .child(
             row()
+                .key("mobile-context-btn")
+                .role("button")
+                .label("Session context")
+                .h(28.0)
+                .px(9.0)
+                .gap(6.0)
+                .radius(14.0)
+                .center_y()
+                .fill(c.chip_bg)
+                .hover_fill(c.chip_hover)
+                .press_fill(c.chip_active)
+                .press_scale(0.96)
+                .on_press(|st: &mut AppState| {
+                    st.context.mobile_sheet_open = true;
+                    st.ensure_session_context_loaded();
+                    st.ensure_context_loaded();
+                })
+                .child(icon(&context_sidebar::icons::TODO, 13.0).color(c.text_muted))
+                .child(
+                    text("Context")
+                        .font(TextStyle::new(12.0, 500.0).lh(14.0))
+                        .color(c.text_soft)
+                        .single_line(),
+                ),
+        )
+        .child(
+            row()
                 .role("button")
                 .label("Reconnect")
                 .h(28.0)
@@ -402,22 +469,10 @@ fn mobile_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         .child(phone_footer_btn(&icons::CUBE, "Figure", |st: &mut AppState| {
             st.open_mobile_tab(Tab::Figure);
         }))
-        .child(spacer())
-        .child(
-            row()
-                .key("mobile-home-refresh")
-                .role("button")
-                .label("Reconnect / Refresh")
-                .w(32.0)
-                .h(32.0)
-                .radius(16.0)
-                .center()
-                .fill(c.chip_bg)
-                .hover_fill(c.chip_hover)
-                .press_fill(c.chip_active)
-                .on_press(|st: &mut AppState| st.reconnect())
-                .child(icon(&icons::REFRESH, 16.0).color(c.text_soft)),
-        );
+        .child(phone_footer_btn(&icons::FOLDER, "Project", |st: &mut AppState| {
+            st.open_mobile_tab(Tab::ProjectPages);
+        }))
+        .child(spacer());
 
     let home_card = col()
         .key("mobile-home-card")
@@ -456,6 +511,9 @@ fn mobile_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
 
     if s.project_menu_open {
         root = root.child(mobile_project_sheet(s, bottom_pad));
+    }
+    if s.context.mobile_sheet_open {
+        root = root.child(context_sidebar::mobile_sheet(s, k, bottom_pad));
     }
 
     root
@@ -559,6 +617,7 @@ fn workspace_card(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) ->
         Tab::Terminal => terminal::view(s, k, mobile),
         Tab::Diff => diff::view(s, k, mobile),
         Tab::Figure => figure::view(s, k, cx, mobile),
+        Tab::ProjectPages => project_pages::view(s, k, mobile),
     };
     col()
         .key("workspace-card")

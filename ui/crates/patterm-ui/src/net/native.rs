@@ -92,6 +92,9 @@ async fn run_loop(
                         NetCommand::HttpGet { id, path } => {
                             spawn_http_get(shared.clone(), id, path);
                         }
+                        NetCommand::HttpPost { id, path, body } => {
+                            spawn_http_post(shared.clone(), id, path, body);
+                        }
                         NetCommand::Reconnect => break,
                         _ => {}
                     }
@@ -181,6 +184,9 @@ async fn run_loop(
                                 NetCommand::HttpGet { id, path } => {
                                     spawn_http_get(shared.clone(), id, path);
                                 }
+                                NetCommand::HttpPost { id, path, body } => {
+                                    spawn_http_post(shared.clone(), id, path, body);
+                                }
                                 NetCommand::Reconnect => {
                                     let _ = ws_write.close().await;
                                     break;
@@ -252,6 +258,9 @@ async fn wait_or_command(
                     }
                     NetCommand::HttpGet { id, path } => {
                         spawn_http_get(shared.clone(), id, path);
+                    }
+                    NetCommand::HttpPost { id, path, body } => {
+                        spawn_http_post(shared.clone(), id, path, body);
                     }
                     NetCommand::Reconnect => return true,
                     _ => {}
@@ -339,6 +348,69 @@ fn spawn_http_get(shared: std::sync::Arc<SharedHttp>, id: String, path: String) 
             format!("{}/{}", shared.server_url, path)
         };
         match shared.http.get(&url).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                if status == StatusCode::UNAUTHORIZED {
+                    (shared.sink)(NetEvent::AuthRequired {
+                        detail: "Session expired or unauthorized".to_owned(),
+                    });
+                }
+                let text = resp.text().await.unwrap_or_default();
+                if status.is_success() {
+                    match serde_json::from_str::<Value>(&text) {
+                        Ok(val) => (shared.sink)(NetEvent::RpcReply {
+                            id,
+                            ok: true,
+                            result: Some(val),
+                            error: None,
+                        }),
+                        Err(e) => (shared.sink)(NetEvent::RpcReply {
+                            id,
+                            ok: false,
+                            result: None,
+                            error: Some(format!("JSON decode error: {e}")),
+                        }),
+                    }
+                } else {
+                    let msg = serde_json::from_str::<Value>(&text)
+                        .ok()
+                        .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
+                        .unwrap_or_else(|| format!("HTTP {status}"));
+                    (shared.sink)(NetEvent::RpcReply {
+                        id,
+                        ok: false,
+                        result: None,
+                        error: Some(msg),
+                    });
+                }
+            }
+            Err(err) => (shared.sink)(NetEvent::RpcReply {
+                id,
+                ok: false,
+                result: None,
+                error: Some(err.to_string()),
+            }),
+        }
+    });
+}
+
+fn spawn_http_post(shared: std::sync::Arc<SharedHttp>, id: String, path: String, body: Value) {
+    tokio::spawn(async move {
+        let url = if path.starts_with("http://") || path.starts_with("https://") {
+            path
+        } else if path.starts_with('/') {
+            format!("{}{}", shared.server_url, path)
+        } else {
+            format!("{}/{}", shared.server_url, path)
+        };
+        match shared
+            .http
+            .post(&url)
+            .header(ORIGIN, &shared.origin)
+            .json(&body)
+            .send()
+            .await
+        {
             Ok(resp) => {
                 let status = resp.status();
                 if status == StatusCode::UNAUTHORIZED {

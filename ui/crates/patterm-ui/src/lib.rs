@@ -17,6 +17,7 @@ mod patterm_kit_imports {
 }
 
 use crate::net::{NetClient, default_server_url};
+use crate::state::context::ProjectPageKind;
 use crate::state::conversation::ConversationUiState;
 use crate::state::{AppState, MobileScreen, Tab};
 use crate::terminal::TerminalCompositor;
@@ -111,6 +112,71 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.mobile_screen = MobileScreen::Detail;
         s.bots.selected_bot_id = Some("assistant".into());
         s.bots.picker_open = false;
+    }),
+    ("context", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.sidebar_open = true;
+        s.context.mobile_sheet_open = false;
+        s.ensure_context_loaded();
+        s.ensure_session_context_loaded();
+    }),
+    ("mobile-context", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Home;
+        s.context.sidebar_open = false;
+        s.context.mobile_sheet_open = true;
+        s.ensure_context_loaded();
+        s.ensure_session_context_loaded();
+    }),
+    ("todos", |s| {
+        s.tab = Tab::ProjectPages;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.page = ProjectPageKind::Todos;
+        s.context.selected_todo = None;
+        s.context.sidebar_open = false;
+        s.ensure_context_loaded();
+    }),
+    ("todo", |s| {
+        s.tab = Tab::ProjectPages;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.page = ProjectPageKind::Todos;
+        s.context.selected_todo = Some("todo_ctx_sidebar".into());
+        s.context.sidebar_open = false;
+        s.ensure_context_loaded();
+        s.context_reload_edits();
+    }),
+    ("scratchpad", |s| {
+        s.tab = Tab::ProjectPages;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.page = ProjectPageKind::Scratchpads;
+        s.context.scratch_open = true;
+        s.context.selected_scratchpad = Some("pad_design".into());
+        s.context.sidebar_open = false;
+        s.ensure_context_loaded();
+        s.context_reload_edits();
+    }),
+    ("scratchpads", |s| {
+        s.tab = Tab::ProjectPages;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.page = ProjectPageKind::Scratchpads;
+        s.context.scratch_open = false;
+        s.context.sidebar_open = false;
+        s.ensure_context_loaded();
+    }),
+    ("worktrees", |s| {
+        s.tab = Tab::ProjectPages;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.page = ProjectPageKind::Worktrees;
+        s.context.sidebar_open = false;
+        s.ensure_context_loaded();
+    }),
+    ("history", |s| {
+        s.tab = Tab::ProjectPages;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.page = ProjectPageKind::History;
+        s.context.sidebar_open = false;
+        s.ensure_context_loaded();
     }),
 ];
 

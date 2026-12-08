@@ -66,6 +66,12 @@ impl WebNet {
                     http_get(state, id, path).await;
                 });
             }
+            NetCommand::HttpPost { id, path, body } => {
+                let state = self.state.clone();
+                spawn_local(async move {
+                    http_post(state, id, path, body).await;
+                });
+            }
             NetCommand::Reconnect => {
                 connect_flow(self.state.clone());
             }
@@ -378,4 +384,52 @@ async fn fetch_text(method: &str, url: &str, body: Option<&str>) -> Result<(u16,
         .await
         .map_err(|e| format!("{e:?}"))?;
     Ok((status, text_val.as_string().unwrap_or_default()))
+}
+
+async fn http_post(state: Rc<RefCell<WebState>>, id: String, path: String, body: Value) {
+    let server_url = state.borrow().server_url.clone();
+    let sink = state.borrow().sink.clone();
+    let url = api_url(&server_url, &path);
+    let body = body.to_string();
+    match fetch_text("POST", &url, Some(&body)).await {
+        Ok((status, text)) if (200..300).contains(&status) => {
+            match serde_json::from_str::<Value>(&text) {
+                Ok(val) => (sink)(NetEvent::RpcReply {
+                    id,
+                    ok: true,
+                    result: Some(val),
+                    error: None,
+                }),
+                Err(err) => (sink)(NetEvent::RpcReply {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some(format!("JSON decode error: {err}")),
+                }),
+            }
+        }
+        Ok((status, text)) => {
+            if status == 401 {
+                (sink)(NetEvent::AuthRequired {
+                    detail: "Sign in required (401)".to_owned(),
+                });
+            }
+            let msg = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            (sink)(NetEvent::RpcReply {
+                id,
+                ok: false,
+                result: None,
+                error: Some(msg),
+            });
+        }
+        Err(err) => (sink)(NetEvent::RpcReply {
+            id,
+            ok: false,
+            result: None,
+            error: Some(err),
+        }),
+    }
 }
