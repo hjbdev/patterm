@@ -8689,7 +8689,7 @@ async fn bot_send_with_a_client_message_id_never_delivers_twice() {
          insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at) values
            ('session_assistant', 'project_assistant', 'process_assistant', 'codex', 'assistant', 'assistant', '2026-12-01T00:00:00.000Z');
          insert into bot_messages (id, bot_id, role, channel, text, metadata, created_at) values
-           ('msg_stored', 'assistant', 'user', 'patterm', 'hello', json('{\"clientMessageId\":\"client_1\"}'), '2026-12-01T00:00:01.000Z');",
+           ('msg_stored', 'assistant', 'user', 'patterm', 'hello', json('{\"clientMessageId\":\"0b6f5c2e-6a1d-4c39-9d64-3f0f6c1d2a01\"}'), '2026-12-01T00:00:01.000Z');",
     )
     .await
     .expect("seed bot session");
@@ -8725,7 +8725,7 @@ async fn bot_send_with_a_client_message_id_never_delivers_twice() {
 
     // A retry of a message that was stored returns it and delivers nothing:
     // this bot has no live host, so a delivery would fail.
-    let retried = first.call("patterm:bot:send", send("client_1")).await;
+    let retried = first.call("patterm:bot:send", send("0b6f5c2e-6a1d-4c39-9d64-3f0f6c1d2a01")).await;
     assert_eq!(
         retried["result"]["message"]["id"], "msg_stored",
         "{retried}"
@@ -8733,17 +8733,17 @@ async fn bot_send_with_a_client_message_id_never_delivers_twice() {
     assert_eq!(retried["result"]["delivery"], serde_json::Value::Null);
     assert_eq!(
         retried["result"]["message"]["metadata"]["clientMessageId"],
-        "client_1"
+        "0b6f5c2e-6a1d-4c39-9d64-3f0f6c1d2a01"
     );
     assert_eq!(count().await, 1);
 
     // A new message really is delivered; failing, it stores nothing, so the
     // client can retry it.
-    let failed = first.call("patterm:bot:send", send("client_2")).await;
+    let failed = first.call("patterm:bot:send", send("0b6f5c2e-6a1d-4c39-9d64-3f0f6c1d2a02")).await;
     assert!(failed["error"].is_string(), "{failed}");
     assert_eq!(count().await, 1);
-    let too_long = first.call("patterm:bot:send", send(&"x".repeat(129))).await;
-    assert_eq!(too_long["error"], "Client message ID is too long");
+    let not_uuid = first.call("patterm:bot:send", send("client_3")).await;
+    assert_eq!(not_uuid["error"], "Client message ID must be a UUID");
 }
 
 /// Direct assistant holds are internal: the caller/process/project tuple is

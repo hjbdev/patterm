@@ -45,6 +45,19 @@ export function upsertMessage(messages: readonly BotMessage[], incoming: BotMess
   return next;
 }
 
+// The server's copy of the message sent with `clientId`, from the send's own
+// reply. A peer host that doesn't keep client IDs returns a copy without
+// one, so this matches on the ID the client sent rather than the copy's; if
+// the live event already added that copy, the local row just goes.
+export function confirmLocal(messages: readonly BotMessage[], clientId: string, stored: BotMessage): BotMessage[] {
+  const local = messages.findIndex((item) => isLocal(item) && clientMessageId(item) === clientId);
+  if (local < 0 || clientMessageId(stored) === clientId) return upsertMessage(messages, stored);
+  if (messages.some((item) => item.id === stored.id)) return messages.filter((_, index) => index !== local);
+  const next = messages.slice();
+  next[local] = { ...stored, metadata: { ...stored.metadata, clientMessageId: clientId } };
+  return next;
+}
+
 // A fresh page from the server, keeping the rows still on their way to it.
 export function withLocalRows(page: readonly BotMessage[], current: readonly BotMessage[]): BotMessage[] {
   const stored = new Set(page.map(clientMessageId).filter((id): id is string => id !== null));

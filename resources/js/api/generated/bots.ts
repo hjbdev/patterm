@@ -122,10 +122,10 @@ export type BotRestart = { process_id: string, fresh?: boolean, };
  */
 export type BotSendRequest = { bot_id: string, text: string, attachments?: Array<AgentAttachment>, process_id?: string,
 /**
- * The client's own ID for this message, kept in its metadata as
- * `clientMessageId`. Sending again with the same ID returns the stored
- * message instead of delivering it twice, so a send whose reply was lost
- * can be retried safely.
+ * The client's own ID for this message, a UUID, kept in its metadata as
+ * `clientMessageId` and used as the prompt's message ID. Sending again
+ * with the same ID returns the stored message instead of delivering it
+ * twice, so a send whose reply was lost can be retried safely.
  */
 client_message_id?: string, };
 

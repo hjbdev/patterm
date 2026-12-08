@@ -382,12 +382,15 @@ impl Agents {
 
     /// Sends a user message from the bot chat composer (`patterm:bot:send`),
     /// resolving uploaded attachments and marking the turn as user-initiated.
+    /// With a `message_id`, a repeat is answered from the prompt ledger
+    /// instead of reaching the bot again.
     pub async fn send_bot_input(
         &self,
         app: &App,
         process_id: &str,
         text: String,
         attachments: Vec<patterm_protocol::agents::AgentAttachment>,
+        message_id: Option<String>,
     ) -> AppResult<AgentSent> {
         let (_, attachments) = super::files::resolve(app, process_id, &[], &attachments).await?;
         let sent = self
@@ -396,6 +399,7 @@ impl Agents {
                 process_id,
                 Resolved {
                     text,
+                    message_id,
                     attachments,
                     bot_turn_origin: Some(crate::bots::presence::TurnOrigin::User),
                     ..Resolved::default()

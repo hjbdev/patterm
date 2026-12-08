@@ -26,7 +26,7 @@ import type { TerminalService } from '../app/Services/TerminalService';
 import { TimelineService } from '../app/Services/TimelineService';
 import { botHidden, botHomeProjectId, botLine, botLinkTarget, botRows, botShownIn, hiddenFromBot, isGlobalBot } from '../resources/js/lib/bots';
 import { randomLook } from '../resources/js/lib/faces';
-import { chatRows, localMessage, rowKey, upsertMessage, withLocalRows } from '../resources/js/lib/botChat';
+import { chatRows, confirmLocal, localMessage, rowKey, upsertMessage, withLocalRows } from '../resources/js/lib/botChat';
 import type { ProjectWorkbench, SessionRecord } from '../resources/js/types';
 import { createTestMcpRegistry } from './fixtures/McpRegistryFixture';
 import { removeTree } from './fixtures/TempTree';
@@ -58,6 +58,11 @@ async function main(): Promise<void> {
     // A reload keeps sends still on their way and drops ones the server has.
     const pendingRow = localMessage('assistant', 'c2', 'later', [], at(4));
     assert.deepEqual(withLocalRows([stored('m1', 1, 'bot'), confirmed], [stored('m1', 1, 'bot'), local, pendingRow]).map((m) => m.id), ['m1', 'msg_9', 'local:c2']);
+    // A peer host that doesn't keep client IDs: its reply still replaces the
+    // row sent, and if its live event got there first the local row goes.
+    const legacy = stored('msg_old', 4, 'user');
+    assert.deepEqual(confirmLocal([pendingRow], 'c2', legacy).map((m) => [m.id, rowKey(m)]), [['msg_old', 'c2']]);
+    assert.deepEqual(confirmLocal([pendingRow, legacy], 'c2', legacy).map((m) => m.id), ['msg_old']);
     // Runs: same sender within five minutes joins; a quarter hour apart stamps.
     const rows = chatRows([stored('a', 0, 'user'), stored('b', 2, 'user'), stored('c', 3, 'bot'), stored('d', 30, 'bot')], (iso) => iso.slice(0, 10), () => 'Today');
     assert.deepEqual(rows.map((r) => [r.stamp, r.joinsAbove, r.endsRun]), [[true, false, false], [false, true, true], [false, false, true], [true, false, true]]);

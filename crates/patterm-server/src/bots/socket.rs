@@ -117,6 +117,9 @@ struct VoiceAudio {
 /// Sends the user's message to the bot, then stores it for the chat. With a
 /// client message ID, a repeat (a retry after a lost reply, or the same send
 /// from a second connection) returns the stored message and delivers nothing.
+/// The ID is also the prompt's native message ID, so a repeat after the bot
+/// got the message but before it was stored is answered from the prompt
+/// ledger rather than sent again.
 async fn send(app: &App, request: BotSendRequest) -> AppResult<serde_json::Value> {
     let process_id = request
         .process_id
@@ -139,12 +142,13 @@ async fn send(app: &App, request: BotSendRequest) -> AppResult<serde_json::Value
     if request.text.trim().is_empty() && request.attachments.is_empty() {
         return Err(AppError::refused("Message is empty"));
     }
+    // A UUID, as the prompt ledger keys native message IDs by it.
     let client_id = match request.client_message_id.as_deref().map(str::trim) {
         None | Some("") => None,
-        Some(id) if id.len() > 128 => {
-            return Err(AppError::refused("Client message ID is too long"));
-        }
-        Some(id) => Some(id.to_owned()),
+        Some(id) => match uuid::Uuid::parse_str(id) {
+            Ok(id) => Some(id.to_string()),
+            Err(_) => return Err(AppError::refused("Client message ID must be a UUID")),
+        },
     };
     // One send per client message ID at a time: a repeat waits, then finds
     // the stored message.
@@ -187,7 +191,13 @@ async fn send(app: &App, request: BotSendRequest) -> AppResult<serde_json::Value
     let session_id = app.agents.session_of(&process_id);
     let delivery = app
         .agents
-        .send_bot_input(app, &process_id, request.text.clone(), request.attachments)
+        .send_bot_input(
+            app,
+            &process_id,
+            request.text.clone(),
+            request.attachments,
+            client_id.clone(),
+        )
         .await?;
     let message = crate::bots::messages::append(
         app,

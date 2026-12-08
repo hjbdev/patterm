@@ -339,7 +339,7 @@ import { botsApi } from '../api/client';
 import type { AgentAttachment } from '../api/generated/agents';
 import type { BotMessage } from '../api/generated/bots';
 import { sendBotMessage } from '../lib/bots';
-import { chatRows, clientMessageId, isLocal, localMessage, rowKey, upsertMessage as placeMessage, withLocalRows } from '../lib/botChat';
+import { chatRows, clientMessageId, confirmLocal, isLocal, localMessage, rowKey, upsertMessage as placeMessage, withLocalRows } from '../lib/botChat';
 import { fitTextarea, followBottom, riseIn, type BottomFollower } from '../lib/botChatMotion';
 import { randomId } from '../lib/randomId';
 import { collapseOut, expandIn } from '../lib/sidebarMotion';
@@ -406,9 +406,10 @@ const draft = ref('');
 const attachments = ref<AgentAttachment[]>([]);
 const uploading = ref(false);
 const error = ref('');
-// Messages the user sent that the server hasn't confirmed, by client ID:
-// still going, slow enough to say so, or failed and waiting for a retry.
-interface PendingSend { state: 'sending' | 'slow' | 'failed'; text: string; files: AgentAttachment[]; error: string }
+// Messages the user sent that the server hasn't confirmed, by client ID and
+// for any bot: still going, slow enough to say so, or failed and waiting for
+// a retry. They outlive switching to another bot and back.
+interface PendingSend { botId: string; state: 'sending' | 'slow' | 'failed'; text: string; files: AgentAttachment[]; createdAt: string; error: string }
 const pending = ref<Record<string, PendingSend>>({});
 // Rows that arrived while the chat was open, which animate in.
 const fresh = shallowRef(new Set<string>());
@@ -491,6 +492,7 @@ function forget(clientId: string): void {
 // The server's copy of a message, from a send's reply or the live event,
 // whichever comes first; a local row with its client ID becomes it.
 function upsertMessage(incoming: BotMessage): void {
+  if (incoming.botId !== props.botId) return;
   const key = rowKey(incoming);
   const known = messages.value.some((item) => rowKey(item) === key);
   if (!known) {
@@ -513,7 +515,7 @@ async function loadInitialMessages(): Promise<void> {
     if (token !== loadSeq) return;
     // Sends still on their way stay; any the server stored while the reply
     // was lost are now confirmed.
-    messages.value = withLocalRows(page.messages, messages.value);
+    messages.value = withLocalRows(page.messages, localRows(props.botId));
     for (const message of page.messages) {
       const clientId = clientMessageId(message);
       if (clientId) forget(clientId);
@@ -560,7 +562,8 @@ function send(text: string, files: AgentAttachment[]): void {
   const message = localMessage(props.botId, clientId, text, files);
   fresh.value = new Set(fresh.value).add(clientId);
   messages.value = [...messages.value, message];
-  pending.value = { ...pending.value, [clientId]: { state: 'sending', text: message.text, files, error: '' } };
+  // The text goes as typed; only the bubble trims it.
+  pending.value = { ...pending.value, [clientId]: { botId: props.botId, state: 'sending', text, files, createdAt: message.createdAt, error: '' } };
   scrollToBottom(true);
   void deliver(clientId);
 }
@@ -569,7 +572,7 @@ function send(text: string, files: AgentAttachment[]): void {
 // message once however many times it's sent.
 async function deliver(clientId: string): Promise<void> {
   const item = pending.value[clientId];
-  if (!item || !props.processId) return;
+  if (!item || !props.processId || item.botId !== props.botId) return;
   pending.value = { ...pending.value, [clientId]: { ...item, state: 'sending', error: '' } };
   const slow = window.setTimeout(() => {
     const now = pending.value[clientId];
@@ -577,20 +580,26 @@ async function deliver(clientId: string): Promise<void> {
   }, 700);
   try {
     const result = await sendBotMessage({
-      bot_id: props.botId,
+      bot_id: item.botId,
       process_id: props.processId,
       text: item.text,
       attachments: item.files,
       client_message_id: clientId
     });
-    if (result?.message) upsertMessage(result.message);
     forget(clientId);
+    if (result?.message && item.botId === props.botId) messages.value = confirmLocal(messages.value, clientId, result.message);
   } catch (caught) {
     const now = pending.value[clientId];
     if (now) pending.value = { ...pending.value, [clientId]: { ...now, state: 'failed', error: caught instanceof Error ? caught.message : String(caught) } };
   } finally {
     clearTimeout(slow);
   }
+}
+
+function localRows(botId: string): BotMessage[] {
+  return Object.entries(pending.value)
+    .filter(([, item]) => item.botId === botId)
+    .map(([clientId, item]) => localMessage(item.botId, clientId, item.text, item.files, item.createdAt));
 }
 
 function retry(clientId: string): void {
@@ -1014,7 +1023,6 @@ watch([streamMessages, streamStatus, transcriptLoaded], ([rows, status, loaded])
 
 watch(() => props.botId, (botId) => {
   messages.value = [];
-  pending.value = {};
   fresh.value = new Set();
   unread.value = 0;
   hasMore.value = false;

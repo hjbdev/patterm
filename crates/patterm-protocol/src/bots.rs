@@ -504,10 +504,10 @@ pub struct BotSendRequest {
     #[serde(default)]
     #[ts(optional)]
     pub process_id: Option<String>,
-    /// The client's own ID for this message, kept in its metadata as
-    /// `clientMessageId`. Sending again with the same ID returns the stored
-    /// message instead of delivering it twice, so a send whose reply was lost
-    /// can be retried safely.
+    /// The client's own ID for this message, a UUID, kept in its metadata as
+    /// `clientMessageId` and used as the prompt's message ID. Sending again
+    /// with the same ID returns the stored message instead of delivering it
+    /// twice, so a send whose reply was lost can be retried safely.
     #[serde(default)]
     #[ts(optional)]
     pub client_message_id: Option<String>,
