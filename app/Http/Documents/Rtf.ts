@@ -21,8 +21,25 @@ const SYMBOLS: Record<string, string> = {
   emspace: ' ', enspace: ' ', qmspace: ' ', line: '\n', nestcell: ' ', nestrow: ' '
 };
 
-// Windows-1252's characters for 0x80–0x9F; the rest match Latin-1.
-const WINDOWS_1252 = '€\u0081‚ƒ„…†‡ˆ‰Š‹Œ\u008dŽ\u008f\u0090‘’“”•–—˜™š›œ\u009džŸ';
+// The WHATWG name of each single-byte Windows code page `\'hh` can use.
+// Multi-byte ones (Chinese, Japanese and Korean) aren't read. The Rust
+// server decodes the same names with encoding_rs.
+function encodingName(codepage: number): string | null {
+  if (codepage === 874 || (codepage >= 1250 && codepage <= 1258)) return `windows-${codepage}`;
+  if (codepage >= 28592 && codepage <= 28605) return `iso-8859-${codepage - 28590}`;
+  return ({ 866: 'ibm866', 10000: 'macintosh', 10007: 'x-mac-cyrillic', 20866: 'koi8-r', 21866: 'koi8-u' } as Record<number, string>)[codepage] ?? null;
+}
+
+// The characters a code page gives bytes 0x80–0xFF, or null if it can't be read.
+function upperHalf(codepage: number): string[] | null {
+  // Latin-1, which WHATWG would read as Windows-1252.
+  if (codepage === 28591) return Array.from({ length: 128 }, (_, index) => String.fromCharCode(0x80 + index));
+  const name = encodingName(codepage);
+  if (!name) return null;
+  let decoder: TextDecoder;
+  try { decoder = new TextDecoder(name); } catch { return null; }
+  return Array.from({ length: 128 }, (_, index) => decoder.decode(Uint8Array.of(0x80 + index)));
+}
 
 // Formatting that lasts until its group ends.
 interface State {
@@ -48,6 +65,8 @@ class Reader {
   private state: State = { skip: false, uc: 1, deleted: false, hidden: false, label: false, outline: null, inTable: false };
   // Windows code page for `\'hh`: 1252 unless `\ansicpg` says otherwise.
   private codepage = 1252;
+  // Its characters for bytes 0x80–0xFF, read when first needed.
+  private upper: string[] | null | undefined;
   // Fallback characters still to skip after a `\u`.
   private pending = 0;
   // A high surrogate waiting for its low half.
@@ -119,10 +138,10 @@ class Reader {
     const on = parameter !== 0;
     if (SKIPPED.has(word)) { this.state.skip = true; return; }
     switch (word) {
-      case 'ansicpg': this.codepage = parameter !== null && parameter >= 0 ? parameter : 1252; break;
-      case 'mac': this.codepage = 10000; break;
-      case 'pc': this.codepage = 437; break;
-      case 'pca': this.codepage = 850; break;
+      case 'ansicpg': this.setCodepage(parameter !== null && parameter >= 0 ? parameter : 1252); break;
+      case 'mac': this.setCodepage(10000); break;
+      case 'pc': this.setCodepage(437); break;
+      case 'pca': this.setCodepage(850); break;
       case 'uc': this.state.uc = parameter !== null && parameter >= 0 ? Math.min(parameter, 16) : 1; break;
       case 'u': if (parameter !== null) { this.unicode(parameter); this.pending = this.state.uc; } break;
       case 'plain': this.state.deleted = false; this.state.hidden = false; break;
@@ -141,14 +160,23 @@ class Reader {
     }
   }
 
-  // A byte of text, decoded by the document's code page.
+  private setCodepage(codepage: number): void {
+    this.codepage = codepage;
+    this.upper = undefined;
+  }
+
+  // A byte of text, decoded by the document's code page. Text in a code page
+  // that can't be read is refused rather than sent as replacement characters.
   private byte(byte: number): void {
-    let character: string;
-    if (byte < 0x80) character = String.fromCharCode(byte);
-    else if (byte < 0xa0 && this.codepage === 1252) character = WINDOWS_1252[byte - 0x80]!;
-    else if (this.codepage === 1252 || this.codepage === 28591) character = String.fromCharCode(byte);
-    else character = '\uFFFD';
-    this.character(character === '\t' && this.state.label ? ' ' : character);
+    if (byte < 0x80) {
+      this.character(byte === 0x09 && this.state.label ? ' ' : String.fromCharCode(byte));
+      return;
+    }
+    if (this.pending > 0) { this.pending--; return; }
+    if (this.state.skip || this.state.deleted || this.state.hidden) return;
+    if (this.upper === undefined) this.upper = upperHalf(this.codepage);
+    if (!this.upper) throw unreadable('rtf', 'its text uses an unsupported code page; save it as .docx or PDF');
+    this.character(this.upper[byte - 0x80]!);
   }
 
   private unicode(code: number): void {

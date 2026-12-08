@@ -342,9 +342,17 @@ struct Body<'a> {
 }
 
 /// Elements whose content isn't part of the accepted text: tracked
-/// deletions, moved-from text, field codes, and the fallback copy of content
-/// that also appears in its preferred form.
-const SKIPPED: [&str; 5] = ["del", "moveFrom", "delText", "instrText", "Fallback"];
+/// deletions, moved-from text, field codes, paragraph properties from before
+/// a tracked change, and the fallback copy of content that also appears in
+/// its preferred form.
+const SKIPPED: [&str; 6] = [
+    "del",
+    "moveFrom",
+    "delText",
+    "instrText",
+    "pPrChange",
+    "Fallback",
+];
 /// Property elements: their `tab` is a tab stop, not a tab.
 const PROPERTIES: [&str; 7] = ["pPr", "rPr", "sectPr", "tblPr", "trPr", "tcPr", "tabs"];
 
@@ -498,7 +506,7 @@ mod tests {
             <w:lvl w:ilvl="1"><w:start w:val="1"/><w:numFmt w:val="lowerLetter"/><w:lvlText w:val="(%2)"/></w:lvl></w:abstractNum>
             <w:num w:numId="7"><w:abstractNumId w:val="3"/></w:num>"#;
         let body = format!(
-            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Services Agreement</w:t></w:r></w:p>
+            r#"<w:p><w:pPr><w:pStyle w:val="Heading1"/><w:pPrChange w:id="9"><w:pPr><w:pStyle w:val="Clause"/></w:pPr></w:pPrChange></w:pPr><w:r><w:t>Services Agreement</w:t></w:r></w:p>
             <w:p><w:pPr><w:pStyle w:val="Clause"/></w:pPr><w:r><w:t>Fees &amp; payment</w:t></w:r></w:p>
             <w:p><w:pPr><w:pStyle w:val="Clause"/><w:numPr><w:ilvl w:val="1"/><w:numId w:val="7"/></w:numPr></w:pPr><w:r><w:t>Invoices are due in </w:t></w:r><w:del><w:r><w:delText>60</w:delText></w:r></w:del><w:ins><w:r><w:t>30</w:t></w:r></w:ins><w:r><w:t> days.</w:t></w:r></w:p>
             <w:p><w:pPr><w:pStyle w:val="Clause"/><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr><w:r><w:t>Term</w:t><w:tab/><w:t>12 months</w:t></w:r></w:p>

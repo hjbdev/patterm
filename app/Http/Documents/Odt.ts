@@ -154,7 +154,9 @@ class Body {
         if (skip > 0) { if (!empty) skip++; continue; }
         if (name === 'text' && !empty) { this.inBody = true; continue; }
         if (!this.inBody) continue;
-        if (SKIPPED.has(name) || name.endsWith('-source')) { skip = empty ? 0 : 1; continue; }
+        // A cell hidden by a merge still holds its column, but not its text.
+        if (name === 'covered-table-cell') this.out.beginCell();
+        if (SKIPPED.has(name) || name === 'covered-table-cell' || name.endsWith('-source')) { skip = empty ? 0 : 1; continue; }
         this.start(name, event.attrs, empty);
       } else if (event.kind === 'text' || event.kind === 'cdata') {
         if (skip === 0 && this.out.inParagraph()) this.text(event.kind === 'text' ? decode(event.text) : event.text);

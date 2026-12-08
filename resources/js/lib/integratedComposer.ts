@@ -66,14 +66,6 @@ export interface ComposerSendPayload {
 
 const IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const TEXT_MIME = /^text\/|^application\/(json|ld\+json|toml|x-toml|yaml|x-yaml|xml)$/;
-// Text files are checked by their content on the server, so these are a
-// courtesy: a file that obviously can't be read is refused before upload.
-const SUPPORTED_EXTENSIONS = new Set([
-  'adoc', 'c', 'cc', 'cjs', 'conf', 'cpp', 'css', 'csv', 'cts', 'docx', 'env', 'go', 'gql', 'graphql', 'h', 'hh',
-  'hpp', 'htm', 'html', 'ini', 'java', 'js', 'json', 'jsx', 'log', 'markdown', 'md', 'mdx', 'mjs', 'mts', 'odt',
-  'org', 'pdf', 'py', 'rb', 'rs', 'rst', 'rtf', 'sass', 'scss', 'sh', 'sql', 'tex', 'text', 'toml', 'ts', 'tsv',
-  'tsx', 'txt', 'xml', 'yaml', 'yml', 'zsh'
-]);
 const MIME_BY_EXTENSION: Record<string, string> = {
   gif: 'image/gif', jpeg: 'image/jpeg', jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
   json: 'application/json', markdown: 'text/markdown', md: 'text/markdown', pdf: 'application/pdf', toml: 'application/toml',
@@ -93,12 +85,11 @@ export function isImageMime(mime: string): boolean {
   return mime.startsWith('image/');
 }
 
-export function attachmentMime(file: { name: string; type: string }): string | null {
-  const extension = fileExtension(file.name);
+// Any file can be attached: the server reads its content and refuses, with a
+// reason, anything that isn't text, a supported image, a PDF or a document.
+export function attachmentMime(file: { name: string; type: string }): string {
   if (IMAGE_MIME.has(file.type) || TEXT_MIME.test(file.type)) return file.type;
-  // A name without an extension, such as LICENSE or .gitignore, is usually text.
-  if (SUPPORTED_EXTENSIONS.has(extension) || !extension) return file.type || MIME_BY_EXTENSION[extension] || 'application/octet-stream';
-  return null;
+  return file.type || MIME_BY_EXTENSION[fileExtension(file.name)] || 'application/octet-stream';
 }
 
 // A mention starts at `@` after whitespace or at the start of the text, so an
@@ -396,10 +387,6 @@ export async function addFiles(processId: string, incoming: File[], route?: stri
   for (const file of incoming) {
     const mime = attachmentMime(file);
     const id = randomId();
-    if (!mime) {
-      draft.attachments.push({ id, name: file.name, mime: file.type || 'application/octet-stream', size: file.size, image: false, status: 'error', error: `${file.name} is not a supported attachment type` });
-      continue;
-    }
     files.set(id, file);
     const attachment: ComposerAttachment = {
       id, name: file.name, mime, size: file.size, image: isImageMime(mime),

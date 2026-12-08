@@ -287,7 +287,15 @@ impl Body {
                     if !self.in_body {
                         continue;
                     }
-                    if SKIPPED.contains(&name) || name.ends_with("-source") {
+                    // A cell hidden by a merge still holds its column, but
+                    // not its text.
+                    if name == "covered-table-cell" {
+                        self.out.begin_cell();
+                    }
+                    if SKIPPED.contains(&name)
+                        || name == "covered-table-cell"
+                        || name.ends_with("-source")
+                    {
                         skip = usize::from(!empty);
                         continue;
                     }
@@ -481,15 +489,15 @@ mod tests {
               <text:list><text:list-item><text:p>Invoices are due in <text:change text:change-id="c1"/>thirty days.</text:p>
                 <text:list><text:list-item><text:p>by transfer;<text:s text:c="2"/>or</text:p></text:list-item><text:list-item><text:p>by card.<office:annotation><text:p>check</text:p></office:annotation></text:p></text:list-item></text:list>
               </text:list-item></text:list></text:list-item></text:list>
-            <table:table><table:table-row><table:table-cell><text:p>Party</text:p></table:table-cell><table:table-cell><text:p>Role</text:p></table:table-cell></table:table-row>
-              <table:table-row><table:table-cell><text:p>Acme | Ltd</text:p></table:table-cell><table:covered-table-cell/><table:table-cell><text:p>Supplier</text:p></table:table-cell></table:table-row></table:table>
+            <table:table><table:table-row><table:table-cell><text:p>Party</text:p></table:table-cell><table:table-cell><text:p>Trading as</text:p></table:table-cell><table:table-cell><text:p>Role</text:p></table:table-cell></table:table-row>
+              <table:table-row><table:table-cell table:number-columns-spanned="2"><text:p>Acme | Ltd</text:p></table:table-cell><table:covered-table-cell><text:p>hidden</text:p></table:covered-table-cell><table:table-cell><text:p>Supplier</text:p></table:table-cell></table:table-row></table:table>
             <text:list text:style-name="Dots"><text:list-item><text:p>Signed<text:tab/>here<text:note><text:note-body><text:p>A note</text:p></text:note-body></text:note></text:p></text:list-item></text:list>
             </office:text></office:body>"#;
         assert_eq!(
             extract(&odt(content, styles)),
             Ok((
                 Format::Odt,
-                "# 1. Fees and payment\n1. The fee is £1,200.\n1.1 Invoices are due in thirty days.\n(a) by transfer;  or\n(b) by card.\n\n| Party | Role |\n| Acme \\| Ltd | Supplier |\n\n• Signed\there"
+                "# 1. Fees and payment\n1. The fee is £1,200.\n1.1 Invoices are due in thirty days.\n(a) by transfer;  or\n(b) by card.\n\n| Party | Trading as | Role |\n| Acme \\| Ltd |  | Supplier |\n\n• Signed\there"
                     .to_owned()
             ))
         );

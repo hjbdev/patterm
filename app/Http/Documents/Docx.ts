@@ -191,9 +191,10 @@ class Numbering {
 interface Paragraph { style: string | null; numId: string | null; ilvl: number | null }
 
 // Elements whose content isn't part of the accepted text: tracked deletions,
-// moved-from text, field codes, and the fallback copy of content that also
-// appears in its preferred form.
-const SKIPPED = new Set(['del', 'moveFrom', 'delText', 'instrText', 'Fallback']);
+// moved-from text, field codes, paragraph properties from before a tracked
+// change, and the fallback copy of content that also appears in its preferred
+// form.
+const SKIPPED = new Set(['del', 'moveFrom', 'delText', 'instrText', 'pPrChange', 'Fallback']);
 // Property elements: their `tab` is a tab stop, not a tab.
 const PROPERTIES = new Set(['pPr', 'rPr', 'sectPr', 'tblPr', 'trPr', 'tcPr', 'tabs']);
 

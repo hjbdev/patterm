@@ -62,6 +62,8 @@ struct Reader<'a> {
     state: State,
     /// Windows code page for `\'hh`: 1252 unless `\ansicpg` says otherwise.
     codepage: u32,
+    /// Its characters for bytes 0x80–0xFF, read when first needed.
+    upper: Option<Option<Vec<char>>>,
     /// Fallback characters still to skip after a `\u`.
     pending: usize,
     /// A high surrogate waiting for its low half.
@@ -87,6 +89,7 @@ pub(super) fn text(bytes: &[u8]) -> Result<String, DocumentError> {
             in_table: false,
         },
         codepage: 1252,
+        upper: None,
         pending: 0,
         high: None,
         cell: false,
@@ -124,7 +127,7 @@ impl Reader<'_> {
                 }
                 b'\\' => self.control()?,
                 b'\r' | b'\n' => {}
-                byte => self.byte(byte),
+                byte => self.byte(byte)?,
             }
         }
         if self.out.in_paragraph() {
@@ -147,7 +150,7 @@ impl Reader<'_> {
                         .ok()
                         .and_then(|hex| u8::from_str_radix(hex, 16).ok())
                     {
-                        self.byte(byte);
+                        self.byte(byte)?;
                     }
                 }
                 b'~' => self.character(' '),
@@ -199,14 +202,14 @@ impl Reader<'_> {
         let on = parameter != Some(0);
         match word {
             _ if SKIPPED.contains(&word) => self.state.skip = true,
-            "ansicpg" => {
-                self.codepage = parameter
+            "ansicpg" => self.set_codepage(
+                parameter
                     .and_then(|page| u32::try_from(page).ok())
-                    .unwrap_or(1252)
-            }
-            "mac" => self.codepage = 10000,
-            "pc" => self.codepage = 437,
-            "pca" => self.codepage = 850,
+                    .unwrap_or(1252),
+            ),
+            "mac" => self.set_codepage(10000),
+            "pc" => self.set_codepage(437),
+            "pca" => self.set_codepage(850),
             "uc" => self.state.uc = usize::try_from(parameter.unwrap_or(1)).unwrap_or(1).min(16),
             "u" => {
                 if let Some(code) = parameter {
@@ -253,19 +256,40 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// A byte of text, decoded by the document's code page.
-    fn byte(&mut self, byte: u8) {
-        let character = match byte {
-            0x00..=0x7f => char::from(byte),
-            0x80..=0x9f if self.codepage == 1252 => WINDOWS_1252[usize::from(byte - 0x80)],
-            _ if matches!(self.codepage, 1252 | 28591) => char::from(byte),
-            _ => char::REPLACEMENT_CHARACTER,
-        };
-        if character == '\t' {
-            self.character(if self.state.label { ' ' } else { '\t' });
-        } else {
-            self.character(character);
+    fn set_codepage(&mut self, codepage: u32) {
+        self.codepage = codepage;
+        self.upper = None;
+    }
+
+    /// A byte of text, decoded by the document's code page. Text in a code
+    /// page that can't be read is refused rather than sent as replacement
+    /// characters.
+    fn byte(&mut self, byte: u8) -> Result<(), DocumentError> {
+        if byte.is_ascii() {
+            self.character(if byte == b'\t' && self.state.label {
+                ' '
+            } else {
+                char::from(byte)
+            });
+            return Ok(());
         }
+        if self.pending > 0 {
+            self.pending -= 1;
+            return Ok(());
+        }
+        if self.state.skip || self.state.deleted || self.state.hidden {
+            return Ok(());
+        }
+        let codepage = self.codepage;
+        let Some(upper) = self.upper.get_or_insert_with(|| upper_half(codepage)) else {
+            return Err(DocumentError::Unreadable {
+                format: Format::Rtf,
+                reason: "its text uses an unsupported code page; save it as .docx or PDF",
+            });
+        };
+        let character = upper[usize::from(byte - 0x80)];
+        self.character(character);
+        Ok(())
     }
 
     fn unicode(&mut self, code: i64) {
@@ -381,11 +405,40 @@ impl Reader<'_> {
     }
 }
 
-/// Windows-1252's characters for 0x80–0x9F; the rest match Latin-1.
-const WINDOWS_1252: [char; 32] = [
-    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
-    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
-];
+/// The WHATWG name of each single-byte Windows code page `\'hh` can use.
+/// Multi-byte ones (Chinese, Japanese and Korean) aren't read. The desktop's
+/// `app/Http/Documents/Rtf.ts` decodes the same names with `TextDecoder`.
+fn encoding_name(codepage: u32) -> Option<String> {
+    Some(match codepage {
+        874 | 1250..=1258 => format!("windows-{codepage}"),
+        28592..=28605 => format!("iso-8859-{}", codepage - 28590),
+        866 => "ibm866".to_owned(),
+        10000 => "macintosh".to_owned(),
+        10007 => "x-mac-cyrillic".to_owned(),
+        20866 => "koi8-r".to_owned(),
+        21866 => "koi8-u".to_owned(),
+        _ => return None,
+    })
+}
+
+/// The characters a code page gives bytes 0x80–0xFF, or None if it can't be
+/// read.
+fn upper_half(codepage: u32) -> Option<Vec<char>> {
+    // Latin-1, which WHATWG would read as Windows-1252.
+    if codepage == 28591 {
+        return Some((0x80..=0xff_u8).map(char::from).collect());
+    }
+    let encoding = encoding_rs::Encoding::for_label(encoding_name(codepage)?.as_bytes())?;
+    Some(
+        (0x80..=0xff_u8)
+            .map(|byte| {
+                let bytes = [byte];
+                let (text, _) = encoding.decode_without_bom_handling(&bytes);
+                text.chars().next().unwrap_or(char::REPLACEMENT_CHARACTER)
+            })
+            .collect(),
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -411,6 +464,23 @@ mod tests {
                     .to_owned()
             ))
         );
+    }
+
+    #[test]
+    fn decodes_single_byte_code_pages_and_refuses_others() {
+        let cyrillic = br"{\rtf1\ansi\ansicpg1251{\fonttbl{\f0\fcharset204 Arial;}}\f0 \'cf\'f0\'e8\'e2\'e5\'f2\par}";
+        assert_eq!(extract(cyrillic), Ok((Format::Rtf, "Привет".to_owned())));
+        // A font name in an unreadable code page doesn't matter; text does.
+        let japanese = br"{\rtf1\ansi\ansicpg932{\fonttbl{\f0 \'82\'6c;}}Fee\par}";
+        assert_eq!(extract(japanese), Ok((Format::Rtf, "Fee".to_owned())));
+        let text = br"{\rtf1\ansi\ansicpg932 \'82\'a0\par}";
+        assert!(matches!(
+            extract(text),
+            Err(DocumentError::Unreadable {
+                format: Format::Rtf,
+                ..
+            })
+        ));
     }
 
     #[test]
