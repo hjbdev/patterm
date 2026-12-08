@@ -14,15 +14,29 @@ import { removeTree } from './fixtures/TempTree';
 
 const WORD_MAIN = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml';
 
-// A minimal Word package, stored without compression: content types naming
-// `main` as the main part, a numbering part, and `body` as the document body.
+// A minimal Word package: content types naming `main` as the main part, a
+// numbering part, and `body` as the document body.
 function wordPackage(main: string, body: string): Buffer {
   const w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
-  const parts: Array<[string, string]> = [
+  return zipPackage([
     ['[Content_Types].xml', `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="${main}"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>`],
     ['word/document.xml', `<w:document ${w}><w:body>${body}</w:body></w:document>`],
     ['word/numbering.xml', `<w:numbering ${w}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>`]
-  ];
+  ]);
+}
+
+// A minimal OpenDocument package of `mimetype` with `body` as its text.
+function odfPackage(mimetype: string, body: string): Buffer {
+  const ns = 'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"';
+  return zipPackage([
+    ['mimetype', mimetype],
+    ['styles.xml', `<office:document-styles ${ns}><office:styles><text:list-style style:name="L1"><text:list-level-style-number text:level="1" style:num-format="1" style:num-suffix="."/></text:list-style></office:styles></office:document-styles>`],
+    ['content.xml', `<office:document-content ${ns}><office:body><office:text>${body}</office:text></office:body></office:document-content>`]
+  ]);
+}
+
+// A ZIP of `parts`, stored without compression.
+function zipPackage(parts: Array<[string, string]>): Buffer {
   const locals: Buffer[] = [];
   const centrals: Buffer[] = [];
   let offset = 0;
@@ -274,7 +288,28 @@ async function main(): Promise<void> {
     await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: macros, name: 'macros.docm', mime: '' }] }), /Macro-enabled Word documents/);
     const notWord = path.join(uploads, 'archive.docx');
     fs.writeFileSync(notWord, wordPackage('application/zip', ''));
-    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: notWord, name: 'archive.docx', mime: '' }] }), /not text, a supported image, a PDF or a Word document/);
+    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: notWord, name: 'archive.docx', mime: '' }] }), /not text, a supported image, a PDF or a document \(\.docx, \.odt or \.rtf\)/);
+    // OpenDocument text and Rich Text take the same path as Word.
+    const odt = path.join(uploads, 'contract.odt');
+    fs.writeFileSync(odt, odfPackage('application/vnd.oasis.opendocument.text', '<text:list text:style-name="L1"><text:list-item><text:p>The fee is   &#163;4,750</text:p></text:list-item></text:list>'));
+    const rtf = path.join(uploads, 'contract.rtf');
+    fs.writeFileSync(rtf, Buffer.from(String.raw`{\rtf1\ansi{\fonttbl{\f0 Arial;}}\pard{\listtext 2.\tab}The fee is \'a3900 {\deleted net}\u8364?gross\par}`, 'latin1'));
+    for (const [file, name, noun, line] of [
+      [odt, 'Contract B.odt', 'OpenDocument text document', /^1\. The fee is £4,750$/m],
+      [rtf, 'Contract C.rtf', 'Rich Text document', /^2\. The fee is £900 €gross$/m]
+    ] as const) {
+      const resolved = (await files.resolve('process_test', { text: 'x', attachments: [{ path: file, name, mime: '' }] })).attachments[0]!;
+      assert.equal(resolved.mime, 'text/plain');
+      assert.equal(resolved.path, `${file}.txt`);
+      const text = Buffer.from(resolved.data!, 'base64').toString('utf8');
+      assert.ok(text.includes(`${noun} "${name}"`), text);
+      assert.match(text, line);
+      assert.ok(!text.includes('Arial'), 'RTF font tables are left out');
+      assert.ok(fs.statSync(file).isFile(), 'the original is kept');
+    }
+    const ods = path.join(uploads, 'sheet.ods');
+    fs.writeFileSync(ods, odfPackage('application/vnd.oasis.opendocument.spreadsheet', ''));
+    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: ods, name: 'sheet.ods', mime: '' }] }), /OpenDocument spreadsheets and presentations aren't supported yet/);
     const legacy = path.join(uploads, 'old.doc');
     fs.writeFileSync(legacy, Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0]));
     await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: legacy, name: 'old.doc', mime: '' }] }), /older \.doc files/);

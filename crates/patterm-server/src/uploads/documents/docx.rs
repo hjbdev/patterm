@@ -1,63 +1,25 @@
-//! Word documents (.docx) as text an agent can read. No harness takes Word
-//! files, but every one takes text, so the body's text is extracted, in the
-//! accepted state of tracked changes, with list and clause numbers, headings
-//! and tables kept. The package is checked first: it must declare a Word
-//! document's main part, and every part read is bounded, so an archive that
-//! isn't a Word document stays refused and a small file can't expand without
-//! limit. `app/Http/DocxText.ts` does the same for the TypeScript backend.
+//! Word documents (.docx): the package must declare a Word document's main
+//! part. Paragraph styles give headings and, through `basedOn`, list
+//! numbering; numbering definitions give clause numbers as Word shows them.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{Cursor, Read};
 
-const MAIN: &str =
+use super::xml::{Event, Tokens, attr, decode};
+use super::{Builder, DocumentError, MAX_PART_BYTES, MAX_SMALL_PART_BYTES, Package};
+
+pub(super) const MAIN: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
 const NUMBERING: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
 const STYLES: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml";
-const MAX_ENTRIES: usize = 5_000;
-const MAX_TYPES_BYTES: u64 = 1024 * 1024;
-const MAX_PART_BYTES: u64 = 32 * 1024 * 1024;
-/// As much text as any other text attachment.
-pub const MAX_TEXT_BYTES: usize = super::MAX_UPLOAD_BYTES;
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
-pub enum DocxError {
-    /// An archive that isn't a Word document: refused like any archive.
-    #[error("not a Word document")]
-    NotWord,
-    #[error(
-        "Macro-enabled Word documents and Word templates aren't supported. Save it as a Word document (.docx)."
-    )]
-    OtherWord,
-    #[error("The Word document can't be read: {0}")]
-    Unreadable(&'static str),
-    #[error("The Word document has more than 10 MiB of text")]
-    TooMuchText,
-}
-
-/// A ZIP container, as Office Open XML files are.
-pub fn is_zip(bytes: &[u8]) -> bool {
-    bytes.len() >= 4
-        && bytes[0] == 0x50
-        && bytes[1] == 0x4b
-        && matches!(bytes[2], 0x03 | 0x05 | 0x07)
-}
-
-/// An OLE compound file: an older .doc, or any password-protected Office file.
-pub fn is_compound_file(bytes: &[u8]) -> bool {
-    bytes.starts_with(&[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1])
-}
-
-/// The body text of a .docx, or why it can't be had.
-pub fn text(bytes: &[u8]) -> Result<String, DocxError> {
-    let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|_| DocxError::NotWord)?;
-    if archive.len() > MAX_ENTRIES {
-        return Err(DocxError::Unreadable("it has too many parts"));
-    }
-    let types = read_part(&mut archive, "[Content_Types].xml", MAX_TYPES_BYTES)
-        .map_err(|_| DocxError::NotWord)?
-        .ok_or(DocxError::NotWord)?;
+/// The body text of a .docx package.
+pub(super) fn text(package: &mut Package) -> Result<String, DocumentError> {
+    let types = package
+        .part("[Content_Types].xml", MAX_SMALL_PART_BYTES)
+        .map_err(|_| DocumentError::NotDocument)?
+        .ok_or(DocumentError::NotDocument)?;
     let overrides = content_types(&types);
     let part = |wanted: &str| {
         overrides
@@ -66,63 +28,51 @@ pub fn text(bytes: &[u8]) -> Result<String, DocxError> {
             .map(|(name, _)| name.trim_start_matches('/').to_owned())
     };
     let Some(main) = part(MAIN) else {
-        let word = overrides.iter().any(|(_, kind)| {
-            kind.ends_with(".main+xml")
-                && (kind.contains("wordprocessingml") || kind.contains("ms-word"))
-        });
-        return Err(if word {
-            DocxError::OtherWord
-        } else {
-            DocxError::NotWord
-        });
+        return Err(other_office(&overrides));
     };
-    let document = read_part(&mut archive, &main, MAX_PART_BYTES)?
-        .ok_or(DocxError::Unreadable("its document part is missing"))?;
+    let document = package
+        .part(&main, MAX_PART_BYTES)?
+        .ok_or_else(|| package.unreadable("its document part is missing"))?;
     let styles = match part(STYLES) {
-        Some(name) => read_part(&mut archive, &name, MAX_PART_BYTES)?
+        Some(name) => package
+            .part(&name, MAX_PART_BYTES)?
             .map(|xml| Styles::parse(&xml))
             .unwrap_or_default(),
         None => Styles::default(),
     };
     let numbering = match part(NUMBERING) {
-        Some(name) => read_part(&mut archive, &name, MAX_PART_BYTES)?
+        Some(name) => package
+            .part(&name, MAX_PART_BYTES)?
             .map(|xml| Numbering::parse(&xml))
             .unwrap_or_default(),
         None => Numbering::default(),
     };
-    let text = Body::new(&styles, numbering).read(&document);
-    if text.len() > MAX_TEXT_BYTES {
-        return Err(DocxError::TooMuchText);
-    }
-    Ok(text)
+    Ok(Body::new(&styles, numbering).read(&document))
 }
 
-/// One part's XML, at most `limit` bytes once inflated; `None` if absent.
-fn read_part(
-    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
-    name: &str,
-    limit: u64,
-) -> Result<Option<String>, DocxError> {
-    let file = match archive.by_name(name) {
-        Ok(file) => file,
-        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
-        Err(_) => {
-            return Err(DocxError::Unreadable(
-                "a part is encrypted or packed in an unsupported way",
-            ));
-        }
+/// Why an Office package without a Word document's main part is refused.
+fn other_office(overrides: &[(String, String)]) -> DocumentError {
+    let main = |words: &[&str]| {
+        overrides.iter().any(|(_, kind)| {
+            kind.ends_with(".main+xml") && words.iter().any(|word| kind.contains(word))
+        })
     };
-    let mut bytes = Vec::new();
-    file.take(limit + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| DocxError::Unreadable("a part is damaged"))?;
-    if bytes.len() as u64 > limit {
-        return Err(DocxError::Unreadable("a part is too large"));
+    if main(&["wordprocessingml", "ms-word"]) {
+        DocumentError::Unsupported(
+            "Macro-enabled Word documents and Word templates aren't supported. Save it as a Word document (.docx).",
+        )
+    } else if main(&[
+        "spreadsheetml",
+        "presentationml",
+        "ms-excel",
+        "ms-powerpoint",
+    ]) {
+        DocumentError::Unsupported(
+            "Excel workbooks and PowerPoint presentations aren't supported yet. Export it as a PDF.",
+        )
+    } else {
+        DocumentError::NotDocument
     }
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-    String::from_utf8(bytes.to_vec())
-        .map(Some)
-        .map_err(|_| DocxError::Unreadable("a part isn't UTF-8 XML"))
 }
 
 fn content_types(xml: &str) -> Vec<(String, String)> {
@@ -362,7 +312,7 @@ impl Numbering {
                 let format = levels
                     .get(&(at as u8))
                     .map_or("decimal", |level| level.format.as_str());
-                label.push_str(&number(count, format));
+                label.push_str(&super::number(count, format));
             } else {
                 label.push(character);
             }
@@ -372,62 +322,12 @@ impl Numbering {
     }
 }
 
-fn number(count: i64, format: &str) -> String {
-    match format {
-        "decimalZero" => format!("{count:02}"),
-        "lowerLetter" => letters(count),
-        "upperLetter" => letters(count).to_uppercase(),
-        "lowerRoman" => roman(count),
-        "upperRoman" => roman(count).to_uppercase(),
-        _ => count.to_string(),
-    }
-}
-
-/// As Word counts letters: a…z, then aa…zz.
-fn letters(count: i64) -> String {
-    if count < 1 {
-        return count.to_string();
-    }
-    let index = (count - 1) as usize;
-    let letter = char::from(b'a' + (index % 26) as u8);
-    std::iter::repeat_n(letter, index / 26 + 1).collect()
-}
-
-fn roman(count: i64) -> String {
-    if !(1..4000).contains(&count) {
-        return count.to_string();
-    }
-    let mut count = count;
-    let mut out = String::new();
-    for (value, digits) in [
-        (1000, "m"),
-        (900, "cm"),
-        (500, "d"),
-        (400, "cd"),
-        (100, "c"),
-        (90, "xc"),
-        (50, "l"),
-        (40, "xl"),
-        (10, "x"),
-        (9, "ix"),
-        (5, "v"),
-        (4, "iv"),
-        (1, "i"),
-    ] {
-        while count >= value {
-            out.push_str(digits);
-            count -= value;
-        }
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // The body
 
+/// What a paragraph's properties say about it.
 #[derive(Default)]
 struct Paragraph {
-    text: String,
     style: Option<String>,
     num_id: Option<String>,
     ilvl: Option<u8>,
@@ -436,10 +336,9 @@ struct Paragraph {
 struct Body<'a> {
     styles: &'a Styles,
     numbering: Numbering,
-    lines: Vec<String>,
+    out: Builder,
+    /// The open paragraphs' properties, beside the builder's text.
     paragraphs: Vec<Paragraph>,
-    /// Open tables, innermost last: rows of cells.
-    tables: Vec<Vec<Vec<String>>>,
 }
 
 /// Elements whose content isn't part of the accepted text: tracked
@@ -454,9 +353,8 @@ impl<'a> Body<'a> {
         Self {
             styles,
             numbering,
-            lines: Vec::new(),
+            out: Builder::default(),
             paragraphs: Vec::new(),
-            tables: Vec::new(),
         }
     }
 
@@ -477,47 +375,38 @@ impl<'a> Body<'a> {
                         properties += 1;
                     }
                     let value = || attr(attrs, "val").map(Cow::into_owned);
+                    let paragraph = self.paragraphs.last_mut();
                     match name {
                         "p" => {
                             self.paragraphs.push(Paragraph::default());
+                            self.out.begin_paragraph();
                             if empty {
                                 self.end_paragraph();
                             }
                         }
-                        "pStyle" => self.with_paragraph(|paragraph| paragraph.style = value()),
-                        "numId" => self.with_paragraph(|paragraph| paragraph.num_id = value()),
-                        "ilvl" => self.with_paragraph(|paragraph| {
-                            paragraph.ilvl = value().and_then(|v| v.parse().ok())
-                        }),
+                        "pStyle" => paragraph.into_iter().for_each(|p| p.style = value()),
+                        "numId" => paragraph.into_iter().for_each(|p| p.num_id = value()),
+                        "ilvl" => paragraph
+                            .into_iter()
+                            .for_each(|p| p.ilvl = value().and_then(|v| v.parse().ok())),
                         "t" if properties == 0 => in_text = !empty,
-                        "tab" | "ptab" if properties == 0 => self.push('\t'),
-                        "br" | "cr" if properties == 0 => self.push('\n'),
-                        "noBreakHyphen" if properties == 0 => self.push('-'),
-                        "tbl" if !empty => self.tables.push(Vec::new()),
-                        "tr" if !empty => {
-                            if let Some(table) = self.tables.last_mut() {
-                                table.push(Vec::new());
-                            }
-                        }
-                        "tc" if !empty => {
-                            if let Some(row) =
-                                self.tables.last_mut().and_then(|table| table.last_mut())
-                            {
-                                row.push(String::new());
-                            }
-                        }
+                        "tab" | "ptab" if properties == 0 => self.out.push('\t'),
+                        "br" | "cr" if properties == 0 => self.out.push('\n'),
+                        "noBreakHyphen" if properties == 0 => self.out.push('-'),
+                        "tbl" if !empty => self.out.begin_table(),
+                        "tr" if !empty => self.out.begin_row(),
+                        "tc" if !empty => self.out.begin_cell(),
                         _ => {}
                     }
                 }
                 Event::Text(text) => {
                     if in_text && skip == 0 {
-                        let text = decode(text);
-                        self.with_paragraph(|paragraph| paragraph.text.push_str(&text));
+                        self.out.push_str(&decode(text));
                     }
                 }
                 Event::Cdata(text) => {
                     if in_text && skip == 0 {
-                        self.with_paragraph(|paragraph| paragraph.text.push_str(text));
+                        self.out.push_str(text);
                     }
                 }
                 Event::End(name) => {
@@ -531,7 +420,7 @@ impl<'a> Body<'a> {
                     match name {
                         "t" => in_text = false,
                         "p" => self.end_paragraph(),
-                        "tbl" => self.end_table(),
+                        "tbl" => self.out.end_table(),
                         _ => {}
                     }
                 }
@@ -540,53 +429,13 @@ impl<'a> Body<'a> {
         while !self.paragraphs.is_empty() {
             self.end_paragraph();
         }
-        while !self.tables.is_empty() {
-            self.end_table();
-        }
-        tidy(&self.lines)
-    }
-
-    fn with_paragraph(&mut self, change: impl FnOnce(&mut Paragraph)) {
-        if let Some(paragraph) = self.paragraphs.last_mut() {
-            change(paragraph);
-        }
-    }
-
-    fn push(&mut self, character: char) {
-        self.with_paragraph(|paragraph| paragraph.text.push(character));
+        self.out.finish()
     }
 
     fn end_paragraph(&mut self) {
         let Some(paragraph) = self.paragraphs.pop() else {
             return;
         };
-        let line = self.render(paragraph);
-        if let Some(parent) = self.paragraphs.last_mut() {
-            // A text box's paragraph, inside a paragraph of the page.
-            if !line.is_empty() {
-                if !parent.text.is_empty() {
-                    parent.text.push(' ');
-                }
-                parent.text.push_str(&line);
-            }
-        } else if let Some(cell) = self
-            .tables
-            .last_mut()
-            .and_then(|table| table.last_mut())
-            .and_then(|row| row.last_mut())
-        {
-            if !line.is_empty() {
-                if !cell.is_empty() {
-                    cell.push(' ');
-                }
-                cell.push_str(&line);
-            }
-        } else {
-            self.lines.push(line);
-        }
-    }
-
-    fn render(&mut self, paragraph: Paragraph) -> String {
         let (style_num, style_ilvl) = paragraph
             .style
             .as_deref()
@@ -596,259 +445,22 @@ impl<'a> Body<'a> {
             self.numbering
                 .label(&id, paragraph.ilvl.or(style_ilvl).unwrap_or(0))
         });
-        let text = paragraph.text.trim_end();
-        if text.trim().is_empty() && label.is_none() {
-            return String::new();
-        }
-        let mut line = String::new();
-        if let Some(level) = paragraph
+        let heading = paragraph
             .style
             .as_deref()
             .and_then(|style| self.styles.heading(style))
-        {
-            line.push_str(&"#".repeat(level));
-            line.push(' ');
-        }
-        if let Some(label) = label {
-            line.push_str(&label);
-            line.push(' ');
-        }
-        line.push_str(text);
-        line
+            .unwrap_or(0);
+        self.out.end_paragraph(heading, label.as_deref());
     }
-
-    fn end_table(&mut self) {
-        let Some(rows) = self.tables.pop() else {
-            return;
-        };
-        let rendered: Vec<String> = rows
-            .iter()
-            .filter(|row| !row.is_empty())
-            .map(|row| {
-                let cells: Vec<String> = row
-                    .iter()
-                    .map(|cell| cell.replace('\n', " ").replace('|', "\\|"))
-                    .collect();
-                format!("| {} |", cells.join(" | "))
-            })
-            .collect();
-        if let Some(cell) = self
-            .tables
-            .last_mut()
-            .and_then(|table| table.last_mut())
-            .and_then(|row| row.last_mut())
-        {
-            // A table inside a cell: its rows, one after another.
-            if !cell.is_empty() {
-                cell.push(' ');
-            }
-            cell.push_str(&rendered.join(" "));
-        } else {
-            self.lines.push(String::new());
-            self.lines.extend(rendered);
-            self.lines.push(String::new());
-        }
-    }
-}
-
-/// One blank line at most between paragraphs, none at either end.
-fn tidy(lines: &[String]) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let mut blank = false;
-    for line in lines {
-        if line.trim().is_empty() {
-            blank = !out.is_empty();
-            continue;
-        }
-        if blank {
-            out.push("");
-            blank = false;
-        }
-        out.push(line);
-    }
-    out.join("\n")
-}
-
-// ---------------------------------------------------------------------------
-// XML: enough for the well-formed parts Word writes. Names lose their
-// prefix, since Word's prefixes aren't fixed.
-
-#[derive(Debug, PartialEq, Eq)]
-enum Event<'a> {
-    Start {
-        name: &'a str,
-        attrs: &'a str,
-        empty: bool,
-    },
-    End(&'a str),
-    Text(&'a str),
-    Cdata(&'a str),
-}
-
-struct Tokens<'a> {
-    source: &'a str,
-    position: usize,
-}
-
-impl<'a> Tokens<'a> {
-    fn new(source: &'a str) -> Self {
-        Self {
-            source,
-            position: 0,
-        }
-    }
-}
-
-fn local(name: &str) -> &str {
-    name.rsplit(':').next().unwrap_or(name)
-}
-
-impl<'a> Iterator for Tokens<'a> {
-    type Item = Event<'a>;
-
-    fn next(&mut self) -> Option<Event<'a>> {
-        loop {
-            let rest = &self.source[self.position..];
-            if rest.is_empty() {
-                return None;
-            }
-            if !rest.starts_with('<') {
-                let end = rest.find('<').unwrap_or(rest.len());
-                self.position += end;
-                return Some(Event::Text(&rest[..end]));
-            }
-            if let Some(body) = rest.strip_prefix("<!--") {
-                self.position += body.find("-->").map_or(rest.len(), |end| 4 + end + 3);
-                continue;
-            }
-            if let Some(body) = rest.strip_prefix("<![CDATA[") {
-                let end = body.find("]]>").unwrap_or(body.len());
-                self.position += (9 + end + 3).min(rest.len());
-                return Some(Event::Cdata(&body[..end]));
-            }
-            if rest.starts_with("<?") || rest.starts_with("<!") {
-                self.position += rest.find('>').map_or(rest.len(), |end| end + 1);
-                continue;
-            }
-            // The tag ends at the first `>` outside quotes.
-            let mut quote = None;
-            let mut end = None;
-            for (index, character) in rest.char_indices().skip(1) {
-                match (quote, character) {
-                    (None, '"' | '\'') => quote = Some(character),
-                    (Some(open), _) if open == character => quote = None,
-                    (None, '>') => {
-                        end = Some(index);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            let Some(end) = end else {
-                self.position = self.source.len();
-                return None;
-            };
-            self.position += end + 1;
-            let inner = &rest[1..end];
-            if let Some(name) = inner.strip_prefix('/') {
-                return Some(Event::End(local(name.trim())));
-            }
-            let (inner, empty) = match inner.strip_suffix('/') {
-                Some(inner) => (inner, true),
-                None => (inner, false),
-            };
-            let split = inner.find(char::is_whitespace).unwrap_or(inner.len());
-            return Some(Event::Start {
-                name: local(&inner[..split]),
-                attrs: &inner[split..],
-                empty,
-            });
-        }
-    }
-}
-
-/// An attribute's decoded value, by local name.
-fn attr<'a>(attrs: &'a str, wanted: &str) -> Option<Cow<'a, str>> {
-    let mut rest = attrs;
-    loop {
-        rest = rest.trim_start();
-        let equals = rest.find('=')?;
-        let name = rest[..equals].trim();
-        let after = rest[equals + 1..].trim_start();
-        let quote = after
-            .chars()
-            .next()
-            .filter(|quote| matches!(quote, '"' | '\''))?;
-        let close = after[1..].find(quote)? + 1;
-        if local(name) == wanted {
-            return Some(decode(&after[1..close]));
-        }
-        rest = &after[close + 1..];
-    }
-}
-
-fn decode(text: &str) -> Cow<'_, str> {
-    if !text.contains('&') {
-        return Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(start) = rest.find('&') {
-        out.push_str(&rest[..start]);
-        rest = &rest[start..];
-        let Some(end) = rest.find(';').filter(|end| *end <= 10) else {
-            out.push('&');
-            rest = &rest[1..];
-            continue;
-        };
-        let entity = &rest[1..end];
-        let decoded = match entity {
-            "lt" => Some('<'),
-            "gt" => Some('>'),
-            "amp" => Some('&'),
-            "quot" => Some('"'),
-            "apos" => Some('\''),
-            _ => entity
-                .strip_prefix("#x")
-                .or_else(|| entity.strip_prefix("#X"))
-                .map(|hex| u32::from_str_radix(hex, 16))
-                .or_else(|| entity.strip_prefix('#').map(str::parse::<u32>))
-                .and_then(Result::ok)
-                .and_then(char::from_u32),
-        };
-        match decoded {
-            Some(character) => {
-                out.push(character);
-                rest = &rest[end + 1..];
-            }
-            None => {
-                out.push('&');
-                rest = &rest[1..];
-            }
-        }
-    }
-    out.push_str(rest);
-    Cow::Owned(out)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::package;
+    use super::super::{Format, extract};
     use super::*;
-    use std::io::Write;
 
     const W: &str = r#"xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main""#;
-
-    fn package(parts: &[(&str, &str)]) -> Vec<u8> {
-        let mut out = Cursor::new(Vec::new());
-        let mut zip = zip::ZipWriter::new(&mut out);
-        for (name, body) in parts {
-            zip.start_file(*name, zip::write::SimpleFileOptions::default())
-                .unwrap();
-            zip.write_all(body.as_bytes()).unwrap();
-        }
-        zip.finish().unwrap();
-        out.into_inner()
-    }
 
     fn types(main: &str) -> String {
         format!(
@@ -897,17 +509,18 @@ mod tests {
             p("Supplier | vendor"),
             p("Signed.")
         );
-        let text = text(&docx(&body, styles, numbering)).unwrap();
         assert_eq!(
-            text,
-            "# Services Agreement\n1. Fees & payment\n(a) Invoices are due in 30 days.\n2. Term\t12 months\n\n| Party | Role |\n| Acme Ltd | Supplier \\| vendor |\n\nSigned."
+            extract(&docx(&body, styles, numbering)),
+            Ok((
+                Format::Docx,
+                "# Services Agreement\n1. Fees & payment\n(a) Invoices are due in 30 days.\n2. Term\t12 months\n\n| Party | Role |\n| Acme Ltd | Supplier \\| vendor |\n\nSigned."
+                    .to_owned()
+            ))
         );
     }
 
     #[test]
-    fn refuses_archives_templates_and_damage_explicitly() {
-        let zip = package(&[("readme.txt", "hello")]);
-        assert_eq!(text(&zip), Err(DocxError::NotWord));
+    fn refuses_other_office_files_and_damage_explicitly() {
         let docm = package(&[
             (
                 "[Content_Types].xml",
@@ -915,42 +528,26 @@ mod tests {
             ),
             ("word/document.xml", "<w:document/>"),
         ]);
-        assert_eq!(text(&docm), Err(DocxError::OtherWord));
+        assert!(
+            matches!(extract(&docm), Err(DocumentError::Unsupported(message)) if message.starts_with("Macro-enabled"))
+        );
+        let xlsx = package(&[(
+            "[Content_Types].xml",
+            &types("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"),
+        )]);
+        assert!(
+            matches!(extract(&xlsx), Err(DocumentError::Unsupported(message)) if message.starts_with("Excel workbooks"))
+        );
         let missing = package(&[("[Content_Types].xml", &types(MAIN))]);
         assert_eq!(
-            text(&missing),
-            Err(DocxError::Unreadable("its document part is missing"))
+            extract(&missing),
+            Err(DocumentError::Unreadable {
+                format: Format::Docx,
+                reason: "its document part is missing"
+            })
         );
         let mut truncated = docx(&p("x"), "", "");
         truncated.truncate(truncated.len() / 2);
-        assert!(text(&truncated).is_err());
-        assert!(is_compound_file(&[
-            0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0
-        ]));
-    }
-
-    #[test]
-    fn bounds_inflated_parts() {
-        // 40 MiB of zeros compresses to a few KiB but is over the part limit.
-        let big = format!(
-            "<w:document {W}><w:body>{}</w:body></w:document>",
-            " ".repeat(40 * 1024 * 1024)
-        );
-        let bomb = package(&[
-            ("[Content_Types].xml", &types(MAIN)),
-            ("word/document.xml", &big),
-        ]);
-        assert!(bomb.len() < 1024 * 1024);
-        assert_eq!(
-            text(&bomb),
-            Err(DocxError::Unreadable("a part is too large"))
-        );
-    }
-
-    #[test]
-    fn counts_letters_and_roman_numerals_like_word() {
-        assert_eq!(letters(1), "a");
-        assert_eq!(letters(27), "aa");
-        assert_eq!(roman(14), "xiv");
+        assert!(extract(&truncated).is_err());
     }
 }

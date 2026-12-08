@@ -7778,7 +7778,7 @@ async fn agent_files_search_and_resolve_prompt_files() {
         ),
         (
             binary.as_str(),
-            "Attachment content is not text, a supported image, a PDF or a Word document (.docx)",
+            "Attachment content is not text, a supported image, a PDF or a document (.docx, .odt or .rtf)",
         ),
     ] {
         let error = refused(Vec::new(), vec![attachment(path)]).await;
@@ -7829,6 +7829,54 @@ async fn agent_files_search_and_resolve_prompt_files() {
     assert!(text.contains("Clause 7: the fee is £1,200"), "{text}");
     assert!(std::fs::metadata(&word).expect("original kept").is_file());
 
+    // OpenDocument text and Rich Text take the same path.
+    let odt = upload(
+        "Contract.odt",
+        odt_package("Clause 8: the fee is &#163;4,750"),
+    )
+    .await;
+    let rtf = upload(
+        "Contract.rtf",
+        br"{\rtf1\ansi{\fonttbl{\f0 Arial;}}\pard Clause 9: the fee is \'a3900\par}".to_vec(),
+    )
+    .await;
+    for (path, name, noun, clause) in [
+        (
+            &odt,
+            "Contract B.odt",
+            "OpenDocument text document",
+            "Clause 8: the fee is £4,750",
+        ),
+        (
+            &rtf,
+            "Contract C.rtf",
+            "Rich Text document",
+            "Clause 9: the fee is £900",
+        ),
+    ] {
+        let (_, attachments) = resolve(
+            app,
+            "process_files",
+            &[],
+            &[AgentAttachment {
+                path: path.clone(),
+                name: Some(name.into()),
+                mime: None,
+            }],
+        )
+        .await
+        .expect("document resolved");
+        assert_eq!(attachments[0].mime, "text/plain");
+        let text = std::fs::read_to_string(&attachments[0].path).expect("text");
+        assert!(text.contains(&format!("{noun} \"{name}\"")), "{text}");
+        assert!(text.contains(clause), "{text}");
+        assert!(
+            !text.contains("fonttbl") && !text.contains("Arial"),
+            "{text}"
+        );
+        assert!(std::fs::metadata(path).expect("original kept").is_file());
+    }
+
     let archive = upload("Contract.docx", word_package("application/zip", "x")).await;
     let macros = upload(
         "Contract.docm",
@@ -7847,7 +7895,7 @@ async fn agent_files_search_and_resolve_prompt_files() {
         (
             archive,
             "Contract.docx",
-            "Attachment content is not text, a supported image, a PDF or a Word document",
+            "Attachment content is not text, a supported image, a PDF or a document",
         ),
         (
             macros,
@@ -7897,6 +7945,25 @@ fn word_package(main: &str, text: &str) -> Vec<u8> {
         r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"#
     )
     .expect("document");
+    zip.finish().expect("zip");
+    out.into_inner()
+}
+
+/// A minimal OpenDocument text package whose one paragraph holds `text`.
+fn odt_package(text: &str) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut out = std::io::Cursor::new(Vec::new());
+    let mut zip = zip::ZipWriter::new(&mut out);
+    let options = zip::write::SimpleFileOptions::default();
+    zip.start_file("mimetype", options).expect("mimetype");
+    zip.write_all(b"application/vnd.oasis.opendocument.text")
+        .expect("mimetype");
+    zip.start_file("content.xml", options).expect("content");
+    write!(
+        zip,
+        r#"<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"><office:body><office:text><text:p>{text}</text:p></office:text></office:body></office:document-content>"#
+    )
+    .expect("content");
     zip.finish().expect("zip");
     out.into_inner()
 }

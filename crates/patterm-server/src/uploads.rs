@@ -1,10 +1,11 @@
 //! The upload store: files attached to prompts, kept a week in the data
 //! directory's `uploads`, at most 10 MiB each and 256 MiB or 1,000 files
 //! in all. Integrated agents read them back with their prompts:
-//! [`Uploads::describe`] checks one before it goes to an agent. A Word
-//! document goes to an agent as its text, beside the original: see [`docx`].
+//! [`Uploads::describe`] checks one before it goes to an agent. A Word,
+//! OpenDocument or Rich Text document goes to an agent as its text, beside
+//! the original: see [`documents`].
 
-pub mod docx;
+pub mod documents;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -113,14 +114,16 @@ pub enum DescribeError {
     NotFile,
     #[error("Attachments must be at most 10 MiB")]
     TooLarge,
-    #[error("Attachment content is not text, a supported image, a PDF or a Word document (.docx)")]
+    #[error(
+        "Attachment content is not text, a supported image, a PDF or a document (.docx, .odt or .rtf)"
+    )]
     Unrecognised,
     #[error(
         "Password-protected Word documents and older .doc files aren't supported. Save it as a Word document (.docx) without a password."
     )]
     LegacyWord,
     #[error(transparent)]
-    Word(#[from] docx::DocxError),
+    Document(#[from] documents::DocumentError),
     #[error("Attachment content is not a supported type")]
     Unsupported,
 }
@@ -173,18 +176,18 @@ impl Uploads {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
-        if docx::is_zip(&bytes) {
+        if documents::is_zip(&bytes) || documents::is_rtf(&bytes) {
             // Any other archive is refused, as before.
-            let text = tokio::task::spawn_blocking(move || docx::text(&bytes))
+            let (format, text) = tokio::task::spawn_blocking(move || documents::extract(&bytes))
                 .await
                 .map_err(|_| DescribeError::Unavailable)?
                 .map_err(|error| match error {
-                    docx::DocxError::NotWord => DescribeError::Unrecognised,
-                    error => DescribeError::Word(error),
+                    documents::DocumentError::NotDocument => DescribeError::Unrecognised,
+                    error => DescribeError::Document(error),
                 })?;
-            return self.word_text(real, name, &text).await;
+            return self.document_text(real, name, format, &text).await;
         }
-        if docx::is_compound_file(&bytes) && is_word_name(&name) {
+        if documents::is_compound_file(&bytes) && is_word_name(&name) {
             return Err(DescribeError::LegacyWord);
         }
         let mime = sniff_mime(&bytes).ok_or(DescribeError::Unrecognised)?;
@@ -199,14 +202,15 @@ impl Uploads {
         })
     }
 
-    /// A Word document's text for its agent: written beside the original
+    /// A document's text for its agent: written beside the original
     /// (`<upload>.txt`, rewritten on every send) and sent as a text file under
     /// the document's own name, so every harness reads it the way it reads
     /// text. The original stays in the store, and the text says where.
-    async fn word_text(
+    async fn document_text(
         &self,
         original: PathBuf,
         name: String,
+        format: documents::Format,
         text: &str,
     ) -> Result<StoredUpload, DescribeError> {
         let file_name = original
@@ -214,9 +218,11 @@ impl Uploads {
             .map(|name| name.to_string_lossy().into_owned())
             .ok_or(DescribeError::Invalid)?;
         let body = format!(
-            "Patterm extracted this text from the Word document \"{name}\" so you can read it. The original .docx is at {}.\n\
+            "Patterm extracted this text from the {} \"{name}\" so you can read it. The original {} is at {}.\n\
              It has the document's body with headings, list and clause numbers and tables, with tracked changes accepted. \
              Images, comments, headers, footers and footnotes are left out.\n\n---\n\n{}\n",
+            format.noun(),
+            format.extension(),
             original.display(),
             if text.is_empty() {
                 "(The document has no text.)"

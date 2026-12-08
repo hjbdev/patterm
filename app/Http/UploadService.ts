@@ -2,10 +2,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { pathContains } from '../Platform/PathIdentity';
-import { DocxError, docxText, isCompoundFile, isZip } from './DocxText';
+import { DocumentError, type Format, extractDocument, formatExtension, formatNoun, isCompoundFile, isRtf, isZip } from './Documents';
 
 export const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
-const UNRECOGNISED = 'Attachment content is not text, a supported image, a PDF or a Word document (.docx)';
+const UNRECOGNISED = 'Attachment content is not text, a supported image, a PDF or a document (.docx, .odt or .rtf)';
 const MAX_STORED_BYTES = 256 * 1024 * 1024;
 const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -69,13 +69,13 @@ export class UploadService {
     if (stat.size > MAX_UPLOAD_BYTES) throw new Error('Attachments must be at most 10 MiB');
     const buffer = await fs.readFile(real);
     const name = suppliedName?.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 255) || path.basename(real);
-    if (isZip(buffer)) {
-      // A Word document goes to its agent as text; any other archive is refused, as before.
-      const text = await docxText(buffer).catch((error: unknown) => {
-        if (error instanceof DocxError && error.problem !== 'not-word') throw new Error(error.message);
+    if (isZip(buffer) || isRtf(buffer)) {
+      // A document goes to its agent as text; any other archive is refused, as before.
+      const { format, text } = await extractDocument(buffer).catch((error: unknown) => {
+        if (error instanceof DocumentError && error.problem !== 'not-document') throw new Error(error.message);
         throw new Error(UNRECOGNISED);
       });
-      return this.wordText(real, name, text);
+      return this.documentText(real, name, format, text);
     }
     if (isCompoundFile(buffer) && /\.docx?$/i.test(name)) {
       throw new Error("Password-protected Word documents and older .doc files aren't supported. Save it as a Word document (.docx) without a password.");
@@ -86,12 +86,12 @@ export class UploadService {
     return { path: real, name, mime, size: stat.size, data: buffer.toString('base64') };
   }
 
-  // A Word document's text for its agent: written beside the original
+  // A document's text for its agent: written beside the original
   // (`<upload>.txt`, rewritten on every send) and sent as a text file under
   // the document's own name, so every harness reads it the way it reads text.
   // The original stays in the store, and the text says where.
-  private async wordText(original: string, name: string, text: string): Promise<StoredUpload> {
-    const body = `Patterm extracted this text from the Word document "${name}" so you can read it. The original .docx is at ${original}.\n`
+  private async documentText(original: string, name: string, format: Format, text: string): Promise<StoredUpload> {
+    const body = `Patterm extracted this text from the ${formatNoun(format)} "${name}" so you can read it. The original ${formatExtension(format)} is at ${original}.\n`
       + "It has the document's body with headings, list and clause numbers and tables, with tracked changes accepted. "
       + 'Images, comments, headers, footers and footnotes are left out.\n\n---\n\n'
       + `${text || '(The document has no text.)'}\n`;
