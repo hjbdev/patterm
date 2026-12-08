@@ -38,6 +38,7 @@ import ContextHeader from '../session-context/ContextHeader.vue';
 import SidebarItemMenu from '../Sidebar/SidebarItemMenu.vue';
 import { familyTabOf, useSidebar, type AgentTab } from '../Sidebar/sidebarContext';
 import PhoneBackButton from './PhoneBackButton.vue';
+import { allAgents } from '../../lib/allAgents';
 import type { Peek } from '../../lib/peek';
 import type { SessionWorktree } from '../../lib/projectContext';
 import { processPort, serverLabel } from '../../lib/servers';
@@ -62,14 +63,15 @@ const processTab = computed(() => sidebar.tabs.value.find((candidate) => candida
 const processPortLabel = computed(() => props.process ? processPort(props.process) : null);
 const processName = computed(() => props.process ? serverLabel(props.process.name, processPortLabel.value) : '');
 
-// Back to the list or the Library the page opened from, or to the list in its
-// place when the page was opened some other way, such as from a notification.
+// Back to the list or the Library the page opened from, which may be another
+// project's when Threads opened it, or to the list in its place when the page
+// was opened some other way, such as from a notification, keeping Threads on
+// if it was.
 function back(): void {
-  const list = router.resolve({ name: 'project', params: { projectId: props.projectId } });
-  const library = router.resolve({ name: 'library', params: { projectId: props.projectId } });
   const from = router.options.history.state.back;
-  if (from === list.fullPath || from === library.fullPath) router.back();
-  else void router.replace(list);
+  const opener = typeof from === 'string' ? router.resolve(from).name : null;
+  if (opener === 'project' || opener === 'library') router.back();
+  else void router.replace({ name: 'project', params: { projectId: props.projectId }, state: { phoneThreads: allAgents.active } });
 }
 
 // A sideways swipe across the title opens the agent above (right) or below
