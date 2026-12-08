@@ -309,6 +309,8 @@ pub fn project_snapshot(
                 harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
                 model: s.model.clone(),
                 host: s.host.clone(),
+                close_request: s.close_request.clone(),
+                snooze: s.snooze.clone(),
             });
         }
 

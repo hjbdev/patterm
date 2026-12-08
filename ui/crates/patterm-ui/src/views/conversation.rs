@@ -1,12 +1,14 @@
 //! Streaming agent conversation view styled after Patterm's Vue transcript & floating composer.
 
 use patterm_protocol::conversation::{MessageKind, Role};
-use rune::{Cx, El, GrowthSpec, PillStyle, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
-use rune_kit::{Kit, Markdown, TextArea};
+use rune::{Cx, El, GrowthSpec, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune_kit::{Kit, Markdown};
 
 use crate::motion;
 use crate::state::{AppState, ChatRow, Tab};
 use crate::theme::{self, icons};
+use crate::views::composer;
+use crate::views::conversation_cards;
 
 pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
     let c = theme::c();
@@ -17,7 +19,6 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
     let harness = session
         .map(|it| it.harness.clone())
         .unwrap_or_else(|| "agent".into());
-    let model = session.and_then(|it| it.model.clone());
     let activity = session
         .map(|it| it.activity.clone())
         .unwrap_or_else(|| "idle".into());
@@ -66,6 +67,11 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
     } else {
         chips.flex_wrap()
     };
+    // Phones keep the composer bar one row, so the agent's state leads here instead.
+    let state = conversation_cards::effective_status(s);
+    if mobile && state != "idle" {
+        chips = chips.child(conversation_cards::status_pill(state, None));
+    }
     if let Some(branch) = active_wt_branch {
         chips = chips.child(theme::context_chip(
             &icons::BRANCH,
@@ -172,151 +178,18 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
                 })),
         );
 
-    let mention_chip_btn = |id: &'static str, label: &'static str| -> El {
-        row()
-            .role("button")
-            .label(format!("Insert {label}"))
-            .h(26.0)
-            .px(8.0)
-            .radius(6.0)
-            .center_y()
-            .fill(c.chip_bg)
-            .hover_fill(c.chip_hover)
-            .press_fill(c.chip_active)
-            .on_press(move |st: &mut AppState| st.insert_mention_pill(id, label))
-            .child(
-                text(label)
-                    .font(TextStyle::new(12.0, 440.0).lh(14.0))
-                    .color(c.text_muted)
-                    .single_line(),
-            )
+    let composer_region = {
+        let (window_w, window_h) = cx.window_size();
+        let cards_max_h = if mobile {
+            340.0
+        } else {
+            (window_h - 320.0).clamp(280.0, 900.0)
+        };
+        composer::region(s, k, mobile, cards_max_h, window_w < 1080.0)
     };
+    let popovers = composer::popovers(s, k);
 
-    let wt_chip_btn = row()
-        .role("button")
-        .label("Insert worktree mention")
-        .h(26.0)
-        .px(8.0)
-        .radius(6.0)
-        .center_y()
-        .fill(c.chip_bg)
-        .hover_fill(c.chip_hover)
-        .press_fill(c.chip_active)
-        .on_press(|st: &mut AppState| {
-            let branch = st
-                .selected_worktree_id
-                .as_deref()
-                .and_then(|id| st.worktrees.iter().find(|w| w.id == id))
-                .map(|w| w.branch.clone())
-                .unwrap_or_else(|| "rune-ui-spike".into());
-            st.insert_mention_pill("wt:active", &format!("@{branch}"));
-        })
-        .child(
-            text(if mobile { "@wt" } else { "@worktree" })
-                .font(TextStyle::new(12.0, 440.0).lh(14.0))
-                .color(c.text_muted)
-                .single_line(),
-        );
-
-    let mut toolbar_row = row()
-        .key("conv-composer-bar")
-        .w_full()
-        .px(10.0)
-        .pb(8.0)
-        .pt(2.0)
-        .gap(6.0)
-        .center_y()
-        .child(
-            col()
-                .w(24.0)
-                .h(24.0)
-                .center()
-                .child(icon(icons::harness_icon(&harness), 14.0).color(c.text_muted)),
-        );
-
-    if !mobile {
-        if let Some(model) = model {
-            toolbar_row = toolbar_row.child(
-                text(model)
-                    .font(TextStyle::new(12.5, 440.0).lh(16.0))
-                    .color(c.text_muted)
-                    .single_line(),
-            );
-        }
-    }
-
-    let mention_bg = c.mention_bg;
-    let mention_fg = c.mention_fg;
-    let mention_border = c.mention_border;
-
-    toolbar_row = toolbar_row
-        .child(mention_chip_btn("pkg:patterm-ui", "@patterm-ui"))
-        .child(wt_chip_btn)
-        .child(spacer())
-        .child(
-            row()
-                .key("conv-send-btn")
-                .role("button")
-                .label("Send message")
-                .w(32.0)
-                .h(32.0)
-                .radius(16.0)
-                .center()
-                .fill(c.primary)
-                .hover_brightness(0.92)
-                .press_scale(0.94)
-                .on_press(|st: &mut AppState| st.send_chat_message())
-                .child(icon(&icons::ARROW_UP, 16.0).color(c.primary_fg)),
-        );
-
-    let composer_card = col()
-        .key("conv-composer-card")
-        .w_full()
-        .fill(c.composer_bg)
-        .border(1.0, c.border_subtle)
-        .radius(16.0)
-        .continuous_corners()
-        .shadow(2.0, 12.0, rune::Color::BLACK.alpha(0.35))
-        .child(
-            col()
-                .w_full()
-                .px(8.0)
-                .pt(6.0)
-                .pb(2.0)
-                .child(
-                    TextArea::new(&s.composer)
-                        .plain()
-                        .placeholder("Message agent...")
-                        .label("Message composer")
-                        .width(None)
-                        .auto_grow(1, 6)
-                        .pill_style(move |_| {
-                            PillStyle::new()
-                                .bg(mention_bg)
-                                .fg(mention_fg)
-                                .ring(mention_border, 1.0)
-                                .radius(5.0)
-                                .pad_x(6.0)
-                                .margin_x(2.0)
-                        })
-                        .on_edit(|st: &mut AppState| &mut st.composer)
-                        .on_submit(|st: &mut AppState, _| st.send_chat_message())
-                        .build(k),
-                ),
-        )
-        .child(toolbar_row);
-
-    let composer_wrap = col()
-        .key("conv-composer-wrap")
-        .w_full()
-        .max_w(800.0)
-        .self_center()
-        .px(if mobile { 10.0 } else { 24.0 })
-        .pb(if mobile { 10.0 } else { 14.0 })
-        .pt(4.0)
-        .child(composer_card);
-
-    col()
+    let mut pane = col()
         .key("conv-pane")
         .grow(1.0)
         .min_w(0.0)
@@ -326,7 +199,11 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
         .fill(c.surface)
         .child(header)
         .child(transcript)
-        .child(composer_wrap)
+        .child(composer_region);
+    for popover in popovers {
+        pane = pane.child(popover);
+    }
+    pane
 }
 
 fn render_grouped_messages(
@@ -356,7 +233,7 @@ fn render_grouped_messages(
             continue;
         }
 
-        out.push(render_text_or_notice(&msgs[i], md_style, mobile));
+        out.push(render_text_or_notice(s, &msgs[i], md_style, mobile));
         i += 1;
     }
 
@@ -617,7 +494,12 @@ fn render_single_quiet_row(s: &AppState, m: &ChatRow, nested: bool) -> El {
                         .min_w(0.0)
                         .wrap()
                         .selectable(true),
-                );
+                )
+                .child(copy_button(
+                    format!("copy-cmd-{}", m.id),
+                    cmd.clone(),
+                    "Copy command",
+                ));
             if has_out {
                 cmd_row = cmd_row.border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell);
             }
@@ -626,16 +508,39 @@ fn render_single_quiet_row(s: &AppState, m: &ChatRow, nested: bool) -> El {
 
         if !m.text.trim().is_empty() {
             let preview = cap_lines(&m.text, 16);
-            block = block.child(
-                text(preview)
-                    .w_full()
-                    .px(12.0)
-                    .py(8.0)
-                    .font(TextStyle::new(12.5, 400.0).mono().lh(19.0))
-                    .color(if m.tool_failed { c.danger } else { c.text_muted })
-                    .wrap()
-                    .selectable(true),
-            );
+            block = block
+                .child(
+                    row()
+                        .key(format!("tool-output-hdr-{}", m.id))
+                        .w_full()
+                        .px(12.0)
+                        .pt(6.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text("Output")
+                                .font(TextStyle::new(11.0, 500.0).lh(14.0))
+                                .color(c.text_faint)
+                                .single_line(),
+                        )
+                        .child(spacer())
+                        .child(copy_button(
+                            format!("copy-out-{}", m.id),
+                            m.text.clone(),
+                            "Copy output",
+                        )),
+                )
+                .child(
+                    text(preview)
+                        .w_full()
+                        .px(12.0)
+                        .pb(8.0)
+                        .pt(2.0)
+                        .font(TextStyle::new(12.5, 400.0).mono().lh(19.0))
+                        .color(if m.tool_failed { c.danger } else { c.text_muted })
+                        .wrap()
+                        .selectable(true),
+                );
         }
 
         container = container.child(block);
@@ -645,6 +550,7 @@ fn render_single_quiet_row(s: &AppState, m: &ChatRow, nested: bool) -> El {
 }
 
 fn render_text_or_notice(
+    s: &AppState,
     m: &ChatRow,
     md_style: &rune_kit::MarkdownStyle,
     mobile: bool,
@@ -681,29 +587,79 @@ fn render_text_or_notice(
                     .wrap()
                     .selectable(true),
             ),
-        _ if m.role == Role::User => row()
-            .key(format!("row-{}", m.id))
-            .w_full()
-            .min_w(0.0)
-            .justify_end()
-            .arrives_whole()
-            .child(
-                col()
-                    .min_w(0.0)
-                    .max_w(if mobile { 300.0 } else { 540.0 })
-                    .px(14.0)
-                    .py(9.5)
-                    .radius(14.0)
-                    .continuous_corners()
-                    .fill(c.muted)
+        _ if m.role == Role::User => {
+            let pending = s.conversation.is_send_pending(&m.id);
+            let failure = s.conversation.send_failure(&m.id).map(str::to_owned);
+
+            let mut bubble = col()
+                .min_w(0.0)
+                .max_w(if mobile { 300.0 } else { 540.0 })
+                .px(14.0)
+                .py(9.5)
+                .radius(14.0)
+                .continuous_corners()
+                .fill(c.muted)
+                .opacity(if pending { 0.7 } else { 1.0 })
+                .child(
+                    text(m.text.clone())
+                        .font(TextStyle::new(14.0, 400.0).lh(21.0))
+                        .color(c.primary)
+                        .wrap_anywhere()
+                        .selectable(true),
+                );
+
+            if let Some(error) = failure {
+                bubble = bubble
+                    .border(1.0, c.danger.alpha(0.45))
                     .child(
-                        text(m.text.clone())
-                            .font(TextStyle::new(14.0, 400.0).lh(21.0))
-                            .color(c.primary)
-                            .wrap_anywhere()
-                            .selectable(true),
-                    ),
-            ),
+                        row()
+                            .key(format!("send-failed-{}", m.id))
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .pt(6.0)
+                            .center_y()
+                            .child(
+                                text("Not sent")
+                                    .font(TextStyle::new(11.5, 520.0).lh(15.0))
+                                    .color(c.danger)
+                                    .single_line(),
+                            )
+                            .child(
+                                text(error)
+                                    .font(TextStyle::new(11.5, 400.0).lh(15.0))
+                                    .color(c.text_muted)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate(),
+                            )
+                            .child(retry_button(m.id.clone())),
+                    );
+            } else if pending {
+                bubble = bubble.child(
+                    row()
+                        .key(format!("send-pending-{}", m.id))
+                        .gap(6.0)
+                        .pt(4.0)
+                        .center_y()
+                        .child(el().w(5.0).h(5.0).radius(2.5).fill(c.text_muted))
+                        .child(
+                            text("Sending…")
+                                .font(TextStyle::new(11.5, 440.0).lh(15.0))
+                                .color(c.text_faint)
+                                .single_line(),
+                        ),
+                );
+            }
+
+            row()
+                .key(format!("row-{}", m.id))
+                .w_full()
+                .min_w(0.0)
+                .justify_end()
+                .arrives_whole()
+                .child(bubble)
+        }
         _ => {
             let mut body = col()
                 .key(format!("row-{}", m.id))
@@ -736,6 +692,52 @@ fn render_text_or_notice(
             body
         }
     }
+}
+
+/// The inline Retry offered on a prompt whose send failed.
+fn retry_button(message_id: String) -> El {
+    let c = theme::c();
+    row()
+        .key(format!("send-retry-{message_id}"))
+        .role("button")
+        .label("Retry sending")
+        .h(22.0)
+        .px(8.0)
+        .radius(6.0)
+        .continuous_corners()
+        .center()
+        .fill(c.chip_bg)
+        .hover_fill(c.chip_hover)
+        .press_fill(c.chip_active)
+        .press_scale(0.96)
+        .on_press(move |st: &mut AppState| st.retry_send(&message_id))
+        .child(
+            text("Retry")
+                .font(TextStyle::new(11.5, 520.0).lh(14.0))
+                .color(c.primary)
+                .single_line(),
+        )
+}
+
+/// A small copy affordance for a tool command or output block.
+fn copy_button(key: String, text: String, label: &str) -> El {
+    let c = theme::c();
+    row()
+        .key(key)
+        .role("button")
+        .label(label.to_owned())
+        .help(label.to_owned())
+        .w(20.0)
+        .h(20.0)
+        .radius(5.0)
+        .center()
+        .hover_fill(c.chip_hover)
+        .press_fill(c.chip_active)
+        .press_scale(0.94)
+        .on_press_tx(move |_st: &mut AppState, tx: &mut rune::Tx| {
+            tx.copy(text.clone());
+        })
+        .child(icon(&rune_theme_opencode::icons::COPY, 11.0).color(c.text_faint))
 }
 
 fn cap_lines(s: &str, max_lines: usize) -> String {

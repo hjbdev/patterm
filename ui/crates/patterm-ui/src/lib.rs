@@ -17,8 +17,11 @@ mod patterm_kit_imports {
 }
 
 use crate::net::{NetClient, default_server_url};
+use crate::state::conversation::ConversationUiState;
 use crate::state::{AppState, MobileScreen, Tab};
 use crate::terminal::TerminalCompositor;
+use patterm_protocol::snooze::AgentSnooze;
+use patterm_protocol::workbench::CloseRequestDto;
 
 const SCENES: &[(&str, fn(&mut AppState))] = &[
     ("desktop", |s| {
@@ -49,6 +52,59 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
     ("figure", |s| {
         s.tab = Tab::Figure;
         s.mobile_screen = MobileScreen::Detail;
+    }),
+    // Interactive conversation surfaces, verified entirely offline.
+    ("conv-cards", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.conversation = ConversationUiState::demo_prompts();
+        s.conversation_status = "permission".into();
+        for row in &mut s.messages {
+            row.streaming = false;
+        }
+        if let Some(session) = s.sessions.iter_mut().find(|s| s.id == "sess_rune_spike") {
+            session.activity = "permission".into();
+        }
+    }),
+    ("conv-shell", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.conversation = ConversationUiState::demo_shell();
+        s.conversation_status = "idle".into();
+        for row in &mut s.messages {
+            row.streaming = false;
+        }
+        if let Some(session) = s.sessions.iter_mut().find(|s| s.id == "sess_rune_spike") {
+            session.activity = "idle".into();
+            session.close_request = Some(CloseRequestDto {
+                summary: "Wave 1 conversation parity is implemented: permission, question and form cards, the queue shelf, usage meter and optimistic retry. Tests and both checks pass.".into(),
+                requested_at: "2026-12-08T17:06:00Z".into(),
+            });
+            session.snooze = Some(AgentSnooze {
+                snoozed_at: Some("2026-12-08T16:40:00Z".into()),
+                reminder: Some("Re-run the wasm check before reporting.".into()),
+            });
+        }
+    }),
+    ("conv-form", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.conversation = ConversationUiState::demo_form();
+        s.conversation_status = "question".into();
+        for row in &mut s.messages {
+            row.streaming = false;
+        }
+    }),
+    ("conv-working", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.conversation = ConversationUiState::demo_working();
+        s.conversation_status = "working".into();
+        s.demo_failed_send();
     }),
 ];
 

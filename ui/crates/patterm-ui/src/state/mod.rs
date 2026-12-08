@@ -26,6 +26,7 @@ use crate::terminal::TerminalGrid;
 pub use self::types::{
     ChatRow, ConnState, MobileScreen, ProcessEntry, ProjectEntry, SessionEntry, Tab, WorktreeEntry,
 };
+use self::conversation::ConversationUiState;
 use self::workbench::{HeldWorkbench, PatchOutcome};
 
 pub struct AppState {
@@ -53,6 +54,7 @@ pub struct AppState {
     pub conversation_status: String,
     pub conversation_loading: bool,
     pub conversation_error: Option<String>,
+    pub conversation: ConversationUiState,
     pub inline_figure_open: bool,
     pub composer: TextEdit,
     pub password: TextEdit,
@@ -89,6 +91,8 @@ impl AppState {
     pub fn demo() -> Self {
         let mut composer = TextEdit::new("@patterm-ui inspect WebGPU & WASM bundles cleanly.");
         composer.replace_with_pill(0..11, "pkg:patterm-ui", "@patterm-ui");
+        composer.anchor = composer.text.len();
+        composer.focus = composer.text.len();
 
         let demo_diffs = build_demo_diffs();
         let mut diff_state = DiffState::new(demo_diffs);
@@ -122,6 +126,8 @@ impl AppState {
                 harness: "codex".into(),
                 model: Some("gpt-5.4".into()),
                 host: None,
+                close_request: None,
+                snooze: None,
             },
             SessionEntry {
                 id: "sess_protocol".into(),
@@ -133,6 +139,8 @@ impl AppState {
                 harness: "claude".into(),
                 model: Some("claude-opus-4-6".into()),
                 host: None,
+                close_request: None,
+                snooze: None,
             },
             SessionEntry {
                 id: "sess_mobile".into(),
@@ -144,6 +152,8 @@ impl AppState {
                 harness: "opencode".into(),
                 model: Some("sonnet".into()),
                 host: Some("mac-studio".into()),
+                close_request: None,
+                snooze: None,
             },
         ];
 
@@ -213,6 +223,7 @@ impl AppState {
             conversation_status: "streaming".into(),
             conversation_loading: false,
             conversation_error: None,
+            conversation: ConversationUiState::default(),
             inline_figure_open: false,
             composer,
             password: TextEdit::new(""),
@@ -365,6 +376,7 @@ impl AppState {
                 self.subscribed_agent_process = None;
                 self.messages.clear();
                 self.expanded_rows.clear();
+                self.conversation = ConversationUiState::default();
                 self.conversation_loading = false;
                 self.conversation_error = None;
             }
@@ -373,6 +385,7 @@ impl AppState {
             self.subscribed_agent_process = None;
             self.messages.clear();
             self.expanded_rows.clear();
+            self.conversation = ConversationUiState::default();
             self.conversation_loading = false;
             self.conversation_error = None;
         }
@@ -431,6 +444,7 @@ impl AppState {
         if changed && self.live_hydrated {
             self.messages.clear();
             self.expanded_rows.clear();
+            self.conversation = ConversationUiState::default();
             self.conversation_loading = false;
             self.conversation_error = None;
         }
@@ -642,21 +656,14 @@ impl AppState {
                         return;
                     }
                     if let Some(err) = error {
-                        if id.starts_with("agent_send:") {
-                            self.messages.push(ChatRow {
-                                id: format!("err-{id}"),
-                                role: Role::Assistant,
-                                kind: MessageKind::Notice,
-                                title: Some("Send failed".into()),
-                                text: err,
-                                tool_name: None,
-                                tool_target: None,
-                                tool_command: None,
-                                tool_failed: true,
-                                streaming: false,
-                            });
+                        if let Some(message_id) = id.strip_prefix("agent_send:") {
+                            self.on_agent_send_failed(message_id, err);
                         }
                     }
+                    return;
+                }
+                if let Some(message_id) = id.strip_prefix("agent_send:") {
+                    self.on_agent_send_reply(message_id, result.as_ref());
                     return;
                 }
                 let Some(val) = result else { return };
