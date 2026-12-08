@@ -37,7 +37,7 @@ pub fn register(registry: &mut Registry) {
             "bots",
             "Bots with Discord: read earlier messages in the channel of the user's [Discord message …], oldest first, when you need the conversation around it.",
         )
-        .changes(&[])
+        .reads()
         .open_world(true)
         .usage(&[
             "Read only what the request needs; most messages don't need any history.",
@@ -123,9 +123,14 @@ async fn history(call: Call, args: HistoryArgs) -> AppResult<Value> {
         ));
     }
     let before = args.before.as_deref().map(str::trim).unwrap_or(message_id);
-    if !is_snowflake(before) {
+    // Snowflakes order by time, so this keeps every page before the request.
+    let earlier = match (before.parse::<u64>(), message_id.parse::<u64>()) {
+        (Ok(before), Ok(anchor)) => before <= anchor,
+        _ => false,
+    };
+    if !is_snowflake(before) || !earlier {
         return Err(AppError::refused(
-            "discord_history: before is a Discord message ID, such as the before from an earlier call",
+            "discord_history: before is a Discord message ID no later than message_id, such as the before from an earlier call",
         ));
     }
     let limit = args.limit.unwrap_or(HISTORY_DEFAULT);
