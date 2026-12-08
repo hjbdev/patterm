@@ -114,7 +114,7 @@ export function ownerBotOf(session: SessionRecord): Bot | null {
 }
 
 // Module-level shared reactive graph so all callers (WorkbenchLayout,
-// WorkbenchTopBar, TerminalPage, BotPage, ProjectsPage) share one scan and one
+// PhoneTabBar, TerminalPage, BotPage, ProjectsPage) share one scan and one
 // settings topic subscription.
 let shared: {
   rows: ComputedRef<BotRow[]>;

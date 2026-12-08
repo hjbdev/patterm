@@ -2,14 +2,15 @@ import { nextTick } from 'vue';
 import { START_LOCATION, type RouteLocationNormalized, type Router } from 'vue-router';
 import { phoneLayout } from './phoneLayout';
 
-// How deep each page sits on a phone: the list is home, an agent, a bot or
-// the Library opens over it, and the Library's pages over that. A record
-// opened from its page sits one deeper.
+// How deep each page sits on a phone: the tabs' own pages (Threads, a bot,
+// Projects and the Library) are home, an agent opens over its list, and the
+// Library's pages over the Library. A record opened from its page sits one
+// deeper.
 const DEPTH: Partial<Record<string, number>> = {
-  home: 0, projects: 0, project: 0,
-  newConversation: 1, agent: 1, process: 1, bot: 1, launch: 1, library: 1,
-  worktrees: 2, history: 2, todos: 2, scratchpads: 2, media: 2, routines: 2, usage: 2, settings: 2,
-  routineLog: 3
+  home: 0, projects: 0, project: 0, bot: 0, library: 0,
+  newConversation: 1, agent: 1, process: 1, launch: 1,
+  worktrees: 1, history: 1, todos: 1, scratchpads: 1, media: 1, routines: 1, usage: 1, settings: 1,
+  routineLog: 2
 };
 
 function depth(route: RouteLocationNormalized): number | undefined {
