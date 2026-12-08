@@ -67,18 +67,20 @@ export interface ComposerSendPayload {
 const IMAGE_MIME = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
 const TEXT_MIME = /^text\/|^application\/(json|ld\+json|toml|x-toml|yaml|x-yaml|xml)$/;
 const SUPPORTED_EXTENSIONS = new Set([
-  'c', 'cc', 'cjs', 'conf', 'cpp', 'css', 'csv', 'cts', 'env', 'go', 'gql', 'graphql', 'h', 'hh', 'hpp',
+  'c', 'cc', 'cjs', 'conf', 'cpp', 'css', 'csv', 'cts', 'docx', 'env', 'go', 'gql', 'graphql', 'h', 'hh', 'hpp',
   'htm', 'html', 'ini', 'java', 'js', 'json', 'jsx', 'log', 'md', 'mdx', 'mjs', 'mts', 'pdf', 'py', 'rb',
   'rs', 'sass', 'scss', 'sh', 'sql', 'toml', 'ts', 'tsx', 'txt', 'xml', 'yaml', 'yml', 'zsh'
 ]);
 const MIME_BY_EXTENSION: Record<string, string> = {
   gif: 'image/gif', jpeg: 'image/jpeg', jpg: 'image/jpeg', png: 'image/png', webp: 'image/webp',
   json: 'application/json', md: 'text/markdown', pdf: 'application/pdf', toml: 'application/toml',
+  // Sent to agents as its text; the server checks it really is one.
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   yaml: 'application/yaml', yml: 'application/yaml'
 };
 
 // The file picker's filter; drops and pastes are checked by attachmentMime.
-export const ATTACHMENT_ACCEPT = 'image/png,image/jpeg,image/gif,image/webp,.pdf,.md,.markdown,.txt,.json,.yaml,.yml,.toml,.ts,.tsx,.js,.jsx,.mjs,.cjs,.py,.rb,.go,.rs,.java,.c,.h,.cpp,.hpp,.sh,.zsh,.css,.scss,.html,.sql,.csv,.xml,.log,.ini,.conf,.env';
+export const ATTACHMENT_ACCEPT = 'image/png,image/jpeg,image/gif,image/webp,.pdf,.docx,.md,.markdown,.txt,.json,.yaml,.yml,.toml,.ts,.tsx,.js,.jsx,.mjs,.cjs,.py,.rb,.go,.rs,.java,.c,.h,.cpp,.hpp,.sh,.zsh,.css,.scss,.html,.sql,.csv,.xml,.log,.ini,.conf,.env';
 
 function fileExtension(name: string): string {
   const index = name.lastIndexOf('.');

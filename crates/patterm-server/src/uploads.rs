@@ -1,7 +1,10 @@
 //! The upload store: files attached to prompts, kept a week in the data
 //! directory's `uploads`, at most 10 MiB each and 256 MiB or 1,000 files
 //! in all. Integrated agents read them back with their prompts:
-//! [`Uploads::describe`] checks one before it goes to an agent.
+//! [`Uploads::describe`] checks one before it goes to an agent. A Word
+//! document goes to an agent as its text, beside the original: see [`docx`].
+
+pub mod docx;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -110,8 +113,14 @@ pub enum DescribeError {
     NotFile,
     #[error("Attachments must be at most 10 MiB")]
     TooLarge,
-    #[error("Attachment content is not text or a supported image or PDF")]
+    #[error("Attachment content is not text, a supported image, a PDF or a Word document (.docx)")]
     Unrecognised,
+    #[error(
+        "Password-protected Word documents and older .doc files aren't supported. Save it as a Word document (.docx) without a password."
+    )]
+    LegacyWord,
+    #[error(transparent)]
+    Word(#[from] docx::DocxError),
     #[error("Attachment content is not a supported type")]
     Unsupported,
 }
@@ -150,10 +159,6 @@ impl Uploads {
         let bytes = tokio::fs::read(&real)
             .await
             .map_err(|_| DescribeError::NotFile)?;
-        let mime = sniff_mime(&bytes).ok_or(DescribeError::Unrecognised)?;
-        if !is_supported_attachment_mime(mime) {
-            return Err(DescribeError::Unsupported);
-        }
         let name = supplied_name
             .map(|name| {
                 let clean: String = name
@@ -168,6 +173,24 @@ impl Uploads {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
+        if docx::is_zip(&bytes) {
+            // Any other archive is refused, as before.
+            let text = tokio::task::spawn_blocking(move || docx::text(&bytes))
+                .await
+                .map_err(|_| DescribeError::Unavailable)?
+                .map_err(|error| match error {
+                    docx::DocxError::NotWord => DescribeError::Unrecognised,
+                    error => DescribeError::Word(error),
+                })?;
+            return self.word_text(real, name, &text).await;
+        }
+        if docx::is_compound_file(&bytes) && is_word_name(&name) {
+            return Err(DescribeError::LegacyWord);
+        }
+        let mime = sniff_mime(&bytes).ok_or(DescribeError::Unrecognised)?;
+        if !is_supported_attachment_mime(mime) {
+            return Err(DescribeError::Unsupported);
+        }
         Ok(StoredUpload {
             path: real,
             name,
@@ -175,6 +198,62 @@ impl Uploads {
             size: metadata.len(),
         })
     }
+
+    /// A Word document's text for its agent: written beside the original
+    /// (`<upload>.txt`, rewritten on every send) and sent as a text file under
+    /// the document's own name, so every harness reads it the way it reads
+    /// text. The original stays in the store, and the text says where.
+    async fn word_text(
+        &self,
+        original: PathBuf,
+        name: String,
+        text: &str,
+    ) -> Result<StoredUpload, DescribeError> {
+        let file_name = original
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or(DescribeError::Invalid)?;
+        let body = format!(
+            "Patterm extracted this text from the Word document \"{name}\" so you can read it. The original .docx is at {}.\n\
+             It has the document's body with headings, list and clause numbers and tables, with tracked changes accepted. \
+             Images, comments, headers, footers and footnotes are left out.\n\n---\n\n{}\n",
+            original.display(),
+            if text.is_empty() {
+                "(The document has no text.)"
+            } else {
+                text
+            }
+        );
+        let derived = original.with_file_name(format!("{file_name}.txt"));
+        let temporary = original.with_file_name(format!(".{}.tmp", uuid::Uuid::new_v4()));
+        let write = async {
+            let mut file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)
+                .await?;
+            file.write_all(body.as_bytes()).await?;
+            file.flush().await?;
+            // Renaming replaces whatever was there, never following a link.
+            tokio::fs::rename(&temporary, &derived).await
+        };
+        if write.await.is_err() {
+            let _ = tokio::fs::remove_file(&temporary).await;
+            return Err(DescribeError::Unavailable);
+        }
+        Ok(StoredUpload {
+            path: derived,
+            name,
+            mime: "text/plain",
+            size: body.len() as u64,
+        })
+    }
+}
+
+fn is_word_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.ends_with(".doc") || name.ends_with(".docx")
 }
 
 /// The type the whole content says. A NUL byte anywhere or invalid UTF-8
