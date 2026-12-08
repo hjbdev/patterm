@@ -1,6 +1,7 @@
 //! Modular application state, navigation, demo fixtures, and live event dispatch.
 
 pub mod conversation;
+pub mod context;
 pub mod diff;
 pub mod terminal;
 pub mod types;
@@ -47,6 +48,8 @@ pub struct AppState {
     pub selected_session_id: Option<String>,
     pub selected_pty_id: Option<String>,
     pub selected_worktree_id: Option<String>,
+
+    pub context: context::ContextState,
 
     pub messages: Vec<ChatRow>,
     pub expanded_rows: HashSet<String>,
@@ -208,6 +211,7 @@ impl AppState {
             selected_session_id: Some("sess_rune_spike".into()),
             selected_pty_id: Some("pty_1".into()),
             selected_worktree_id: Some("wt_spike".into()),
+            context: context::ContextState::demo("proj_patterm", "sess_rune_spike"),
             messages,
             expanded_rows: HashSet::new(),
             conversation_status: "streaming".into(),
@@ -331,6 +335,7 @@ impl AppState {
                 }
             }
             Tab::Figure => {}
+            Tab::ProjectPages => self.ensure_context_loaded(),
         }
     }
 
@@ -402,6 +407,10 @@ impl AppState {
             self.diff_error = None;
             self.diff_state.set_files(Vec::new());
         }
+        self.context_on_project_changed();
+        if self.tab == Tab::ProjectPages {
+            self.ensure_context_loaded();
+        }
     }
 
     pub fn select_session(&mut self, session_id: &str) {
@@ -409,6 +418,10 @@ impl AppState {
         self.project_menu_open = false;
         self.tab = Tab::Conversation;
         self.bind_session(session_id);
+        self.context.session_key = None;
+        if self.context.sidebar_open {
+            self.ensure_session_context_loaded();
+        }
         self.enter_mobile_detail();
     }
 
@@ -525,6 +538,20 @@ impl AppState {
             .filter(|id| !id.is_empty())
     }
 
+    /// The project's workbench context revision, or 0 before the first snapshot.
+    pub(crate) fn workbench_context_revision(&self, project_id: &str) -> u64 {
+        self.held_workbench
+            .as_ref()
+            .and_then(|held| {
+                held.snapshot
+                    .projects
+                    .iter()
+                    .find(|pw| pw.project.project.id == project_id)
+            })
+            .map(|pw| pw.project.context_revision.max(0) as u64)
+            .unwrap_or(0)
+    }
+
     fn request_workbench_sync(&mut self, force_full: bool) {
         if self.workbench_fetch_in_flight {
             self.workbench_fetch_dirty = true;
@@ -568,6 +595,7 @@ impl AppState {
                 self.diff_loaded_for = None;
                 self.workbench_fetch_in_flight = false;
                 self.workbench_fetch_dirty = false;
+                self.context_invalidate();
                 self.request_workbench_sync(false);
             }
             NetEvent::Disconnected { reason } => {
@@ -624,6 +652,10 @@ impl AppState {
                     } else if self.workbench_fetch_dirty && self.conn == ConnState::Live {
                         self.request_workbench_sync(false);
                     }
+                    return;
+                }
+                if id.starts_with("ctx") {
+                    self.on_context_reply(&id, ok, result, error);
                     return;
                 }
                 if !ok {

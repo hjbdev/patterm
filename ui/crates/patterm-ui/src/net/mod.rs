@@ -24,6 +24,11 @@ pub enum NetCommand {
         id: String,
         path: String,
     },
+    HttpPost {
+        id: String,
+        path: String,
+        body: Value,
+    },
     TerminalSubscribe {
         process_id: String,
         cols: u16,
@@ -191,7 +196,10 @@ pub(crate) fn build_ws_payload(
             "patterm:terminal:take-control",
             json!({ "process_id": process_id }),
         ),
-        NetCommand::SignIn { .. } | NetCommand::HttpGet { .. } | NetCommand::Reconnect => {
+        NetCommand::SignIn { .. }
+        | NetCommand::HttpGet { .. }
+        | NetCommand::HttpPost { .. }
+        | NetCommand::Reconnect => {
             return None;
         }
     };

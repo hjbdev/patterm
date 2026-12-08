@@ -1,0 +1,1739 @@
+//! Project & session context: todos, scratchpads, worktrees, external references
+//! and imported history.
+//!
+//! Reads are keyed by `(project, context_revision)` so opening a page or the
+//! Session Context sidebar does not re-fetch on every frame. Writes go through
+//! `POST /api/projects/{id}/context/{operation}`, `POST /api/projects/{id}/worktrees`
+//! and `POST /api/history/resume`. Every panel also works fully offline with the
+//! demo fixtures below.
+
+use patterm_protocol::context::{
+    Page, Reference, Scratchpad, ScratchpadStatus, SessionContext, SessionWorktree, Todo,
+    TodoBlocker, TodoLease, TodoPriority, TodoStatus,
+};
+use patterm_protocol::worktrees::{Worktree, WorktreeList};
+use rune::TextEdit;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::types::ConnState;
+use super::{AppState, url_encode_component};
+use crate::net::NetCommand;
+
+/// Which project page is showing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectPageKind {
+    Todos,
+    Scratchpads,
+    Worktrees,
+    History,
+}
+
+impl ProjectPageKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Todos => "Todos",
+            Self::Scratchpads => "Scratchpads",
+            Self::Worktrees => "Worktrees",
+            Self::History => "History",
+        }
+    }
+
+    pub fn all() -> [Self; 4] {
+        [
+            Self::Todos,
+            Self::Scratchpads,
+            Self::Worktrees,
+            Self::History,
+        ]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TodoFilter {
+    All,
+    Open,
+    Done,
+}
+
+impl TodoFilter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Open => "Open",
+            Self::Done => "Done",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScratchTab {
+    Active,
+    Archived,
+}
+
+/// One imported conversation, shaped as `GET /api/projects/{id}/history` returns it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryEntry {
+    pub id: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub native_title: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub message_count: i64,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+impl HistoryEntry {
+    pub fn display_title(&self) -> String {
+        self.title
+            .clone()
+            .or_else(|| self.native_title.clone())
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| "Untitled conversation".into())
+    }
+
+    pub fn when(&self) -> String {
+        short_time(
+            self.updated_at
+                .as_deref()
+                .or(self.started_at.as_deref())
+                .unwrap_or(""),
+        )
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ConversationListResponse {
+    #[serde(default)]
+    conversations: Vec<HistoryEntry>,
+}
+
+/// Session context and project page state.
+pub struct ContextState {
+    /// The project whose context is loaded, with the revision key it was read at.
+    pub loaded_key: Option<(String, u64)>,
+    /// The `(project, session)` whose linked context is loaded, with its key.
+    pub session_key: Option<(String, String, u64)>,
+    /// Local write counter added to the workbench's context revision.
+    pub revision: u64,
+    /// In-flight read generation; stale replies are dropped.
+    pub seq: u64,
+
+    pub loading: bool,
+    pub session_loading: bool,
+    pub history_loading: bool,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+
+    // Project-scoped lists.
+    pub todos: Vec<Todo>,
+    pub scratchpads: Vec<Scratchpad>,
+    pub worktrees: Vec<Worktree>,
+    pub references: Vec<Reference>,
+    pub history: Vec<HistoryEntry>,
+
+    // Session-linked lists.
+    pub session_todos: Vec<Todo>,
+    pub session_scratchpads: Vec<Scratchpad>,
+    pub session_references: Vec<Reference>,
+    pub session_worktrees: Vec<SessionWorktree>,
+
+    // Navigation and filters.
+    pub page: ProjectPageKind,
+    pub sidebar_open: bool,
+    pub mobile_sheet_open: bool,
+    pub link_form_open: bool,
+    pub todo_filter: TodoFilter,
+    pub scratch_tab: ScratchTab,
+    pub todo_query: TextEdit,
+    pub scratch_query: TextEdit,
+    pub worktree_query: TextEdit,
+    pub history_query: TextEdit,
+
+    // Selection.
+    pub selected_todo: Option<String>,
+    pub selected_scratchpad: Option<String>,
+    pub scratch_editing: bool,
+    pub scratch_open: bool,
+
+    // Drafts.
+    pub todo_draft: TextEdit,
+    pub todo_priority: TodoPriority,
+    pub todo_edit_title: TextEdit,
+    pub todo_edit_notes: TextEdit,
+    pub scratchpad_draft: TextEdit,
+    pub scratch_edit_title: TextEdit,
+    pub scratch_edit_body: TextEdit,
+    pub worktree_draft: TextEdit,
+    pub worktree_base: TextEdit,
+    pub link_draft: TextEdit,
+}
+
+impl ContextState {
+    pub fn demo(project_id: &str, session_id: &str) -> Self {
+        let mut state = Self {
+            loaded_key: Some((project_id.to_owned(), 1)),
+            session_key: Some((project_id.to_owned(), session_id.to_owned(), 1)),
+            revision: 1,
+            seq: 0,
+            loading: false,
+            session_loading: false,
+            history_loading: false,
+            error: None,
+            notice: None,
+            todos: Vec::new(),
+            scratchpads: Vec::new(),
+            worktrees: Vec::new(),
+            references: Vec::new(),
+            history: Vec::new(),
+            session_todos: Vec::new(),
+            session_scratchpads: Vec::new(),
+            session_references: Vec::new(),
+            session_worktrees: Vec::new(),
+            page: ProjectPageKind::Todos,
+            sidebar_open: false,
+            mobile_sheet_open: false,
+            link_form_open: false,
+            todo_filter: TodoFilter::All,
+            scratch_tab: ScratchTab::Active,
+            todo_query: TextEdit::new(""),
+            scratch_query: TextEdit::new(""),
+            worktree_query: TextEdit::new(""),
+            history_query: TextEdit::new(""),
+            selected_todo: None,
+            selected_scratchpad: None,
+            scratch_editing: false,
+            scratch_open: false,
+            todo_draft: TextEdit::new(""),
+            todo_priority: TodoPriority::Medium,
+            todo_edit_title: TextEdit::new(""),
+            todo_edit_notes: TextEdit::new(""),
+            scratchpad_draft: TextEdit::new(""),
+            scratch_edit_title: TextEdit::new(""),
+            scratch_edit_body: TextEdit::new(""),
+            worktree_draft: TextEdit::new(""),
+            worktree_base: TextEdit::new("HEAD"),
+            link_draft: TextEdit::new(""),
+        };
+        state.load_demo(project_id, session_id);
+        state
+    }
+
+    pub fn load_demo(&mut self, project_id: &str, session_id: &str) {
+        self.todos = demo_todos(project_id);
+        self.scratchpads = demo_scratchpads(project_id);
+        self.worktrees = demo_worktrees(project_id);
+        self.history = demo_history();
+        self.session_worktrees = demo_session_worktrees();
+        self.session_todos = self
+            .todos
+            .iter()
+            .filter(|t| t.assignments.iter().any(|a| a == session_id))
+            .cloned()
+            .collect();
+        self.session_scratchpads = self.scratchpads.iter().take(2).cloned().collect();
+        self.session_references = demo_references(project_id);
+        self.references = self.session_references.clone();
+        self.loaded_key = Some((project_id.to_owned(), self.revision));
+        self.session_key = Some((project_id.to_owned(), session_id.to_owned(), self.revision));
+        self.loading = false;
+        self.session_loading = false;
+        self.history_loading = false;
+        self.error = None;
+        if let Some(id) = &self.selected_todo
+            && !self.todos.iter().any(|t| &t.id == id)
+        {
+            self.selected_todo = self.todos.first().map(|t| t.id.clone());
+        }
+        if let Some(id) = &self.selected_scratchpad
+            && !self.scratchpads.iter().any(|p| &p.id == id)
+        {
+            self.selected_scratchpad = self.scratchpads.first().map(|p| p.id.clone());
+        }
+        self.sync_selected_drafts();
+    }
+
+    pub fn visible_todos(&self) -> Vec<&Todo> {
+        let query = self.todo_query.text.trim().to_ascii_lowercase();
+        self.todos
+            .iter()
+            .filter(|t| match self.todo_filter {
+                TodoFilter::All => true,
+                TodoFilter::Open => t.status != TodoStatus::Completed,
+                TodoFilter::Done => t.status == TodoStatus::Completed,
+            })
+            .filter(|t| {
+                query.is_empty()
+                    || t.title.to_ascii_lowercase().contains(&query)
+                    || t.notes
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&query))
+            })
+            .collect()
+    }
+
+    pub fn visible_scratchpads(&self) -> Vec<&Scratchpad> {
+        let query = self.scratch_query.text.trim().to_ascii_lowercase();
+        self.scratchpads
+            .iter()
+            .filter(|p| match self.scratch_tab {
+                ScratchTab::Active => p.status == ScratchpadStatus::Active,
+                ScratchTab::Archived => p.status == ScratchpadStatus::Archived,
+            })
+            .filter(|p| {
+                query.is_empty()
+                    || p.title.to_ascii_lowercase().contains(&query)
+                    || p.body
+                        .as_deref()
+                        .is_some_and(|b| b.to_ascii_lowercase().contains(&query))
+            })
+            .collect()
+    }
+
+    pub fn visible_worktrees(&self) -> Vec<&Worktree> {
+        let query = self.worktree_query.text.trim().to_ascii_lowercase();
+        self.worktrees
+            .iter()
+            .filter(|w| {
+                query.is_empty()
+                    || w.branch
+                        .as_deref()
+                        .is_some_and(|b| b.to_ascii_lowercase().contains(&query))
+                    || w.worktree_path.to_ascii_lowercase().contains(&query)
+                    || w.host
+                        .as_deref()
+                        .is_some_and(|h| h.to_ascii_lowercase().contains(&query))
+            })
+            .collect()
+    }
+
+    pub fn visible_history(&self) -> Vec<&HistoryEntry> {
+        let query = self.history_query.text.trim().to_ascii_lowercase();
+        self.history
+            .iter()
+            .filter(|h| {
+                query.is_empty()
+                    || h.display_title().to_ascii_lowercase().contains(&query)
+                    || h.provider.to_ascii_lowercase().contains(&query)
+                    || h.cwd
+                        .as_deref()
+                        .is_some_and(|c| c.to_ascii_lowercase().contains(&query))
+            })
+            .collect()
+    }
+
+    pub fn selected_todo_record(&self) -> Option<&Todo> {
+        let id = self.selected_todo.as_deref()?;
+        self.todos.iter().find(|t| t.id == id)
+    }
+
+    pub fn selected_scratchpad_record(&self) -> Option<&Scratchpad> {
+        let id = self.selected_scratchpad.as_deref()?;
+        self.scratchpads.iter().find(|p| p.id == id)
+    }
+
+    fn sync_selected_drafts(&mut self) {
+        if let Some(todo) = self.selected_todo_record().cloned() {
+            self.todo_edit_title.replace_text(todo.title);
+            self.todo_edit_notes
+                .replace_text(todo.notes.unwrap_or_default());
+        }
+        if let Some(pad) = self.selected_scratchpad_record().cloned() {
+            self.scratch_edit_title.replace_text(pad.title);
+            self.scratch_edit_body
+                .replace_text(pad.body.unwrap_or_default());
+            self.scratch_editing = false;
+        }
+    }
+}
+
+impl Default for ContextState {
+    fn default() -> Self {
+        Self::demo("proj_patterm", "sess_rune_spike")
+    }
+}
+
+impl AppState {
+    /// The project whose todo/scratchpad/worktree/history pages are showing.
+    pub fn context_project_id(&self) -> Option<String> {
+        self.selected_project_id.clone()
+    }
+
+    fn context_revision_for(&self, project_id: &str) -> u64 {
+        self.workbench_context_revision(project_id)
+            .wrapping_add(self.context.revision)
+    }
+
+    /// Load the current project's context once per revision. Safe to call every frame.
+    pub fn ensure_context_loaded(&mut self) {
+        let Some(project_id) = self.context_project_id() else {
+            return;
+        };
+        let key = (project_id.clone(), self.context_revision_for(&project_id));
+        if self.context.loaded_key.as_ref() == Some(&key) {
+            return;
+        }
+        if self.conn != ConnState::Live {
+            self.context.load_demo(
+                &project_id,
+                self.selected_session_id.as_deref().unwrap_or("sess_local"),
+            );
+            self.context.loaded_key = Some(key);
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+
+        self.context.seq = self.context.seq.wrapping_add(1);
+        let seq = self.context.seq;
+        self.context.loaded_key = Some(key);
+        self.context.loading = true;
+        self.context.error = None;
+
+        for (op, body) in [
+            ("todo_list", json!({ "limit": 100 })),
+            ("scratchpad_list", json!({ "limit": 100 })),
+        ] {
+            net.send(NetCommand::HttpPost {
+                id: format!("ctx:{seq}:{op}"),
+                path: format!(
+                    "/api/projects/{}/context/{op}",
+                    url_encode_component(&project_id)
+                ),
+                body,
+            });
+        }
+        net.send(NetCommand::HttpGet {
+            id: format!("ctx:{seq}:worktrees"),
+            path: format!(
+                "/api/projects/{}/worktrees",
+                url_encode_component(&project_id)
+            ),
+        });
+        self.context.history_loading = true;
+        net.send(NetCommand::HttpGet {
+            id: format!("ctx:{seq}:history"),
+            path: format!(
+                "/api/projects/{}/history?limit=40",
+                url_encode_component(&project_id)
+            ),
+        });
+    }
+
+    /// Load the current agent session's linked todos, scratchpads, links and worktrees.
+    pub fn ensure_session_context_loaded(&mut self) {
+        let Some(project_id) = self.context_project_id() else {
+            return;
+        };
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        let key = (
+            project_id.clone(),
+            session_id.clone(),
+            self.context_revision_for(&project_id),
+        );
+        if self.context.session_key.as_ref() == Some(&key) {
+            return;
+        }
+        if self.conn != ConnState::Live {
+            self.context.load_demo(
+                &project_id,
+                self.selected_session_id.as_deref().unwrap_or("sess_local"),
+            );
+            self.context.session_key = Some(key);
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+
+        self.context.seq = self.context.seq.wrapping_add(1);
+        let seq = self.context.seq;
+        self.context.session_key = Some(key);
+        self.context.session_loading = true;
+        net.send(NetCommand::HttpPost {
+            id: format!("ctxs:{seq}:session"),
+            path: format!(
+                "/api/projects/{}/context/session_context",
+                url_encode_component(&project_id)
+            ),
+            body: json!({ "session_id": session_id }),
+        });
+    }
+
+    /// Force the next `ensure_*` to re-read, e.g. after refreshing.
+    pub fn refresh_context(&mut self) {
+        self.context.loaded_key = None;
+        self.context.session_key = None;
+        self.ensure_context_loaded();
+        if self.context.sidebar_open {
+            self.ensure_session_context_loaded();
+        }
+    }
+
+    /// Called when the selected project changes.
+    pub fn context_on_project_changed(&mut self) {
+        self.context.loaded_key = None;
+        self.context.session_key = None;
+        self.context.selected_todo = None;
+        self.context.selected_scratchpad = None;
+        self.context.scratch_open = false;
+        self.context.todos.clear();
+        self.context.scratchpads.clear();
+        self.context.worktrees.clear();
+        self.context.history.clear();
+        self.context.session_todos.clear();
+        self.context.session_scratchpads.clear();
+        self.context.session_references.clear();
+        self.context.session_worktrees.clear();
+        self.context.references.clear();
+        self.context.error = None;
+        if self.context.sidebar_open {
+            self.ensure_session_context_loaded();
+        }
+    }
+
+    /// Drop live reads after a reconnect; demo data stays put.
+    pub fn context_invalidate(&mut self) {
+        if self.conn == ConnState::Live {
+            self.context.loaded_key = None;
+            self.context.session_key = None;
+        }
+    }
+
+    pub fn context_bump(&mut self) {
+        self.context.revision = self.context.revision.wrapping_add(1);
+        if self.conn == ConnState::Live {
+            // Invalidate reads; the write's reply refetches once it lands.
+            self.context.loaded_key = None;
+            self.context.session_key = None;
+            return;
+        }
+        // Demo data is authoritative offline; keep it and just move the key.
+        if let Some(project_id) = self.context_project_id() {
+            let key = (project_id.clone(), self.context_revision_for(&project_id));
+            self.context.loaded_key = Some(key);
+            if let Some(session_id) = self.selected_session_id.clone() {
+                self.context.session_key = Some((
+                    project_id.clone(),
+                    session_id,
+                    self.context_revision_for(&project_id),
+                ));
+            }
+        }
+    }
+
+    pub fn select_todo(&mut self, id: &str) {
+        self.context.selected_todo = Some(id.to_owned());
+        self.context.page = ProjectPageKind::Todos;
+        let record = self
+            .context
+            .todos
+            .iter()
+            .find(|t| t.id == id)
+            .or_else(|| self.context.session_todos.iter().find(|t| t.id == id))
+            .cloned();
+        if let Some(todo) = record {
+            self.context.todo_edit_title.replace_text(todo.title);
+            self.context
+                .todo_edit_notes
+                .replace_text(todo.notes.unwrap_or_default());
+        }
+        self.open_tab(crate::state::Tab::ProjectPages);
+        self.ensure_context_loaded();
+    }
+
+    pub fn open_session_todo(&mut self, id: &str) {
+        self.select_todo(id);
+    }
+
+    pub fn create_todo(&mut self, for_session: bool) {
+        let title = self.context.todo_draft.text.trim().to_owned();
+        if title.is_empty() {
+            self.context.error = Some("A todo needs a title.".into());
+            return;
+        }
+        let priority = self.context.todo_priority;
+        let project_id = self.context_project_id().unwrap_or_default();
+        let session_id = self.selected_session_id.clone().unwrap_or_default();
+
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else { return };
+            let mut body = json!({ "title": title, "priority": priority.as_str() });
+            if for_session && !session_id.is_empty() {
+                body["assignee_id"] = Value::String(session_id);
+            }
+            net.send(NetCommand::HttpPost {
+                id: format!("ctx:{}:mutate", self.context.seq),
+                path: format!(
+                    "/api/projects/{}/context/todo_create",
+                    url_encode_component(&project_id)
+                ),
+                body,
+            });
+        } else {
+            let now = "2026-12-08T12:00:00Z".to_owned();
+            let todo = Todo {
+                id: format!("todo_{}", crate::state::uuid::new_v4()),
+                project_id,
+                title,
+                notes: None,
+                status: TodoStatus::Open,
+                priority,
+                revision: 0,
+                created_at: now.clone(),
+                updated_at: now,
+                completed_at: None,
+                created_by_actor: Some("user".into()),
+                assignments: if for_session && !session_id.is_empty() {
+                    vec![session_id]
+                } else {
+                    Vec::new()
+                },
+                blockers: Vec::new(),
+                lease: None,
+                blocked: false,
+            };
+            if for_session && !todo.assignments.is_empty() {
+                self.context.session_todos.insert(0, todo.clone());
+            }
+            self.context.todos.insert(0, todo);
+            self.context.selected_todo = self.context.todos.first().map(|t| t.id.clone());
+            self.context.sync_selected_drafts();
+        }
+        self.context.todo_draft = TextEdit::new("");
+        self.context.notice = Some("Todo created".into());
+        self.context_bump();
+    }
+
+    pub fn set_todo_status(&mut self, id: &str, status: TodoStatus) {
+        let record = self
+            .context
+            .todos
+            .iter()
+            .find(|t| t.id == id)
+            .or_else(|| self.context.session_todos.iter().find(|t| t.id == id))
+            .cloned();
+        let Some(todo) = record else { return };
+        let project_id = self.context_project_id().unwrap_or_default();
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else { return };
+            net.send(NetCommand::HttpPost {
+                id: format!("ctx:{}:mutate", self.context.seq),
+                path: format!(
+                    "/api/projects/{}/context/todo_update",
+                    url_encode_component(&project_id)
+                ),
+                body: json!({
+                    "todo_id": id,
+                    "revision": todo.revision,
+                    "status": status.as_str(),
+                }),
+            });
+        } else {
+            let completed_at =
+                (status == TodoStatus::Completed).then(|| "2026-12-08T12:01:00Z".to_owned());
+            for list in [&mut self.context.todos, &mut self.context.session_todos] {
+                if let Some(item) = list.iter_mut().find(|t| t.id == id) {
+                    item.status = status;
+                    item.revision += 1;
+                    item.completed_at = completed_at.clone();
+                    item.updated_at = "2026-12-08T12:01:00Z".into();
+                }
+            }
+        }
+        self.context.notice = Some(format!("Todo {}", status.as_str().replace('_', " ")));
+        self.context_bump();
+    }
+
+    pub fn toggle_todo_status(&mut self, id: &str) {
+        let status = self
+            .context
+            .todos
+            .iter()
+            .find(|t| t.id == id)
+            .or_else(|| self.context.session_todos.iter().find(|t| t.id == id))
+            .map(|t| t.status);
+        let Some(status) = status else { return };
+        let next = if status == TodoStatus::Completed {
+            TodoStatus::Open
+        } else {
+            TodoStatus::Completed
+        };
+        self.set_todo_status(id, next);
+    }
+
+    pub fn save_todo_edits(&mut self) {
+        let Some(id) = self.context.selected_todo.clone() else {
+            return;
+        };
+        let Some(todo) = self.context.todos.iter().find(|t| t.id == id).cloned() else {
+            return;
+        };
+        let title = self.context.todo_edit_title.text.trim().to_owned();
+        if title.is_empty() {
+            self.context.error = Some("A todo needs a title.".into());
+            return;
+        }
+        let notes = self.context.todo_edit_notes.text.clone();
+        let project_id = self.context_project_id().unwrap_or_default();
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else { return };
+            net.send(NetCommand::HttpPost {
+                id: format!("ctx:{}:mutate", self.context.seq),
+                path: format!(
+                    "/api/projects/{}/context/todo_update",
+                    url_encode_component(&project_id)
+                ),
+                body: json!({
+                    "todo_id": id,
+                    "revision": todo.revision,
+                    "title": title,
+                    "notes": notes,
+                }),
+            });
+        } else {
+            for list in [&mut self.context.todos, &mut self.context.session_todos] {
+                if let Some(item) = list.iter_mut().find(|t| t.id == id) {
+                    item.title = title.clone();
+                    item.notes = (!notes.trim().is_empty()).then(|| notes.clone());
+                    item.revision += 1;
+                    item.updated_at = "2026-12-08T12:02:00Z".into();
+                }
+            }
+        }
+        self.context.notice = Some("Todo saved".into());
+        self.context_bump();
+    }
+
+    pub fn create_scratchpad(&mut self, for_session: bool) {
+        let title = self.context.scratchpad_draft.text.trim().to_owned();
+        if title.is_empty() {
+            self.context.error = Some("A scratchpad needs a title.".into());
+            return;
+        }
+        let project_id = self.context_project_id().unwrap_or_default();
+        let session_id = self.selected_session_id.clone().unwrap_or_default();
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else { return };
+            let mut body = json!({ "title": title, "body": "" });
+            if for_session && !session_id.is_empty() {
+                body["session_id"] = Value::String(session_id);
+            }
+            net.send(NetCommand::HttpPost {
+                id: format!("ctx:{}:mutate", self.context.seq),
+                path: format!(
+                    "/api/projects/{}/context/scratchpad_create",
+                    url_encode_component(&project_id)
+                ),
+                body,
+            });
+        } else {
+            let pad = Scratchpad {
+                id: format!("pad_{}", crate::state::uuid::new_v4()),
+                project_id,
+                title,
+                body: Some(String::new()),
+                status: ScratchpadStatus::Active,
+                revision: 0,
+                created_at: "2026-12-08T12:00:00Z".into(),
+                updated_at: "2026-12-08T12:00:00Z".into(),
+                created_by_actor: Some("user".into()),
+                total_lines: None,
+                offset: None,
+                truncated: None,
+            };
+            if for_session {
+                self.context.session_scratchpads.insert(0, pad.clone());
+            }
+            self.context.scratchpads.insert(0, pad.clone());
+            self.context.selected_scratchpad = Some(pad.id.clone());
+            self.context.page = ProjectPageKind::Scratchpads;
+            self.context.scratch_open = true;
+            self.context.sync_selected_drafts();
+        }
+        self.context.scratchpad_draft = TextEdit::new("");
+        self.context.notice = Some("Scratchpad created".into());
+        self.context_bump();
+    }
+
+    pub fn select_scratchpad(&mut self, id: &str) {
+        self.context.selected_scratchpad = Some(id.to_owned());
+        self.context.page = ProjectPageKind::Scratchpads;
+        self.context.scratch_open = true;
+        self.context.sync_selected_drafts();
+        if let (ConnState::Live, Some(net)) = (self.conn, self.net.clone()) {
+            let Some(pad) = self
+                .context
+                .scratchpads
+                .iter()
+                .find(|p| p.id == id)
+                .cloned()
+            else {
+                return;
+            };
+            if pad.body.is_none() {
+                let project_id = self.context_project_id().unwrap_or_default();
+                net.send(NetCommand::HttpPost {
+                    id: format!("ctx:{}:scratchpad_get", self.context.seq),
+                    path: format!(
+                        "/api/projects/{}/context/scratchpad_get",
+                        url_encode_component(&project_id)
+                    ),
+                    body: json!({ "scratchpad_id": id, "mode": "full" }),
+                });
+            }
+        }
+        self.open_tab(crate::state::Tab::ProjectPages);
+    }
+
+    pub fn save_scratchpad(&mut self) {
+        let Some(id) = self.context.selected_scratchpad.clone() else {
+            return;
+        };
+        let Some(pad) = self
+            .context
+            .scratchpads
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let title = self.context.scratch_edit_title.text.trim().to_owned();
+        if title.is_empty() {
+            self.context.error = Some("A scratchpad needs a title.".into());
+            return;
+        }
+        let body = self.context.scratch_edit_body.text.clone();
+        let project_id = self.context_project_id().unwrap_or_default();
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else { return };
+            net.send(NetCommand::HttpPost {
+                id: format!("ctx:{}:mutate", self.context.seq),
+                path: format!(
+                    "/api/projects/{}/context/scratchpad_update",
+                    url_encode_component(&project_id)
+                ),
+                body: json!({
+                    "scratchpad_id": id,
+                    "revision": pad.revision,
+                    "title": title,
+                    "body": body,
+                }),
+            });
+        } else {
+            for list in [
+                &mut self.context.scratchpads,
+                &mut self.context.session_scratchpads,
+            ] {
+                if let Some(item) = list.iter_mut().find(|p| p.id == id) {
+                    item.title = title.clone();
+                    item.body = Some(body.clone());
+                    item.revision += 1;
+                    item.updated_at = "2026-12-08T12:03:00Z".into();
+                }
+            }
+        }
+        self.context.scratch_editing = false;
+        self.context.notice = Some("Scratchpad saved".into());
+        self.context_bump();
+    }
+
+    pub fn close_scratchpad(&mut self) {
+        self.context.scratch_open = false;
+        self.context.scratch_editing = false;
+    }
+
+    /// Fill the edit drafts from the current selection (used by scenes/tests).
+    pub fn context_reload_edits(&mut self) {
+        self.context.sync_selected_drafts();
+    }
+
+    pub fn set_scratchpad_archived(&mut self, id: &str, archived: bool) {
+        let Some(pad) = self
+            .context
+            .scratchpads
+            .iter()
+            .find(|p| p.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let status = if archived {
+            ScratchpadStatus::Archived
+        } else {
+            ScratchpadStatus::Active
+        };
+        let project_id = self.context_project_id().unwrap_or_default();
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else { return };
+            net.send(NetCommand::HttpPost {
+                id: format!("ctx:{}:mutate", self.context.seq),
+                path: format!(
+                    "/api/projects/{}/context/scratchpad_update",
+                    url_encode_component(&project_id)
+                ),
+                body: json!({
+                    "scratchpad_id": id,
+                    "revision": pad.revision,
+                    "status": status.as_str(),
+                }),
+            });
+        } else {
+            for list in [
+                &mut self.context.scratchpads,
+                &mut self.context.session_scratchpads,
+            ] {
+                if let Some(item) = list.iter_mut().find(|p| p.id == id) {
+                    item.status = status;
+                    item.revision += 1;
+                }
+            }
+        }
+        self.context.notice = Some(if archived {
+            "Scratchpad archived".into()
+        } else {
+            "Scratchpad restored".into()
+        });
+        self.context_bump();
+    }
+
+    pub fn create_worktree(&mut self) {
+        let name = self.context.worktree_draft.text.trim().to_owned();
+        if name.is_empty() {
+            self.context.error = Some("A worktree needs a name.".into());
+            return;
+        }
+        let base = self.context.worktree_base.text.trim().to_owned();
+        let project_id = self.context_project_id().unwrap_or_default();
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else { return };
+            net.send(NetCommand::HttpPost {
+                id: format!("ctxw:{}:create", self.context.seq),
+                path: format!(
+                    "/api/projects/{}/worktrees",
+                    url_encode_component(&project_id)
+                ),
+                body: json!({
+                    "name": name,
+                    "base_ref": if base.is_empty() { "HEAD".to_owned() } else { base },
+                }),
+            });
+        } else {
+            let slug: String = name
+                .to_ascii_lowercase()
+                .chars()
+                .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+                .collect();
+            let slug = slug.trim_matches('-').to_owned();
+            let project_path = self
+                .active_project()
+                .map(|p| p.path.clone())
+                .unwrap_or_else(|| "~/Dev/patterm-desktop".into());
+            let wt = Worktree {
+                id: format!("wt_{}", crate::state::uuid::new_v4()),
+                repo_path: project_path.clone(),
+                worktree_path: format!("{project_path}/.worktrees/{slug}"),
+                branch: Some(format!("patterm/{slug}")),
+                host: None,
+            };
+            self.context.worktrees.push(wt);
+            self.context.notice = Some(format!("Worktree patterm/{slug} created"));
+        }
+        self.context.worktree_draft = TextEdit::new("");
+        self.context_bump();
+    }
+
+    pub fn open_session_worktree(&mut self, id: &str) {
+        self.select_worktree(id);
+    }
+
+    pub fn attach_link(&mut self) {
+        let url = self.context.link_draft.text.trim().to_owned();
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            self.context.error = Some("Links must start with http:// or https://".into());
+            return;
+        }
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        let project_id = self.context_project_id().unwrap_or_default();
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else { return };
+            net.send(NetCommand::HttpPost {
+                id: format!("ctx:{}:mutate", self.context.seq),
+                path: format!(
+                    "/api/projects/{}/context/reference_attach",
+                    url_encode_component(&project_id)
+                ),
+                body: json!({
+                    "target_type": "session",
+                    "target_id": session_id,
+                    "url": url,
+                    "provider": "generic",
+                    "resource_type": "generic",
+                }),
+            });
+        } else {
+            let reference = Reference {
+                id: format!("ref_{}", crate::state::uuid::new_v4()),
+                project_id,
+                url,
+                provider: "generic".into(),
+                resource_type: "generic".into(),
+                external_id: None,
+                identifier: None,
+                title: None,
+                revision: 0,
+                created_at: "2026-12-08T12:04:00Z".into(),
+                updated_at: "2026-12-08T12:04:00Z".into(),
+            };
+            self.context.session_references.insert(0, reference.clone());
+            self.context.references.insert(0, reference);
+            self.context.notice = Some("Link attached".into());
+        }
+        self.context.link_draft = TextEdit::new("");
+        self.context.link_form_open = false;
+        self.context_bump();
+    }
+
+    pub fn detach_link(&mut self, id: &str) {
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        let project_id = self.context_project_id().unwrap_or_default();
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else { return };
+            net.send(NetCommand::HttpPost {
+                id: format!("ctx:{}:mutate", self.context.seq),
+                path: format!(
+                    "/api/projects/{}/context/reference_detach",
+                    url_encode_component(&project_id)
+                ),
+                body: json!({
+                    "target_type": "session",
+                    "target_id": session_id,
+                    "reference_id": id,
+                }),
+            });
+        } else {
+            self.context.session_references.retain(|r| r.id != id);
+            self.context.references.retain(|r| r.id != id);
+            self.context.notice = Some("Link detached".into());
+        }
+        self.context_bump();
+    }
+
+    pub fn resume_history(&mut self, id: &str) {
+        let project_id = self.context_project_id().unwrap_or_default();
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else { return };
+            net.send(NetCommand::HttpPost {
+                id: format!("ctxr:{}:resume", self.context.seq),
+                path: "/api/history/resume".into(),
+                body: json!({
+                    "conversation_id": id,
+                    "project_id": project_id,
+                }),
+            });
+            self.context.notice = Some("Resuming conversation...".into());
+        } else {
+            // Demo mode never starts a live agent.
+            self.context.notice =
+                Some("Demo mode: resume is disabled. Open a live server to continue.".into());
+        }
+    }
+
+    /// Route a `NetEvent::RpcReply` whose id belongs to this module.
+    pub fn on_context_reply(
+        &mut self,
+        id: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        if !ok {
+            if id.starts_with("ctx") {
+                self.context.loading = false;
+                self.context.session_loading = false;
+                self.context.history_loading = false;
+                self.context.error = Some(error.unwrap_or_else(|| "Context request failed".into()));
+            }
+            return;
+        }
+        let Some(value) = result else { return };
+
+        if let Some(rest) = id.strip_prefix("ctx:") {
+            let Some((seq_text, op)) = rest.split_once(':') else {
+                return;
+            };
+            if op == "mutate" {
+                self.context_bump();
+                if self.conn == ConnState::Live {
+                    self.ensure_context_loaded();
+                    if self.context.sidebar_open {
+                        self.ensure_session_context_loaded();
+                    }
+                }
+                return;
+            }
+            let Ok(seq) = seq_text.parse::<u64>() else {
+                return;
+            };
+            if seq != self.context.seq {
+                return;
+            }
+            match op {
+                "todo_list" => {
+                    if let Ok(page) = serde_json::from_value::<Page<Todo>>(value) {
+                        self.context.todos = page.items;
+                        self.context.loading = false;
+                    }
+                }
+                "scratchpad_list" => {
+                    if let Ok(page) = serde_json::from_value::<Page<Scratchpad>>(value) {
+                        self.context.scratchpads = page.items;
+                        self.context.loading = false;
+                    }
+                }
+                "worktrees" => {
+                    if let Ok(list) = serde_json::from_value::<WorktreeList>(value) {
+                        self.context.worktrees = list.worktrees;
+                    }
+                }
+                "history" => {
+                    if let Ok(list) = serde_json::from_value::<ConversationListResponse>(value) {
+                        self.context.history = list.conversations;
+                        self.context.history_loading = false;
+                    }
+                }
+                "scratchpad_get" => {
+                    if let Ok(pad) = serde_json::from_value::<Scratchpad>(value) {
+                        if let Some(item) =
+                            self.context.scratchpads.iter_mut().find(|p| p.id == pad.id)
+                        {
+                            *item = pad.clone();
+                        }
+                        if self.context.selected_scratchpad.as_deref() == Some(pad.id.as_str()) {
+                            self.context.sync_selected_drafts();
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if let Some(rest) = id.strip_prefix("ctxs:") {
+            let Some(seq_text) = rest.split_once(':').map(|(s, _)| s) else {
+                return;
+            };
+            let Ok(seq) = seq_text.parse::<u64>() else {
+                return;
+            };
+            if seq != self.context.seq {
+                return;
+            }
+            if let Ok(ctx) = serde_json::from_value::<SessionContext>(value) {
+                self.context.session_todos = ctx.todos.items;
+                self.context.session_scratchpads = ctx.scratchpads.items;
+                self.context.session_references = ctx.references.items;
+                self.context.references = self.context.session_references.clone();
+                self.context.session_worktrees = ctx.worktrees.items;
+                self.context.session_loading = false;
+            }
+            return;
+        }
+
+        if id.starts_with("ctxw:") || id.starts_with("ctxr:") {
+            self.context_bump();
+            self.ensure_context_loaded();
+            if self.context.sidebar_open {
+                self.ensure_session_context_loaded();
+            }
+            if id.starts_with("ctxr:") {
+                self.context.notice = Some("Conversation resumed".into());
+            }
+        }
+    }
+}
+
+/// "8 Dec 11:20" from an ISO-8601 timestamp, without a date library.
+pub fn short_time(iso: &str) -> String {
+    if iso.trim().is_empty() {
+        return String::new();
+    }
+    let Some((date, time)) = iso.split_once('T') else {
+        return iso.to_owned();
+    };
+    let mut parts = date.split('-');
+    let (Some(_year), Some(month), Some(day)) = (parts.next(), parts.next(), parts.next()) else {
+        return iso.to_owned();
+    };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let month_index = month
+        .parse::<usize>()
+        .unwrap_or(1)
+        .saturating_sub(1)
+        .min(11);
+    let hhmm = time.get(0..5).unwrap_or(time);
+    format!("{day} {} {hhmm}", MONTHS[month_index])
+}
+
+fn demo_todos(project_id: &str) -> Vec<Todo> {
+    vec![
+        demo_todo(
+            project_id,
+            "todo_ctx_sidebar",
+            "Build the collapsible Session Context sidebar",
+            "Worktrees, todos, scratchpads and links in one right-hand drawer.",
+            TodoStatus::InProgress,
+            TodoPriority::High,
+            &["user", "sess_rune_spike"],
+            Vec::new(),
+            Some(TodoLease {
+                holder_actor: "sess_rune_spike".into(),
+                holder_session_id: Some("sess_rune_spike".into()),
+                expires_at: 1_765_190_400_000,
+            }),
+            false,
+            "2026-12-08T11:20:00Z",
+        ),
+        demo_todo(
+            project_id,
+            "todo_runes",
+            "Port todos, scratchpads and history to Rune pages",
+            "Master-detail layouts with filters, search and inline actions.",
+            TodoStatus::Open,
+            TodoPriority::High,
+            &["user"],
+            vec![TodoBlocker {
+                id: "todo_ctx_sidebar".into(),
+                title: "Build the collapsible Session Context sidebar".into(),
+                status: TodoStatus::InProgress,
+            }],
+            None,
+            true,
+            "2026-12-08T10:55:00Z",
+        ),
+        demo_todo(
+            project_id,
+            "todo_markdown",
+            "Scratchpad markdown preview and edit toggle",
+            "Use rune_kit::Markdown for preview; TextArea for editing.",
+            TodoStatus::Open,
+            TodoPriority::Medium,
+            &["sess_rune_spike"],
+            Vec::new(),
+            None,
+            false,
+            "2026-12-08T10:12:00Z",
+        ),
+        demo_todo(
+            project_id,
+            "todo_worktree_form",
+            "Wire the create-worktree form to the API",
+            "POST /api/projects/{id}/worktrees; stay local in Demo.",
+            TodoStatus::Backlog,
+            TodoPriority::High,
+            &[],
+            Vec::new(),
+            None,
+            false,
+            "2026-12-07T18:40:00Z",
+        ),
+        demo_todo(
+            project_id,
+            "todo_history_resume",
+            "History resume action, demo-safe",
+            "Never auto-resume in Demo or tests.",
+            TodoStatus::Open,
+            TodoPriority::Medium,
+            &["sess_rune_spike"],
+            Vec::new(),
+            None,
+            false,
+            "2026-12-07T17:05:00Z",
+        ),
+        demo_todo(
+            project_id,
+            "todo_host_badge",
+            "Host badges on paired worktrees",
+            "Muted host name beside remote rows.",
+            TodoStatus::Open,
+            TodoPriority::Low,
+            &["user"],
+            vec![TodoBlocker {
+                id: "todo_worktree_form".into(),
+                title: "Wire the create-worktree form to the API".into(),
+                status: TodoStatus::Backlog,
+            }],
+            None,
+            true,
+            "2026-12-07T15:30:00Z",
+        ),
+        demo_todo(
+            project_id,
+            "todo_old_scaffold",
+            "Retire the placeholder context pane",
+            "Replaced by the Rune Session Context sidebar.",
+            TodoStatus::Completed,
+            TodoPriority::Low,
+            &["user"],
+            Vec::new(),
+            None,
+            false,
+            "2026-12-06T09:10:00Z",
+        ),
+    ]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn demo_todo(
+    project_id: &str,
+    id: &str,
+    title: &str,
+    notes: &str,
+    status: TodoStatus,
+    priority: TodoPriority,
+    assignments: &[&str],
+    blockers: Vec<TodoBlocker>,
+    lease: Option<TodoLease>,
+    blocked: bool,
+    updated_at: &str,
+) -> Todo {
+    Todo {
+        id: id.into(),
+        project_id: project_id.into(),
+        title: title.into(),
+        notes: Some(notes.into()),
+        status,
+        priority,
+        revision: 3,
+        created_at: "2026-12-06T08:00:00Z".into(),
+        updated_at: updated_at.into(),
+        completed_at: (status == TodoStatus::Completed).then(|| "2026-12-06T12:00:00Z".into()),
+        created_by_actor: Some("user".into()),
+        assignments: assignments.iter().map(|a| (*a).to_owned()).collect(),
+        blockers,
+        lease,
+        blocked,
+    }
+}
+
+fn demo_scratchpads(project_id: &str) -> Vec<Scratchpad> {
+    vec![
+        demo_scratchpad(
+            project_id,
+            "pad_design",
+            "Session context design notes",
+            r#"# Session context
+
+The drawer mirrors the Vue panel:
+
+- **Worktrees** jump straight to the diff viewer.
+- **Todos** carry a status dot and a quick completion toggle.
+- **Scratchpads** open the markdown page.
+- **Links** show a provider tag and open in the browser.
+
+> Reads are cached by `context_revision`, so opening the drawer is cheap.
+
+```rust
+let key = (project_id, revision);
+if state.loaded_key.as_ref() == Some(&key) { return; }
+```
+"#,
+            ScratchpadStatus::Active,
+            "2026-12-08T11:42:00Z",
+        ),
+        demo_scratchpad(
+            project_id,
+            "pad_checklist",
+            "Wave 1 migration checklist",
+            r#"## Wave 1
+
+1. Context state and demo fixtures
+2. Session Context sidebar
+3. Todos page
+4. Scratchpads page
+5. Worktrees page
+6. History page
+
+- [x] Context state
+- [x] Sidebar
+- [ ] Screenshots at 1280x800 and 390x844
+"#,
+            ScratchpadStatus::Active,
+            "2026-12-08T10:30:00Z",
+        ),
+        demo_scratchpad(
+            project_id,
+            "pad_merge",
+            "Merge plan",
+            "Keep `state/mod.rs` changes to module registration, the field, and three hooks \
+             so other waves merge cleanly.",
+            ScratchpadStatus::Active,
+            "2026-12-07T16:20:00Z",
+        ),
+        demo_scratchpad(
+            project_id,
+            "pad_old",
+            "Old spike notes",
+            "Superseded by the Wave 1 notes.",
+            ScratchpadStatus::Archived,
+            "2026-12-05T09:00:00Z",
+        ),
+    ]
+}
+
+fn demo_scratchpad(
+    project_id: &str,
+    id: &str,
+    title: &str,
+    body: &str,
+    status: ScratchpadStatus,
+    updated_at: &str,
+) -> Scratchpad {
+    Scratchpad {
+        id: id.into(),
+        project_id: project_id.into(),
+        title: title.into(),
+        body: Some(body.into()),
+        status,
+        revision: 2,
+        created_at: "2026-12-05T08:00:00Z".into(),
+        updated_at: updated_at.into(),
+        created_by_actor: Some("user".into()),
+        total_lines: Some(body.lines().count() as i64),
+        offset: None,
+        truncated: None,
+    }
+}
+
+fn demo_references(project_id: &str) -> Vec<Reference> {
+    vec![
+        demo_reference(
+            project_id,
+            "ref_pr",
+            "https://github.com/anomalyco/patterm/pull/324",
+            "github",
+            "pull_request",
+            Some("#324"),
+            Some("feat(ui): context sidebar and project pages"),
+        ),
+        demo_reference(
+            project_id,
+            "ref_linear",
+            "https://linear.app/anomalyco/issue/RUN-42",
+            "linear",
+            "issue",
+            Some("RUN-42"),
+            Some("Session context sidebar"),
+        ),
+        demo_reference(
+            project_id,
+            "ref_preview",
+            "http://127.0.0.1:18845",
+            "generic",
+            "preview",
+            None,
+            Some("Wave 1 preview"),
+        ),
+        demo_reference(
+            project_id,
+            "ref_rune",
+            "https://rune.dev/docs",
+            "generic",
+            "generic",
+            None,
+            Some("Rune guide"),
+        ),
+        demo_reference(
+            project_id,
+            "ref_issue",
+            "https://github.com/anomalyco/patterm/issues/318",
+            "github",
+            "issue",
+            Some("#318"),
+            Some("Mobile context sheet"),
+        ),
+    ]
+}
+
+fn demo_reference(
+    project_id: &str,
+    id: &str,
+    url: &str,
+    provider: &str,
+    resource_type: &str,
+    identifier: Option<&str>,
+    title: Option<&str>,
+) -> Reference {
+    Reference {
+        id: id.into(),
+        project_id: project_id.into(),
+        url: url.into(),
+        provider: provider.into(),
+        resource_type: resource_type.into(),
+        external_id: None,
+        identifier: identifier.map(str::to_owned),
+        title: title.map(str::to_owned),
+        revision: 1,
+        created_at: "2026-12-07T12:00:00Z".into(),
+        updated_at: "2026-12-07T12:00:00Z".into(),
+    }
+}
+
+fn demo_worktrees(project_id: &str) -> Vec<Worktree> {
+    let mut list = vec![
+        Worktree {
+            id: "wt_ctx".into(),
+            repo_path: "~/Dev/patterm-desktop".into(),
+            worktree_path: ".worktrees/rune-w1-context-pages".into(),
+            branch: Some("patterm/rune-w1-context-pages".into()),
+            host: None,
+        },
+        Worktree {
+            id: "wt_spike".into(),
+            repo_path: "~/Dev/patterm-desktop".into(),
+            worktree_path: ".worktrees/rune-ui-spike".into(),
+            branch: Some("patterm/rune-ui-spike".into()),
+            host: None,
+        },
+        Worktree {
+            id: "wt_main".into(),
+            repo_path: "~/Dev/patterm-desktop".into(),
+            worktree_path: "~/Dev/patterm-desktop".into(),
+            branch: Some("main".into()),
+            host: None,
+        },
+        Worktree {
+            id: "wt_mac".into(),
+            repo_path: "/Users/harry/Dev/patterm-desktop".into(),
+            worktree_path: "/Users/harry/Dev/patterm-desktop/.worktrees/share-safe-area".into(),
+            branch: Some("patterm/share-safe-area".into()),
+            host: Some("mac-studio".into()),
+        },
+    ];
+    if project_id == "proj_rune" {
+        for wt in &mut list {
+            wt.repo_path = wt.repo_path.replace("patterm-desktop", "rune");
+            wt.worktree_path = wt.worktree_path.replace("patterm-desktop", "rune");
+        }
+    }
+    list
+}
+
+fn demo_session_worktrees() -> Vec<SessionWorktree> {
+    vec![
+        SessionWorktree {
+            id: "wt_ctx".into(),
+            branch: Some("patterm/rune-w1-context-pages".into()),
+            worktree_path: ".worktrees/rune-w1-context-pages".into(),
+            repo_path: "~/Dev/patterm-desktop".into(),
+            linked_at: None,
+            own: true,
+        },
+        SessionWorktree {
+            id: "wt_spike".into(),
+            branch: Some("patterm/rune-ui-spike".into()),
+            worktree_path: ".worktrees/rune-ui-spike".into(),
+            repo_path: "~/Dev/patterm-desktop".into(),
+            linked_at: Some("2026-12-08T09:00:00Z".into()),
+            own: false,
+        },
+    ]
+}
+
+fn demo_history() -> Vec<HistoryEntry> {
+    vec![
+        demo_history_entry(
+            "conv_ctx",
+            "codex",
+            "Rune context pages implementation",
+            "~/Dev/patterm-desktop/.worktrees/rune-w1-context-pages",
+            48,
+            "2026-12-08T11:48:00Z",
+            "running",
+        ),
+        demo_history_entry(
+            "conv_protocol",
+            "claude",
+            "Protocol serde parity sweep",
+            "~/Dev/patterm-desktop",
+            31,
+            "2026-12-08T10:15:00Z",
+            "exited",
+        ),
+        demo_history_entry(
+            "conv_safe_area",
+            "opencode",
+            "Android safe-area audit",
+            "~/Dev/patterm-desktop",
+            22,
+            "2026-12-07T19:32:00Z",
+            "exited",
+        ),
+        demo_history_entry(
+            "conv_spike",
+            "agy",
+            "Rune Phase 0 feasibility spike",
+            "~/Dev/patterm-desktop/.worktrees/rune-ui-spike",
+            74,
+            "2026-12-07T16:02:00Z",
+            "exited",
+        ),
+        demo_history_entry(
+            "conv_bots",
+            "codex",
+            "Grouped bot chat retry delivery",
+            "~/Dev/patterm-desktop",
+            56,
+            "2026-12-06T14:26:00Z",
+            "exited",
+        ),
+        demo_history_entry(
+            "conv_timers",
+            "claude",
+            "Antigravity timer suffix filter",
+            "~/Dev/patterm-desktop",
+            18,
+            "2026-12-06T09:41:00Z",
+            "exited",
+        ),
+    ]
+}
+
+fn demo_history_entry(
+    id: &str,
+    provider: &str,
+    title: &str,
+    cwd: &str,
+    messages: i64,
+    updated: &str,
+    status: &str,
+) -> HistoryEntry {
+    HistoryEntry {
+        id: id.into(),
+        provider: provider.into(),
+        title: Some(title.into()),
+        native_title: None,
+        cwd: Some(cwd.into()),
+        started_at: Some("2026-12-06T08:00:00Z".into()),
+        updated_at: Some(updated.into()),
+        message_count: messages,
+        status: status.into(),
+        session_id: Some("sess_rune_spike".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_fixtures_cover_every_panel() {
+        let ctx = ContextState::demo("proj_patterm", "sess_rune_spike");
+        assert!(ctx.todos.len() >= 5);
+        assert!(
+            ctx.scratchpads
+                .iter()
+                .any(|p| p.status == ScratchpadStatus::Archived)
+        );
+        assert!(ctx.worktrees.iter().any(|w| w.host.is_some()));
+        assert!(ctx.session_worktrees.iter().any(|w| w.own));
+        assert!(!ctx.session_references.is_empty());
+        assert_eq!(ctx.references.len(), ctx.session_references.len());
+        assert!(ctx.history.len() >= 4);
+        assert!(!ctx.session_todos.is_empty());
+    }
+
+    #[test]
+    fn todo_filters_and_search_are_local() {
+        let mut ctx = ContextState::demo("proj_patterm", "sess_rune_spike");
+        ctx.todo_filter = TodoFilter::Done;
+        assert!(
+            ctx.visible_todos()
+                .iter()
+                .all(|t| t.status == TodoStatus::Completed)
+        );
+        ctx.todo_filter = TodoFilter::Open;
+        ctx.todo_query.replace_text("markdown");
+        assert_eq!(ctx.visible_todos().len(), 1);
+    }
+
+    #[test]
+    fn short_time_formats_iso_timestamps() {
+        assert_eq!(short_time("2026-12-08T11:48:00Z"), "08 Dec 11:48");
+        assert_eq!(short_time(""), "");
+    }
+
+    #[test]
+    fn demo_crud_stays_offline_and_survives_ensure() {
+        let mut app = AppState::demo();
+        let todos_before = app.context.todos.len();
+
+        app.context.todo_draft.replace_text("Offline todo");
+        app.create_todo(false);
+        assert_eq!(app.context.todos.len(), todos_before + 1);
+        let id = app.context.todos[0].id.clone();
+        app.toggle_todo_status(&id);
+        assert_eq!(app.context.todos[0].status, TodoStatus::Completed);
+
+        app.context.scratchpad_draft.replace_text("Offline pad");
+        app.create_scratchpad(false);
+        assert!(
+            app.context
+                .scratchpads
+                .iter()
+                .any(|p| p.title == "Offline pad")
+        );
+
+        app.context.worktree_draft.replace_text("offline-test");
+        app.create_worktree();
+        assert!(
+            app.context
+                .worktrees
+                .iter()
+                .any(|w| w.branch.as_deref() == Some("patterm/offline-test"))
+        );
+
+        app.context
+            .link_draft
+            .replace_text("https://example.com/docs");
+        app.attach_link();
+        assert!(
+            app.context
+                .session_references
+                .iter()
+                .any(|r| r.url == "https://example.com/docs")
+        );
+
+        app.resume_history("conv_ctx");
+        assert!(
+            app.context
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Demo mode"))
+        );
+
+        // A lazy re-open must keep the local edits rather than reload fixtures.
+        app.ensure_context_loaded();
+        assert_eq!(app.context.todos.len(), todos_before + 1);
+    }
+}
