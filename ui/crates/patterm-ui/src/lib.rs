@@ -117,7 +117,10 @@ pub fn start() {
     let handle = app.handle();
     let pop_handle = handle.clone();
     history::install(move || {
-        pop_handle.update(|st, _| st.handle_browser_popstate());
+        pop_handle.update(|st, tx| {
+            tx.instant();
+            st.handle_browser_popstate();
+        });
     });
     wire_live_network(handle);
     app.run();

@@ -127,6 +127,9 @@ pub fn mobile_back_button() -> El {
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
         .press_scale(0.95)
-        .on_press(|st: &mut AppState| st.open_mobile_home())
+        .on_press_tx(|st: &mut AppState, tx| {
+            tx.instant();
+            st.open_mobile_home();
+        })
         .child(icon(&icons::ARROW_LEFT, 18.0).color(c.text_soft))
 }

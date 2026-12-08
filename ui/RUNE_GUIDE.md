@@ -46,7 +46,8 @@ Follow these rules:
    - `workspace-card`, `root-mobile`, and `sb-scroll` carry `.instant_changes()`. Keep route-switching containers instant so old and new transcripts never crossfade on top of each other.
 2. **Use `motion.rs` springs for deliberate micro-interactions:**
    - **Active indicators:** `.key("...").matched("...").matched_in_place().matched_motion(motion::INDICATOR)` (used on the desktop mode rail indicator).
-   - **Accordions / collapsible blocks:** `motion::apply_accordion(...)` (`fold_glide(motion::ACCORDION)` + `.animated_changes()`).
+   - **Accordions / collapsible blocks:** `fold_glide` ONLY runs when the parent column is an animated growth stack (`.animated_changes().growth(GrowthSpec::default())`). Put `motion::apply_accordion(...)` on every collapsible row AND `.animated_changes().growth(GrowthSpec::default())` on nested sub-row columns, and call `tx.keep_on_screen(&hdr_key)` inside `.on_press_tx(...)` so the clicked header stays anchored while folding.
+   - **Session / route switches inside animated growth stacks:** Call `tx.instant()` inside `.on_press_tx(...)` on session/project/mobile-back navigation handlers so switching sessions still snaps cleanly without crossfading.
    - **Popovers / dropdowns:** `components::popover_card(...)` (`motion::apply_popover`).
    - **Mobile bottom sheets:** `components::bottom_sheet(...)` (`motion::apply_sheet` + `motion::apply_backdrop`).
    - **Tactile presses:** `.press_scale(0.95..0.97)` on buttons/chips; hover springs are inherited from root `.hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)`.

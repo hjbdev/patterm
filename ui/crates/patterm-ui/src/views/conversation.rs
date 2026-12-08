@@ -1,7 +1,7 @@
 //! Streaming agent conversation view styled after Patterm's Vue transcript & floating composer.
 
 use patterm_protocol::conversation::{MessageKind, Role};
-use rune::{Cx, El, PillStyle, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune::{Cx, El, GrowthSpec, PillStyle, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{Kit, Markdown, TextArea};
 
 use crate::motion;
@@ -157,6 +157,8 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
                 .pt(8.0)
                 .pb(20.0)
                 .gap(16.0)
+                .animated_changes()
+                .growth(GrowthSpec::default())
                 .children(empty_notice)
                 .children(grouped_rows)
                 .children(s.inline_figure_open.then(|| {
@@ -165,6 +167,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
                         .w_full()
                         .min_w(0.0)
                         .pt(4.0)
+                        .arrives_whole()
                         .child(s.figure.view(cx))
                 })),
         );
@@ -385,9 +388,11 @@ fn render_tool_group(s: &AppState, rows: &[ChatRow]) -> El {
         ("Thought".to_owned(), String::new())
     };
 
+    let hdr_key = format!("hdr-{group_key}");
     let toggle_key = group_key.clone();
+    let keep_hdr = hdr_key.clone();
     let header = row()
-        .key(format!("hdr-{group_key}"))
+        .key(hdr_key)
         .role("button")
         .label(format!("{} {}", label.0, label.1))
         .w_full()
@@ -398,7 +403,10 @@ fn render_tool_group(s: &AppState, rows: &[ChatRow]) -> El {
         .center_y()
         .opacity(if open { 1.0 } else { 0.62 })
         .hover_fill(c.row_hover)
-        .on_press(move |st: &mut AppState| st.toggle_row_expanded(&toggle_key))
+        .on_press_tx(move |st: &mut AppState, tx| {
+            st.toggle_row_expanded(&toggle_key);
+            tx.keep_on_screen(&keep_hdr);
+        })
         .child(
             text(label.0)
                 .font(TextStyle::new(13.0, 440.0).lh(18.0))
@@ -422,16 +430,20 @@ fn render_tool_group(s: &AppState, rows: &[ChatRow]) -> El {
         )
         .color(c.text_muted));
 
+    let steps_key = format!("steps-{group_key}");
     let mut container = motion::apply_accordion(
         col().key(group_key).w_full().min_w(0.0).gap(4.0).child(header),
     );
     if open {
         container = container.child(
             col()
+                .key(steps_key)
                 .w_full()
                 .min_w(0.0)
                 .pl(14.0)
                 .gap(4.0)
+                .animated_changes()
+                .growth(GrowthSpec::default())
                 .children(rows.iter().map(|r| render_single_quiet_row(s, r, true))),
         );
     }
@@ -444,9 +456,11 @@ fn render_single_quiet_row(s: &AppState, m: &ChatRow, nested: bool) -> El {
     let key = m.id.clone();
 
     if m.kind == MessageKind::Reasoning {
+        let hdr_key = format!("reason-hdr-{key}");
         let toggle_key = key.clone();
+        let keep_hdr = hdr_key.clone();
         let header = row()
-            .key(format!("reason-hdr-{key}"))
+            .key(hdr_key)
             .role("button")
             .label("Reasoning")
             .w_full()
@@ -457,7 +471,10 @@ fn render_single_quiet_row(s: &AppState, m: &ChatRow, nested: bool) -> El {
             .center_y()
             .opacity(if open || nested { 0.9 } else { 0.62 })
             .hover_fill(c.row_hover)
-            .on_press(move |st: &mut AppState| st.toggle_row_expanded(&toggle_key))
+            .on_press_tx(move |st: &mut AppState, tx| {
+                st.toggle_row_expanded(&toggle_key);
+                tx.keep_on_screen(&keep_hdr);
+            })
             .child(
                 text("Thought")
                     .font(TextStyle::new(13.0, 460.0).lh(18.0))
@@ -502,10 +519,12 @@ fn render_single_quiet_row(s: &AppState, m: &ChatRow, nested: bool) -> El {
         .unwrap_or_else(|| "Tool".into());
     let target = m.tool_target.clone().unwrap_or_default();
     let has_detail = m.tool_command.is_some() || !m.text.trim().is_empty();
+    let hdr_key = format!("tool-hdr-{key}");
     let toggle_key = key.clone();
+    let keep_hdr = hdr_key.clone();
 
     let mut header = row()
-        .key(format!("tool-hdr-{key}"))
+        .key(hdr_key)
         .role("button")
         .label(format!("{title} {target}"))
         .w_full()
@@ -517,7 +536,10 @@ fn render_single_quiet_row(s: &AppState, m: &ChatRow, nested: bool) -> El {
         .center_y()
         .opacity(if open { 1.0 } else if nested { 0.85 } else { 0.62 })
         .hover_fill(c.row_hover)
-        .on_press(move |st: &mut AppState| st.toggle_row_expanded(&toggle_key))
+        .on_press_tx(move |st: &mut AppState, tx| {
+            st.toggle_row_expanded(&toggle_key);
+            tx.keep_on_screen(&keep_hdr);
+        })
         .child(
             text(title)
                 .font(TextStyle::new(13.0, 460.0).lh(18.0))
@@ -636,6 +658,7 @@ fn render_text_or_notice(
             .py(2.0)
             .gap(6.0)
             .items_start()
+            .arrives_whole()
             .child(
                 col().pt(2.0).child(
                     icon(&icons::WARNING, 13.0).color(if m.tool_failed {
@@ -663,6 +686,7 @@ fn render_text_or_notice(
             .w_full()
             .min_w(0.0)
             .justify_end()
+            .arrives_whole()
             .child(
                 col()
                     .min_w(0.0)
@@ -686,6 +710,7 @@ fn render_text_or_notice(
                 .w_full()
                 .min_w(0.0)
                 .gap(8.0)
+                .streaming(m.streaming)
                 .child(
                     Markdown::new(&m.text)
                         .streaming(m.streaming)

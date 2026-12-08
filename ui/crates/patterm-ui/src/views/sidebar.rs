@@ -99,7 +99,10 @@ pub fn view(s: &AppState) -> El {
                     .center_y()
                     .fill(if selected { c.row_active } else { c.popover })
                     .hover_fill(c.row_hover)
-                    .on_press(move |st: &mut AppState| st.select_project(&id))
+                    .on_press_tx(move |st: &mut AppState, tx| {
+                        tx.instant();
+                        st.select_project(&id);
+                    })
                     .child(
                         text(p.name.clone())
                             .font(TextStyle::new(13.0, if selected { 520.0 } else { 440.0 }).lh(18.0))
@@ -140,7 +143,10 @@ pub fn view(s: &AppState) -> El {
                 .items_start()
                 .fill(if selected { c.row_active } else { c.frame })
                 .hover_fill(if selected { c.row_active } else { c.row_hover })
-                .on_press(move |st: &mut AppState| st.select_session(&id))
+                .on_press_tx(move |st: &mut AppState, tx| {
+                    tx.instant();
+                    st.select_session(&id);
+                })
                 .child(col().pt(3.0).child(theme::status_dot(&sess.activity)))
                 .child(
                     col()

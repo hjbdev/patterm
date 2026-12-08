@@ -335,7 +335,10 @@ fn mobile_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                     .fill(if selected { c.row_active } else { c.surface })
                     .hover_fill(c.row_hover)
                     .press_fill(c.row_active)
-                    .on_press(move |st: &mut AppState| st.select_session(&id))
+                    .on_press_tx(move |st: &mut AppState, tx| {
+                        tx.instant();
+                        st.select_session(&id);
+                    })
                     .child(theme::status_dot(&sess.activity))
                     .child(
                         col()
@@ -503,7 +506,10 @@ fn mobile_project_sheet(s: &AppState, bottom_pad: f32) -> El {
                 .fill(if selected { c.row_active } else { c.popover })
                 .hover_fill(c.row_hover)
                 .press_fill(c.row_active)
-                .on_press(move |st: &mut AppState| st.select_project(&id))
+                .on_press_tx(move |st: &mut AppState, tx| {
+                    tx.instant();
+                    st.select_project(&id);
+                })
                 .child(icon(&icons::FOLDER, 16.0).color(c.text_muted))
                 .child(
                     text(p.name.clone())
