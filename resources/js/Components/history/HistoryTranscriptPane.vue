@@ -42,6 +42,7 @@
           :key="conversationId"
           ref="transcript"
           :messages="transcriptMessages"
+          :provider="conversation.provider"
           :process-id="`history:${conversationId}`"
           :project-id="mediaProjectId ?? projectId ?? conversation.projectId"
           :has-older="windowOffset > 0"

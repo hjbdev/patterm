@@ -4,6 +4,7 @@
 // keeps readers free of provider branching. Everything here is pure so the
 // smoke tests can exercise it without a browser.
 
+import MarkdownIt from 'markdown-it';
 import type { AgentCapabilitiesDto } from '../Agents/AgentCapabilitiesDto';
 import { normaliseGoal, type IntegratedGoal, type IntegratedGoalSupport } from './IntegratedGoal';
 export * from './IntegratedGoal';
@@ -1439,6 +1440,35 @@ export function transcriptMessageOrigin(message: TranscriptMessage): TranscriptO
   return undefined;
 }
 
+const AGY_TIMER_HEADER = /^\[Patterm timer (timer_[\da-f]{12})(?: \([^\r\n]*\))?: condition met\]\r?$/gm;
+const AGY_CLOCK_FOOTER = /\r?\n<\/USER_REQUEST>\r?\n<ADDITIONAL_METADATA>\r?\nThe current local time is: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})\.\r?\n<\/ADDITIONAL_METADATA>\s*$/;
+const transcriptMarkdown = new MarkdownIt();
+
+// agy has recorded a timer prompt tail inside an assistant step. Require
+// the native clock footer and a matching timer in the adjacent delivery.
+// The two callback bodies can differ. The report remains a separate row.
+function withoutAgyTimerTail(message: TranscriptMessage, next: TranscriptMessage | undefined): TranscriptMessage {
+  if (message.role !== 'assistant' || message.kind !== 'text' || message.parentId || !next || next.parentId) return message;
+  if (next.role !== 'user' || next.kind !== 'text' || (next.delivery && next.delivery.state !== 'accepted')) return message;
+  const footer = AGY_CLOCK_FOOTER.exec(message.text);
+  if (!footer || (!AGENT_REPORT.test(next.text) && PATTERM_MESSAGE.exec(next.text)?.[1] !== 'timer')) return message;
+  const [candidate, other] = message.text.slice(0, footer.index).matchAll(AGY_TIMER_HEADER);
+  if (!candidate || other) return message;
+  const before = message.text.slice(0, candidate.index);
+  if (!/\r?\n\r?\n$/.test(before) || !before.trim()) return message;
+  const confirmed = [...next.text.matchAll(AGY_TIMER_HEADER)].some((match) =>
+    match[1] === candidate[1] && isTimerParagraph(next.text, match));
+  return confirmed && isTimerParagraph(message.text, candidate) ? { ...message, text: before.trimEnd() } : message;
+}
+
+function isTimerParagraph(text: string, header: RegExpExecArray): boolean {
+  // Code and quoted paragraphs can contain a perfectly literal timer header.
+  const line = text.slice(0, header.index).split('\n').length - 1;
+  const throughHeader = text.slice(0, header.index + header[0].length);
+  return transcriptMarkdown.parse(throughHeader, {}).some((token) =>
+    token.type === 'paragraph_open' && token.level === 0 && token.map?.[0] === line);
+}
+
 // Subagent rows move under the tool row that spawned them. A row whose parent
 // is outside the loaded window stays in the main transcript rather than
 // disappearing.
@@ -1474,7 +1504,7 @@ export function nestSubagentMessages(messages: TranscriptMessage[]): TranscriptM
 // stays visible, and a lone thought stays a normal row. The group id
 // follows its first member so live appends keep the row, its expansion, and
 // its counters stable.
-export function groupTranscriptMessages(input: TranscriptMessage[]): TranscriptRow[] {
+export function groupTranscriptMessages(input: TranscriptMessage[], provider?: string | null): TranscriptRow[] {
   const messages = nestSubagentMessages(input);
   const result: TranscriptRow[] = [];
   let group: TranscriptMessage[] = [];
@@ -1487,7 +1517,8 @@ export function groupTranscriptMessages(input: TranscriptMessage[]): TranscriptR
     }
     group = [];
   };
-  for (const message of messages) {
+  for (const [index, raw] of messages.entries()) {
+    const message = provider === 'agy' ? withoutAgyTimerTail(raw, messages[index + 1]) : raw;
     // Native providers may send an empty/redacted thinking block before the
     // next content block. Keep it in the stream state, but not as a blank row.
     if (message.role === 'assistant' && message.kind !== 'tool' && !message.text.trim()) continue;
