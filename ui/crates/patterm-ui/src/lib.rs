@@ -1,7 +1,9 @@
 //! Shared Rune UI crate targeting native Linux desktop and WebAssembly browsers.
 
+pub mod components;
 pub mod figure;
 pub mod history;
+pub mod motion;
 pub mod net;
 pub mod state;
 pub mod terminal;

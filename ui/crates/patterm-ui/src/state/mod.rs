@@ -1,101 +1,32 @@
-//! Application state, deterministic demo fixtures, and live server event sync.
+//! Modular application state, navigation, demo fixtures, and live event dispatch.
+
+pub mod conversation;
+pub mod diff;
+pub mod terminal;
+pub mod types;
+pub mod uuid;
+pub mod workbench;
 
 use std::collections::HashSet;
 
 use patterm_protocol::agents::AgentConversation;
-use patterm_protocol::conversation::{Change, Message, MessageKind, Role, Tool};
-use patterm_protocol::diffs::{DiffFileContents, DiffFileStatus, DiffScope, DiffSummary};
-use patterm_protocol::processes::ProcessKind;
+use patterm_protocol::conversation::{MessageKind, Role};
+use patterm_protocol::diffs::{DiffFileContents, DiffScope, DiffSummary};
+use patterm_protocol::projects::ProjectKind;
 use patterm_protocol::socket::{ControlChange, TerminalStreamFailed};
 use patterm_protocol::terminals::TerminalSubscribed;
-use patterm_protocol::workbench::{ProjectWorkbench, WorkbenchRead};
+use patterm_protocol::workbench::{WorkbenchPatch, WorkbenchRead};
 use rune::TextEdit;
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
-use serde_json::Value;
 
 use crate::figure::FigureHost;
 use crate::net::{NetClient, NetCommand, NetEvent, default_server_url};
-use crate::terminal::{TerminalGrid, TerminalProvider};
+use crate::terminal::TerminalGrid;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tab {
-    Conversation,
-    Terminal,
-    Diff,
-    Figure,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MobileScreen {
-    Home,
-    Detail,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConnState {
-    Demo,
-    Connecting,
-    Live,
-    AuthRequired,
-    Disconnected,
-}
-
-#[derive(Clone, Debug)]
-pub struct ProjectEntry {
-    pub id: String,
-    pub name: String,
-    pub path: String,
-    pub host: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct SessionEntry {
-    pub id: String,
-    pub project_id: String,
-    pub title: String,
-    pub process_id: String,
-    pub status: String,
-    pub activity: String,
-    pub harness: String,
-    pub model: Option<String>,
-    pub host: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ProcessEntry {
-    pub id: String,
-    pub project_id: String,
-    pub name: String,
-    pub command: String,
-    pub status: String,
-    pub activity: String,
-    pub pty_process_id: String,
-    pub worktree_id: Option<String>,
-    pub host: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct WorktreeEntry {
-    pub id: String,
-    pub project_id: String,
-    pub branch: String,
-    pub path: String,
-    pub host: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ChatRow {
-    pub id: String,
-    pub role: Role,
-    pub kind: MessageKind,
-    pub title: Option<String>,
-    pub text: String,
-    pub tool_name: Option<String>,
-    pub tool_target: Option<String>,
-    pub tool_command: Option<String>,
-    pub tool_failed: bool,
-    pub streaming: bool,
-}
+pub use self::types::{
+    ChatRow, ConnState, MobileScreen, ProcessEntry, ProjectEntry, SessionEntry, Tab, WorktreeEntry,
+};
+use self::workbench::{HeldWorkbench, PatchOutcome};
 
 pub struct AppState {
     pub server_url: String,
@@ -138,28 +69,20 @@ pub struct AppState {
     pub diff_summary_label: String,
     pub diff_file_diffs: Vec<(String, FileDiff)>,
     pub diff_loading: bool,
+    pub diff_error: Option<String>,
 
     pub figure: FigureHost,
     pub net: Option<NetClient>,
     pub next_msg_seq: u64,
     pub pending_reconnect_after_s: Option<f64>,
     pub pending_reconnect_at: Option<f64>,
-    subscribed_agent_process: Option<String>,
-    subscribed_pty_process: Option<String>,
-    diff_loaded_for: Option<(String, DiffScope)>,
+    pub(crate) subscribed_agent_process: Option<String>,
+    pub(crate) subscribed_pty_process: Option<String>,
+    pub(crate) diff_loaded_for: Option<(String, DiffScope)>,
+    held_workbench: Option<HeldWorkbench>,
     workbench_fetch_in_flight: bool,
     workbench_fetch_dirty: bool,
     live_hydrated: bool,
-}
-
-impl TerminalProvider for AppState {
-    fn terminal_grid_for_compositor(&self) -> Option<&TerminalGrid> {
-        if self.tab == Tab::Terminal && !self.show_sign_in() {
-            Some(&self.terminal_grid)
-        } else {
-            None
-        }
-    }
 }
 
 impl AppState {
@@ -176,12 +99,14 @@ impl AppState {
                 id: "proj_patterm".into(),
                 name: "patterm-desktop".into(),
                 path: "~/Dev/patterm-desktop".into(),
+                kind: ProjectKind::Workspace,
                 host: None,
             },
             ProjectEntry {
                 id: "proj_rune".into(),
                 name: "rune-ui".into(),
                 path: "~/Dev/rune".into(),
+                kind: ProjectKind::Workspace,
                 host: Some("mac-studio".into()),
             },
         ];
@@ -302,6 +227,7 @@ impl AppState {
             diff_summary_label: "2 files  +19  -6".into(),
             diff_file_diffs: Vec::new(),
             diff_loading: false,
+            diff_error: None,
             figure: FigureHost::demo(),
             net: None,
             next_msg_seq: 1,
@@ -310,6 +236,7 @@ impl AppState {
             subscribed_agent_process: None,
             subscribed_pty_process: None,
             diff_loaded_for: None,
+            held_workbench: None,
             workbench_fetch_in_flight: false,
             workbench_fetch_dirty: false,
             live_hydrated: false,
@@ -472,6 +399,7 @@ impl AppState {
             self.diff_loaded_for = None;
             self.diff_file_diffs.clear();
             self.diff_summary_label = "No changes".into();
+            self.diff_error = None;
             self.diff_state.set_files(Vec::new());
         }
     }
@@ -528,29 +456,6 @@ impl AppState {
         }
     }
 
-    pub fn ensure_terminal_subscribed(&mut self) {
-        let Some(net) = self.net.clone() else { return };
-        if self.conn != ConnState::Live {
-            return;
-        }
-        let Some(pty_id) = self.selected_pty_id.clone() else {
-            return;
-        };
-        if self.subscribed_pty_process.as_deref() == Some(&pty_id) {
-            return;
-        }
-        self.subscribed_pty_process = Some(pty_id.clone());
-        self.terminal_grid.clear_for_process(&pty_id);
-        self.terminal_subscribe_seq = self.terminal_subscribe_seq.wrapping_add(1).max(1);
-        let (cols, rows) = self.terminal_cols_rows;
-        net.send(NetCommand::TerminalSubscribe {
-            process_id: pty_id,
-            cols: cols.max(20),
-            rows: rows.max(8),
-            subscribe_seq: self.terminal_subscribe_seq,
-        });
-    }
-
     pub fn select_worktree(&mut self, worktree_id: &str) {
         self.drawer_open = false;
         self.project_menu_open = false;
@@ -566,161 +471,11 @@ impl AppState {
             self.diff_loaded_for = None;
             self.diff_file_diffs.clear();
             self.diff_summary_label = "No changes".into();
+            self.diff_error = None;
             self.diff_state.set_files(Vec::new());
         }
         if self.tab == Tab::Diff {
             self.ensure_diff_loaded();
-        }
-    }
-
-    pub fn ensure_diff_loaded(&mut self) {
-        let Some(net) = self.net.clone() else { return };
-        if self.conn != ConnState::Live {
-            return;
-        }
-        let Some(wt_id) = self.selected_worktree_id.clone() else {
-            return;
-        };
-        if self.diff_loaded_for.as_ref() == Some(&(wt_id.clone(), self.diff_scope)) {
-            return;
-        }
-        self.diff_loaded_for = Some((wt_id.clone(), self.diff_scope));
-        self.diff_loading = true;
-        fetch_diff(&net, &wt_id, self.diff_scope);
-    }
-
-    pub fn toggle_diff_scope(&mut self, scope: DiffScope) {
-        if self.diff_scope == scope {
-            return;
-        }
-        self.diff_scope = scope;
-        self.diff_loaded_for = None;
-        if let (Some(net), Some(wt)) = (&self.net, &self.selected_worktree_id) {
-            if self.conn == ConnState::Live {
-                self.diff_loaded_for = Some((wt.clone(), scope));
-                fetch_diff(net, wt, scope);
-                self.diff_loading = true;
-            }
-        }
-    }
-
-    pub fn toggle_diff_mode(&mut self, mode: DiffMode) {
-        self.diff_mode = mode;
-        self.diff_state.set_mode(mode);
-    }
-
-    pub fn refresh_diff(&mut self) {
-        if let (Some(net), Some(wt)) = (&self.net, &self.selected_worktree_id) {
-            if self.conn == ConnState::Live {
-                self.diff_loaded_for = Some((wt.clone(), self.diff_scope));
-                fetch_diff(net, wt, self.diff_scope);
-                self.diff_loading = true;
-            }
-        }
-    }
-
-    pub fn insert_mention_pill(&mut self, id: &str, label: &str) {
-        let len = self.composer.text.len();
-        let needs_space = !self.composer.text.is_empty() && !self.composer.text.ends_with(' ');
-        if needs_space {
-            self.composer.text.push(' ');
-        }
-        let start = self.composer.text.len();
-        self.composer.text.push_str(label);
-        let end = self.composer.text.len();
-        self.composer.replace_with_pill(start..end, id, label);
-        self.composer.text.push(' ');
-        let caret = self.composer.text.len().max(len);
-        self.composer.anchor = caret;
-        self.composer.focus = caret;
-    }
-
-    pub fn send_chat_message(&mut self) {
-        let raw = self.composer.text.trim().to_owned();
-        if raw.is_empty() {
-            return;
-        }
-        self.composer = TextEdit::new("");
-
-        self.next_msg_seq += 1;
-        let client_id = format!("rune-msg-{}", self.next_msg_seq);
-
-        if self.conn == ConnState::Live {
-            if let (Some(net), Some(proc_id)) = (
-                &self.net,
-                self.active_agent_process_id().map(str::to_owned),
-            ) {
-                net.send(NetCommand::Rpc {
-                    id: format!("agent_send:{client_id}"),
-                    tool: "patterm:agent:send".into(),
-                    arguments: serde_json::json!({
-                        "process_id": proc_id,
-                        "message_id": client_id,
-                        "text": raw,
-                        "references": [],
-                        "attachments": [],
-                    }),
-                });
-                return;
-            }
-        }
-
-        // Demo mode local echo
-        self.messages.push(ChatRow {
-            id: client_id,
-            role: Role::User,
-            kind: MessageKind::Text,
-            title: None,
-            text: raw,
-            tool_name: None,
-            tool_target: None,
-            tool_command: None,
-            tool_failed: false,
-            streaming: false,
-        });
-    }
-
-    pub fn update_terminal_layout(&mut self, cols: u16, rows: u16) {
-        if cols < 10 || rows < 4 || self.terminal_cols_rows == (cols, rows) {
-            return;
-        }
-        self.terminal_cols_rows = (cols, rows);
-        if self.conn == ConnState::Live && self.terminal_controlling {
-            if let (Some(net), Some(pty_id)) = (&self.net, &self.selected_pty_id) {
-                self.terminal_resize_seq = self.terminal_resize_seq.wrapping_add(1).max(1);
-                net.send(NetCommand::TerminalResize {
-                    process_id: pty_id.clone(),
-                    cols,
-                    rows,
-                    resize_seq: self.terminal_resize_seq,
-                });
-            }
-        }
-    }
-
-    pub fn claim_terminal_control(&mut self) {
-        if let (Some(net), Some(pty_id)) = (&self.net, &self.selected_pty_id) {
-            if self.conn == ConnState::Live {
-                net.send(NetCommand::TerminalControlClaim {
-                    process_id: pty_id.clone(),
-                });
-            }
-        }
-    }
-
-    pub fn send_terminal_bytes(&mut self, data: &str) {
-        if data.is_empty() {
-            return;
-        }
-        if self.conn == ConnState::Live {
-            if let (Some(net), Some(pty_id)) = (&self.net, &self.selected_pty_id) {
-                if self.terminal_controlling {
-                    net.send(NetCommand::TerminalInput {
-                        process_id: pty_id.clone(),
-                        data: data.to_owned(),
-                    });
-                }
-            }
         }
     }
 
@@ -770,37 +525,25 @@ impl AppState {
             .filter(|id| !id.is_empty())
     }
 
-    fn fetch_and_subscribe_agent(&mut self, net: NetClient, proc_id: &str) {
-        if self.subscribed_agent_process.as_deref() == Some(proc_id) {
+    fn request_workbench_sync(&mut self, force_full: bool) {
+        if self.workbench_fetch_in_flight {
+            self.workbench_fetch_dirty = true;
             return;
         }
-        self.messages.clear();
-        self.expanded_rows.clear();
-        self.conversation_loading = true;
-        self.conversation_error = None;
-        if let Some(prev) = self.subscribed_agent_process.take() {
-            net.send(NetCommand::Rpc {
-                id: format!("agent_unsub:{prev}"),
-                tool: "patterm:agent:subscribe".into(),
-                arguments: serde_json::json!({
-                    "process_id": prev,
-                    "subscribed": false,
-                }),
-            });
-        }
-        self.subscribed_agent_process = Some(proc_id.to_owned());
+        let Some(net) = &self.net else { return };
+        let path = if force_full {
+            "/api/workbench".to_owned()
+        } else {
+            self.held_workbench
+                .as_ref()
+                .map(HeldWorkbench::catchup_path)
+                .unwrap_or_else(|| "/api/workbench".to_owned())
+        };
+        self.workbench_fetch_in_flight = true;
+        self.workbench_fetch_dirty = false;
         net.send(NetCommand::HttpGet {
-            id: format!("conv:{proc_id}"),
-            path: format!("/api/agents/{}/conversation", url_encode_component(proc_id)),
-        });
-        net.send(NetCommand::Rpc {
-            id: format!("agent_sub:{proc_id}"),
-            tool: "patterm:agent:subscribe".into(),
-            arguments: serde_json::json!({
-                "process_id": proc_id,
-                "subscribed": true,
-                "snapshot": false,
-            }),
+            id: "workbench".into(),
+            path,
         });
     }
 
@@ -823,14 +566,9 @@ impl AppState {
                 self.subscribed_agent_process = None;
                 self.subscribed_pty_process = None;
                 self.diff_loaded_for = None;
-                self.workbench_fetch_in_flight = true;
+                self.workbench_fetch_in_flight = false;
                 self.workbench_fetch_dirty = false;
-                if let Some(net) = &self.net {
-                    net.send(NetCommand::HttpGet {
-                        id: "workbench".into(),
-                        path: "/api/workbench".into(),
-                    });
-                }
+                self.request_workbench_sync(false);
             }
             NetEvent::Disconnected { reason } => {
                 self.conn = ConnState::Disconnected;
@@ -841,7 +579,6 @@ impl AppState {
                 self.workbench_fetch_dirty = false;
                 #[cfg(target_arch = "wasm32")]
                 {
-                    // Schedule wake_after so poll triggers a clean reconnect without tight looping.
                     self.pending_reconnect_after_s = Some(2.5);
                     tx.wake_after(std::time::Duration::from_secs_f64(2.5));
                 }
@@ -868,22 +605,24 @@ impl AppState {
                 }
                 if id == "workbench" {
                     self.workbench_fetch_in_flight = false;
+                    let mut force_resync = false;
                     if ok {
                         if let Some(val) = result {
                             if let Ok(read) = serde_json::from_value::<WorkbenchRead>(val) {
-                                self.apply_workbench_read(read);
+                                let (changed, needs_resync) =
+                                    workbench::apply_read(&mut self.held_workbench, read);
+                                if changed {
+                                    self.sync_from_held_workbench();
+                                }
+                                force_resync = needs_resync;
                             }
                         }
                     }
-                    if self.workbench_fetch_dirty && self.conn == ConnState::Live {
-                        self.workbench_fetch_dirty = false;
-                        if let Some(net) = &self.net {
-                            self.workbench_fetch_in_flight = true;
-                            net.send(NetCommand::HttpGet {
-                                id: "workbench".into(),
-                                path: "/api/workbench".into(),
-                            });
-                        }
+                    if force_resync && self.conn == ConnState::Live {
+                        self.held_workbench = None;
+                        self.request_workbench_sync(true);
+                    } else if self.workbench_fetch_dirty && self.conn == ConnState::Live {
+                        self.request_workbench_sync(false);
                     }
                     return;
                 }
@@ -898,6 +637,8 @@ impl AppState {
                     }
                     if id.starts_with("diff:") {
                         self.diff_loading = false;
+                        self.diff_error =
+                            Some(error.unwrap_or_else(|| "Diff unavailable for this worktree".into()));
                         return;
                     }
                     if let Some(err) = error {
@@ -944,14 +685,14 @@ impl AppState {
             }
             NetEvent::ServerPush { kind, payload } => match kind.as_str() {
                 "workbench-patch" => {
-                    if self.workbench_fetch_in_flight {
-                        self.workbench_fetch_dirty = true;
-                    } else if let Some(net) = &self.net {
-                        self.workbench_fetch_in_flight = true;
-                        net.send(NetCommand::HttpGet {
-                            id: "workbench".into(),
-                            path: "/api/workbench".into(),
-                        });
+                    if let Ok(patch) = serde_json::from_value::<WorkbenchPatch>(payload) {
+                        match workbench::apply_patch(&mut self.held_workbench, patch) {
+                            PatchOutcome::Applied => self.sync_from_held_workbench(),
+                            PatchOutcome::Ignored => {}
+                            PatchOutcome::NeedsResync => self.request_workbench_sync(false),
+                        }
+                    } else {
+                        self.request_workbench_sync(false);
                     }
                 }
                 "conversation-events" => {
@@ -982,8 +723,8 @@ impl AppState {
         }
     }
 
-    fn apply_workbench_read(&mut self, read: WorkbenchRead) {
-        let WorkbenchRead::Snapshot { snapshot, .. } = read else {
+    fn sync_from_held_workbench(&mut self) {
+        let Some(held) = self.held_workbench.as_ref() else {
             return;
         };
         if !self.live_hydrated {
@@ -994,18 +735,13 @@ impl AppState {
             self.conversation_error = None;
             self.diff_file_diffs.clear();
             self.diff_summary_label = "No changes".into();
+            self.diff_error = None;
             self.diff_state.set_files(Vec::new());
             self.diff_loaded_for = None;
         }
-        let mut projects = Vec::new();
-        let mut sessions = Vec::new();
-        let mut processes = Vec::new();
-        let mut worktrees = Vec::new();
 
-        for pw in snapshot.projects {
-            collect_project_workbench(pw, &mut projects, &mut sessions, &mut processes, &mut worktrees);
-        }
-
+        let (projects, sessions, processes, worktrees) =
+            workbench::project_snapshot(&held.snapshot);
         self.projects = projects;
         self.sessions = sessions;
         self.processes = processes;
@@ -1026,8 +762,15 @@ impl AppState {
             self.selected_session_id = self
                 .sessions
                 .iter()
-                .find(|s| Some(&s.project_id) == self.selected_project_id.as_ref() && s.status == "running")
-                .or_else(|| self.sessions.iter().find(|s| Some(&s.project_id) == self.selected_project_id.as_ref()))
+                .find(|s| {
+                    Some(&s.project_id) == self.selected_project_id.as_ref()
+                        && s.status == "running"
+                })
+                .or_else(|| {
+                    self.sessions
+                        .iter()
+                        .find(|s| Some(&s.project_id) == self.selected_project_id.as_ref())
+                })
                 .map(|s| s.id.clone());
         }
         if self
@@ -1038,7 +781,10 @@ impl AppState {
             self.selected_pty_id = self
                 .processes
                 .iter()
-                .find(|p| Some(&p.project_id) == self.selected_project_id.as_ref() && !p.pty_process_id.is_empty())
+                .find(|p| {
+                    Some(&p.project_id) == self.selected_project_id.as_ref()
+                        && !p.pty_process_id.is_empty()
+                })
                 .map(|p| p.pty_process_id.clone());
         }
         if self
@@ -1065,230 +811,9 @@ impl AppState {
             }
         }
     }
-
-    fn apply_conversation(&mut self, conv: AgentConversation) {
-        if self.active_agent_process_id() != Some(&conv.process_id) {
-            return;
-        }
-        self.conversation_loading = false;
-        self.conversation_error = None;
-        self.conversation_status = format!("{:?}", conv.snapshot.status).to_lowercase();
-        let streaming = matches!(
-            conv.snapshot.status,
-            patterm_protocol::conversation::DeliveryStatus::Working
-        );
-        let len = conv.snapshot.messages.len();
-        self.messages = conv
-            .snapshot
-            .messages
-            .into_iter()
-            .enumerate()
-            .map(|(i, m)| chat_row_from_message(m, streaming && i + 1 == len))
-            .collect();
-    }
-
-    fn apply_conversation_events(
-        &mut self,
-        events: patterm_protocol::agents::ConversationEvents,
-    ) {
-        if self.active_agent_process_id() != Some(&events.process_id) {
-            return;
-        }
-        for ev in events.events {
-            match ev.change {
-                Change::Replace { message } => {
-                    let row = chat_row_from_message(*message, false);
-                    if let Some(existing) = self.messages.iter_mut().find(|r| r.id == row.id) {
-                        *existing = row;
-                    } else {
-                        self.messages.push(row);
-                    }
-                }
-                Change::Append {
-                    id,
-                    delta,
-                    message_kind,
-                    ..
-                } => {
-                    if let Some(existing) = self.messages.iter_mut().find(|r| r.id == id) {
-                        existing.text.push_str(&delta);
-                        existing.streaming = true;
-                    } else {
-                        self.messages.push(ChatRow {
-                            id,
-                            role: Role::Assistant,
-                            kind: message_kind.unwrap_or(MessageKind::Text),
-                            title: None,
-                            text: delta,
-                            tool_name: None,
-                            tool_target: None,
-                            tool_command: None,
-                            tool_failed: false,
-                            streaming: true,
-                        });
-                    }
-                }
-                Change::Status { status, .. } => {
-                    self.conversation_status = format!("{status:?}").to_lowercase();
-                    if !matches!(status, patterm_protocol::conversation::DeliveryStatus::Working) {
-                        for m in &mut self.messages {
-                            m.streaming = false;
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn apply_diff_summary(&mut self, rest: &str, summary: DiffSummary) {
-        self.diff_loading = false;
-        self.diff_summary_label = format!(
-            "{} files  +{}  -{}{}",
-            summary.totals.files,
-            summary.totals.additions,
-            summary.totals.deletions,
-            if summary.truncated { " (truncated)" } else { "" }
-        );
-        self.diff_file_diffs.clear();
-
-        let (wt_id, scope_str) = rest.split_once(':').unwrap_or((rest, "branch"));
-        let Some(net) = &self.net else { return };
-
-        let text_files: Vec<_> = summary
-            .files
-            .into_iter()
-            .filter(|f| !f.binary)
-            .take(12)
-            .collect();
-        if text_files.is_empty() {
-            self.diff_state.set_files(Vec::new());
-            self.diff_state.set_mode(self.diff_mode);
-            return;
-        }
-        for f in text_files {
-            net.send(NetCommand::HttpGet {
-                id: format!("diff_file:{wt_id}:{}", f.path),
-                path: format!(
-                    "/api/worktrees/{}/diff/file?path={}&scope={scope_str}",
-                    url_encode_component(wt_id),
-                    url_encode_component(&f.path),
-                ),
-            });
-        }
-    }
-
-    fn apply_diff_file(&mut self, file: DiffFileContents) {
-        if file.binary || file.too_large {
-            return;
-        }
-        let old = file.old_contents.as_deref().unwrap_or("");
-        let new = file.new_contents.as_deref().unwrap_or("");
-        let old_path = match file.status {
-            DiffFileStatus::Added => None,
-            _ => file.previous_path.or_else(|| Some(file.path.clone())),
-        };
-        let new_path = match file.status {
-            DiffFileStatus::Deleted => None,
-            _ => Some(file.path.clone()),
-        };
-        let diff = FileDiff::between(old_path, new_path, old, new);
-        self.diff_file_diffs.retain(|(p, _)| p != &file.path);
-        self.diff_file_diffs.push((file.path, diff));
-        let files: Vec<FileDiff> = self
-            .diff_file_diffs
-            .iter()
-            .map(|(_, d)| d.clone())
-            .collect();
-        self.diff_state.set_files(files);
-        self.diff_state.set_mode(self.diff_mode);
-    }
 }
 
-fn collect_project_workbench(
-    pw: ProjectWorkbench,
-    projects: &mut Vec<ProjectEntry>,
-    sessions: &mut Vec<SessionEntry>,
-    processes: &mut Vec<ProcessEntry>,
-    worktrees: &mut Vec<WorktreeEntry>,
-) {
-    let proj_id = pw.project.project.id.clone();
-    projects.push(ProjectEntry {
-        id: proj_id.clone(),
-        name: pw.project.project.name,
-        path: pw.project.project.path,
-        host: pw.project.project.host,
-    });
-
-    for s in pw.project_sessions {
-        if s.exited_at.is_some()
-            || s.process_status.as_deref() == Some("closed")
-            || s.process_id.as_deref().unwrap_or("").is_empty()
-        {
-            continue;
-        }
-        let title = s
-            .title
-            .or(s.display_name)
-            .or(s.last_title)
-            .unwrap_or_else(|| s.harness.clone().unwrap_or_else(|| "Agent".into()));
-        sessions.push(SessionEntry {
-            id: s.id,
-            project_id: proj_id.clone(),
-            title,
-            process_id: s.process_id.unwrap_or_default(),
-            status: s.process_status.unwrap_or_else(|| s.resume_status),
-            activity: s.activity,
-            harness: s.harness.unwrap_or_else(|| "agent".into()),
-            model: s.model,
-            host: s.host,
-        });
-    }
-
-    for p in pw.processes {
-        if p.kind == ProcessKind::Command && p.status.as_str() == "running" {
-            if let Some(pty) = p.pty_process_id {
-                processes.push(ProcessEntry {
-                    id: p.id,
-                    project_id: proj_id.clone(),
-                    name: p.name,
-                    command: p.command,
-                    status: p.status.as_str().to_owned(),
-                    activity: format!("{:?}", p.activity).to_lowercase(),
-                    pty_process_id: pty,
-                    worktree_id: p.worktree_id,
-                    host: p.host,
-                });
-            }
-        }
-    }
-
-    for w in pw.worktrees {
-        worktrees.push(WorktreeEntry {
-            id: w.id,
-            project_id: proj_id.clone(),
-            branch: w.branch.unwrap_or_else(|| "(detached)".into()),
-            path: w.worktree_path,
-            host: w.host,
-        });
-    }
-}
-
-fn fetch_diff(net: &NetClient, worktree_id: &str, scope: DiffScope) {
-    let scope_str = match scope {
-        DiffScope::Branch => "branch",
-        DiffScope::Uncommitted => "uncommitted",
-    };
-    net.send(NetCommand::HttpGet {
-        id: format!("diff:{worktree_id}:{scope_str}"),
-        path: format!(
-            "/api/worktrees/{}/diff?scope={scope_str}",
-            url_encode_component(worktree_id)
-        ),
-    });
-}
-
-fn url_encode_component(s: &str) -> String {
+pub(crate) fn url_encode_component(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
@@ -1298,101 +823,6 @@ fn url_encode_component(s: &str) -> String {
         }
     }
     out
-}
-
-fn chat_row_from_message(m: Message, streaming: bool) -> ChatRow {
-    let mut title = m.title;
-    let mut text = m.text;
-    let mut tool_name = None;
-    let mut tool_target = None;
-    let mut tool_command = None;
-    let mut tool_failed = false;
-
-    if let Some(tool) = m.tool {
-        let (label, target, cmd, output, failed) = classify_tool(&tool);
-        tool_name = Some(tool.name);
-        if title.is_none() {
-            title = Some(label);
-        }
-        tool_target = target;
-        tool_command = cmd;
-        tool_failed = failed;
-        if text.trim().is_empty() {
-            if let Some(out) = output {
-                text = out;
-            }
-        }
-    }
-
-    ChatRow {
-        id: m.id,
-        role: m.role,
-        kind: m.kind,
-        title,
-        text,
-        tool_name,
-        tool_target,
-        tool_command,
-        tool_failed,
-        streaming,
-    }
-}
-
-fn json_str<'a>(val: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    let obj = val.as_object()?;
-    for key in keys {
-        if let Some(s) = obj.get(*key).and_then(Value::as_str) {
-            if !s.trim().is_empty() {
-                return Some(s.trim());
-            }
-        }
-    }
-    None
-}
-
-fn classify_tool(tool: &Tool) -> (String, Option<String>, Option<String>, Option<String>, bool) {
-    let lower = tool.name.to_ascii_lowercase();
-    let input = tool.input.as_ref().unwrap_or(&Value::Null);
-    let state = tool.state.as_ref().unwrap_or(&Value::Null);
-    let result = tool.result.as_ref().unwrap_or(&Value::Null);
-
-    let cmd = json_str(input, &["commandLine", "CommandLine", "command", "cmd"]).map(str::to_owned);
-    let path = json_str(input, &["path", "Path", "file_path", "filePath", "target_file", "uri"])
-        .map(shorten_path);
-    let query = json_str(input, &["pattern", "query", "Query", "Pattern"]).map(str::to_owned);
-
-    let title = if lower.contains("run_command") || lower == "bash" || lower.contains("shell") {
-        "Run".to_owned()
-    } else if lower.contains("read_file") || lower == "read" || lower == "view_file" {
-        "Read".to_owned()
-    } else if lower.contains("edit_file") || lower == "edit" || lower.contains("write_file") || lower == "write" {
-        "Edit".to_owned()
-    } else if lower.contains("grep") || lower.contains("search") || lower == "glob" || lower.contains("find") {
-        "Search".to_owned()
-    } else if let (Some(srv), Some(t)) = (&tool.server, &tool.tool) {
-        format!("{srv}.{t}")
-    } else {
-        tool.name.clone()
-    };
-
-    let target = cmd.clone().or(path).or(query);
-    let output = json_str(result, &["output", "stdout", "stderr", "text", "error", "message"])
-        .or_else(|| json_str(state, &["output", "stdout", "stderr", "error"]))
-        .map(str::to_owned);
-    let failed = json_str(state, &["status"]) == Some("error")
-        || json_str(state, &["status"]) == Some("failed")
-        || json_str(result, &["error"]).is_some();
-
-    (title, target, cmd, output, failed)
-}
-
-fn shorten_path(path: &str) -> String {
-    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if parts.len() <= 3 {
-        path.to_owned()
-    } else {
-        parts[parts.len() - 3..].join("/")
-    }
 }
 
 fn build_demo_messages() -> Vec<ChatRow> {

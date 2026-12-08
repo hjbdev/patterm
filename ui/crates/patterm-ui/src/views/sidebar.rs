@@ -2,6 +2,8 @@
 
 use rune::{El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 
+use crate::components;
+use crate::motion;
 use crate::state::{AppState, ConnState, Tab};
 use crate::theme::{self, icons};
 
@@ -80,16 +82,9 @@ pub fn view(s: &AppState) -> El {
         );
 
     if s.project_menu_open {
-        let dropdown = col()
-            .key("sb-proj-dropdown")
-            .w_full()
-            .padding(4.0)
-            .gap(2.0)
-            .radius(9.0)
-            .continuous_corners()
-            .fill(c.popover)
-            .border(1.0, c.border_subtle)
-            .children(s.projects.iter().map(|p| {
+        let dropdown = components::popover_card(
+            "sb-proj-dropdown",
+            s.projects.iter().map(|p| {
                 let selected = active_proj == Some(p.id.as_str());
                 let id = p.id.clone();
                 row()
@@ -119,7 +114,8 @@ pub fn view(s: &AppState) -> El {
                             .single_line()
                     }))
                     .children(selected.then(|| icon(&icons::CHECK, 13.0).color(c.primary)))
-            }));
+            }),
+        );
         switcher_col = switcher_col.child(dropdown);
     }
 
@@ -129,15 +125,7 @@ pub fn view(s: &AppState) -> El {
         .children(proj_sessions.into_iter().map(|sess| {
             let selected = s.tab == Tab::Conversation && active_sess == Some(sess.id.as_str());
             let id = sess.id.clone();
-            let mut subtitle = sess.harness.clone();
-            if let Some(model) = &sess.model {
-                subtitle.push_str(" · ");
-                subtitle.push_str(model);
-            }
-            if let Some(host) = &sess.host {
-                subtitle.push_str(" · ");
-                subtitle.push_str(host);
-            }
+            let subtitle = components::session_subtitle(sess);
 
             row()
                 .key(format!("sess-{}", sess.id))
@@ -187,7 +175,7 @@ pub fn view(s: &AppState) -> El {
         col()
             .key("sb-terminals")
             .gap(2.0)
-            .child(section_label("Terminals"))
+            .child(components::section_label("Terminals"))
             .children(proj_ptys.into_iter().map(|p| {
                 let selected = s.tab == Tab::Terminal && active_pty == Some(p.pty_process_id.as_str());
                 let pty_id = p.pty_process_id.clone();
@@ -226,7 +214,7 @@ pub fn view(s: &AppState) -> El {
         col()
             .key("sb-worktrees")
             .gap(2.0)
-            .child(section_label("Worktrees"))
+            .child(components::section_label("Worktrees"))
             .children(proj_worktrees.into_iter().map(|w| {
                 let selected = s.tab == Tab::Diff && active_wt == Some(w.id.as_str());
                 let wt_id = w.id.clone();
@@ -261,6 +249,7 @@ pub fn view(s: &AppState) -> El {
         .min_h(0.0)
         .w_full()
         .gap(16.0)
+        .instant_changes()
         .scroll(ScrollSpec::default())
         .child(sessions_list)
         .children(terminals_list)
@@ -316,19 +305,10 @@ pub fn view(s: &AppState) -> El {
         .py(8.0)
         .px(8.0)
         .gap(10.0)
+        .motion(motion::ACCORDION)
         .fill(c.frame)
         .border_sides([0.0, 0.0, 0.0, 1.0], c.border_shell)
         .child(switcher_col)
         .child(scroll_body)
         .child(footer)
-}
-
-fn section_label(label: &str) -> El {
-    let c = theme::c();
-    text(label)
-        .px(8.0)
-        .pb(2.0)
-        .font(TextStyle::new(12.0, 500.0).lh(16.0))
-        .color(c.text_faint)
-        .single_line()
 }

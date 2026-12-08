@@ -10,6 +10,8 @@ pub mod terminal;
 use rune::{Cursor, Cx, El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::Kit;
 
+use crate::components;
+use crate::motion;
 use crate::state::{AppState, ConnState, MobileScreen, Tab};
 use crate::theme::{self, icons};
 
@@ -38,6 +40,7 @@ fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         .w_full()
         .h_full()
         .fill(c.frame)
+        .hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)
         .child(mode_rail(s))
         .child(sidebar::view(s))
         .child(
@@ -128,6 +131,10 @@ fn rail_btn(s: &AppState, tab: Tab, glyph: &'static rune::Icon, label: &str) -> 
     if active {
         wrap = wrap.child(
             el()
+                .key("rail-active-bar")
+                .matched("rail-active-bar")
+                .matched_in_place()
+                .matched_motion(motion::INDICATOR)
                 .pin(Some(0.0), Some(10.0), None, None)
                 .w(3.0)
                 .h(20.0)
@@ -149,6 +156,7 @@ fn rail_btn(s: &AppState, tab: Tab, glyph: &'static rune::Icon, label: &str) -> 
             .fill(if active { c.rail_active } else { c.frame })
             .hover_fill(if active { c.rail_active } else { c.row_hover })
             .press_fill(c.row_active)
+            .press_scale(0.94)
             .on_press(move |st: &mut AppState| {
                 st.open_tab(tab);
             })
@@ -167,6 +175,8 @@ fn mobile_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         .w_full()
         .h_full()
         .fill(c.frame)
+        .hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)
+        .instant_changes()
         .pt(safe[0])
         .pb(bottom_pad);
 
@@ -308,15 +318,7 @@ fn mobile_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
             .children(proj_sessions.into_iter().map(|sess| {
                 let selected = s.selected_session_id.as_deref() == Some(sess.id.as_str());
                 let id = sess.id.clone();
-                let mut sub = sess.harness.clone();
-                if let Some(model) = &sess.model {
-                    sub.push_str(" · ");
-                    sub.push_str(model);
-                }
-                if let Some(host) = &sess.host {
-                    sub.push_str(" · ");
-                    sub.push_str(host);
-                }
+                let sub = components::session_subtitle(sess);
 
                 row()
                     .key(format!("m-sess-{}", sess.id))
@@ -481,102 +483,59 @@ fn phone_footer_btn<S: 'static>(
 fn mobile_project_sheet(s: &AppState, bottom_pad: f32) -> El {
     let c = theme::c();
     let active_proj = s.selected_project_id.as_deref();
-    let sheet = col()
-        .key("mobile-proj-sheet")
-        .w_full()
-        .corners([16.0, 16.0, 0.0, 0.0])
-        .continuous_corners()
-        .fill(c.popover)
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_strong)
-        .pt(14.0)
-        .px(12.0)
-        .pb(14.0 + bottom_pad)
-        .gap(8.0)
-        .child(
+    let items: Vec<El> = s
+        .projects
+        .iter()
+        .map(|p| {
+            let selected = active_proj == Some(p.id.as_str());
+            let id = p.id.clone();
+            let count = s.sessions.iter().filter(|sess| sess.project_id == p.id).count();
             row()
+                .key(format!("sheet-proj-{}", p.id))
+                .role("button")
+                .label(p.name.clone())
                 .w_full()
-                .px(6.0)
+                .min_h(46.0)
+                .px(12.0)
+                .gap(10.0)
+                .radius(10.0)
                 .center_y()
+                .fill(if selected { c.row_active } else { c.popover })
+                .hover_fill(c.row_hover)
+                .press_fill(c.row_active)
+                .on_press(move |st: &mut AppState| st.select_project(&id))
+                .child(icon(&icons::FOLDER, 16.0).color(c.text_muted))
                 .child(
-                    text("Projects")
-                        .font(TextStyle::new(16.0, 600.0).lh(22.0))
-                        .color(c.primary),
+                    text(p.name.clone())
+                        .font(TextStyle::new(14.5, if selected { 540.0 } else { 440.0 }).lh(20.0))
+                        .color(c.primary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
                 )
-                .child(spacer())
-                .child(
-                    row()
-                        .role("button")
-                        .label("Close projects")
-                        .w(32.0)
-                        .h(32.0)
-                        .radius(8.0)
-                        .center()
-                        .hover_fill(c.row_hover)
-                        .on_press(|st: &mut AppState| st.project_menu_open = false)
-                        .child(icon(&icons::CLOSE, 15.0).color(c.text_muted)),
-                ),
-        )
-        .child(
-            col()
-                .key("mobile-proj-scroll")
-                .w_full()
-                .min_h(0.0)
-                .max_h(440.0)
-                .gap(4.0)
-                .scroll(ScrollSpec::default())
-                .children(s.projects.iter().map(|p| {
-                    let selected = active_proj == Some(p.id.as_str());
-                    let id = p.id.clone();
-                    let count = s.sessions.iter().filter(|sess| sess.project_id == p.id).count();
-                    row()
-                        .key(format!("sheet-proj-{}", p.id))
-                        .role("button")
-                        .label(p.name.clone())
-                        .w_full()
-                        .min_h(46.0)
-                        .px(12.0)
-                        .gap(10.0)
-                        .radius(10.0)
-                        .center_y()
-                        .fill(if selected { c.row_active } else { c.popover })
-                        .hover_fill(c.row_hover)
-                        .on_press(move |st: &mut AppState| st.select_project(&id))
-                        .child(icon(&icons::FOLDER, 16.0).color(c.text_muted))
-                        .child(
-                            text(p.name.clone())
-                                .font(TextStyle::new(14.5, if selected { 540.0 } else { 440.0 }).lh(20.0))
-                                .color(c.primary)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate(),
-                        )
-                        .children(p.host.as_ref().map(|h| {
-                            text(h.clone())
-                                .font(TextStyle::new(12.0, 400.0).lh(16.0))
-                                .color(c.text_faint)
-                                .single_line()
-                        }))
-                        .children((count > 0).then(|| {
-                            text(format!("{count}"))
-                                .font(TextStyle::new(12.5, 440.0).lh(16.0))
-                                .color(c.text_muted)
-                                .single_line()
-                        }))
-                        .children(selected.then(|| icon(&icons::CHECK, 15.0).color(c.primary)))
-                })),
-        );
+                .children(p.host.as_ref().map(|h| {
+                    text(h.clone())
+                        .font(TextStyle::new(12.0, 400.0).lh(16.0))
+                        .color(c.text_faint)
+                        .single_line()
+                }))
+                .children((count > 0).then(|| {
+                    text(format!("{count}"))
+                        .font(TextStyle::new(12.5, 440.0).lh(16.0))
+                        .color(c.text_muted)
+                        .single_line()
+                }))
+                .children(selected.then(|| icon(&icons::CHECK, 15.0).color(c.primary)))
+        })
+        .collect();
 
-    col()
-        .key("mobile-proj-overlay")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(rune::Color::BLACK.alpha(0.55))
-        .child(
-            el()
-                .grow(1.0)
-                .w_full()
-                .on_press(|st: &mut AppState| st.project_menu_open = false),
-        )
-        .child(sheet)
+    components::bottom_sheet(
+        "mobile-proj",
+        "Projects",
+        bottom_pad,
+        |st: &mut AppState| st.project_menu_open = false,
+        items,
+    )
 }
 
 fn workspace_card(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
@@ -596,25 +555,13 @@ fn workspace_card(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) ->
         .radius(12.0)
         .continuous_corners()
         .clip_soft(0.0)
+        .instant_changes()
         .fill(c.surface)
         .border(1.0, c.border_shell)
         .child(content)
 }
 
-/// Shared 40x40 back button (`←` to Phone Home list) matching `PhoneBackButton.vue`.
+/// Shared back button (`<-` to Phone Home list) matching `PhoneBackButton.vue`.
 pub fn mobile_back_btn() -> El {
-    let c = theme::c();
-    row()
-        .key("mobile-back-btn")
-        .role("button")
-        .label("Back to agents")
-        .w(38.0)
-        .h(38.0)
-        .radius(9.0)
-        .continuous_corners()
-        .center()
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .on_press(|st: &mut AppState| st.open_mobile_home())
-        .child(icon(&icons::ARROW_LEFT, 18.0).color(c.text_soft))
+    components::mobile_back_button()
 }

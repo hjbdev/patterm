@@ -3,8 +3,10 @@
 use std::sync::OnceLock;
 
 use rune::color::hex;
-use rune::{Color, El, Icon, TextStyle, col, el, icon, row, text};
+use rune::{Color, TextStyle};
 use rune_kit::{Kit, MarkdownStyle, Radius, Type};
+
+pub use crate::components::{context_chip, status_dot};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Colors {
@@ -197,58 +199,6 @@ pub fn patterm_markdown_style(k: &Kit) -> MarkdownStyle {
         .code_block_padding(14.0, 12.0)
         .quote(Color::WHITE.alpha(0.18), 2.5, 12.0, p.text_muted)
         .rule(p.border_shell)
-}
-
-/// Activity indicator matching Patterm's status column (`StatusIcon` / ring).
-pub fn status_dot(activity: &str) -> El {
-    let p = c();
-    let dot = match activity {
-        "working" | "thinking" => el().w(8.0).h(8.0).radius(4.0).fill(p.success),
-        "permission" | "question" => el().w(8.0).h(8.0).radius(4.0).fill(p.warning),
-        "error" => el().w(8.0).h(8.0).radius(4.0).fill(p.danger),
-        _ => el()
-            .w(8.0)
-            .h(8.0)
-            .radius(4.0)
-            .border(1.5, p.text_muted.alpha(0.55)),
-    };
-    col().w(14.0).h(14.0).center().child(dot)
-}
-
-/// Translucent context header chip matching `CHIP` in `resources/js/Components/session-context/rowAction.ts`.
-pub fn context_chip<S: 'static>(
-    glyph: &'static Icon,
-    label: impl Into<String>,
-    active: bool,
-    on_press: impl Fn(&mut S) + 'static,
-) -> El {
-    let p = c();
-    let label = label.into();
-    let rest_fill = if active { p.chip_active } else { p.chip_bg };
-    let mut chip = row()
-        .role("button")
-        .label(label.clone())
-        .h(30.0)
-        .px(10.0)
-        .gap(6.0)
-        .radius(7.0)
-        .continuous_corners()
-        .center_y()
-        .fill(rest_fill)
-        .hover_fill(if active { p.chip_active } else { p.chip_hover })
-        .press_fill(p.chip_active)
-        .on_press(on_press)
-        .child(icon(glyph, 13.5).color(if active { p.primary } else { p.text_muted }))
-        .child(
-            text(label)
-                .font(TextStyle::new(13.0, 440.0).lh(16.0))
-                .color(if active { p.primary } else { p.text_soft })
-                .single_line(),
-        );
-    if active {
-        chip = chip.border(1.0, p.border_strong);
-    }
-    chip
 }
 
 /// Patterm agent harness SVGs plus shared Rune kit icons.

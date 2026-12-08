@@ -20,6 +20,7 @@ rune-theme-opencode = { workspace = true }
 patterm-protocol = { workspace = true }
 bytemuck = { workspace = true }
 fontdue = { workspace = true }
+getrandom = { version = "0.2", features = ["js"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

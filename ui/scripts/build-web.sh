@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export PATH="$HOME/.cargo/bin:$PATH"
+export PATH="$HOME/.local/share/mbx/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
 UI_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR="$UI_DIR/target/web"
-WASM_IN="$UI_DIR/target/wasm32-unknown-unknown/release/patterm_ui.wasm"
 
 if ! command -v wasm-bindgen >/dev/null 2>&1; then
   echo "error: wasm-bindgen CLI not found on PATH (checked \$HOME/.cargo/bin)" >&2
@@ -20,12 +19,48 @@ if [[ -n "$LOCK_VER" && "$LOCK_VER" != "$CLI_VER" ]]; then
   exit 1
 fi
 
-echo "==> Building patterm-ui for wasm32-unknown-unknown (--release)..."
-cargo build --manifest-path "$UI_DIR/Cargo.toml" --target wasm32-unknown-unknown --release --lib
+if command -v mbx >/dev/null 2>&1; then
+  CARGO_CMD=(mbx)
+else
+  CARGO_CMD=(cargo)
+fi
+
+echo "==> Building patterm-ui for wasm32-unknown-unknown (--release via ${CARGO_CMD[0]})..."
+BUILD_JSON="$(mktemp)"
+trap 'rm -f "$BUILD_JSON"' EXIT
+"${CARGO_CMD[@]}" build \
+  --manifest-path "$UI_DIR/Cargo.toml" \
+  --target wasm32-unknown-unknown \
+  --release \
+  --lib \
+  --message-format=json-render-diagnostics >"$BUILD_JSON"
+
+WASM_IN="$(node - "$BUILD_JSON" "$UI_DIR/target/wasm32-unknown-unknown/release/patterm_ui.wasm" <<'NODE'
+const fs = require("node:fs");
+const [jsonPath, fallback] = process.argv.slice(2);
+let found = "";
+for (const line of fs.readFileSync(jsonPath, "utf8").split("\n")) {
+  if (!line.trim()) continue;
+  try {
+    const msg = JSON.parse(line);
+    if (msg.reason === "compiler-artifact" && Array.isArray(msg.filenames)) {
+      const wasm = msg.filenames.find((f) => f.endsWith("patterm_ui.wasm"));
+      if (wasm) found = wasm;
+    }
+  } catch {}
+}
+process.stdout.write(found || fallback);
+NODE
+)"
+
+if [[ ! -f "$WASM_IN" ]]; then
+  echo "error: compiled wasm artifact not found at $WASM_IN" >&2
+  exit 1
+fi
 
 mkdir -p "$OUT_DIR"
 
-echo "==> Running wasm-bindgen ($CLI_VER)..."
+echo "==> Running wasm-bindgen ($CLI_VER) on $WASM_IN..."
 wasm-bindgen \
   --target web \
   --out-dir "$OUT_DIR" \

@@ -1,10 +1,11 @@
 //! Worktree diff viewer using `rune_kit::diff::DiffView` (Unified & Split modes).
 
 use patterm_protocol::diffs::DiffScope;
-use rune::{El, TextStyle, col, icon, row, spacer, text};
+use rune::{El, col, icon, row, spacer, text};
 use rune_kit::diff::{DiffMode, DiffView};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit};
 
+use crate::components;
 use crate::state::{AppState, ConnState};
 use crate::theme::{self, icons};
 
@@ -40,22 +41,34 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
     let mut controls = row()
         .gap(4.0)
         .center_y()
-        .child(seg_btn("Branch", s.diff_scope == DiffScope::Branch, |st| {
-            st.toggle_diff_scope(DiffScope::Branch);
-        }))
-        .child(seg_btn(
+        .child(components::seg_button(
+            "Branch",
+            s.diff_scope == DiffScope::Branch,
+            |st: &mut AppState| {
+                st.toggle_diff_scope(DiffScope::Branch);
+            },
+        ))
+        .child(components::seg_button(
             if mobile { "Local" } else { "Uncommitted" },
             s.diff_scope == DiffScope::Uncommitted,
-            |st| {
+            |st: &mut AppState| {
                 st.toggle_diff_scope(DiffScope::Uncommitted);
             },
         ))
-        .child(seg_btn("Split", s.diff_mode == DiffMode::Split, |st| {
-            st.toggle_diff_mode(DiffMode::Split);
-        }))
-        .child(seg_btn("Unified", s.diff_mode == DiffMode::Unified, |st| {
-            st.toggle_diff_mode(DiffMode::Unified);
-        }));
+        .child(components::seg_button(
+            "Split",
+            s.diff_mode == DiffMode::Split,
+            |st: &mut AppState| {
+                st.toggle_diff_mode(DiffMode::Split);
+            },
+        ))
+        .child(components::seg_button(
+            "Unified",
+            s.diff_mode == DiffMode::Unified,
+            |st: &mut AppState| {
+                st.toggle_diff_mode(DiffMode::Unified);
+            },
+        ));
     if mobile {
         controls = controls.w_full().child(spacer());
     }
@@ -95,21 +108,13 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
     };
 
     let body_content = if s.diff_file_diffs.is_empty() && s.conn == ConnState::Live {
-        col()
-            .key("diff-empty")
-            .grow(1.0)
-            .w_full()
-            .center()
-            .padding(24.0)
-            .child(
-                text(if s.diff_loading {
-                    "Loading diff..."
-                } else {
-                    "No diff changes in this scope"
-                })
-                .font(TextStyle::new(13.5, 440.0).lh(19.0))
-                .color(c.text_muted),
-            )
+        if s.diff_loading {
+            components::empty_state("diff-empty", "Loading diff...", None, false)
+        } else if let Some(err) = &s.diff_error {
+            components::empty_state("diff-empty", err.clone(), None, true)
+        } else {
+            components::empty_state("diff-empty", "No diff changes in this scope", None, false)
+        }
     } else {
         DiffView::new(
             |st: &AppState| &st.diff_state,
@@ -138,27 +143,4 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .fill(c.surface)
         .child(toolbar)
         .child(body)
-}
-
-fn seg_btn(label: &str, active: bool, on_press: fn(&mut AppState)) -> El {
-    let c = theme::c();
-    let label = label.to_owned();
-    row()
-        .role("button")
-        .label(label.clone())
-        .h(28.0)
-        .px(10.0)
-        .radius(7.0)
-        .continuous_corners()
-        .center()
-        .fill(if active { c.chip_active } else { c.chip_bg })
-        .hover_fill(c.chip_hover)
-        .press_fill(c.chip_active)
-        .on_press(on_press)
-        .child(
-            text(label)
-                .font(TextStyle::new(12.5, if active { 540.0 } else { 440.0 }).lh(16.0))
-                .color(if active { c.primary } else { c.text_soft })
-                .single_line(),
-        )
 }

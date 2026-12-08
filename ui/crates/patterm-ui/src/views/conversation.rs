@@ -4,6 +4,7 @@ use patterm_protocol::conversation::{MessageKind, Role};
 use rune::{Cx, El, PillStyle, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{Kit, Markdown, TextArea};
 
+use crate::motion;
 use crate::state::{AppState, ChatRow, Tab};
 use crate::theme::{self, icons};
 
@@ -16,9 +17,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
     let harness = session
         .map(|it| it.harness.clone())
         .unwrap_or_else(|| "agent".into());
-    let model = session
-        .and_then(|it| it.model.clone())
-        .unwrap_or_else(|| "default".into());
+    let model = session.and_then(|it| it.model.clone());
     let activity = session
         .map(|it| it.activity.clone())
         .unwrap_or_else(|| "idle".into());
@@ -233,12 +232,14 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
         );
 
     if !mobile {
-        toolbar_row = toolbar_row.child(
-            text(model)
-                .font(TextStyle::new(12.5, 440.0).lh(16.0))
-                .color(c.text_muted)
-                .single_line(),
-        );
+        if let Some(model) = model {
+            toolbar_row = toolbar_row.child(
+                text(model)
+                    .font(TextStyle::new(12.5, 440.0).lh(16.0))
+                    .color(c.text_muted)
+                    .single_line(),
+            );
+        }
     }
 
     let mention_bg = c.mention_bg;
@@ -421,7 +422,9 @@ fn render_tool_group(s: &AppState, rows: &[ChatRow]) -> El {
         )
         .color(c.text_muted));
 
-    let mut container = col().key(group_key).w_full().min_w(0.0).gap(4.0).child(header);
+    let mut container = motion::apply_accordion(
+        col().key(group_key).w_full().min_w(0.0).gap(4.0).child(header),
+    );
     if open {
         container = container.child(
             col()
@@ -471,7 +474,13 @@ fn render_single_quiet_row(s: &AppState, m: &ChatRow, nested: bool) -> El {
             )
             .color(c.text_muted));
 
-        let mut block = col().key(format!("row-{}", m.id)).w_full().min_w(0.0).child(header);
+        let mut block = motion::apply_accordion(
+            col()
+                .key(format!("row-{}", m.id))
+                .w_full()
+                .min_w(0.0)
+                .child(header),
+        );
         if open {
             block = block.child(
                 text(m.text.clone())
@@ -543,12 +552,14 @@ fn render_single_quiet_row(s: &AppState, m: &ChatRow, nested: bool) -> El {
         );
     }
 
-    let mut container = col()
-        .key(format!("row-{}", m.id))
-        .w_full()
-        .min_w(0.0)
-        .gap(4.0)
-        .child(header);
+    let mut container = motion::apply_accordion(
+        col()
+            .key(format!("row-{}", m.id))
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .child(header),
+    );
 
     if open && has_detail {
         let mut block = col()
