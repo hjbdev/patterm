@@ -1,5 +1,6 @@
 //! Responsive Patterm layout (`>= 640pt` desktop rail + sidebar + floating card; `< 640pt` phone home list -> detail stack).
 
+pub mod bots;
 pub mod conversation;
 pub mod diff;
 pub mod figure;
@@ -79,6 +80,7 @@ fn mode_rail(s: &AppState) -> El {
                 .w_full()
                 .items_center()
                 .child(rail_btn(s, Tab::Conversation, &icons::COMMENT, "Conversation"))
+                .child(rail_btn(s, Tab::Bots, &rune_theme_opencode::icons::MODELS, "Bots"))
                 .child(rail_btn(s, Tab::Terminal, &icons::TERMINAL, "Terminals"))
                 .child(rail_btn(s, Tab::Diff, &icons::BRANCH, "Diff Review"))
                 .child(rail_btn(s, Tab::Figure, &icons::CUBE, "Figures")),
@@ -380,12 +382,15 @@ fn mobile_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
     let home_footer = row()
         .key("mobile-home-footer")
         .w_full()
-        .px(10.0)
+        .px(8.0)
         .py(8.0)
-        .gap(4.0)
+        .gap(2.0)
         .center_y()
         .fill(c.surface)
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell)
+        .child(phone_footer_btn(&rune_theme_opencode::icons::MODELS, "Bots", |st: &mut AppState| {
+            st.open_mobile_tab(Tab::Bots);
+        }))
         .child(phone_footer_btn(&icons::TERMINAL, &term_label, |st: &mut AppState| {
             st.open_mobile_tab(Tab::Terminal);
         }))
@@ -401,9 +406,9 @@ fn mobile_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                 .key("mobile-home-refresh")
                 .role("button")
                 .label("Reconnect / Refresh")
-                .w(36.0)
-                .h(36.0)
-                .radius(18.0)
+                .w(32.0)
+                .h(32.0)
+                .radius(16.0)
                 .center()
                 .fill(c.chip_bg)
                 .hover_fill(c.chip_hover)
@@ -464,9 +469,9 @@ fn phone_footer_btn<S: 'static>(
     row()
         .role("button")
         .label(label.clone())
-        .h(40.0)
-        .px(10.0)
-        .gap(6.0)
+        .h(38.0)
+        .px(7.0)
+        .gap(5.0)
         .radius(9.0)
         .continuous_corners()
         .center_y()
@@ -548,6 +553,7 @@ fn workspace_card(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) ->
     let c = theme::c();
     let content = match s.tab {
         Tab::Conversation => conversation::view(s, k, cx, mobile),
+        Tab::Bots => bots::view(s, k, cx, mobile),
         Tab::Terminal => terminal::view(s, k, mobile),
         Tab::Diff => diff::view(s, k, mobile),
         Tab::Figure => figure::view(s, k, cx, mobile),

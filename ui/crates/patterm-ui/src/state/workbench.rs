@@ -15,7 +15,7 @@ use patterm_protocol::workbench::{
 use patterm_protocol::worktrees::Worktree;
 use serde::de::DeserializeOwned;
 
-use super::types::{ProcessEntry, ProjectEntry, SessionEntry, WorktreeEntry};
+use super::types::{BotSessionEntry, ProcessEntry, ProjectEntry, SessionEntry, WorktreeEntry};
 
 #[derive(Clone, Debug)]
 pub struct HeldWorkbench {
@@ -342,4 +342,54 @@ pub fn project_snapshot(
     }
 
     (projects, sessions, processes, worktrees)
+}
+
+/// Project the hidden `bots` and `assistant` projects into bot sessions.
+///
+/// `project_snapshot` deliberately leaves these container projects out of the
+/// regular project switcher; their sessions are not regular agent tabs either.
+/// They are the live process behind each bot, so the Bots tab reads them here
+/// to know which bot is running, in what, and how it is doing.
+pub fn project_bot_sessions(snapshot: &WorkbenchSnapshot) -> Vec<BotSessionEntry> {
+    let mut out = Vec::new();
+
+    for pw in &snapshot.projects {
+        let project_kind = pw.project.project.kind;
+        if !matches!(project_kind, ProjectKind::Bots | ProjectKind::Assistant) {
+            continue;
+        }
+        let project_id = pw.project.project.id.clone();
+
+        for s in &pw.project_sessions {
+            let process_id = s.process_id.clone().unwrap_or_default();
+            // The assistant's session keeps `bot_id = "assistant"`; fall back
+            // for older rows that predate it.
+            let bot_id = s.bot_id.clone().or_else(|| {
+                (project_kind == ProjectKind::Assistant).then(|| "assistant".to_owned())
+            });
+            out.push(BotSessionEntry {
+                id: s.id.clone(),
+                project_id: project_id.clone(),
+                bot_id,
+                process_id,
+                title: s
+                    .title
+                    .clone()
+                    .or_else(|| s.display_name.clone())
+                    .or_else(|| s.last_title.clone())
+                    .unwrap_or_else(|| "Bot".into()),
+                status: s
+                    .process_status
+                    .clone()
+                    .unwrap_or_else(|| s.resume_status.clone()),
+                activity: s.activity.clone(),
+                harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
+                model: s.model.clone(),
+                host: s.host.clone(),
+                exited: s.exited_at.is_some(),
+            });
+        }
+    }
+
+    out
 }

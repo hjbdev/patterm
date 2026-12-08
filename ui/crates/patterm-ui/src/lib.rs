@@ -50,6 +50,12 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.tab = Tab::Figure;
         s.mobile_screen = MobileScreen::Detail;
     }),
+    ("bots", |s| {
+        s.tab = Tab::Bots;
+        s.mobile_screen = MobileScreen::Detail;
+        s.bots.selected_bot_id = Some("assistant".into());
+        s.bots.picker_open = false;
+    }),
 ];
 
 fn app_spec() -> AppSpec<AppState> {
