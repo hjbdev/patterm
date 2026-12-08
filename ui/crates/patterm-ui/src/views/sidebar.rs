@@ -2,6 +2,7 @@
 
 use patterm_protocol::notifications::NotificationUrgency;
 use rune::{El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune_kit::{ComboboxOption, Kit, Placement};
 
 use crate::components;
 use crate::motion;
@@ -9,7 +10,7 @@ use crate::state::shell::session_waiting;
 use crate::state::{AppState, ConnState, Tab};
 use crate::theme::{self, icons};
 
-pub fn view(s: &AppState) -> El {
+pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = theme::c();
     let active_proj = s.selected_project_id.as_deref();
     let active_sess = s.selected_session_id.as_deref();
@@ -39,57 +40,112 @@ pub fn view(s: &AppState) -> El {
     let proj_host = active_project.and_then(|p| p.host.clone());
     let high = s.shell.highest_urgency() == Some(NotificationUrgency::High);
 
-    let mut switcher_col = col().key("sb-proj-header").w_full().gap(4.0).child(
+    let proj_options: Vec<ComboboxOption> = s
+        .projects
+        .iter()
+        .map(|p| {
+            let mut opt = ComboboxOption::new(p.id.clone(), p.name.clone());
+            if let Some(host) = &p.host {
+                opt = opt.detail(format!("on {host}"));
+            }
+            opt
+        })
+        .collect();
+    let proj_open = s.shell.project_combo.is_open();
+    let proj_trigger = row()
+        .key("sb-proj-toggle")
+        .role("button")
+        .label(format!("Switch project ({proj_name})"))
+        .w_full()
+        .min_w(0.0)
+        .h(38.0)
+        .px(6.0)
+        .gap(8.0)
+        .radius(8.0)
+        .continuous_corners()
+        .center_y()
+        .fill(if proj_open { c.row_active } else { c.frame })
+        .hover_fill(c.row_hover)
+        .press_fill(c.row_active)
+        .child(components::avatar_tile(&proj_name, 24.0))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(proj_name)
+                        .font(TextStyle::new(13.5, 560.0).lh(17.0))
+                        .color(c.primary)
+                        .truncate(),
+                )
+                .children(proj_host.map(|h| {
+                    text(format!("on {h}"))
+                        .font(TextStyle::new(11.0, 400.0).lh(13.0))
+                        .color(c.text_faint)
+                        .single_line()
+                })),
+        )
+        .children((!proj_sessions.is_empty()).then(|| {
+            text(format!("{}", proj_sessions.len()))
+                .font(TextStyle::new(12.0, 500.0).lh(14.0))
+                .color(c.text_muted)
+                .single_line()
+        }))
+        .child(icon(&icons::CHEVRON_DOWN, 14.0).color(c.text_muted));
+
+    let new_project_footer = row()
+        .key("sb-proj-new")
+        .role("button")
+        .label("New project")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(7.0)
+        .center_y()
+        .fill(c.popover)
+        .hover_fill(c.row_hover)
+        .on_press(|st: &mut AppState| {
+            st.shell.project_combo.close();
+            st.open_new_project();
+        })
+        .child(icon(&icons::PLUS, 13.0).color(c.text_muted))
+        .child(
+            text("New project…")
+                .font(TextStyle::new(12.5, 440.0).lh(16.0))
+                .color(c.text_soft)
+                .grow(1.0)
+                .single_line(),
+        );
+
+    let proj_picker = components::searchable_select(
+        "sb-proj-picker",
+        &s.shell.project_combo,
+        &proj_options,
+        |st: &mut AppState| &mut st.shell.project_combo,
+        active_proj,
+        "Project",
+        "Search projects…",
+        242.0,
+        Placement::BottomStart,
+        Some(proj_trigger),
+        Some(new_project_footer),
+        |st: &mut AppState, id, tx| {
+            tx.instant();
+            st.select_project(id);
+        },
+        k,
+        layer,
+    )
+    .grow(1.0)
+    .min_w(0.0);
+
+    let switcher_col = col().key("sb-proj-header").w_full().gap(4.0).child(
         row()
             .w_full()
             .gap(3.0)
             .center_y()
-            .child(
-                row()
-                    .key("sb-proj-toggle")
-                    .role("button")
-                    .label(format!("Switch project ({proj_name})"))
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .h(38.0)
-                    .px(6.0)
-                    .gap(8.0)
-                    .radius(8.0)
-                    .continuous_corners()
-                    .center_y()
-                    .fill(c.frame)
-                    .hover_fill(c.row_hover)
-                    .press_fill(c.row_active)
-                    .on_press(|st: &mut AppState| {
-                        st.project_menu_open = !st.project_menu_open;
-                    })
-                    .child(components::avatar_tile(&proj_name, 24.0))
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .gap(1.0)
-                            .child(
-                                text(proj_name)
-                                    .font(TextStyle::new(13.5, 560.0).lh(17.0))
-                                    .color(c.primary)
-                                    .truncate(),
-                            )
-                            .children(proj_host.map(|h| {
-                                text(format!("on {h}"))
-                                    .font(TextStyle::new(11.0, 400.0).lh(13.0))
-                                    .color(c.text_faint)
-                                    .single_line()
-                            })),
-                    )
-                    .children((!proj_sessions.is_empty()).then(|| {
-                        text(format!("{}", proj_sessions.len()))
-                            .font(TextStyle::new(12.0, 500.0).lh(14.0))
-                            .color(c.text_muted)
-                            .single_line()
-                    }))
-                    .child(icon(&icons::CHEVRON_DOWN, 14.0).color(c.text_muted)),
-            )
+            .child(proj_picker)
             .child(components::icon_button(
                 "sb-new-project",
                 &icons::PLUS,
@@ -98,75 +154,6 @@ pub fn view(s: &AppState) -> El {
                 |st: &mut AppState| st.open_new_project(),
             )),
     );
-
-    if s.project_menu_open {
-        let dropdown = components::popover_card(
-            "sb-proj-dropdown",
-            s.projects
-                .iter()
-                .map(|p| {
-                    let selected = active_proj == Some(p.id.as_str());
-                    let id = p.id.clone();
-                    row()
-                        .key(format!("sb-proj-{}", p.id))
-                        .role("button")
-                        .label(p.name.clone())
-                        .w_full()
-                        .px(8.0)
-                        .py(6.0)
-                        .gap(7.0)
-                        .radius(6.0)
-                        .center_y()
-                        .fill(if selected { c.row_active } else { c.popover })
-                        .hover_fill(c.row_hover)
-                        .on_press_tx(move |st: &mut AppState, tx| {
-                            tx.instant();
-                            st.select_project(&id);
-                        })
-                        .child(components::avatar_tile(&p.name, 20.0))
-                        .child(
-                            text(p.name.clone())
-                                .font(
-                                    TextStyle::new(13.0, if selected { 520.0 } else { 440.0 })
-                                        .lh(18.0),
-                                )
-                                .color(if selected { c.primary } else { c.text_soft })
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate(),
-                        )
-                        .children(p.host.as_ref().map(|h| components::host_badge(h)))
-                        .children(selected.then(|| icon(&icons::CHECK, 13.0).color(c.primary)))
-                })
-                .chain(std::iter::once(
-                    row()
-                        .key("sb-proj-new")
-                        .role("button")
-                        .label("New project")
-                        .w_full()
-                        .px(8.0)
-                        .py(7.0)
-                        .gap(7.0)
-                        .radius(6.0)
-                        .center_y()
-                        .fill(c.popover)
-                        .hover_fill(c.row_hover)
-                        .on_press(|st: &mut AppState| {
-                            st.project_menu_open = false;
-                            st.open_new_project();
-                        })
-                        .child(icon(&icons::PLUS, 13.0).color(c.text_muted))
-                        .child(
-                            text("New project…")
-                                .font(TextStyle::new(12.5, 440.0).lh(16.0))
-                                .color(c.text_soft)
-                                .grow(1.0)
-                                .single_line(),
-                        ),
-                )),
-        );
-        switcher_col = switcher_col.child(dropdown);
-    }
 
     let sessions_list = col()
         .key("sb-sessions")

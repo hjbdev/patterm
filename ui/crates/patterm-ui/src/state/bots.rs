@@ -64,6 +64,21 @@ pub struct BotsState {
 }
 
 impl BotsState {
+    /// Wipe demo fixtures so live hydration starts completely clean.
+    pub fn reset_for_live(&mut self) {
+        self.bots.clear();
+        self.selected_bot_id = None;
+        self.conversations.clear();
+        self.loading = false;
+        self.error = None;
+        self.composer = TextEdit::new("");
+        self.expanded_rows.clear();
+        self.picker_open = false;
+        self.subscribed_process = None;
+        self.loaded = false;
+        self.settings_in_flight = false;
+    }
+
     pub fn selected(&self) -> Option<&BotItem> {
         self.selected_bot_id
             .as_ref()

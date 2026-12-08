@@ -10,7 +10,13 @@ use crate::theme::{self, icons};
 use crate::views::composer;
 use crate::views::conversation_cards;
 
-pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
+pub fn view(
+    s: &AppState,
+    k: &Kit,
+    cx: &mut Cx<AppState>,
+    mobile: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let c = theme::c();
     let session = s.active_session();
     let title = session
@@ -185,11 +191,10 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
         } else {
             (window_h - 320.0).clamp(280.0, 900.0)
         };
-        composer::region(s, k, mobile, cards_max_h, window_w < 1080.0)
+        composer::region(s, k, mobile, cards_max_h, window_w < 1080.0, layer)
     };
-    let popovers = composer::popovers(s, k);
 
-    let mut pane = col()
+    col()
         .key("conv-pane")
         .grow(1.0)
         .min_w(0.0)
@@ -199,11 +204,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
         .fill(c.surface)
         .child(header)
         .child(transcript)
-        .child(composer_region);
-    for popover in popovers {
-        pane = pane.child(popover);
-    }
-    pane
+        .child(composer_region)
 }
 
 fn render_grouped_messages(

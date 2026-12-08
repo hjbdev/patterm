@@ -34,10 +34,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     let (w, _h) = cx.window_size();
     let mobile = w < 640.0;
+    let mut layer: Vec<El> = Vec::new();
     let mut root = if mobile {
-        mobile::view(s, kit, cx)
+        mobile::view(s, kit, cx, &mut layer)
     } else {
-        desktop_layout(s, kit, cx)
+        desktop_layout(s, kit, cx, &mut layer)
     };
 
     let bottom_pad = if mobile {
@@ -54,10 +55,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     if s.shell.confirm.is_some() {
         root = root.child(launch::confirm_overlay(s, mobile));
     }
-    root
+    rune_kit::root(root, layer)
 }
 
-fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
+fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
     let c = theme::c();
     let mut root = row()
         .key("root-desktop")
@@ -66,7 +67,7 @@ fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         .fill(c.frame)
         .hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)
         .child(mode_rail(s))
-        .child(sidebar::view(s))
+        .child(sidebar::view(s, k, layer))
         .child(
             col()
                 .key("desktop-main-wrap")
@@ -76,7 +77,7 @@ fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                 .h_full()
                 .py(8.0)
                 .pr(8.0)
-                .child(workspace_card(s, k, cx, false)),
+                .child(workspace_card(s, k, cx, false, layer)),
         )
         .child(context_sidebar::view(s, k, cx));
     if s.shell.notification_tray_open {
@@ -237,10 +238,16 @@ fn rail_btn(s: &AppState, tab: Tab, glyph: &'static rune::Icon, label: &str) -> 
     )
 }
 
-pub(crate) fn workspace_card(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
+pub(crate) fn workspace_card(
+    s: &AppState,
+    k: &Kit,
+    cx: &mut Cx<AppState>,
+    mobile: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let c = theme::c();
     let content = match s.tab {
-        Tab::Conversation => conversation::view(s, k, cx, mobile),
+        Tab::Conversation => conversation::view(s, k, cx, mobile, layer),
         Tab::Bots => bots::view(s, k, cx, mobile),
         Tab::Terminal => terminal::view(s, k, mobile),
         Tab::Diff => diff::view(s, k, mobile),
@@ -265,4 +272,459 @@ pub(crate) fn workspace_card(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobil
 /// Shared back button (`<-` to Phone Home list) matching `PhoneBackButton.vue`.
 pub fn mobile_back_btn() -> El {
     components::mobile_back_button()
+}
+
+#[cfg(test)]
+mod verification {
+    use patterm_protocol::conversation::{ControlOption, ControlSelector};
+    use patterm_protocol::projects::ProjectKind;
+    use patterm_protocol::workbench::{WorkbenchRead, WorkbenchSnapshot};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit};
+    use rune_kit::ComboboxEvent;
+
+    use crate::net::NetEvent;
+    use crate::state::conversation::ConversationUiState;
+    use crate::state::{AppState, MobileScreen, MobileSection, ProjectEntry, Tab};
+
+    fn settle(rt: &mut Runtime<AppState>) {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn find_live(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    }
+
+    fn assert_in_viewport(el: &rune::ElementInfo, vw: f32, vh: f32, max_h: f32, label: &str) {
+        let [x, y, w, h] = el.target;
+        assert!(w > 20.0 && h > 20.0, "{label}: degenerate rect {:?}", el.target);
+        assert!(
+            x >= -0.5 && y >= -0.5 && x + w <= vw + 0.5 && y + h <= vh + 0.5,
+            "{label}: rect {:?} escapes viewport ({vw}x{vh})",
+            el.target
+        );
+        assert!(
+            h <= max_h,
+            "{label}: height {h} exceeds bounded max {max_h} (rect {:?})",
+            el.target
+        );
+    }
+
+    fn send_key(rt: &mut Runtime<AppState>, key: Key) {
+        rt.key(KeyEvent {
+            key,
+            mods: Mods::default(),
+        });
+        settle(rt);
+    }
+
+    fn seed_50_models(state: &mut AppState) {
+        state.tab = Tab::Conversation;
+        state.mobile_screen = MobileScreen::Detail;
+        state.conversation = ConversationUiState::demo_shell();
+        state.composer = TextEdit::new("");
+        let mut options = Vec::with_capacity(50);
+        for i in 0..50 {
+            let (value, label, provider) = match i {
+                0 => ("muse-ember-1.1", "Muse Ember 1.1 Free".into(), "OpenCode"),
+                12 => ("claude-haiku-5.5", "Claude Haiku 5.5".into(), "OpenCode Go"),
+                24 => ("gpt-6.2-astra", "GPT-6.2 Astra".into(), "OpenAI"),
+                49 => ("grok-4.7", "Grok 4.7".into(), "OpenCode Go"),
+                _ => (
+                    "model",
+                    format!("Synthetic Model {i:02}"),
+                    if i % 2 == 0 { "OpenCode Go" } else { "OpenAI" },
+                ),
+            };
+            let val = if value == "model" {
+                format!("model-{i:02}")
+            } else {
+                value.to_owned()
+            };
+            options.push(ControlOption {
+                value: val,
+                label,
+                description: Some(provider.into()),
+            });
+        }
+        if let Some(snapshot) = state.conversation.snapshot.as_mut() {
+            if let Some(sel) = snapshot
+                .controls
+                .selectors
+                .iter_mut()
+                .find(|s| s.id == "model")
+            {
+                sel.value = "gpt-6.2-astra".into();
+                sel.options = options;
+            }
+        }
+    }
+
+    #[test]
+    fn model_combobox_with_50_options_stays_bounded_and_keyboard_navigable() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut state = AppState::demo();
+            seed_50_models(&mut state);
+            state
+                .conversation
+                .combo_mut("model")
+                .step(ComboboxEvent::Toggle {
+                    current: Some("gpt-6.2-astra"),
+                });
+
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+
+            let content = find_live(&rt, "conv-sel-model-content")
+                .expect("model combobox popover should be mounted");
+            assert_in_viewport(&content, vw, vh, 360.0, &format!("model combobox ({vw}x{vh})"));
+
+            // Filter by typing "haiku" and confirm with Enter.
+            send_key(&mut rt, Key::Text("haiku".into()));
+            send_key(&mut rt, Key::Enter);
+            assert!(
+                !rt.state.conversation.combo("model").is_open(),
+                "Enter must close model combobox"
+            );
+            let chosen = rt
+                .state
+                .conversation
+                .selectors()
+                .iter()
+                .find(|s| s.id == "model")
+                .map(|s| s.value.as_str());
+            assert_eq!(chosen, Some("claude-haiku-5.5"));
+
+            // Re-open, step with Down arrow + Enter, and verify keyboard selection changes value.
+            rt.update(|s, _| {
+                s.conversation
+                    .combo_mut("model")
+                    .step(ComboboxEvent::Toggle {
+                        current: Some("claude-haiku-5.5"),
+                    });
+            });
+            settle(&mut rt);
+            send_key(&mut rt, Key::Down);
+            send_key(&mut rt, Key::Enter);
+            assert!(!rt.state.conversation.combo("model").is_open());
+            let next_chosen = rt
+                .state
+                .conversation
+                .selectors()
+                .iter()
+                .find(|s| s.id == "model")
+                .map(|s| s.value.as_str());
+            assert_ne!(next_chosen, Some("claude-haiku-5.5"));
+
+            // Re-open and Escape must close without mutating selection.
+            let before_esc = next_chosen.map(str::to_owned);
+            rt.update(|s, _| {
+                s.conversation
+                    .combo_mut("model")
+                    .step(ComboboxEvent::Toggle {
+                        current: before_esc.as_deref(),
+                    });
+            });
+            settle(&mut rt);
+            assert!(rt.state.conversation.combo("model").is_open());
+            send_key(&mut rt, Key::Escape);
+            assert!(
+                !rt.state.conversation.combo("model").is_open(),
+                "Escape must dismiss model combobox"
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_inline_select_supports_keyboard_navigation_and_escape() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.conversation = ConversationUiState::demo_shell();
+        state.conversation.select_mut("reasoning").open();
+
+        let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        // Select mounts its anchored listbox menu strictly inside the viewport.
+        let menu = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                !e.exiting
+                    && e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("conv-sel-reasoning-") && k != "conv-sel-reasoning-trigger" && k != "conv-sel-reasoning-scrim")
+            })
+            .expect("reasoning select overlay should be mounted");
+        assert_in_viewport(&menu, 1280.0, 800.0, 320.0, "reasoning select");
+
+        // Focus enters the first option ("low"); Down twice -> "high", Enter chooses & closes.
+        send_key(&mut rt, Key::Down);
+        send_key(&mut rt, Key::Down);
+        send_key(&mut rt, Key::Enter);
+        assert!(!rt.state.conversation.select("reasoning").is_open());
+        let val = rt
+            .state
+            .conversation
+            .selectors()
+            .iter()
+            .find(|s| s.id == "reasoning")
+            .map(|s| s.value.as_str());
+        assert_eq!(val, Some("high"));
+
+        // Re-open, Home -> "low", Enter chooses & closes.
+        rt.update(|s, _| s.conversation.select_mut("reasoning").open());
+        settle(&mut rt);
+        send_key(&mut rt, Key::Home);
+        send_key(&mut rt, Key::Enter);
+        assert!(!rt.state.conversation.select("reasoning").is_open());
+        let after_home = rt
+            .state
+            .conversation
+            .selectors()
+            .iter()
+            .find(|s| s.id == "reasoning")
+            .map(|s| s.value.as_str());
+        assert_eq!(after_home, Some("low"));
+
+        // Re-open and press Escape -> closes without changing selection.
+        rt.update(|s, _| s.conversation.select_mut("reasoning").open());
+        settle(&mut rt);
+        assert!(rt.state.conversation.select("reasoning").is_open());
+        send_key(&mut rt, Key::Escape);
+        assert!(!rt.state.conversation.select("reasoning").is_open());
+        let after_esc = rt
+            .state
+            .conversation
+            .selectors()
+            .iter()
+            .find(|s| s.id == "reasoning")
+            .map(|s| s.value.as_str());
+        assert_eq!(after_esc, Some("low"));
+    }
+
+    #[test]
+    fn mentions_have_no_dedicated_button_and_drive_via_at_sign_keyboard() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.composer = TextEdit::new("");
+
+        let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        assert!(
+            find_live(&rt, "conv-mention-btn").is_none(),
+            "dedicated @ mention toolbar button must not exist"
+        );
+        assert!(
+            find_live(&rt, "conv-mentions-content").is_none(),
+            "mention popup must stay closed when no @ token is active"
+        );
+
+        // Typing `@car` opens the anchored mention popup inside the viewport.
+        rt.update(|s, _| {
+            s.composer = TextEdit::new("@car");
+            s.composer.anchor = 4;
+            s.composer.focus = 4;
+            s.on_composer_changed();
+        });
+        settle(&mut rt);
+
+        let popup = find_live(&rt, "conv-mentions-content")
+            .expect("typing @car must open mention popup");
+        assert_in_viewport(&popup, 1280.0, 800.0, 300.0, "mention popup");
+
+        // Keyboard Enter completes the active mention into a pill and closes the popup.
+        rt.update(|s, _| {
+            let consumed = s.handle_composer_mention_key(&KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            });
+            assert!(consumed, "Enter while mention popup is open must be consumed");
+        });
+        settle(&mut rt);
+        assert!(
+            find_live(&rt, "conv-mentions-content").is_none(),
+            "completing a mention must close the popup"
+        );
+        assert!(
+            !rt.state.composer.marks().is_empty(),
+            "completing a mention must insert a mention pill"
+        );
+
+        // Typing `@` opens with multiple items; Down steps active index; Escape dismisses.
+        rt.update(|s, _| {
+            s.composer = TextEdit::new("@");
+            s.composer.anchor = 1;
+            s.composer.focus = 1;
+            s.on_composer_changed();
+        });
+        settle(&mut rt);
+        assert!(find_live(&rt, "conv-mentions-content").is_some());
+        assert_eq!(rt.state.conversation.mention_active, 0);
+
+        rt.update(|s, _| {
+            assert!(s.handle_composer_mention_key(&KeyEvent {
+                key: Key::Down,
+                mods: Mods::default(),
+            }));
+        });
+        assert_eq!(rt.state.conversation.mention_active, 1);
+
+        rt.update(|s, _| {
+            assert!(s.handle_composer_mention_key(&KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            }));
+        });
+        settle(&mut rt);
+        assert!(
+            find_live(&rt, "conv-mentions-content").is_none(),
+            "Escape must dismiss mention popup for current query"
+        );
+    }
+
+    #[test]
+    fn sidebar_project_combobox_with_35_projects_stays_bounded_and_searchable() {
+        let mut state = AppState::demo();
+        state.projects = (0..35)
+            .map(|i| ProjectEntry {
+                id: format!("proj_{i:02}"),
+                name: format!("project-{i:02}"),
+                path: format!("/srv/repos/project-{i:02}"),
+                kind: ProjectKind::Workspace,
+                host: (i % 5 == 0).then(|| "workstation".into()),
+            })
+            .collect();
+        state.selected_project_id = Some("proj_00".into());
+        state.shell.project_combo.step(ComboboxEvent::Toggle {
+            current: Some("proj_00"),
+        });
+
+        let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        let content = find_live(&rt, "sb-proj-picker-content")
+            .expect("sidebar project combobox should be mounted");
+        assert_in_viewport(&content, 1280.0, 800.0, 380.0, "sidebar project combobox");
+
+        // Search and choose via keyboard.
+        send_key(&mut rt, Key::Text("project-27".into()));
+        send_key(&mut rt, Key::Enter);
+        assert!(!rt.state.shell.project_combo.is_open());
+        assert_eq!(rt.state.selected_project_id.as_deref(), Some("proj_27"));
+    }
+
+    #[test]
+    fn live_hydration_clears_all_demo_state_with_zero_leaks() {
+        let state = AppState::demo();
+        assert!(!state.composer.text.is_empty(), "demo fixture starts with sample composer");
+        assert!(!state.messages.is_empty(), "demo fixture starts with sample messages");
+        assert!(!state.shell.notifications.is_empty());
+        assert!(!state.bots.bots.is_empty());
+        assert!(!state.context.todos.is_empty());
+
+        let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        // Simulate connecting to a live server and receiving an empty workbench snapshot.
+        rt.update(|s, tx| {
+            s.on_net_event(NetEvent::Connected, tx);
+            let empty_snapshot = WorkbenchRead::Snapshot {
+                epoch: "e1".into(),
+                version: 1,
+                snapshot: WorkbenchSnapshot {
+                    projects: Vec::new(),
+                    harnesses: Vec::new(),
+                    sidebar_state: Default::default(),
+                    terminal_available: false,
+                },
+            };
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: "workbench".into(),
+                    ok: true,
+                    result: Some(serde_json::to_value(empty_snapshot).unwrap()),
+                    error: None,
+                },
+                tx,
+            );
+        });
+        settle(&mut rt);
+
+        let s = &rt.state;
+        assert!(s.composer.text.is_empty(), "demo composer text leaked: {:?}", s.composer.text);
+        assert!(s.composer.marks().is_empty(), "demo composer pills leaked");
+        assert!(s.messages.is_empty(), "demo transcript rows leaked");
+        assert!(s.conversation.snapshot.is_none(), "demo conversation snapshot leaked");
+        assert!(s.shell.notifications.is_empty(), "demo notifications leaked");
+        assert!(s.shell.bots.is_empty(), "demo shell bots leaked");
+        assert!(s.bots.bots.is_empty(), "demo bots leaked");
+        assert!(s.bots.conversations.is_empty(), "demo bot conversations leaked");
+        assert!(s.bots.composer.text.is_empty(), "demo bot composer leaked");
+        assert!(s.context.todos.is_empty(), "demo todos leaked");
+        assert!(s.context.scratchpads.is_empty(), "demo scratchpads leaked");
+        assert!(s.context.history.is_empty(), "demo history leaked");
+    }
+
+    #[test]
+    fn mobile_f5_sections_stay_within_phone_viewport() {
+        let sections = [
+            (MobileSection::Threads, MobileScreen::Home, Tab::Conversation),
+            (MobileSection::Threads, MobileScreen::Detail, Tab::Conversation),
+            (MobileSection::Bots, MobileScreen::Detail, Tab::Bots),
+            (MobileSection::Terminals, MobileScreen::Home, Tab::Terminal),
+            (MobileSection::Diff, MobileScreen::Detail, Tab::Diff),
+            (MobileSection::Context, MobileScreen::Home, Tab::Conversation),
+        ];
+        for (section, screen, tab) in sections {
+            let mut state = AppState::demo();
+            state.shell.mobile_section = section;
+            state.mobile_screen = screen;
+            state.tab = tab;
+            let mut rt = Runtime::new(state, super::view, (390.0, 844.0), Env::new(true, 1.0));
+            settle(&mut rt);
+
+            let nav = find_live(&rt, "mobile-nav")
+                .unwrap_or_else(|| panic!("mobile-nav missing in {section:?}/{screen:?}"));
+            assert_in_viewport(&nav, 390.0, 844.0, 140.0, &format!("mobile-nav {section:?}"));
+        }
+    }
+
+    #[test]
+    fn selector_with_over_six_options_uses_searchable_combobox() {
+        let mut state = AppState::demo();
+        state.conversation = ConversationUiState::demo_shell();
+        let selector = ControlSelector {
+            id: "agent".into(),
+            label: "Agent".into(),
+            value: "agent-0".into(),
+            options: (0..10)
+                .map(|i| ControlOption {
+                    value: format!("agent-{i}"),
+                    label: format!("Agent {i}"),
+                    description: None,
+                })
+                .collect(),
+        };
+        if let Some(snap) = state.conversation.snapshot.as_mut() {
+            snap.controls.selectors.push(selector);
+        }
+        state
+            .conversation
+            .combo_mut("agent")
+            .step(ComboboxEvent::Toggle {
+                current: Some("agent-0"),
+            });
+
+        let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        let content = find_live(&rt, "conv-sel-agent-content")
+            .expect("> 6 options must automatically upgrade to searchable Combobox");
+        assert_in_viewport(&content, 1280.0, 800.0, 360.0, "agent combobox");
+    }
 }

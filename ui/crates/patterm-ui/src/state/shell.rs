@@ -12,6 +12,7 @@ use patterm_protocol::notifications::{
 };
 use patterm_protocol::projects::Project;
 use rune::TextEdit;
+use rune_kit::ComboboxState;
 use serde_json::{Value, json};
 
 use super::types::{BotEntry, ProjectEntry, SessionEntry};
@@ -104,6 +105,8 @@ pub enum ConfirmAction {
 pub struct ShellUiState {
     pub notification_tray_open: bool,
     pub notifications: Vec<NotificationItem>,
+    /// Desktop sidebar project switcher combobox state.
+    pub project_combo: ComboboxState,
 
     pub mobile_section: MobileSection,
     pub bots: Vec<BotEntry>,
@@ -167,6 +170,7 @@ impl ShellUiState {
                     host: None,
                 },
             ],
+            project_combo: ComboboxState::default(),
             mobile_section: MobileSection::Threads,
             bots: vec![
                 BotEntry {
@@ -209,6 +213,26 @@ impl ShellUiState {
             project_pending: false,
             confirm: None,
         }
+    }
+
+    /// Clear all demo fixtures and transient overlay state when hydrating from a live server.
+    pub fn reset_for_live(&mut self) {
+        self.notification_tray_open = false;
+        self.notifications.clear();
+        self.project_combo.close();
+        self.bots.clear();
+        self.last_bot_id = None;
+        self.bot_picker_open = false;
+        self.new_agent_open = false;
+        self.launch_prompt = TextEdit::new("");
+        self.launch_error = None;
+        self.launch_pending = false;
+        self.new_project_open = false;
+        self.project_path = TextEdit::new("");
+        self.project_name = TextEdit::new("");
+        self.project_error = None;
+        self.project_pending = false;
+        self.confirm = None;
     }
 
     pub fn unread_for(&self, process_id: &str) -> u32 {

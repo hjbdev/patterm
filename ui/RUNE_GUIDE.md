@@ -19,7 +19,7 @@ Keep work in clean, non-overlapping domain modules so parallel workers don't col
 ui/crates/patterm-ui/src/
   theme.rs        — Dark-zinc color tokens (`theme::c()`), `patterm_kit()`, `patterm_markdown_style()`, harness icons
   motion.rs       — Intentional spring & curve presets (`INDICATOR`, `ACCORDION`, `SHEET_ENTER`, `POPOVER_ENTER`, helpers)
-  components/     — Shared primitives (`chips`, `rows`, `overlay`) — reuse & extend here rather than copy-pasting styles
+  components/     — Shared primitives (`chips`, `rows`, `overlay`, `select`, `notifications`, `status`) — reuse & extend here rather than copy-pasting styles
   state/
     mod.rs        — `AppState` root, navigation, live event routing, demo fixtures
     types.rs      — Core enums and projected records
@@ -48,16 +48,20 @@ Follow these rules:
    - **Active indicators:** `.key("...").matched("...").matched_in_place().matched_motion(motion::INDICATOR)` (used on the desktop mode rail indicator).
    - **Accordions / collapsible blocks:** `fold_glide` ONLY runs when the parent column is an animated growth stack (`.animated_changes().growth(GrowthSpec::default())`). Put `motion::apply_accordion(...)` on every collapsible row AND `.animated_changes().growth(GrowthSpec::default())` on nested sub-row columns, and call `tx.keep_on_screen(&hdr_key)` inside `.on_press_tx(...)` so the clicked header stays anchored while folding.
    - **Session / route switches inside animated growth stacks:** Call `tx.instant()` inside `.on_press_tx(...)` on session/project/mobile-back navigation handlers so switching sessions still snaps cleanly without crossfading.
-   - **Popovers / dropdowns:** `components::popover_card(...)` (`motion::apply_popover`).
+   - **Selects, comboboxes, and inline mention/command popups:** **NEVER** hand-roll option dropdowns with `components::popover_card`! Always use `components::searchable_select` (`rune_kit::Combobox`, for >6 options or searchable lists like Models/Projects), `components::inline_select` (`rune_kit::Select`, for small option sets like Reasoning/Agent), or `components::mention_popup` (`rune_kit::PopupList` paired with `TextArea::on_key_preview`, triggered inline by typing `@`/`/` rather than a dedicated button). Mount all overlays into the root `layer: &mut Vec<El>` wrapped via `rune_kit::root(root, layer)` in `views/mod.rs` so they escape `clip_soft`, clamp to the viewport, scroll cleanly, and keep full keyboard support (`Up`/`Down`/`Enter`/`Escape`, search, focus return).
+   - **Non-select popovers (e.g. notification tray):** `components::popover_card(...)` (`motion::apply_popover`) with an explicit bounded `max_h` + `ScrollSpec::default()`.
    - **Mobile bottom sheets:** `components::bottom_sheet(...)` (`motion::apply_sheet` + `motion::apply_backdrop`).
    - **Tactile presses:** `.press_scale(0.95..0.97)` on buttons/chips; hover springs are inherited from root `.hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)`.
 3. **Never refetch `/api/workbench` on every `workbench-patch`:**
    - `state/workbench.rs` applies `WorkbenchPatch` incrementally in memory; only resync on epoch change or version gap.
+4. **Zero demo-state leaks into live sessions:**
+   - Any new demo-seeded field on `AppState` or its sub-structs (`shell`, `bots`, `context`, `conversation`, `composer`) **must** be cleared inside `AppState::clear_demo_state_for_live()` so connecting to a live server never leaks demo text, pills, notifications, or fixtures.
 
 ## 4. Known Rune & WebGL2 Pitfalls
 - **Colors are linear sRGB:** Always use `rune::color::hex("#...")` or `theme::c().*` or `Color::WHITE.alpha(...)`. Never pass raw hex RGB floats directly to `Color::rgb(...)`.
 - **Avoid full-screen `Rgba16Float` offscreen passes on WebGL2:**
   - Do **not** put `.clip_rounded(...)` or `.scroll_edge_fade(...)` on full-screen/workspace cards or scrolling panes containing custom WebGPU slots (`TERM_SLOT`) — they allocate `Rgba16Float` offscreen targets that trigger WebGL2 validation issues and hurt phone performance. Use `.radius(...).continuous_corners().clip_soft(0.0)` instead.
+  - On `rune_kit` overlay primitives (`Combobox`, `Select`, `PopupList`, `Popover`), always pass `.surface_fill(c.popover).backdrop_blur(0.0)` so Rune does not allocate blurred backdrop passes on WebGL2.
 - **Rust 2024 edition:** `gen` is a reserved keyword — don't name variables `gen`.
 - **Text wrapping & overflow:** Put `.min_w(0.0)` on flex children that contain `text(...).truncate()`, `wrap()`, `wrap_anywhere()`, or `Markdown`, otherwise flex items refuse to shrink on mobile widths (`390px`).
 - **Prompt IDs must be UUIDs:** Always use `crate::state::uuid::new_v4()` for `patterm:agent:send` `message_id` (required by `patterm-host` ACP/Claude harnesses).
@@ -68,7 +72,7 @@ Follow these rules:
 Always run Rust builds through `mbx` (or `cargo` when `/home/harry/.local/share/mbx/bin` is on `PATH`) so compiled dependencies are hard-linked and shared across worktrees:
 
 ```sh
-# Unit tests (fast)
+# Unit tests + Rune Runtime layout/keyboard/hydration verification suite (fast, mandatory)
 mbx test --manifest-path ui/Cargo.toml
 
 # Native Linux desktop check/build
@@ -81,10 +85,22 @@ mbx check --manifest-path ui/Cargo.toml --target wasm32-unknown-unknown
 bash ui/scripts/build-web.sh
 ```
 
-### Live Preview & Screenshot Verification
-- Serve `ui/target/web` against live Patterm (`127.0.0.1:8787`) on a throwaway port with `ui/dev-proxy.mjs`:
+### Mandatory Automated UI Verification (`views::verification`)
+- `views/mod.rs` contains an inline `#[cfg(test)] mod verification` suite driving real `rune::Runtime` frames at both desktop (`1280x800`) and phone (`390x844`) viewports.
+- Whenever you add a new overlay, selector, sheet, or demo-seeded state field, add a `Runtime` invariant test covering:
+  1. **Viewport bounds & stress height** (e.g. 35–50 options staying inside `0..vw` × `0..vh` with bounded height).
+  2. **Keyboard navigation & dismissal** (`Up`/`Down`, search filter if applicable, `Enter`, `Escape`).
+  3. **Zero demo-state leak on live hydration** (`clear_demo_state_for_live`).
+- **Safety:** Never fire real model requests or send write/mutation calls (`patterm:agent:send`, `POST`/`PUT`/`PATCH`/`DELETE`) against the live Patterm server during verification.
+
+### Offline Headless Snapshots & Live Preview
+- Render deterministic offline scenes directly with the native binary (zero network, zero live mutations):
+  ```sh
+  mbx run --manifest-path ui/Cargo.toml --bin patterm-ui -- --snap-all <out_dir>
+  ```
+- Inspect rendered PNGs (desktop `1280x800` and mobile `390x844`) for any visual change before reporting.
+- Live read-only preview serves `ui/target/web` against live Patterm (`127.0.0.1:8787`) on a throwaway port with `ui/dev-proxy.mjs`:
   ```sh
   node ui/dev-proxy.mjs --host 127.0.0.1 --port <port>
   ```
-- Capture both desktop (`1280x800`) and mobile (`390x844`) screenshots before and after UI changes and compare against the live Vue app.
 - Never touch live `patterm.service`, `~/.local/share/patterm-server`, or Tailscale routes; never use `pkill -f`/`pgrep -f` (kill throwaway servers by PID only).

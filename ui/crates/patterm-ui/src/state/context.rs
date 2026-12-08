@@ -233,6 +233,40 @@ impl ContextState {
         state
     }
 
+    /// Wipe all demo fixtures and local drafts when hydrating from a live server.
+    pub fn reset_for_live(&mut self) {
+        self.loaded_key = None;
+        self.session_key = None;
+        self.revision = 0;
+        self.loading = false;
+        self.session_loading = false;
+        self.history_loading = false;
+        self.error = None;
+        self.notice = None;
+        self.todos.clear();
+        self.scratchpads.clear();
+        self.worktrees.clear();
+        self.references.clear();
+        self.history.clear();
+        self.session_todos.clear();
+        self.session_scratchpads.clear();
+        self.session_references.clear();
+        self.session_worktrees.clear();
+        self.selected_todo = None;
+        self.selected_scratchpad = None;
+        self.scratch_editing = false;
+        self.scratch_open = false;
+        self.link_form_open = false;
+        self.todo_draft = TextEdit::new("");
+        self.todo_edit_title = TextEdit::new("");
+        self.todo_edit_notes = TextEdit::new("");
+        self.scratchpad_draft = TextEdit::new("");
+        self.scratch_edit_title = TextEdit::new("");
+        self.scratch_edit_body = TextEdit::new("");
+        self.worktree_draft = TextEdit::new("");
+        self.link_draft = TextEdit::new("");
+    }
+
     pub fn load_demo(&mut self, project_id: &str, session_id: &str) {
         self.todos = demo_todos(project_id);
         self.scratchpads = demo_scratchpads(project_id);

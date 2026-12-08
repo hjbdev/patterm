@@ -14,7 +14,7 @@ use crate::theme::{self, icons};
 
 use super::{bots, context_sidebar, workspace_card};
 
-pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
+pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
     let c = theme::c();
     let safe = cx.safe_area();
     let bottom_pad = safe[2].max(cx.keyboard_inset());
@@ -29,7 +29,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
             .min_h(0.0)
             .w_full()
             .padding(6.0)
-            .child(workspace_card(s, k, cx, true))
+            .child(workspace_card(s, k, cx, true, layer))
     } else {
         match s.shell.mobile_section {
             MobileSection::Threads => threads_section(s, k),
@@ -41,7 +41,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                 .min_h(0.0)
                 .w_full()
                 .padding(6.0)
-                .child(workspace_card(s, k, cx, true)),
+                .child(workspace_card(s, k, cx, true, layer)),
             MobileSection::Context => context_section(s),
         }
     };

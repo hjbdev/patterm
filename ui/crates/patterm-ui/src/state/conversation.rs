@@ -14,7 +14,9 @@ use patterm_protocol::conversation::{
     Task, TaskStatus, Tool, Usage, UsageLimit,
 };
 use patterm_protocol::notifications::CloseRequestDecision;
-use rune::TextEdit;
+use rune::{Key, KeyEvent, TextEdit};
+use rune_kit::list_nav::{NavAction, NavPolicy};
+use rune_kit::{ComboboxState, SelectState};
 use serde_json::{Map, Value};
 
 use super::types::{ChatRow, ConnState};
@@ -38,12 +40,62 @@ pub struct ConversationUiState {
     pub optimistic: HashMap<String, Option<String>>,
     pub task_shelf_open: bool,
     pub usage_open: bool,
-    /// The composer selector whose picker popover is open.
-    pub picker: Option<String>,
-    pub mention_open: bool,
+    /// Per-selector state for searchable composer comboboxes (e.g. Model).
+    pub selector_combos: HashMap<String, ComboboxState>,
+    /// Per-selector state for compact composer selects (e.g. Reasoning, Agent).
+    pub selector_selects: HashMap<String, SelectState>,
+    default_combo: ComboboxState,
+    default_select: SelectState,
+    /// Active highlighted row in the inline `@` mention popup.
+    pub mention_active: usize,
+    /// When the user dismisses `@` mentions with Escape, remember the query so the popup
+    /// stays closed until the `@` token changes or the caret leaves it.
+    pub mention_dismissed_query: Option<String>,
+}
+
+/// Kind of entity offered in the inline `@` mention popup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MentionKind {
+    Worktree,
+    Process,
+    Agent(String),
+}
+
+/// One candidate row in the inline `@` mention popup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionCandidate {
+    pub id: String,
+    /// The label inserted into the pill, including its leading `@`.
+    pub label: String,
+    pub detail: Option<String>,
+    pub kind: MentionKind,
 }
 
 impl ConversationUiState {
+    pub fn combo(&self, id: &str) -> &ComboboxState {
+        self.selector_combos.get(id).unwrap_or(&self.default_combo)
+    }
+
+    pub fn combo_mut(&mut self, id: &str) -> &mut ComboboxState {
+        self.selector_combos.entry(id.to_owned()).or_default()
+    }
+
+    pub fn select(&self, id: &str) -> &SelectState {
+        self.selector_selects.get(id).unwrap_or(&self.default_select)
+    }
+
+    pub fn select_mut(&mut self, id: &str) -> &mut SelectState {
+        self.selector_selects.entry(id.to_owned()).or_default()
+    }
+
+    pub fn close_all_pickers(&mut self) {
+        for combo in self.selector_combos.values_mut() {
+            combo.close();
+        }
+        for select in self.selector_selects.values_mut() {
+            select.close();
+        }
+    }
     pub fn snapshot(&self) -> Option<&Snapshot> {
         self.snapshot.as_ref()
     }
@@ -312,7 +364,134 @@ impl AppState {
         }
         self.composer.insert(" ");
         self.composer.anchor = self.composer.focus;
-        self.conversation.mention_open = false;
+        self.conversation.mention_active = 0;
+        self.conversation.mention_dismissed_query = None;
+    }
+
+    /// The active `@` mention query when the popup should be shown (returns `None` when the
+    /// user explicitly dismissed the popup for the current query via Escape or outside press).
+    pub fn active_mention_query(&self) -> Option<String> {
+        let query = self.composer_mention_query()?;
+        if self.conversation.mention_dismissed_query.as_deref() == Some(query.as_str()) {
+            None
+        } else {
+            Some(query)
+        }
+    }
+
+    /// Called whenever the composer text or caret changes. Clears a prior Escape dismissal once
+    /// the `@` token changes and resets the highlight to the top match.
+    pub fn on_composer_changed(&mut self) {
+        let current = self.composer_mention_query();
+        if self.conversation.mention_dismissed_query != current {
+            self.conversation.mention_dismissed_query = None;
+            self.conversation.mention_active = 0;
+        }
+    }
+
+    /// Dismiss the inline `@` mention popup for the current `@query` token.
+    pub fn dismiss_mentions(&mut self) {
+        self.conversation.mention_dismissed_query = self.composer_mention_query();
+        self.conversation.mention_active = 0;
+    }
+
+    /// Filtered mention candidates for the current project and composer `@query`.
+    pub fn mention_candidates(&self) -> Vec<MentionCandidate> {
+        let Some(query) = self.active_mention_query() else {
+            return Vec::new();
+        };
+        let project = self.selected_project_id.as_deref();
+        let matches = |haystack: &str| query.is_empty() || haystack.to_lowercase().contains(&query);
+
+        let mut entries = Vec::new();
+        for worktree in self
+            .worktrees
+            .iter()
+            .filter(|w| project.is_none_or(|id| w.project_id == id))
+            .filter(|w| matches(&w.branch))
+        {
+            entries.push(MentionCandidate {
+                id: format!("wt:{}", worktree.id),
+                label: format!("@{}", worktree.branch),
+                detail: Some(worktree.path.clone()),
+                kind: MentionKind::Worktree,
+            });
+        }
+        for process in self
+            .processes
+            .iter()
+            .filter(|p| project.is_none_or(|id| p.project_id == id))
+            .filter(|p| matches(&p.name) || matches(&p.command))
+        {
+            entries.push(MentionCandidate {
+                id: format!("proc:{}", process.id),
+                label: format!("@{}", process.name),
+                detail: (!process.command.is_empty()).then(|| process.command.clone()),
+                kind: MentionKind::Process,
+            });
+        }
+        for session in self
+            .sessions
+            .iter()
+            .filter(|sess| project.is_none_or(|id| sess.project_id == id))
+            .filter(|sess| matches(&sess.title))
+        {
+            entries.push(MentionCandidate {
+                id: format!("agent:{}", session.id),
+                label: format!("@{}", mention_slug(&session.title)),
+                detail: Some(session.harness.clone()),
+                kind: MentionKind::Agent(session.harness.clone()),
+            });
+        }
+        entries.truncate(12);
+        entries
+    }
+
+    /// Keyboard handler attached to the composer `TextArea::on_key_preview`: drives Up/Down,
+    /// Ctrl+N/P, PageUp/PageDown, Tab/Enter, and Escape when the inline `@` mention popup is open.
+    pub fn handle_composer_mention_key(&mut self, ev: &KeyEvent) -> bool {
+        if self.active_mention_query().is_none() {
+            return false;
+        }
+        let entries = self.mention_candidates();
+        let no_mods = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
+        if ev.key == Key::Tab && no_mods {
+            let Some(entry) = entries
+                .get(self.conversation.mention_active.min(entries.len().saturating_sub(1)))
+            else {
+                return false;
+            };
+            self.complete_mention(&entry.id, &entry.label);
+            return true;
+        }
+        match NavPolicy::search_list(false).decode(ev, 6) {
+            Some(NavAction::Escape) => {
+                self.dismiss_mentions();
+                true
+            }
+            Some(NavAction::Move { step, .. }) => {
+                if let Some(next) = step.target(
+                    Some(self.conversation.mention_active.min(entries.len().saturating_sub(1))),
+                    entries.len(),
+                    true,
+                ) {
+                    self.conversation.mention_active = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(NavAction::Activate) => {
+                let Some(entry) = entries
+                    .get(self.conversation.mention_active.min(entries.len().saturating_sub(1)))
+                else {
+                    return false;
+                };
+                self.complete_mention(&entry.id, &entry.label);
+                true
+            }
+            _ => false,
+        }
     }
 
     pub fn send_chat_message(&mut self) {
@@ -587,7 +766,7 @@ impl AppState {
                 control.value = value.to_owned();
             }
         }
-        self.conversation.picker = None;
+        self.conversation.close_all_pickers();
     }
 
     pub(crate) fn fetch_and_subscribe_agent(&mut self, net: NetClient, proc_id: &str) {
@@ -751,6 +930,19 @@ impl AppState {
 
 fn status_key(status: DeliveryStatus) -> String {
     format!("{status:?}").to_lowercase()
+}
+
+/// A mention label from a session title: lowercase, spaces to hyphens, no punctuation.
+fn mention_slug(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    for ch in title.chars() {
+        if ch.is_alphanumeric() {
+            out.extend(ch.to_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_matches('-').to_owned()
 }
 
 fn chat_row_from_message(m: Message, streaming: bool) -> ChatRow {

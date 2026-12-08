@@ -400,6 +400,7 @@ impl AppState {
         self.selected_project_id = Some(project_id.to_owned());
         self.drawer_open = false;
         self.project_menu_open = false;
+        self.shell.project_combo.close();
 
         if let Some(sess_id) = self
             .sessions
@@ -642,6 +643,9 @@ impl AppState {
                 self.diff_loaded_for = None;
                 self.workbench_fetch_in_flight = false;
                 self.workbench_fetch_dirty = false;
+                if !self.live_hydrated {
+                    self.clear_demo_state_for_live();
+                }
                 self.context_invalidate();
                 self.request_workbench_sync(false);
                 self.request_notifications();
@@ -815,22 +819,47 @@ impl AppState {
         }
     }
 
+    /// Wipe every demo-seeded field once the UI connects to or hydrates from a live server,
+    /// guaranteeing zero demo composer text, transcripts, notifications, bots, or context leak.
+    fn clear_demo_state_for_live(&mut self) {
+        self.live_hydrated = true;
+        self.projects.clear();
+        self.sessions.clear();
+        self.processes.clear();
+        self.worktrees.clear();
+        self.selected_project_id = None;
+        self.selected_session_id = None;
+        self.selected_pty_id = None;
+        self.selected_worktree_id = None;
+        self.messages.clear();
+        self.expanded_rows.clear();
+        self.conversation_status = "idle".into();
+        self.conversation_loading = false;
+        self.conversation_error = None;
+        self.conversation = ConversationUiState::default();
+        self.inline_figure_open = false;
+        self.composer = TextEdit::new("");
+        self.bots.reset_for_live();
+        self.context.reset_for_live();
+        self.shell.reset_for_live();
+        self.terminal_grid.clear_for_process("");
+        self.diff_file_diffs.clear();
+        self.diff_summary_label = "No changes".into();
+        self.diff_error = None;
+        self.diff_state.set_files(Vec::new());
+        self.diff_loaded_for = None;
+    }
+
     fn sync_from_held_workbench(&mut self) {
+        if self.held_workbench.is_none() {
+            return;
+        }
+        if !self.live_hydrated {
+            self.clear_demo_state_for_live();
+        }
         let Some(held) = self.held_workbench.as_ref() else {
             return;
         };
-        if !self.live_hydrated {
-            self.live_hydrated = true;
-            self.messages.clear();
-            self.expanded_rows.clear();
-            self.conversation_loading = false;
-            self.conversation_error = None;
-            self.diff_file_diffs.clear();
-            self.diff_summary_label = "No changes".into();
-            self.diff_error = None;
-            self.diff_state.set_files(Vec::new());
-            self.diff_loaded_for = None;
-        }
 
         let (projects, sessions, processes, worktrees) =
             workbench::project_snapshot(&held.snapshot);

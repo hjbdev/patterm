@@ -12,7 +12,7 @@ pub mod views;
 
 use patterm_kit_imports::*;
 mod patterm_kit_imports {
-    pub use rune::{App, AppSpec, KeyEvent, Tx, Waker};
+    pub use rune::{App, AppSpec, Key, KeyEvent, Tx, Waker};
     pub use rune_kit::diff::DiffMode;
 }
 
@@ -137,6 +137,44 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.conversation_status = "working".into();
         s.demo_failed_send();
     }),
+    ("composer-models", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.composer = rune::TextEdit::new("");
+        s.conversation = ConversationUiState::demo_shell();
+        if let Some(snap) = s.conversation.snapshot.as_mut() {
+            if let Some(sel) = snap.controls.selectors.iter_mut().find(|x| x.id == "model") {
+                sel.value = "claude-haiku-5.5".into();
+                sel.options = (0..50)
+                    .map(|i| {
+                        let (val, label, prov) = match i {
+                            0 => ("muse-ember-1.1".into(), "Muse Ember 1.1 Free".into(), "OpenCode"),
+                            1 => ("subq-savant-1.4".into(), "SubQ Savant 1.4 Free".into(), "OpenCode Go"),
+                            2 => ("gpt-6.2-astra".into(), "GPT-6.2 Astra".into(), "OpenAI"),
+                            3 => ("claude-haiku-5.5".into(), "Claude Haiku 5.5".into(), "OpenCode Go"),
+                            4 => ("grok-4.7".into(), "Grok 4.7".into(), "OpenCode Go"),
+                            _ => (
+                                format!("model-{i:02}"),
+                                format!("Model Variant {i:02}"),
+                                if i % 2 == 0 { "OpenCode Go" } else { "OpenAI" },
+                            ),
+                        };
+                        patterm_protocol::conversation::ControlOption {
+                            value: val,
+                            label,
+                            description: Some(prov.into()),
+                        }
+                    })
+                    .collect();
+            }
+        }
+        s.conversation
+            .combo_mut("model")
+            .step(rune_kit::ComboboxEvent::Toggle {
+                current: Some("claude-haiku-5.5"),
+            });
+    }),
     ("bots", |s| {
         s.tab = Tab::Bots;
         s.mobile_screen = MobileScreen::Detail;
@@ -225,6 +263,41 @@ fn app_spec() -> AppSpec<AppState> {
         }),
         poll: Some(|s: &mut AppState, now: f64, tx: &mut Tx| s.poll(now, tx)),
         on_key: Some(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == Key::Escape
+                && !ev.mods.ctrl
+                && !ev.mods.alt
+                && !ev.mods.cmd
+                && !ev.mods.logo
+            {
+                if s.shell.confirm.is_some() {
+                    s.cancel_confirm();
+                    return true;
+                }
+                if s.shell.new_agent_open {
+                    s.close_new_agent();
+                    return true;
+                }
+                if s.shell.new_project_open {
+                    s.close_new_project();
+                    return true;
+                }
+                if s.shell.notification_tray_open {
+                    s.shell.notification_tray_open = false;
+                    return true;
+                }
+                if s.shell.bot_picker_open {
+                    s.shell.bot_picker_open = false;
+                    return true;
+                }
+                if s.project_menu_open {
+                    s.project_menu_open = false;
+                    return true;
+                }
+                if s.context.mobile_sheet_open {
+                    s.context.mobile_sheet_open = false;
+                    return true;
+                }
+            }
             if s.tab == Tab::Diff {
                 s.diff_state.key(ev, tx)
             } else {

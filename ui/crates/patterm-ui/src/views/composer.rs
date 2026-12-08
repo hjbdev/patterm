@@ -1,22 +1,31 @@
-//! The floating composer: prompt entry, working state, stop/queue, the model & reasoning
-//! pickers, and the dynamic `@` mention popover.
+//! The floating composer: prompt entry, working state, stop/queue, keyboard-navigable
+//! model & reasoning selectors (`Combobox` / `Select`), and the inline `@` mention popup
+//! (`PopupList`) triggered directly by typing `@`.
 //!
-//! Pickers are anchored popovers built from the conversation snapshot's selectors, so the
-//! available models and efforts come from the harness rather than a hardcoded list. Mentions
-//! list the current project's worktrees, running processes and agents.
+//! All pickers are mounted into the root overlay `layer` via `components::select::*` so
+//! every dropdown is viewport-clamped, bounded in height, scrollable, and keyboard-driven.
 
 use patterm_protocol::conversation::ControlSelector;
 use rune::{El, GrowthSpec, PillStyle, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
-use rune_kit::{Kit, TextArea};
+use rune_kit::{ComboboxOption, Kit, Placement, PopupItem, SelectOption, TextArea};
 use rune_theme_opencode::icons as glyphs;
 
 use crate::components;
 use crate::state::AppState;
+use crate::state::conversation::MentionKind;
 use crate::theme::{self, icons};
 use crate::views::conversation_cards::{self, compact_tokens, context_percent, usage_tone};
 
-/// The composer column: interactive cards, the prompt card, and its toolbar.
-pub fn region(s: &AppState, k: &Kit, mobile: bool, cards_max_h: f32, compact_bar: bool) -> El {
+/// The composer column: interactive cards, the prompt card, its toolbar, and any open
+/// selector / `@` mention overlays pushed into `layer`.
+pub fn region(
+    s: &AppState,
+    k: &Kit,
+    mobile: bool,
+    cards_max_h: f32,
+    compact_bar: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let cards = conversation_cards::cards(s, k, mobile);
     let mut column = col()
         .key("conv-composer-region")
@@ -49,10 +58,16 @@ pub fn region(s: &AppState, k: &Kit, mobile: bool, cards_max_h: f32, compact_bar
         );
     }
 
-    column.child(composer_card(s, k, mobile, compact_bar))
+    column.child(composer_card(s, k, mobile, compact_bar, layer))
 }
 
-fn composer_card(s: &AppState, k: &Kit, mobile: bool, compact_bar: bool) -> El {
+fn composer_card(
+    s: &AppState,
+    k: &Kit,
+    mobile: bool,
+    compact_bar: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let c = theme::c();
     let state = conversation_cards::effective_status(s);
     let working = state == "working";
@@ -64,7 +79,7 @@ fn composer_card(s: &AppState, k: &Kit, mobile: bool, compact_bar: bool) -> El {
 
     let editor = TextArea::new(&s.composer)
         .plain()
-        .placeholder("Message agent…  @ to mention, / for commands")
+        .placeholder("Message agent…  type @ to mention")
         .label("Message composer")
         .width(None)
         .auto_grow(1, 6)
@@ -78,6 +93,9 @@ fn composer_card(s: &AppState, k: &Kit, mobile: bool, compact_bar: bool) -> El {
                 .margin_x(2.0)
         })
         .on_edit(|st: &mut AppState| &mut st.composer)
+        .on_change(|st: &mut AppState, _| st.on_composer_changed())
+        .on_input_selection(|st: &mut AppState, _| st.on_composer_changed())
+        .on_key_preview(|st: &mut AppState, ev, _| st.handle_composer_mention_key(ev))
         .on_submit(|st: &mut AppState, _| st.send_chat_message())
         .build(k);
 
@@ -104,7 +122,7 @@ fn composer_card(s: &AppState, k: &Kit, mobile: bool, compact_bar: bool) -> El {
         if mobile && index > 0 {
             continue;
         }
-        toolbar = toolbar.child(selector_chip(s, selector, mobile || compact_bar));
+        toolbar = toolbar.child(selector_control(s, selector, mobile || compact_bar, k, layer));
     }
     if s.conversation.selectors().is_empty() {
         if let Some(model) = active_model(s) {
@@ -116,8 +134,6 @@ fn composer_card(s: &AppState, k: &Kit, mobile: bool, compact_bar: bool) -> El {
             );
         }
     }
-
-    toolbar = toolbar.child(mention_button(s, mobile));
 
     // Phones keep the bar one row: the pill moves to the header, and no status detail.
     if !mobile && state != "idle" {
@@ -173,6 +189,8 @@ fn composer_card(s: &AppState, k: &Kit, mobile: bool, compact_bar: bool) -> El {
             .child(icon(&icons::ARROW_UP, 15.0).color(c.primary_fg)),
     );
 
+    mount_mention_popup(s, k, layer);
+
     col()
         .key("conv-composer-card")
         .w_full()
@@ -183,6 +201,7 @@ fn composer_card(s: &AppState, k: &Kit, mobile: bool, compact_bar: bool) -> El {
         .shadow(2.0, 12.0, rune::Color::BLACK.alpha(0.35))
         .child(
             col()
+                .key("conv-composer-input-wrap")
                 .w_full()
                 .px(8.0)
                 .pt(6.0)
@@ -202,76 +221,143 @@ fn active_model(s: &AppState) -> Option<String> {
     s.active_session().and_then(|session| session.model.clone())
 }
 
-/// One composer selector, e.g. the model or reasoning effort, opening its picker.
-fn selector_chip(s: &AppState, selector: &ControlSelector, mobile: bool) -> El {
-    let c = theme::c();
-    let open = s.conversation.picker.as_deref() == Some(selector.id.as_str());
-    let current = selector
+/// Renders one composer selector using our shared keyboard-navigable primitives:
+/// - `components::searchable_select` (`Combobox`) for models or lists with > 6 options
+/// - `components::inline_select` (`Select`) for compact option sets (e.g. Reasoning, Agent)
+fn selector_control(
+    s: &AppState,
+    selector: &ControlSelector,
+    compact: bool,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let key = format!("conv-sel-{}", selector.id);
+    let current_label = selector
         .options
         .iter()
         .find(|option| option.value == selector.value)
         .map(|option| option.label.clone())
         .unwrap_or_else(|| selector.value.clone());
-    let id = selector.id.clone();
-    let label = if mobile {
-        current.clone()
-    } else {
-        format!("{}: {current}", selector.label)
-    };
-    row()
-        .key(format!("conv-sel-{}", selector.id))
-        .role("button")
-        .label(format!("{}: {current}", selector.label))
-        .help(format!("Change {}", selector.label.to_lowercase()))
-        .h(24.0)
-        .px(7.0)
-        .gap(4.0)
-        .radius(6.0)
-        .continuous_corners()
-        .center_y()
-        .fill(if open { c.chip_active } else { rune::Color::TRANSPARENT })
-        .hover_fill(c.chip_hover)
-        .press_fill(c.chip_active)
-        .press_scale(0.97)
-        .on_press(move |st: &mut AppState| {
-            st.conversation.picker = if open { None } else { Some(id.clone()) };
-        })
-        .child(
-            text(label)
-                .font(TextStyle::new(12.0, 460.0).lh(15.0))
-                .color(if open { c.primary } else { c.text_muted })
-                .single_line(),
+
+    let use_searchable = selector.id == "model" || selector.options.len() > 6;
+    if use_searchable {
+        let state = s.conversation.combo(&selector.id);
+        let options: Vec<ComboboxOption> = selector
+            .options
+            .iter()
+            .map(|opt| {
+                let mut item = ComboboxOption::new(opt.value.clone(), opt.label.clone());
+                if let Some(desc) = &opt.description {
+                    item = item.detail(desc.clone());
+                }
+                item
+            })
+            .collect();
+        let trigger_text = if compact {
+            current_label
+        } else {
+            format!("{}: {current_label}", selector.label)
+        };
+        let trigger = components::inline_trigger(
+            trigger_text,
+            state.is_open(),
+            format!("Change {}", selector.label.to_lowercase()),
+        );
+        let access_id = selector.id.clone();
+        let choose_id = selector.id.clone();
+        components::searchable_select(
+            key,
+            state,
+            &options,
+            move |st: &mut AppState| st.conversation.combo_mut(&access_id),
+            Some(selector.value.as_str()),
+            selector.label.clone(),
+            format!("Search {}…", selector.label.to_lowercase()),
+            320.0,
+            Placement::TopStart,
+            Some(trigger),
+            None,
+            move |st: &mut AppState, val, _| st.configure_selector(&choose_id, val),
+            k,
+            layer,
         )
-        .child(icon(&icons::CHEVRON_DOWN, 10.0).color(c.text_faint))
+    } else {
+        let state = s.conversation.select(&selector.id);
+        let options: Vec<SelectOption> = selector
+            .options
+            .iter()
+            .map(|opt| {
+                let mut item = SelectOption::new(opt.value.clone(), opt.label.clone());
+                if let Some(desc) = &opt.description {
+                    item = item.detail(desc.clone());
+                }
+                item
+            })
+            .collect();
+        let access_id = selector.id.clone();
+        let choose_id = selector.id.clone();
+        components::inline_select(
+            key,
+            state,
+            &options,
+            move |st: &mut AppState| st.conversation.select_mut(&access_id),
+            Some(selector.value.as_str()),
+            selector.label.clone(),
+            Placement::TopStart,
+            move |st: &mut AppState, val, _| st.configure_selector(&choose_id, val),
+            k,
+            layer,
+        )
+    }
 }
 
-fn mention_button(s: &AppState, _mobile: bool) -> El {
+/// Mounts the inline `@` mention `PopupList` anchored to `conv-composer-card` when typing `@`.
+fn mount_mention_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let c = theme::c();
-    let open = s.conversation.mention_open || s.composer_mention_query().is_some();
-    row()
-        .key("conv-mention-btn")
-        .role("button")
-        .label("Mention an agent, process or worktree")
-        .help("Mention an agent, process or worktree")
-        .h(24.0)
-        .px(7.0)
-        .gap(4.0)
-        .radius(6.0)
-        .continuous_corners()
-        .center_y()
-        .fill(if open { c.chip_active } else { rune::Color::TRANSPARENT })
-        .hover_fill(c.chip_hover)
-        .press_fill(c.chip_active)
-        .press_scale(0.97)
-        .on_press(|st: &mut AppState| {
-            st.conversation.mention_open = !st.conversation.mention_open;
+    let open = s.active_mention_query().is_some();
+    let candidates = if open {
+        s.mention_candidates()
+    } else {
+        Vec::new()
+    };
+    let items: Vec<PopupItem> = candidates
+        .iter()
+        .map(|entry| {
+            let glyph = match &entry.kind {
+                MentionKind::Worktree => &icons::BRANCH,
+                MentionKind::Process => &icons::TERMINAL,
+                MentionKind::Agent(harness) => icons::harness_icon(harness),
+            };
+            let mut item = PopupItem::new(entry.id.clone(), entry.label.clone())
+                .leading(icon(glyph, 13.0).color(c.text_muted));
+            if let Some(detail) = &entry.detail {
+                item = item.description(detail.clone());
+            }
+            item
         })
-        .child(
-            text("@".to_owned())
-                .font(TextStyle::new(13.0, 600.0).lh(15.0))
-                .color(if open { c.mention_fg } else { c.text_muted })
-                .single_line(),
-        )
+        .collect();
+    let active = (!items.is_empty()).then_some(
+        s.conversation
+            .mention_active
+            .min(items.len().saturating_sub(1)),
+    );
+    components::mention_popup(
+        "conv-mentions",
+        "conv-composer-card",
+        open,
+        items,
+        active,
+        "No matching agents, processes or worktrees",
+        |st: &mut AppState, i| st.conversation.mention_active = i,
+        |st: &mut AppState, id, _| {
+            if let Some(entry) = st.mention_candidates().into_iter().find(|e| e.id == id) {
+                st.complete_mention(&entry.id, &entry.label);
+            }
+        },
+        |st: &mut AppState| st.dismiss_mentions(),
+        k,
+        layer,
+    );
 }
 
 fn usage_meter(s: &AppState) -> Option<El> {
@@ -323,215 +409,4 @@ fn usage_meter(s: &AppState) -> Option<El> {
                     .single_line()
             })),
     )
-}
-
-// ---------------------------------------------------------------------------
-// Anchored popovers, mounted by the conversation view above the composer
-// ---------------------------------------------------------------------------
-
-pub fn popovers(s: &AppState, _k: &Kit) -> Vec<El> {
-    let mut out = Vec::new();
-    if let Some(id) = &s.conversation.picker {
-        if let Some(selector) = s
-            .conversation
-            .selectors()
-            .iter()
-            .find(|selector| &selector.id == id)
-        {
-            out.push(selector_popover(selector));
-        }
-    }
-    if s.conversation.mention_open || s.composer_mention_query().is_some() {
-        out.push(mention_popover(s));
-    }
-    out
-}
-
-fn selector_popover(selector: &ControlSelector) -> El {
-    let c = theme::c();
-    let mut rows = vec![
-        text(selector.label.clone())
-            .px(8.0)
-            .py(4.0)
-            .font(TextStyle::new(11.5, 520.0).lh(15.0))
-            .color(c.text_faint)
-            .single_line(),
-    ];
-    for option in &selector.options {
-        let chosen = option.value == selector.value;
-        let value = option.value.clone();
-        let id = selector.id.clone();
-        let mut item = row()
-            .key(format!("conv-option-{}-{}", selector.id, option.value))
-            .role("menuitemradio")
-            .label(option.label.clone())
-            .w_full()
-            .min_w(0.0)
-            .h(28.0)
-            .px(8.0)
-            .gap(8.0)
-            .radius(6.0)
-            .center_y()
-            .hover_fill(c.row_hover)
-            .press_fill(c.row_active)
-            .on_press(move |st: &mut AppState| st.configure_selector(&id, &value))
-            .child(
-                text(option.label.clone())
-                    .font(TextStyle::new(12.5, 460.0).lh(16.0))
-                    .color(c.primary)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            );
-        if let Some(description) = &option.description {
-            item = item.child(
-                text(description.clone())
-                    .font(TextStyle::new(11.5, 400.0).lh(15.0))
-                    .color(c.text_faint)
-                    .single_line(),
-            );
-        }
-        item = item.children(chosen.then(|| icon(&icons::CHECK, 13.0).color(c.primary)));
-        rows.push(item);
-    }
-    components::popover_card(format!("conv-sel-popover-{}", selector.id), rows)
-        .w(250.0)
-        .above(format!("conv-sel-{}", selector.id), 6.0)
-}
-
-struct MentionRow {
-    id: String,
-    /// The label the pill carries, including its `@`.
-    label: String,
-    detail: Option<String>,
-    glyph: &'static rune::Icon,
-    tint: rune::Color,
-}
-
-fn mention_popover(s: &AppState) -> El {
-    let c = theme::c();
-    let query = s.composer_mention_query().unwrap_or_default();
-    let project = s.selected_project_id.as_deref();
-    let matches = |haystack: &str| query.is_empty() || haystack.to_lowercase().contains(&query);
-
-    let mut entries: Vec<MentionRow> = Vec::new();
-    for worktree in s
-        .worktrees
-        .iter()
-        .filter(|worktree| project.is_none_or(|id| worktree.project_id == id))
-        .filter(|worktree| matches(&worktree.branch))
-    {
-        entries.push(MentionRow {
-            id: format!("wt:{}", worktree.id),
-            label: format!("@{}", worktree.branch),
-            detail: Some(worktree.path.clone()),
-            glyph: &icons::BRANCH,
-            tint: c.text_muted,
-        });
-    }
-    for process in s
-        .processes
-        .iter()
-        .filter(|process| project.is_none_or(|id| process.project_id == id))
-        .filter(|process| matches(&process.name) || matches(&process.command))
-    {
-        entries.push(MentionRow {
-            id: format!("proc:{}", process.id),
-            label: format!("@{}", process.name),
-            detail: (!process.command.is_empty()).then(|| process.command.clone()),
-            glyph: &icons::TERMINAL,
-            tint: c.text_muted,
-        });
-    }
-    for session in s
-        .sessions
-        .iter()
-        .filter(|session| project.is_none_or(|id| session.project_id == id))
-        .filter(|session| matches(&session.title))
-    {
-        entries.push(MentionRow {
-            id: format!("agent:{}", session.id),
-            label: format!("@{}", mention_name(&session.title)),
-            detail: Some(session.harness.clone()),
-            glyph: icons::harness_icon(&session.harness),
-            tint: c.text_muted,
-        });
-    }
-    entries.truncate(10);
-
-    let mut rows: Vec<El> = vec![text(if query.is_empty() {
-        "Mention".to_owned()
-    } else {
-        format!("Mention “@{query}”")
-    })
-    .px(8.0)
-    .py(4.0)
-    .font(TextStyle::new(11.5, 520.0).lh(15.0))
-    .color(c.text_faint)
-    .single_line()];
-    if entries.is_empty() {
-        rows.push(
-            text("No matching agents, processes or worktrees")
-                .px(8.0)
-                .py(6.0)
-                .font(TextStyle::new(12.0, 400.0).lh(16.0))
-                .color(c.text_muted)
-                .single_line(),
-        );
-    }
-    for entry in entries {
-        let id = entry.id;
-        let label = entry.label;
-        let insert_label = label.clone();
-        rows.push(
-            row()
-                .key(format!("conv-mention-{}", id))
-                .role("menuitem")
-                .label(format!("Mention {label}"))
-                .w_full()
-                .min_w(0.0)
-                .h(28.0)
-                .px(8.0)
-                .gap(8.0)
-                .radius(6.0)
-                .center_y()
-                .hover_fill(c.row_hover)
-                .press_fill(c.row_active)
-                .on_press(move |st: &mut AppState| st.complete_mention(&id, &insert_label))
-                .child(icon(entry.glyph, 13.0).color(entry.tint))
-                .child(
-                    text(label)
-                        .font(TextStyle::new(12.5, 460.0).lh(16.0))
-                        .color(c.primary)
-                        .single_line(),
-                )
-                .children(entry.detail.map(|detail| {
-                    text(detail)
-                        .font(TextStyle::new(11.5, 400.0).lh(15.0))
-                        .color(c.text_faint)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                })),
-        );
-    }
-
-    components::popover_card("conv-mention-popover", rows)
-        .w(300.0)
-        .max_h(320.0)
-        .scroll(ScrollSpec::default())
-        .above("conv-mention-btn", 6.0)
-}
-
-/// A mention label from a session title: lowercase, spaces to hyphens, no punctuation.
-fn mention_name(title: &str) -> String {
-    let mut out = String::with_capacity(title.len());
-    for ch in title.chars() {
-        if ch.is_alphanumeric() {
-            out.extend(ch.to_lowercase());
-        } else if !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    out.trim_matches('-').to_owned()
 }
