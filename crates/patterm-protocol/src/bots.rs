@@ -323,6 +323,11 @@ pub struct BotFocusState {
 #[ts(export_to = "bots.ts")]
 pub struct BotStates {
     pub bots: Vec<BotRelayState>,
+    /// Each listed bot's live typing presence as the server holds it now,
+    /// so a client that missed presence events (a dropped or backgrounded
+    /// socket) can put its chat right after reconnecting.
+    #[serde(default)]
+    pub presences: Vec<BotPresence>,
 }
 
 /// Starts a bot that isn't running: on its latest conversation, or a new

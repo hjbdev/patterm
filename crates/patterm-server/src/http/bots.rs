@@ -81,9 +81,12 @@ async fn update(
 }
 
 async fn states(State(app): State<App>) -> AppResult<Json<BotStates>> {
-    Ok(Json(BotStates {
-        bots: app.bots.relay_states(&app.db).await?,
-    }))
+    let bots = app.bots.relay_states(&app.db).await?;
+    let presences = bots
+        .iter()
+        .map(|state| app.bots.current_presence(&state.bot_id))
+        .collect();
+    Ok(Json(BotStates { bots, presences }))
 }
 
 async fn state(

@@ -142,7 +142,13 @@ export type BotStart = { fresh?: boolean, };
  */
 export type BotState = { bot_id: string, process_id: string | null, session_id: string | null, };
 
-export type BotStates = { bots: Array<BotRelayState>, };
+export type BotStates = { bots: Array<BotRelayState>,
+/**
+ * Each listed bot's live typing presence as the server holds it now,
+ * so a client that missed presence events (a dropped or backgrounded
+ * socket) can put its chat right after reconnecting.
+ */
+presences: Array<BotPresence>, };
 
 /**
  * Voice calls on the bot's thread. Only Codex bots have voice.

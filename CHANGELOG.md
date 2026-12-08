@@ -54,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A bot chat no longer keeps showing “Thinking” or “Running tools” after its socket drops and reconnects, as on a phone coming back from the background. The indicator's closing update was lost with the socket, and background work sends none, so it stayed up through later background wakes. Bot states now carry each bot's live presence, and the chat resynchronises it on reconnect.
 - Renaming a session on the Rust server now updates the sidebar and its linked History title. Agents can rename sessions named at launch, and turning off generated titles preserves names chosen by an agent or the owner.
 - Fixed paired-host typed API routing and unified 401 handling in the UI, `GoalLog` timestamp ordering, voice state machine / control-watch / Focus inbox SQL races, and prompt, relay, history, and OpenCode wiring issues caught during the rewrite review.
 - `discord_reply` is listed only when Discord is on for the calling bot, and for an identity-free catalogue only while some bot has it on; the handler still checks the live setting before sending.

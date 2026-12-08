@@ -26,6 +26,9 @@ export type { BotMessage, BotPresence };
 
 export const botStates = reactive<Record<string, BotRelayState>>({});
 export const botPresences = reactive<Record<string, BotPresence>>({});
+// Presence events seen per bot, so a snapshot read across a newer event
+// doesn't put back what that event replaced.
+const presenceEvents = new Map<string, number>();
 
 const stateListeners = new Set<(state: BotRelayState) => void>();
 const realtimeListeners = new Set<(event: BotRealtimeEvent) => void>();
@@ -75,7 +78,7 @@ export function startBotEvents(): void {
     } else if (event.type === 'message_updated' && isBotMessage(event.message)) {
       for (const listener of messageUpdatedListeners) listener(event.message);
     } else if (event.type === 'presence' && isBotPresence(event.presence)) {
-      botPresences[event.presence.botId] = event.presence;
+      applyPresence(event.presence);
     }
   });
   // A backgrounded app can lose its socket while a voice call carries on
@@ -84,9 +87,28 @@ export function startBotEvents(): void {
   void refreshBotStates();
 }
 
+function applyPresence(presence: BotPresence): void {
+  presenceEvents.set(presence.botId, (presenceEvents.get(presence.botId) ?? 0) + 1);
+  botPresences[presence.botId] = presence;
+}
+
+// Presence arrives only as events, and background turns send none, so an
+// indicator whose closing event was missed while the socket was down would
+// otherwise stay up through later background work. The server's snapshot
+// puts this host's bots right; another host's keep their last event.
+function applyPresenceSnapshot(presences: readonly BotPresence[], seen: ReadonlyMap<string, number>): void {
+  for (const presence of presences) {
+    if (!isBotPresence(presence)) continue;
+    const { botId } = presence;
+    if ((presenceEvents.get(botId) ?? 0) === (seen.get(botId) ?? 0)) botPresences[botId] = presence;
+  }
+}
+
 export async function refreshBotStates(): Promise<void> {
+  const seen = new Map(presenceEvents);
   const result = await botsApi.states();
   for (const state of result.bots) if (isBotState(state)) applyBotState(state);
+  applyPresenceSnapshot(result.presences ?? [], seen);
 }
 
 export async function refreshBotState(botId: string): Promise<BotRelayState | null> {

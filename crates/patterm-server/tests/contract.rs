@@ -8381,6 +8381,57 @@ async fn bots_round_trip() {
         }));
 }
 
+/// A client that reconnects reads each bot's live presence with its states:
+/// on during a user turn, off once it ends, and never on for background work,
+/// which sends no presence events of its own to correct a stale indicator.
+#[tokio::test]
+async fn bot_states_carry_live_presence_for_resync() {
+    use patterm_protocol::conversation::{Change, Message, MessageKind, Role, Tool};
+
+    let server = server(None).await;
+    let app = &server.app;
+    let presence = || async {
+        let states: serde_json::Value =
+            app.get("/api/bots/state").header("host", HOST).await.json();
+        assert_eq!(
+            states["presences"].as_array().map(Vec::len),
+            Some(1),
+            "{states}"
+        );
+        states["presences"][0].clone()
+    };
+    let tool = |id: &str, name: &str| Change::Replace {
+        message: Box::new(Message {
+            tool: Some(Tool::new(name)),
+            ..Message::new(id, Role::Assistant, MessageKind::Tool, "")
+        }),
+    };
+    let idle = json!({ "botId": "assistant", "active": false });
+
+    assert_eq!(presence().await, idle);
+
+    // A foreground turn shows its indicator, and its latest step.
+    app.bots.mark_user_turn(&app.0, "assistant", "process_bot");
+    assert_eq!(
+        presence().await,
+        json!({ "botId": "assistant", "active": true, "category": "thinking", "emoji": "💭", "label": "Thinking" })
+    );
+    app.bots
+        .observe_change(&app.0, "process_bot", &tool("call_1", "send_chat_message"));
+    assert_eq!(presence().await["label"], json!("Replying"));
+
+    // The turn ends while the client is away; a resync sees it ended.
+    app.bots.clear_presence(&app.0, "process_bot");
+    assert_eq!(presence().await, idle);
+
+    // Background work, tools and all, never turns it on.
+    app.bots
+        .mark_background_turn(&app.0, "assistant", "process_bot");
+    app.bots
+        .observe_change(&app.0, "process_bot", &tool("call_2", "run_command"));
+    assert_eq!(presence().await, idle);
+}
+
 #[tokio::test]
 async fn voice_start_over_socket_requires_the_controlling_client() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

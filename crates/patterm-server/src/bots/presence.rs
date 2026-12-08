@@ -80,6 +80,11 @@ impl super::Bots {
     pub fn is_user_turn(&self, process_id: &str) -> bool {
         self.presence.is_user_turn(process_id)
     }
+
+    /// What each bot's chat should show right now; see [`Tracker::current`].
+    pub fn current_presence(&self, bot_id: &str) -> BotPresence {
+        self.presence.current(bot_id)
+    }
 }
 
 /// Tracks active turn origins and throttled live presence per bot process.
@@ -209,6 +214,31 @@ impl Tracker {
             .is_some_and(|state| state.origin == TurnOrigin::User)
     }
 
+    /// The presence `bot_id`'s chat should show now: the last update of its
+    /// active user turn, or inactive. Presence otherwise reaches clients
+    /// only as events, and background turns deliberately send none, so a
+    /// client that missed the final inactive update would keep showing the
+    /// indicator through later background work until it read this.
+    pub fn current(&self, bot_id: &str) -> BotPresence {
+        let guard = lock(&self.by_process);
+        let live = guard
+            .values()
+            .filter(|state| {
+                state.bot_id == bot_id && state.active && state.origin == TurnOrigin::User
+            })
+            .find_map(|state| state.last_emitted.as_ref());
+        match live {
+            Some(emitted) => BotPresence {
+                bot_id: bot_id.to_owned(),
+                active: true,
+                category: Some(emitted.category),
+                emoji: Some(category_emoji(emitted.category).to_owned()),
+                label: Some(emitted.label.to_owned()),
+            },
+            None => inactive(bot_id.to_owned()),
+        }
+    }
+
     /// Clears active presence for `process_id` (for example on `idle`, `error`,
     /// or process exit).
     pub fn clear(&self, app: &App, process_id: &str) {
@@ -270,16 +300,17 @@ fn emit_presence(app: &App, presence: BotPresence) {
 }
 
 fn emit_inactive(app: &App, bot_id: String) {
-    emit_presence(
-        app,
-        BotPresence {
-            bot_id,
-            active: false,
-            category: None,
-            emoji: None,
-            label: None,
-        },
-    );
+    emit_presence(app, inactive(bot_id));
+}
+
+fn inactive(bot_id: String) -> BotPresence {
+    BotPresence {
+        bot_id,
+        active: false,
+        category: None,
+        emoji: None,
+        label: None,
+    }
 }
 
 pub fn category_emoji(category: BotPresenceCategory) -> &'static str {
