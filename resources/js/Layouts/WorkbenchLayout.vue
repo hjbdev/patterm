@@ -23,20 +23,6 @@
     <RouterView v-if="showStandalonePage" />
 
     <div v-else data-workbench class="flex h-dvh min-h-0 flex-col overflow-hidden bg-[#080808] text-foreground">
-      <!-- Mobile project home shows the top bar with project switcher, search, and notifications. -->
-      <WorkbenchTopBar
-        v-if="mobile && route.name === 'project'"
-        :projects="projects"
-        :active-project-id="activeProjectId"
-        :sidecar-status="sidecarStatus"
-        :sidecar-available="sidecarAvailable"
-        :all-agents="showingAll"
-        :all-agents-count="countedAgentSessions.length"
-        @select-project="pickProject"
-        @select-all-agents="allAgents.active = true"
-        @command-palette="paletteOpen = true"
-      />
-
       <div class="flex min-h-0 flex-1">
       <SidebarModeRail
         v-if="!mobile"
@@ -56,7 +42,7 @@
         :class="[
           !mobile
             ? 'my-2 mr-2 border border-white/[0.06]'
-            : ['mx-1.5 mb-1.5 border-t border-white/5', route.name !== 'project' && 'mt-1.5'],
+            : ['mx-1.5 mt-1.5 border-t border-white/5', !phoneTabsShown && 'mb-1.5'],
           workspaceTiled ? 'border-transparent' : 'bg-background'
         ]"
       >
@@ -65,7 +51,7 @@
              a voice call stays up, while it moves off one that stops listing. -->
         <div v-else-if="!activeProject && route.name !== 'bot'" class="p-5 text-sm text-muted-foreground">{{ missingProjectHost ? `${missingProjectHost} isn't connected. Its projects come back when it reconnects.` : 'Project not found. Select another project from the toolbar.' }}</div>
         <template v-else>
-          <PhonePageHeader v-if="mobile && phonePage && activeProject" :project-id="activeProject.project.id" :title="phonePage.title" :up="phonePage.up" />
+          <PhonePageHeader v-if="mobile && phonePage && activeProject" :project-id="activeProject.project.id" :title="phonePage.title" :up="phonePage.up ?? undefined" />
           <div class="relative min-h-0 flex-1">
             <RouterView v-slot="{ Component }">
               <KeepAlive :include="['TerminalPage', 'BotPage', 'ProjectPage']" :max="4">
@@ -94,6 +80,7 @@
         </div>
       </main>
       </div>
+      <PhoneTabBar v-if="phoneTabsShown" />
     </div>
     </div>
 
@@ -117,7 +104,7 @@ import { projectSnoozed } from '../lib/projectSnooze';
 import { showSnoozed } from '../Composables/useSnooze';
 import CommandPalette from '../Components/CommandPalette.vue';
 import TerminalDrawer from '../Components/TerminalDrawer.vue';
-import WorkbenchTopBar from '../Components/WorkbenchTopBar.vue';
+import PhoneTabBar from '../Components/Phone/PhoneTabBar.vue';
 import PhonePageHeader from '../Components/Phone/PhonePageHeader.vue';
 import WorkspaceSearchDialog from '../Components/WorkspaceSearchDialog.vue';
 import SidebarDialogs from '../Components/Sidebar/SidebarDialogs.vue';
@@ -125,6 +112,7 @@ import SidebarModeRail from '../Components/Sidebar/SidebarModeRail.vue';
 import ProjectActionDialogs from '../Components/ProjectActionDialogs.vue';
 import WorkbenchSidebar from '../Components/Sidebar/WorkbenchSidebar.vue';
 import { phoneLayout } from '../lib/phoneLayout';
+import { phoneTabFor, phoneTyping } from '../lib/phoneTabs';
 import { provideSidebarContext } from '../Components/Sidebar/sidebarContext';
 import { TooltipProvider } from '../Components/ui/tooltip';
 import { APPEARANCE_SETTINGS_CHANGED_EVENT, applyUiFont, DEFAULT_APPEARANCE_SETTINGS, lastKnownAppearanceSettings, loadAppearanceSettings, normalizeAppearanceSettings, type AppearanceSettings } from '../appearance/AppearanceSettings';
@@ -159,9 +147,9 @@ import { startPrefetch } from '../lib/prefetch';
 const { projects, botProjects, sidecarStatus, sidecarAvailable, loaded, refresh } = useWorkbench();
 // Bots list in their own sidebar section and stay out of the agent lists. Their
 // helpers list in their projects unless you hide agents started by bots.
-const { hidden: botHidden, uncounted: botUncounted, all: allBots, loaded: botsLoaded } = useBots();
+const { hidden: botHidden, all: allBots, loaded: botsLoaded } = useBots();
 const { router, route, activeProjectId, activeProject, selectedAgent, selectedProcess, activeTerminalId, projectViewMode,
-  activeWorkspacePage, selectProject, pickProject, selectTerminal } = useWorkbenchNavigation();
+  activeWorkspacePage, selectProject, selectTerminal } = useWorkbenchNavigation();
 
 // Remember the active project so opening `/` restores its composer.
 watch(activeProjectId, (projectId) => {
@@ -213,6 +201,9 @@ provide(openCommandPaletteKey, () => { paletteOpen.value = true; });
 const searchOpen = ref(false);
 const searchQuery = ref('');
 const mobile = phoneLayout;
+// A phone's tab bar shows under the pages that belong to a tab, and gives a
+// text field the bottom of the screen while you type.
+const phoneTabsShown = computed(() => mobile.value && !phoneTyping.value && phoneTabFor(route, allAgents.active) !== null);
 const showStandalonePage = computed(() => !activeProjectId.value || route.name === 'settings' || route.name === 'usage' || route.name === 'routines' || route.name === 'routineLog');
 // Pages opened over a phone's list, and where Back goes from each when
 // there's nothing in the project to step back to: up to the Library, or from
@@ -223,7 +214,9 @@ const phonePage = computed(() => {
   const name = typeof route.name === 'string' ? route.name : '';
   const title = PHONE_PAGE_TITLES[name];
   if (!projectId || !title) return null;
-  const up = name === 'library' || name === 'launch' || name === 'newConversation' ? { name: 'project', params: { projectId } }
+  // The Library is a tab of its own, so it has nowhere to go back to.
+  const up = name === 'library' ? null
+    : name === 'launch' || name === 'newConversation' ? { name: 'project', params: { projectId } }
     : route.params.recordId ? { name, params: { projectId } }
       : { name: 'library', params: { projectId } };
   return { title, up };
@@ -435,9 +428,6 @@ function ownerProjectId(id: string): string | null {
 const agentModeSessions = computed<SessionRecord[]>(() => (showingAll.value ? allAgentsView.value.sessions : activeProject.value?.projectSessions ?? [])
   .filter((session) => !botHidden.value.sessions.has(session.id)));
 const activeAgentModeSessions = computed<SessionRecord[]>(() => activeAgentSessions(agentModeSessions.value));
-// The agents All agents counts: helpers count even while hidden.
-const countedAgentSessions = computed<SessionRecord[]>(() => activeAgentSessions((showingAll.value ? allAgentsView.value.sessions : activeProject.value?.projectSessions ?? [])
-  .filter((session) => !botUncounted.value.sessions.has(session.id))));
 const activeProjectProcesses = computed(() => activeProcesses(scopeProcesses.value));
 // Keep an explicitly opened running shell in the current project scope
 // visible in the drawer even if its owning bot helper is hidden.

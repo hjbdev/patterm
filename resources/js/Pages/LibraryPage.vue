@@ -7,6 +7,7 @@
       <h1 v-if="!phoneLayout" class="mb-2 px-3 text-[14.5px] font-medium">Library</h1>
       <p v-else class="px-3 pb-1 pt-2 text-[11.5px] font-medium uppercase tracking-wider text-muted-foreground/70">Project</p>
       <LibraryRows />
+      <PhoneTerminals v-if="phoneLayout" :row-class="ROW" :icon-class="ICON" :count-class="COUNT" />
       <template v-if="phoneLayout">
         <div class="mx-3 my-2 border-t border-white/[0.06]" />
         <p class="px-3 pb-1 pt-1 text-[11.5px] font-medium uppercase tracking-wider text-muted-foreground/70">Patterm</p>
@@ -37,10 +38,11 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { RouterLink, useRouter } from 'vue-router';
+import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { CalendarClock, Gauge, ListChecks, Settings } from 'lucide-vue-next';
 import { useOnboarding } from '../Composables/useOnboarding';
 import LibraryRows from '../Components/LibraryRows.vue';
+import PhoneTerminals from '../Components/Phone/PhoneTerminals.vue';
 import { phoneLayout } from '../lib/phoneLayout';
 import { listAutomations, type AutomationRecord } from '../lib/automations';
 import { useUpdates } from '../lib/updates';
@@ -58,11 +60,12 @@ const routineCount = computed(() => automations.value.filter((item) => item.stat
 const updates = useUpdates();
 const updateAvailable = computed(() => updates.value?.status === 'available');
 
-// Get started shows at the top of the list, so reopening it goes back there.
+// Get started shows at the top of the project's list, so reopening it goes there.
 const router = useRouter();
+const route = useRoute();
 const onboarding = useOnboarding();
 function reopenGetStarted(): void {
   void onboarding.restore();
-  router.back();
+  void router.push({ name: 'project', params: { projectId: String(route.params.projectId) } });
 }
 </script>

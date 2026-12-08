@@ -1,6 +1,6 @@
 <template>
   <section aria-label="Projects">
-    <div v-if="overviews.length" class="flex h-7 items-center px-2.5 text-[12.5px] font-medium text-muted-foreground">Projects</div>
+    <div v-if="overviews.length && !mobile" class="flex h-7 items-center px-2.5 text-[12.5px] font-medium text-muted-foreground">Projects</div>
     <div class="space-y-0.5">
       <ProjectContextMenu v-for="overview in overviews" :key="overview.project.id" :project="overview.project" :live-agents="overview.agents.length" @new-conversation="openNewConversation">
       <div

@@ -7,11 +7,10 @@
         :class="tiled && ['overflow-hidden rounded-xl border bg-background transition-colors duration-150', panels.focus.value === 'chat' ? 'border-white/30' : 'border-white/[0.06]']"
         @pointerenter="panels.hover('chat')"
       >
-        <!-- Laid out like an agent's header, lined up with the conversation,
-             with a way back to the list on a phone. -->
+        <!-- Laid out like an agent's header, lined up with the conversation.
+             On a phone the bot is the Bots tab, so the tab bar is the way out. -->
         <header class="relative z-10 shrink-0 bg-background" :class="phoneLayout ? 'pb-1' : 'pb-3 pt-4'">
-          <div class="mx-auto flex w-full items-center" :class="phoneLayout ? 'h-12 gap-1.5 pl-1 pr-1.5' : 'max-w-[var(--patterm-conversation-max-width,50rem)] gap-3 px-4'">
-            <PhoneBackButton v-if="phoneLayout && route.name === 'bot'" :waiting="waiting" @back="back" />
+          <div class="mx-auto flex w-full items-center" :class="phoneLayout ? 'h-12 gap-1.5 pl-3 pr-1.5' : 'max-w-[var(--patterm-conversation-max-width,50rem)] gap-3 px-4'">
             <BotAvatar :avatar="row.bot.avatar" :size="28" :activity="row.activity" motion />
             <div class="min-w-0 flex-1">
               <div class="truncate text-sm font-medium">{{ row.bot.name }}<span v-if="row.bot.host" class="ml-1.5 font-normal text-muted-foreground">{{ row.bot.host }}</span></div>
@@ -149,8 +148,6 @@ import IntegratedConversation from '../Components/IntegratedConversation.vue';
 import PeekPane from '../Components/peek/PeekPane.vue';
 import PinnedPanel from '../Components/tiling/PinnedPanel.vue';
 import PinnedZone from '../Components/tiling/PinnedZone.vue';
-import PhoneBackButton from '../Components/Phone/PhoneBackButton.vue';
-import { useSidebar } from '../Components/Sidebar/sidebarContext';
 import { CHIP, CHIP_ICON, CHIP_LABEL } from '../Components/session-context/rowAction';
 import SecretsChip from '../Components/session-context/SecretsChip.vue';
 import { Button } from '../Components/ui/button';
@@ -174,7 +171,6 @@ import { phoneLayout } from '../lib/phoneLayout';
 import { touchScreen } from '../lib/touch';
 import { onWorkspaceRequest } from '../lib/workspaceRequests';
 import { hasSecrets } from '../lib/secrets';
-import { nextWaiting } from '../lib/sidebarTree';
 
 const route = useRoute();
 const router = useRouter();
@@ -444,17 +440,6 @@ async function restart(fresh: boolean, fromConversation = false): Promise<void> 
 function openHelper(): void {
   const current = row.value;
   if (current?.waitingHelper && current.waitingHelperProjectId) void router.push({ name: 'agent', params: { projectId: current.waitingHelperProjectId, sessionId: current.waitingHelper.id } });
-}
-
-// A phone opens the bot over its list, as it does an agent: Back returns to
-// the list it came from, or to the list in its place, showing the next agent
-// waiting on you.
-const sidebar = useSidebar();
-const waiting = computed(() => nextWaiting(sidebar.tabs.value, null));
-function back(): void {
-  const list = router.resolve({ name: 'project', params: { projectId: route.params.projectId } });
-  if (router.options.history.state.back === list.fullPath) router.back();
-  else void router.replace(list);
 }
 
 function openSettings(): void {
