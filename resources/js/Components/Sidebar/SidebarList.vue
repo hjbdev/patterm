@@ -77,7 +77,7 @@
       <TransitionGroup tag="div" :css="false" @enter="expandIn" @leave="collapseOut">
         <template v-for="entry in entries" :key="entry.key">
           <div v-if="entry.kind === 'divider'" data-sidebar-slide class="mx-2 my-2 border-t border-white/[0.06]" />
-          <!-- Grouped by project, All agents first splits by day of last activity.
+          <!-- Grouped by day, All agents splits by day of last activity.
                A day folds to its count, its projects' logos, and who needs you.
                On a phone, the first day's line also holds Needs you. -->
           <div v-else-if="entry.kind === 'day'" data-sidebar-slide class="flex items-center" :class="entry.first ? '' : 'mt-2'">
@@ -288,9 +288,10 @@ const snoozedProjects = computed(() => sidebar.allAgents.value
   ? sidebar.projects.value.filter((project) => projectSnoozed(project) && projectShown(allAgentsState, project.id))
   : []);
 
-// All agents groups by day of last activity, then project, unless you'd
-// rather sort them yourself.
-const byDay = computed(() => sidebar.allAgents.value && expansion.view.value.groupByProject);
+// All agents groups by day of last activity, and optionally project within
+// each day, unless you'd rather sort them yourself.
+const byDay = computed(() => sidebar.allAgents.value && expansion.view.value.groupByDay);
+const byProject = computed(() => byDay.value && expansion.view.value.groupByProject);
 const sorted = computed(() => expansion.view.value.sortByActivity);
 // Checked each minute, so the days roll over at midnight and after sleep.
 const today = ref(startOfDay(Date.now()));
@@ -340,21 +341,24 @@ const groups = computed<Group[]>(() => {
   const open = sorted.value ? sortEntriesByActivity(placed) : placed;
   const item = (entry: LayoutEntry): Item => entry.kind === 'tab' ? entry.tab : entry;
   const rest: Group[] = byDay.value
-    ? groupsByDay(open).map(({ day, project, items }) => ({ id: `project:${project.id}@${day.id}`, label: null, project, day, items: items.map(item), sortable: !sorted.value }))
+    ? groupsByDay(open).map(({ day, project, items }) => ({ id: project ? `project:${project.id}@${day.id}` : `day@${day.id}`, label: null, ...(project ? { project } : {}), day, items: items.map(item), sortable: !sorted.value }))
     : expansion.view.value.groupByStatus
     ? SIDEBAR_STATUSES.map(({ id, label }) => ({ id, label, items: open.filter((entry) => entryStatus(entry) === id).map(item), sortable: !sorted.value }))
     : [{ id: 'open', label: null, items: open.map(item), sortable: !sorted.value }];
   const snoozed = { id: 'snoozed', label: 'Snoozed', items: onlyWaiting.value ? [] : sidebar.tabs.value.filter((tab) => tab.kind === 'agent' && tabSnoozed(tab) && (!hideWorking || !isWorkingTab(tab))), sortable: false };
   return [...rest, snoozed].filter((group) => group.items.length);
 });
-// Newest day first; within each day, projects in their order, and each
-// project's rows in the order given.
-function groupsByDay(entries: LayoutEntry[]): Array<{ day: ActivityDay; project: ProjectSummary; items: LayoutEntry[] }> {
+// Newest day first; within each day, the rows in the order given, or split
+// into projects in their order.
+function groupsByDay(entries: LayoutEntry[]): Array<{ day: ActivityDay; project?: ProjectSummary; items: LayoutEntry[] }> {
   const owner = emptyFolderOwner(sidebar.layout.value, sidebar.tabs.value, sidebar.projects.value, sidebar.projectOf);
   const dayOf = new Map(entries.map((entry) => [entry.key, activityDay(entryActivityAt(entry), today.value)]));
   const days = [...new Map([...dayOf.values()].sort((a, b) => a.rank - b.rank).map((day) => [day.id, day])).values()];
-  return days.flatMap((day) => groupEntriesByProject(entries.filter((entry) => dayOf.get(entry.key)?.id === day.id), sidebar.projects.value, sidebar.projectOf, owner)
-    .map(({ project, items }) => ({ day, project, items })));
+  return days.flatMap((day) => {
+    const items = entries.filter((entry) => dayOf.get(entry.key)?.id === day.id);
+    if (!byProject.value) return [{ day, items }];
+    return groupEntriesByProject(items, sidebar.projects.value, sidebar.projectOf, owner).map(({ project, items }) => ({ day, project, items }));
+  });
 }
 
 type Entry =
@@ -380,7 +384,11 @@ function dayEntry(day: ActivityDay, first: boolean, open: boolean): Entry {
     waiting: tabs.filter((tab) => tab.kind === 'agent' && Boolean(sidebar.familyAttention(tab.family))).length,
     first,
     open,
-    projects: sameDay.flatMap((group) => group.project ? [group.project] : [])
+    // A folded day shows its projects' logos, in list order.
+    projects: [...new Map(tabs.flatMap((tab) => {
+      const project = sidebar.projectOf(tab);
+      return project ? [[project.id, project] as const] : [];
+    })).values()]
   };
 }
 // The newest day holding agents, which starts open; an empty folder's day

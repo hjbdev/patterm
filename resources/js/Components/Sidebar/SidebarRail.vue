@@ -293,7 +293,7 @@ const tabs = computed(() => sidebar.tabs.value.filter((tab) => tab.kind === 'age
 type RailItem =
   | { kind: 'tab'; key: string; tab: StripTab; member: string | null; project: ProjectSummary | null }
   | { kind: 'folder'; key: string; folder: TabFolder; tabs: StripTab[]; open: boolean; project: ProjectSummary | null };
-const grouped = computed(() => sidebar.allAgents.value && expansion.view.value.groupByProject);
+const grouped = computed(() => sidebar.allAgents.value && expansion.view.value.groupByDay && expansion.view.value.groupByProject);
 const items = computed<RailItem[]>(() => {
   const shown = tabs.value.filter((tab) => !tabSnoozed(tab));
   const hiddenFolders = new Set(sidebar.tabs.value
