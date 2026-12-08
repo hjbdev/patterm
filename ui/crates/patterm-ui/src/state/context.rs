@@ -413,7 +413,7 @@ impl AppState {
                     "/api/projects/{}/context/{op}",
                     url_encode_component(&project_id)
                 ),
-                body,
+                body: Some(body),
             });
         }
         net.send(NetCommand::HttpGet {
@@ -469,7 +469,7 @@ impl AppState {
                 "/api/projects/{}/context/session_context",
                 url_encode_component(&project_id)
             ),
-            body: json!({ "session_id": session_id }),
+            body: Some(json!({ "session_id": session_id })),
         });
     }
 
@@ -581,7 +581,7 @@ impl AppState {
                     "/api/projects/{}/context/todo_create",
                     url_encode_component(&project_id)
                 ),
-                body,
+                body: Some(body),
             });
         } else {
             let now = "2026-12-08T12:00:00Z".to_owned();
@@ -636,11 +636,11 @@ impl AppState {
                     "/api/projects/{}/context/todo_update",
                     url_encode_component(&project_id)
                 ),
-                body: json!({
+                body: Some(json!({
                     "todo_id": id,
                     "revision": todo.revision,
                     "status": status.as_str(),
-                }),
+                })),
             });
         } else {
             let completed_at =
@@ -697,12 +697,12 @@ impl AppState {
                     "/api/projects/{}/context/todo_update",
                     url_encode_component(&project_id)
                 ),
-                body: json!({
+                body: Some(json!({
                     "todo_id": id,
                     "revision": todo.revision,
                     "title": title,
                     "notes": notes,
-                }),
+                })),
             });
         } else {
             for list in [&mut self.context.todos, &mut self.context.session_todos] {
@@ -738,7 +738,7 @@ impl AppState {
                     "/api/projects/{}/context/scratchpad_create",
                     url_encode_component(&project_id)
                 ),
-                body,
+                body: Some(body),
             });
         } else {
             let pad = Scratchpad {
@@ -792,7 +792,7 @@ impl AppState {
                         "/api/projects/{}/context/scratchpad_get",
                         url_encode_component(&project_id)
                     ),
-                    body: json!({ "scratchpad_id": id, "mode": "full" }),
+                    body: Some(json!({ "scratchpad_id": id, "mode": "full" })),
                 });
             }
         }
@@ -827,12 +827,12 @@ impl AppState {
                     "/api/projects/{}/context/scratchpad_update",
                     url_encode_component(&project_id)
                 ),
-                body: json!({
+                body: Some(json!({
                     "scratchpad_id": id,
                     "revision": pad.revision,
                     "title": title,
                     "body": body,
-                }),
+                })),
             });
         } else {
             for list in [
@@ -886,11 +886,11 @@ impl AppState {
                     "/api/projects/{}/context/scratchpad_update",
                     url_encode_component(&project_id)
                 ),
-                body: json!({
+                body: Some(json!({
                     "scratchpad_id": id,
                     "revision": pad.revision,
                     "status": status.as_str(),
-                }),
+                })),
             });
         } else {
             for list in [
@@ -927,10 +927,10 @@ impl AppState {
                     "/api/projects/{}/worktrees",
                     url_encode_component(&project_id)
                 ),
-                body: json!({
+                body: Some(json!({
                     "name": name,
                     "base_ref": if base.is_empty() { "HEAD".to_owned() } else { base },
-                }),
+                })),
             });
         } else {
             let slug: String = name
@@ -979,13 +979,13 @@ impl AppState {
                     "/api/projects/{}/context/reference_attach",
                     url_encode_component(&project_id)
                 ),
-                body: json!({
+                body: Some(json!({
                     "target_type": "session",
                     "target_id": session_id,
                     "url": url,
                     "provider": "generic",
                     "resource_type": "generic",
-                }),
+                })),
             });
         } else {
             let reference = Reference {
@@ -1023,11 +1023,11 @@ impl AppState {
                     "/api/projects/{}/context/reference_detach",
                     url_encode_component(&project_id)
                 ),
-                body: json!({
+                body: Some(json!({
                     "target_type": "session",
                     "target_id": session_id,
                     "reference_id": id,
-                }),
+                })),
             });
         } else {
             self.context.session_references.retain(|r| r.id != id);
@@ -1044,10 +1044,10 @@ impl AppState {
             net.send(NetCommand::HttpPost {
                 id: format!("ctxr:{}:resume", self.context.seq),
                 path: "/api/history/resume".into(),
-                body: json!({
+                body: Some(json!({
                     "conversation_id": id,
                     "project_id": project_id,
-                }),
+                })),
             });
             self.context.notice = Some("Resuming conversation...".into());
         } else {

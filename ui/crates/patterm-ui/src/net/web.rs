@@ -9,7 +9,10 @@ use serde_json::{Value, json};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
-use web_sys::{BinaryType, CloseEvent, ErrorEvent, Headers, MessageEvent, RequestCredentials, RequestInit, Response, WebSocket};
+use web_sys::{
+    BinaryType, CloseEvent, ErrorEvent, Headers, MessageEvent, RequestCredentials, RequestInit,
+    Response, WebSocket,
+};
 
 use super::{EventSink, NetCommand, NetEvent, build_ws_payload, parse_ws_text};
 
@@ -82,7 +85,11 @@ impl WebNet {
                 let Some((client_id, payload)) = build_ws_payload(ws_id, &other) else {
                     return;
                 };
-                if let Some(ws) = st.ws.as_ref().filter(|w| w.ready_state() == WebSocket::OPEN) {
+                if let Some(ws) = st
+                    .ws
+                    .as_ref()
+                    .filter(|w| w.ready_state() == WebSocket::OPEN)
+                {
                     st.pending.borrow_mut().insert(ws_id, client_id.clone());
                     if let Err(err) = ws.send_with_str(&payload) {
                         st.pending.borrow_mut().remove(&ws_id);
@@ -360,40 +367,19 @@ async fn http_get(state: Rc<RefCell<WebState>>, id: String, path: String) {
     }
 }
 
-async fn fetch_text(method: &str, url: &str, body: Option<&str>) -> Result<(u16, String), String> {
-    let window = web_sys::window().ok_or_else(|| "no global window".to_owned())?;
-    let init = RequestInit::new();
-    init.set_method(method);
-    init.set_credentials(RequestCredentials::Include);
-    if let Some(b) = body {
-        let headers = Headers::new().map_err(|e| format!("{e:?}"))?;
-        headers
-            .set("Content-Type", "application/json")
-            .map_err(|e| format!("{e:?}"))?;
-        init.set_headers(&headers);
-        init.set_body(&wasm_bindgen::JsValue::from_str(b));
-    }
-
-    let resp_val = JsFuture::from(window.fetch_with_str_and_init(url, &init))
-        .await
-        .map_err(|e| format!("{e:?}"))?;
-    let resp: Response = resp_val.dyn_into().map_err(|e| format!("{e:?}"))?;
-    let status = resp.status();
-    let text_promise = resp.text().map_err(|e| format!("{e:?}"))?;
-    let text_val = JsFuture::from(text_promise)
-        .await
-        .map_err(|e| format!("{e:?}"))?;
-    Ok((status, text_val.as_string().unwrap_or_default()))
-}
-
-async fn http_post(state: Rc<RefCell<WebState>>, id: String, path: String, body: Value) {
+async fn http_post(state: Rc<RefCell<WebState>>, id: String, path: String, body: Option<Value>) {
     let server_url = state.borrow().server_url.clone();
     let sink = state.borrow().sink.clone();
     let url = api_url(&server_url, &path);
-    let body = body.to_string();
-    match fetch_text("POST", &url, Some(&body)).await {
+    let text_body = body.map(|b| b.to_string());
+    match fetch_text("POST", &url, text_body.as_deref()).await {
         Ok((status, text)) if (200..300).contains(&status) => {
-            match serde_json::from_str::<Value>(&text) {
+            let parsed = if text.trim().is_empty() {
+                Ok(Value::Null)
+            } else {
+                serde_json::from_str::<Value>(&text)
+            };
+            match parsed {
                 Ok(val) => (sink)(NetEvent::RpcReply {
                     id,
                     ok: true,
@@ -432,4 +418,30 @@ async fn http_post(state: Rc<RefCell<WebState>>, id: String, path: String, body:
             error: Some(err),
         }),
     }
+}
+
+async fn fetch_text(method: &str, url: &str, body: Option<&str>) -> Result<(u16, String), String> {
+    let window = web_sys::window().ok_or_else(|| "no global window".to_owned())?;
+    let init = RequestInit::new();
+    init.set_method(method);
+    init.set_credentials(RequestCredentials::Include);
+    if let Some(b) = body {
+        let headers = Headers::new().map_err(|e| format!("{e:?}"))?;
+        headers
+            .set("Content-Type", "application/json")
+            .map_err(|e| format!("{e:?}"))?;
+        init.set_headers(&headers);
+        init.set_body(&wasm_bindgen::JsValue::from_str(b));
+    }
+
+    let resp_val = JsFuture::from(window.fetch_with_str_and_init(url, &init))
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let resp: Response = resp_val.dyn_into().map_err(|e| format!("{e:?}"))?;
+    let status = resp.status();
+    let text_promise = resp.text().map_err(|e| format!("{e:?}"))?;
+    let text_val = JsFuture::from(text_promise)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    Ok((status, text_val.as_string().unwrap_or_default()))
 }

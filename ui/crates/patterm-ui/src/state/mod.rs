@@ -4,6 +4,7 @@ pub mod bots;
 pub mod conversation;
 pub mod context;
 pub mod diff;
+pub mod shell;
 pub mod terminal;
 pub mod types;
 pub mod uuid;
@@ -16,6 +17,7 @@ use patterm_protocol::conversation::{MessageKind, Role};
 use patterm_protocol::diffs::{DiffFileContents, DiffScope, DiffSummary};
 use patterm_protocol::projects::ProjectKind;
 use patterm_protocol::socket::{ControlChange, TerminalStreamFailed};
+use patterm_protocol::status_labels::StatusLabelColor;
 use patterm_protocol::terminals::TerminalSubscribed;
 use patterm_protocol::workbench::{WorkbenchPatch, WorkbenchRead};
 use rune::TextEdit;
@@ -26,9 +28,10 @@ use crate::net::{NetClient, NetCommand, NetEvent, default_server_url};
 use crate::terminal::TerminalGrid;
 
 pub use self::bots::BotsState;
+pub use self::shell::MobileSection;
 pub use self::types::{
-    BotItem, BotSessionEntry, ChatRow, ConnState, MobileScreen, ProcessEntry, ProjectEntry,
-    SessionEntry, Tab, WorktreeEntry,
+    BotEntry, BotItem, BotSessionEntry, ChatRow, ConnState, MobileScreen, ProcessEntry,
+    ProjectEntry, SessionEntry, StatusLabelEntry, Tab, WorktreeEntry,
 };
 use self::conversation::ConversationUiState;
 use self::workbench::{HeldWorkbench, PatchOutcome};
@@ -42,6 +45,7 @@ pub struct AppState {
     pub mobile_screen: MobileScreen,
     pub drawer_open: bool,
     pub project_menu_open: bool,
+    pub shell: shell::ShellUiState,
 
     pub projects: Vec<ProjectEntry>,
     pub sessions: Vec<SessionEntry>,
@@ -129,10 +133,15 @@ impl AppState {
                 title: "Rune Frontend Spike".into(),
                 process_id: "agent_1".into(),
                 status: "running".into(),
-                activity: "working".into(),
+                activity: "permission".into(),
                 harness: "codex".into(),
                 model: Some("gpt-5.4".into()),
                 host: None,
+                status_label: Some(StatusLabelEntry {
+                    name: "Waiting for review".into(),
+                    color: StatusLabelColor::Amber,
+                }),
+                asking: Some("Allow running `pnpm build`?".into()),
                 close_request: None,
                 snooze: None,
             },
@@ -142,12 +151,17 @@ impl AppState {
                 title: "Protocol Serde Parity".into(),
                 process_id: "agent_2".into(),
                 status: "running".into(),
-                activity: "idle".into(),
+                activity: "working".into(),
                 harness: "claude".into(),
                 model: Some("claude-opus-4-6".into()),
                 host: None,
+                status_label: None,
+                asking: None,
                 close_request: None,
-                snooze: None,
+                snooze: Some(patterm_protocol::snooze::AgentSnooze {
+                    snoozed_at: Some("2026-12-08T16:40:00Z".into()),
+                    reminder: None,
+                }),
             },
             SessionEntry {
                 id: "sess_mobile".into(),
@@ -159,6 +173,8 @@ impl AppState {
                 harness: "opencode".into(),
                 model: Some("sonnet".into()),
                 host: Some("mac-studio".into()),
+                status_label: None,
+                asking: None,
                 close_request: None,
                 snooze: None,
             },
@@ -217,6 +233,7 @@ impl AppState {
             mobile_screen: MobileScreen::Home,
             drawer_open: false,
             project_menu_open: false,
+            shell: shell::ShellUiState::demo(),
             projects,
             sessions,
             processes,
@@ -305,7 +322,9 @@ impl AppState {
                     changed = true;
                 }
             } else {
-                tx.wake_after(std::time::Duration::from_secs_f64((deadline - now).max(0.05)));
+                tx.wake_after(std::time::Duration::from_secs_f64(
+                    (deadline - now).max(0.05),
+                ));
             }
         }
         changed
@@ -315,16 +334,20 @@ impl AppState {
         self.mobile_screen = MobileScreen::Home;
         self.drawer_open = false;
         self.project_menu_open = false;
+        self.shell.mobile_section = MobileSection::Threads;
         crate::history::sync_home();
     }
 
     pub fn handle_browser_popstate(&mut self) {
-        if self.project_menu_open {
+        if self.shell.bot_picker_open {
+            self.shell.bot_picker_open = false;
+        } else if self.project_menu_open {
             self.project_menu_open = false;
         } else if self.mobile_screen == MobileScreen::Detail {
             self.mobile_screen = MobileScreen::Home;
             self.drawer_open = false;
             self.project_menu_open = false;
+            self.shell.mobile_section = MobileSection::Threads;
         }
     }
 
@@ -337,6 +360,7 @@ impl AppState {
 
     pub fn open_tab(&mut self, tab: Tab) {
         self.tab = tab;
+        self.shell.notification_tray_open = false;
         match tab {
             Tab::Diff => self.ensure_diff_loaded(),
             Tab::Terminal => self.ensure_terminal_subscribed(),
@@ -620,6 +644,7 @@ impl AppState {
                 self.workbench_fetch_dirty = false;
                 self.context_invalidate();
                 self.request_workbench_sync(false);
+                self.request_notifications();
             }
             NetEvent::Disconnected { reason } => {
                 self.conn = ConnState::Disconnected;
@@ -685,6 +710,13 @@ impl AppState {
                     self.on_context_reply(&id, ok, result, error);
                     return;
                 }
+                if matches!(
+                    id.as_str(),
+                    "notifications" | "launch_agent" | "create_project" | "close_process"
+                ) {
+                    self.apply_shell_rpc(&id, ok, result, error);
+                    return;
+                }
                 if !ok {
                     if let Some(proc_id) = id.strip_prefix("conv:") {
                         if self.active_agent_process_id() == Some(proc_id) {
@@ -696,8 +728,9 @@ impl AppState {
                     }
                     if id.starts_with("diff:") {
                         self.diff_loading = false;
-                        self.diff_error =
-                            Some(error.unwrap_or_else(|| "Diff unavailable for this worktree".into()));
+                        self.diff_error = Some(
+                            error.unwrap_or_else(|| "Diff unavailable for this worktree".into()),
+                        );
                         return;
                     }
                     if let Some(err) = error {
@@ -771,6 +804,9 @@ impl AppState {
                         self.conn_detail = format!("Terminal stream stopped: {}", failed.message);
                     }
                 }
+                "notifications-changed" => {
+                    self.apply_shell_push(kind.as_str(), payload);
+                }
                 _ => {}
             },
             NetEvent::TerminalFrame(bytes) => {
@@ -799,11 +835,13 @@ impl AppState {
         let (projects, sessions, processes, worktrees) =
             workbench::project_snapshot(&held.snapshot);
         let bot_sessions = workbench::project_bot_sessions(&held.snapshot);
+        let shell_bots = workbench::project_bots(&held.snapshot);
         self.projects = projects;
         self.sessions = sessions;
         self.processes = processes;
         self.worktrees = worktrees;
         self.bots_sync_sessions(bot_sessions);
+        self.shell.sync_bots(shell_bots);
 
         if self
             .selected_project_id
@@ -973,7 +1011,11 @@ pub struct WorkbenchSnapshot {
 }"#;
 
     vec![
-        FileDiff::from_texts("crates/patterm-protocol/src/workbench.rs", old_proto, new_proto),
+        FileDiff::from_texts(
+            "crates/patterm-protocol/src/workbench.rs",
+            old_proto,
+            new_proto,
+        ),
         FileDiff::from_texts(
             "ui/crates/patterm-ui/src/terminal/compositor.rs",
             old_compositor,

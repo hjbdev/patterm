@@ -15,7 +15,10 @@ use patterm_protocol::workbench::{
 use patterm_protocol::worktrees::Worktree;
 use serde::de::DeserializeOwned;
 
-use super::types::{BotSessionEntry, ProcessEntry, ProjectEntry, SessionEntry, WorktreeEntry};
+use super::types::{
+    BotEntry, BotSessionEntry, ProcessEntry, ProjectEntry, SessionEntry, StatusLabelEntry,
+    WorktreeEntry,
+};
 
 #[derive(Clone, Debug)]
 pub struct HeldWorkbench {
@@ -140,9 +143,11 @@ fn apply_changes(snapshot: &mut WorkbenchSnapshot, changes: WorkbenchChanges) ->
     }
 
     if let Some(harnesses) = changes.harnesses {
-        if !apply_keyed(&mut snapshot.harnesses, harnesses, |h: &HarnessInstallation| {
-            h.id.as_str()
-        }) {
+        if !apply_keyed(
+            &mut snapshot.harnesses,
+            harnesses,
+            |h: &HarnessInstallation| h.id.as_str(),
+        ) {
             return false;
         }
     }
@@ -309,6 +314,11 @@ pub fn project_snapshot(
                 harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
                 model: s.model.clone(),
                 host: s.host.clone(),
+                status_label: s.status_label.as_ref().map(|label| StatusLabelEntry {
+                    name: label.name.clone(),
+                    color: label.color,
+                }),
+                asking: s.asking.clone(),
                 close_request: s.close_request.clone(),
                 snooze: s.snooze.clone(),
             });
@@ -347,11 +357,6 @@ pub fn project_snapshot(
 }
 
 /// Project the hidden `bots` and `assistant` projects into bot sessions.
-///
-/// `project_snapshot` deliberately leaves these container projects out of the
-/// regular project switcher; their sessions are not regular agent tabs either.
-/// They are the live process behind each bot, so the Bots tab reads them here
-/// to know which bot is running, in what, and how it is doing.
 pub fn project_bot_sessions(snapshot: &WorkbenchSnapshot) -> Vec<BotSessionEntry> {
     let mut out = Vec::new();
 
@@ -364,8 +369,6 @@ pub fn project_bot_sessions(snapshot: &WorkbenchSnapshot) -> Vec<BotSessionEntry
 
         for s in &pw.project_sessions {
             let process_id = s.process_id.clone().unwrap_or_default();
-            // The assistant's session keeps `bot_id = "assistant"`; fall back
-            // for older rows that predate it.
             let bot_id = s.bot_id.clone().or_else(|| {
                 (project_kind == ProjectKind::Assistant).then(|| "assistant".to_owned())
             });
@@ -394,4 +397,43 @@ pub fn project_bot_sessions(snapshot: &WorkbenchSnapshot) -> Vec<BotSessionEntry
     }
 
     out
+}
+
+/// Project bot sessions into lightweight `BotEntry` records for shell fallback state.
+pub fn project_bots(snapshot: &WorkbenchSnapshot) -> Vec<BotEntry> {
+    let mut bots = Vec::new();
+    for pw in &snapshot.projects {
+        if !matches!(
+            pw.project.project.kind,
+            ProjectKind::Bots | ProjectKind::Assistant
+        ) {
+            continue;
+        }
+        for s in &pw.project_sessions {
+            if s.exited_at.is_some()
+                || s.process_status.as_deref() == Some("closed")
+                || s.process_id.as_deref().unwrap_or("").is_empty()
+            {
+                continue;
+            }
+            let name = s
+                .title
+                .clone()
+                .or_else(|| s.display_name.clone())
+                .or_else(|| s.last_title.clone())
+                .unwrap_or_else(|| "Bot".into());
+            bots.push(BotEntry {
+                id: s.bot_id.clone().unwrap_or_else(|| s.id.clone()),
+                name,
+                project_id: pw.project.project.id.clone(),
+                project_name: pw.project.project.name.clone(),
+                session_id: Some(s.id.clone()),
+                process_id: s.process_id.clone(),
+                harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
+                model: s.model.clone(),
+                host: s.host.clone(),
+            });
+        }
+    }
+    bots
 }

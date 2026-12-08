@@ -3,6 +3,7 @@
 use patterm_protocol::conversation::{MessageKind, Role};
 use patterm_protocol::projects::ProjectKind;
 use patterm_protocol::snooze::AgentSnooze;
+use patterm_protocol::status_labels::StatusLabelColor;
 use patterm_protocol::workbench::CloseRequestDto;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,10 +51,43 @@ pub struct SessionEntry {
     pub harness: String,
     pub model: Option<String>,
     pub host: Option<String>,
+    /// The label pinned on a running agent, such as "Waiting for review".
+    pub status_label: Option<StatusLabelEntry>,
+    /// What an agent waiting on the user asks, in one line.
+    pub asking: Option<String>,
     /// The agent asked to be closed and awaits the owner's answer.
     pub close_request: Option<CloseRequestDto>,
     /// Snoozed until its next message, or woken with a reminder still to dismiss.
     pub snooze: Option<AgentSnooze>,
+}
+
+impl SessionEntry {
+    pub fn is_snoozed(&self) -> bool {
+        self.snooze
+            .as_ref()
+            .is_some_and(|s| s.snoozed_at.is_some())
+    }
+}
+
+/// A status label as a session row shows it.
+#[derive(Clone, Debug)]
+pub struct StatusLabelEntry {
+    pub name: String,
+    pub color: StatusLabelColor,
+}
+
+/// A bot entry projected from workbench for mobile shell compatibility.
+#[derive(Clone, Debug)]
+pub struct BotEntry {
+    pub id: String,
+    pub name: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub session_id: Option<String>,
+    pub process_id: Option<String>,
+    pub harness: String,
+    pub model: Option<String>,
+    pub host: Option<String>,
 }
 
 #[derive(Clone, Debug)]

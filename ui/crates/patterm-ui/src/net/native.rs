@@ -14,7 +14,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
-use super::{EventSink, NetCommand, NetEvent, build_ws_payload, origin_of, parse_ws_text, ws_url_of};
+use super::{
+    EventSink, NetCommand, NetEvent, build_ws_payload, origin_of, parse_ws_text, ws_url_of,
+};
 
 #[derive(Clone)]
 pub struct NativeNet {
@@ -49,11 +51,7 @@ struct SharedHttp {
     sink: EventSink,
 }
 
-async fn run_loop(
-    server_url: String,
-    mut rx: UnboundedReceiver<NetCommand>,
-    sink: EventSink,
-) {
+async fn run_loop(server_url: String, mut rx: UnboundedReceiver<NetCommand>, sink: EventSink) {
     let origin = origin_of(&server_url);
     let ws_url = ws_url_of(&server_url);
     let http = reqwest::Client::builder()
@@ -272,7 +270,12 @@ async fn wait_or_command(
 
 async fn check_session(shared: &SharedHttp) -> Result<Option<ServerSession>, String> {
     let url = format!("{}/api/session", shared.server_url);
-    let resp = shared.http.get(&url).send().await.map_err(|e| e.to_string())?;
+    let resp = shared
+        .http
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Ok(None);
     }
@@ -338,7 +341,12 @@ async fn perform_sign_in(shared: &SharedHttp, password: &str) -> Option<String> 
     }
 }
 
-fn spawn_http_get(shared: std::sync::Arc<SharedHttp>, id: String, path: String) {
+fn spawn_http_post(
+    shared: std::sync::Arc<SharedHttp>,
+    id: String,
+    path: String,
+    body: Option<Value>,
+) {
     tokio::spawn(async move {
         let url = if path.starts_with("http://") || path.starts_with("https://") {
             path
@@ -347,7 +355,11 @@ fn spawn_http_get(shared: std::sync::Arc<SharedHttp>, id: String, path: String) 
         } else {
             format!("{}/{}", shared.server_url, path)
         };
-        match shared.http.get(&url).send().await {
+        let mut req = shared.http.post(&url).header(ORIGIN, &shared.origin);
+        if let Some(body) = &body {
+            req = req.json(body);
+        }
+        match req.send().await {
             Ok(resp) => {
                 let status = resp.status();
                 if status == StatusCode::UNAUTHORIZED {
@@ -362,6 +374,12 @@ fn spawn_http_get(shared: std::sync::Arc<SharedHttp>, id: String, path: String) 
                             id,
                             ok: true,
                             result: Some(val),
+                            error: None,
+                        }),
+                        Err(_) if text.trim().is_empty() => (shared.sink)(NetEvent::RpcReply {
+                            id,
+                            ok: true,
+                            result: Some(Value::Null),
                             error: None,
                         }),
                         Err(e) => (shared.sink)(NetEvent::RpcReply {
@@ -394,7 +412,7 @@ fn spawn_http_get(shared: std::sync::Arc<SharedHttp>, id: String, path: String) 
     });
 }
 
-fn spawn_http_post(shared: std::sync::Arc<SharedHttp>, id: String, path: String, body: Value) {
+fn spawn_http_get(shared: std::sync::Arc<SharedHttp>, id: String, path: String) {
     tokio::spawn(async move {
         let url = if path.starts_with("http://") || path.starts_with("https://") {
             path
@@ -403,14 +421,7 @@ fn spawn_http_post(shared: std::sync::Arc<SharedHttp>, id: String, path: String,
         } else {
             format!("{}/{}", shared.server_url, path)
         };
-        match shared
-            .http
-            .post(&url)
-            .header(ORIGIN, &shared.origin)
-            .json(&body)
-            .send()
-            .await
-        {
+        match shared.http.get(&url).send().await {
             Ok(resp) => {
                 let status = resp.status();
                 if status == StatusCode::UNAUTHORIZED {

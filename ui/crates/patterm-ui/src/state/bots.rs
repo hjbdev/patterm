@@ -365,6 +365,8 @@ impl AppState {
     pub fn select_bot(&mut self, bot_id: &str) {
         self.drawer_open = false;
         self.project_menu_open = false;
+        self.shell.bot_picker_open = false;
+        self.shell.select_bot(bot_id);
         self.tab = Tab::Bots;
         let changed = self.bots.selected_bot_id.as_deref() != Some(bot_id);
         self.bots.selected_bot_id = Some(bot_id.to_owned());
@@ -377,9 +379,9 @@ impl AppState {
         self.enter_mobile_detail();
     }
 
-    /// Return to the mobile bot picker without leaving the Bots tab.
+    /// Open the mobile bot picker sheet without leaving the Bots tab.
     pub fn show_bot_picker(&mut self) {
-        self.bots.picker_open = true;
+        self.shell.bot_picker_open = true;
     }
 
     pub(crate) fn bots_ensure_conversation(&mut self) {
