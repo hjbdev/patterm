@@ -18,9 +18,15 @@
         <CircleDot class="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />Group by status
       </DropdownMenuCheckboxItem>
       <!-- One grouping at a time; with neither, All agents keeps the order you give it. -->
-      <DropdownMenuCheckboxItem v-if="sidebar.allAgents.value" :model-value="expansion.view.value.groupByProject" class="gap-2 text-[14px]" @update:model-value="setGrouping('project', Boolean($event))" @select.prevent>
-        <CalendarDays class="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />Group by day and project
-      </DropdownMenuCheckboxItem>
+      <template v-if="sidebar.allAgents.value">
+        <DropdownMenuCheckboxItem :model-value="expansion.view.value.groupByDay" class="gap-2 text-[14px]" @update:model-value="setGrouping('day', Boolean($event))" @select.prevent>
+          <CalendarDays class="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />Group by day
+        </DropdownMenuCheckboxItem>
+        <!-- Within each day; off, a day's agents mix across projects. -->
+        <DropdownMenuCheckboxItem v-if="expansion.view.value.groupByDay" v-model="expansion.view.value.groupByProject" class="gap-2 pl-8 text-[14px]" @select.prevent>
+          <FolderKanban class="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />Then by project
+        </DropdownMenuCheckboxItem>
+      </template>
       <DropdownMenuCheckboxItem v-model="expansion.view.value.sortByActivity" class="gap-2 text-[14px]" @select.prevent>
         <ArrowDownWideNarrow class="h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />Sort by recent activity
       </DropdownMenuCheckboxItem>
@@ -45,7 +51,7 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
-import { ArrowDownWideNarrow, Bot, CalendarDays, ChevronDown, CircleDot, EyeOff, ListTree, Moon, SlidersHorizontal } from 'lucide-vue-next';
+import { ArrowDownWideNarrow, Bot, CalendarDays, ChevronDown, CircleDot, EyeOff, FolderKanban, ListTree, Moon, SlidersHorizontal } from 'lucide-vue-next';
 import { setShowBotAgents, showBotAgents } from '../../Composables/useBots';
 import { useSidebarExpansion } from '../../Composables/useSidebarExpansion';
 import { setShowSnoozed, showSnoozed } from '../../Composables/useSnooze';
@@ -58,13 +64,13 @@ import { useSidebar } from './sidebarContext';
 defineProps<{ label?: string; triggerClass?: string }>();
 const sidebar = useSidebar();
 const expansion = useSidebarExpansion(() => sidebar.expansionScope.value);
-const groupingByStatus = computed(() => expansion.view.value.groupByStatus && !(sidebar.allAgents.value && expansion.view.value.groupByProject));
+const groupingByStatus = computed(() => expansion.view.value.groupByStatus && !(sidebar.allAgents.value && expansion.view.value.groupByDay));
 
-// Grouping by status and by project take turns.
-function setGrouping(by: 'status' | 'project', on: boolean): void {
+// Grouping by status and by day take turns.
+function setGrouping(by: 'status' | 'day', on: boolean): void {
   const state = expansion.view.value;
   if (by === 'status') state.groupByStatus = on;
-  else state.groupByProject = on;
-  if (on) state[by === 'status' ? 'groupByProject' : 'groupByStatus'] = false;
+  else state.groupByDay = on;
+  if (on) state[by === 'status' ? 'groupByDay' : 'groupByStatus'] = false;
 }
 </script>

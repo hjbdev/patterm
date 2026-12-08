@@ -456,7 +456,7 @@ const currentStripTabs = computed(() => buildStripTabs(
   currentTabLayout.value
 ));
 const allAgentsOptions = useSidebarExpansion(() => ALL_AGENTS_SCOPE);
-const groupedByProject = computed(() => showingAll.value && allAgentsOptions.view.value.groupByProject);
+const groupedByProject = computed(() => showingAll.value && allAgentsOptions.view.value.groupByDay && allAgentsOptions.view.value.groupByProject);
 const shownStripTabs = computed(() => {
   const asleep = currentStripTabs.value.filter(tabSnoozed);
   const listed = showSnoozed.value ? currentStripTabs.value : currentStripTabs.value.filter((tab) => !tabSnoozed(tab));

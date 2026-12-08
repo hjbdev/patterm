@@ -14,8 +14,10 @@ export interface SidebarView {
   groupByStatus: boolean;
   // Newest activity first within each group, instead of the order you give it.
   sortByActivity: boolean;
-  // Only while showing all agents: the list groups by day of last activity,
-  // then project. Off, it keeps the order you give it.
+  // Only while showing all agents: the list groups by day of last activity.
+  // Off, it keeps the order you give it.
+  groupByDay: boolean;
+  // With days on, each day splits by project too.
   groupByProject: boolean;
   // Subagents and servers listed under their agent. Off, the list is flatter,
   // and each agent's header still lists them.
@@ -24,7 +26,7 @@ export interface SidebarView {
   hideWorking: boolean;
 }
 
-const VIEW_DEFAULTS: SidebarView = { groupByStatus: false, sortByActivity: false, groupByProject: true, members: true, hideWorking: false };
+const VIEW_DEFAULTS: SidebarView = { groupByStatus: false, sortByActivity: false, groupByDay: true, groupByProject: false, members: true, hideWorking: false };
 const KEY_PREFIX = 'patterm.sidebar.expansion.';
 const VIEW_KEY = 'patterm.sidebar.view';
 
@@ -41,6 +43,12 @@ function pickView(value: Record<string, unknown> | null): SidebarView {
   const view = { ...VIEW_DEFAULTS };
   for (const key of Object.keys(VIEW_DEFAULTS) as (keyof SidebarView)[]) {
     if (typeof value?.[key] === 'boolean') view[key] = value[key];
+  }
+  // groupByProject once meant days and projects together; it now carries
+  // over as days alone.
+  if (typeof value?.groupByDay !== 'boolean' && typeof value?.groupByProject === 'boolean') {
+    view.groupByDay = value.groupByProject;
+    view.groupByProject = false;
   }
   return view;
 }
