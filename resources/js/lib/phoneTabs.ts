@@ -54,3 +54,13 @@ if (typeof document !== 'undefined') {
   // Focus moving between two fields passes through the body for a moment.
   document.addEventListener('focusout', () => { queueMicrotask(update); });
 }
+
+// Threads and a project's own list share the project's URL, so each history
+// entry remembers which of the two it showed, and Back returns to the same one.
+const THREADS_STATE = 'phoneThreads';
+export function phoneThreadsEntry(): boolean {
+  return history.state?.[THREADS_STATE] === true;
+}
+export function rememberPhoneThreads(threads: boolean): void {
+  if (phoneThreadsEntry() !== threads) history.replaceState({ ...history.state, [THREADS_STATE]: threads }, '');
+}

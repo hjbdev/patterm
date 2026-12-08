@@ -125,8 +125,9 @@ function select(tab: PhoneTab): void {
   if (tab === 'projects' || !projectId) {
     void router.push({ name: 'projects' });
   } else if (tab === 'threads') {
-    allAgents.active = true;
-    void router.push({ name: 'project', params: { projectId } });
+    // The layout turns All agents on from the new entry's state. Forced, so
+    // Threads gets its own entry even over the same project's list.
+    void router.push({ name: 'project', params: { projectId }, state: { phoneThreads: true }, force: true });
   } else if (tab === 'library') {
     void router.push({ name: 'library', params: { projectId } });
   } else {

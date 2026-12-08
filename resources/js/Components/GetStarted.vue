@@ -103,7 +103,8 @@
               <p v-if="!installed.length">Install an agent first.</p>
               <template v-else>
                 <p v-if="placement === 'page'">Open a project and press <b class="font-medium text-foreground/90">+</b>.</p>
-                <p v-else>Press <b class="font-medium text-foreground/90">+</b> {{ LAUNCH_HINT[placement] }}.</p>
+                <p v-else-if="placement === 'phone'">Press <b class="font-medium text-foreground/90">New conversation</b> at the top of the list.</p>
+                <p v-else>Press <b class="font-medium text-foreground/90">+</b> next to the project name.</p>
                 <div v-if="placement !== 'page'">
                   <Button variant="outline" size="sm" class="h-7 px-2.5 text-[12px]" @click="pointAtLaunch">Show</Button>
                 </div>
@@ -133,7 +134,7 @@ import { Button } from './ui/button';
 // already true, so steps tick by themselves. Where it shows decides how it
 // points at the + that starts an agent:
 //   docked: above the sidebar's footer, with + next to the project name;
-//   phone: at the top of a phone's list, with + at the bottom;
+//   phone: at the top of a phone's list, under its New conversation button;
 //   page: on the Projects page, which has no + of its own.
 type GetStartedPlacement = 'docked' | 'phone' | 'page';
 const props = defineProps<{ placement: GetStartedPlacement }>();
@@ -144,11 +145,6 @@ const ICON_BUTTON = 'flex h-7 w-7 shrink-0 items-center justify-center rounded-m
 const { projects, refresh } = useWorkbench();
 const { pickProject } = useWorkbenchNavigation();
 const { status, finished, collapsed, recheck, dismiss } = useOnboarding();
-const LAUNCH_HINT: Record<GetStartedPlacement, string> = {
-  docked: 'next to the project name',
-  phone: 'at the bottom of the screen',
-  page: ''
-};
 const REOPEN_HINT: Record<GetStartedPlacement, string> = {
   docked: 'Reopen it from the dock.',
   phone: 'Reopen it from Library.',

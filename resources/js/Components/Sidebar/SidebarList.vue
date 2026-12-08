@@ -52,7 +52,7 @@
           <Search class="h-[19px] w-[19px]" />
         </button>
         <NotificationTray trigger-class="h-11 w-11 rounded-lg [&_svg]:h-[19px] [&_svg]:w-[19px]" />
-        <button type="button" :class="[PHONE_ACTION, 'text-foreground']" aria-label="New conversation" @click="openNewConversation()">
+        <button type="button" :class="[PHONE_ACTION, 'text-foreground', launchPointed && 'launch-pulse']" aria-label="New conversation" @click="openNewConversation()">
           <SquarePen class="h-[19px] w-[19px]" />
         </button>
       </div>

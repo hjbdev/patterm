@@ -62,11 +62,13 @@ const processTab = computed(() => sidebar.tabs.value.find((candidate) => candida
 const processPortLabel = computed(() => props.process ? processPort(props.process) : null);
 const processName = computed(() => props.process ? serverLabel(props.process.name, processPortLabel.value) : '');
 
-// Back to the list the page opened from, or to the list in its place when the
-// page was opened some other way, such as from a notification.
+// Back to the list or the Library the page opened from, or to the list in its
+// place when the page was opened some other way, such as from a notification.
 function back(): void {
   const list = router.resolve({ name: 'project', params: { projectId: props.projectId } });
-  if (router.options.history.state.back === list.fullPath) router.back();
+  const library = router.resolve({ name: 'library', params: { projectId: props.projectId } });
+  const from = router.options.history.state.back;
+  if (from === list.fullPath || from === library.fullPath) router.back();
   else void router.replace(list);
 }
 

@@ -95,6 +95,7 @@
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue';
+import { useEventListener } from '@vueuse/core';
 import { RouterView } from 'vue-router';
 import CloseConfirmDialog from '../Components/CloseConfirmDialog.vue';
 import SnoozeDialog from '../Components/SnoozeDialog.vue';
@@ -112,7 +113,7 @@ import SidebarModeRail from '../Components/Sidebar/SidebarModeRail.vue';
 import ProjectActionDialogs from '../Components/ProjectActionDialogs.vue';
 import WorkbenchSidebar from '../Components/Sidebar/WorkbenchSidebar.vue';
 import { phoneLayout } from '../lib/phoneLayout';
-import { phoneTabFor, phoneTyping } from '../lib/phoneTabs';
+import { phoneTabFor, phoneThreadsEntry, phoneTyping, rememberPhoneThreads } from '../lib/phoneTabs';
 import { provideSidebarContext } from '../Components/Sidebar/sidebarContext';
 import { TooltipProvider } from '../Components/ui/tooltip';
 import { APPEARANCE_SETTINGS_CHANGED_EVENT, applyUiFont, DEFAULT_APPEARANCE_SETTINGS, lastKnownAppearanceSettings, loadAppearanceSettings, normalizeAppearanceSettings, type AppearanceSettings } from '../appearance/AppearanceSettings';
@@ -204,6 +205,17 @@ const mobile = phoneLayout;
 // A phone's tab bar shows under the pages that belong to a tab, and gives a
 // text field the bottom of the screen while you type.
 const phoneTabsShown = computed(() => mobile.value && !phoneTyping.value && phoneTabFor(route, allAgents.active) !== null);
+// On a phone, a project's URL shows Threads or the project's own list as its
+// history entry recorded, and switching in place updates the entry.
+function syncPhoneThreads(): void {
+  if (mobile.value && route.name === 'project') allAgents.active = phoneThreadsEntry();
+}
+syncPhoneThreads();
+onBeforeUnmount(router.afterEach(syncPhoneThreads));
+useEventListener(window, 'popstate', syncPhoneThreads);
+watch(() => allAgents.active, (threads) => {
+  if (mobile.value && route.name === 'project') rememberPhoneThreads(threads);
+});
 const showStandalonePage = computed(() => !activeProjectId.value || route.name === 'settings' || route.name === 'usage' || route.name === 'routines' || route.name === 'routineLog');
 // Pages opened over a phone's list, and where Back goes from each when
 // there's nothing in the project to step back to: up to the Library, or from

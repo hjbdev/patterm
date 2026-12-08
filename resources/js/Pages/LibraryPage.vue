@@ -2,7 +2,7 @@
   <!-- A phone's Library: the project's pages first, then Patterm's app-wide
        destinations under a calm divider. A desktop opens the project's rows
        in the sidebar's Library menu. -->
-  <div class="h-full min-h-0 overflow-y-auto">
+  <div class="h-full min-h-0 overflow-y-auto" data-phone-scroll>
     <nav aria-label="Library" class="mx-auto w-full max-w-xl px-2 pb-[calc(1.5rem+env(safe-area-inset-bottom))] pt-px sm:px-6 sm:pt-6">
       <h1 v-if="!phoneLayout" class="mb-2 px-3 text-[14.5px] font-medium">Library</h1>
       <p v-else class="px-3 pb-1 pt-2 text-[11.5px] font-medium uppercase tracking-wider text-muted-foreground/70">Project</p>
