@@ -17,7 +17,7 @@ mod patterm_kit_imports {
 }
 
 use crate::net::{NetClient, default_server_url};
-use crate::state::{AppState, MobileScreen, Tab};
+use crate::state::{AppState, MobileScreen, MobileSection, Tab};
 use crate::terminal::TerminalCompositor;
 
 const SCENES: &[(&str, fn(&mut AppState))] = &[
@@ -28,27 +28,57 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
     ("mobile-home", |s| {
         s.tab = Tab::Conversation;
         s.mobile_screen = MobileScreen::Home;
+        s.shell.mobile_section = MobileSection::Threads;
         s.drawer_open = false;
         s.project_menu_open = false;
     }),
     ("mobile", |s| {
         s.tab = Tab::Conversation;
         s.mobile_screen = MobileScreen::Detail;
+        s.shell.mobile_section = MobileSection::Threads;
         s.drawer_open = false;
         s.project_menu_open = false;
     }),
     ("terminal", |s| {
         s.tab = Tab::Terminal;
         s.mobile_screen = MobileScreen::Detail;
+        s.shell.mobile_section = MobileSection::Terminals;
     }),
     ("diff", |s| {
         s.tab = Tab::Diff;
         s.mobile_screen = MobileScreen::Detail;
+        s.shell.mobile_section = MobileSection::Diff;
         s.toggle_diff_mode(DiffMode::Split);
     }),
     ("figure", |s| {
         s.tab = Tab::Figure;
         s.mobile_screen = MobileScreen::Detail;
+        s.shell.mobile_section = MobileSection::Threads;
+    }),
+    ("mobile-bots", |s| {
+        s.mobile_screen = MobileScreen::Detail;
+        s.shell.mobile_section = MobileSection::Bots;
+    }),
+    ("mobile-context", |s| {
+        s.mobile_screen = MobileScreen::Home;
+        s.shell.mobile_section = MobileSection::Context;
+    }),
+    ("mobile-picker", |s| {
+        s.mobile_screen = MobileScreen::Detail;
+        s.shell.mobile_section = MobileSection::Bots;
+        s.shell.bot_picker_open = true;
+    }),
+    ("launch-agent", |s| {
+        s.open_new_agent();
+    }),
+    ("new-project", |s| {
+        s.open_new_project();
+    }),
+    ("notifications", |s| {
+        s.shell.notification_tray_open = true;
+    }),
+    ("confirm-close", |s| {
+        s.ask_close_session("sess_rune_spike");
     }),
 ];
 

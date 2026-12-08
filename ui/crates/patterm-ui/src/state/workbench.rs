@@ -15,7 +15,9 @@ use patterm_protocol::workbench::{
 use patterm_protocol::worktrees::Worktree;
 use serde::de::DeserializeOwned;
 
-use super::types::{ProcessEntry, ProjectEntry, SessionEntry, WorktreeEntry};
+use super::types::{
+    BotEntry, ProcessEntry, ProjectEntry, SessionEntry, StatusLabelEntry, WorktreeEntry,
+};
 
 #[derive(Clone, Debug)]
 pub struct HeldWorkbench {
@@ -140,9 +142,11 @@ fn apply_changes(snapshot: &mut WorkbenchSnapshot, changes: WorkbenchChanges) ->
     }
 
     if let Some(harnesses) = changes.harnesses {
-        if !apply_keyed(&mut snapshot.harnesses, harnesses, |h: &HarnessInstallation| {
-            h.id.as_str()
-        }) {
+        if !apply_keyed(
+            &mut snapshot.harnesses,
+            harnesses,
+            |h: &HarnessInstallation| h.id.as_str(),
+        ) {
             return false;
         }
     }
@@ -309,6 +313,13 @@ pub fn project_snapshot(
                 harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
                 model: s.model.clone(),
                 host: s.host.clone(),
+                status_label: s.status_label.as_ref().map(|label| StatusLabelEntry {
+                    name: label.name.clone(),
+                    color: label.color,
+                }),
+                asking: s.asking.clone(),
+                close_request: s.close_request.as_ref().map(|req| req.summary.clone()),
+                snoozed: s.snooze.is_some(),
             });
         }
 
@@ -342,4 +353,45 @@ pub fn project_snapshot(
     }
 
     (projects, sessions, processes, worktrees)
+}
+
+/// Project the bot sessions (the hidden Bots and Assistant projects) into the
+/// mobile Bots tab's list. `session_id`/`process_id` stay attached so the bot
+/// chat integration can open the real conversation.
+pub fn project_bots(snapshot: &WorkbenchSnapshot) -> Vec<BotEntry> {
+    let mut bots = Vec::new();
+    for pw in &snapshot.projects {
+        if !matches!(
+            pw.project.project.kind,
+            ProjectKind::Bots | ProjectKind::Assistant
+        ) {
+            continue;
+        }
+        for s in &pw.project_sessions {
+            if s.exited_at.is_some()
+                || s.process_status.as_deref() == Some("closed")
+                || s.process_id.as_deref().unwrap_or("").is_empty()
+            {
+                continue;
+            }
+            let name = s
+                .title
+                .clone()
+                .or_else(|| s.display_name.clone())
+                .or_else(|| s.last_title.clone())
+                .unwrap_or_else(|| "Bot".into());
+            bots.push(BotEntry {
+                id: s.bot_id.clone().unwrap_or_else(|| s.id.clone()),
+                name,
+                project_id: pw.project.project.id.clone(),
+                project_name: pw.project.project.name.clone(),
+                session_id: Some(s.id.clone()),
+                process_id: s.process_id.clone(),
+                harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
+                model: s.model.clone(),
+                host: s.host.clone(),
+            });
+        }
+    }
+    bots
 }

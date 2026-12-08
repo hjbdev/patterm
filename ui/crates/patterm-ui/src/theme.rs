@@ -239,6 +239,36 @@ pub mod icons {
         body: r#"<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8M21 3v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
     };
 
+    pub static BELL: Icon = Icon {
+        name: "bell",
+        view: 24.0,
+        body: r#"<path d="M18 8a6 6 0 1 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
+
+    pub static BOT: Icon = Icon {
+        name: "bot",
+        view: 24.0,
+        body: r#"<rect x="4" y="8" width="16" height="12" rx="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 4v4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="9" cy="14" r="1.3" fill="currentColor"/><circle cx="15" cy="14" r="1.3" fill="currentColor"/>"#,
+    };
+
+    pub static MORE: Icon = Icon {
+        name: "more",
+        view: 24.0,
+        body: r#"<circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/>"#,
+    };
+
+    pub static CLOCK: Icon = Icon {
+        name: "clock",
+        view: 24.0,
+        body: r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
+
+    pub static LAYERS: Icon = Icon {
+        name: "layers",
+        view: 24.0,
+        body: r#"<path d="M12 3 3 8l9 5 9-5-9-5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="m3 13 9 5 9-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
+
     pub fn harness_icon(harness: &str) -> &'static Icon {
         let lower = harness.to_ascii_lowercase();
         if lower.contains("claude") {

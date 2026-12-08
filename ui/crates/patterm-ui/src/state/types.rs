@@ -2,6 +2,7 @@
 
 use patterm_protocol::conversation::{MessageKind, Role};
 use patterm_protocol::projects::ProjectKind;
+use patterm_protocol::status_labels::StatusLabelColor;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -43,6 +44,36 @@ pub struct SessionEntry {
     pub process_id: String,
     pub status: String,
     pub activity: String,
+    pub harness: String,
+    pub model: Option<String>,
+    pub host: Option<String>,
+    /// The label pinned on a running agent, such as "Waiting for review".
+    pub status_label: Option<StatusLabelEntry>,
+    /// What an agent waiting on the user asks, in one line.
+    pub asking: Option<String>,
+    /// The summary of a close request the agent is waiting on.
+    pub close_request: Option<String>,
+    /// The agent is snoozed until its next message.
+    pub snoozed: bool,
+}
+
+/// A status label as a session row shows it.
+#[derive(Clone, Debug)]
+pub struct StatusLabelEntry {
+    pub name: String,
+    pub color: StatusLabelColor,
+}
+
+/// A bot shown in the mobile Bots tab and picker. `session_id` and
+/// `process_id` are the live hooks `rune-w1-bots` plugs into.
+#[derive(Clone, Debug)]
+pub struct BotEntry {
+    pub id: String,
+    pub name: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub session_id: Option<String>,
+    pub process_id: Option<String>,
     pub harness: String,
     pub model: Option<String>,
     pub host: Option<String>,

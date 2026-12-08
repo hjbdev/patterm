@@ -9,7 +9,10 @@ use serde_json::{Value, json};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen_futures::{JsFuture, spawn_local};
-use web_sys::{BinaryType, CloseEvent, ErrorEvent, Headers, MessageEvent, RequestCredentials, RequestInit, Response, WebSocket};
+use web_sys::{
+    BinaryType, CloseEvent, ErrorEvent, Headers, MessageEvent, RequestCredentials, RequestInit,
+    Response, WebSocket,
+};
 
 use super::{EventSink, NetCommand, NetEvent, build_ws_payload, parse_ws_text};
 
@@ -66,6 +69,12 @@ impl WebNet {
                     http_get(state, id, path).await;
                 });
             }
+            NetCommand::HttpPost { id, path, body } => {
+                let state = self.state.clone();
+                spawn_local(async move {
+                    http_post(state, id, path, body).await;
+                });
+            }
             NetCommand::Reconnect => {
                 connect_flow(self.state.clone());
             }
@@ -76,7 +85,11 @@ impl WebNet {
                 let Some((client_id, payload)) = build_ws_payload(ws_id, &other) else {
                     return;
                 };
-                if let Some(ws) = st.ws.as_ref().filter(|w| w.ready_state() == WebSocket::OPEN) {
+                if let Some(ws) = st
+                    .ws
+                    .as_ref()
+                    .filter(|w| w.ready_state() == WebSocket::OPEN)
+                {
                     st.pending.borrow_mut().insert(ws_id, client_id.clone());
                     if let Err(err) = ws.send_with_str(&payload) {
                         st.pending.borrow_mut().remove(&ws_id);
@@ -314,6 +327,59 @@ async fn http_get(state: Rc<RefCell<WebState>>, id: String, path: String) {
     match fetch_text("GET", &url, None).await {
         Ok((status, text)) if (200..300).contains(&status) => {
             match serde_json::from_str::<Value>(&text) {
+                Ok(val) => (sink)(NetEvent::RpcReply {
+                    id,
+                    ok: true,
+                    result: Some(val),
+                    error: None,
+                }),
+                Err(err) => (sink)(NetEvent::RpcReply {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some(format!("JSON decode error: {err}")),
+                }),
+            }
+        }
+        Ok((status, text)) => {
+            if status == 401 {
+                (sink)(NetEvent::AuthRequired {
+                    detail: "Sign in required (401)".to_owned(),
+                });
+            }
+            let msg = serde_json::from_str::<Value>(&text)
+                .ok()
+                .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_else(|| format!("HTTP {status}"));
+            (sink)(NetEvent::RpcReply {
+                id,
+                ok: false,
+                result: None,
+                error: Some(msg),
+            });
+        }
+        Err(err) => (sink)(NetEvent::RpcReply {
+            id,
+            ok: false,
+            result: None,
+            error: Some(err),
+        }),
+    }
+}
+
+async fn http_post(state: Rc<RefCell<WebState>>, id: String, path: String, body: Option<Value>) {
+    let server_url = state.borrow().server_url.clone();
+    let sink = state.borrow().sink.clone();
+    let url = api_url(&server_url, &path);
+    let text_body = body.map(|b| b.to_string());
+    match fetch_text("POST", &url, text_body.as_deref()).await {
+        Ok((status, text)) if (200..300).contains(&status) => {
+            let parsed = if text.trim().is_empty() {
+                Ok(Value::Null)
+            } else {
+                serde_json::from_str::<Value>(&text)
+            };
+            match parsed {
                 Ok(val) => (sink)(NetEvent::RpcReply {
                     id,
                     ok: true,

@@ -24,6 +24,11 @@ pub enum NetCommand {
         id: String,
         path: String,
     },
+    HttpPost {
+        id: String,
+        path: String,
+        body: Option<Value>,
+    },
     TerminalSubscribe {
         process_id: String,
         cols: u16,
@@ -138,14 +143,13 @@ pub(crate) fn ws_url_of(server_url: &str) -> String {
     }
 }
 
-pub(crate) fn build_ws_payload(
-    ws_id: u64,
-    cmd: &NetCommand,
-) -> Option<(String, String)> {
+pub(crate) fn build_ws_payload(ws_id: u64, cmd: &NetCommand) -> Option<(String, String)> {
     let (client_id, channel, args) = match cmd {
-        NetCommand::Rpc { id, tool, arguments } => {
-            (id.clone(), tool.as_str(), arguments.clone())
-        }
+        NetCommand::Rpc {
+            id,
+            tool,
+            arguments,
+        } => (id.clone(), tool.as_str(), arguments.clone()),
         NetCommand::TerminalSubscribe {
             process_id,
             cols,
@@ -191,7 +195,10 @@ pub(crate) fn build_ws_payload(
             "patterm:terminal:take-control",
             json!({ "process_id": process_id }),
         ),
-        NetCommand::SignIn { .. } | NetCommand::HttpGet { .. } | NetCommand::Reconnect => {
+        NetCommand::SignIn { .. }
+        | NetCommand::HttpGet { .. }
+        | NetCommand::HttpPost { .. }
+        | NetCommand::Reconnect => {
             return None;
         }
     };
@@ -204,10 +211,7 @@ pub(crate) fn build_ws_payload(
     Some((client_id, req.to_string()))
 }
 
-pub(crate) fn parse_ws_text(
-    text: &str,
-    pending: &mut HashMap<u64, String>,
-) -> Option<NetEvent> {
+pub(crate) fn parse_ws_text(text: &str, pending: &mut HashMap<u64, String>) -> Option<NetEvent> {
     let val: Value = serde_json::from_str(text).ok()?;
     if let Some(kind) = val.get("event").and_then(Value::as_str) {
         let payload = val.get("payload").cloned().unwrap_or(Value::Null);
