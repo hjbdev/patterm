@@ -223,13 +223,63 @@ impl GlyphAtlas {
 
 struct GpuState {
     device_key: DeviceKey,
-    format: wgpu::TextureFormat,
-    pipeline: wgpu::RenderPipeline,
+    shader: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
+    pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     uniform_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     atlas: GlyphAtlas,
     instance_buf: wgpu::Buffer,
     instance_cap: usize,
+}
+
+impl GpuState {
+    fn ensure_pipeline(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.pipelines.contains_key(&format) {
+            return;
+        }
+        let vertex_attrs = wgpu::vertex_attr_array![
+            0 => Float32x4,
+            1 => Float32x4,
+            2 => Float32x4,
+            3 => Float32x4,
+            4 => Float32x4,
+            5 => Float32x4,
+        ];
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("patterm-term-pipeline"),
+            layout: Some(&self.pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: size_of::<CellInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &vertex_attrs,
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &self.shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleStrip,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.pipelines.insert(format, pipeline);
+    }
 }
 
 #[derive(Default)]
@@ -250,12 +300,11 @@ impl TerminalCompositor {
     }
 
     fn ensure_gpu(&mut self, device: &wgpu::Device, device_key: DeviceKey, format: wgpu::TextureFormat) {
-        let rebuild = match &self.gpu {
-            Some(g) => g.device_key != device_key || g.format != format,
-            None => true,
-        };
-        if !rebuild {
-            return;
+        if let Some(gpu) = self.gpu.as_mut() {
+            if gpu.device_key == device_key {
+                gpu.ensure_pipeline(device, format);
+                return;
+            }
         }
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -299,48 +348,6 @@ impl TerminalCompositor {
             label: Some("patterm-term-pipeline-layout"),
             bind_group_layouts: &[Some(&bind_layout)],
             immediate_size: 0,
-        });
-
-        let vertex_attrs = wgpu::vertex_attr_array![
-            0 => Float32x4,
-            1 => Float32x4,
-            2 => Float32x4,
-            3 => Float32x4,
-            4 => Float32x4,
-            5 => Float32x4,
-        ];
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("patterm-term-pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: size_of::<CellInstance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &vertex_attrs,
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
         });
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -388,16 +395,19 @@ impl TerminalCompositor {
             ],
         });
 
-        self.gpu = Some(GpuState {
+        let mut gpu = GpuState {
             device_key,
-            format,
-            pipeline,
+            shader,
+            pipeline_layout,
+            pipelines: HashMap::new(),
             uniform_buf,
             bind_group,
             atlas,
             instance_buf,
             instance_cap: initial_cap,
-        });
+        };
+        gpu.ensure_pipeline(device, format);
+        self.gpu = Some(gpu);
         self.last_grid_gen = 0;
     }
 
@@ -553,11 +563,21 @@ impl TerminalCompositor {
         self.last_origin = origin_key;
     }
 
-    fn draw_slot(&self, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, site: &EffectSite<'_>) {
+    fn draw_slot(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pass: &mut wgpu::RenderPass<'_>,
+        site: &EffectSite<'_>,
+    ) {
         if self.instance_count == 0 {
             return;
         }
-        let Some(gpu) = self.gpu.as_ref() else {
+        let Some(gpu) = self.gpu.as_mut() else {
+            return;
+        };
+        gpu.ensure_pipeline(device, site.format);
+        let Some(pipeline) = gpu.pipelines.get(&site.format) else {
             return;
         };
 
@@ -578,7 +598,7 @@ impl TerminalCompositor {
         queue.write_buffer(&gpu.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
 
         pass.set_scissor_rect(site.scissor[0], site.scissor[1], site.scissor[2], site.scissor[3]);
-        pass.set_pipeline(&gpu.pipeline);
+        pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &gpu.bind_group, &[]);
         pass.set_vertex_buffer(0, gpu.instance_buf.slice(..));
         pass.draw(0..4, 0..self.instance_count);
@@ -617,7 +637,7 @@ impl<S: TerminalProvider + 'static> Compositor<S> for TerminalCompositor {
         f.ui.prepare(device, queue, &mut f.rt.text.atlas, &f.rt.instances, f.size);
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
             if active && site.mark == TERM_SLOT {
-                self.draw_slot(queue, pass, site);
+                self.draw_slot(device, queue, pass, site);
             }
         });
     }

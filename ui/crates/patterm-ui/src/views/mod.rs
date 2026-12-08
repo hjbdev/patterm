@@ -111,7 +111,7 @@ fn mode_rail(s: &AppState) -> El {
                         .hover_fill(c.row_hover)
                         .press_fill(c.row_active)
                         .on_press(|st: &mut AppState| st.reconnect())
-                        .child(icon(&icons::RESET, 16.0).color(c.text_muted)),
+                        .child(icon(&icons::REFRESH, 16.0).color(c.text_muted)),
                 ),
         )
 }
@@ -150,7 +150,7 @@ fn rail_btn(s: &AppState, tab: Tab, glyph: &'static rune::Icon, label: &str) -> 
             .hover_fill(if active { c.rail_active } else { c.row_hover })
             .press_fill(c.row_active)
             .on_press(move |st: &mut AppState| {
-                st.tab = tab;
+                st.open_tab(tab);
             })
             .child(icon(glyph, 18.0).color(if active { c.primary } else { c.text_muted })),
     )
@@ -162,24 +162,25 @@ fn mobile_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
     let kbd = cx.keyboard_inset();
     let bottom_pad = safe[2].max(kbd);
 
+    let mut root = col()
+        .key("root-mobile")
+        .w_full()
+        .h_full()
+        .fill(c.frame)
+        .pt(safe[0])
+        .pb(bottom_pad);
+
     if s.mobile_screen == MobileScreen::Detail {
-        return col()
-            .key("root-mobile-detail")
-            .w_full()
-            .h_full()
-            .fill(c.frame)
-            .pt(safe[0])
-            .pb(bottom_pad)
-            .child(
-                col()
-                    .key("mobile-detail-wrap")
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .min_h(0.0)
-                    .w_full()
-                    .padding(6.0)
-                    .child(workspace_card(s, k, cx, true)),
-            );
+        return root.child(
+            col()
+                .key("mobile-detail-wrap")
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .w_full()
+                .padding(6.0)
+                .child(workspace_card(s, k, cx, true)),
+        );
     }
 
     let proj_name = s
@@ -403,7 +404,7 @@ fn mobile_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                 .hover_fill(c.chip_hover)
                 .press_fill(c.chip_active)
                 .on_press(|st: &mut AppState| st.reconnect())
-                .child(icon(&icons::RESET, 16.0).color(c.text_soft)),
+                .child(icon(&icons::REFRESH, 16.0).color(c.text_soft)),
         );
 
     let home_card = col()
@@ -414,7 +415,7 @@ fn mobile_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         .w_full()
         .radius(12.0)
         .continuous_corners()
-        .clip_rounded(12.0)
+        .clip_soft(0.0)
         .fill(c.surface)
         .border(1.0, c.border_shell)
         .child(list_body)
@@ -430,15 +431,16 @@ fn mobile_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         .pb(6.0)
         .child(home_card);
 
-    let mut root = col()
-        .key("root-mobile-home")
-        .w_full()
-        .h_full()
-        .fill(c.frame)
-        .pt(safe[0])
-        .pb(bottom_pad)
-        .child(top_bar)
-        .child(stage);
+    root = root.child(
+        col()
+            .key("mobile-home-view")
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .w_full()
+            .child(top_bar)
+            .child(stage),
+    );
 
     if s.project_menu_open {
         root = root.child(mobile_project_sheet(s, bottom_pad));
@@ -514,45 +516,55 @@ fn mobile_project_sheet(s: &AppState, bottom_pad: f32) -> El {
                         .child(icon(&icons::CLOSE, 15.0).color(c.text_muted)),
                 ),
         )
-        .children(s.projects.iter().map(|p| {
-            let selected = active_proj == Some(p.id.as_str());
-            let id = p.id.clone();
-            let count = s.sessions.iter().filter(|sess| sess.project_id == p.id).count();
-            row()
-                .key(format!("sheet-proj-{}", p.id))
-                .role("button")
-                .label(p.name.clone())
+        .child(
+            col()
+                .key("mobile-proj-scroll")
                 .w_full()
-                .min_h(46.0)
-                .px(12.0)
-                .gap(10.0)
-                .radius(10.0)
-                .center_y()
-                .fill(if selected { c.row_active } else { c.popover })
-                .hover_fill(c.row_hover)
-                .on_press(move |st: &mut AppState| st.select_project(&id))
-                .child(icon(&icons::FOLDER, 16.0).color(c.text_muted))
-                .child(
-                    text(p.name.clone())
-                        .font(TextStyle::new(14.5, if selected { 540.0 } else { 440.0 }).lh(20.0))
-                        .color(c.primary)
-                        .grow(1.0)
-                        .truncate(),
-                )
-                .children(p.host.as_ref().map(|h| {
-                    text(h.clone())
-                        .font(TextStyle::new(12.0, 400.0).lh(16.0))
-                        .color(c.text_faint)
-                        .single_line()
-                }))
-                .children((count > 0).then(|| {
-                    text(format!("{count}"))
-                        .font(TextStyle::new(12.5, 440.0).lh(16.0))
-                        .color(c.text_muted)
-                        .single_line()
-                }))
-                .children(selected.then(|| icon(&icons::CHECK, 15.0).color(c.primary)))
-        }));
+                .min_h(0.0)
+                .max_h(440.0)
+                .gap(4.0)
+                .scroll(ScrollSpec::default())
+                .children(s.projects.iter().map(|p| {
+                    let selected = active_proj == Some(p.id.as_str());
+                    let id = p.id.clone();
+                    let count = s.sessions.iter().filter(|sess| sess.project_id == p.id).count();
+                    row()
+                        .key(format!("sheet-proj-{}", p.id))
+                        .role("button")
+                        .label(p.name.clone())
+                        .w_full()
+                        .min_h(46.0)
+                        .px(12.0)
+                        .gap(10.0)
+                        .radius(10.0)
+                        .center_y()
+                        .fill(if selected { c.row_active } else { c.popover })
+                        .hover_fill(c.row_hover)
+                        .on_press(move |st: &mut AppState| st.select_project(&id))
+                        .child(icon(&icons::FOLDER, 16.0).color(c.text_muted))
+                        .child(
+                            text(p.name.clone())
+                                .font(TextStyle::new(14.5, if selected { 540.0 } else { 440.0 }).lh(20.0))
+                                .color(c.primary)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .children(p.host.as_ref().map(|h| {
+                            text(h.clone())
+                                .font(TextStyle::new(12.0, 400.0).lh(16.0))
+                                .color(c.text_faint)
+                                .single_line()
+                        }))
+                        .children((count > 0).then(|| {
+                            text(format!("{count}"))
+                                .font(TextStyle::new(12.5, 440.0).lh(16.0))
+                                .color(c.text_muted)
+                                .single_line()
+                        }))
+                        .children(selected.then(|| icon(&icons::CHECK, 15.0).color(c.primary)))
+                })),
+        );
 
     col()
         .key("mobile-proj-overlay")
@@ -583,7 +595,7 @@ fn workspace_card(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) ->
         .w_full()
         .radius(12.0)
         .continuous_corners()
-        .clip_rounded(12.0)
+        .clip_soft(0.0)
         .fill(c.surface)
         .border(1.0, c.border_shell)
         .child(content)

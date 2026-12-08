@@ -23,6 +23,7 @@ struct WebState {
     sink: EventSink,
     ws: Option<WebSocket>,
     next_ws_id: u64,
+    ws_gen: u64,
     pending: Rc<RefCell<HashMap<u64, String>>>,
     _closures: Option<WsClosures>,
 }
@@ -41,6 +42,7 @@ impl WebNet {
             sink,
             ws: None,
             next_ws_id: 1,
+            ws_gen: 0,
             pending: Rc::new(RefCell::new(HashMap::new())),
             _closures: None,
         }));
@@ -154,7 +156,11 @@ fn connect_flow(state: Rc<RefCell<WebState>>) {
 }
 
 fn open_ws(state: Rc<RefCell<WebState>>) {
-    let server_url = state.borrow().server_url.clone();
+    let (server_url, socket_gen) = {
+        let mut st = state.borrow_mut();
+        st.ws_gen = st.ws_gen.wrapping_add(1).max(1);
+        (st.server_url.clone(), st.ws_gen)
+    };
     let Some(url) = ws_url(&server_url) else {
         let sink = state.borrow().sink.clone();
         (sink)(NetEvent::Disconnected {
@@ -164,8 +170,13 @@ fn open_ws(state: Rc<RefCell<WebState>>) {
     };
 
     if let Some(prev) = state.borrow_mut().ws.take() {
+        prev.set_onopen(None);
+        prev.set_onmessage(None);
+        prev.set_onerror(None);
+        prev.set_onclose(None);
         let _ = prev.close();
     }
+    state.borrow_mut()._closures = None;
     state.borrow().pending.borrow_mut().clear();
 
     let ws = match WebSocket::new(&url) {
@@ -180,14 +191,22 @@ fn open_ws(state: Rc<RefCell<WebState>>) {
     };
     ws.set_binary_type(BinaryType::Arraybuffer);
 
+    let state_open = state.clone();
     let sink_open = state.borrow().sink.clone();
     let onopen = Closure::<dyn FnMut()>::new(move || {
+        if state_open.borrow().ws_gen != socket_gen {
+            return;
+        }
         (sink_open)(NetEvent::Connected);
     });
 
+    let state_msg = state.clone();
     let sink_msg = state.borrow().sink.clone();
     let pending_msg = state.borrow().pending.clone();
     let onmessage = Closure::<dyn FnMut(MessageEvent)>::new(move |ev: MessageEvent| {
+        if state_msg.borrow().ws_gen != socket_gen {
+            return;
+        }
         let data = ev.data();
         if let Ok(buf) = data.clone().dyn_into::<js_sys::ArrayBuffer>() {
             let bytes = js_sys::Uint8Array::new(&buf).to_vec();
@@ -203,16 +222,24 @@ fn open_ws(state: Rc<RefCell<WebState>>) {
         }
     });
 
+    let state_err = state.clone();
     let sink_err = state.borrow().sink.clone();
     let onerror = Closure::<dyn FnMut(ErrorEvent)>::new(move |ev: ErrorEvent| {
+        if state_err.borrow().ws_gen != socket_gen {
+            return;
+        }
         (sink_err)(NetEvent::Disconnected {
             reason: ev.message(),
         });
     });
 
+    let state_close = state.clone();
     let sink_close = state.borrow().sink.clone();
     let pending_close = state.borrow().pending.clone();
     let onclose = Closure::<dyn FnMut(CloseEvent)>::new(move |ev: CloseEvent| {
+        if state_close.borrow().ws_gen != socket_gen {
+            return;
+        }
         pending_close.borrow_mut().clear();
         if ev.code() == 1008 {
             (sink_close)(NetEvent::AuthRequired {

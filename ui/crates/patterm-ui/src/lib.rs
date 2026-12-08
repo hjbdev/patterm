@@ -1,6 +1,7 @@
 //! Shared Rune UI crate targeting native Linux desktop and WebAssembly browsers.
 
 pub mod figure;
+pub mod history;
 pub mod net;
 pub mod state;
 pub mod terminal;
@@ -112,6 +113,10 @@ pub fn start() {
         .compositor(TerminalCompositor::new())
         .full_viewport();
     let handle = app.handle();
+    let pop_handle = handle.clone();
+    history::install(move || {
+        pop_handle.update(|st, _| st.handle_browser_popstate());
+    });
     wire_live_network(handle);
     app.run();
 }

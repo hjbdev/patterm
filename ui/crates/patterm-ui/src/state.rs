@@ -120,6 +120,8 @@ pub struct AppState {
     pub messages: Vec<ChatRow>,
     pub expanded_rows: HashSet<String>,
     pub conversation_status: String,
+    pub conversation_loading: bool,
+    pub conversation_error: Option<String>,
     pub inline_figure_open: bool,
     pub composer: TextEdit,
     pub password: TextEdit,
@@ -143,6 +145,11 @@ pub struct AppState {
     pub pending_reconnect_after_s: Option<f64>,
     pub pending_reconnect_at: Option<f64>,
     subscribed_agent_process: Option<String>,
+    subscribed_pty_process: Option<String>,
+    diff_loaded_for: Option<(String, DiffScope)>,
+    workbench_fetch_in_flight: bool,
+    workbench_fetch_dirty: bool,
+    live_hydrated: bool,
 }
 
 impl TerminalProvider for AppState {
@@ -279,6 +286,8 @@ impl AppState {
             messages,
             expanded_rows: HashSet::new(),
             conversation_status: "streaming".into(),
+            conversation_loading: false,
+            conversation_error: None,
             inline_figure_open: false,
             composer,
             password: TextEdit::new(""),
@@ -299,6 +308,11 @@ impl AppState {
             pending_reconnect_after_s: None,
             pending_reconnect_at: None,
             subscribed_agent_process: None,
+            subscribed_pty_process: None,
+            diff_loaded_for: None,
+            workbench_fetch_in_flight: false,
+            workbench_fetch_dirty: false,
+            live_hydrated: false,
         }
     }
 
@@ -354,11 +368,48 @@ impl AppState {
         self.mobile_screen = MobileScreen::Home;
         self.drawer_open = false;
         self.project_menu_open = false;
+        crate::history::sync_home();
+    }
+
+    pub fn handle_browser_popstate(&mut self) {
+        if self.project_menu_open {
+            self.project_menu_open = false;
+        } else if self.mobile_screen == MobileScreen::Detail {
+            self.mobile_screen = MobileScreen::Home;
+            self.drawer_open = false;
+            self.project_menu_open = false;
+        }
+    }
+
+    fn enter_mobile_detail(&mut self) {
+        if self.mobile_screen == MobileScreen::Home {
+            self.mobile_screen = MobileScreen::Detail;
+            crate::history::push_detail();
+        }
+    }
+
+    pub fn open_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        match tab {
+            Tab::Diff => self.ensure_diff_loaded(),
+            Tab::Terminal => self.ensure_terminal_subscribed(),
+            Tab::Conversation => {
+                if let (Some(net), Some(proc_id)) = (
+                    self.net.clone(),
+                    self.active_agent_process_id().map(str::to_owned),
+                ) {
+                    if self.conn == ConnState::Live {
+                        self.fetch_and_subscribe_agent(net, &proc_id);
+                    }
+                }
+            }
+            Tab::Figure => {}
+        }
     }
 
     pub fn open_mobile_tab(&mut self, tab: Tab) {
-        self.tab = tab;
-        self.mobile_screen = MobileScreen::Detail;
+        self.open_tab(tab);
+        self.enter_mobile_detail();
         self.drawer_open = false;
         self.project_menu_open = false;
     }
@@ -380,7 +431,23 @@ impl AppState {
             .find(|s| s.project_id == project_id)
             .map(|s| s.id.clone())
         {
-            self.bind_session(&sess_id);
+            if self.tab == Tab::Conversation {
+                self.bind_session(&sess_id);
+            } else if self.selected_session_id.as_deref() != Some(sess_id.as_str()) {
+                self.selected_session_id = Some(sess_id);
+                self.subscribed_agent_process = None;
+                self.messages.clear();
+                self.expanded_rows.clear();
+                self.conversation_loading = false;
+                self.conversation_error = None;
+            }
+        } else {
+            self.selected_session_id = None;
+            self.subscribed_agent_process = None;
+            self.messages.clear();
+            self.expanded_rows.clear();
+            self.conversation_loading = false;
+            self.conversation_error = None;
         }
         if let Some(pty_id) = self
             .processes
@@ -389,6 +456,9 @@ impl AppState {
             .map(|p| p.pty_process_id.clone())
         {
             self.bind_pty(&pty_id);
+        } else {
+            self.selected_pty_id = None;
+            self.subscribed_pty_process = None;
         }
         if let Some(wt_id) = self
             .worktrees
@@ -397,18 +467,25 @@ impl AppState {
             .map(|w| w.id.clone())
         {
             self.bind_worktree(&wt_id);
+        } else {
+            self.selected_worktree_id = None;
+            self.diff_loaded_for = None;
+            self.diff_file_diffs.clear();
+            self.diff_summary_label = "No changes".into();
+            self.diff_state.set_files(Vec::new());
         }
     }
 
     pub fn select_session(&mut self, session_id: &str) {
-        self.bind_session(session_id);
         self.drawer_open = false;
         self.project_menu_open = false;
         self.tab = Tab::Conversation;
-        self.mobile_screen = MobileScreen::Detail;
+        self.bind_session(session_id);
+        self.enter_mobile_detail();
     }
 
     fn bind_session(&mut self, session_id: &str) {
+        let changed = self.selected_session_id.as_deref() != Some(session_id);
         self.selected_session_id = Some(session_id.to_owned());
 
         let proc_id = self
@@ -417,55 +494,99 @@ impl AppState {
             .find(|s| s.id == session_id)
             .map(|s| s.process_id.clone());
 
-        if let (Some(net), Some(proc_id)) = (&self.net, proc_id) {
+        if let (Some(net), Some(proc_id)) = (self.net.clone(), proc_id) {
             if !proc_id.is_empty() && self.conn == ConnState::Live {
-                self.fetch_and_subscribe_agent(net.clone(), &proc_id);
+                self.fetch_and_subscribe_agent(net, &proc_id);
+                return;
             }
+        }
+        if changed && self.live_hydrated {
+            self.messages.clear();
+            self.expanded_rows.clear();
+            self.conversation_loading = false;
+            self.conversation_error = None;
         }
     }
 
     pub fn select_pty(&mut self, pty_id: &str) {
-        self.bind_pty(pty_id);
         self.drawer_open = false;
         self.project_menu_open = false;
         self.tab = Tab::Terminal;
-        self.mobile_screen = MobileScreen::Detail;
+        self.bind_pty(pty_id);
+        self.enter_mobile_detail();
     }
 
     fn bind_pty(&mut self, pty_id: &str) {
+        let changed = self.selected_pty_id.as_deref() != Some(pty_id);
         self.selected_pty_id = Some(pty_id.to_owned());
-
-        if let Some(net) = &self.net {
-            if self.conn == ConnState::Live {
-                self.terminal_grid.clear_for_process(pty_id);
-                self.terminal_subscribe_seq = self.terminal_subscribe_seq.wrapping_add(1).max(1);
-                let (cols, rows) = self.terminal_cols_rows;
-                net.send(NetCommand::TerminalSubscribe {
-                    process_id: pty_id.to_owned(),
-                    cols: cols.max(20),
-                    rows: rows.max(8),
-                    subscribe_seq: self.terminal_subscribe_seq,
-                });
-            }
+        if changed {
+            self.subscribed_pty_process = None;
+            self.terminal_grid.clear_for_process(pty_id);
         }
+        if self.tab == Tab::Terminal {
+            self.ensure_terminal_subscribed();
+        }
+    }
+
+    pub fn ensure_terminal_subscribed(&mut self) {
+        let Some(net) = self.net.clone() else { return };
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let Some(pty_id) = self.selected_pty_id.clone() else {
+            return;
+        };
+        if self.subscribed_pty_process.as_deref() == Some(&pty_id) {
+            return;
+        }
+        self.subscribed_pty_process = Some(pty_id.clone());
+        self.terminal_grid.clear_for_process(&pty_id);
+        self.terminal_subscribe_seq = self.terminal_subscribe_seq.wrapping_add(1).max(1);
+        let (cols, rows) = self.terminal_cols_rows;
+        net.send(NetCommand::TerminalSubscribe {
+            process_id: pty_id,
+            cols: cols.max(20),
+            rows: rows.max(8),
+            subscribe_seq: self.terminal_subscribe_seq,
+        });
     }
 
     pub fn select_worktree(&mut self, worktree_id: &str) {
-        self.bind_worktree(worktree_id);
         self.drawer_open = false;
         self.project_menu_open = false;
         self.tab = Tab::Diff;
-        self.mobile_screen = MobileScreen::Detail;
+        self.bind_worktree(worktree_id);
+        self.enter_mobile_detail();
     }
 
     fn bind_worktree(&mut self, worktree_id: &str) {
+        let changed = self.selected_worktree_id.as_deref() != Some(worktree_id);
         self.selected_worktree_id = Some(worktree_id.to_owned());
-        if let Some(net) = &self.net {
-            if self.conn == ConnState::Live {
-                fetch_diff(net, worktree_id, self.diff_scope);
-                self.diff_loading = true;
-            }
+        if changed {
+            self.diff_loaded_for = None;
+            self.diff_file_diffs.clear();
+            self.diff_summary_label = "No changes".into();
+            self.diff_state.set_files(Vec::new());
         }
+        if self.tab == Tab::Diff {
+            self.ensure_diff_loaded();
+        }
+    }
+
+    pub fn ensure_diff_loaded(&mut self) {
+        let Some(net) = self.net.clone() else { return };
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let Some(wt_id) = self.selected_worktree_id.clone() else {
+            return;
+        };
+        if self.diff_loaded_for.as_ref() == Some(&(wt_id.clone(), self.diff_scope)) {
+            return;
+        }
+        self.diff_loaded_for = Some((wt_id.clone(), self.diff_scope));
+        self.diff_loading = true;
+        fetch_diff(&net, &wt_id, self.diff_scope);
     }
 
     pub fn toggle_diff_scope(&mut self, scope: DiffScope) {
@@ -473,8 +594,10 @@ impl AppState {
             return;
         }
         self.diff_scope = scope;
+        self.diff_loaded_for = None;
         if let (Some(net), Some(wt)) = (&self.net, &self.selected_worktree_id) {
             if self.conn == ConnState::Live {
+                self.diff_loaded_for = Some((wt.clone(), scope));
                 fetch_diff(net, wt, scope);
                 self.diff_loading = true;
             }
@@ -489,6 +612,7 @@ impl AppState {
     pub fn refresh_diff(&mut self) {
         if let (Some(net), Some(wt)) = (&self.net, &self.selected_worktree_id) {
             if self.conn == ConnState::Live {
+                self.diff_loaded_for = Some((wt.clone(), self.diff_scope));
                 fetch_diff(net, wt, self.diff_scope);
                 self.diff_loading = true;
             }
@@ -631,7 +755,13 @@ impl AppState {
         self.selected_session_id
             .as_ref()
             .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
-            .or_else(|| self.sessions.first())
+            .or_else(|| {
+                self.sessions.iter().find(|s| {
+                    self.selected_project_id
+                        .as_deref()
+                        .is_none_or(|pid| s.project_id == pid)
+                })
+            })
     }
 
     pub fn active_agent_process_id(&self) -> Option<&str> {
@@ -644,6 +774,10 @@ impl AppState {
         if self.subscribed_agent_process.as_deref() == Some(proc_id) {
             return;
         }
+        self.messages.clear();
+        self.expanded_rows.clear();
+        self.conversation_loading = true;
+        self.conversation_error = None;
         if let Some(prev) = self.subscribed_agent_process.take() {
             net.send(NetCommand::Rpc {
                 id: format!("agent_unsub:{prev}"),
@@ -685,6 +819,12 @@ impl AppState {
                 self.conn_detail = "Connected".into();
                 self.auth_error = None;
                 self.pending_reconnect_at = None;
+                self.pending_reconnect_after_s = None;
+                self.subscribed_agent_process = None;
+                self.subscribed_pty_process = None;
+                self.diff_loaded_for = None;
+                self.workbench_fetch_in_flight = true;
+                self.workbench_fetch_dirty = false;
                 if let Some(net) = &self.net {
                     net.send(NetCommand::HttpGet {
                         id: "workbench".into(),
@@ -696,6 +836,9 @@ impl AppState {
                 self.conn = ConnState::Disconnected;
                 self.conn_detail = reason;
                 self.subscribed_agent_process = None;
+                self.subscribed_pty_process = None;
+                self.workbench_fetch_in_flight = false;
+                self.workbench_fetch_dirty = false;
                 #[cfg(target_arch = "wasm32")]
                 {
                     // Schedule wake_after so poll triggers a clean reconnect without tight looping.
@@ -723,7 +866,40 @@ impl AppState {
                     }
                     return;
                 }
+                if id == "workbench" {
+                    self.workbench_fetch_in_flight = false;
+                    if ok {
+                        if let Some(val) = result {
+                            if let Ok(read) = serde_json::from_value::<WorkbenchRead>(val) {
+                                self.apply_workbench_read(read);
+                            }
+                        }
+                    }
+                    if self.workbench_fetch_dirty && self.conn == ConnState::Live {
+                        self.workbench_fetch_dirty = false;
+                        if let Some(net) = &self.net {
+                            self.workbench_fetch_in_flight = true;
+                            net.send(NetCommand::HttpGet {
+                                id: "workbench".into(),
+                                path: "/api/workbench".into(),
+                            });
+                        }
+                    }
+                    return;
+                }
                 if !ok {
+                    if let Some(proc_id) = id.strip_prefix("conv:") {
+                        if self.active_agent_process_id() == Some(proc_id) {
+                            self.conversation_loading = false;
+                            self.conversation_error =
+                                Some(error.unwrap_or_else(|| "Conversation unavailable".into()));
+                        }
+                        return;
+                    }
+                    if id.starts_with("diff:") {
+                        self.diff_loading = false;
+                        return;
+                    }
                     if let Some(err) = error {
                         if id.starts_with("agent_send:") {
                             self.messages.push(ChatRow {
@@ -744,11 +920,7 @@ impl AppState {
                 }
                 let Some(val) = result else { return };
 
-                if id == "workbench" {
-                    if let Ok(read) = serde_json::from_value::<WorkbenchRead>(val) {
-                        self.apply_workbench_read(read);
-                    }
-                } else if id.starts_with("conv:") {
+                if id.starts_with("conv:") {
                     if let Ok(conv) = serde_json::from_value::<AgentConversation>(val) {
                         self.apply_conversation(conv);
                     }
@@ -772,7 +944,10 @@ impl AppState {
             }
             NetEvent::ServerPush { kind, payload } => match kind.as_str() {
                 "workbench-patch" => {
-                    if let Some(net) = &self.net {
+                    if self.workbench_fetch_in_flight {
+                        self.workbench_fetch_dirty = true;
+                    } else if let Some(net) = &self.net {
+                        self.workbench_fetch_in_flight = true;
                         net.send(NetCommand::HttpGet {
                             id: "workbench".into(),
                             path: "/api/workbench".into(),
@@ -811,6 +986,17 @@ impl AppState {
         let WorkbenchRead::Snapshot { snapshot, .. } = read else {
             return;
         };
+        if !self.live_hydrated {
+            self.live_hydrated = true;
+            self.messages.clear();
+            self.expanded_rows.clear();
+            self.conversation_loading = false;
+            self.conversation_error = None;
+            self.diff_file_diffs.clear();
+            self.diff_summary_label = "No changes".into();
+            self.diff_state.set_files(Vec::new());
+            self.diff_loaded_for = None;
+        }
         let mut projects = Vec::new();
         let mut sessions = Vec::new();
         let mut processes = Vec::new();
@@ -842,7 +1028,6 @@ impl AppState {
                 .iter()
                 .find(|s| Some(&s.project_id) == self.selected_project_id.as_ref() && s.status == "running")
                 .or_else(|| self.sessions.iter().find(|s| Some(&s.project_id) == self.selected_project_id.as_ref()))
-                .or_else(|| self.sessions.first())
                 .map(|s| s.id.clone());
         }
         if self
@@ -854,7 +1039,6 @@ impl AppState {
                 .processes
                 .iter()
                 .find(|p| Some(&p.project_id) == self.selected_project_id.as_ref() && !p.pty_process_id.is_empty())
-                .or_else(|| self.processes.iter().find(|p| !p.pty_process_id.is_empty()))
                 .map(|p| p.pty_process_id.clone());
         }
         if self
@@ -866,28 +1050,18 @@ impl AppState {
                 .worktrees
                 .iter()
                 .find(|w| Some(&w.project_id) == self.selected_project_id.as_ref())
-                .or_else(|| self.worktrees.first())
                 .map(|w| w.id.clone());
         }
 
         if let Some(net) = self.net.clone() {
             if let Some(proc_id) = self.active_agent_process_id().map(str::to_owned) {
-                self.fetch_and_subscribe_agent(net.clone(), &proc_id);
+                self.fetch_and_subscribe_agent(net, &proc_id);
             }
-            if let Some(pty_id) = self.selected_pty_id.clone() {
-                self.terminal_subscribe_seq = self.terminal_subscribe_seq.wrapping_add(1).max(1);
-                net.send(NetCommand::TerminalSubscribe {
-                    process_id: pty_id,
-                    cols: self.terminal_cols_rows.0.max(20),
-                    rows: self.terminal_cols_rows.1.max(8),
-                    subscribe_seq: self.terminal_subscribe_seq,
-                });
+            if self.tab == Tab::Terminal {
+                self.ensure_terminal_subscribed();
             }
-            if let Some(wt_id) = self.selected_worktree_id.clone() {
-                if self.diff_file_diffs.is_empty() && !self.diff_loading {
-                    fetch_diff(&net, &wt_id, self.diff_scope);
-                    self.diff_loading = true;
-                }
+            if self.tab == Tab::Diff {
+                self.ensure_diff_loaded();
             }
         }
     }
@@ -896,6 +1070,8 @@ impl AppState {
         if self.active_agent_process_id() != Some(&conv.process_id) {
             return;
         }
+        self.conversation_loading = false;
+        self.conversation_error = None;
         self.conversation_status = format!("{:?}", conv.snapshot.status).to_lowercase();
         let streaming = matches!(
             conv.snapshot.status,
@@ -1045,6 +1221,12 @@ fn collect_project_workbench(
     });
 
     for s in pw.project_sessions {
+        if s.exited_at.is_some()
+            || s.process_status.as_deref() == Some("closed")
+            || s.process_id.as_deref().unwrap_or("").is_empty()
+        {
+            continue;
+        }
         let title = s
             .title
             .or(s.display_name)
@@ -1064,7 +1246,7 @@ fn collect_project_workbench(
     }
 
     for p in pw.processes {
-        if p.kind == ProcessKind::Command {
+        if p.kind == ProcessKind::Command && p.status.as_str() == "running" {
             if let Some(pty) = p.pty_process_id {
                 processes.push(ProcessEntry {
                     id: p.id,

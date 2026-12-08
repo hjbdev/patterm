@@ -49,6 +49,7 @@ cat >"$OUT_DIR/index.html" <<'HTML'
         color: #fafafa;
         font-family: system-ui, -apple-system, sans-serif;
         overflow: hidden;
+        overscroll-behavior: none;
       }
       #boot-error {
         padding: 16px;

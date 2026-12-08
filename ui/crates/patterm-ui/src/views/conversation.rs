@@ -63,7 +63,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
         .gap(6.0)
         .center_y();
     chips = if mobile {
-        chips.scroll_x().scroll_edge_fade(14.0)
+        chips.scroll_x()
     } else {
         chips.flex_wrap()
     };
@@ -73,7 +73,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
             branch,
             false,
             |st: &mut AppState| {
-                st.tab = Tab::Diff;
+                st.open_tab(Tab::Diff);
             },
         ));
     }
@@ -88,7 +88,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
             label,
             false,
             |st: &mut AppState| {
-                st.tab = Tab::Terminal;
+                st.open_tab(Tab::Terminal);
             },
         ));
     }
@@ -120,6 +120,26 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
 
     let md_style = theme::patterm_markdown_style(k);
     let grouped_rows = render_grouped_messages(s, &md_style, mobile);
+    let empty_notice = s.messages.is_empty().then(|| {
+        let (msg, color) = if s.conversation_loading {
+            ("Loading conversation...".to_owned(), c.text_muted)
+        } else if let Some(err) = &s.conversation_error {
+            (err.clone(), c.danger)
+        } else {
+            ("No messages yet".to_owned(), c.text_muted)
+        };
+        col()
+            .key("conv-empty")
+            .w_full()
+            .py(36.0)
+            .center()
+            .child(
+                text(msg)
+                    .font(TextStyle::new(13.5, 440.0).lh(19.0))
+                    .color(color)
+                    .wrap(),
+            )
+    });
 
     let transcript = col()
         .key("conv-transcript-scroll")
@@ -128,7 +148,6 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
         .min_h(0.0)
         .w_full()
         .scroll(ScrollSpec::stick_bottom())
-        .scroll_edge_fade(16.0)
         .child(
             col()
                 .key("conv-transcript-col")
@@ -139,6 +158,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
                 .pt(8.0)
                 .pb(20.0)
                 .gap(16.0)
+                .children(empty_notice)
                 .children(grouped_rows)
                 .children(s.inline_figure_open.then(|| {
                     col()
@@ -630,9 +650,11 @@ fn render_text_or_notice(
         _ if m.role == Role::User => row()
             .key(format!("row-{}", m.id))
             .w_full()
+            .min_w(0.0)
             .justify_end()
             .child(
                 col()
+                    .min_w(0.0)
                     .max_w(if mobile { 300.0 } else { 540.0 })
                     .px(14.0)
                     .py(9.5)
@@ -643,7 +665,7 @@ fn render_text_or_notice(
                         text(m.text.clone())
                             .font(TextStyle::new(14.0, 400.0).lh(21.0))
                             .color(c.primary)
-                            .wrap()
+                            .wrap_anywhere()
                             .selectable(true),
                     ),
             ),

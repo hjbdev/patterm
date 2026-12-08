@@ -38,6 +38,10 @@ js-sys = "0.3"
 web-sys = { version = "0.3", features = [
     "Window",
     "Location",
+    "History",
+    "PopStateEvent",
+    "Event",
+    "EventTarget",
     "Headers",
     "RequestInit",
     "RequestCredentials",

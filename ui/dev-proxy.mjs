@@ -27,6 +27,10 @@ function parseArgs(argv) {
   return opts;
 }
 
+function logProxy(kind, msg) {
+  console.log(`[${new Date().toISOString()}] [${kind}] ${msg}`);
+}
+
 const MIME = {
   ".html": "text/html; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
@@ -100,6 +104,10 @@ function serveStatic(req, res) {
     }
   }
   headers["content-length"] = String(body.length);
+  if (ext === ".html" || ext === ".wasm" || ext === ".js") {
+    const enc = headers["content-encoding"] ? ` ${headers["content-encoding"]}` : "";
+    logProxy("STATIC", `${req.method || "GET"} ${urlPath} -> 200 (${body.length} B${enc})`);
+  }
   res.writeHead(200, headers);
   res.end(body);
 }
@@ -124,6 +132,7 @@ function proxyHttp(req, res) {
       headers,
     },
     (upRes) => {
+      logProxy("API", `${req.method || "GET"} ${req.url || "/"} -> ${upRes.statusCode || 502}`);
       res.writeHead(upRes.statusCode || 502, upRes.headers);
       upRes.pipe(res);
     },
@@ -166,6 +175,7 @@ server.on("upgrade", (req, clientSocket, head) => {
   upSocket.on("error", cleanCleanup);
 
   upSocket.on("connect", () => {
+    logProxy("WS", `upgrade ${urlPath} (${req.socket.remoteAddress || "unknown"})`);
     const lines = [`${req.method || "GET"} ${urlPath} HTTP/${req.httpVersion || "1.1"}`];
     let hasOrigin = false;
     for (let i = 0; i < req.rawHeaders.length; i += 2) {
@@ -191,6 +201,9 @@ server.on("upgrade", (req, clientSocket, head) => {
     if (head && head.length > 0) {
       upSocket.write(head);
     }
+    clientSocket.on("close", () => {
+      logProxy("WS", `close ${urlPath}`);
+    });
     upSocket.pipe(clientSocket);
     clientSocket.pipe(upSocket);
   });

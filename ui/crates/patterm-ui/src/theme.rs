@@ -142,12 +142,18 @@ fn build_kit() -> Kit {
     k.c.surface_raised_hover = p.muted;
     k.c.surface_float = p.popover;
 
-    k.c.success.icon = p.success;
-    k.c.success.fg = p.success;
-    k.c.warning.icon = p.warning;
-    k.c.warning.fg = p.warning;
-    k.c.danger.icon = p.danger;
-    k.c.danger.fg = p.danger;
+    k.c.success.bg = p.success.alpha(0.16);
+    k.c.success.border = p.success.alpha(0.35);
+    k.c.success.fg = c_hex("#4ade80");
+    k.c.success.icon = c_hex("#4ade80");
+    k.c.warning.bg = p.warning.alpha(0.16);
+    k.c.warning.border = p.warning.alpha(0.35);
+    k.c.warning.fg = c_hex("#fbbf24");
+    k.c.warning.icon = c_hex("#fbbf24");
+    k.c.danger.bg = p.danger.alpha(0.16);
+    k.c.danger.border = p.danger.alpha(0.35);
+    k.c.danger.fg = c_hex("#f87171");
+    k.c.danger.icon = c_hex("#f87171");
 
     k.blend_over = Some(p.surface);
     k.radius = Radius {
@@ -275,6 +281,12 @@ pub mod icons {
         name: "antigravity",
         view: 24.0,
         body: r#"<path fill="currentColor" fill-rule="evenodd" d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/>"#,
+    };
+
+    pub static REFRESH: Icon = Icon {
+        name: "refresh",
+        view: 24.0,
+        body: r#"<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8M21 3v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
     };
 
     pub fn harness_icon(harness: &str) -> &'static Icon {
