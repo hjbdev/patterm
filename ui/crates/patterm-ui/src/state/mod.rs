@@ -1,5 +1,6 @@
 //! Modular application state, navigation, demo fixtures, and live event dispatch.
 
+pub mod bots;
 pub mod conversation;
 pub mod diff;
 pub mod terminal;
@@ -23,8 +24,10 @@ use crate::figure::FigureHost;
 use crate::net::{NetClient, NetCommand, NetEvent, default_server_url};
 use crate::terminal::TerminalGrid;
 
+pub use self::bots::BotsState;
 pub use self::types::{
-    ChatRow, ConnState, MobileScreen, ProcessEntry, ProjectEntry, SessionEntry, Tab, WorktreeEntry,
+    BotItem, BotSessionEntry, ChatRow, ConnState, MobileScreen, ProcessEntry, ProjectEntry,
+    SessionEntry, Tab, WorktreeEntry,
 };
 use self::conversation::ConversationUiState;
 use self::workbench::{HeldWorkbench, PatchOutcome};
@@ -48,6 +51,8 @@ pub struct AppState {
     pub selected_session_id: Option<String>,
     pub selected_pty_id: Option<String>,
     pub selected_worktree_id: Option<String>,
+
+    pub bots: BotsState,
 
     pub messages: Vec<ChatRow>,
     pub expanded_rows: HashSet<String>,
@@ -218,6 +223,7 @@ impl AppState {
             selected_session_id: Some("sess_rune_spike".into()),
             selected_pty_id: Some("pty_1".into()),
             selected_worktree_id: Some("wt_spike".into()),
+            bots: BotsState::demo(),
             messages,
             expanded_rows: HashSet::new(),
             conversation_status: "streaming".into(),
@@ -331,6 +337,10 @@ impl AppState {
         match tab {
             Tab::Diff => self.ensure_diff_loaded(),
             Tab::Terminal => self.ensure_terminal_subscribed(),
+            Tab::Bots => {
+                self.ensure_bots_loaded();
+                self.bots_ensure_conversation();
+            }
             Tab::Conversation => {
                 if let (Some(net), Some(proc_id)) = (
                     self.net.clone(),
@@ -617,6 +627,10 @@ impl AppState {
                     }
                     return;
                 }
+                if id.starts_with("bot_") {
+                    self.bots_on_net_reply(&id, ok, result, error);
+                    return;
+                }
                 if id == "workbench" {
                     self.workbench_fetch_in_flight = false;
                     let mut force_resync = false;
@@ -707,8 +721,12 @@ impl AppState {
                         patterm_protocol::agents::ConversationEvents,
                     >(payload)
                     {
+                        self.bots_on_conversation_events(&ev);
                         self.apply_conversation_events(ev);
                     }
+                }
+                "assistant-event" => {
+                    self.bots_on_server_push("assistant-event", payload);
                 }
                 "terminal-control" => {
                     if let Ok(ctrl) = serde_json::from_value::<ControlChange>(payload) {
@@ -749,10 +767,12 @@ impl AppState {
 
         let (projects, sessions, processes, worktrees) =
             workbench::project_snapshot(&held.snapshot);
+        let bot_sessions = workbench::project_bot_sessions(&held.snapshot);
         self.projects = projects;
         self.sessions = sessions;
         self.processes = processes;
         self.worktrees = worktrees;
+        self.bots_sync_sessions(bot_sessions);
 
         if self
             .selected_project_id
@@ -815,6 +835,10 @@ impl AppState {
             }
             if self.tab == Tab::Diff {
                 self.ensure_diff_loaded();
+            }
+            if self.tab == Tab::Bots {
+                self.ensure_bots_loaded();
+                self.bots_ensure_conversation();
             }
         }
     }

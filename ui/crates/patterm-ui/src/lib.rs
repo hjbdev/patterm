@@ -106,6 +106,12 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.conversation_status = "working".into();
         s.demo_failed_send();
     }),
+    ("bots", |s| {
+        s.tab = Tab::Bots;
+        s.mobile_screen = MobileScreen::Detail;
+        s.bots.selected_bot_id = Some("assistant".into());
+        s.bots.picker_open = false;
+    }),
 ];
 
 fn app_spec() -> AppSpec<AppState> {

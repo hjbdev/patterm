@@ -8,6 +8,7 @@ use patterm_protocol::workbench::CloseRequestDto;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
     Conversation,
+    Bots,
     Terminal,
     Diff,
     Figure,
@@ -74,6 +75,53 @@ pub struct WorktreeEntry {
     pub branch: String,
     pub path: String,
     pub host: Option<String>,
+}
+
+/// A bot (or the built-in assistant) as the Bots tab and pickers show it.
+#[derive(Clone, Debug)]
+pub struct BotItem {
+    pub id: String,
+    pub name: String,
+    /// The paired host that owns a remote bot; absent for this host's own.
+    pub host: Option<String>,
+    pub harness: String,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+    /// True for the built-in assistant, which reaches every project.
+    pub assistant: bool,
+    pub enabled: bool,
+    /// A paired host's bot, listed here but set up there.
+    pub remote: bool,
+    /// A short purview label such as `All projects` or `3 projects`.
+    pub scope_label: String,
+    /// The assistant, and any bot with `all` purview, works across projects.
+    pub cross_project: bool,
+    /// Deterministic avatar tint index (0..6).
+    pub accent: usize,
+    /// The letter shown in the avatar badge.
+    pub initial: String,
+    /// The bot's live session process, when it is running.
+    pub process_id: Option<String>,
+    pub session_id: Option<String>,
+    /// `idle`, `working`, `permission`, `question`, `error` or `dead`.
+    pub activity: String,
+}
+
+/// A bot/assistant session projected from the hidden `bots` and `assistant`
+/// workbench projects, which never list beside regular projects.
+#[derive(Clone, Debug)]
+pub struct BotSessionEntry {
+    pub id: String,
+    pub project_id: String,
+    pub bot_id: Option<String>,
+    pub process_id: String,
+    pub title: String,
+    pub status: String,
+    pub activity: String,
+    pub harness: String,
+    pub model: Option<String>,
+    pub host: Option<String>,
+    pub exited: bool,
 }
 
 #[derive(Clone, Debug)]
