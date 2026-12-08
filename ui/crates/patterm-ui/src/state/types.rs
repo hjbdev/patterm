@@ -2,6 +2,8 @@
 
 use patterm_protocol::conversation::{MessageKind, Role};
 use patterm_protocol::projects::ProjectKind;
+use patterm_protocol::snooze::AgentSnooze;
+use patterm_protocol::workbench::CloseRequestDto;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -46,6 +48,10 @@ pub struct SessionEntry {
     pub harness: String,
     pub model: Option<String>,
     pub host: Option<String>,
+    /// The agent asked to be closed and awaits the owner's answer.
+    pub close_request: Option<CloseRequestDto>,
+    /// Snoozed until its next message, or woken with a reminder still to dismiss.
+    pub snooze: Option<AgentSnooze>,
 }
 
 #[derive(Clone, Debug)]

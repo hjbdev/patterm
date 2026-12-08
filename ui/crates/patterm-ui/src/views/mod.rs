@@ -1,6 +1,8 @@
 //! Responsive Patterm layout (`>= 640pt` desktop rail + sidebar + floating card; `< 640pt` phone home list -> detail stack).
 
 pub mod conversation;
+pub mod conversation_cards;
+pub mod composer;
 pub mod diff;
 pub mod figure;
 pub mod sidebar;
