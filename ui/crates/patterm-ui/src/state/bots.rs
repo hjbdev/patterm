@@ -64,6 +64,23 @@ pub struct BotsState {
 }
 
 impl BotsState {
+    /// Clean empty bot state for live server connections (zero demo fixtures).
+    pub fn live() -> Self {
+        Self {
+            bots: Vec::new(),
+            selected_bot_id: None,
+            conversations: HashMap::new(),
+            loading: false,
+            error: None,
+            composer: TextEdit::new(""),
+            expanded_rows: HashSet::new(),
+            picker_open: false,
+            subscribed_process: None,
+            loaded: false,
+            settings_in_flight: false,
+        }
+    }
+
     /// Wipe demo fixtures so live hydration starts completely clean.
     pub fn reset_for_live(&mut self) {
         self.bots.clear();

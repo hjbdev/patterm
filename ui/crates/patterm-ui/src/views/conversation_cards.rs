@@ -15,6 +15,7 @@ use rune::{El, GrowthSpec, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{Kit, TextInput};
 use rune_theme_opencode::icons as glyphs;
 
+use crate::components::forms;
 use crate::motion;
 use crate::state::conversation::{answer_key, field_key};
 use crate::state::AppState;
@@ -26,7 +27,7 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
     if let Some(card) = goal_card(s) {
         out.push(card);
     }
-    if let Some(card) = snooze_card(s) {
+    if let Some(card) = snooze_card(s, k) {
         out.push(card);
     }
     if let Some(card) = close_card(s, k) {
@@ -118,38 +119,16 @@ fn card_button(
     key: impl Into<String>,
     label: impl Into<String>,
     tone: Tone,
+    disabled: bool,
     on_press: impl Fn(&mut AppState) + 'static,
+    k: &Kit,
 ) -> El {
-    let c = theme::c();
-    let label = label.into();
-    let (fill, fg, border) = match tone {
-        Tone::Primary => (c.primary, c.primary_fg, rune::Color::TRANSPARENT),
-        Tone::Neutral => (c.chip_bg, c.primary, c.border_subtle),
-        Tone::Danger => (rune::Color::TRANSPARENT, c.danger, c.danger.alpha(0.45)),
+    let btn = match tone {
+        Tone::Primary => forms::compact_primary_button(label, disabled, on_press, k),
+        Tone::Neutral => forms::compact_secondary_button(label, disabled, on_press, k),
+        Tone::Danger => forms::compact_danger_button(label, disabled, on_press, k),
     };
-    let mut button = row()
-        .key(key.into())
-        .role("button")
-        .label(label.clone())
-        .h(28.0)
-        .px(11.0)
-        .radius(7.0)
-        .continuous_corners()
-        .center()
-        .fill(fill)
-        .hover_brightness(if tone == Tone::Primary { 0.94 } else { 1.0 })
-        .press_scale(0.97)
-        .on_press(on_press)
-        .child(
-            text(label)
-                .font(TextStyle::new(12.5, 520.0).lh(16.0))
-                .color(fg)
-                .single_line(),
-        );
-    if tone != Tone::Primary {
-        button = button.border(1.0, border).hover_fill(c.row_hover);
-    }
-    button
+    btn.key(key.into())
 }
 
 fn note(kind: &str, body: &str, danger: bool) -> El {
@@ -271,9 +250,11 @@ fn permission_card(s: &AppState, k: &Kit, permission: &Permission, mobile: bool)
         format!("perm-reject-{}", permission.id),
         reject_label,
         Tone::Danger,
+        false,
         move |st: &mut AppState| {
             st.reply_permission(&reject_id, PermissionChoice::Reject);
         },
+        k,
     ));
     if !mobile {
         buttons = buttons.child(spacer());
@@ -284,9 +265,11 @@ fn permission_card(s: &AppState, k: &Kit, permission: &Permission, mobile: bool)
             format!("perm-always-{}", permission.id),
             always_label,
             Tone::Neutral,
+            false,
             move |st: &mut AppState| {
                 st.reply_permission(&id, PermissionChoice::Always);
             },
+            k,
         ));
     }
     if once_allowed {
@@ -295,9 +278,11 @@ fn permission_card(s: &AppState, k: &Kit, permission: &Permission, mobile: bool)
             format!("perm-once-{}", permission.id),
             once_label,
             Tone::Primary,
+            false,
             move |st: &mut AppState| {
                 st.reply_permission(&id, PermissionChoice::Once);
             },
+            k,
         ));
     }
     body.push(buttons);
@@ -352,20 +337,18 @@ fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool)
                     .single_line()
             }))
             .child(spacer())
-            .child(
-                card_button(
-                    format!("question-send-{}", request.id),
-                    if request.questions.len() > 1 {
-                        "Send answers"
-                    } else {
-                        "Send answer"
-                    },
-                    Tone::Primary,
-                    move |st: &mut AppState| st.reply_question(&copy),
-                )
-                .disabled(!ready)
-                .opacity(if ready { 1.0 } else { 0.5 }),
-            ),
+            .child(card_button(
+                format!("question-send-{}", request.id),
+                if request.questions.len() > 1 {
+                    "Send answers"
+                } else {
+                    "Send answer"
+                },
+                Tone::Primary,
+                !ready,
+                move |st: &mut AppState| st.reply_question(&copy),
+                k,
+            )),
     );
 
     shell(format!("question-card-{}", request.id)).children(body)
@@ -403,50 +386,46 @@ fn question_block(
         out.push(note("q-multiple", "Choose any that apply.", false));
     }
 
-    for option in &question.options {
-        let chosen = s.conversation.chosen(key, &option.label);
-        let label = option.label.clone();
-        let description = option.description.clone();
-        let toggle_key = key.to_owned();
-        let multiple = question.multiple;
-        let mut item = row()
-            .key(format!("qopt-{}-{}-{label}", request.id, question.key))
-            .role(if multiple { "checkbox" } else { "radio" })
-            .label(label.clone())
-            .w_full()
-            .min_w(0.0)
-            .min_h(if mobile { 40.0 } else { 30.0 })
-            .px(6.0)
-            .py(5.0)
-            .gap(9.0)
-            .radius(8.0)
-            .continuous_corners()
-            .items_start()
-            .hover_fill(c.row_hover)
-            .on_press(move |st: &mut AppState| {
-                st.conversation
-                    .toggle_choice(&toggle_key, &label, multiple);
-            });
-        if chosen {
-            item = item.fill(c.row_active);
-        }
-        item = item.child(choice_marker(chosen, multiple));
-        let mut words = col().min_w(0.0).gap(1.0).child(
-            text(option.label.clone())
-                .font(TextStyle::new(13.0, 460.0).lh(18.0))
-                .color(c.primary)
-                .wrap(),
-        );
-        if let Some(description) = description {
-            words = words.child(
-                text(description)
-                    .font(TextStyle::new(11.5, 400.0).lh(16.0))
-                    .color(c.text_muted)
-                    .wrap(),
+    if question.multiple {
+        for option in &question.options {
+            let chosen = s.conversation.chosen(key, &option.label);
+            let label = option.label.clone();
+            let toggle_key = key.to_owned();
+            let opt_key = format!("qopt-{}-{}-{}", request.id, question.key, option.label);
+            out.push(
+                forms::checkbox(
+                    chosen,
+                    option.label.clone(),
+                    option.description.clone(),
+                    move |st: &mut AppState| {
+                        st.conversation.toggle_choice(&toggle_key, &label, true);
+                    },
+                    k,
+                )
+                .key(opt_key),
             );
         }
-        out.push(item.child(words));
+    } else if !question.options.is_empty() {
+        let items = question
+            .options
+            .iter()
+            .map(|option| {
+                let chosen = s.conversation.chosen(key, &option.label);
+                let label = option.label.clone();
+                let toggle_key = key.to_owned();
+                let cb: Box<dyn Fn(&mut AppState)> = Box::new(move |st: &mut AppState| {
+                    st.conversation.toggle_choice(&toggle_key, &label, false);
+                });
+                (option.label.clone(), option.description.clone(), chosen, cb)
+            })
+            .collect();
+        out.push(
+            forms::radio_group(Some(question.question.clone()), items, k)
+                .key(format!("qgroup-{}-{}", request.id, question.key)),
+        );
     }
+
+    let _ = mobile;
 
     if question.custom {
         let draft = s.conversation.drafts.get(key).cloned().unwrap_or_default();
@@ -485,34 +464,6 @@ fn question_block(
     out
 }
 
-fn choice_marker(chosen: bool, multiple: bool) -> El {
-    let c = theme::c();
-    let mut marker = if multiple {
-        el()
-            .w(16.0)
-            .h(16.0)
-            .radius(4.0)
-            .center()
-            .border(1.0, if chosen { c.accent_blue } else { c.border_strong })
-            .fill(if chosen { c.accent_blue } else { rune::Color::TRANSPARENT })
-    } else {
-        el()
-            .w(16.0)
-            .h(16.0)
-            .radius(8.0)
-            .center()
-            .border(1.0, if chosen { c.accent_blue } else { c.border_strong })
-    };
-    if chosen {
-        marker = marker.child(if multiple {
-            icon(&icons::CHECK, 10.0).color(c.primary_fg)
-        } else {
-            el().w(7.0).h(7.0).radius(3.5).fill(c.accent_blue)
-        });
-    }
-    col().w(16.0).h(18.0).center().child(marker)
-}
-
 // ---------------------------------------------------------------------------
 // Forms
 // ---------------------------------------------------------------------------
@@ -543,71 +494,42 @@ fn form_card(s: &AppState, k: &Kit, form: &FormRequest, mobile: bool) -> El {
             );
         }
         if let Some(description) = &field.description {
-            body.push(note("field", description, false));
+            body.push(note(&format!("field-{key}"), description, false));
         }
         match field.kind {
             FormFieldType::Boolean => {
                 let chosen = s.conversation.chosen(&key, "true");
                 let toggle_key = key.clone();
-                let mut item = row()
-                    .key(format!("fopt-{}", key))
-                    .role("checkbox")
-                    .label(field.title.clone().unwrap_or_else(|| field.key.clone()))
-                    .w_full()
-                    .min_w(0.0)
-                    .min_h(if mobile { 40.0 } else { 30.0 })
-                    .px(6.0)
-                    .py(5.0)
-                    .gap(9.0)
-                    .radius(8.0)
-                    .hover_fill(c.row_hover)
-                    .on_press(move |st: &mut AppState| {
-                        st.conversation.toggle_choice(&toggle_key, "true", false);
-                    })
-                    .child(choice_marker(chosen, true))
-                    .child(
-                        text(if chosen { "On" } else { "Off" })
-                            .font(TextStyle::new(12.5, 460.0).lh(17.0))
-                            .color(c.text_soft)
-                            .single_line(),
-                    );
-                if chosen {
-                    item = item.fill(c.row_active);
-                }
-                body.push(item);
+                body.push(
+                    forms::switch(
+                        chosen,
+                        if chosen { "Enabled" } else { "Disabled" },
+                        None,
+                        move |st: &mut AppState| {
+                            st.conversation.toggle_choice(&toggle_key, "true", false);
+                        },
+                        k,
+                    )
+                    .key(format!("fopt-{key}")),
+                );
             }
             FormFieldType::Multiselect => {
                 for option in &field.options {
                     let chosen = s.conversation.chosen(&key, &option.value);
-                    let label = option.label.clone();
                     let value = option.value.clone();
                     let toggle_key = key.clone();
-                    let mut item = row()
-                        .key(format!("fopt-{}-{value}", key))
-                        .role("checkbox")
-                        .label(label.clone())
-                        .w_full()
-                        .min_w(0.0)
-                        .min_h(if mobile { 40.0 } else { 30.0 })
-                        .px(6.0)
-                        .py(5.0)
-                        .gap(9.0)
-                        .radius(8.0)
-                        .hover_fill(c.row_hover)
-                        .on_press(move |st: &mut AppState| {
-                            st.conversation.toggle_choice(&toggle_key, &value, true);
-                        })
-                        .child(choice_marker(chosen, true))
-                        .child(
-                            text(option.label.clone())
-                                .font(TextStyle::new(12.5, 460.0).lh(17.0))
-                                .color(c.text_soft)
-                                .single_line(),
-                        );
-                    if chosen {
-                        item = item.fill(c.row_active);
-                    }
-                    body.push(item);
+                    body.push(
+                        forms::checkbox(
+                            chosen,
+                            option.label.clone(),
+                            None,
+                            move |st: &mut AppState| {
+                                st.conversation.toggle_choice(&toggle_key, &value, true);
+                            },
+                            k,
+                        )
+                        .key(format!("fopt-{key}-{}", option.value)),
+                    );
                 }
             }
             _ => {
@@ -629,6 +551,7 @@ fn form_card(s: &AppState, k: &Kit, form: &FormRequest, mobile: bool) -> El {
         }
     }
 
+    let _ = mobile;
     let declinable = form.declinable != Some(false);
     let decline = form.clone();
     let accept = form.clone();
@@ -644,18 +567,22 @@ fn form_card(s: &AppState, k: &Kit, form: &FormRequest, mobile: bool) -> El {
                     format!("form-decline-{}", form.id),
                     "Decline",
                     Tone::Neutral,
+                    false,
                     move |st: &mut AppState| {
                         st.reply_form(&decline, FormChoice::Decline);
                     },
+                    k,
                 )
             }))
             .child(card_button(
                 format!("form-send-{}", form.id),
                 "Send",
                 Tone::Primary,
+                false,
                 move |st: &mut AppState| {
                     st.reply_form(&accept, FormChoice::Accept);
                 },
+                k,
             )),
     );
 
@@ -697,17 +624,21 @@ fn close_card(s: &AppState, k: &Kit) -> Option<El> {
                         "close-keep-open",
                         "Keep open",
                         Tone::Neutral,
+                        false,
                         |st: &mut AppState| {
                             st.answer_close_request(CloseRequestDecision::KeepOpen)
                         },
+                        k,
                     ))
                     .child(card_button(
                         "close-accept",
                         "Close",
                         Tone::Primary,
+                        false,
                         |st: &mut AppState| {
                             st.answer_close_request(CloseRequestDecision::Close)
                         },
+                        k,
                     )),
             ),
     )
@@ -790,7 +721,8 @@ fn goal_card(s: &AppState) -> Option<El> {
     Some(row)
 }
 
-fn snooze_card(s: &AppState) -> Option<El> {    let c = theme::c();
+fn snooze_card(s: &AppState, k: &Kit) -> Option<El> {
+    let c = theme::c();
     let snooze = s.active_session()?.snooze.clone()?;
     let snoozed = snooze.snoozed_at.is_some();
     let mut body = Vec::new();
@@ -832,7 +764,9 @@ fn snooze_card(s: &AppState) -> Option<El> {    let c = theme::c();
                 "snooze-wake",
                 if snoozed { "Wake" } else { "Dismiss" },
                 Tone::Neutral,
+                false,
                 |st: &mut AppState| st.wake_agent(),
+                k,
             )),
     );
     Some(shell("snooze-card").children(body))

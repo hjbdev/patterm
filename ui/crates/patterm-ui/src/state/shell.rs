@@ -117,6 +117,7 @@ pub struct ShellUiState {
     pub launch_harness: HarnessId,
     pub launch_preset: usize,
     pub launch_worktree: Option<String>,
+    pub launch_worktree_combo: ComboboxState,
     pub launch_prompt: TextEdit,
     pub launch_error: Option<String>,
     pub launch_pending: bool,
@@ -132,6 +133,34 @@ pub struct ShellUiState {
 }
 
 impl ShellUiState {
+    /// Clean empty shell state for live server connections (zero demo fixtures).
+    pub fn live() -> Self {
+        Self {
+            notification_tray_open: false,
+            notifications: Vec::new(),
+            project_combo: ComboboxState::default(),
+            mobile_section: MobileSection::Threads,
+            bots: Vec::new(),
+            last_bot_id: None,
+            bot_picker_open: false,
+            new_agent_open: false,
+            launch_harness: HarnessId::Claude,
+            launch_preset: 0,
+            launch_worktree: None,
+            launch_worktree_combo: ComboboxState::default(),
+            launch_prompt: TextEdit::new(""),
+            launch_error: None,
+            launch_pending: false,
+            new_project_open: false,
+            project_path: TextEdit::new(""),
+            project_name: TextEdit::new(""),
+            project_create_dir: true,
+            project_error: None,
+            project_pending: false,
+            confirm: None,
+        }
+    }
+
     pub fn demo() -> Self {
         Self {
             notification_tray_open: false,
@@ -202,6 +231,7 @@ impl ShellUiState {
             launch_harness: HarnessId::Claude,
             launch_preset: 0,
             launch_worktree: None,
+            launch_worktree_combo: ComboboxState::default(),
             launch_prompt: TextEdit::new(""),
             launch_error: None,
             launch_pending: false,
@@ -224,6 +254,7 @@ impl ShellUiState {
         self.last_bot_id = None;
         self.bot_picker_open = false;
         self.new_agent_open = false;
+        self.launch_worktree_combo.close();
         self.launch_prompt = TextEdit::new("");
         self.launch_error = None;
         self.launch_pending = false;
@@ -369,6 +400,7 @@ impl AppState {
 
     pub fn close_new_agent(&mut self) {
         self.shell.new_agent_open = false;
+        self.shell.launch_worktree_combo.close();
         self.shell.launch_pending = false;
         self.shell.launch_error = None;
     }

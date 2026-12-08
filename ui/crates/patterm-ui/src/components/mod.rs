@@ -1,13 +1,17 @@
 //! Reusable Patterm UI primitives shared across desktop and mobile views.
 
 pub mod chips;
+pub mod forms;
+pub mod modal;
 pub mod notifications;
 pub mod overlay;
 pub mod rows;
 pub mod select;
 pub mod status;
+pub mod transcript;
 
 pub use chips::{context_chip, icon_button, mobile_back_button, seg_button, status_dot};
+pub use modal::{confirm_dialog, modal_dialog};
 pub use notifications::{
     bell_button, desktop_panel as notification_panel, tray_items, tray_items_prefixed,
 };

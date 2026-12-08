@@ -64,20 +64,22 @@ fn toolbar(s: &AppState, k: &Kit, mobile: bool) -> El {
         |st: &mut AppState| st.refresh_context(),
     ));
 
-    let tabs = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(4.0)
-        .children(ProjectPageKind::all().into_iter().map(|kind| {
-            components::seg_button(
-                kind.label(),
-                s.context.page == kind,
-                move |st: &mut AppState| {
-                    st.context.page = kind;
-                    st.ensure_context_loaded();
-                },
-            )
-        }));
+    let tab_kinds = ProjectPageKind::all();
+    let tab_labels: Vec<&str> = tab_kinds.iter().map(|k| k.label()).collect();
+    let tab_idx = tab_kinds.iter().position(|k| *k == s.context.page);
+    let tabs = components::forms::segmented_tabs(
+        &tab_labels,
+        tab_idx,
+        "Project pages",
+        |st: &mut AppState, i, _| {
+            if let Some(&kind) = ProjectPageKind::all().get(i) {
+                st.context.page = kind;
+                st.ensure_context_loaded();
+            }
+        },
+        k,
+    )
+    .key("project-page-tabs");
 
     col()
         .key("project-toolbar")

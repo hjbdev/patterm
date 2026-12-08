@@ -248,12 +248,12 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
     }),
 ];
 
-fn app_spec() -> AppSpec<AppState> {
+fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
     AppSpec {
         title: "Patterm",
         size: (1280.0, 800.0),
         min_size: Some((360.0, 480.0)),
-        init: AppState::demo,
+        init,
         view: views::view,
         scenes: SCENES,
         fonts: rune_theme_opencode::FONTS,
@@ -326,11 +326,22 @@ fn wire_live_network(handle: rune::AppHandle<AppState>) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
-    let app = App::new(app_spec()).compositor(TerminalCompositor::new());
+    let demo_mode = std::env::args().any(|arg| {
+        matches!(arg.as_str(), "--snap" | "--snap-all" | "--demo")
+    });
+    let init = if demo_mode {
+        AppState::demo
+    } else {
+        AppState::live
+    };
+    let app = App::new(app_spec(init)).compositor(TerminalCompositor::new());
     let handle = app.handle();
     let started = std::sync::Once::new();
     // `on_ready` is skipped by headless `--snap` runs, keeping snapshots 100% deterministic.
     app.on_ready(move |_| {
+        if demo_mode {
+            return;
+        }
         let h = handle.clone();
         started.call_once(move || {
             wire_live_network(h);
@@ -342,7 +353,7 @@ pub fn run_native() {
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(start)]
 pub fn start() {
-    let app = App::new(app_spec())
+    let app = App::new(app_spec(AppState::live))
         .compositor(TerminalCompositor::new())
         .full_viewport();
     let handle = app.handle();

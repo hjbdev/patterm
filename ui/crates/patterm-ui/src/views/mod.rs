@@ -35,26 +35,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let (w, _h) = cx.window_size();
     let mobile = w < 640.0;
     let mut layer: Vec<El> = Vec::new();
-    let mut root = if mobile {
+    let root = if mobile {
         mobile::view(s, kit, cx, &mut layer)
     } else {
         desktop_layout(s, kit, cx, &mut layer)
     };
 
-    let bottom_pad = if mobile {
-        cx.safe_area()[2].max(cx.keyboard_inset())
-    } else {
-        0.0
-    };
-    if s.shell.new_project_open {
-        root = root.child(launch::new_project_overlay(s, kit, mobile, bottom_pad));
-    }
-    if s.shell.new_agent_open {
-        root = root.child(launch::new_agent_overlay(s, kit, mobile, bottom_pad));
-    }
-    if s.shell.confirm.is_some() {
-        root = root.child(launch::confirm_overlay(s, mobile));
-    }
+    launch::mount_new_project(s, kit, mobile, &mut layer);
+    launch::mount_new_agent(s, kit, mobile, &mut layer);
+    launch::mount_confirm(s, kit, mobile, &mut layer);
     rune_kit::root(root, layer)
 }
 
@@ -726,5 +715,225 @@ mod verification {
         let content = find_live(&rt, "conv-sel-agent-content")
             .expect("> 6 options must automatically upgrade to searchable Combobox");
         assert_in_viewport(&content, 1280.0, 800.0, 360.0, "agent combobox");
+    }
+
+    #[test]
+    fn live_constructor_starts_completely_empty_and_renders_cleanly() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let state = AppState::live();
+            assert!(state.composer.text.is_empty());
+            assert!(state.composer.marks().is_empty());
+            assert!(state.projects.is_empty());
+            assert!(state.sessions.is_empty());
+            assert!(state.messages.is_empty());
+            assert!(state.shell.notifications.is_empty());
+            assert!(state.bots.bots.is_empty());
+            assert!(state.context.todos.is_empty());
+
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+
+            if vw < 640.0 {
+                let nav = find_live(&rt, "mobile-nav").expect("mobile-nav in live empty state");
+                assert_in_viewport(&nav, vw, vh, 140.0, "live empty mobile-nav");
+            } else {
+                let sb = find_live(&rt, "sidebar-panel").expect("sidebar-panel in live empty state");
+                assert_in_viewport(&sb, vw, vh, vh + 1.0, "live empty sidebar");
+            }
+        }
+    }
+
+    #[test]
+    fn modal_dialogs_fit_viewport_and_dismiss_on_escape() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            // 1. New Agent dialog
+            let mut state = AppState::demo();
+            state.open_new_agent();
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            let form = find_live(&rt, "launch-form").expect("new-agent dialog body mounted");
+            assert_in_viewport(&form, vw, vh, vh, &format!("new-agent dialog ({vw}x{vh})"));
+            send_key(&mut rt, Key::Escape);
+            assert!(
+                !rt.state.shell.new_agent_open,
+                "Escape must close New Agent dialog ({vw}x{vh})"
+            );
+
+            // 2. New Project dialog
+            let mut state = AppState::demo();
+            state.open_new_project();
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            let form = find_live(&rt, "project-form").expect("new-project dialog body mounted");
+            assert_in_viewport(&form, vw, vh, vh, &format!("new-project dialog ({vw}x{vh})"));
+            send_key(&mut rt, Key::Escape);
+            assert!(
+                !rt.state.shell.new_project_open,
+                "Escape must close New Project dialog ({vw}x{vh})"
+            );
+
+            // 3. Confirm Close dialog
+            let mut state = AppState::demo();
+            state.ask_close_session("sess_rune_spike");
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            assert!(rt.state.shell.confirm.is_some());
+            send_key(&mut rt, Key::Escape);
+            assert!(
+                rt.state.shell.confirm.is_none(),
+                "Escape must dismiss Confirm Close dialog ({vw}x{vh})"
+            );
+        }
+    }
+
+    #[test]
+    fn question_and_form_cards_stay_bounded_above_composer() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            for mode in ["prompts", "form"] {
+                let mut state = AppState::demo();
+                state.tab = Tab::Conversation;
+                state.mobile_screen = MobileScreen::Detail;
+                state.conversation = if mode == "prompts" {
+                    ConversationUiState::demo_prompts()
+                } else {
+                    ConversationUiState::demo_form()
+                };
+                let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+                settle(&mut rt);
+
+                let cards = find_live(&rt, "conv-cards").expect("conv-cards container mounted");
+                assert_in_viewport(
+                    &cards,
+                    vw,
+                    vh,
+                    vh - 120.0,
+                    &format!("conv-cards {mode} ({vw}x{vh})"),
+                );
+                let composer = find_live(&rt, "conv-composer-card")
+                    .expect("composer must stay visible below cards");
+                assert_in_viewport(
+                    &composer,
+                    vw,
+                    vh,
+                    320.0,
+                    &format!("composer below {mode} ({vw}x{vh})"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn stress_100_messages_and_long_strings_stay_within_viewport() {
+        use patterm_protocol::conversation::{MessageKind, Role};
+        use crate::state::ChatRow;
+
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut state = AppState::demo();
+            state.tab = Tab::Conversation;
+            state.mobile_screen = MobileScreen::Detail;
+            state.messages = (0..100)
+                .map(|i| {
+                    let kind = match i % 5 {
+                        1 | 2 => MessageKind::Tool,
+                        3 => MessageKind::Reasoning,
+                        _ => MessageKind::Text,
+                    };
+                    let role = if i % 5 == 0 {
+                        Role::User
+                    } else {
+                        Role::Assistant
+                    };
+                    ChatRow {
+                        id: format!("stress_{i}"),
+                        role,
+                        kind,
+                        title: (kind == MessageKind::Tool).then(|| format!("Run step {i}")),
+                        text: format!(
+                            "Message {i} with unbroken token: {}",
+                            "https://example.invalid/".to_owned() + &"segment_".repeat(24)
+                        ),
+                        tool_name: (kind == MessageKind::Tool).then(|| "bash".into()),
+                        tool_target: (kind == MessageKind::Tool)
+                            .then(|| "/very/long/workspace/path/without/spaces/file.rs".into()),
+                        tool_command: (kind == MessageKind::Tool)
+                            .then(|| "cargo check --manifest-path ui/Cargo.toml".into()),
+                        tool_failed: false,
+                        streaming: false,
+                    }
+                })
+                .collect();
+
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+
+            let composer = find_live(&rt, "conv-composer-card").expect("composer mounted");
+            assert_in_viewport(&composer, vw, vh, 320.0, &format!("stress composer ({vw}x{vh})"));
+            let scroll = find_live(&rt, "conv-transcript-scroll").expect("transcript mounted");
+            assert_in_viewport(&scroll, vw, vh, vh, &format!("stress transcript ({vw}x{vh})"));
+        }
+    }
+
+    #[test]
+    fn shared_transcript_tool_group_expands_in_agents_and_bots() {
+        use patterm_protocol::conversation::{MessageKind, Role};
+        use crate::state::ChatRow;
+
+        // 1. Agent conversation tool group
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.messages = vec![
+            ChatRow {
+                id: "t1".into(),
+                role: Role::Assistant,
+                kind: MessageKind::Tool,
+                title: Some("Read".into()),
+                text: "contents".into(),
+                tool_name: Some("read_file".into()),
+                tool_target: Some("src/lib.rs".into()),
+                tool_command: None,
+                tool_failed: false,
+                streaming: false,
+            },
+            ChatRow {
+                id: "t2".into(),
+                role: Role::Assistant,
+                kind: MessageKind::Tool,
+                title: Some("Check".into()),
+                text: "ok".into(),
+                tool_name: Some("bash".into()),
+                tool_target: None,
+                tool_command: Some("cargo test".into()),
+                tool_failed: false,
+                streaming: false,
+            },
+        ];
+        let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        assert!(find_live(&rt, "grp-t1").is_some());
+        assert!(find_live(&rt, "steps-grp-t1").is_none());
+
+        rt.update(|s, _| s.toggle_row_expanded("grp-t1"));
+        settle(&mut rt);
+        assert!(find_live(&rt, "steps-grp-t1").is_some());
+
+        // 2. Bots grouped chat uses the exact same shared transcript primitive with "bot-" prefix
+        let mut bot_state = AppState::demo();
+        bot_state.tab = Tab::Bots;
+        bot_state.bots.selected_bot_id = Some("assistant".into());
+        let mut brt = Runtime::new(bot_state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut brt);
+        let group_key = brt
+            .elements()
+            .into_iter()
+            .find_map(|e| e.key.filter(|k| k.starts_with("bot-grp-")));
+        if let Some(gk) = group_key {
+            let steps_key = format!("bot-steps-{gk}");
+            assert!(find_live(&brt, &steps_key).is_none());
+            brt.update(move |s, _| {
+                s.bots.expanded_rows.insert(gk);
+            });
+            settle(&mut brt);
+            assert!(find_live(&brt, &steps_key).is_some());
+        }
     }
 }

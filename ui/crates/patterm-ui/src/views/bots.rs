@@ -6,13 +6,12 @@
 //! an inline Retry. The bot picker is a plain list function so the desktop
 //! sidebar and mobile F5's bot-picker sheet can embed the very same rows.
 
-use patterm_protocol::conversation::{MessageKind, Role};
 use rune::{Color, Cx, El, GrowthSpec, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
-use rune_kit::{Kit, Loader, Markdown, TextArea};
+use rune_kit::{Kit, Loader, TextArea};
 use rune_theme_opencode::icons::GLOBE;
 
-use crate::motion;
-use crate::state::bots::{BotMessage, SendState};
+use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
+use crate::state::bots::SendState;
 use crate::state::{AppState, BotItem};
 use crate::theme::{self, icons};
 
@@ -623,438 +622,40 @@ fn transcript_body(s: &AppState, md_style: &rune_kit::MarkdownStyle, mobile: boo
         ];
     }
 
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < messages.len() {
-        let kind = messages[i].row.kind;
-        let sent = messages[i].send == SendState::Sent;
-        if sent && (kind == MessageKind::Tool || kind == MessageKind::Reasoning) {
-            let start = i;
-            while i < messages.len()
-                && messages[i].send == SendState::Sent
-                && (messages[i].row.kind == MessageKind::Tool
-                    || messages[i].row.kind == MessageKind::Reasoning)
-            {
-                i += 1;
-            }
-            let slice = &messages[start..i];
-            if slice.len() == 1 {
-                out.push(render_tool_row(s, &slice[0].row, false));
-            } else {
-                out.push(render_tool_group(s, slice));
-            }
-            continue;
-        }
-
-        out.push(render_message(s, &messages[i], md_style, mobile));
-        i += 1;
-    }
-    out
-}
-
-fn render_tool_group(s: &AppState, rows: &[BotMessage]) -> El {
-    let c = theme::c();
-    let group_key = format!("bot-grp-{}", rows[0].row.id);
-    let open = s.bots.expanded_rows.contains(&group_key);
-
-    let tool_count = rows
+    let items: Vec<TranscriptItem<'_>> = messages
         .iter()
-        .filter(|m| m.row.kind == MessageKind::Tool)
-        .count();
-    let label = if tool_count > 0 {
-        let names: Vec<String> = rows
-            .iter()
-            .filter(|m| m.row.kind == MessageKind::Tool)
-            .filter_map(|m| m.row.title.clone().or_else(|| m.row.tool_name.clone()))
-            .take(3)
-            .collect();
-        let tail = if names.is_empty() {
-            format!("{tool_count} tools")
-        } else if tool_count > names.len() {
-            format!("{} (+{})", names.join(", "), tool_count - names.len())
-        } else {
-            names.join(", ")
-        };
-        ("Used ".to_owned(), tail)
-    } else {
-        ("Thought".to_owned(), String::new())
-    };
-
-    let hdr_key = format!("bot-hdr-{group_key}");
-    let toggle_key = group_key.clone();
-    let keep_hdr = hdr_key.clone();
-    let header = row()
-        .key(hdr_key)
-        .role("button")
-        .label(format!("{} {}", label.0, label.1))
-        .w_full()
-        .px(2.0)
-        .py(5.0)
-        .gap(5.0)
-        .radius(6.0)
-        .center_y()
-        .opacity(if open { 1.0 } else { 0.62 })
-        .hover_fill(c.row_hover)
-        .on_press_tx(move |st: &mut AppState, tx| {
-            toggle_bot_row(st, &toggle_key);
-            tx.keep_on_screen(&keep_hdr);
-        })
-        .child(
-            text(label.0)
-                .font(TextStyle::new(13.0, 440.0).lh(18.0))
-                .color(c.text_muted)
-                .single_line(),
-        )
-        .children((!label.1.is_empty()).then(|| {
-            text(label.1)
-                .font(TextStyle::new(13.0, 500.0).lh(18.0))
-                .color(c.primary)
-                .shrink()
-                .truncate()
-        }))
-        .child(
-            icon(
-                if open {
-                    &icons::CHEVRON_DOWN
-                } else {
-                    &icons::CHEVRON_RIGHT
-                },
-                13.0,
-            )
-            .color(c.text_muted),
-        );
-
-    let steps_key = format!("bot-steps-{group_key}");
-    let mut container = motion::apply_accordion(
-        col()
-            .key(group_key)
-            .w_full()
-            .min_w(0.0)
-            .gap(4.0)
-            .child(header),
-    );
-    if open {
-        container = container.child(
-            col()
-                .key(steps_key)
-                .w_full()
-                .min_w(0.0)
-                .pl(14.0)
-                .gap(4.0)
-                .animated_changes()
-                .growth(GrowthSpec::default())
-                .children(rows.iter().map(|m| render_tool_row(s, &m.row, true))),
-        );
-    }
-    container
-}
-
-fn render_tool_row(s: &AppState, message_row: &crate::state::ChatRow, nested: bool) -> El {
-    let c = theme::c();
-    let open = s.bots.expanded_rows.contains(&message_row.id);
-    let toggle_key = message_row.id.clone();
-    let hdr_key = format!("bot-tool-hdr-{}", message_row.id);
-    let keep_hdr = hdr_key.clone();
-
-    let title = message_row
-        .title
-        .clone()
-        .or_else(|| message_row.tool_name.clone())
-        .unwrap_or_else(|| "Tool".into());
-    let target = message_row.tool_target.clone().unwrap_or_default();
-    let has_detail = message_row.tool_command.is_some() || !message_row.text.trim().is_empty();
-
-    let mut header = row()
-        .key(hdr_key)
-        .role("button")
-        .label(format!("{title} {target}"))
-        .w_full()
-        .min_w(0.0)
-        .px(if nested { 8.0 } else { 2.0 })
-        .py(4.5)
-        .gap(8.0)
-        .radius(6.0)
-        .center_y()
-        .opacity(if open {
-            1.0
-        } else if nested {
-            0.85
-        } else {
-            0.62
-        })
-        .hover_fill(c.row_hover)
-        .on_press_tx(move |st: &mut AppState, tx| {
-            toggle_bot_row(st, &toggle_key);
-            tx.keep_on_screen(&keep_hdr);
-        })
-        .child(
-            text(title)
-                .font(TextStyle::new(13.0, 460.0).lh(18.0))
-                .color(if message_row.tool_failed {
-                    c.danger
-                } else {
-                    c.primary
-                })
-                .single_line(),
-        );
-
-    if !target.is_empty() {
-        header = header.child(
-            text(target)
-                .font(TextStyle::new(13.0, 400.0).lh(18.0))
-                .color(c.text_muted)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        );
-    } else {
-        header = header.child(spacer());
-    }
-
-    if has_detail {
-        header = header.child(
-            icon(
-                if open {
-                    &icons::CHEVRON_DOWN
-                } else {
-                    &icons::CHEVRON_RIGHT
-                },
-                13.0,
-            )
-            .color(c.text_faint),
-        );
-    }
-
-    let mut container = motion::apply_accordion(
-        col()
-            .key(format!("bot-tool-{}", message_row.id))
-            .w_full()
-            .min_w(0.0)
-            .gap(4.0)
-            .child(header),
-    );
-
-    if open && has_detail {
-        let mut block = col()
-            .key(format!("bot-tool-block-{}", message_row.id))
-            .w_full()
-            .min_w(0.0)
-            .radius(10.0)
-            .continuous_corners()
-            .fill(c.tool_block_bg)
-            .border(1.0, c.border_subtle);
-
-        if let Some(command) = &message_row.tool_command {
-            let has_out = !message_row.text.trim().is_empty();
-            let mut cmd_row = row()
-                .w_full()
-                .min_w(0.0)
-                .px(12.0)
-                .py(8.0)
-                .gap(8.0)
-                .items_start()
-                .fill(Color::WHITE.alpha(0.025))
-                .child(
-                    text("$")
-                        .font(TextStyle::new(12.5, 500.0).mono().lh(19.0))
-                        .color(c.success)
-                        .single_line(),
-                )
-                .child(
-                    text(command.clone())
-                        .font(TextStyle::new(12.5, 400.0).mono().lh(19.0))
-                        .color(c.text_soft)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap()
-                        .selectable(true),
-                );
-            if has_out {
-                cmd_row = cmd_row.border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell);
+        .map(|msg| {
+            let send = match msg.send {
+                SendState::Sent => SendDelivery::Sent,
+                SendState::Pending => SendDelivery::Pending,
+                SendState::Failed => {
+                    SendDelivery::Failed(msg.error.as_deref().unwrap_or("Send failed"))
+                }
+            };
+            TranscriptItem {
+                row: &msg.row,
+                send,
             }
-            block = block.child(cmd_row);
-        }
+        })
+        .collect();
 
-        if !message_row.text.trim().is_empty() {
-            block = block.child(
-                text(cap_lines(&message_row.text, 18))
-                    .w_full()
-                    .px(12.0)
-                    .py(8.0)
-                    .font(TextStyle::new(12.5, 400.0).mono().lh(19.0))
-                    .color(if message_row.tool_failed {
-                        c.danger
-                    } else {
-                        c.text_muted
-                    })
-                    .wrap()
-                    .selectable(true),
-            );
-        }
-
-        container = container.child(block);
-    }
-
-    container
-}
-
-fn render_message(
-    _s: &AppState,
-    message: &BotMessage,
-    md_style: &rune_kit::MarkdownStyle,
-    mobile: bool,
-) -> El {
-    let c = theme::c();
-    let row_model = &message.row;
-
-    match row_model.kind {
-        MessageKind::Notice => row()
-            .key(format!("bot-row-{}", row_model.id))
-            .w_full()
-            .min_w(0.0)
-            .py(2.0)
-            .gap(6.0)
-            .items_start()
-            .arrives_whole()
-            .child(col().pt(2.0).child(icon(&icons::WARNING, 13.0).color(
-                if row_model.tool_failed {
-                    c.danger
-                } else {
-                    c.warning
-                },
-            )))
-            .child(
-                text(row_model.text.clone())
-                    .font(TextStyle::new(12.5, 400.0).lh(18.0))
-                    .color(if row_model.tool_failed {
-                        c.danger
-                    } else {
-                        c.text_muted
-                    })
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .wrap()
-                    .selectable(true),
-            ),
-        _ if row_model.role == Role::User => {
-            let failed = message.send == SendState::Failed;
-            let pending = message.send == SendState::Pending;
-            let id = row_model.id.clone();
-            let mut text_bubble = col()
-                .min_w(0.0)
-                .max_w(if mobile { 292.0 } else { 520.0 })
-                .px(14.0)
-                .py(9.5)
-                .radius(14.0)
-                .continuous_corners()
-                .fill(c.muted)
-                .opacity(if pending { 0.6 } else { 1.0 })
-                .child(
-                    text(row_model.text.clone())
-                        .font(TextStyle::new(14.0, 400.0).lh(21.0))
-                        .color(c.primary)
-                        .wrap_anywhere()
-                        .selectable(true),
-                );
-            if failed {
-                text_bubble = text_bubble.border(1.0, c.danger.alpha(0.4));
-            }
-
-            let mut bubble = col()
-                .key(format!("bot-row-{}", row_model.id))
-                .w_full()
-                .min_w(0.0)
-                .items_end()
-                .arrives_whole()
-                .child(text_bubble);
-            if failed {
-                bubble = bubble.child(
-                    col()
-                        .key(format!("bot-send-status-{}", row_model.id))
-                        .items_end()
-                        .gap(5.0)
-                        .pt(6.0)
-                        .child(
-                            text(
-                                message
-                                    .error
-                                    .clone()
-                                    .unwrap_or_else(|| "Send failed".into()),
-                            )
-                            .font(TextStyle::new(12.0, 400.0).lh(16.0))
-                            .color(c.danger)
-                            .max_w(if mobile { 292.0 } else { 520.0 })
-                            .wrap(),
-                        )
-                        .child(retry_button(id)),
-                );
-            } else if pending {
-                bubble = bubble.child(
-                    text("Sending...")
-                        .pt(5.0)
-                        .font(TextStyle::new(12.0, 400.0).lh(16.0))
-                        .color(c.text_faint)
-                        .single_line(),
-                );
-            }
-            bubble
-        }
-        _ => col()
-            .key(format!("bot-row-{}", row_model.id))
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .streaming(row_model.streaming)
-            .child(
-                Markdown::new(&row_model.text)
-                    .streaming(row_model.streaming)
-                    .selectable(true)
-                    .scroll_wide(true)
-                    .wrap_anywhere(true)
-                    .render(md_style),
-            ),
-    }
-}
-
-fn retry_button(message_id: String) -> El {
-    let c = theme::c();
-    row()
-        .key(format!("bot-retry-{message_id}"))
-        .role("button")
-        .label("Retry sending")
-        .h(24.0)
-        .px(9.0)
-        .gap(4.0)
-        .radius(6.0)
-        .continuous_corners()
-        .center_y()
-        .fill(c.danger.alpha(0.14))
-        .hover_fill(c.danger.alpha(0.22))
-        .press_scale(0.96)
-        .on_press(move |st: &mut AppState| st.retry_bot_message(&message_id))
-        .child(icon(&icons::RESET, 12.0).color(c.danger))
-        .child(
-            text("Retry")
-                .font(TextStyle::new(12.0, 520.0).lh(15.0))
-                .color(c.danger)
-                .single_line(),
-        )
+    transcript::render_grouped(
+        &items,
+        &s.bots.expanded_rows,
+        md_style,
+        mobile,
+        TranscriptHooks {
+            key_prefix: "bot-",
+            show_working_dot: false,
+            on_toggle_expand: toggle_bot_row,
+            on_retry_send: AppState::retry_bot_message,
+        },
+    )
 }
 
 fn toggle_bot_row(st: &mut AppState, key: &str) {
     if !st.bots.expanded_rows.remove(key) {
         st.bots.expanded_rows.insert(key.to_owned());
-    }
-}
-
-fn cap_lines(s: &str, max_lines: usize) -> String {
-    let lines: Vec<&str> = s.lines().collect();
-    if lines.len() <= max_lines {
-        s.to_owned()
-    } else {
-        let hidden = lines.len() - max_lines;
-        let tail = lines[lines.len() - max_lines..].join("\n");
-        format!("... ({hidden} earlier lines)\n{tail}")
     }
 }
 

@@ -184,11 +184,12 @@ pub struct ContextState {
 }
 
 impl ContextState {
-    pub fn demo(project_id: &str, session_id: &str) -> Self {
-        let mut state = Self {
-            loaded_key: Some((project_id.to_owned(), 1)),
-            session_key: Some((project_id.to_owned(), session_id.to_owned(), 1)),
-            revision: 1,
+    /// Clean empty context state for live server connections (zero demo fixtures).
+    pub fn live() -> Self {
+        Self {
+            loaded_key: None,
+            session_key: None,
+            revision: 0,
             seq: 0,
             loading: false,
             session_loading: false,
@@ -228,7 +229,12 @@ impl ContextState {
             worktree_draft: TextEdit::new(""),
             worktree_base: TextEdit::new("HEAD"),
             link_draft: TextEdit::new(""),
-        };
+        }
+    }
+
+    pub fn demo(project_id: &str, session_id: &str) -> Self {
+        let mut state = Self::live();
+        state.revision = 1;
         state.load_demo(project_id, session_id);
         state
     }

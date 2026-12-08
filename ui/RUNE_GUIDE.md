@@ -19,7 +19,7 @@ Keep work in clean, non-overlapping domain modules so parallel workers don't col
 ui/crates/patterm-ui/src/
   theme.rs        — Dark-zinc color tokens (`theme::c()`), `patterm_kit()`, `patterm_markdown_style()`, harness icons
   motion.rs       — Intentional spring & curve presets (`INDICATOR`, `ACCORDION`, `SHEET_ENTER`, `POPOVER_ENTER`, helpers)
-  components/     — Shared primitives (`chips`, `rows`, `overlay`, `select`, `notifications`, `status`) — reuse & extend here rather than copy-pasting styles
+  components/     — Shared Patterm design-system primitives wrapping `rune_kit` (`select`, `modal`, `forms`, `transcript`, `chips`, `rows`, `overlay`, `notifications`, `status`) — views MUST compose these rather than hand-rolling raw widgets
   state/
     mod.rs        — `AppState` root, navigation, live event routing, demo fixtures
     types.rs      — Core enums and projected records
@@ -48,14 +48,18 @@ Follow these rules:
    - **Active indicators:** `.key("...").matched("...").matched_in_place().matched_motion(motion::INDICATOR)` (used on the desktop mode rail indicator).
    - **Accordions / collapsible blocks:** `fold_glide` ONLY runs when the parent column is an animated growth stack (`.animated_changes().growth(GrowthSpec::default())`). Put `motion::apply_accordion(...)` on every collapsible row AND `.animated_changes().growth(GrowthSpec::default())` on nested sub-row columns, and call `tx.keep_on_screen(&hdr_key)` inside `.on_press_tx(...)` so the clicked header stays anchored while folding.
    - **Session / route switches inside animated growth stacks:** Call `tx.instant()` inside `.on_press_tx(...)` on session/project/mobile-back navigation handlers so switching sessions still snaps cleanly without crossfading.
-   - **Selects, comboboxes, and inline mention/command popups:** **NEVER** hand-roll option dropdowns with `components::popover_card`! Always use `components::searchable_select` (`rune_kit::Combobox`, for >6 options or searchable lists like Models/Projects), `components::inline_select` (`rune_kit::Select`, for small option sets like Reasoning/Agent), or `components::mention_popup` (`rune_kit::PopupList` paired with `TextArea::on_key_preview`, triggered inline by typing `@`/`/` rather than a dedicated button). Mount all overlays into the root `layer: &mut Vec<El>` wrapped via `rune_kit::root(root, layer)` in `views/mod.rs` so they escape `clip_soft`, clamp to the viewport, scroll cleanly, and keep full keyboard support (`Up`/`Down`/`Enter`/`Escape`, search, focus return).
+   - **Selects, comboboxes, and inline mention/command popups:** **NEVER** hand-roll option dropdowns with `components::popover_card`! Always use `components::searchable_select` (`rune_kit::Combobox`, for >6 options or searchable lists like Models/Projects/Worktrees), `components::inline_select` (`rune_kit::Select`, for small option sets like Reasoning/Agent), or `components::mention_popup` (`rune_kit::PopupList` paired with `TextArea::on_key_preview`, triggered inline by typing `@`/`/` rather than a dedicated button). Mount all overlays into the root `layer: &mut Vec<El>` wrapped via `rune_kit::root(root, layer)` in `views/mod.rs` so they escape `clip_soft`, clamp to the viewport, scroll cleanly, and keep full keyboard support (`Up`/`Down`/`Enter`/`Escape`, search, focus return).
+   - **Dialogs & confirmations:** Use `components::modal_dialog` and `components::confirm_dialog` (`rune_kit::Dialog`) mounted into root `layer` — gives focus trap, Escape/outside dismissal, focus return, and viewport-clamped height automatically.
+   - **Form controls & tab bars:** Use `components::forms::{primary_button, secondary_button, ghost_button, danger_button, checkbox, switch, radio_group, segmented, segmented_tabs}` (`rune_kit::{Button, Checkbox, Switch, RadioGroup, SegmentedControl}`) instead of hand-rolled clickable rows.
+   - **Chat transcripts:** Both Agent Conversations and Bots compose `components::transcript::render_grouped` (one shared implementation of tool grouping, `fold_glide`, reasoning blocks, copy buttons, optimistic Pending/Failed + Retry bubbles, and streaming Markdown).
    - **Non-select popovers (e.g. notification tray):** `components::popover_card(...)` (`motion::apply_popover`) with an explicit bounded `max_h` + `ScrollSpec::default()`.
    - **Mobile bottom sheets:** `components::bottom_sheet(...)` (`motion::apply_sheet` + `motion::apply_backdrop`).
    - **Tactile presses:** `.press_scale(0.95..0.97)` on buttons/chips; hover springs are inherited from root `.hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)`.
 3. **Never refetch `/api/workbench` on every `workbench-patch`:**
    - `state/workbench.rs` applies `WorkbenchPatch` incrementally in memory; only resync on epoch change or version gap.
-4. **Zero demo-state leaks into live sessions:**
-   - Any new demo-seeded field on `AppState` or its sub-structs (`shell`, `bots`, `context`, `conversation`, `composer`) **must** be cleared inside `AppState::clear_demo_state_for_live()` so connecting to a live server never leaks demo text, pills, notifications, or fixtures.
+4. **Hard separation between `AppState::live()` and `AppState::demo()`:**
+   - Live browser (`start()`) and desktop (`run_native()`) sessions ALWAYS boot `AppState::live()` (100% empty connecting state — zero demo fixtures ever instantiated).
+   - `AppState::demo()` is reserved strictly for `--snap`, `--demo`, and tests. Any new demo-seeded field must also be wiped in `AppState::clear_demo_state_for_live()`.
 
 ## 4. Known Rune & WebGL2 Pitfalls
 - **Colors are linear sRGB:** Always use `rune::color::hex("#...")` or `theme::c().*` or `Color::WHITE.alpha(...)`. Never pass raw hex RGB floats directly to `Color::rgb(...)`.

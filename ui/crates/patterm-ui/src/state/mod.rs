@@ -99,6 +99,67 @@ pub struct AppState {
 }
 
 impl AppState {
+    /// Clean empty state for live desktop/browser startup: zero demo messages, composer text,
+    /// bots, notifications, diffs, or context fixtures are ever constructed in live mode.
+    pub fn live() -> Self {
+        let mut diff_state = DiffState::new(Vec::new());
+        diff_state.set_mode(DiffMode::Split);
+        Self {
+            server_url: default_server_url(),
+            conn: ConnState::Connecting,
+            conn_detail: "Connecting...".into(),
+            auth_error: None,
+            tab: Tab::Conversation,
+            mobile_screen: MobileScreen::Home,
+            drawer_open: false,
+            project_menu_open: false,
+            shell: shell::ShellUiState::live(),
+            projects: Vec::new(),
+            sessions: Vec::new(),
+            processes: Vec::new(),
+            worktrees: Vec::new(),
+            selected_project_id: None,
+            selected_session_id: None,
+            selected_pty_id: None,
+            selected_worktree_id: None,
+            bots: BotsState::live(),
+            context: context::ContextState::live(),
+            messages: Vec::new(),
+            expanded_rows: HashSet::new(),
+            conversation_status: "idle".into(),
+            conversation_loading: false,
+            conversation_error: None,
+            conversation: ConversationUiState::default(),
+            inline_figure_open: false,
+            composer: TextEdit::new(""),
+            password: TextEdit::new(""),
+            terminal_grid: TerminalGrid::empty(92, 26),
+            terminal_controlling: false,
+            terminal_subscribe_seq: 1,
+            terminal_resize_seq: 1,
+            terminal_cols_rows: (92, 26),
+            diff_state,
+            diff_scope: DiffScope::Branch,
+            diff_mode: DiffMode::Split,
+            diff_summary_label: "No changes".into(),
+            diff_file_diffs: Vec::new(),
+            diff_loading: false,
+            diff_error: None,
+            figure: FigureHost::demo(),
+            net: None,
+            next_msg_seq: 1,
+            pending_reconnect_after_s: None,
+            pending_reconnect_at: None,
+            subscribed_agent_process: None,
+            subscribed_pty_process: None,
+            diff_loaded_for: None,
+            held_workbench: None,
+            workbench_fetch_in_flight: false,
+            workbench_fetch_dirty: false,
+            live_hydrated: true,
+        }
+    }
+
     pub fn demo() -> Self {
         let mut composer = TextEdit::new("@patterm-ui inspect WebGPU & WASM bundles cleanly.");
         composer.replace_with_pill(0..11, "pkg:patterm-ui", "@patterm-ui");
