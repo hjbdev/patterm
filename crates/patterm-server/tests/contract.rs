@@ -5873,7 +5873,7 @@ async fn mcp_focus_and_opencode_bridge_auth() {
     mcp.stop();
 }
 
-/// `discord_reply` is listed only for a bot with Discord on: an assistant's
+/// `discord_reply` and `discord_history` are listed only for a bot with Discord on: an assistant's
 /// own bot, a bot's own id, or, without an identity, when any bot has it on.
 /// The runtime handler still decides whether a reply may be sent.
 #[tokio::test]
@@ -5926,8 +5926,11 @@ async fn mcp_catalogue_lists_discord_reply_only_for_enabled_bots() {
     assert!(listed(Some(&Caller::opencode_bridge())).contains(&"discord_reply"));
     assert!(listed(Some(&helper)).contains(&"discord_reply"));
     assert!(listed(Some(&assistant)).contains(&"discord_reply"));
+    assert!(listed(Some(&helper)).contains(&"discord_history"));
     let other = caller("bot", Some("other"));
     assert!(!listed(Some(&other)).contains(&"discord_reply"));
+    assert!(!listed(Some(&other)).contains(&"discord_history"));
+    assert!(!listed(Some(&orchestrator)).contains(&"discord_history"));
     assert!(!listed(Some(&assistant_default)).contains(&"discord_reply"));
     assert!(!listed(Some(&orchestrator)).contains(&"discord_reply"));
 
@@ -5941,6 +5944,7 @@ async fn mcp_catalogue_lists_discord_reply_only_for_enabled_bots() {
 
     assert!(!listed(None).contains(&"discord_reply"));
     assert!(!listed(Some(&helper)).contains(&"discord_reply"));
+    assert!(!listed(Some(&helper)).contains(&"discord_history"));
 }
 
 /// Bots and the assistant answer in text: the figure tools leave their
