@@ -1493,8 +1493,9 @@ export function groupTranscriptMessages(input: TranscriptMessage[]): TranscriptR
     if (message.role === 'assistant' && message.kind !== 'tool' && !message.text.trim()) continue;
     const tool = message.tool;
     if (message.kind === 'tool' && isQuietMemoryRead(tool)) continue;
-    // A subagent or plan handoff keeps its own row instead of merging into a tool group.
-    if (message.kind === 'reasoning' || (message.kind === 'tool' && tool && !message.children?.length && tool.family !== 'handoff')) {
+    // A subagent, plan handoff or request to the user keeps its own row
+    // instead of merging into a tool group.
+    if (message.kind === 'reasoning' || (message.kind === 'tool' && tool && !message.children?.length && tool.family !== 'handoff' && !isNotifyUserTool(tool))) {
       group.push(message);
       continue;
     }
@@ -1532,6 +1533,12 @@ export function needsEarlierTranscriptRows(
 // "html_render"; all reach the target "patterm: html_render" or similar.
 export function isFigureTool(tool: TranscriptTool | undefined): boolean {
   return Boolean(tool && tool.family === 'mcp' && /^patterm[\w-]*:\s*html[._]render$/i.test(tool.target ?? ''));
+}
+
+// A notify_user call that went through: a request for the user's attention,
+// shown in the conversation rather than only in notifications.
+export function isNotifyUserTool(tool: TranscriptTool | undefined): boolean {
+  return Boolean(tool && tool.family === 'mcp' && tool.status !== 'failed' && /^patterm[\w-]*:\s*notify[._]user$/i.test(tool.target ?? ''));
 }
 
 // A memory check that found nothing new: memory off, or no changes since the

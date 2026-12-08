@@ -131,6 +131,7 @@
                     </div>
                   </ToolCollapse>
                 </div>
+                <NotifyUserCard v-else-if="item.row.message.kind === 'tool' && isNotifyUserTool(item.row.message.tool)" :message="item.row.message" />
                 <ConversationToolRow v-else-if="item.row.message.kind === 'tool'" :message="item.row.message" :process-id="processId" :project-id="projectId" :active="activeMessageId === item.row.message.id" breakout />
                 <div
                   v-else-if="item.row.message.kind === 'notice'"
@@ -189,6 +190,7 @@ import {
   MessageScrollerViewport
 } from './ui/message-scroller';
 import ConversationToolRow from './ConversationToolRow.vue';
+import NotifyUserCard from './NotifyUserCard.vue';
 import ToolCollapse from './ToolCollapse.vue';
 import { figureAnsweredKey, figuresKey, type TranscriptFigureEntry } from '../lib/htmlFigure';
 import ConversationThoughtRow from './ConversationThoughtRow.vue';
@@ -204,6 +206,7 @@ import { splitProcessMentions } from '../lib/agentMentions';
 import { touchScreen } from '../lib/touch';
 import {
   groupTranscriptMessages,
+  isNotifyUserTool,
   isSavedFigure,
   executeFigures,
   figureId,
