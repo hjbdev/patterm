@@ -5943,6 +5943,155 @@ async fn mcp_catalogue_lists_discord_reply_only_for_enabled_bots() {
     assert!(!listed(Some(&helper)).contains(&"discord_reply"));
 }
 
+/// Bots and the assistant answer in text: the figure tools leave their
+/// catalogue, help and execute, and refuse direct calls. Project agents
+/// keep them.
+#[tokio::test]
+async fn figure_tools_are_off_for_bots_and_the_assistant() {
+    let server = server_with(48021, None, None).await;
+    let fixture = tempfile::Builder::new()
+        .prefix("patterm-mcp-figures-")
+        .rand_bytes(6)
+        .tempdir()
+        .expect("fixture root");
+    let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
+    let socket = server._data.path().join("mcp.sock");
+    run_sql(
+        &server.app.db,
+        &format!(
+            "{}
+             insert into processes (id, project_id, parent_process_id, kind, name, status, cwd, created_at, updated_at) values
+               ('process_20', 'project_alpha', null, 'agent', 'Helper bot', 'running', '{root}/alpha', '2026-12-01T01:00:04.000Z', '2026-12-01T01:00:04.000Z'),
+               ('process_21', 'project_alpha', null, 'agent', 'Assistant', 'running', '{root}/alpha', '2026-12-01T01:00:05.000Z', '2026-12-01T01:00:05.000Z');
+             insert into sessions (id, project_id, process_id, harness, session_role, bot_id, started_at, cwd, mcp_identity, display_name) values
+               ('session_bot', 'project_alpha', 'process_20', 'claude', 'bot', 'helper', '2026-12-01T01:00:04.000Z', '{root}/alpha', 'identity-bot', 'Helper bot'),
+               ('session_assistant', 'project_alpha', 'process_21', 'codex', 'assistant', 'assistant', '2026-12-01T01:00:05.000Z', '{root}/alpha', 'identity-assistant', 'Assistant');",
+            mcp_fixture(&root)
+        ),
+    )
+    .await
+    .expect("fixture");
+    let _mcp =
+        patterm_server::mcp::McpSocket::start(&socket, server.app.0.clone()).expect("MCP socket");
+    // Code-mode help looks for an unknown Patterm tool on external servers.
+    server
+        .app
+        .external
+        .start(&server.app.0)
+        .await
+        .expect("external MCP");
+    let figure_tools = [
+        "html_render",
+        "html_preview",
+        "template_list",
+        "template_get",
+        "template_publish",
+    ];
+
+    for (identity, allowed) in [
+        ("identity-orch", true),
+        ("identity-child", true),
+        ("identity-bot", false),
+        ("identity-assistant", false),
+    ] {
+        let catalogue =
+            mcp_request(&socket, &json!({ "op": "catalog", "identity": identity })).await;
+        let names: Vec<&str> = catalogue["result"]
+            .as_array()
+            .expect("catalogue")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(names.contains(&"session_context"), "{identity}: {names:?}");
+        for tool in figure_tools {
+            assert_eq!(
+                names.contains(&tool),
+                allowed,
+                "{identity} catalogue: {tool}"
+            );
+        }
+
+        let listed = mcp_request(
+            &socket,
+            &json!({ "tool": "help", "identity": identity, "args": { "query": "html_render" } }),
+        )
+        .await;
+        let listed = listed["result"].to_string();
+        assert_eq!(
+            listed.contains("template_get"),
+            allowed,
+            "{identity} help list: {listed}"
+        );
+
+        let described = mcp_request(
+            &socket,
+            &json!({ "tool": "help", "identity": identity, "args": { "tool": "html_render" } }),
+        )
+        .await;
+        let ran = mcp_request(
+            &socket,
+            &json!({
+                "tool": "execute",
+                "identity": identity,
+                "args": { "code": "return await patterm.template_list({})" }
+            }),
+        )
+        .await;
+        let called = mcp_request(
+            &socket,
+            &json!({
+                "tool": "template_get",
+                "identity": identity,
+                "args": { "name": "status-cards/verdict" }
+            }),
+        )
+        .await;
+        if allowed {
+            assert_eq!(
+                described["result"]["name"], "html_render",
+                "{identity}: {described}"
+            );
+            assert!(
+                ran["result"].to_string().contains("templates"),
+                "{identity}: {ran}"
+            );
+            assert!(
+                !called.to_string().contains("not available to bots"),
+                "{identity}: {called}"
+            );
+        } else {
+            for reply in [&described, &called] {
+                assert!(
+                    reply.to_string().contains("not available to bots"),
+                    "{identity}: {reply}"
+                );
+            }
+            // A program never sees the tool on its namespace.
+            assert_eq!(ran["result"]["ok"], false, "{identity}: {ran}");
+            assert!(
+                ran["result"]["error"]["message"].as_str().is_some_and(
+                    |error| error.contains("Unknown Patterm tool patterm.template_list")
+                ),
+                "{identity}: {ran}"
+            );
+        }
+    }
+
+    for tool in figure_tools {
+        let reply = mcp_request(
+            &socket,
+            &json!({ "tool": tool, "identity": "identity-bot", "args": {} }),
+        )
+        .await;
+        assert!(
+            reply["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("not available to bots")),
+            "{tool}: {reply}"
+        );
+    }
+}
+
 /// An ended agent reads its linked imported history through the real MCP
 /// tool, staying inside the process's project and session identity.
 #[tokio::test]
@@ -8379,6 +8528,57 @@ async fn bots_round_trip() {
             "voice": { "available": false, "active": false },
             "focus": { "enabled": false, "since": null, "pending": 0, "allowed": false },
         }));
+}
+
+/// A client that reconnects reads each bot's live presence with its states:
+/// on during a user turn, off once it ends, and never on for background work,
+/// which sends no presence events of its own to correct a stale indicator.
+#[tokio::test]
+async fn bot_states_carry_live_presence_for_resync() {
+    use patterm_protocol::conversation::{Change, Message, MessageKind, Role, Tool};
+
+    let server = server(None).await;
+    let app = &server.app;
+    let presence = || async {
+        let states: serde_json::Value =
+            app.get("/api/bots/state").header("host", HOST).await.json();
+        assert_eq!(
+            states["presences"].as_array().map(Vec::len),
+            Some(1),
+            "{states}"
+        );
+        states["presences"][0].clone()
+    };
+    let tool = |id: &str, name: &str| Change::Replace {
+        message: Box::new(Message {
+            tool: Some(Tool::new(name)),
+            ..Message::new(id, Role::Assistant, MessageKind::Tool, "")
+        }),
+    };
+    let idle = json!({ "botId": "assistant", "active": false });
+
+    assert_eq!(presence().await, idle);
+
+    // A foreground turn shows its indicator, and its latest step.
+    app.bots.mark_user_turn(&app.0, "assistant", "process_bot");
+    assert_eq!(
+        presence().await,
+        json!({ "botId": "assistant", "active": true, "category": "thinking", "emoji": "💭", "label": "Thinking" })
+    );
+    app.bots
+        .observe_change(&app.0, "process_bot", &tool("call_1", "send_chat_message"));
+    assert_eq!(presence().await["label"], json!("Replying"));
+
+    // The turn ends while the client is away; a resync sees it ended.
+    app.bots.clear_presence(&app.0, "process_bot");
+    assert_eq!(presence().await, idle);
+
+    // Background work, tools and all, never turns it on.
+    app.bots
+        .mark_background_turn(&app.0, "assistant", "process_bot");
+    app.bots
+        .observe_change(&app.0, "process_bot", &tool("call_2", "run_command"));
+    assert_eq!(presence().await, idle);
 }
 
 #[tokio::test]

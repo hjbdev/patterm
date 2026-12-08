@@ -97,6 +97,7 @@ pub fn register(registry: &mut Registry) {
             "Check the page first with html_preview when it is available, using the example in the data block.",
         ])
         .changes(&[ChangeTopic::Settings])
+        .unavailable(|caller, _| caller.and_then(|caller| for_bots(caller, "template_publish")))
         .handle(async |call: Call, args: PublishArgs| {
             let args = Fields::new(
                 "template_publish",
@@ -114,11 +115,19 @@ pub fn register(registry: &mut Registry) {
         });
 }
 
-/// Why a figure tool is off for an agent: the owner turned figures off.
-/// A catalogue listed without an identity still shows it, as in
-/// TypeScript.
+/// Why a figure tool is off for an agent: it is a bot, or the owner turned
+/// figures off. A catalogue listed without an identity still shows it, as
+/// in TypeScript.
 fn off(caller: Option<&Caller>, _availability: &Availability, tool: &str) -> Option<String> {
-    (caller.is_some() && figures::switched_off()).then(|| turned_off(tool))
+    let caller = caller?;
+    for_bots(caller, tool).or_else(|| figures::switched_off().then(|| turned_off(tool)))
+}
+
+/// Bots, the assistant among them, answer in chat text: figures are for
+/// project agents.
+fn for_bots(caller: &Caller, tool: &str) -> Option<String> {
+    (caller.is_bot() || caller.is_assistant())
+        .then(|| format!("{tool} is not available to bots. Answer in text instead."))
 }
 
 fn turned_off(tool: &str) -> String {

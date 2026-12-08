@@ -268,14 +268,6 @@ fn reachable<'a>(tools: &'a Tools, caller: &'a Caller) -> impl Iterator<Item = &
         .filter(|tool| tool.name != "execute")
 }
 
-/// A listed tool by name, for `help`.
-fn listed_tool<'a>(tools: &'a Tools, name: &str) -> AppResult<&'a Tool> {
-    tools
-        .get(name)
-        .filter(|tool| !tool.hidden)
-        .ok_or_else(|| AppError::refused(format!("unknown MCP tool {name}")))
-}
-
 /// The text up to the end of its first sentence.
 pub fn first_sentence(text: &str) -> &str {
     let text = text.trim();
@@ -302,7 +294,10 @@ pub fn help_direct(
         ));
     }
     if let Some(name) = tool {
-        let descriptor = listed_tool(&call.tools, name)?.descriptor(Some(&call.caller));
+        let descriptor = call
+            .tools
+            .public(name, &call.caller)?
+            .descriptor(Some(&call.caller));
         return Ok(serde_json::to_value(descriptor)?);
     }
     let words = words(query);
@@ -344,7 +339,7 @@ pub async fn help_code_mode(
             _ => raw,
         };
         if target_server.is_empty() || target_server.eq_ignore_ascii_case(PATTERM_SERVER) {
-            let found = listed_tool(&call.tools, target_tool);
+            let found = call.tools.public(target_tool, &call.caller);
             let tool = match found {
                 Ok(tool) => tool,
                 // Without a server, the tool may be an external one.

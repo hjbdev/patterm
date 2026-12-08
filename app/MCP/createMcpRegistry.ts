@@ -1472,7 +1472,7 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
         'Publish only templates the user asked for, such as from their own skills. Publishing the same page, schema, example and description as the latest version changes nothing.',
         'Check the page first with html_preview when it is available, using the example in the data block.'
       ],
-      unavailable: (context) => context.remote ? 'template_publish works only on your own host' : null
+      unavailable: (context) => context.remote ? 'template_publish works only on your own host' : figuresOffForBots('template_publish', context)
     }, (args, context) => {
       const current = caller(context);
       if (!current || context.remote) throw new Error('template_publish requires an authenticated agent');
@@ -1494,8 +1494,11 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
     );
   };
   const renderFigure = new RenderHtmlFigureAction(services.transcriptImages, services.figureVideos, services.figureTemplates, services.renderedFigures);
-  const figureUnavailable = (tool: string) => (): string | null => {
-    return services.settings?.figuresEnabled() === false ? `${tool} is turned off in Patterm settings. Answer in text instead.` : null;
+  // Bots, the assistant among them, answer in chat text: figures are for project agents.
+  const figuresOffForBots = (tool: string, context: McpCallContext): string | null =>
+    ['assistant', 'bot'].includes(sessionRole(context) ?? '') ? `${tool} is not available to bots. Answer in text instead.` : null;
+  const figureUnavailable = (tool: string) => (context: McpCallContext): string | null => {
+    return figuresOffForBots(tool, context) ?? (services.settings?.figuresEnabled() === false ? `${tool} is turned off in Patterm settings. Answer in text instead.` : null);
   };
   const html = { type: 'string', description: `A complete, self-contained HTML document, up to ${MAX_FIGURE_HTML_CHARS} characters. Inline <style> and <script>; CDN scripts load. Local images in <img src> or CSS url(), and local MP4 (H.264) or WebM videos in <video src> or <source src> (up to ${MAX_FIGURE_VIDEO_BYTES / 1024 / 1024} MB each; add controls), must be in your working directory.` };
   registry.register({
@@ -1858,7 +1861,7 @@ export function createMcpRegistry(services: RegistryServices): McpToolRegistry {
       if (input.server && input.server.toLowerCase() !== 'patterm') {
         throw new Error('Direct help only inspects Patterm tools; external MCP servers are managed natively in this harness.');
       }
-      if (input.tool) return registry.helpPublic(input.tool);
+      if (input.tool) return registry.helpPublic(input.tool, context);
       const words = (input.query ?? '').toLowerCase().split(/\s+/).filter(Boolean);
       const tools = registry.publicTools(context)
         .filter((tool) => words.every((word) => `${tool.name} ${tool.description}`.toLowerCase().includes(word)))
