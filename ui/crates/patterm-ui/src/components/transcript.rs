@@ -354,7 +354,6 @@ fn render_quiet_row(
             .w_full()
             .min_w(0.0)
             .radius(10.0)
-            .continuous_corners()
             .fill(c.tool_block_bg)
             .border(1.0, c.tool_border);
 
@@ -495,7 +494,6 @@ fn render_text_or_notice(
                 .max_w(if mobile { 300.0 } else { 540.0 })
                 .px(14.0)
                 .py(8.5)
-                .continuous_corners()
                 .fill(if hooks.bot_bubbles {
                     c.bot_user_bubble
                 } else {
@@ -590,7 +588,6 @@ fn render_text_or_notice(
                     .px(14.0)
                     .py(9.0)
                     .corners([r::BOT_BUBBLE, r::BOT_BUBBLE, r::BOT_BUBBLE, r::MD])
-                    .continuous_corners()
                     .fill(c.composer_bg)
                     .child(md)
             } else {
@@ -638,7 +635,6 @@ fn retry_button(
         .h(22.0)
         .px(6.0)
         .radius(r::MD)
-        .continuous_corners()
         .center()
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)

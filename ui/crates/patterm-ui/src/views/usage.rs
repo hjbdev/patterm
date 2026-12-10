@@ -162,7 +162,6 @@ fn card(key: &str) -> El {
         .w_full()
         .min_w(0.0)
         .radius(r::XL)
-        .continuous_corners()
         .fill(c.surface)
         .border(1.0, c.border)
 }
@@ -405,7 +404,6 @@ fn quota_tile(l: &UsageLimit, now: i64) -> El {
         .py(10.0)
         .gap(6.0)
         .radius(r::LG)
-        .continuous_corners()
         .border(1.0, c.border_shell)
         .child(
             row()

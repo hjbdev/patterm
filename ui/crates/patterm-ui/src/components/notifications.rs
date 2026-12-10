@@ -36,7 +36,6 @@ pub fn bell_button(s: &AppState) -> El {
         .w(36.0)
         .h(36.0)
         .radius(r::XL)
-        .continuous_corners()
         .center()
         .fill(if s.shell.notification_tray_open {
             c.rail_active

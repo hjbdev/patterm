@@ -428,7 +428,6 @@ fn routine_row(s: &AppState, r: &RoutineRecord, k: &Kit, mobile: bool) -> El {
         .py(8.0)
         .gap(12.0)
         .radius(r::SM)
-        .continuous_corners()
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
         .on_press_tx(move |st: &mut AppState, tx| {
@@ -748,7 +747,6 @@ fn run_row(s: &AppState, run: &RoutineRunRecord, selected: bool, show_routine: b
         .py(9.0)
         .gap(4.0)
         .radius(r::SM)
-        .continuous_corners()
         .fill(if selected { c.row_active } else { Color::TRANSPARENT })
         .hover_fill(if selected { c.row_active } else { c.row_hover })
         .press_fill(c.row_active)
@@ -893,7 +891,6 @@ fn run_viewer(s: &AppState, run: &RoutineRunRecord, mobile: bool) -> El {
                         .min_w(0.0)
                         .padding(12.0)
                         .radius(10.0)
-                        .continuous_corners()
                         .fill(c.tool_block_bg)
                         .border(1.0, c.tool_border)
                         .child(

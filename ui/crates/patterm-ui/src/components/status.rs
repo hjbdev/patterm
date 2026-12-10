@@ -161,7 +161,6 @@ pub fn next_waiting_pill(s: &AppState) -> Option<El> {
             .px(10.0)
             .gap(8.0)
             .radius(r::MD)
-            .continuous_corners()
             .center_y()
             .fill(c.warning.alpha(0.12))
             .border(1.0, c.warning.alpha(0.28))

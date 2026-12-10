@@ -66,7 +66,6 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
         .padding(14.0)
         .gap(8.0)
         .radius(12.0)
-        .continuous_corners()
         .fill(c.composer_bg)
         .border(1.0, c.border_subtle)
         .child(

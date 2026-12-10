@@ -110,7 +110,6 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .px(8.0)
                 .gap(5.0)
                 .radius(r::MD)
-                .continuous_corners()
                 .center_y()
                 .hover_fill(c.row_hover)
                 .press_fill(c.row_active)

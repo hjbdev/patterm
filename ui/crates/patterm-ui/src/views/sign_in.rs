@@ -22,7 +22,6 @@ pub fn view(s: &AppState, k: &Kit) -> El {
         .padding(24.0)
         .gap(16.0)
         .radius(r::XL)
-        .continuous_corners()
         .fill(c.surface)
         .border(1.0, c.border_shell)
         .child(
