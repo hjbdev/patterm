@@ -33,7 +33,7 @@ impl Tab {
         match self {
             Self::Settings => "Settings",
             Self::Usage => "Usage",
-            Self::Routines => "Routines",
+            Self::Routines => "Automations",
             _ => "",
         }
     }
