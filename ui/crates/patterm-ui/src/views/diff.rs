@@ -280,7 +280,6 @@ fn filter_toggle(
         .px(8.0)
         .gap(4.0)
         .radius(r::SEG)
-        .continuous_corners()
         .center()
         .fill(if on { c.row_active } else { Color::TRANSPARENT })
         .hover_fill(if on { c.row_active } else { c.row_hover })
@@ -355,7 +354,6 @@ fn file_bar(s: &AppState, mobile: bool) -> Option<El> {
                 .px(8.0)
                 .gap(6.0)
                 .radius(r::MD)
-                .continuous_corners()
                 .center_y()
                 .hover_fill(c.row_hover)
                 .press_scale(0.97)
@@ -445,7 +443,6 @@ fn step_button(
         .w(sz::BTN_XS)
         .h(sz::BTN_XS)
         .radius(r::MD)
-        .continuous_corners()
         .center()
         .opacity(if disabled { 0.5 } else { 1.0 })
         .child(icon(glyph, 16.0).color(c.text_muted));

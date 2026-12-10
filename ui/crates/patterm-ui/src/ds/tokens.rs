@@ -229,9 +229,15 @@ pub mod r {
     pub const SM: f32 = 8.8;
     /// `radius.md` — `calc(0.8rem - 2px)`: Button, Input, SelectTrigger, Popover, TabsTrigger, MentionChip, ContextChip.
     pub const MD: f32 = 10.8;
-    /// `radius.xl` — Tailwind `rounded-xl`: Card, Composer, `@` menu, User bubble, Mode rail button.
+    /// `radius.xl` — Tailwind `rounded-xl`: Card, Composer, `@` menu, User bubble, Mode rail button,
+    /// phone permission buttons.
+    ///
+    /// Yes, `XL` (12px) is smaller than [`LG`] (12.8px). That is faithful, not a typo: Tailwind
+    /// 3.4's `rounded-xl` is a fixed `0.75rem`, while `styles.css` points `rounded-lg` at the
+    /// shadcn `--radius` variable, set to `0.8rem`. Keep both values as they are.
     pub const XL: f32 = 12.0;
-    /// `radius.lg` — `var(--radius)`: TabsList, Dialog, Mobile sheet rows, Phone header icon.
+    /// `radius.lg` — `var(--radius)` (`--radius: 0.8rem` = 12.8px in `styles.css`): TabsList,
+    /// Dialog, Mobile sheet rows, Phone header icon. Larger than [`XL`]; see its note.
     pub const LG: f32 = 12.8;
     /// `radius.2xl` — Mobile bottom sheet top corners.
     pub const R2XL: f32 = 16.0;

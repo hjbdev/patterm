@@ -11,7 +11,10 @@
 //!   `IntegratedControlDrawer` sheet (`views::control_drawer`).
 
 use patterm_protocol::conversation::ControlSelector;
-use rune::{Color, El, GrowthSpec, LoopSpec, PillStyle, ScrollSpec, col, el, icon, row, spacer, text};
+use rune::{
+    Color, El, GrowthSpec, LineCap, LoopSpec, PillStyle, ScrollSpec, Shape, col, el, icon, row,
+    spacer, text,
+};
 use rune_kit::{ComboboxOption, Kit, Placement, PopupItem, TextArea};
 use rune_theme_opencode::icons as glyphs;
 
@@ -63,6 +66,10 @@ pub fn region(
         );
     }
 
+    // On a phone a pending permission, question or form docks in the composer's place.
+    if conversation_cards::docked(s, mobile) {
+        return column;
+    }
     column.child(composer_card(s, k, mobile, compact_bar, layer))
 }
 
@@ -75,8 +82,14 @@ fn composer_card(
 ) -> El {
     let c = ds::c();
     let state = conversation_cards::effective_status(s);
+    // A pending approval or question is still mid-turn: Vue keeps `Working…` and Stop.
+    let busy = matches!(s.conversation_status.as_str(), "working" | "thinking")
+        || matches!(state, "working" | "permission" | "question");
     let working = state == "working";
-    let status_detail = s.conversation.state_detail(state);
+    // `IntegratedComposer.vue` `stoppable`: Stop replaces Send while the draft is empty.
+    let stoppable = busy
+        && s.composer.text.trim().is_empty()
+        && s.conversation.attachments.is_empty();
 
     let mention_bg = c.mention_bg;
     let mention_fg = c.mention_fg;
@@ -105,9 +118,13 @@ fn composer_card(
         .on_submit(|st: &mut AppState, _| st.send_chat_message())
         .build(k);
 
+    // `flex min-h-11 items-center gap-2 px-2 pb-1`. Only the model picker and the status
+    // label shrink; Attach, Gauge and Send/Stop keep their 32px so a 390px phone never
+    // pushes them past the card's edge.
     let mut toolbar = row()
         .key("conv-composer-bar")
         .w_full()
+        .min_w(0.0)
         .min_h(44.0)
         .px(8.0)
         .pb(4.0)
@@ -128,7 +145,7 @@ fn composer_card(
         if mobile && index > 0 {
             continue;
         }
-        toolbar = toolbar.child(selector_control(s, selector, k, layer));
+        toolbar = toolbar.child(selector_control(s, selector, k, layer).min_w(0.0).shrink());
     }
     if s.conversation.selectors().is_empty() {
         if let Some(model) = active_model(s) {
@@ -136,23 +153,37 @@ fn composer_card(
                 text(model)
                     .font(ty::compact())
                     .color(c.text_muted)
-                    .single_line(),
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate(),
             );
         }
     }
 
-    // Phones keep the bar one row: the pill moves to the header, and no status detail.
-    if !mobile && state != "idle" {
-        toolbar = toolbar.child(spacer()).child(conversation_cards::status_pill(
-            state,
-            status_detail.as_deref().filter(|_| !compact_bar),
-        ));
-    } else {
-        toolbar = toolbar.child(spacer());
-    }
+    toolbar = toolbar.child(spacer());
 
-    if let Some(meter) = usage_meter(s) {
-        toolbar = toolbar.child(meter);
+    // `IntegratedConversation.vue` `#status` slot: a muted `Working…` (screen-reader only on
+    // phones, where the border shows the work), then the usage ring (desktop only here).
+    if busy && !mobile {
+        let detail = s
+            .conversation
+            .state_detail(state)
+            .filter(|_| working && !compact_bar);
+        toolbar = toolbar.child(
+            text(detail.unwrap_or_else(|| "Working…".into()))
+                .key("conv-working-label")
+                .role("status")
+                .font(ty::caption())
+                .color(c.text_muted)
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
+        );
+    }
+    if !mobile {
+        if let Some(meter) = usage_meter(s) {
+            toolbar = toolbar.child(meter);
+        }
     }
 
     toolbar = toolbar.child(
@@ -165,7 +196,6 @@ fn composer_card(
             .w(sz::BTN_SM)
             .h(sz::BTN_SM)
             .radius(r::MD)
-            .continuous_corners()
             .center()
             .hover_fill(c.row_hover)
             .press_fill(c.row_active)
@@ -194,56 +224,50 @@ fn composer_card(
         );
     }
 
-    if working {
+    if stoppable {
         toolbar = toolbar.child(
             row()
                 .key("conv-stop-btn")
                 .role("button")
                 .focusable(true)
                 .label("Stop response")
-                .help("Stop the running turn")
+                .help("Stop response")
                 .w(sz::BTN_SM)
                 .h(sz::BTN_SM)
                 .radius(r::MD)
-                .continuous_corners()
                 .center()
                 .fill(c.primary)
                 .hover_brightness(0.92)
                 .press_scale(0.95)
                 .on_press(|st: &mut AppState| st.interrupt_agent())
-                .child(icon(&glyphs::STOP, 12.0).color(c.primary_fg)),
+                .child(icon(&glyphs::STOP, 14.0).color(c.primary_fg)),
+        );
+    } else {
+        let send_blocked = s.attachments_block_send().is_some();
+        toolbar = toolbar.child(
+            row()
+                .key("conv-send-btn")
+                .role("button")
+                .focusable(true)
+                .label(if busy { "Queue prompt" } else { "Send message" })
+                .help(s.attachments_block_send().unwrap_or(if busy {
+                    "The agent is working: this joins its queue"
+                } else {
+                    "Send message"
+                }))
+                .w(sz::BTN_SM)
+                .h(sz::BTN_SM)
+                .radius(r::MD)
+                .center()
+                .fill(c.primary)
+                .disabled(send_blocked)
+                .opacity(if send_blocked { 0.5 } else { 1.0 })
+                .hover_brightness(0.92)
+                .press_scale(0.95)
+                .on_press(|st: &mut AppState| st.send_chat_message())
+                .child(icon(&icons::ARROW_UP, 16.0).color(c.primary_fg)),
         );
     }
-
-    let send_blocked = s.attachments_block_send().is_some();
-    toolbar = toolbar.child(
-        row()
-            .key("conv-send-btn")
-            .role("button")
-            .focusable(true)
-            .label(if working { "Queue prompt" } else { "Send message" })
-            .help(s.attachments_block_send().unwrap_or(if working {
-                "The agent is working: this joins its queue"
-            } else {
-                "Send message"
-            }))
-            .w(sz::BTN_SM)
-            .h(sz::BTN_SM)
-            .radius(r::MD)
-            .continuous_corners()
-            .center()
-            .fill(if working { c.muted } else { c.primary })
-            .disabled(send_blocked)
-            .opacity(if send_blocked { 0.5 } else { 1.0 })
-            .hover_brightness(0.92)
-            .press_scale(0.95)
-            .on_press(|st: &mut AppState| st.send_chat_message())
-            .child(icon(&icons::ARROW_UP, 16.0).color(if working {
-                c.primary
-            } else {
-                c.primary_fg
-            })),
-    );
 
     mount_mention_popup(s, k, layer);
     mount_slash_popup(s, k, layer);
@@ -254,10 +278,10 @@ fn composer_card(
     let mut card = col()
         .key("conv-composer-card")
         .w_full()
+        .min_w(0.0)
         .fill(c.composer_bg)
         .border(1.0, c.border_subtle)
         .radius(r::XL)
-        .continuous_corners()
         .shadow(1.0, 3.0, Color::BLACK.alpha(0.35));
     if !s.conversation.attachments.is_empty() {
         card = card.child(attachment_strip(s));
@@ -286,7 +310,6 @@ fn working_border() -> El {
         .key("conv-working-border")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .radius(r::XL)
-        .continuous_corners()
         .border(1.0, c.primary.alpha(0.30))
         .looping(LoopSpec::opacity(2.4, 0.0, 0.45, 1.0))
         .a11y_hidden()
@@ -327,7 +350,6 @@ fn attachment_chip(attachment: &ComposerAttachment, remote: bool) -> El {
         .py(4.0)
         .gap(8.0)
         .radius(r::MD)
-        .continuous_corners()
         .items_center()
         .border(1.0, if failed { c.danger.alpha(0.50) } else { c.border_60 })
         .fill(if failed { Color::TRANSPARENT } else { c.muted.alpha(0.30) });
@@ -577,13 +599,7 @@ fn usage_meter(s: &AppState) -> Option<El> {
             compact_tokens(usage.context_tokens.unwrap_or(0))
         ),
     };
-    let track = col().w(24.0).h(4.0).radius(2.0).fill(c.border_strong).child(
-        el()
-            .w(24.0 * (percent.unwrap_or(0) as f32 / 100.0).max(0.06))
-            .h(4.0)
-            .radius(2.0)
-            .fill(tone),
-    );
+    let ring = usage_ring(percent.unwrap_or(0), tone, tone.alpha(0.20));
     Some(
         row()
             .key("conv-usage")
@@ -597,7 +613,7 @@ fn usage_meter(s: &AppState) -> Option<El> {
                     .collect::<Vec<_>>()
                     .join("\n"),
             )
-            .h(sz::BTN_XS)
+            .h(sz::BTN_SM)
             .px(6.0)
             .gap(6.0)
             .radius(r::MD)
@@ -606,7 +622,7 @@ fn usage_meter(s: &AppState) -> Option<El> {
             .hover_fill(c.row_hover)
             .press_scale(0.97)
             .on_press(|st: &mut AppState| st.conversation.usage_open = !st.conversation.usage_open)
-            .child(track)
+            .children(percent.is_some().then_some(ring))
             .child(
                 text(match percent {
                     Some(pct) => format!("{pct}%"),
@@ -617,6 +633,33 @@ fn usage_meter(s: &AppState) -> Option<El> {
                 .single_line(),
             ),
     )
+}
+
+/// `IntegratedUsageMeter.vue`'s 16px ring: a 2px track at 20% and the filled arc from twelve
+/// o'clock, round-capped (`r=6`, `stroke-width=2`).
+fn usage_ring(percent: u32, tone: Color, track: Color) -> El {
+    let fraction = (percent.min(100) as f32) / 100.0;
+    el()
+        .key("conv-usage-ring")
+        .w(16.0)
+        .h(16.0)
+        .a11y_hidden()
+        .shape_with(move |[w, h], _| {
+            let (cx, cy, radius) = (w / 2.0, h / 2.0, 6.0);
+            let point = |t: f32| {
+                let angle = -std::f32::consts::FRAC_PI_2 + t * std::f32::consts::TAU;
+                [cx + radius * angle.cos(), cy + radius * angle.sin()]
+            };
+            let full: Vec<[f32; 2]> = (0..48).map(|i| point(i as f32 / 48.0)).collect();
+            let mut shape = Shape::new().stroke_with(full, true, 2.0, LineCap::Round, track);
+            if fraction > 0.0 {
+                let steps = ((48.0 * fraction).ceil() as usize).max(2);
+                let arc: Vec<[f32; 2]> =
+                    (0..=steps).map(|i| point(fraction * i as f32 / steps as f32)).collect();
+                shape = shape.stroke_with(arc, false, 2.0, LineCap::Round, tone);
+            }
+            shape
+        })
 }
 
 #[cfg(test)]
@@ -731,5 +774,93 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.composer.text, "ship it");
         assert_eq!(rt.state.conversation.attachments.len(), 4);
+    }
+
+    fn rect(rt: &Runtime<AppState>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("{key} mounted"))
+            .target
+    }
+
+    /// A phone at 390×844 with a long model name, idle and then working.
+    fn phone(status: &str) -> Runtime<AppState> {
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.mobile_screen = MobileScreen::Detail;
+        state.drawer_open = false;
+        state.conversation = ConversationUiState::demo_shell();
+        if let Some(snapshot) = &mut state.conversation.snapshot {
+            let model = &mut snapshot.controls.selectors[0];
+            for option in &mut model.options {
+                option.label = format!("{} with an exceptionally long model name", option.label);
+            }
+        }
+        state.conversation_status = status.into();
+        state.composer = rune::TextEdit::new("");
+        let mut rt = Runtime::new(state, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        rt
+    }
+
+    #[test]
+    fn phone_toolbar_keeps_every_control_inside_the_composer() {
+        for (status, action) in [("idle", "conv-send-btn"), ("working", "conv-stop-btn")] {
+            let rt = phone(status);
+            let [cx, _, cw, _] = rect(&rt, "conv-composer-card");
+            let right = cx + cw;
+            assert!(right <= 390.0 - 6.0, "{status}: composer reaches {right}");
+            assert!(!live(&rt, "conv-usage"), "{status}: phones hide the usage meter");
+            assert!(!live(&rt, "conv-status-pill"), "{status}: no invented status pill");
+
+            for key in [action, "conv-attach-btn", "conv-drawer-btn"] {
+                let [x, _, w, _] = rect(&rt, key);
+                assert!(w >= 31.5, "{status}: {key} keeps its 32px ({w})");
+                assert!(x >= cx && x + w <= right, "{status}: {key} [{x}, {w}] escapes {right}");
+            }
+            // Every control in the bar, the shrinking model picker included.
+            let bar: Vec<_> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| !e.exiting && e.path.contains("conv-composer-bar") && e.target[2] > 0.0)
+                .collect();
+            assert!(bar.len() >= 4, "{status}: toolbar children found");
+            for e in bar {
+                let [x, _, w, _] = e.target;
+                assert!(
+                    x >= cx - 0.5 && x + w <= right + 0.5,
+                    "{status}: {:?} [{x}, {w}] escapes {right}",
+                    e.key.as_deref().or(e.label.as_deref())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn working_shows_label_ring_and_stop_instead_of_send() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.mobile_screen = MobileScreen::Detail;
+        state.conversation = ConversationUiState::demo_interactive();
+        state.conversation_status = "working".into();
+        state.composer = rune::TextEdit::new("");
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 1800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        for key in ["conv-working-label", "conv-stop-btn"] {
+            assert!(live(&rt, key), "{key} mounted while working");
+        }
+        assert!(!live(&rt, "conv-send-btn"), "Stop replaces Send on an empty draft");
+        assert!(!live(&rt, "conv-status-pill"));
+
+        // A pending approval still reads as Working…, without the old pill.
+        rt.update(|s, _| s.conversation_status = "idle".into());
+        settle(&mut rt);
+        assert!(live(&rt, "conv-working-label") && live(&rt, "conv-stop-btn"));
+
+        // A draft turns Stop back into Send (queued behind the turn).
+        rt.update(|s, _| s.composer = rune::TextEdit::new("next"));
+        settle(&mut rt);
+        assert!(live(&rt, "conv-send-btn") && !live(&rt, "conv-stop-btn"));
     }
 }

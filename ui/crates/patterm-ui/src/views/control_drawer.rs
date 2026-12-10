@@ -83,7 +83,6 @@ fn selector_row(selector: &ControlSelector) -> El {
         .px(12.0)
         .gap(12.0)
         .radius(r::LG)
-        .continuous_corners()
         .center_y()
         .hover_fill(c.muted.alpha(0.60))
         .press_fill(c.muted.alpha(0.60))
@@ -316,7 +315,6 @@ fn list_page(s: &AppState, k: &Kit, selector: &ControlSelector) -> Vec<El> {
             .px(8.0)
             .gap(4.0)
             .radius(r::MD)
-            .continuous_corners()
             .center_y()
             .hover_fill(c.row_hover)
             .on_press_tx(|st: &mut AppState, tx| {
@@ -342,7 +340,6 @@ fn list_page(s: &AppState, k: &Kit, selector: &ControlSelector) -> Vec<El> {
                 .mb(8.0)
                 .px(12.0)
                 .radius(r::LG)
-                .continuous_corners()
                 .border(1.0, c.border)
                 .center_y()
                 .child(
@@ -386,7 +383,6 @@ fn list_page(s: &AppState, k: &Kit, selector: &ControlSelector) -> Vec<El> {
                 .px(12.0)
                 .gap(12.0)
                 .radius(r::LG)
-                .continuous_corners()
                 .center_y()
                 .fill(if chosen {
                     c.row_active

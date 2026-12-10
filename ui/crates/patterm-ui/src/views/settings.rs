@@ -142,7 +142,6 @@ fn header(s: &AppState, mobile: bool) -> El {
                 .w(sz::TOUCH_MIN_H)
                 .h(sz::TOUCH_MIN_H)
                 .radius(r::LG)
-                .continuous_corners()
                 .center()
                 .hover_fill(c.row_hover)
                 .press_fill(c.row_active)
@@ -251,7 +250,6 @@ fn nav_item(s: &AppState, section: SettingsSection, mobile: bool) -> El {
         .px(12.0)
         .gap(10.0)
         .radius(r::MD)
-        .continuous_corners()
         .center_y()
         .fill(if active {
             c.row_active
@@ -570,7 +568,6 @@ fn settings_list(key: &str, items: Vec<El>, empty: &str) -> El {
         .key(format!("settings-list-{key}"))
         .w_full()
         .radius(r::LG)
-        .continuous_corners()
         .border(1.0, c.border_shell);
     if items.is_empty() {
         return frame.child(
@@ -683,7 +680,6 @@ fn field_trigger(label: &str, width: f32) -> El {
         .px(12.0)
         .gap(8.0)
         .radius(r::MD)
-        .continuous_corners()
         .center_y()
         .border(1.0, c.border)
         .hover_fill(c.row_hover)
@@ -707,7 +703,6 @@ fn preview_box(title: &str, sub: &str, mono: bool) -> El {
         .padding(12.0)
         .gap(4.0)
         .radius(r::LG)
-        .continuous_corners()
         .fill(c.row_hover)
         .child(
             text(title.to_owned())

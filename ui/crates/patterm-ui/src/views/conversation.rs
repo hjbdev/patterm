@@ -72,15 +72,9 @@ pub fn view(
         .min_w(0.0)
         .gap(6.0)
         .center_y();
-    chips = if mobile {
-        chips.scroll_x()
-    } else {
-        chips.flex_wrap()
-    };
-    let state = conversation_cards::effective_status(s);
-    if mobile && state != "idle" {
-        chips = chips.child(conversation_cards::status_pill(state, None));
-    }
+    // Wrapping keeps a 390px phone's strip inside the header instead of clipping its last
+    // chip; the agent's state shows in the composer and the docked card, not as a chip.
+    chips = chips.flex_wrap();
     let wt_items = popover_worktrees(s);
     if !wt_items.is_empty() {
         let label = if wt_items.len() == 1 {
@@ -256,7 +250,10 @@ pub fn view(
 
     let composer_region = {
         let (window_w, window_h) = cx.window_size();
-        let cards_max_h = if mobile {
+        let cards_max_h = if conversation_cards::docked(s, mobile) {
+            // A docked card stands in for the composer: `max-sm:max-h-[calc(75vh-1rem)]`.
+            (window_h * 0.75 - 16.0).max(340.0)
+        } else if mobile {
             340.0
         } else {
             (window_h - 320.0).clamp(280.0, 900.0)
@@ -323,7 +320,6 @@ fn add_chip(open: bool) -> El {
         .w(28.0)
         .h(sz::CONTEXT_CHIP_H)
         .radius(r::MD)
-        .continuous_corners()
         .center()
         .fill(if open { c.chip_active } else { c.chip_bg })
         .hover_fill(c.chip_hover)
@@ -419,7 +415,6 @@ fn pop_row(key: String, glyph: El, label: String, sub: Option<String>, trailing:
         .py(5.0)
         .gap(10.0)
         .radius(r::SM)
-        .continuous_corners()
         .items_start()
         .hover_fill(c.muted.alpha(0.60))
         .child(col().h(20.0).center().child(glyph))
@@ -477,7 +472,6 @@ fn action_row(key: &str, label: &str, on_press: impl Fn(&mut AppState) + 'static
         .px(8.0)
         .gap(10.0)
         .radius(r::SM)
-        .continuous_corners()
         .center_y()
         .hover_fill(c.muted.alpha(0.60))
         .on_press(on_press)
@@ -576,7 +570,6 @@ fn pin_bar(which: ContextPopover) -> El {
             .px(8.0)
             .gap(6.0)
             .radius(r::MD)
-            .continuous_corners()
             .center_y()
             .hover_fill(c.chip_hover)
             .child(icon(glyph, 14.0).color(c.text_muted))

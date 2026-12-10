@@ -81,7 +81,6 @@ fn shell(key: impl Into<String>) -> El {
         .gap(10.0)
         .padding(16.0)
         .radius(r::XL)
-        .continuous_corners()
         .fill(c.surface)
         .border(1.0, c.border)
         .shadow(0.0, 2.0, rune::Color::BLACK.alpha(0.28))
@@ -161,7 +160,6 @@ fn mono_block(key: impl Into<String>, body: impl Into<String>, danger: bool) -> 
         .px(12.0)
         .py(8.0)
         .radius(r::LG)
-        .continuous_corners()
         .fill(c.muted.alpha(0.40))
         .font(ty::mono_xs())
         .color(if danger { c.danger } else { c.text_soft })
@@ -184,24 +182,45 @@ fn permission_card(
     let request_id = permission.id.clone();
 
     let mut body: Vec<El> = Vec::new();
-    // Vue shows muted xs "1 of N requests" above the 14/500 action text (no `?` icon or title).
-    if total_count > 1 {
+    // Vue `IntegratedConversation.vue:47-49`: a phone heads the card with a muted `Permission`
+    // eyebrow and asks the question (`permissionAsk`) in 15px; a desktop shows muted
+    // "1 of N requests" (when several) above the 14/500 action.
+    let eyebrow = if mobile {
+        Some(if total_count > 1 {
+            format!("Permission · 1 of {total_count}")
+        } else {
+            "Permission".to_owned()
+        })
+    } else {
+        (total_count > 1).then(|| format!("1 of {total_count} requests"))
+    };
+    if let Some(eyebrow) = eyebrow {
         body.push(
-            text(format!("1 of {total_count} requests"))
+            text(eyebrow)
+                .key("perm-eyebrow")
                 .font(ty::caption())
                 .color(c.text_muted)
+                .mb(-8.0)
                 .single_line(),
         );
     }
     body.push(
-        text(permission.action.clone())
-            .key("note-perm-action")
-            .w_full()
-            .min_w(0.0)
-            .font(ty::ui_control())
-            .color(c.primary)
-            .wrap()
-            .selectable(true),
+        text(if mobile {
+            permission_ask(permission)
+        } else {
+            permission.action.clone()
+        })
+        .key("note-perm-action")
+        .w_full()
+        .min_w(0.0)
+        .font(if mobile {
+            ty::question_mobile()
+        } else {
+            ty::ui_control()
+        })
+        .color(c.primary)
+        .wrap()
+        .selectable(true),
     );
     if let Some(command) = &permission.command {
         body.push(mono_block("perm-command", command.clone(), false));
@@ -226,14 +245,15 @@ fn permission_card(
         body.push(note("perm-detail", detail, false));
     }
     if let Some(cwd) = &permission.cwd {
-        body.push(
-            text(format!("in {}", shorten_path(cwd)))
-                .w_full()
-                .min_w(0.0)
-                .font(ty::host_badge())
-                .color(c.text_muted)
-                .truncate(),
-        );
+        // Vue `:67`: the full path in muted mono, wrapped (`break-all`).
+        let line = text(format!("in {cwd}"))
+            .key("perm-cwd")
+            .w_full()
+            .min_w(0.0)
+            .font(ty::mono_xs())
+            .color(c.text_muted)
+            .mt(-6.0);
+        body.push(line.wrap());
     }
 
     if permission.feedback == Some(true) {
@@ -265,56 +285,79 @@ fn permission_card(
         .clone()
         .unwrap_or_else(|| "Deny".into());
 
-    // Vue `IntegratedConversation.vue:85-87`: `h-7` (28px) buttons:
-    // ghost `Deny` (foreground text) · secondary `Always allow` · primary `Allow once` on right.
-    let mut buttons = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y();
-    let reject_id = request_id.clone();
-    buttons = buttons.child(card_button(
-        format!("perm-reject-{}", permission.id),
-        reject_label,
-        Tone::Ghost,
-        false,
-        move |st: &mut AppState| {
-            st.reply_permission(&reject_id, PermissionChoice::Reject);
-        },
-        k,
-    ));
-    if !mobile {
-        buttons = buttons.child(spacer());
-    }
-    if always_allowed {
+    // Vue `IntegratedConversation.vue:83-87`: `justify-end gap-2`, so a desktop groups ghost
+    // `Deny` · secondary `Always allow` · primary `Allow once` on the right (`h-7`). A phone
+    // (`max-sm:flex-col-reverse items-stretch`) stacks them full width, `h-12 rounded-xl
+    // text-[15px]`, Allow once on top and Deny at the bottom.
+    let reply = |choice: PermissionChoice| {
         let id = request_id.clone();
-        buttons = buttons.child(card_button(
-            format!("perm-always-{}", permission.id),
-            always_label,
-            Tone::Neutral,
+        move |st: &mut AppState| st.reply_permission(&id, choice)
+    };
+    let mut buttons = if mobile {
+        col().key("perm-actions").w_full().min_w(0.0).mt(2.0).gap(8.0)
+    } else {
+        row().key("perm-actions").w_full().min_w(0.0).gap(8.0).center_y()
+    };
+    if mobile {
+        if once_allowed {
+            buttons = buttons.child(phone_button(
+                format!("perm-once-{}", permission.id),
+                once_label,
+                Tone::Primary,
+                reply(PermissionChoice::Once),
+            ));
+        }
+        if always_allowed {
+            buttons = buttons.child(phone_button(
+                format!("perm-always-{}", permission.id),
+                always_label,
+                Tone::Neutral,
+                reply(PermissionChoice::Always),
+            ));
+        }
+        buttons = buttons.child(phone_button(
+            format!("perm-reject-{}", permission.id),
+            reject_label,
+            Tone::Ghost,
+            reply(PermissionChoice::Reject),
+        ));
+    } else {
+        buttons = buttons.child(spacer()).child(card_button(
+            format!("perm-reject-{}", permission.id),
+            reject_label,
+            Tone::Ghost,
             false,
-            move |st: &mut AppState| {
-                st.reply_permission(&id, PermissionChoice::Always);
-            },
+            reply(PermissionChoice::Reject),
             k,
         ));
-    }
-    if once_allowed {
-        let id = request_id.clone();
-        buttons = buttons.child(card_button(
-            format!("perm-once-{}", permission.id),
-            once_label,
-            Tone::Primary,
-            false,
-            move |st: &mut AppState| {
-                st.reply_permission(&id, PermissionChoice::Once);
-            },
-            k,
-        ));
+        if always_allowed {
+            buttons = buttons.child(card_button(
+                format!("perm-always-{}", permission.id),
+                always_label,
+                Tone::Neutral,
+                false,
+                reply(PermissionChoice::Always),
+                k,
+            ));
+        }
+        if once_allowed {
+            buttons = buttons.child(card_button(
+                format!("perm-once-{}", permission.id),
+                once_label,
+                Tone::Primary,
+                false,
+                reply(PermissionChoice::Once),
+                k,
+            ));
+        }
     }
     body.push(buttons);
 
-    let card = shell(format!("perm-card-{}", permission.id)).children(body);
+    let mut card = shell(format!("perm-card-{}", permission.id)).children(body);
+    if mobile {
+        // `max-sm:rounded-[18px]`.
+        card = card.radius(r::BOT_BUBBLE);
+    }
     if total_count > 1 {
         // Vue `IntegratedConversation.vue:38-39`: stacked depth card peeking 4px below (`inset-x-1.5`).
         col()
@@ -337,6 +380,78 @@ fn permission_card(
     } else {
         card
     }
+}
+
+/// A phone permission answer (`max-sm:h-12 max-sm:rounded-xl max-sm:text-[15px]`), full width.
+fn phone_button(
+    key: String,
+    label: String,
+    tone: Tone,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let c = theme::c();
+    let (fill, hover, fg) = match tone {
+        Tone::Primary => (c.primary, None, c.primary_fg),
+        Tone::Neutral => (c.muted, None, c.primary),
+        // Ghost: transparent at rest, so the translucent hover never mixes with a fill.
+        Tone::Ghost => (rune::Color::TRANSPARENT, Some(c.row_hover), c.primary),
+    };
+    let mut button = row()
+        .key(key)
+        .role("button")
+        .focusable(true)
+        .label(label.clone())
+        .w_full()
+        .h(48.0)
+        .px(12.0)
+        .radius(r::XL)
+        .center()
+        .fill(fill)
+        .press_scale(0.98)
+        .on_press(on_press)
+        .child(
+            text(label)
+                .font(TextStyle::new(15.0, 500.0).lh(20.0))
+                .color(fg)
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
+        );
+    button = match hover {
+        Some(hover) => button.hover_fill(hover),
+        None => button.hover_brightness(0.92),
+    };
+    button
+}
+
+/// `IntegratedAsking.ts` `permissionAsk`: the permission as the question it asks. A command
+/// reads as itself (`Run cargo build?`); an action already ending in `?` stays; otherwise
+/// `Allow <action> <target>?`.
+fn permission_ask(permission: &Permission) -> String {
+    let first_line = |text: &str| text.trim().lines().next().unwrap_or("").trim().to_owned();
+    let (subagent, action) = match permission.action.strip_prefix("Subagent: ") {
+        Some(rest) => (true, rest),
+        None => (false, permission.action.as_str()),
+    };
+    let target = permission
+        .detail
+        .as_deref()
+        .map(first_line)
+        .filter(|line| !line.is_empty())
+        .or_else(|| permission.resources.first().cloned());
+    let ask = match permission.command.as_deref().map(first_line) {
+        Some(command) if !command.is_empty() => format!("Run {command}?"),
+        _ if action.ends_with('?') => action.to_owned(),
+        _ => {
+            let parts: Vec<&str> = [Some(action), target.as_deref()]
+                .into_iter()
+                .flatten()
+                .filter(|part| !part.is_empty())
+                .collect();
+            format!("Allow {}?", parts.join(" "))
+        }
+    };
+    if subagent { format!("Subagent: {ask}") } else { ask }
 }
 
 // ---------------------------------------------------------------------------
@@ -390,7 +505,6 @@ fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool)
                         .py(2.0)
                         .gap(6.0)
                         .radius(r::MD)
-                        .continuous_corners()
                         .center_y()
                         .fill(if current { c.muted.alpha(0.60) } else { rune::Color::TRANSPARENT })
                         .hover_fill(c.muted.alpha(0.40))
@@ -679,7 +793,6 @@ fn option_row(
         .py(if mobile { 12.0 } else { 6.0 })
         .gap(12.0)
         .radius(if mobile { r::XL } else { r::LG })
-        .continuous_corners()
         .items_start()
         .fill(if chosen { c.muted.alpha(0.40) } else { rune::Color::TRANSPARENT })
         .hover_fill(c.muted.alpha(0.40))
@@ -777,7 +890,6 @@ pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
         .padding(16.0)
         .gap(12.0)
         .radius(r::LG)
-        .continuous_corners()
         .fill(c.surface)
         .border(
             1.0,
@@ -1017,7 +1129,6 @@ fn goal_card(s: &AppState) -> Option<El> {
         .padding(10.0)
         .gap(9.0)
         .radius(12.0)
-        .continuous_corners()
         .items_start()
         .fill(c.popover)
         .border(1.0, c.border_subtle)
@@ -1576,39 +1687,13 @@ pub fn effective_status(s: &AppState) -> &'static str {
     }
 }
 
-/// A compact pill naming the agent's state, shared with the composer bar.
-pub fn status_pill(conversation_status: &str, detail: Option<&str>) -> El {
-    let c = theme::c();
-    let (label, tint) = match conversation_status {
-        "working" => ("Working", c.success),
-        "permission" => ("Needs approval", c.warning),
-        "question" => ("Needs answer", c.warning),
-        "error" => ("Error", c.danger),
-        _ => ("Idle", c.text_faint),
-    };
-    row()
-        .key("conv-status-pill")
-        .h(22.0)
-        .px(8.0)
-        .gap(6.0)
-        .radius(11.0)
-        .center_y()
-        .fill(c.chip_bg)
-        .child(el().w(6.0).h(6.0).radius(3.0).fill(tint))
-        .child(
-            text(label.to_owned())
-                .font(TextStyle::new(11.5, 500.0).lh(14.0))
-                .color(c.text_soft)
-                .single_line(),
-        )
-        .children(detail.filter(|d| !d.is_empty()).map(|detail| {
-            text(detail.to_owned())
-                .font(TextStyle::new(11.5, 400.0).lh(14.0))
-                .color(c.text_faint)
-                .max_w(140.0)
-                .min_w(0.0)
-                .truncate()
-        }))
+/// Vue `docked`: on a phone a pending permission, question or form takes the composer's place,
+/// within a thumb's reach; the composer returns once it is answered.
+pub fn docked(s: &AppState, mobile: bool) -> bool {
+    mobile
+        && (!s.conversation.permissions().is_empty()
+            || !s.conversation.questions().is_empty()
+            || !s.conversation.forms().is_empty())
 }
 
 /// The usage ring's fill colour: calm until the context runs low.
@@ -1745,5 +1830,85 @@ mod tests {
         settle(&mut rt);
         assert!(!live(&rt, "notify-card-notify_demo_1"));
         assert!(live(&rt, "notify-card-notify_demo_2"));
+    }
+
+    fn rect(rt: &Runtime<AppState>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("{key} mounted"))
+            .target
+    }
+
+    const P: &str = "perm_demo_1";
+
+    #[test]
+    fn desktop_permission_groups_its_answers_on_the_right() {
+        let rt = open(ConversationUiState::demo_interactive(), (1280.0, 1800.0));
+        let [card_x, _, card_w, _] = rect(&rt, &format!("perm-card-{P}"));
+        let deny = rect(&rt, &format!("perm-reject-{P}"));
+        let always = rect(&rt, &format!("perm-always-{P}"));
+        let once = rect(&rt, &format!("perm-once-{P}"));
+        assert!(deny[0] > card_x + card_w * 0.35, "Deny sits with the others: {deny:?}");
+        assert!(deny[0] < always[0] && always[0] < once[0], "Deny · Always allow · Allow once");
+        assert!((deny[1] - once[1]).abs() < 1.0, "one row");
+        assert!(live(&rt, "conv-composer-card"), "desktop keeps the composer below the card");
+        assert!(!live(&rt, "perm-eyebrow"), "a single request has no eyebrow on desktop");
+    }
+
+    #[test]
+    fn phone_permission_stacks_full_width_and_replaces_the_composer() {
+        let rt = open(ConversationUiState::demo_interactive(), (390.0, 844.0));
+        let card = rect(&rt, &format!("perm-card-{P}"));
+        let once = rect(&rt, &format!("perm-once-{P}"));
+        let always = rect(&rt, &format!("perm-always-{P}"));
+        let deny = rect(&rt, &format!("perm-reject-{P}"));
+        for (name, b) in [("once", once), ("always", always), ("deny", deny)] {
+            assert!(b[3] >= 44.0, "{name} is a 48px touch target: {b:?}");
+            assert!(b[2] >= card[2] - 2.0 * 16.0 - 1.0, "{name} spans the card: {b:?} in {card:?}");
+            assert!(b[0] + b[2] <= 390.0, "{name} stays on screen");
+        }
+        assert!(once[1] < always[1] && always[1] < deny[1], "Allow once on top, Deny at the bottom");
+        assert!(live(&rt, "perm-eyebrow"), "the muted Permission eyebrow");
+        assert!(!live(&rt, "conv-composer-card"), "the docked card takes the composer's place");
+
+        // The full working directory, not a shortened tail.
+        let cwd = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("perm-cwd") && !e.exiting)
+            .and_then(|e| e.text)
+            .expect("cwd line");
+        assert!(cwd.contains("~/Dev/patterm-desktop/.worktrees/"), "full path: {cwd}");
+    }
+
+    #[test]
+    fn phone_composer_returns_once_the_prompt_is_answered() {
+        let mut rt = open(ConversationUiState::demo_interactive(), (390.0, 844.0));
+        rt.update(|s, _| {
+            if let Some(snapshot) = &mut s.conversation.snapshot {
+                snapshot.permissions.clear();
+                snapshot.questions.clear();
+                snapshot.forms.clear();
+            }
+        });
+        settle(&mut rt);
+        assert!(live(&rt, "conv-composer-card"));
+    }
+
+    #[test]
+    fn permission_ask_reads_as_a_question() {
+        let mut permission = ConversationUiState::demo_interactive()
+            .snapshot
+            .unwrap()
+            .permissions
+            .remove(0);
+        assert_eq!(super::permission_ask(&permission), "Run mbx test --manifest-path ui/Cargo.toml?");
+        permission.command = None;
+        permission.detail = None;
+        permission.action = "Edit".into();
+        assert_eq!(super::permission_ask(&permission), "Allow Edit ui/Cargo.toml?");
+        permission.action = "Subagent: Apply these changes?".into();
+        assert_eq!(super::permission_ask(&permission), "Subagent: Apply these changes?");
     }
 }

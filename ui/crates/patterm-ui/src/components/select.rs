@@ -29,10 +29,10 @@ pub fn inline_trigger(label: impl Into<String>, open: bool, tooltip: impl Into<S
         .label(label.clone())
         .help(tooltip.into())
         .h(sz::BTN_SM)
+        .min_w(0.0)
         .px(8.0)
         .gap(4.0)
         .radius(r::MD)
-        .continuous_corners()
         .center_y()
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted)
@@ -42,7 +42,9 @@ pub fn inline_trigger(label: impl Into<String>, open: bool, tooltip: impl Into<S
             text(label)
                 .font(ty::compact())
                 .color(if open { c.primary } else { c.text_muted })
-                .single_line(),
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
         )
         .child(icon(&icons::CHEVRONS_UP_DOWN, 12.0).color(c.text_muted.alpha(0.60)))
 }
