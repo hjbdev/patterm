@@ -73,9 +73,9 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
                     .fill(if selected {
                         c.row_active
                     } else {
-                        c.surface
+                        rune::Color::TRANSPARENT
                     })
-                    .hover_fill(c.row_hover)
+                    .hover_fill(if selected { c.row_active } else { c.row_hover })
                     .on_press(move |st: &mut AppState| st.select_pty(&pty_id))
                     .child(
                         text(p.name.clone())

@@ -343,8 +343,8 @@ fn worktree_row(s: &AppState, wt: &patterm_protocol::context::SessionWorktree, m
         .radius(7.0)
         .continuous_corners()
         .items_center()
-        .fill(if active { c.row_active } else { c.surface })
-        .hover_fill(c.row_hover)
+        .fill(if active { c.row_active } else { rune::Color::TRANSPARENT })
+        .hover_fill(if active { c.row_active } else { c.row_hover })
         .press_fill(c.row_active)
         .help(wt.worktree_path.clone())
         .on_press(move |st: &mut AppState| st.open_session_worktree(&id))
@@ -417,7 +417,7 @@ fn todo_row(s: &AppState, todo: &patterm_protocol::context::Todo, mobile: bool) 
         .radius(7.0)
         .continuous_corners()
         .items_center()
-        .fill(c.surface)
+        .fill(rune::Color::TRANSPARENT)
         .hover_fill(c.row_hover)
         .child(status_toggle(&toggle_id, todo.status))
         .child(
@@ -505,10 +505,16 @@ fn scratchpad_row(s: &AppState, pad: &patterm_protocol::context::Scratchpad, mob
             if s.context.selected_scratchpad.as_deref() == Some(pad.id.as_str()) {
                 c.row_active
             } else {
-                c.surface
+                rune::Color::TRANSPARENT
             },
         )
-        .hover_fill(c.row_hover)
+        .hover_fill(
+            if s.context.selected_scratchpad.as_deref() == Some(pad.id.as_str()) {
+                c.row_active
+            } else {
+                c.row_hover
+            },
+        )
         .press_fill(c.row_active)
         .on_press(move |st: &mut AppState| st.select_scratchpad(&id))
         .child(icon(&icons::NOTE, 14.0).color(c.text_muted))
@@ -553,7 +559,7 @@ fn link_row(reference: &patterm_protocol::context::Reference) -> El {
         .radius(7.0)
         .continuous_corners()
         .items_center()
-        .fill(c.surface)
+        .fill(rune::Color::TRANSPARENT)
         .hover_fill(c.row_hover)
         .child(
             row()

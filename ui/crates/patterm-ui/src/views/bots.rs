@@ -182,8 +182,8 @@ fn bot_picker_row(s: &AppState, k: &Kit, bot: &BotItem) -> El {
         .items_center()
         .radius(r::TAB)
         .continuous_corners()
-        .fill(if selected { c.row_active } else { c.surface })
-        .hover_fill(if selected { c.row_active } else { c.row_hover })
+        .fill(if selected { c.row_active } else { rune::Color::TRANSPARENT })
+        .hover_fill(if selected { c.row_active } else { c.muted.alpha(0.50) })
         .press_fill(c.row_active)
         .on_press_tx(move |st: &mut AppState, tx| {
             tx.instant();
@@ -549,8 +549,8 @@ fn composer(k: &Kit, draft: &rune::TextEdit, bot: &BotItem, working: bool, mobil
         .radius(r::FULL)
         .center()
         .fill(c.composer_bg)
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
+        .hover_fill(c.muted)
+        .press_fill(c.muted_hover)
         .press_scale(0.95)
         .child(icon(&icons::PLUS, 18.0).color(c.text_muted));
 

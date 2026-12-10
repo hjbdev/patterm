@@ -208,7 +208,7 @@ fn threads_section(s: &AppState, _k: &Kit) -> El {
                 .radius(r::TAB)
                 .continuous_corners()
                 .items_center()
-                .fill(c.surface)
+                .fill(rune::Color::TRANSPARENT)
                 .hover_fill(c.row_hover)
                 .press_fill(c.row_active)
                 .on_press_tx(move |st: &mut AppState, tx| {
@@ -329,7 +329,7 @@ fn terminals_section(s: &AppState) -> El {
                 .radius(11.0)
                 .continuous_corners()
                 .items_center()
-                .fill(c.surface)
+                .fill(rune::Color::TRANSPARENT)
                 .hover_fill(c.row_hover)
                 .press_fill(c.row_active)
                 .on_press_tx(move |st: &mut AppState, tx| {
@@ -435,8 +435,8 @@ fn context_section(s: &AppState) -> El {
             .gap(10.0)
             .radius(10.0)
             .center_y()
-            .fill(if selected { c.row_active } else { c.frame })
-            .hover_fill(c.row_hover)
+            .fill(if selected { c.row_active } else { rune::Color::TRANSPARENT })
+            .hover_fill(if selected { c.row_active } else { c.row_hover })
             .on_press_tx(move |st: &mut AppState, tx| {
                 tx.instant();
                 st.select_project(&id);
@@ -871,8 +871,8 @@ fn project_sheet(s: &AppState, bottom_pad: f32) -> El {
                 .gap(10.0)
                 .radius(10.0)
                 .center_y()
-                .fill(if selected { c.row_active } else { c.popover })
-                .hover_fill(c.row_hover)
+                .fill(if selected { c.row_active } else { rune::Color::TRANSPARENT })
+                .hover_fill(if selected { c.row_active } else { c.row_hover })
                 .press_fill(c.row_active)
                 .on_press_tx(move |st: &mut AppState, tx| {
                     tx.instant();

@@ -147,9 +147,13 @@ fn mode_rail(s: &AppState) -> El {
                         .fill(if s.nav.palette.open {
                             c.rail_active
                         } else {
-                            c.frame
+                            rune::Color::TRANSPARENT
                         })
-                        .hover_fill(c.row_hover)
+                        .hover_fill(if s.nav.palette.open {
+                            c.rail_active
+                        } else {
+                            c.chip_bg
+                        })
                         .press_fill(c.row_active)
                         .press_scale(0.94)
                         .on_press_tx(|st: &mut AppState, tx| {
@@ -183,9 +187,13 @@ fn mode_rail(s: &AppState) -> El {
                         .fill(if s.context.sidebar_open {
                             c.rail_active
                         } else {
-                            c.frame
+                            rune::Color::TRANSPARENT
                         })
-                        .hover_fill(c.row_hover)
+                        .hover_fill(if s.context.sidebar_open {
+                            c.rail_active
+                        } else {
+                            c.chip_bg
+                        })
                         .press_fill(c.row_active)
                         .press_scale(0.94)
                         .on_press(|st: &mut AppState| {
@@ -226,8 +234,8 @@ fn mode_rail(s: &AppState) -> El {
                         .radius(r::XL)
                         .continuous_corners()
                         .center()
-                        .fill(c.frame)
-                        .hover_fill(c.row_hover)
+                        .fill(rune::Color::TRANSPARENT)
+                        .hover_fill(c.chip_bg)
                         .press_fill(c.row_active)
                         .on_press(|st: &mut AppState| st.reconnect())
                         .child(icon(&icons::REFRESH, 16.0).color(c.text_muted)),
@@ -281,7 +289,7 @@ fn pinned_bots(s: &AppState) -> Option<El> {
                         .radius(r::XL)
                         .continuous_corners()
                         .center()
-                        .fill(if selected { c.rail_active } else { c.frame })
+                        .fill(if selected { c.rail_active } else { rune::Color::TRANSPARENT })
                         .hover_fill(if selected { c.rail_active } else { c.chip_bg })
                         .press_scale(0.94)
                         .on_press(move |st: &mut AppState| {
@@ -309,8 +317,8 @@ fn settings_rail_btn(s: &AppState) -> El {
         .radius(r::XL)
         .continuous_corners()
         .center()
-        .fill(if active { c.rail_active } else { c.frame })
-        .hover_fill(if active { c.rail_active } else { c.row_hover })
+        .fill(if active { c.rail_active } else { rune::Color::TRANSPARENT })
+        .hover_fill(if active { c.rail_active } else { c.chip_bg })
         .press_fill(c.row_active)
         .press_scale(0.94)
         .on_press(|st: &mut AppState| {
@@ -335,8 +343,8 @@ fn rail_utility_btn(s: &AppState, tab: Tab, glyph: &'static rune::Icon, label: &
         .radius(r::XL)
         .continuous_corners()
         .center()
-        .fill(if active { c.rail_active } else { c.frame })
-        .hover_fill(if active { c.rail_active } else { c.row_hover })
+        .fill(if active { c.rail_active } else { rune::Color::TRANSPARENT })
+        .hover_fill(if active { c.rail_active } else { c.chip_bg })
         .press_fill(c.row_active)
         .press_scale(0.94)
         .on_press(move |st: &mut AppState| st.open_tab(tab))
@@ -373,8 +381,8 @@ fn rail_btn(s: &AppState, tab: Tab, glyph: &'static rune::Icon, label: &str) -> 
             .radius(r::XL)
             .continuous_corners()
             .center()
-            .fill(if active { c.rail_active } else { c.frame })
-            .hover_fill(if active { c.rail_active } else { c.row_hover })
+            .fill(if active { c.rail_active } else { rune::Color::TRANSPARENT })
+            .hover_fill(if active { c.rail_active } else { c.chip_bg })
             .press_fill(c.row_active)
             .press_scale(0.94)
             .on_press(move |st: &mut AppState| {
@@ -1457,5 +1465,56 @@ mod verification {
         assert!(s.usage.summary.is_none(), "demo usage summary leaked");
         assert!(s.usage.clock.is_none(), "demo usage clock leaked");
         assert!(find_live(&rt, "routine-row-routine_roundup").is_none());
+    }
+
+    #[test]
+    fn sidebar_close_button_lives_inside_row_and_reveals_on_hover() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        // Pick an unselected session row so we can verify clicking Close doesn't switch to it.
+        let selected_id = rt.state.selected_session_id.clone().expect("selected session");
+        let target_id = rt
+            .state
+            .sessions
+            .iter()
+            .find(|s| {
+                s.id != selected_id
+                    && s.parent_id.is_none()
+                    && Some(s.project_id.as_str()) == rt.state.selected_project_id.as_deref()
+            })
+            .expect("second root session")
+            .id
+            .clone();
+
+        let row_key = format!("sess-{target_id}");
+        let close_key = format!("sess-close-{target_id}");
+        let row_el = find_live(&rt, &row_key).expect("sidebar session row mounted");
+        let close_el = find_live(&rt, &close_key).expect("inline close button mounted");
+
+        // Inline close sits strictly inside the row bounds (not a split sibling button).
+        let [rx, ry, rw, rh] = row_el.target;
+        let [cx, cy, cw, ch] = close_el.target;
+        assert!(
+            cx >= rx - 0.5 && cx + cw <= rx + rw + 0.5 && cy >= ry - 0.5 && cy + ch <= ry + rh + 0.5,
+            "close button {:?} must live inside row {:?}",
+            close_el.target,
+            row_el.target
+        );
+
+        // Hover the row so group_opacity reveals the close button, then click it.
+        rt.pointer_move(cx + cw * 0.5, cy + ch * 0.5);
+        settle(&mut rt);
+        rt.pointer_down(cx + cw * 0.5, cy + ch * 0.5);
+        rt.pointer_up(cx + cw * 0.5, cy + ch * 0.5);
+        settle(&mut rt);
+
+        assert!(
+            rt.state.shell.confirm.is_some(),
+            "clicking inline close opens the close confirmation dialog"
+        );
+        assert_eq!(
+            rt.state.selected_session_id.as_deref(),
+            Some(selected_id.as_str()),
+            "clicking inline close must not also select the hovered row"
+        );
     }
 }

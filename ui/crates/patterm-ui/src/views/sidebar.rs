@@ -65,8 +65,8 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .radius(r::MD)
         .continuous_corners()
         .center_y()
-        .fill(if proj_open { c.row_active } else { c.frame })
-        .hover_fill(c.row_hover)
+        .fill(if proj_open { c.row_active } else { Color::TRANSPARENT })
+        .hover_fill(if proj_open { c.row_active } else { c.chip_bg })
         .press_fill(c.row_active)
         .child(components::avatar_tile(&proj_name, 24.0))
         .child(
@@ -105,7 +105,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .py(8.0)
         .gap(7.0)
         .center_y()
-        .fill(c.popover)
+        .fill(Color::TRANSPARENT)
         .hover_fill(c.row_hover)
         .on_press(|st: &mut AppState| {
             st.shell.project_combo.close();
@@ -170,58 +170,42 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 let pty_id = p.pty_process_id.clone();
                 let close_id = p.id.clone();
                 row()
-                    .key(format!("proc-row-{}", p.id))
+                    .key(format!("proc-{}", p.id))
+                    .hover_group()
+                    .role("button")
+                    .label(p.name.clone())
+                    .focusable(true)
                     .w_full()
-                    .gap(2.0)
+                    .min_w(0.0)
+                    .h(sz::SIDEBAR_ROW_H)
+                    .px(8.0)
+                    .gap(8.0)
+                    .radius(r::TAB)
+                    .continuous_corners()
                     .center_y()
+                    .fill(if selected { c.row_active } else { Color::TRANSPARENT })
+                    .hover_fill(if selected { c.row_active } else { c.muted.alpha(0.50) })
+                    .on_press(move |st: &mut AppState| st.select_pty(&pty_id))
+                    .child(icon(&icons::TERMINAL, 14.0).color(c.text_muted))
                     .child(
-                        row()
-                            .key(format!("proc-{}", p.id))
-                            .role("button")
-                            .label(p.name.clone())
-                            .focusable(true)
+                        text(p.name.clone())
+                            .font(if selected {
+                                ty::ui_control()
+                            } else {
+                                ty::body()
+                            })
+                            .color(if selected { c.primary } else { c.text_soft })
                             .grow(1.0)
                             .min_w(0.0)
-                            .h(sz::SIDEBAR_ROW_H)
-                            .px(8.0)
-                            .gap(10.0)
-                            .radius(r::TAB)
-                            .continuous_corners()
-                            .center_y()
-                            .fill(if selected { c.row_active } else { c.frame })
-                            .hover_fill(c.row_hover)
-                            .on_press(move |st: &mut AppState| st.select_pty(&pty_id))
-                            .child(icon(&icons::TERMINAL, 14.0).color(c.text_muted))
-                            .child(
-                                text(p.name.clone())
-                                    .font(if selected {
-                                        ty::ui_control()
-                                    } else {
-                                        ty::body()
-                                    })
-                                    .color(if selected { c.primary } else { c.text_soft })
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .truncate(),
-                            )
-                            .children(p.host.as_ref().map(|h| components::host_badge(h))),
+                            .truncate(),
                     )
-                    .child(
-                        row()
-                            .w(24.0)
-                            .h(24.0)
-                            .radius(r::TAB)
-                            .center()
-                            .focusable(true)
-                            .hover_fill(c.row_hover)
-                            .press_fill(c.row_active)
-                            .press_scale(0.94)
-                            .help("Close terminal")
-                            .role("button")
-                            .label(format!("Close {}", p.name))
-                            .on_press(move |st: &mut AppState| st.ask_close_process(&close_id))
-                            .child(icon(&icons::CLOSE, 12.0).color(c.text_muted)),
-                    )
+                    .children(p.host.as_ref().map(|h| components::host_badge(h)))
+                    .child(close_row_button(
+                        format!("proc-close-{}", p.id),
+                        format!("Close {}", p.name),
+                        "Close terminal",
+                        move |st: &mut AppState| st.ask_close_process(&close_id),
+                    ))
             }))
     });
 
@@ -245,8 +229,8 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .radius(r::TAB)
                     .continuous_corners()
                     .center_y()
-                    .fill(if selected { c.row_active } else { c.frame })
-                    .hover_fill(c.row_hover)
+                    .fill(if selected { c.row_active } else { Color::TRANSPARENT })
+                    .hover_fill(if selected { c.row_active } else { c.muted.alpha(0.50) })
                     .on_press(move |st: &mut AppState| st.select_worktree(&wt_id))
                     .child(icon(&icons::FOLDER_GIT_2, 14.0).color(c.text_muted))
                     .child(
@@ -637,91 +621,113 @@ fn session_row(s: &AppState, sess: &SessionEntry, members: usize, folded: bool) 
         )
         .children(sess.is_snoozed().then(components::snooze_indicator));
 
+    // Vue `SidebarFamily.vue:87-90`: unread badge and hover-revealed CloseRowButton share a
+    // single 20×20 trailing slot inside the row so nothing shifts on hover and there is no
+    // split-button seam.
+    let close_btn = close_row_button(
+        format!("sess-close-{}", sess.id),
+        format!("Close {}", sess.title),
+        "Close agent",
+        move |st: &mut AppState| st.ask_close_session(&close_id),
+    )
+    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+
+    let trailing_slot = row()
+        .w(20.0)
+        .h(20.0)
+        .center()
+        .children(
+            (unread > 0)
+                .then(|| components::unread_badge(unread, high).group_opacity(1.0, 0.0)),
+        )
+        .child(close_btn);
+
     row()
-        .key(format!("sess-row-{}", sess.id))
+        .key(format!("sess-{}", sess.id))
+        .hover_group()
+        .role("button")
+        .label(sess.title.clone())
+        .focusable(true)
         .w_full()
-        .gap(2.0)
-        .center_y()
+        .min_w(0.0)
+        .min_h(sz::SIDEBAR_ROW_H)
+        .px(8.0)
+        .py(6.0)
+        .gap(10.0)
+        .radius(r::TAB)
+        .continuous_corners()
+        .items_start()
+        .fill(if selected { c.row_active } else { Color::TRANSPARENT })
+        .hover_fill(if selected { c.row_active } else { c.muted.alpha(0.50) })
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            st.select_session(&id);
+        })
+        .child(col().pt(2.0).child(theme::status_dot(row_activity)))
         .child(
-            row()
-                .key(format!("sess-{}", sess.id))
-                .role("button")
-                .label(sess.title.clone())
-                .focusable(true)
+            col()
                 .grow(1.0)
                 .min_w(0.0)
-                .min_h(sz::SIDEBAR_ROW_H)
-                .px(8.0)
-                .py(6.0)
-                .gap(10.0)
-                .radius(r::TAB)
-                .continuous_corners()
-                .items_start()
-                .fill(if selected { c.row_active } else { c.frame })
-                .hover_fill(if selected { c.row_active } else { c.row_hover })
-                .on_press_tx(move |st: &mut AppState, tx| {
-                    tx.instant();
-                    st.select_session(&id);
-                })
-                .child(col().pt(2.0).child(theme::status_dot(row_activity)))
+                .gap(2.0)
                 .child(
-                    col()
-                        .grow(1.0)
+                    row()
+                        .w_full()
                         .min_w(0.0)
-                        .gap(2.0)
+                        .gap(4.0)
+                        .center_y()
                         .child(
-                            row()
-                                .w_full()
+                            text(sess.title.clone())
+                                .font(if selected {
+                                    ty::ui_control()
+                                } else {
+                                    ty::body()
+                                })
+                                .color(if selected { c.primary } else { c.text_soft })
+                                .grow(1.0)
                                 .min_w(0.0)
-                                .gap(4.0)
-                                .center_y()
-                                .child(
-                                    text(sess.title.clone())
-                                        .font(if selected {
-                                            ty::ui_control()
-                                        } else {
-                                            ty::body()
-                                        })
-                                        .color(if selected { c.primary } else { c.text_soft })
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .truncate(),
-                                )
-                                // Vue `SidebarFamily.vue:43`: StatusLabelPill dot mode (8px).
-                                .children(
-                                    sess.status_label
-                                        .as_ref()
-                                        .map(|label| components::status_label_pill(label, true)),
-                                )
-                                .children(server_badge(s, sess))
-                                .children(family_toggle),
+                                .truncate(),
                         )
-                        .child(sub_line),
+                        // Vue `SidebarFamily.vue:43`: StatusLabelPill dot mode (8px).
+                        .children(
+                            sess.status_label
+                                .as_ref()
+                                .map(|label| components::status_label_pill(label, true)),
+                        )
+                        .children(sess.host.as_ref().map(|h| components::host_badge(h)))
+                        .children(server_badge(s, sess))
+                        .children(family_toggle)
+                        .child(trailing_slot),
                 )
-                .child(
-                    col()
-                        .gap(3.0)
-                        .items_end()
-                        .children((unread > 0).then(|| components::unread_badge(unread, high)))
-                        .children(sess.host.as_ref().map(|h| components::host_badge(h))),
-                ),
+                .child(sub_line),
         )
-        .child(
-            row()
-                .w(24.0)
-                .h(24.0)
-                .radius(r::TAB)
-                .center()
-                .focusable(true)
-                .hover_fill(c.row_hover)
-                .press_fill(c.row_active)
-                .press_scale(0.94)
-                .help("Close agent")
-                .role("button")
-                .label(format!("Close {}", sess.title))
-                .on_press(move |st: &mut AppState| st.ask_close_session(&close_id))
-                .child(icon(&icons::CLOSE, 12.0).color(c.text_muted)),
-        )
+}
+
+/// Vue `CloseRowButton.vue`: 20×20 rounded inline close button hidden at rest and faded in
+/// when the parent `.hover_group()` row is hovered or focused.
+fn close_row_button(
+    key: String,
+    label: String,
+    help: &'static str,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let c = theme::c();
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(help)
+        .focusable(true)
+        .w(20.0)
+        .h(20.0)
+        .radius(r::BASE)
+        .center()
+        .group_opacity(0.0, 1.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.chip_hover)
+        .press_fill(c.chip_active)
+        .press_scale(0.92)
+        .on_press(on_press)
+        .child(icon(&icons::CLOSE, 14.0).color(c.text_muted))
 }
 
 /// A day heading in All agents (`h-8 rounded-tab px-2 text-[13.5px] font-semibold`); folded,
