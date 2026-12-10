@@ -10,9 +10,11 @@ pub mod figure;
 pub mod launch;
 pub mod mobile;
 pub mod project_pages;
+pub mod routines;
 pub mod sidebar;
 pub mod sign_in;
 pub mod terminal;
+pub mod usage;
 
 use rune::{Cursor, Cx, El, col, el, icon, row, spacer};
 use rune_kit::Kit;
@@ -45,6 +47,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     launch::mount_new_project(s, kit, mobile, &mut layer);
     launch::mount_new_agent(s, kit, mobile, &mut layer);
     launch::mount_confirm(s, kit, mobile, &mut layer);
+    routines::mount_dialogs(s, kit, mobile, &mut layer);
     rune_kit::root(root, layer)
 }
 
@@ -121,6 +124,13 @@ fn mode_rail(s: &AppState) -> El {
                 .gap(8.0)
                 .items_center()
                 .pt(10.0)
+                .child(rail_utility_btn(
+                    s,
+                    Tab::Routines,
+                    &icons::CALENDAR_CLOCK,
+                    "Routines",
+                ))
+                .child(rail_utility_btn(s, Tab::Usage, &icons::CHART_COLUMN, "Usage"))
                 .child(components::bell_button(s))
                 .child(el().w(28.0).h(1.0).fill(c.border_shell))
                 .child(
@@ -190,6 +200,29 @@ fn mode_rail(s: &AppState) -> El {
         )
 }
 
+/// Foot utility button (36×36 `rounded-xl`) for Scheduled routines and Usage.
+fn rail_utility_btn(s: &AppState, tab: Tab, glyph: &'static rune::Icon, label: &str) -> El {
+    let c = theme::c();
+    let active = s.tab == tab;
+    row()
+        .key(format!("rail-{}", label.to_lowercase()))
+        .role("tab")
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .w(36.0)
+        .h(36.0)
+        .radius(r::XL)
+        .continuous_corners()
+        .center()
+        .fill(if active { c.rail_active } else { c.frame })
+        .hover_fill(if active { c.rail_active } else { c.row_hover })
+        .press_fill(c.row_active)
+        .press_scale(0.94)
+        .on_press(move |st: &mut AppState| st.open_tab(tab))
+        .child(icon(glyph, 16.0).color(if active { c.primary } else { c.text_muted }))
+}
+
 fn rail_btn(s: &AppState, tab: Tab, glyph: &'static rune::Icon, label: &str) -> El {
     let c = theme::c();
     let active = s.tab == tab;
@@ -246,6 +279,8 @@ pub(crate) fn workspace_card(
         Tab::Diff => diff::view(s, k, mobile),
         Tab::Figure => figure::view(s, k, cx, mobile),
         Tab::ProjectPages => project_pages::view(s, k, mobile),
+        Tab::Routines => routines::view(s, k, mobile),
+        Tab::Usage => usage::view(s, k, mobile),
     };
     col()
         .key("workspace-card")
@@ -948,5 +983,181 @@ mod verification {
             settle(&mut brt);
             assert!(find_live(&brt, &steps_key).is_some());
         }
+    }
+
+    fn assert_within_width(el: &rune::ElementInfo, vw: f32, label: &str) {
+        let [x, _, w, _] = el.target;
+        assert!(
+            x >= -0.5 && x + w <= vw + 0.5,
+            "{label}: rect {:?} is clipped horizontally at {vw}px",
+            el.target
+        );
+    }
+
+    #[test]
+    fn routines_usage_pages_render_within_both_viewports() {
+        use crate::state::routines::RoutinesPage;
+
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            // Routines list
+            let mut state = AppState::demo();
+            state.mobile_screen = MobileScreen::Detail;
+            state.open_tab(Tab::Routines);
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            let page = find_live(&rt, "routines-page").expect("routines page mounted");
+            assert_in_viewport(&page, vw, vh, vh, &format!("routines page ({vw}x{vh})"));
+            for id in ["routine_roundup", "routine_deps", "routine_audit", "routine_followup"] {
+                let row = find_live(&rt, &format!("routine-row-{id}"))
+                    .unwrap_or_else(|| panic!("routine row {id} missing at {vw}"));
+                assert_within_width(&row, vw, &format!("routine row {id}"));
+            }
+            assert!(
+                find_live(&rt, "routine-run-routine_roundup").is_some(),
+                "local routines offer Run now"
+            );
+            assert!(
+                find_live(&rt, "routine-run-routine_audit").is_none(),
+                "paired-host routines never offer Run now"
+            );
+            let header = find_live(&rt, "routines-new").expect("New routine button");
+            assert_within_width(&header, vw, "New routine button");
+
+            // Routine run log
+            rt.update(|s, _| s.open_routine_log(Some("routine_roundup")));
+            settle(&mut rt);
+            assert_eq!(rt.state.routines.page, RoutinesPage::Log);
+            let first = rt.state.routines.selected_run.clone().expect("newest run selected");
+            let row = find_live(&rt, &format!("run-row-{first}")).expect("run row mounted");
+            assert_within_width(&row, vw, "run row");
+            let output = find_live(&rt, &format!("run-output-{first}"))
+                .expect("selected run shows its output block");
+            assert_within_width(&output, vw, "run output");
+
+            // Usage
+            let mut state = AppState::demo();
+            state.mobile_screen = MobileScreen::Detail;
+            state.open_tab(Tab::Usage);
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            for key in ["usage-page", "usage-header", "usage-summary", "quota-card-claude", "usage-chart"] {
+                let el = find_live(&rt, key).unwrap_or_else(|| panic!("{key} missing at {vw}"));
+                assert_within_width(&el, vw, key);
+            }
+            let bars = rt
+                .elements()
+                .into_iter()
+                .filter(|e| e.key.as_deref().is_some_and(|k| k.starts_with("usage-bar-")))
+                .filter(|e| !e.exiting)
+                .collect::<Vec<_>>();
+            assert_eq!(bars.len(), 30, "one bar per day of the 30d period");
+            for bar in &bars {
+                assert_within_width(bar, vw, "usage bar");
+            }
+
+            // Switching period re-scales the chart to every day of the range.
+            rt.update(|s, _| s.set_usage_period(crate::state::usage::UsagePeriod::All));
+            settle(&mut rt);
+            let count = rt
+                .elements()
+                .into_iter()
+                .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("usage-bar-")))
+                .count();
+            assert_eq!(count, 90);
+        }
+    }
+
+    #[test]
+    fn routine_dialog_opens_saves_offline_and_dismisses_on_escape() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut state = AppState::demo();
+            state.mobile_screen = MobileScreen::Detail;
+            state.open_tab(Tab::Routines);
+            state.open_new_routine();
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            let form = find_live(&rt, "routine-form").expect("routine dialog body mounted");
+            assert_in_viewport(&form, vw, vh, vh, &format!("routine dialog ({vw}x{vh})"));
+            send_key(&mut rt, Key::Escape);
+            assert!(
+                !rt.state.routines.dialog_open,
+                "Escape must close the routine dialog ({vw}x{vh})"
+            );
+
+            // Offline create validates, then saves locally without the network.
+            let before = rt.state.routines.routines.len();
+            rt.update(|s, _| {
+                s.open_new_routine();
+                s.save_routine();
+            });
+            assert!(rt.state.routines.dialog_open, "an unnamed routine stays open");
+            assert!(rt.state.routines.draft.error.is_some());
+            rt.update(|s, _| {
+                s.routines.draft.name = TextEdit::new("Evening digest");
+                s.routines.draft.time = TextEdit::new("18:15");
+                s.save_routine();
+            });
+            settle(&mut rt);
+            assert!(!rt.state.routines.dialog_open);
+            assert_eq!(rt.state.routines.routines.len(), before + 1);
+            let created = rt
+                .state
+                .routines
+                .routines
+                .iter()
+                .find(|r| r.name == "Evening digest")
+                .expect("created routine listed");
+            assert_eq!(created.time, "18:15");
+            assert!(created.next_run_at.is_some());
+
+            // Delete confirmation dismisses on Escape without deleting.
+            rt.update(|s, _| s.ask_delete_routine("routine_roundup"));
+            settle(&mut rt);
+            send_key(&mut rt, Key::Escape);
+            assert!(rt.state.routines.confirm_delete.is_none());
+            assert!(rt.state.routines.routine("routine_roundup").is_some());
+        }
+    }
+
+    #[test]
+    fn live_routines_and_usage_start_empty_and_hydrate_without_demo_leaks() {
+        let live = AppState::live();
+        assert!(live.routines.routines.is_empty());
+        assert!(live.routines.runs.is_empty());
+        assert!(live.routines.log.is_empty());
+        assert!(live.routines.clock.is_none());
+        assert!(live.usage.summary.is_none());
+        assert!(live.usage.clock.is_none());
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut state = AppState::live();
+            state.tab = Tab::Usage;
+            state.mobile_screen = MobileScreen::Detail;
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            assert!(find_live(&rt, "usage-page").is_some());
+            rt.update(|s, _| s.tab = Tab::Routines);
+            settle(&mut rt);
+            assert!(find_live(&rt, "routines-page").is_some());
+            assert!(find_live(&rt, "routine-row-routine_roundup").is_none());
+        }
+
+        let state = AppState::demo();
+        assert!(!state.routines.routines.is_empty());
+        assert!(state.usage.summary.is_some());
+        let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        rt.update(|s, tx| {
+            s.tab = Tab::Routines;
+            s.on_net_event(NetEvent::Connected, tx);
+        });
+        settle(&mut rt);
+        let s = &rt.state;
+        assert!(s.routines.routines.is_empty(), "demo routines leaked");
+        assert!(s.routines.runs.is_empty(), "demo routine runs leaked");
+        assert!(s.routines.log.is_empty(), "demo routine log leaked");
+        assert!(s.routines.clock.is_none(), "demo routine clock leaked");
+        assert!(s.usage.summary.is_none(), "demo usage summary leaked");
+        assert!(s.usage.clock.is_none(), "demo usage clock leaked");
+        assert!(find_live(&rt, "routine-row-routine_roundup").is_none());
     }
 }

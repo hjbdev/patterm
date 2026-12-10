@@ -15,7 +15,7 @@ pub struct UsageQuery {
     pub days: Option<u32>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "usage.ts")]
 pub struct UsageTokens {
@@ -40,7 +40,7 @@ pub struct UsageTokens {
     pub unpriced_tokens: i64,
 }
 
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "usage.ts")]
 pub struct UsageDay {
@@ -50,7 +50,7 @@ pub struct UsageDay {
     pub tokens: UsageTokens,
 }
 
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "usage.ts")]
 pub struct UsageModel {
@@ -60,7 +60,7 @@ pub struct UsageModel {
     pub tokens: UsageTokens,
 }
 
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "usage.ts")]
 pub struct UsageProject {
@@ -70,7 +70,7 @@ pub struct UsageProject {
     pub tokens: UsageTokens,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "usage.ts")]
 pub struct QuotaPoint {
@@ -78,7 +78,7 @@ pub struct QuotaPoint {
     pub used_percent: f64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export_to = "usage.ts")]
 pub enum QuotaThreadKind {
@@ -89,7 +89,7 @@ pub enum QuotaThreadKind {
 
 /// The conversation at the root of a thread: subagents and Codex's automatic
 /// reviews count with the conversation that started them.
-#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "usage.ts")]
 pub struct QuotaThread {
@@ -115,7 +115,7 @@ pub struct QuotaThread {
     pub last_used_at: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "usage.ts")]
 pub struct QuotaAttribution {
@@ -143,7 +143,7 @@ pub struct QuotaAttribution {
     pub cumulative: Option<Vec<Vec<f64>>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "usage.ts")]
 pub struct PreviousWindow {
@@ -152,7 +152,7 @@ pub struct PreviousWindow {
     pub points: Vec<QuotaPoint>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "usage.ts")]
 pub struct QuotaWindowHistory {
@@ -169,7 +169,7 @@ pub struct QuotaWindowHistory {
     pub value_per_point_usd: Option<f64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "usage.ts")]
 pub struct UsageLimit {
@@ -188,7 +188,7 @@ pub struct UsageLimit {
     pub history: Option<QuotaWindowHistory>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "usage.ts")]
 pub struct UnusedAtReset {
@@ -197,7 +197,7 @@ pub struct UnusedAtReset {
 }
 
 /// What a subscription's quota is worth at API prices.
-#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "usage.ts")]
 pub struct UsagePlanValue {
@@ -218,7 +218,7 @@ pub struct UsagePlanValue {
     pub unused_at_last_reset: Option<UnusedAtReset>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "usage.ts")]
 pub struct UsageSkill {
@@ -231,7 +231,7 @@ pub struct UsageSkill {
     pub last_used_at: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "usage.ts")]
 pub struct UsageSummary {

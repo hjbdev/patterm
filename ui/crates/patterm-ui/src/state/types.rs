@@ -14,6 +14,8 @@ pub enum Tab {
     Diff,
     Figure,
     ProjectPages,
+    Routines,
+    Usage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

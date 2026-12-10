@@ -72,7 +72,19 @@ impl WebNet {
             NetCommand::HttpPost { id, path, body } => {
                 let state = self.state.clone();
                 spawn_local(async move {
-                    http_post(state, id, path, body).await;
+                    http_send(state, "POST", id, path, body).await;
+                });
+            }
+            NetCommand::HttpPut { id, path, body } => {
+                let state = self.state.clone();
+                spawn_local(async move {
+                    http_send(state, "PUT", id, path, body).await;
+                });
+            }
+            NetCommand::HttpDelete { id, path } => {
+                let state = self.state.clone();
+                spawn_local(async move {
+                    http_send(state, "DELETE", id, path, None).await;
                 });
             }
             NetCommand::Reconnect => {
@@ -367,12 +379,18 @@ async fn http_get(state: Rc<RefCell<WebState>>, id: String, path: String) {
     }
 }
 
-async fn http_post(state: Rc<RefCell<WebState>>, id: String, path: String, body: Option<Value>) {
+async fn http_send(
+    state: Rc<RefCell<WebState>>,
+    method: &str,
+    id: String,
+    path: String,
+    body: Option<Value>,
+) {
     let server_url = state.borrow().server_url.clone();
     let sink = state.borrow().sink.clone();
     let url = api_url(&server_url, &path);
     let text_body = body.map(|b| b.to_string());
-    match fetch_text("POST", &url, text_body.as_deref()).await {
+    match fetch_text(method, &url, text_body.as_deref()).await {
         Ok((status, text)) if (200..300).contains(&status) => {
             let parsed = if text.trim().is_empty() {
                 Ok(Value::Null)

@@ -91,7 +91,13 @@ async fn run_loop(server_url: String, mut rx: UnboundedReceiver<NetCommand>, sin
                             spawn_http_get(shared.clone(), id, path);
                         }
                         NetCommand::HttpPost { id, path, body } => {
-                            spawn_http_post(shared.clone(), id, path, body);
+                            spawn_http_send(shared.clone(), "POST", id, path, body);
+                        }
+                        NetCommand::HttpPut { id, path, body } => {
+                            spawn_http_send(shared.clone(), "PUT", id, path, body);
+                        }
+                        NetCommand::HttpDelete { id, path } => {
+                            spawn_http_send(shared.clone(), "DELETE", id, path, None);
                         }
                         NetCommand::Reconnect => break,
                         _ => {}
@@ -183,7 +189,13 @@ async fn run_loop(server_url: String, mut rx: UnboundedReceiver<NetCommand>, sin
                                     spawn_http_get(shared.clone(), id, path);
                                 }
                                 NetCommand::HttpPost { id, path, body } => {
-                                    spawn_http_post(shared.clone(), id, path, body);
+                                    spawn_http_send(shared.clone(), "POST", id, path, body);
+                                }
+                                NetCommand::HttpPut { id, path, body } => {
+                                    spawn_http_send(shared.clone(), "PUT", id, path, body);
+                                }
+                                NetCommand::HttpDelete { id, path } => {
+                                    spawn_http_send(shared.clone(), "DELETE", id, path, None);
                                 }
                                 NetCommand::Reconnect => {
                                     let _ = ws_write.close().await;
@@ -258,7 +270,13 @@ async fn wait_or_command(
                         spawn_http_get(shared.clone(), id, path);
                     }
                     NetCommand::HttpPost { id, path, body } => {
-                        spawn_http_post(shared.clone(), id, path, body);
+                        spawn_http_send(shared.clone(), "POST", id, path, body);
+                    }
+                    NetCommand::HttpPut { id, path, body } => {
+                        spawn_http_send(shared.clone(), "PUT", id, path, body);
+                    }
+                    NetCommand::HttpDelete { id, path } => {
+                        spawn_http_send(shared.clone(), "DELETE", id, path, None);
                     }
                     NetCommand::Reconnect => return true,
                     _ => {}
@@ -341,8 +359,9 @@ async fn perform_sign_in(shared: &SharedHttp, password: &str) -> Option<String> 
     }
 }
 
-fn spawn_http_post(
+fn spawn_http_send(
     shared: std::sync::Arc<SharedHttp>,
+    method: &'static str,
     id: String,
     path: String,
     body: Option<Value>,
@@ -355,7 +374,15 @@ fn spawn_http_post(
         } else {
             format!("{}/{}", shared.server_url, path)
         };
-        let mut req = shared.http.post(&url).header(ORIGIN, &shared.origin);
+        let method = match method {
+            "PUT" => reqwest::Method::PUT,
+            "DELETE" => reqwest::Method::DELETE,
+            _ => reqwest::Method::POST,
+        };
+        let mut req = shared
+            .http
+            .request(method, &url)
+            .header(ORIGIN, &shared.origin);
         if let Some(body) = &body {
             req = req.json(body);
         }

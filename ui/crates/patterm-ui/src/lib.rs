@@ -240,6 +240,30 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.context.sidebar_open = false;
         s.ensure_context_loaded();
     }),
+    ("routines", |s| {
+        s.tab = Tab::Routines;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.sidebar_open = false;
+        s.open_routines_list();
+    }),
+    ("routine-log", |s| {
+        s.tab = Tab::Routines;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.sidebar_open = false;
+        s.open_routine_log(Some("routine_roundup"));
+    }),
+    ("routine-new", |s| {
+        s.tab = Tab::Routines;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.sidebar_open = false;
+        s.open_new_routine();
+    }),
+    ("usage", |s| {
+        s.tab = Tab::Usage;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.sidebar_open = false;
+        s.ensure_usage_loaded();
+    }),
     ("history", |s| {
         s.tab = Tab::ProjectPages;
         s.mobile_screen = MobileScreen::Detail;

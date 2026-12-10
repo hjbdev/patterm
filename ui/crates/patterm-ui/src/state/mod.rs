@@ -4,9 +4,11 @@ pub mod bots;
 pub mod conversation;
 pub mod context;
 pub mod diff;
+pub mod routines;
 pub mod shell;
 pub mod terminal;
 pub mod types;
+pub mod usage;
 pub mod uuid;
 pub mod workbench;
 
@@ -59,6 +61,8 @@ pub struct AppState {
 
     pub bots: BotsState,
     pub context: context::ContextState,
+    pub routines: routines::RoutinesUiState,
+    pub usage: usage::UsageUiState,
 
     pub messages: Vec<ChatRow>,
     pub expanded_rows: HashSet<String>,
@@ -124,6 +128,8 @@ impl AppState {
             selected_worktree_id: None,
             bots: BotsState::live(),
             context: context::ContextState::live(),
+            routines: routines::RoutinesUiState::live(),
+            usage: usage::UsageUiState::live(),
             messages: Vec::new(),
             expanded_rows: HashSet::new(),
             conversation_status: "idle".into(),
@@ -305,6 +311,8 @@ impl AppState {
             selected_worktree_id: Some("wt_spike".into()),
             bots: BotsState::demo(),
             context: context::ContextState::demo("proj_patterm", "sess_rune_spike"),
+            routines: routines::RoutinesUiState::demo(),
+            usage: usage::UsageUiState::demo(),
             messages,
             expanded_rows: HashSet::new(),
             conversation_status: "streaming".into(),
@@ -441,6 +449,8 @@ impl AppState {
             }
             Tab::Figure => {}
             Tab::ProjectPages => self.ensure_context_loaded(),
+            Tab::Routines => self.ensure_routines_loaded(),
+            Tab::Usage => self.ensure_usage_loaded(),
         }
     }
 
@@ -708,6 +718,13 @@ impl AppState {
                     self.clear_demo_state_for_live();
                 }
                 self.context_invalidate();
+                self.routines.loaded = false;
+                self.usage.loaded_days = None;
+                match self.tab {
+                    Tab::Routines => self.ensure_routines_loaded(),
+                    Tab::Usage => self.ensure_usage_loaded(),
+                    _ => {}
+                }
                 self.request_workbench_sync(false);
                 self.request_notifications();
             }
@@ -773,6 +790,14 @@ impl AppState {
                 }
                 if id.starts_with("ctx") {
                     self.on_context_reply(&id, ok, result, error);
+                    return;
+                }
+                if id.starts_with("routines:") {
+                    self.on_routines_reply(&id, ok, result, error);
+                    return;
+                }
+                if id.starts_with("usage:") {
+                    self.on_usage_reply(&id, ok, result, error);
                     return;
                 }
                 if matches!(
@@ -872,6 +897,7 @@ impl AppState {
                 "notifications-changed" => {
                     self.apply_shell_push(kind.as_str(), payload);
                 }
+                "data-changed" => self.routines_on_data_changed(&payload),
                 _ => {}
             },
             NetEvent::TerminalFrame(bytes) => {
@@ -902,6 +928,8 @@ impl AppState {
         self.composer = TextEdit::new("");
         self.bots.reset_for_live();
         self.context.reset_for_live();
+        self.routines.reset_for_live();
+        self.usage.reset_for_live();
         self.shell.reset_for_live();
         self.terminal_grid.clear_for_process("");
         self.diff_file_diffs.clear();
