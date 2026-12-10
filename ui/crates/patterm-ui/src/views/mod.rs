@@ -13,6 +13,7 @@ pub mod mobile;
 pub mod new_conversation;
 pub mod palette;
 pub mod project_pages;
+pub mod settings;
 pub mod sidebar;
 pub mod sign_in;
 pub mod terminal;
@@ -49,6 +50,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     launch::mount_new_agent(s, kit, mobile, &mut layer);
     launch::mount_confirm(s, kit, mobile, &mut layer);
     palette::mount(s, kit, h, mobile, &mut layer);
+    settings::mount_modals(s, kit, mobile, &mut layer);
     // `Cmd+K` / `Ctrl+K` reaches the palette even while a text field holds focus.
     rune_kit::root(root.on_key_preview(palette::handle_key), layer)
 }
@@ -154,6 +156,7 @@ fn mode_rail(s: &AppState) -> El {
                         .child(icon(&icons::SEARCH, 16.0).color(c.text_muted)),
                 )
                 .child(components::bell_button(s))
+                .child(settings_rail_btn(s))
                 .child(el().w(28.0).h(1.0).fill(c.border_shell))
                 .child(
                     row()
@@ -281,6 +284,32 @@ fn pinned_bots(s: &AppState) -> Option<El> {
     )
 }
 
+/// Settings gear in the rail's foot utilities (monochrome; `rail_active` when open).
+fn settings_rail_btn(s: &AppState) -> El {
+    let c = theme::c();
+    let active = s.tab == Tab::Settings;
+    row()
+        .key("rail-settings")
+        .role("button")
+        .label("Settings")
+        .help("Settings")
+        .focusable(true)
+        .w(36.0)
+        .h(36.0)
+        .radius(r::XL)
+        .continuous_corners()
+        .center()
+        .fill(if active { c.rail_active } else { c.frame })
+        .hover_fill(if active { c.rail_active } else { c.row_hover })
+        .press_fill(c.row_active)
+        .press_scale(0.94)
+        .on_press(|st: &mut AppState| {
+            let section = st.settings.section;
+            st.open_settings(section);
+        })
+        .child(icon(&icons::SETTINGS, 16.0).color(if active { c.primary } else { c.text_muted }))
+}
+
 fn rail_btn(s: &AppState, tab: Tab, glyph: &'static rune::Icon, label: &str) -> El {
     let c = theme::c();
     let active = s.tab == tab;
@@ -338,6 +367,7 @@ pub(crate) fn workspace_card(
         Tab::Figure => figure::view(s, k, cx, mobile),
         Tab::ProjectPages => project_pages::view(s, k, mobile),
         Tab::NewConversation => new_conversation::view(s, k, mobile, layer),
+        Tab::Settings => settings::view(s, k, cx, mobile, layer),
     };
     col()
         .key("workspace-card")

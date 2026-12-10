@@ -72,7 +72,19 @@ impl WebNet {
             NetCommand::HttpPost { id, path, body } => {
                 let state = self.state.clone();
                 spawn_local(async move {
-                    http_post(state, id, path, body).await;
+                    http_post(state, "POST", id, path, body).await;
+                });
+            }
+            NetCommand::HttpPut { id, path, body } => {
+                let state = self.state.clone();
+                spawn_local(async move {
+                    http_post(state, "PUT", id, path, body).await;
+                });
+            }
+            NetCommand::HttpDelete { id, path } => {
+                let state = self.state.clone();
+                spawn_local(async move {
+                    http_post(state, "DELETE", id, path, None).await;
                 });
             }
             NetCommand::HttpUpload { id, path, file } => {
@@ -373,7 +385,13 @@ async fn http_get(state: Rc<RefCell<WebState>>, id: String, path: String) {
     }
 }
 
-async fn http_post(state: Rc<RefCell<WebState>>, id: String, path: String, body: Option<Value>) {
+async fn http_post(
+    state: Rc<RefCell<WebState>>,
+    method: &'static str,
+    id: String,
+    path: String,
+    body: Option<Value>,
+) {
     let server_url = state.borrow().server_url.clone();
     let sink = state.borrow().sink.clone();
     let url = api_url(&server_url, &path);
@@ -383,7 +401,7 @@ async fn http_post(state: Rc<RefCell<WebState>>, id: String, path: String, body:
             wasm_bindgen::JsValue::from_str(&b.to_string()),
         )
     });
-    report_post(&sink, id, fetch_with_body("POST", &url, body).await);
+    report_post(&sink, id, fetch_with_body(method, &url, body).await);
 }
 
 /// Reads a picked file (works without JSPI), then posts its bytes.

@@ -233,6 +233,61 @@ pub fn switch<S: 'static>(
     sw.build(k)
 }
 
+/// Bare monochrome switch for `SettingsRow` (label and description sit in the row's left
+/// column; the accessible name stays on the switch).
+pub fn switch_only<S: 'static>(
+    checked: bool,
+    accessible_label: impl Into<String>,
+    on_toggle: impl Fn(&mut S) + 'static,
+    k: &Kit,
+) -> El {
+    Switch::new(checked)
+        .flat()
+        .label(accessible_label)
+        .hide_label()
+        .on_toggle(on_toggle)
+        .build(k)
+}
+
+/// Small outline button (`variant="outline" size="sm"`, `h-8` 32px).
+pub fn compact_outline_button<S: 'static>(
+    label: impl Into<String>,
+    disabled: bool,
+    on_press: impl Fn(&mut S) + 'static,
+    k: &Kit,
+) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Regular)
+        .disabled(disabled)
+        .on_press(on_press)
+        .build(k)
+}
+
+/// Extra-compact ghost destructive-text button (`h-7 px-2 text-destructive` — settings
+/// `Delete`, `Unpair`, `Remove`): transparent at rest, `#F87171` label, subtle hover wash.
+pub fn xs_ghost_danger_button<S: 'static>(
+    label: impl Into<String>,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let c = ds::c();
+    let label = label.into();
+    row()
+        .role("button")
+        .label(label.clone())
+        .focusable(true)
+        .h(sz::BTN_XS)
+        .px(8.0)
+        .radius(r::MD)
+        .continuous_corners()
+        .center()
+        .hover_fill(c.danger.alpha(0.10))
+        .press_fill(c.danger.alpha(0.16))
+        .press_scale(0.97)
+        .on_press(on_press)
+        .child(text(label).font(ty::compact()).color(c.danger).single_line())
+}
+
 /// Keyboard-navigable radio group backed by `rune_kit::RadioGroup` (roving arrow keys).
 pub fn radio_group<S: 'static>(
     label: Option<String>,

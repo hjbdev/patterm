@@ -93,7 +93,23 @@ fn header(s: &AppState, title: &str, subtitle: Option<String>, show_new: bool) -
             .min_w(0.0)
             .truncate(),
     );
-    title_row = title_row.child(components::bell_button(s));
+    title_row = title_row.child(components::bell_button(s)).child(
+        row()
+            .key("mobile-settings")
+            .role("button")
+            .label("Settings")
+            .focusable(true)
+            .w(44.0)
+            .h(44.0)
+            .radius(r::LG)
+            .continuous_corners()
+            .center()
+            .hover_fill(c.row_hover)
+            .press_fill(c.row_active)
+            .press_scale(0.95)
+            .on_press(|st: &mut AppState| st.open_mobile_settings())
+            .child(icon(&icons::SETTINGS, 18.0).color(c.text_soft)),
+    );
     if show_new {
         title_row = title_row.child(
             row()

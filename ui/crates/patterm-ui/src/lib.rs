@@ -19,6 +19,7 @@ mod patterm_kit_imports {
 
 use crate::net::{NetClient, default_server_url};
 use crate::state::context::ProjectPageKind;
+use crate::state::settings::SettingsSection;
 use crate::state::conversation::ConversationUiState;
 use crate::state::{AppState, MobileScreen, MobileSection, Tab};
 use crate::terminal::TerminalCompositor;
@@ -328,6 +329,31 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
     ("sidebar-needs-you", |s| {
         s.tab = Tab::Conversation;
         s.nav.sidebar.only_waiting = true;
+    }),
+    ("settings-look", |s| {
+        s.tab = Tab::Settings;
+        s.mobile_screen = MobileScreen::Detail;
+        s.settings.section = SettingsSection::LookAndFeel;
+        s.settings.mobile_list_open = false;
+    }),
+    ("settings-labels", |s| {
+        s.tab = Tab::Settings;
+        s.mobile_screen = MobileScreen::Detail;
+        s.settings.section = SettingsSection::StatusLabels;
+        s.settings.mobile_list_open = false;
+        s.settings_edit_label("label_review");
+    }),
+    ("settings-label-list", |s| {
+        s.tab = Tab::Settings;
+        s.mobile_screen = MobileScreen::Detail;
+        s.settings.section = SettingsSection::StatusLabels;
+        s.settings.mobile_list_open = false;
+    }),
+    ("settings-bots", |s| {
+        s.tab = Tab::Settings;
+        s.mobile_screen = MobileScreen::Detail;
+        s.settings.section = SettingsSection::Bots;
+        s.settings.mobile_list_open = false;
     }),
     ("history", |s| {
         s.tab = Tab::ProjectPages;

@@ -5,6 +5,7 @@ pub mod conversation;
 pub mod context;
 pub mod diff;
 pub mod palette;
+pub mod settings;
 pub mod shell;
 pub mod terminal;
 pub mod types;
@@ -62,6 +63,7 @@ pub struct AppState {
     pub context: context::ContextState,
     /// Command palette, hero launcher, sidebar view toggles and ContextHeader popovers.
     pub nav: palette::NavUiState,
+    pub settings: settings::SettingsUiState,
 
     pub messages: Vec<ChatRow>,
     pub expanded_rows: HashSet<String>,
@@ -130,6 +132,7 @@ impl AppState {
             bots: BotsState::live(),
             context: context::ContextState::live(),
             nav: palette::NavUiState::live(),
+            settings: settings::SettingsUiState::live(),
             messages: Vec::new(),
             expanded_rows: HashSet::new(),
             conversation_status: "idle".into(),
@@ -382,6 +385,7 @@ impl AppState {
             bots: BotsState::demo(),
             context: context::ContextState::demo("proj_patterm", "sess_rune_spike"),
             nav: palette::NavUiState::demo(),
+            settings: settings::SettingsUiState::demo(),
             messages,
             expanded_rows: HashSet::new(),
             conversation_status: "streaming".into(),
@@ -525,6 +529,7 @@ impl AppState {
             Tab::Figure => {}
             Tab::ProjectPages => self.ensure_context_loaded(),
             Tab::NewConversation => {}
+            Tab::Settings => self.ensure_settings_loaded(),
         }
     }
 
@@ -784,6 +789,7 @@ impl AppState {
                     self.clear_demo_state_for_live();
                 }
                 self.context_invalidate();
+                self.settings_on_connected();
                 self.request_workbench_sync(false);
                 self.request_notifications();
             }
@@ -818,6 +824,10 @@ impl AppState {
                         self.conn = ConnState::AuthRequired;
                         self.auth_error = Some(error.unwrap_or_else(|| "Sign-in failed".into()));
                     }
+                    return;
+                }
+                if id.starts_with("settings:") {
+                    self.settings_on_net_reply(&id, ok, result, error);
                     return;
                 }
                 if id.starts_with("bot_") {
@@ -994,6 +1004,7 @@ impl AppState {
         self.composer = TextEdit::new("");
         self.bots.reset_for_live();
         self.context.reset_for_live();
+        self.settings.reset_for_live();
         self.shell.reset_for_live();
         self.nav.reset_for_live();
         self.terminal_grid.clear_for_process("");

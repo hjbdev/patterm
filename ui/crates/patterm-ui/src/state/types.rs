@@ -16,6 +16,7 @@ pub enum Tab {
     ProjectPages,
     /// The `NewConversation` hero launcher (HarnessFan + hero composer + target pickers).
     NewConversation,
+    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
