@@ -48,15 +48,8 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
     let panel_w = if mobile {
         w - 12.0 - 32.0
     } else {
-        let card = w
-            - sz::RAIL_W
-            - sz::SIDEBAR_W
-            - 8.0
-            - if s.context.sidebar_open {
-                sz::CONTEXT_POPOVER_W
-            } else {
-                0.0
-            };
+        // Standalone full-screen card (`mx-2 mb-2` = 16px horizontal inset).
+        let card = w - 16.0;
         (card - NAV_W - 1.0 - 56.0).min(PANEL_MAX_W)
     };
     let fit = Fit {
@@ -117,7 +110,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
         .w_full()
         .h_full()
         .fill(c.surface)
-        .child(header(s, mobile))
+        .children(mobile.then(|| header(s, true)))
         .child(body)
 }
 

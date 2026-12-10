@@ -1035,15 +1035,22 @@ mod verification {
                     vh - 120.0,
                     &format!("conv-cards {mode} ({vw}x{vh})"),
                 );
-                let composer = find_live(&rt, "conv-composer-card")
-                    .expect("composer must stay visible below cards");
-                assert_in_viewport(
-                    &composer,
-                    vw,
-                    vh,
-                    320.0,
-                    &format!("composer below {mode} ({vw}x{vh})"),
-                );
+                if vw < 640.0 {
+                    assert!(
+                        find_live(&rt, "conv-composer-card").is_none(),
+                        "docked {mode} card replaces composer on phone"
+                    );
+                } else {
+                    let composer = find_live(&rt, "conv-composer-card")
+                        .expect("composer must stay visible below cards");
+                    assert_in_viewport(
+                        &composer,
+                        vw,
+                        vh,
+                        320.0,
+                        &format!("composer below {mode} ({vw}x{vh})"),
+                    );
+                }
             }
         }
     }
