@@ -13,27 +13,31 @@ use super::routines::{DEMO_NOW, format_iso, now_secs, parse_iso};
 use super::{AppState, ConnState};
 use crate::net::NetCommand;
 
+/// The range pills beside "Tokens" (`RANGES` in `UsagePage.vue`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsagePeriod {
+    Today,
     Week,
     Month,
+    /// 90 days, the longest range the server keeps.
     All,
 }
 
 impl UsagePeriod {
-    pub const ALL: [Self; 3] = [Self::Week, Self::Month, Self::All];
+    pub const ALL: [Self; 4] = [Self::Today, Self::Week, Self::Month, Self::All];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Today => "Today",
             Self::Week => "7d",
             Self::Month => "30d",
-            Self::All => "All",
+            Self::All => "90d",
         }
     }
 
-    /// The server keeps up to 90 days of usage, so "All" is its longest range.
     pub fn days(self) -> u32 {
         match self {
+            Self::Today => 1,
             Self::Week => 7,
             Self::Month => 30,
             Self::All => 90,
@@ -47,17 +51,12 @@ pub enum UsageMetric {
     Cost,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UsageBreakdown {
-    Models,
-    Projects,
-}
-
 pub struct UsageUiState {
     pub summary: Option<UsageSummary>,
     pub period: UsagePeriod,
     pub metric: UsageMetric,
-    pub breakdown: UsageBreakdown,
+    /// Every skill rather than the first [`SKILL_LIMIT`].
+    pub all_skills: bool,
     pub loading: bool,
     pub error: Option<String>,
     pub loaded_days: Option<u32>,
@@ -72,7 +71,7 @@ impl UsageUiState {
             summary: None,
             period: UsagePeriod::Month,
             metric: UsageMetric::Tokens,
-            breakdown: UsageBreakdown::Models,
+            all_skills: false,
             loading: false,
             error: None,
             loaded_days: None,
@@ -103,6 +102,72 @@ impl UsageUiState {
 impl Default for UsageUiState {
     fn default() -> Self {
         Self::live()
+    }
+}
+
+/// Skills listed before "Show all" (`SKILL_LIMIT` in `UsagePage.vue`).
+pub const SKILL_LIMIT: usize = 12;
+
+/// Whole percent of a quota window still left (`remaining` in `QuotaCard.vue`).
+pub fn remaining_percent(used_percent: f64) -> i64 {
+    (100.0 - used_percent).round().max(0.0) as i64
+}
+
+/// `"52% left"` for a window that has used 48%.
+pub fn remaining_label(used_percent: f64) -> String {
+    format!("{}% left", remaining_percent(used_percent))
+}
+
+/// How low a window's remaining quota is; calm until it runs low (`toneClass`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuotaTone {
+    Calm,
+    Low,
+    Critical,
+}
+
+pub fn quota_tone(used_percent: f64) -> QuotaTone {
+    match remaining_percent(used_percent) {
+        r if r <= 10 => QuotaTone::Critical,
+        r if r <= 25 => QuotaTone::Low,
+        _ => QuotaTone::Calm,
+    }
+}
+
+/// The line under a quota bar (`pace` in `QuotaCard.vue`), and whether it warns.
+pub fn pace_label(limit: &UsageLimit, now: i64) -> (String, bool) {
+    if let Some(ex) = limit.exhausts_at.as_deref() {
+        if let Some(until) = until_label(ex, now) {
+            return (format!("Runs out in {until} at this pace"), true);
+        }
+    } else if let Some(p) = limit.projected_percent {
+        return (
+            format!("On pace for {}% left at reset", remaining_percent(p)),
+            false,
+        );
+    }
+    (seen_label(&limit.observed_at, now), false)
+}
+
+/// `"Seen 4m ago"` from an observation time.
+pub fn seen_label(iso: &str, now: i64) -> String {
+    format!("Seen {}", ago_label(iso, now))
+}
+
+/// `"just now"`, `"4m ago"`, `"3h ago"`, `"2d ago"` (`relativeTime` in `lib/format.ts`).
+pub fn ago_label(iso: &str, now: i64) -> String {
+    let Some(at) = parse_iso(iso) else {
+        return "recently".into();
+    };
+    let secs = (now - at).max(0);
+    if secs < 60 {
+        "just now".into()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
     }
 }
 
@@ -251,7 +316,9 @@ impl AppState {
             }
             return;
         }
-        if self.conn != ConnState::Live || self.usage.loading || self.usage.loaded_days == Some(days)
+        if self.conn != ConnState::Live
+            || self.usage.loading
+            || self.usage.loaded_days == Some(days)
         {
             return;
         }
@@ -260,7 +327,8 @@ impl AppState {
 
     pub fn refresh_usage(&mut self) {
         let days = self.usage.period.days();
-        if self.conn == ConnState::Live {
+        // A request already in flight answers for the range, or re-requests on reply.
+        if self.conn == ConnState::Live && !self.usage.loading {
             self.request_usage(days);
         } else if self.conn == ConnState::Demo {
             self.usage.loaded_days = None;
@@ -269,6 +337,9 @@ impl AppState {
     }
 
     fn request_usage(&mut self, days: u32) {
+        if self.usage.loading {
+            return;
+        }
         let Some(net) = &self.net else { return };
         self.usage.loading = true;
         net.send(NetCommand::HttpGet {
@@ -285,18 +356,29 @@ impl AppState {
         }
     }
 
-    pub fn on_usage_reply(&mut self, id: &str, ok: bool, result: Option<Value>, error: Option<String>) {
+    pub fn on_usage_reply(
+        &mut self,
+        id: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
         if self.conn != ConnState::Live {
             return;
         }
         self.usage.loading = false;
-        let days = id.strip_prefix("usage:").and_then(|d| d.parse::<u32>().ok());
+        let days = id
+            .strip_prefix("usage:")
+            .and_then(|d| d.parse::<u32>().ok());
         // A reply for a range the user has already left is dropped.
         if days != Some(self.usage.period.days()) {
             self.ensure_usage_loaded();
             return;
         }
-        match result.filter(|_| ok).map(serde_json::from_value::<UsageSummary>) {
+        match result
+            .filter(|_| ok)
+            .map(serde_json::from_value::<UsageSummary>)
+        {
             Some(Ok(summary)) => {
                 self.usage.summary = Some(summary);
                 self.usage.loaded_days = days;
@@ -306,22 +388,6 @@ impl AppState {
             Some(Err(e)) => self.usage.error = Some(format!("Bad usage reply: {e}")),
             None => self.usage.error = Some(error.unwrap_or_else(|| "Usage unavailable".into())),
         }
-    }
-
-    /// Running agent sessions and routine runs, for the summary strip.
-    pub fn active_work_counts(&self) -> (usize, usize) {
-        let sessions = self.sessions.iter().filter(|s| s.status == "running").count();
-        let runs = self
-            .routines
-            .routines
-            .iter()
-            .filter(|r| {
-                r.last_run
-                    .as_ref()
-                    .is_some_and(|run| run.status == patterm_protocol::routines::RoutineRunStatus::Running)
-            })
-            .count();
-        (sessions, runs)
     }
 }
 
@@ -432,17 +498,18 @@ pub fn demo_summary(days: u32) -> UsageSummary {
     .collect();
 
     let at = |offset: i64| format_iso(DEMO_NOW + offset);
-    let limit = |harness: &str, label: &str, used: f64, resets: i64, exhausts: Option<i64>| UsageLimit {
-        harness: harness.into(),
-        label: label.into(),
-        used_percent: used,
-        resets_at: Some(at(resets)),
-        observed_at: at(-4 * 60),
-        expired: false,
-        projected_percent: Some((used * 1.3).min(100.0)),
-        exhausts_at: exhausts.map(at),
-        history: None,
-    };
+    let limit =
+        |harness: &str, label: &str, used: f64, resets: i64, exhausts: Option<i64>| UsageLimit {
+            harness: harness.into(),
+            label: label.into(),
+            used_percent: used,
+            resets_at: Some(at(resets)),
+            observed_at: at(-4 * 60),
+            expired: false,
+            projected_percent: Some((used * 1.3).min(100.0)),
+            exhausts_at: exhausts.map(at),
+            history: None,
+        };
     let limits = vec![
         limit("claude", "5-hour", 42.0, 2 * 3600 + 14 * 60, None),
         limit("claude", "Weekly", 78.0, 3 * 86_400 + 5 * 3600, None),
@@ -467,7 +534,13 @@ pub fn demo_summary(days: u32) -> UsageSummary {
         day_keys,
         history_available: true,
         totals,
-        auto_summaries: UsageTokens::default(),
+        auto_summaries: tokens(
+            i64::from(days) * 1_400,
+            i64::from(days) * 280,
+            i64::from(days) * 3_000,
+            0,
+            f64::from(days) * 0.014,
+        ),
         daily,
         models,
         projects,
@@ -493,12 +566,65 @@ mod tests {
     }
 
     #[test]
+    fn quota_reads_as_remaining() {
+        assert_eq!(remaining_label(48.0), "52% left");
+        assert_eq!(remaining_label(112.0), "0% left");
+        let mut limit = demo_summary(30).limits.remove(0);
+        limit.used_percent = 48.0;
+        limit.projected_percent = Some(72.0);
+        limit.exhausts_at = None;
+        assert_eq!(
+            pace_label(&limit, DEMO_NOW),
+            ("On pace for 28% left at reset".to_owned(), false)
+        );
+        limit.exhausts_at = Some(format_iso(DEMO_NOW + 3 * 3600));
+        assert_eq!(
+            pace_label(&limit, DEMO_NOW),
+            ("Runs out in 3h at this pace".to_owned(), true)
+        );
+        // A run-out time already passed falls back to when the window was seen.
+        limit.exhausts_at = Some(format_iso(DEMO_NOW - 60));
+        assert_eq!(pace_label(&limit, DEMO_NOW).0, "Seen 4m ago");
+        assert_eq!(quota_tone(48.0), QuotaTone::Calm);
+        assert_eq!(quota_tone(78.0), QuotaTone::Low);
+        assert_eq!(quota_tone(93.0), QuotaTone::Critical);
+    }
+
+    #[test]
+    fn ranges_match_vue_pills() {
+        let pills: Vec<(&str, u32)> = UsagePeriod::ALL
+            .iter()
+            .map(|p| (p.label(), p.days()))
+            .collect();
+        assert_eq!(pills, [("Today", 1), ("7d", 7), ("30d", 30), ("90d", 90)]);
+        let mut s = AppState::demo();
+        for period in UsagePeriod::ALL {
+            s.set_usage_period(period);
+            let summary = s.usage.summary.as_ref().unwrap();
+            assert_eq!(summary.days, period.days());
+            assert_eq!(s.usage.loaded_days, Some(period.days()));
+        }
+    }
+
+    #[test]
+    fn live_state_starts_without_demo_usage() {
+        let s = AppState::live();
+        assert!(s.usage.summary.is_none());
+        assert!(s.usage.clock.is_none());
+        assert_eq!(s.usage.period, UsagePeriod::Month);
+    }
+
+    #[test]
     fn demo_summary_covers_every_day_key() {
-        for days in [7, 30, 90] {
+        for days in [1, 7, 30, 90] {
             let s = demo_summary(days);
             assert_eq!(s.day_keys.len(), days as usize);
             assert_eq!(s.day_keys.last().map(String::as_str), Some("2026-12-10"));
-            assert!(daily_totals(&s, UsageMetric::Tokens).iter().all(|(_, v)| *v > 0.0));
+            assert!(
+                daily_totals(&s, UsageMetric::Tokens)
+                    .iter()
+                    .all(|(_, v)| *v > 0.0)
+            );
         }
     }
 }
