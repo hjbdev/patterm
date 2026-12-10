@@ -8,6 +8,7 @@
 
 use std::collections::BTreeMap;
 
+use patterm_protocol::auto_summaries::{AutoSummarySettings, SummaryProvider};
 use patterm_protocol::bots::{
     ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotPurview, BotSettings,
     default_assistant_look,
@@ -25,8 +26,12 @@ use patterm_protocol::mcp_servers::{
     SaveMcpTransport,
 };
 use patterm_protocol::notifications::{DeliveryLevel, NotificationSettings, NotificationUrgency};
+use patterm_protocol::remote::{
+    RemoteAccess, RemoteAccessMode, RemoteAccessView, RunningAccess, TailscaleView,
+};
 use patterm_protocol::settings::{
-    AppearanceSettings, DiffViewer, FontFamily, TerminalFontPreset, UiFontPreset,
+    AppearanceSettings, ConversationBreakout, ConversationWidth, DiffViewer, FontFamily,
+    IdleCompactionSettings, TerminalFontPreset, UiFontPreset,
 };
 use patterm_protocol::status_labels::{
     StatusLabel, StatusLabelColor, StatusLabelCreator, StatusLabelSettings,
@@ -58,40 +63,55 @@ pub fn patterm_version() -> &'static str {
         .unwrap_or("dev")
 }
 
-/// The settings pages, in rail order.
+/// The settings pages, in rail order (`SettingsPage.vue` `GROUPS`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
     LookAndFeel,
-    StatusLabels,
-    Bots,
+    Conversations,
+    Terminal,
     Harnesses,
-    McpServers,
-    HostsAndAccess,
+    Bots,
+    AutoSummaries,
+    IdleCompaction,
+    StatusLabels,
     Notifications,
+    McpServers,
+    Hosts,
+    RemoteAccess,
     About,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 13] = [
         Self::LookAndFeel,
+        Self::Conversations,
+        Self::Terminal,
         Self::Harnesses,
         Self::Bots,
+        Self::AutoSummaries,
+        Self::IdleCompaction,
         Self::StatusLabels,
         Self::Notifications,
         Self::McpServers,
-        Self::HostsAndAccess,
+        Self::Hosts,
+        Self::RemoteAccess,
         Self::About,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::LookAndFeel => "Look & feel",
-            Self::StatusLabels => "Status labels",
-            Self::Bots => "Bots",
+            Self::Conversations => "Conversations",
+            Self::Terminal => "Terminal",
             Self::Harnesses => "Harnesses",
-            Self::McpServers => "MCP servers",
-            Self::HostsAndAccess => "Hosts & access",
+            Self::Bots => "Bots",
+            Self::AutoSummaries => "Auto-summaries",
+            Self::IdleCompaction => "Idle compaction",
+            Self::StatusLabels => "Status labels",
             Self::Notifications => "Notifications",
+            Self::McpServers => "MCP servers",
+            Self::Hosts => "Hosts",
+            Self::RemoteAccess => "Remote access",
             Self::About => "About",
         }
     }
@@ -99,10 +119,14 @@ impl SettingsSection {
     /// The rail group heading the page sits under (`SettingsPage.vue` `GROUPS`).
     pub fn group(self) -> &'static str {
         match self {
-            Self::LookAndFeel => "Workspace",
-            Self::Harnesses | Self::Bots | Self::StatusLabels => "Agents",
+            Self::LookAndFeel | Self::Conversations | Self::Terminal => "Workspace",
+            Self::Harnesses
+            | Self::Bots
+            | Self::AutoSummaries
+            | Self::IdleCompaction
+            | Self::StatusLabels => "Agents",
             Self::Notifications => "Activity",
-            Self::McpServers | Self::HostsAndAccess => "Connections",
+            Self::McpServers | Self::Hosts | Self::RemoteAccess => "Connections",
             Self::About => "System",
         }
     }
@@ -110,15 +134,79 @@ impl SettingsSection {
     pub fn slug(self) -> &'static str {
         match self {
             Self::LookAndFeel => "look",
-            Self::StatusLabels => "status-labels",
-            Self::Bots => "bots",
+            Self::Conversations => "conversations",
+            Self::Terminal => "terminal",
             Self::Harnesses => "harnesses",
-            Self::McpServers => "mcp",
-            Self::HostsAndAccess => "hosts",
+            Self::Bots => "bots",
+            Self::AutoSummaries => "summaries",
+            Self::IdleCompaction => "compaction",
+            Self::StatusLabels => "status-labels",
             Self::Notifications => "notifications",
+            Self::McpServers => "mcp",
+            Self::Hosts => "hosts",
+            Self::RemoteAccess => "access",
             Self::About => "about",
         }
     }
+
+    /// Words that find the page: Vue's `keywords` plus the labels of the settings on it,
+    /// since Rune searches the rail rather than the rendered panels.
+    pub fn keywords(self) -> &'static str {
+        match self {
+            Self::LookAndFeel => {
+                "appearance sidebar personal projects interface font typeface preview diff review layout file tree review deck changes"
+            }
+            Self::Conversations => {
+                "appearance conversation transcript font size text zoom width column narrow default wide full breakout wide tables media figures images tool names groups mcp skills history import notices"
+            }
+            Self::Terminal => {
+                "appearance shell terminal font typeface monospace nerd size zoom frame centre center container"
+            }
+            Self::Harnesses => {
+                "profiles presets models reasoning add profile installed path cli claude codex opencode antigravity default"
+            }
+            Self::Bots => {
+                "assistant voice add bot avatar model memory digests focus requests discord"
+            }
+            Self::AutoSummaries => {
+                "titles summaries summary recap enable provider model reasoning interval summariser"
+            }
+            Self::IdleCompaction => {
+                "cache context compact compaction idle minutes claude codex opencode"
+            }
+            Self::StatusLabels => "add label status colour color waiting",
+            Self::Notifications => {
+                "alerts push toasts urgency subagent quiet routine turns sources permission bells"
+            }
+            Self::McpServers => "tools integrations add server import stdio http code mode",
+            Self::Hosts => "pair pairing machines peers unpair host name",
+            Self::RemoteAccess => {
+                "remote access tailscale password browser phone network address url origin"
+            }
+            Self::About => "updates version licence license notices mit",
+        }
+    }
+
+    /// Whether every search term appears in the page's title, group or keywords.
+    pub fn matches(self, query: &str) -> bool {
+        let hay = format!("{} {} {}", self.label(), self.group(), self.keywords()).to_lowercase();
+        search_terms(query)
+            .iter()
+            .all(|term| hay.contains(term.as_str()))
+    }
+}
+
+/// The lowercase words of a settings search; empty when nothing is typed.
+pub fn search_terms(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
+/// The rail sections a search leaves showing, in rail order; all of them when it is empty.
+pub fn visible_sections(query: &str) -> Vec<SettingsSection> {
+    SettingsSection::ALL
+        .into_iter()
+        .filter(|s| s.matches(query))
+        .collect()
 }
 
 /// The Add/Edit status label dialog.
@@ -200,6 +288,144 @@ struct BotsRead {
     remote: Vec<Bot>,
 }
 
+/// One summary provider's availability (`GET /api/settings/auto-summaries` `providers`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct SummaryProviderState {
+    pub provider: SummaryProvider,
+    pub available: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `GET /api/settings/auto-summaries`: the setting with each provider's availability.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoSummariesRead {
+    settings: AutoSummarySettings,
+    #[serde(default)]
+    providers: Vec<SummaryProviderState>,
+    #[serde(default)]
+    last_error: Option<String>,
+}
+
+/// How many minutes each harness's agents idle before they compact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+pub struct IdleMinutes {
+    #[serde(default)]
+    pub claude: u32,
+    #[serde(default)]
+    pub codex: u32,
+    #[serde(default)]
+    pub opencode: u32,
+}
+
+/// `GET /api/settings/idle-compaction`: the settings and each harness's idle time.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IdleCompactionRead {
+    settings: IdleCompactionSettings,
+    #[serde(default)]
+    after_minutes: Option<IdleMinutes>,
+}
+
+/// The harnesses idle compaction covers, with their labels.
+pub const IDLE_COMPACTION_HARNESSES: [(&str, &str); 3] = [
+    ("claude", "Claude"),
+    ("codex", "Codex"),
+    ("opencode", "OpenCode"),
+];
+
+pub fn idle_compaction_on(settings: &IdleCompactionSettings, harness: &str) -> bool {
+    match harness {
+        "claude" => settings.claude,
+        "codex" => settings.codex,
+        _ => settings.opencode,
+    }
+}
+
+pub fn idle_minutes_for(minutes: &IdleMinutes, harness: &str) -> u32 {
+    match harness {
+        "claude" => minutes.claude,
+        "codex" => minutes.codex,
+        _ => minutes.opencode,
+    }
+}
+
+/// Conversation reading widths, with `CONVERSATION_WIDTH_OPTIONS` labels and descriptions.
+pub const CONVERSATION_WIDTHS: [(ConversationWidth, &str, &str); 4] = [
+    (
+        ConversationWidth::Narrow,
+        "Narrow",
+        "680 px — focused reading column.",
+    ),
+    (
+        ConversationWidth::Default,
+        "Default",
+        "800 px — balanced conversation column.",
+    ),
+    (
+        ConversationWidth::Wide,
+        "Wide",
+        "1040 px — spacious column for dense output.",
+    ),
+    (
+        ConversationWidth::Full,
+        "Full",
+        "Full width — uses the whole conversation pane.",
+    ),
+];
+
+/// Wide tables and media, with `CONVERSATION_BREAKOUT_OPTIONS` labels and descriptions.
+pub const CONVERSATION_BREAKOUTS: [(ConversationBreakout, &str, &str); 3] = [
+    (
+        ConversationBreakout::Off,
+        "Off",
+        "HTML figures, tables, and images stay inside the prose column.",
+    ),
+    (
+        ConversationBreakout::Wider,
+        "Wider",
+        "HTML figures, tables, and images extend past both sides of the prose column.",
+    ),
+    (
+        ConversationBreakout::Full,
+        "Full",
+        "HTML figures, tables, and images span the full conversation pane.",
+    ),
+];
+
+/// The value inside a protocol `Bounded` number, read through its serde form.
+pub fn bounded_value<T: serde::Serialize>(value: &T) -> u8 {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u8::try_from(v).ok())
+        .unwrap_or(0)
+}
+
+/// A protocol `Bounded` number from `value`, or `None` outside its range.
+fn bounded_from<T: serde::de::DeserializeOwned>(value: u8) -> Option<T> {
+    serde_json::from_value(json!(value)).ok()
+}
+
+/// The browser address remote access gives, when Tailscale serves it.
+pub fn tailscale_url(view: &RemoteAccessView) -> Option<String> {
+    match (&view.running.mode, &view.tailscale) {
+        (RemoteAccessMode::Tailscale, TailscaleView::Connected { hostname, .. }) => {
+            Some(format!("https://{hostname}"))
+        }
+        _ => None,
+    }
+}
+
+pub fn remote_mode_label(mode: RemoteAccessMode) -> &'static str {
+    match mode {
+        RemoteAccessMode::Local => "This machine",
+        RemoteAccessMode::Tailscale => "Tailscale",
+        RemoteAccessMode::Network => "Network",
+    }
+}
+
 /// Settings state held on `AppState`.
 pub struct SettingsUiState {
     pub section: SettingsSection,
@@ -211,8 +437,13 @@ pub struct SettingsUiState {
     bots_loaded: bool,
     presets_loaded: bool,
     notifications_loaded: bool,
+    auto_summaries_loaded: bool,
+    idle_compaction_loaded: bool,
 
-    // Look & feel
+    /// The rail's "Search settings" field.
+    pub search: TextEdit,
+
+    // Look & feel, Conversations and Terminal
     pub appearance: AppearanceSettings,
     pub ui_font_combo: ComboboxState,
     pub terminal_font_combo: ComboboxState,
@@ -245,6 +476,19 @@ pub struct SettingsUiState {
     // Notifications
     pub notifications: NotificationSettings,
 
+    // Auto-summaries
+    pub auto_summaries: AutoSummarySettings,
+    pub summary_providers: Vec<SummaryProviderState>,
+    pub summary_last_error: Option<String>,
+    pub summary_model: TextEdit,
+
+    // Idle compaction
+    pub idle_compaction: IdleCompactionSettings,
+    pub idle_minutes: Option<IdleMinutes>,
+
+    // Remote access (read only here)
+    pub remote: Option<RemoteAccessView>,
+
     // About
     pub licence_open: bool,
 
@@ -263,6 +507,9 @@ impl SettingsUiState {
             bots_loaded: false,
             presets_loaded: false,
             notifications_loaded: false,
+            auto_summaries_loaded: false,
+            idle_compaction_loaded: false,
+            search: TextEdit::new(""),
             appearance: AppearanceSettings::default(),
             ui_font_combo: ComboboxState::default(),
             terminal_font_combo: ComboboxState::default(),
@@ -285,6 +532,13 @@ impl SettingsUiState {
             mcp_editor: None,
             hosts: None,
             notifications: NotificationSettings::default(),
+            auto_summaries: AutoSummarySettings::default(),
+            summary_providers: Vec::new(),
+            summary_last_error: None,
+            summary_model: TextEdit::new(""),
+            idle_compaction: IdleCompactionSettings::default(),
+            idle_minutes: None,
+            remote: None,
             licence_open: false,
             confirm: None,
         }
@@ -316,6 +570,8 @@ impl SettingsUiState {
         st.bots_loaded = true;
         st.presets_loaded = true;
         st.notifications_loaded = true;
+        st.auto_summaries_loaded = true;
+        st.idle_compaction_loaded = true;
         st.mobile_list_open = false;
         st.appearance.ui_font.preset = UiFontPreset::Custom;
         st.appearance.ui_font.custom_family = font_family("Aptos, ui-sans-serif, system-ui");
@@ -465,7 +721,49 @@ impl SettingsUiState {
         });
 
         st.notifications.quiet_routine_turns = true;
+
+        st.auto_summaries.enabled = true;
+        st.summary_model = TextEdit::new(st.auto_summaries.models.of(st.auto_summaries.provider));
+        st.summary_providers = SummaryProvider::ALL
+            .into_iter()
+            .map(|provider| SummaryProviderState {
+                provider,
+                available: provider != SummaryProvider::Opencode,
+                reason: (provider == SummaryProvider::Opencode)
+                    .then(|| "OpenCode isn't signed in to a provider.".into()),
+            })
+            .collect();
+        st.idle_compaction.codex = false;
+        st.idle_minutes = Some(IdleMinutes {
+            claude: 55,
+            codex: 25,
+            opencode: 25,
+        });
+        st.remote = Some(RemoteAccessView {
+            saved: Some(RemoteAccess {
+                mode: RemoteAccessMode::Tailscale,
+                bind: None,
+                owner_login: Some("me@example.com".into()),
+            }),
+            running: RunningAccess {
+                mode: RemoteAccessMode::Tailscale,
+                origin: "https://workstation.tailnet.example".into(),
+                warnings: Vec::new(),
+            },
+            password_set: true,
+            addresses: vec!["100.64.0.7".into()],
+            tailscale: TailscaleView::Connected {
+                hostname: "workstation.tailnet.example".into(),
+                owner_login: Some("me@example.com".into()),
+            },
+            can_restart: true,
+        });
         st
+    }
+
+    /// True while the rail's search has words in it.
+    pub fn searching(&self) -> bool {
+        !search_terms(&self.search.text).is_empty()
     }
 }
 
@@ -738,6 +1036,29 @@ impl AppState {
         self.settings.section = section;
         self.settings.mobile_list_open = false;
         self.settings.confirm = None;
+        // As in Vue, opening a page from the results closes the search.
+        self.settings.search = TextEdit::new("");
+    }
+
+    /// Clear the rail's search, keeping focus in the field.
+    pub fn settings_clear_search(&mut self) {
+        let focused = self.settings.search.focused;
+        self.settings.search = TextEdit::new("");
+        self.settings.search.focused = focused;
+    }
+
+    /// `/` focuses the rail's search, as in `SettingsPage.vue`.
+    pub fn settings_focus_search(&mut self) {
+        self.settings.search.focused = true;
+    }
+
+    /// True when a settings text field has the keyboard.
+    pub fn settings_text_focused(&self) -> bool {
+        let st = &self.settings;
+        st.search.focused
+            || st.ui_font_custom.focused
+            || st.terminal_font_custom.focused
+            || st.summary_model.focused
     }
 
     /// Load every page's records once per connection.
@@ -755,6 +1076,9 @@ impl AppState {
         self.settings_get("mcp", "/api/mcp-servers");
         self.settings_get("hosts", "/api/hosts");
         self.settings_get("notifications", "/api/settings/notifications");
+        self.settings_get("auto_summaries", "/api/settings/auto-summaries");
+        self.settings_get("idle_compaction", "/api/settings/idle-compaction");
+        self.settings_get("remote", "/api/access/remote");
     }
 
     /// A new connection reads settings again.
@@ -764,6 +1088,8 @@ impl AppState {
         self.settings.bots_loaded = false;
         self.settings.presets_loaded = false;
         self.settings.notifications_loaded = false;
+        self.settings.auto_summaries_loaded = false;
+        self.settings.idle_compaction_loaded = false;
         if self.tab == Tab::Settings {
             self.ensure_settings_loaded();
         }
@@ -795,6 +1121,9 @@ impl AppState {
             self.settings_get("presets", "/api/settings/harness-presets");
             self.settings_get("hosts", "/api/hosts");
             self.settings_get("notifications", "/api/settings/notifications");
+            self.settings_get("auto_summaries", "/api/settings/auto-summaries");
+            self.settings_get("idle_compaction", "/api/settings/idle-compaction");
+            self.settings_get("remote", "/api/access/remote");
         }
         if mcp_changed {
             self.settings_get("mcp", "/api/mcp-servers");
@@ -810,12 +1139,16 @@ impl AppState {
     ) {
         let kind = id.strip_prefix("settings:").unwrap_or(id);
         if !ok {
-            self.settings.error = Some(error.unwrap_or_else(|| "Settings request failed".into()));
+            // Remote access shows its own empty state; its failure needn't mark every page.
+            if kind != "remote" {
+                self.settings.error =
+                    Some(error.unwrap_or_else(|| "Settings request failed".into()));
+            }
             // A failed write reloads the page's records so local state matches the server.
             // A failed initial GET clears `loaded` so revisiting Settings retries it.
             match kind {
                 "appearance" | "labels" | "bots" | "harnesses" | "presets" | "mcp" | "hosts"
-                | "notifications" => {
+                | "notifications" | "auto_summaries" | "idle_compaction" | "remote" => {
                     self.settings.loaded = false;
                 }
                 "label_save" | "label_delete" => {
@@ -828,6 +1161,12 @@ impl AppState {
                 "appearance_save" => self.settings_get("appearance", "/api/settings/appearance"),
                 "notifications_save" => {
                     self.settings_get("notifications", "/api/settings/notifications")
+                }
+                "auto_summaries_save" => {
+                    self.settings_get("auto_summaries", "/api/settings/auto-summaries")
+                }
+                "idle_compaction_save" => {
+                    self.settings_get("idle_compaction", "/api/settings/idle-compaction")
                 }
                 _ => {}
             }
@@ -901,6 +1240,43 @@ impl AppState {
                     st.notifications_loaded = true;
                 }
             }
+            "auto_summaries" => {
+                if let Ok(read) = serde_json::from_value::<AutoSummariesRead>(val) {
+                    st.summary_model =
+                        TextEdit::new(read.settings.models.of(read.settings.provider));
+                    st.auto_summaries = read.settings;
+                    st.summary_providers = read.providers;
+                    st.summary_last_error = read.last_error;
+                    st.auto_summaries_loaded = true;
+                }
+            }
+            "auto_summaries_save" => {
+                if let Ok(a) = serde_json::from_value::<AutoSummarySettings>(val) {
+                    if !st.summary_model.focused {
+                        st.summary_model = TextEdit::new(a.models.of(a.provider));
+                    }
+                    st.auto_summaries = a;
+                    st.auto_summaries_loaded = true;
+                }
+            }
+            "idle_compaction" => {
+                if let Ok(read) = serde_json::from_value::<IdleCompactionRead>(val) {
+                    st.idle_compaction = read.settings;
+                    st.idle_minutes = read.after_minutes;
+                    st.idle_compaction_loaded = true;
+                }
+            }
+            "idle_compaction_save" => {
+                if let Ok(i) = serde_json::from_value::<IdleCompactionSettings>(val) {
+                    st.idle_compaction = i;
+                    st.idle_compaction_loaded = true;
+                }
+            }
+            "remote" => {
+                if let Ok(r) = serde_json::from_value::<RemoteAccessView>(val) {
+                    st.remote = Some(r);
+                }
+            }
             _ => {}
         }
     }
@@ -970,6 +1346,125 @@ impl AppState {
     pub fn settings_set_diff_viewer(&mut self, viewer: DiffViewer) {
         self.settings.appearance.diff_viewer = viewer;
         self.settings_save_appearance();
+    }
+
+    /// Conversation text size in px (12 to 22), for phones when `mobile`.
+    pub fn settings_set_conversation_font_size(&mut self, mobile: bool, px: u8) {
+        let Some(size) = bounded_from(px) else {
+            return;
+        };
+        let a = &mut self.settings.appearance;
+        if mobile {
+            a.mobile_conversation_font_size_px = size;
+        } else {
+            a.conversation_font_size_px = size;
+        }
+        self.settings_save_appearance();
+    }
+
+    /// Terminal text size in px (10 to 24), for phones when `mobile`.
+    pub fn settings_set_terminal_font_size(&mut self, mobile: bool, px: u8) {
+        let Some(size) = bounded_from(px) else {
+            return;
+        };
+        let a = &mut self.settings.appearance;
+        if mobile {
+            a.mobile_terminal_font_size_px = size;
+        } else {
+            a.terminal_font_size_px = size;
+        }
+        self.settings_save_appearance();
+    }
+
+    pub fn settings_set_conversation_width(&mut self, width: ConversationWidth) {
+        self.settings.appearance.conversation_width = width;
+        self.settings_save_appearance();
+    }
+
+    pub fn settings_set_conversation_breakout(&mut self, breakout: ConversationBreakout) {
+        self.settings.appearance.conversation_breakout = breakout;
+        self.settings_save_appearance();
+    }
+
+    // ── Auto-summaries ─────────────────────────────────────────────────────
+
+    fn settings_save_auto_summaries(&mut self) {
+        if self.settings_live() && !self.settings.auto_summaries_loaded {
+            self.settings.error =
+                Some("Still loading auto-summary settings — retrying from server".into());
+            self.settings_get("auto_summaries", "/api/settings/auto-summaries");
+            return;
+        }
+        // The whole setting reads as a patch.
+        let body = serde_json::to_value(&self.settings.auto_summaries).ok();
+        self.settings_send(NetCommand::HttpPut {
+            id: "settings:auto_summaries_save".into(),
+            path: "/api/settings/auto-summaries".into(),
+            body,
+        });
+    }
+
+    pub fn settings_toggle_auto_summaries(&mut self) {
+        let a = &mut self.settings.auto_summaries;
+        a.enabled = !a.enabled;
+        self.settings_save_auto_summaries();
+    }
+
+    pub fn settings_toggle_summary_titles(&mut self) {
+        let a = &mut self.settings.auto_summaries;
+        a.titles = !a.titles;
+        self.settings_save_auto_summaries();
+    }
+
+    pub fn settings_set_summary_provider(&mut self, provider: SummaryProvider) {
+        let a = &mut self.settings.auto_summaries;
+        a.provider = provider;
+        self.settings.summary_model = TextEdit::new(a.models.of(provider));
+        self.settings_save_auto_summaries();
+    }
+
+    pub fn settings_set_summary_interval(&mut self, seconds: u16) {
+        self.settings.auto_summaries.interval_seconds = seconds;
+        self.settings_save_auto_summaries();
+    }
+
+    /// Saves the typed model for the selected provider; an empty field keeps the old one.
+    pub fn settings_apply_summary_model(&mut self) {
+        let model = self.settings.summary_model.text.trim().to_owned();
+        let a = &mut self.settings.auto_summaries;
+        if model.is_empty() || model == a.models.of(a.provider) {
+            return;
+        }
+        match a.provider {
+            SummaryProvider::Claude => a.models.claude = model,
+            SummaryProvider::Codex => a.models.codex = model,
+            SummaryProvider::Opencode => a.models.opencode = model,
+        }
+        self.settings_save_auto_summaries();
+    }
+
+    // ── Idle compaction ────────────────────────────────────────────────────
+
+    pub fn settings_toggle_idle_compaction(&mut self, harness: &str) {
+        if self.settings_live() && !self.settings.idle_compaction_loaded {
+            self.settings.error =
+                Some("Still loading idle compaction settings — retrying from server".into());
+            self.settings_get("idle_compaction", "/api/settings/idle-compaction");
+            return;
+        }
+        let i = &mut self.settings.idle_compaction;
+        match harness {
+            "claude" => i.claude = !i.claude,
+            "codex" => i.codex = !i.codex,
+            "opencode" => i.opencode = !i.opencode,
+            _ => return,
+        }
+        let body = serde_json::to_value(self.settings.idle_compaction).ok();
+        self.settings_send(NetCommand::HttpPut {
+            id: "settings:idle_compaction_save".into(),
+            path: "/api/settings/idle-compaction".into(),
+            body,
+        });
     }
 
     // ── Status labels ──────────────────────────────────────────────────────
@@ -1583,6 +2078,8 @@ mod tests {
         assert!(live.hosts.is_none());
         assert!(live.label_editor.is_none());
         assert!(live.ui_font_custom.text.is_empty());
+        assert!(live.remote.is_none() && live.idle_minutes.is_none());
+        assert!(live.summary_providers.is_empty() && live.search.text.is_empty());
 
         let demo = SettingsUiState::demo();
         assert_eq!(demo.labels.len(), 3);
@@ -1598,6 +2095,7 @@ mod tests {
         reset.section = SettingsSection::Bots;
         reset.reset_for_live();
         assert!(reset.labels.is_empty() && reset.bots.is_empty() && reset.hosts.is_none());
+        assert!(reset.remote.is_none() && reset.summary_providers.is_empty());
         assert_eq!(reset.section, SettingsSection::Bots);
     }
 
@@ -1665,6 +2163,185 @@ mod tests {
             Some("Revision conflict".into()),
         );
         assert_eq!(s.settings.error.as_deref(), Some("Revision conflict"));
+    }
+
+    #[test]
+    fn search_filters_sections_by_title_group_and_keyword() {
+        let shown = |q: &str| visible_sections(q);
+        assert_eq!(
+            shown(""),
+            SettingsSection::ALL.to_vec(),
+            "empty search shows all"
+        );
+        assert_eq!(shown("   "), SettingsSection::ALL.to_vec());
+
+        let font = shown("font");
+        assert!(font.contains(&SettingsSection::LookAndFeel));
+        assert!(font.contains(&SettingsSection::Terminal));
+        assert!(!font.contains(&SettingsSection::IdleCompaction));
+        assert!(!font.contains(&SettingsSection::Hosts));
+
+        assert_eq!(shown("compaction"), vec![SettingsSection::IdleCompaction]);
+        assert_eq!(shown("Remote"), vec![SettingsSection::RemoteAccess]);
+        // Group names match, and every word must.
+        assert!(shown("connections").contains(&SettingsSection::McpServers));
+        assert_eq!(shown("terminal frame"), vec![SettingsSection::Terminal]);
+        assert!(shown("zzz-nothing").is_empty());
+    }
+
+    #[test]
+    fn selecting_a_page_clears_the_search() {
+        let mut s = AppState::demo();
+        s.settings.search = TextEdit::new("font");
+        assert!(s.settings.searching());
+        s.settings_select(SettingsSection::Terminal);
+        assert!(!s.settings.searching());
+        assert_eq!(s.settings.section, SettingsSection::Terminal);
+    }
+
+    #[test]
+    fn sections_sit_in_vue_groups() {
+        use SettingsSection as S;
+        let group = |g: &str| -> Vec<S> { S::ALL.into_iter().filter(|s| s.group() == g).collect() };
+        assert_eq!(
+            group("Workspace"),
+            vec![S::LookAndFeel, S::Conversations, S::Terminal]
+        );
+        assert_eq!(
+            group("Agents"),
+            vec![
+                S::Harnesses,
+                S::Bots,
+                S::AutoSummaries,
+                S::IdleCompaction,
+                S::StatusLabels
+            ]
+        );
+        assert_eq!(group("Activity"), vec![S::Notifications]);
+        assert_eq!(
+            group("Connections"),
+            vec![S::McpServers, S::Hosts, S::RemoteAccess]
+        );
+        assert_eq!(group("System"), vec![S::About]);
+        assert_eq!(S::Hosts.label(), "Hosts");
+    }
+
+    /// A live, connected state whose client points at a closed loopback port, so writes
+    /// take their live path without reaching a server.
+    fn live_connected() -> AppState {
+        let mut s = AppState::live();
+        s.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        s.conn = ConnState::Live;
+        s
+    }
+
+    #[test]
+    fn live_writes_wait_for_their_reads() {
+        let mut s = live_connected();
+        s.settings_toggle_idle_compaction("claude");
+        assert!(
+            s.settings.idle_compaction.claude,
+            "idle compaction unchanged before its GET"
+        );
+        assert!(
+            s.settings
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("idle compaction")
+        );
+        s.settings.error = None;
+        s.settings_toggle_auto_summaries();
+        assert!(
+            s.settings
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("auto-summary")
+        );
+        s.settings.error = None;
+        s.settings_set_conversation_width(ConversationWidth::Wide);
+        assert!(s.settings.error.as_deref().unwrap().contains("appearance"));
+
+        s.settings.error = None;
+        s.settings_on_net_reply(
+            "settings:idle_compaction",
+            true,
+            Some(json!({
+                "settings": { "claude": true, "codex": false, "opencode": true },
+                "afterMinutes": { "claude": 55, "codex": 25, "opencode": 25 }
+            })),
+            None,
+        );
+        assert_eq!(s.settings.idle_minutes.unwrap().claude, 55);
+        s.settings_toggle_idle_compaction("codex");
+        assert!(s.settings.idle_compaction.codex && s.settings.error.is_none());
+
+        s.settings_on_net_reply(
+            "settings:auto_summaries",
+            true,
+            Some(json!({
+                "settings": { "enabled": false, "provider": "codex" },
+                "providers": [{ "provider": "codex", "available": true, "reason": null }],
+                "inFlight": 0,
+                "lastError": null,
+                "lastErrorAt": null
+            })),
+            None,
+        );
+        assert_eq!(s.settings.auto_summaries.provider, SummaryProvider::Codex);
+        assert_eq!(s.settings.summary_model.text, "gpt-5.6-luna");
+        s.settings_toggle_auto_summaries();
+        assert!(s.settings.auto_summaries.enabled && s.settings.error.is_none());
+
+        s.settings_on_net_reply(
+            "settings:remote",
+            true,
+            Some(json!({
+                "saved": null,
+                "running": { "mode": "tailscale", "origin": "https://box.ts.net", "warnings": [] },
+                "password_set": false,
+                "addresses": [],
+                "tailscale": { "hostname": "box.ts.net", "owner_login": null },
+                "can_restart": false
+            })),
+            None,
+        );
+        let remote = s.settings.remote.as_ref().unwrap();
+        assert_eq!(tailscale_url(remote).as_deref(), Some("https://box.ts.net"));
+        assert!(!remote.password_set);
+
+        // A failed save re-reads; a failed first read lets Settings retry.
+        s.settings.loaded = true;
+        s.settings_on_net_reply("settings:remote", false, None, Some("boom".into()));
+        assert!(!s.settings.loaded);
+    }
+
+    #[test]
+    fn conversation_and_terminal_sizes_stay_in_range() {
+        let mut s = AppState::demo();
+        s.settings_set_conversation_font_size(false, 18);
+        assert_eq!(
+            bounded_value(&s.settings.appearance.conversation_font_size_px),
+            18
+        );
+        s.settings_set_conversation_font_size(false, 40);
+        assert_eq!(
+            bounded_value(&s.settings.appearance.conversation_font_size_px),
+            18
+        );
+        s.settings_set_terminal_font_size(true, 11);
+        assert_eq!(
+            bounded_value(&s.settings.appearance.mobile_terminal_font_size_px),
+            11
+        );
+        assert_eq!(
+            bounded_value(&s.settings.appearance.terminal_font_size_px),
+            14
+        );
     }
 
     #[test]

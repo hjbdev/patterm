@@ -3,7 +3,9 @@
 //! - a 208px section rail with group headings (desktop) or a back-nav section list (phone),
 //! - a scrolling `max-w 760` panel: 15/600 title, caption description, `border-b white/6`,
 //! - sections divided by `divide-y white/6`, each with a 168px heading column when wide,
-//! - list sections framed `rounded-lg border white/6` with `divide-y` item rows.
+//! - list sections framed `rounded-lg border white/6` with `divide-y` item rows,
+//! - a "Search settings" field atop the rail that filters its sections by title, group and
+//!   keywords and stacks the matching pages, as `SettingsPage.vue` does.
 
 use patterm_protocol::bots::ASSISTANT_BOT_ID;
 use patterm_protocol::harnesses::{HarnessId, HarnessStatus};
@@ -17,10 +19,15 @@ use rune_kit::{Badge, BadgeVariant, ComboboxOption, Kit, Placement, TextArea, Te
 
 use crate::components::{self, forms};
 use crate::ds::{self, faces, icons, r, status_label_palette, sz, ty};
+use patterm_protocol::auto_summaries::{SUMMARY_INTERVALS, SummaryProvider};
+use rune::{Key, KeyEvent, Tx};
+
 use crate::state::settings::{
-    BotScope, LICENCE_TEXT, McpKind, NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm,
-    SettingsSection, TERMINAL_FONTS, UI_FONTS, harness_label, patterm_version, purview_label,
-    source_level, wire_name,
+    BotScope, CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, IDLE_COMPACTION_HARNESSES, LICENCE_TEXT,
+    McpKind, NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm, SettingsSection,
+    TERMINAL_FONTS, UI_FONTS, bounded_value, harness_label, idle_compaction_on, idle_minutes_for,
+    patterm_version, purview_label, remote_mode_label, source_level, tailscale_url,
+    visible_sections, wire_name,
 };
 use crate::state::{AppState, ConnState, StatusLabelEntry};
 
@@ -60,7 +67,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
 
     let body = if mobile {
         if s.settings.mobile_list_open {
-            mobile_list(s)
+            mobile_list(s, k)
         } else {
             col()
                 .key("settings-scroll")
@@ -68,21 +75,20 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                 .min_h(0.0)
                 .w_full()
                 .scroll(ScrollSpec::default())
-                .child(
-                    col()
-                        .w_full()
-                        .px(16.0)
-                        .pt(4.0)
-                        .pb(40.0)
-                        .child(panel(s, k, fit, layer)),
-                )
+                .child(col().w_full().px(16.0).pt(4.0).pb(40.0).child(panel(
+                    s,
+                    s.settings.section,
+                    k,
+                    fit,
+                    layer,
+                )))
         }
     } else {
         row()
             .grow(1.0)
             .min_h(0.0)
             .w_full()
-            .child(nav_rail(s))
+            .child(nav_rail(s, k))
             .child(
                 col()
                     .key("settings-scroll")
@@ -96,7 +102,11 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                             col()
                                 .w_full()
                                 .max_w(PANEL_MAX_W)
-                                .child(panel(s, k, fit, layer)),
+                                .child(if s.settings.searching() {
+                                    search_results(s, k, fit, layer)
+                                } else {
+                                    panel(s, s.settings.section, k, fit, layer)
+                                }),
                         ),
                     ),
             )
@@ -110,8 +120,108 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
         .w_full()
         .h_full()
         .fill(c.surface)
+        .on_key_preview(slash_focuses_search)
         .children(mobile.then(|| header(s, true)))
         .child(body)
+}
+
+/// `/` jumps to the rail's search unless a settings field is taking text.
+fn slash_focuses_search(st: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
+    let slash = matches!(&ev.key, Key::Text(t) if t == "/");
+    if !slash || ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || st.settings_text_focused() {
+        return false;
+    }
+    if st.settings.has_modal_open() {
+        return false;
+    }
+    st.settings_focus_search();
+    true
+}
+
+/// Every matching page stacked, or a no-results note (`SettingsPage.vue` search mode).
+fn search_results(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
+    let c = ds::c();
+    let hits = visible_sections(&s.settings.search.text);
+    if hits.is_empty() {
+        return col()
+            .key("settings-search-empty")
+            .w_full()
+            .py(64.0)
+            .gap(4.0)
+            .items_center()
+            .child(
+                text(format!(
+                    "No settings match “{}”",
+                    s.settings.search.text.trim()
+                ))
+                .font(ty::body())
+                .color(c.primary)
+                .wrap(),
+            )
+            .child(
+                text("Try another word, such as font, push, password, or model.")
+                    .font(ty::caption())
+                    .color(c.text_muted)
+                    .wrap(),
+            );
+    }
+    col()
+        .key("settings-search-results")
+        .w_full()
+        .gap(48.0)
+        .children(
+            hits.into_iter()
+                .map(|section| panel(s, section, k, fit, layer)),
+        )
+}
+
+/// The rail's "Search settings" field with its `/` keycap (`SettingsPage.vue`).
+fn search_field(s: &AppState, k: &Kit) -> El {
+    let c = ds::c();
+    let mut field = TextInput::new(&s.settings.search)
+        .placeholder("Search settings")
+        .label("Search settings")
+        .leading_icon(&icons::SEARCH)
+        .leading_icon_size(14.0)
+        .width(None)
+        .height(32.0)
+        .on_edit(|st: &mut AppState| &mut st.settings.search)
+        .on_key(|st: &mut AppState, ev: &KeyEvent, _| {
+            if ev.key == Key::Escape && !st.settings.search.text.is_empty() {
+                st.settings_clear_search();
+                return true;
+            }
+            false
+        });
+    if s.settings.search.text.is_empty() {
+        field = field.trailing(
+            text("/")
+                .key("settings-search-keycap")
+                .px(6.0)
+                .radius(r::SM)
+                .border(1.0, c.border)
+                .font(ty::mono_xs())
+                .color(c.text_muted)
+                .single_line(),
+        );
+    } else {
+        field = field.trailing(
+            row()
+                .key("settings-search-clear")
+                .role("button")
+                .label("Clear search")
+                .focusable(true)
+                .w(20.0)
+                .h(20.0)
+                .radius(r::SM)
+                .center()
+                .fill(Color::TRANSPARENT)
+                .hover_fill(c.row_hover)
+                .on_press(|st: &mut AppState| st.settings_clear_search())
+                .child(icon(&icons::CLOSE, 14.0).color(c.text_muted)),
+        );
+    }
+    field.build(k).key("settings-search").w_full()
 }
 
 fn header(s: &AppState, mobile: bool) -> El {
@@ -176,17 +286,18 @@ fn conn_hint(s: &AppState) -> Option<&'static str> {
 
 // ── Navigation ────────────────────────────────────────────────────────────
 
-fn nav_rail(s: &AppState) -> El {
+fn nav_rail(s: &AppState, k: &Kit) -> El {
     let c = ds::c();
     let mut list = col().w_full().gap(2.0);
     let mut last_group = "";
-    for section in SettingsSection::ALL {
+    for section in visible_sections(&s.settings.search.text) {
         if section.group() != last_group {
+            let first = last_group.is_empty();
             last_group = section.group();
             list = list.child(
                 text(last_group)
                     .px(12.0)
-                    .pt(if list_is_first(section) { 0.0 } else { 12.0 })
+                    .pt(if first { 0.0 } else { 12.0 })
                     .pb(4.0)
                     .font(ty::phone_tab(true))
                     .color(c.text_muted_80)
@@ -206,25 +317,28 @@ fn nav_rail(s: &AppState) -> El {
                 .h_full()
                 .px(10.0)
                 .pt(16.0)
+                .gap(12.0)
                 .scroll(ScrollSpec::default())
+                .child(search_field(s, k))
                 .child(list),
         )
         .child(el().w(1.0).h_full().fill(c.border_shell))
 }
 
-fn list_is_first(section: SettingsSection) -> bool {
-    SettingsSection::ALL.first() == Some(&section)
-}
-
 fn section_icon(section: SettingsSection) -> &'static rune::Icon {
     match section {
         SettingsSection::LookAndFeel => &icons::PALETTE,
-        SettingsSection::StatusLabels => &icons::TAG,
-        SettingsSection::Bots => &icons::BOT,
+        SettingsSection::Conversations => &icons::MESSAGES_SQUARE,
+        SettingsSection::Terminal => &icons::SQUARE_TERMINAL,
         SettingsSection::Harnesses => &icons::CPU,
-        SettingsSection::McpServers => &icons::PLUG,
-        SettingsSection::HostsAndAccess => &icons::SERVER,
+        SettingsSection::Bots => &icons::BOT,
+        SettingsSection::AutoSummaries => &icons::SCROLL_TEXT,
+        SettingsSection::IdleCompaction => &icons::MINIMIZE_2,
+        SettingsSection::StatusLabels => &icons::TAG,
         SettingsSection::Notifications => &icons::BELL,
+        SettingsSection::McpServers => &icons::PLUG,
+        SettingsSection::Hosts => &icons::SERVER,
+        SettingsSection::RemoteAccess => &icons::KEY_ROUND,
         SettingsSection::About => &icons::INFO,
     }
 }
@@ -292,7 +406,7 @@ fn nav_hint(s: &AppState, section: SettingsSection) -> Option<String> {
         SettingsSection::McpServers if !st.mcp_servers.is_empty() => {
             Some(st.mcp_servers.len().to_string())
         }
-        SettingsSection::HostsAndAccess => st
+        SettingsSection::Hosts => st
             .hosts
             .as_ref()
             .filter(|h| !h.peers.is_empty())
@@ -301,11 +415,33 @@ fn nav_hint(s: &AppState, section: SettingsSection) -> Option<String> {
     }
 }
 
-fn mobile_list(s: &AppState) -> El {
+fn mobile_list(s: &AppState, k: &Kit) -> El {
     let c = ds::c();
-    let mut list = col().w_full().gap(2.0).px(8.0).pb(32.0);
+    let mut list = col().w_full().gap(2.0).px(8.0).pb(32.0).child(
+        row()
+            .w_full()
+            .px(4.0)
+            .pt(4.0)
+            .pb(4.0)
+            .child(search_field(s, k)),
+    );
+    let sections = visible_sections(&s.settings.search.text);
+    if sections.is_empty() {
+        list = list.child(
+            text(format!(
+                "No settings match “{}”",
+                s.settings.search.text.trim()
+            ))
+            .key("settings-search-empty")
+            .px(12.0)
+            .pt(14.0)
+            .font(ty::caption())
+            .color(c.text_muted)
+            .wrap(),
+        );
+    }
     let mut last_group = "";
-    for section in SettingsSection::ALL {
+    for section in sections {
         if section.group() != last_group {
             last_group = section.group();
             list = list.child(
@@ -331,14 +467,43 @@ fn mobile_list(s: &AppState) -> El {
 
 // ── Panel primitives ──────────────────────────────────────────────────────
 
-fn panel(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
-    let section = s.settings.section;
+fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
     let (title, description, actions, sections): (&str, &str, Option<El>, Vec<El>) = match section {
         SettingsSection::LookAndFeel => (
             "Look & feel",
             "Workspace projects, the interface font and diff review. Changes apply as soon as you make them.",
             None,
             look_sections(s, k, fit, layer),
+        ),
+        SettingsSection::Conversations => (
+            "Conversations",
+            "Text size, reading width, and wide media in agent conversations. Changes apply as soon as you make them.",
+            None,
+            conversation_sections(s, k, fit),
+        ),
+        SettingsSection::Terminal => (
+            "Terminal",
+            "Fonts are bundled with Patterm, except the installed Nerd Font option, which falls back to JetBrains Mono. Custom uses fonts installed on this device. Font changes resize running terminals.",
+            None,
+            terminal_sections(s, k, fit, layer),
+        ),
+        SettingsSection::AutoSummaries => (
+            "Auto-summaries",
+            "Conversation recaps that retain earlier goals and decisions, without interrupting the agent.",
+            None,
+            summary_sections(s, k, fit),
+        ),
+        SettingsSection::IdleCompaction => (
+            "Idle compaction",
+            "Compacts an idle Integrated agent once, just before its prompt cache expires. The compaction reads the conversation from the cache, so your next message starts from a short summary instead of caching the whole conversation again. Only a new turn makes the agent eligible again, and changing its model skips the compaction until the next turn.",
+            None,
+            idle_compaction_sections(s, k, fit),
+        ),
+        SettingsSection::RemoteAccess => (
+            "Remote access",
+            "Who can open Patterm in a browser. Only your account on this machine can connect; other accounts here are refused.",
+            None,
+            remote_sections(s, fit),
         ),
         SettingsSection::StatusLabels => (
             "Status labels",
@@ -374,9 +539,9 @@ fn panel(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
             )),
             mcp_sections(s, k, fit),
         ),
-        SettingsSection::HostsAndAccess => (
-            "Hosts & access",
-            "Paired hosts share agents across machines in linked projects. Remote access controls how browsers reach this server.",
+        SettingsSection::Hosts => (
+            "Hosts",
+            "Paired hosts share agents across machines in linked projects.",
             None,
             host_sections(s, fit),
         ),
@@ -711,6 +876,44 @@ fn preview_box(title: &str, sub: &str, mono: bool) -> El {
         )
 }
 
+/// A `− 14 px +` stepper for a whole-pixel size between `min` and `max`.
+fn stepper(
+    key: &str,
+    label: &str,
+    value: u8,
+    min: u8,
+    max: u8,
+    k: &Kit,
+    on_set: impl Fn(&mut AppState, u8) + Clone + 'static,
+) -> El {
+    let c = ds::c();
+    let down = on_set.clone();
+    row()
+        .key(key.to_owned())
+        .role("group")
+        .label(label.to_owned())
+        .gap(6.0)
+        .center_y()
+        .child(forms::xs_secondary_button(
+            "−",
+            value <= min,
+            move |st: &mut AppState| down(st, value.saturating_sub(1).max(min)),
+            k,
+        ))
+        .child(
+            text(format!("{value} px"))
+                .font(ty::compact())
+                .color(c.text_soft)
+                .single_line(),
+        )
+        .child(forms::xs_secondary_button(
+            "+",
+            value >= max,
+            move |st: &mut AppState| on_set(st, value.saturating_add(1).min(max)),
+            k,
+        ))
+}
+
 // ── Look & feel ───────────────────────────────────────────────────────────
 
 fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El> {
@@ -809,6 +1012,50 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
         fit,
     );
 
+    let diff_idx = match a.diff_viewer {
+        DiffViewer::Drawer => 0,
+        DiffViewer::Deck => 1,
+    };
+    let diff_desc = match a.diff_viewer {
+        DiffViewer::Drawer => "Browse changed files in a tree beside the open file.",
+        DiffViewer::Deck => "Step through each changed file as a card, one at a time.",
+    };
+    let diff = settings_section(
+        "diff",
+        "Diff review",
+        Some("How a worktree's changes open from the session sidebar."),
+        None,
+        settings_row(
+            "Layout",
+            Some(diff_desc.into()),
+            forms::segmented(
+                &["File tree", "Review deck"],
+                None,
+                Some(diff_idx),
+                "Diff review layout",
+                |st: &mut AppState, i, _| {
+                    st.settings_set_diff_viewer(if i == 0 {
+                        DiffViewer::Drawer
+                    } else {
+                        DiffViewer::Deck
+                    })
+                },
+                k,
+            )
+            .key("settings-diff-layout"),
+            false,
+            fit,
+        ),
+        fit,
+    );
+    vec![projects, interface, diff]
+}
+
+// ── Terminal ──────────────────────────────────────────────────────────────
+
+fn terminal_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El> {
+    let a = &s.settings.appearance;
+    let trigger_w = if fit.roomy { 224.0 } else { 260.0 };
     let term_options: Vec<ComboboxOption> = TERMINAL_FONTS
         .iter()
         .map(|(p, label)| ComboboxOption::new(wire_name(p), *label))
@@ -856,15 +1103,61 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
             ),
         );
     }
+    let phone = fit.mobile;
+    let size = bounded_value(if fit.mobile {
+        &a.mobile_terminal_font_size_px
+    } else {
+        &a.terminal_font_size_px
+    });
+    term_col = term_col.child(settings_row(
+        "Font size",
+        Some(if fit.mobile {
+            "From 10 to 24 px on phones. Saved separately from desktop.".into()
+        } else {
+            "From 10 to 24 px.".into()
+        }),
+        stepper(
+            "settings-terminal-size",
+            "Terminal font size",
+            size,
+            10,
+            24,
+            k,
+            move |st, px| st.settings_set_terminal_font_size(phone, px),
+        ),
+        false,
+        fit,
+    ));
+    if !fit.mobile {
+        let mobile_size = bounded_value(&a.mobile_terminal_font_size_px);
+        term_col = term_col.child(settings_row(
+            "Mobile font size",
+            Some("From 10 to 24 px on phones. Independent of desktop.".into()),
+            stepper(
+                "settings-terminal-mobile-size",
+                "Mobile terminal font size",
+                mobile_size,
+                10,
+                24,
+                k,
+                |st, px| st.settings_set_terminal_font_size(true, px),
+            ),
+            false,
+            fit,
+        ));
+    }
     term_col = term_col
-        .child(preview_box(
-            "$ cargo check --workspace",
-            "Finished dev profile in 2.23s  ✓ 0 warnings",
-            true,
-        ))
+        .child(
+            preview_box(
+                "$ cargo check --workspace",
+                "Finished dev profile in 2.23s  ✓ 0 warnings",
+                true,
+            )
+            .key("settings-terminal-preview"),
+        )
         .child(settings_row(
             "Frame terminals",
-            Some("Draw terminals inside a rounded container.".into()),
+            Some("Limit terminals to 960 px wide and centre them in a frame. Turn off to use the full width.".into()),
             forms::switch_only(
                 a.terminal_container,
                 "Frame terminals",
@@ -877,23 +1170,126 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
             true,
             fit,
         ));
-    let terminal = settings_section(
+    vec![settings_section(
         "terminal",
         "Terminal",
         Some("Font for process terminals and shells."),
         None,
         term_col,
         fit,
-    );
+    )]
+}
 
-    let conversations = settings_section(
-        "conversations",
-        "Conversations",
-        Some("How transcripts summarise tool work."),
+// ── Conversations ─────────────────────────────────────────────────────────
+
+fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
+    let a = &s.settings.appearance;
+    let phone = fit.mobile;
+    let size = bounded_value(if fit.mobile {
+        &a.mobile_conversation_font_size_px
+    } else {
+        &a.conversation_font_size_px
+    });
+    let mut sizes = col().w_full().gap(20.0).child(settings_row(
+        "Font size",
+        Some(if fit.mobile {
+            "Phone text size (12 to 22 px). Saved separately from desktop.".into()
+        } else {
+            "From 12 to 22 px. Headings, code blocks, and prompts scale with it.".into()
+        }),
+        stepper(
+            "settings-conversation-size",
+            "Conversation font size",
+            size,
+            12,
+            22,
+            k,
+            move |st, px| st.settings_set_conversation_font_size(phone, px),
+        ),
+        false,
+        fit,
+    ));
+    if !fit.mobile {
+        let mobile_size = bounded_value(&a.mobile_conversation_font_size_px);
+        sizes = sizes.child(settings_row(
+            "Mobile font size",
+            Some("From 12 to 22 px on phones. Independent of desktop.".into()),
+            stepper(
+                "settings-conversation-mobile-size",
+                "Mobile conversation font size",
+                mobile_size,
+                12,
+                22,
+                k,
+                |st, px| st.settings_set_conversation_font_size(true, px),
+            ),
+            false,
+            fit,
+        ));
+    }
+    let width_idx = CONVERSATION_WIDTHS
+        .iter()
+        .position(|(w, _, _)| *w == a.conversation_width);
+    let width_desc = width_idx
+        .map(|i| CONVERSATION_WIDTHS[i].2)
+        .unwrap_or_default();
+    let width_labels: Vec<&str> = CONVERSATION_WIDTHS.iter().map(|(_, l, _)| *l).collect();
+    let full = a.conversation_width == patterm_protocol::settings::ConversationWidth::Full;
+    let breakout_idx = CONVERSATION_BREAKOUTS
+        .iter()
+        .position(|(b, _, _)| *b == a.conversation_breakout);
+    let breakout_desc = if full {
+        "Conversations already use the full pane width."
+    } else {
+        breakout_idx
+            .map(|i| CONVERSATION_BREAKOUTS[i].2)
+            .unwrap_or_default()
+    };
+    let breakout_labels: Vec<&str> = CONVERSATION_BREAKOUTS.iter().map(|(_, l, _)| *l).collect();
+    vec![settings_section(
+        "conversation-text",
+        "Text and width",
+        Some("How agent conversations read."),
         None,
-        col()
-            .w_full()
-            .gap(20.0)
+        sizes
+            .child(settings_row(
+                "Width",
+                Some(width_desc.into()),
+                forms::segmented(
+                    &width_labels,
+                    None,
+                    width_idx,
+                    "Conversation width",
+                    |st: &mut AppState, i, _| {
+                        if let Some((w, _, _)) = CONVERSATION_WIDTHS.get(i) {
+                            st.settings_set_conversation_width(*w);
+                        }
+                    },
+                    k,
+                )
+                .key("settings-conversation-width"),
+                false,
+                fit,
+            ))
+            .child(settings_row(
+                "Breakout",
+                Some(breakout_desc.into()),
+                forms::segmented(
+                    &breakout_labels,
+                    None,
+                    breakout_idx,
+                    "Wide tables and media",
+                    |st: &mut AppState, i, _| {
+                        if let Some((b, _, _)) = CONVERSATION_BREAKOUTS.get(i) {
+                            st.settings_set_conversation_breakout(*b);
+                        }
+                    },
+                    k,
+                )
+                .key("settings-conversation-breakout"),
+                false,
+                fit,
+            ))
             .child(settings_row(
                 "Name tools in groups",
                 Some("A collapsed tool group names its skills and MCP tools, as in MCP (notify_user).".into()),
@@ -925,45 +1321,7 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
                 fit,
             )),
         fit,
-    );
-
-    let diff_idx = match a.diff_viewer {
-        DiffViewer::Drawer => 0,
-        DiffViewer::Deck => 1,
-    };
-    let diff_desc = match a.diff_viewer {
-        DiffViewer::Drawer => "Browse changed files in a tree beside the open file.",
-        DiffViewer::Deck => "Step through each changed file as a card, one at a time.",
-    };
-    let diff = settings_section(
-        "diff",
-        "Diff review",
-        Some("How a worktree's changes open from the session sidebar."),
-        None,
-        settings_row(
-            "Layout",
-            Some(diff_desc.into()),
-            forms::segmented(
-                &["File tree", "Review deck"],
-                None,
-                Some(diff_idx),
-                "Diff review layout",
-                |st: &mut AppState, i, _| {
-                    st.settings_set_diff_viewer(if i == 0 {
-                        DiffViewer::Drawer
-                    } else {
-                        DiffViewer::Deck
-                    })
-                },
-                k,
-            )
-            .key("settings-diff-layout"),
-            false,
-            fit,
-        ),
-        fit,
-    );
-    vec![projects, interface, terminal, conversations, diff]
+    )]
 }
 
 // ── Status labels ─────────────────────────────────────────────────────────
@@ -1453,18 +1811,6 @@ fn host_sections(s: &AppState, fit: Fit) -> Vec<El> {
             fit,
         ));
 
-    let access = settings_row(
-        "Server password",
-        Some(if h.password_set {
-            "Browsers sign in with the password before they reach Patterm.".into()
-        } else {
-            "No password is set. Only this machine's loopback address can reach the server.".into()
-        }),
-        status_text(if h.password_set { "Set" } else { "Not set" }),
-        false,
-        fit,
-    );
-
     vec![
         settings_section("this-host", "This host", None, None, this_host, fit),
         settings_section(
@@ -1477,15 +1823,306 @@ fn host_sections(s: &AppState, fit: Fit) -> Vec<El> {
             settings_list("peers", peers, "No paired hosts."),
             fit,
         ),
-        settings_section(
-            "access",
-            "Remote access",
-            Some("Tailscale access is limited to the owner and never uses Funnel."),
+    ]
+}
+
+// ── Remote access ─────────────────────────────────────────────────────────
+
+fn remote_sections(s: &AppState, fit: Fit) -> Vec<El> {
+    let c = ds::c();
+    let Some(view) = s.settings.remote.as_ref() else {
+        return vec![settings_section(
+            "access-reach",
+            "Reach",
+            Some("Where browsers can open Patterm from."),
             None,
-            access,
+            settings_list(
+                "remote",
+                Vec::new(),
+                "Remote access loads when Patterm is connected.",
+            ),
+            fit,
+        )];
+    };
+    let mode = view.running.mode;
+    let mode_desc = match mode {
+        patterm_protocol::remote::RemoteAccessMode::Local => "Only browsers on this machine.",
+        patterm_protocol::remote::RemoteAccessMode::Tailscale => {
+            "Your devices on your tailnet, through Tailscale Serve. Funnel is always refused."
+        }
+        patterm_protocol::remote::RemoteAccessMode::Network => {
+            "Browsers on a network this machine is on. The connection is not encrypted."
+        }
+    };
+    let mut reach = col().w_full().gap(20.0).child(settings_row(
+        "Open from",
+        Some(mode_desc.into()),
+        status_text(remote_mode_label(mode)).key("settings-remote-mode"),
+        false,
+        fit,
+    ));
+    if let Some(url) = tailscale_url(view) {
+        reach = reach.child(settings_row(
+            "Address",
+            Some("Patterm adds only its own route to Tailscale Serve.".into()),
+            text(url)
+                .key("settings-remote-url")
+                .font(ty::mono())
+                .color(c.primary)
+                .min_w(0.0)
+                .truncate(),
+            false,
+            fit,
+        ));
+    } else if let patterm_protocol::remote::TailscaleView::Unavailable { error } = &view.tailscale {
+        if mode == patterm_protocol::remote::RemoteAccessMode::Tailscale {
+            reach = reach.child(
+                text(error.clone())
+                    .font(ty::caption())
+                    .color(c.warning)
+                    .wrap(),
+            );
+        }
+    }
+    if mode != patterm_protocol::remote::RemoteAccessMode::Tailscale {
+        reach = reach.child(settings_row(
+            "Origin",
+            Some("The address this server answers on now.".into()),
+            text(view.running.origin.clone())
+                .font(ty::mono())
+                .color(c.primary)
+                .min_w(0.0)
+                .truncate(),
+            false,
+            fit,
+        ));
+    }
+    for warning in &view.running.warnings {
+        reach = reach.child(
+            text(warning.clone())
+                .font(ty::caption())
+                .color(c.warning)
+                .wrap(),
+        );
+    }
+    let password = settings_row(
+        "Password",
+        Some(if view.password_set {
+            "Set. Changing or removing it signs out every browser.".into()
+        } else {
+            "Not set. Anyone who can reach this server can use it.".into()
+        }),
+        status_text(if view.password_set { "Set" } else { "Not set" })
+            .key("settings-remote-password"),
+        false,
+        fit,
+    );
+    vec![
+        settings_section(
+            "access-reach",
+            "Reach",
+            Some(
+                "Where browsers can open Patterm from. Applying a change restarts Patterm's web server; agents and terminals keep running.",
+            ),
+            None,
+            reach,
+            fit,
+        ),
+        settings_section(
+            "access-password",
+            "Password",
+            Some(
+                "Optional. With a password, every browser signs in once and stays signed in for a year.",
+            ),
+            None,
+            password,
             fit,
         ),
     ]
+}
+
+// ── Auto-summaries ────────────────────────────────────────────────────────
+
+fn summary_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
+    let c = ds::c();
+    let st = &s.settings;
+    let a = &st.auto_summaries;
+    let selected = st
+        .summary_providers
+        .iter()
+        .find(|p| p.provider == a.provider);
+    let general = col()
+        .w_full()
+        .gap(20.0)
+        .child(
+            text("Enabling this sends conversation prose and a compact recap to the selected provider and consumes its usage allowance. Tools and reasoning are excluded from agent recaps.")
+                .w_full()
+                .px(14.0)
+                .py(12.0)
+                .radius(r::LG)
+                .border(1.0, c.warning.alpha(0.20))
+                .fill(c.warning.alpha(0.04))
+                .font(ty::caption())
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .child(settings_row(
+            "Enable auto-summaries",
+            None,
+            forms::switch_only(
+                a.enabled,
+                "Enable auto-summaries",
+                |st: &mut AppState| st.settings_toggle_auto_summaries(),
+                k,
+            )
+            .key("settings-summary-enabled"),
+            true,
+            fit,
+        ))
+        .child(settings_row(
+            "Generate titles",
+            Some("Names agents you haven't named from the same request. Names you or an agent choose always win.".into()),
+            forms::switch_only(
+                a.titles,
+                "Generate titles",
+                |st: &mut AppState| st.settings_toggle_summary_titles(),
+                k,
+            ),
+            true,
+            fit,
+        ));
+    let provider_labels: Vec<&str> = SummaryProvider::ALL.iter().map(|p| p.label()).collect();
+    let provider_idx = SummaryProvider::ALL.iter().position(|p| *p == a.provider);
+    let interval_labels: Vec<String> = SUMMARY_INTERVALS.iter().map(|s| format!("{s}s")).collect();
+    let interval_idx = SUMMARY_INTERVALS
+        .iter()
+        .position(|s| *s == a.interval_seconds);
+    let summariser = col()
+        .w_full()
+        .gap(20.0)
+        .child(settings_row(
+            "Provider",
+            selected.and_then(|p| p.reason.clone()),
+            forms::segmented(
+                &provider_labels,
+                None,
+                provider_idx,
+                "Summary provider",
+                |st: &mut AppState, i, _| {
+                    if let Some(p) = SummaryProvider::ALL.get(i) {
+                        st.settings_set_summary_provider(*p);
+                    }
+                },
+                k,
+            )
+            .key("settings-summary-provider"),
+            false,
+            fit,
+        ))
+        .child(settings_row(
+            "Model",
+            Some("Press Enter to save.".into()),
+            input(&st.summary_model, a.models.of(a.provider), "Summary model")
+                .on_edit(|st: &mut AppState| &mut st.settings.summary_model)
+                .on_submit(|st: &mut AppState, _| st.settings_apply_summary_model())
+                .build(k)
+                .key("settings-summary-model")
+                .w(224.0),
+            false,
+            fit,
+        ))
+        .child(settings_row(
+            "Minimum interval",
+            Some("The shortest time between two summaries of one agent.".into()),
+            forms::segmented(
+                &interval_labels,
+                None,
+                interval_idx,
+                "Minimum interval",
+                |st: &mut AppState, i, _| {
+                    if let Some(sec) = SUMMARY_INTERVALS.get(i) {
+                        st.settings_set_summary_interval(*sec);
+                    }
+                },
+                k,
+            ),
+            false,
+            fit,
+        ))
+        .children(st.summary_last_error.clone().map(|e| {
+            text(format!("Last background error: {e}"))
+                .font(ty::caption())
+                .color(c.text_muted)
+                .wrap()
+        }));
+    vec![
+        settings_section(
+            "summaries-general",
+            "General",
+            Some("Summaries begin after you message a top-level agent. Child agents are skipped."),
+            None,
+            general,
+            fit,
+        ),
+        settings_section(
+            "summariser",
+            "Summariser",
+            Some(
+                "Uses the selected CLI's native login and model, without automatic fallback. Summaries have no tools or MCP access.",
+            ),
+            None,
+            summariser,
+            fit,
+        ),
+    ]
+}
+
+// ── Idle compaction ───────────────────────────────────────────────────────
+
+fn idle_compaction_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
+    let st = &s.settings;
+    let mut rows = col().w_full().gap(20.0);
+    for (harness, label) in IDLE_COMPACTION_HARNESSES {
+        let idle = st
+            .idle_minutes
+            .as_ref()
+            .map(|m| idle_minutes_for(m, harness))
+            .filter(|m| *m > 0)
+            .map(|m| format!("After {m} minutes idle. "))
+            .unwrap_or_default();
+        let note = match harness {
+            "claude" => {
+                "Claude Code keeps its cache for an hour on a subscription within its usage limits."
+            }
+            "codex" => {
+                "Only on GPT-5.6 and later, which keep their cache for 30 minutes. The assistant is never compacted, because voice input that arrives during a compaction would be lost."
+            }
+            _ => {
+                "Only on OpenAI's GPT-5.6 and later, and on the Claude Agent provider, which compacts after Claude's idle time. Other providers keep their cache for hours, or only 5 minutes."
+            }
+        };
+        rows = rows.child(settings_row(
+            label,
+            Some(format!("{idle}{note}")),
+            forms::switch_only(
+                idle_compaction_on(&st.idle_compaction, harness),
+                format!("Compact idle {label} agents"),
+                move |st: &mut AppState| st.settings_toggle_idle_compaction(harness),
+                k,
+            )
+            .key(format!("settings-idle-{harness}")),
+            true,
+            fit,
+        ));
+    }
+    vec![settings_section(
+        "idle-agents",
+        "Agents",
+        None,
+        None,
+        rows,
+        fit,
+    )]
 }
 
 fn status_text(label: &str) -> El {
@@ -2388,6 +3025,164 @@ mod verification {
                 within(&rt, &format!("settings-panel-{}", section.slug()), vw, vh);
                 assert!(find(&rt, "settings-label-label_review").is_none());
                 assert!(find(&rt, "settings-bot-assistant").is_none());
+                assert!(find(&rt, "settings-remote-url").is_none());
+                assert!(find(&rt, "settings-peer-host_mac").is_none());
+            }
+        }
+    }
+
+    fn nav_keys(rt: &Runtime<AppState>) -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.key)
+            .filter(|k| k.starts_with("settings-nav-"))
+            .collect()
+    }
+
+    #[test]
+    fn search_filters_the_rail_and_stacks_matching_pages() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::About);
+            s.settings.mobile_list_open = vw < 640.0;
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            within(&rt, "settings-search", vw, vh);
+            if vw >= 640.0 {
+                within(&rt, "settings-search-keycap", vw, vh);
+            }
+            assert_eq!(nav_keys(&rt).len(), SettingsSection::ALL.len());
+
+            let search = |rt: &mut Runtime<AppState>, q: &'static str| {
+                rt.update(move |st, _| st.settings.search = rune::TextEdit::new(q));
+                settle(rt);
+            };
+
+            search(&mut rt, "font");
+            let keys = nav_keys(&rt);
+            assert!(keys.contains(&"settings-nav-look".into()), "{keys:?}");
+            assert!(keys.contains(&"settings-nav-terminal".into()), "{keys:?}");
+            assert!(!keys.contains(&"settings-nav-compaction".into()));
+            if vw >= 640.0 {
+                within(&rt, "settings-search-results", vw, vh);
+                within(&rt, "settings-panel-look", vw, vh);
+                within(&rt, "settings-panel-terminal", vw, vh);
+                within(&rt, "settings-search-clear", vw, vh);
+            }
+
+            search(&mut rt, "compaction");
+            assert_eq!(nav_keys(&rt), vec!["settings-nav-compaction".to_owned()]);
+
+            search(&mut rt, "remote");
+            assert_eq!(nav_keys(&rt), vec!["settings-nav-access".to_owned()]);
+
+            search(&mut rt, "qqqq");
+            assert!(nav_keys(&rt).is_empty());
+            assert!(find(&rt, "settings-search-empty").is_some());
+
+            search(&mut rt, "");
+            assert_eq!(nav_keys(&rt).len(), SettingsSection::ALL.len());
+        }
+    }
+
+    #[test]
+    fn slash_focuses_the_search_field() {
+        let mut rt = Runtime::new(
+            settings_state(SettingsSection::Hosts),
+            crate::views::view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        rt.update(|st, tx| {
+            let ev = KeyEvent {
+                key: Key::Text("/".into()),
+                mods: Mods::default(),
+            };
+            assert!(super::slash_focuses_search(st, &ev, tx));
+        });
+        settle(&mut rt);
+        assert!(rt.state.settings.search.focused);
+        assert!(
+            rt.state.settings.search.text.is_empty(),
+            "the slash isn't typed"
+        );
+    }
+
+    #[test]
+    fn look_and_feel_holds_projects_interface_and_diff_only() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut rt = Runtime::new(
+                settings_state(SettingsSection::LookAndFeel),
+                crate::views::view,
+                (vw, vh),
+                Env::new(true, 1.0),
+            );
+            settle(&mut rt);
+            for key in ["projects", "interface", "diff"] {
+                within(&rt, &format!("settings-section-{key}"), vw, vh);
+            }
+            within(&rt, "settings-ui-preview", vw, vh);
+            assert!(find(&rt, "settings-section-terminal").is_none());
+            assert!(find(&rt, "settings-section-conversation-text").is_none());
+            assert!(find(&rt, "settings-terminal-preview").is_none());
+        }
+    }
+
+    #[test]
+    fn workspace_agent_and_connection_pages_show_their_controls() {
+        let pages: [(SettingsSection, &[&str]); 5] = [
+            (
+                SettingsSection::Conversations,
+                &[
+                    "settings-conversation-size",
+                    "settings-conversation-width",
+                    "settings-conversation-breakout",
+                ],
+            ),
+            (
+                SettingsSection::Terminal,
+                &["settings-terminal-size", "settings-terminal-preview"],
+            ),
+            (
+                SettingsSection::AutoSummaries,
+                &[
+                    "settings-summary-enabled",
+                    "settings-summary-provider",
+                    "settings-summary-model",
+                ],
+            ),
+            (
+                SettingsSection::IdleCompaction,
+                &[
+                    "settings-idle-claude",
+                    "settings-idle-codex",
+                    "settings-idle-opencode",
+                ],
+            ),
+            (
+                SettingsSection::RemoteAccess,
+                // Headless runs measure only monospace text, so the plain status labels
+                // are checked by their sections.
+                &[
+                    "settings-section-access-reach",
+                    "settings-remote-url",
+                    "settings-section-access-password",
+                ],
+            ),
+        ];
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            for (section, keys) in pages {
+                let mut rt = Runtime::new(
+                    settings_state(section),
+                    crate::views::view,
+                    (vw, vh),
+                    Env::new(true, 1.0),
+                );
+                settle(&mut rt);
+                for key in keys {
+                    within(&rt, key, vw, vh);
+                }
             }
         }
     }
@@ -2411,5 +3206,7 @@ mod verification {
         assert!(st.mcp_servers.is_empty(), "demo MCP servers leaked");
         assert!(st.hosts.is_none(), "demo hosts leaked");
         assert!(st.ui_font_custom.text.is_empty(), "demo custom font leaked");
+        assert!(st.remote.is_none(), "demo remote access leaked");
+        assert!(st.idle_minutes.is_none() && st.summary_providers.is_empty());
     }
 }
