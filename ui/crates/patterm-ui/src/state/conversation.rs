@@ -683,7 +683,7 @@ impl AppState {
         if !self.agent_rpc(
             "agent_interrupt".into(),
             "patterm:agent:interrupt",
-            Value::Null,
+            serde_json::json!({}),
         ) {
             self.conversation_status = "idle".into();
             for row in &mut self.messages {

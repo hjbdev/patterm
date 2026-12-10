@@ -920,6 +920,18 @@ impl AppState {
                         );
                         return;
                     }
+                    if let Some(rest) = id.strip_prefix("diff_file:") {
+                        self.on_diff_file_failed(
+                            rest,
+                            error.unwrap_or_else(|| "Unable to load diff for this file".into()),
+                        );
+                        return;
+                    }
+                    if id == "agent_interrupt" {
+                        self.conversation_error =
+                            Some(error.unwrap_or_else(|| "Failed to stop agent response".into()));
+                        return;
+                    }
                     if let Some(err) = error {
                         if let Some(message_id) = id.strip_prefix("agent_send:") {
                             self.on_agent_send_failed(message_id, err);
@@ -946,9 +958,9 @@ impl AppState {
                         );
                         self.apply_diff_summary(rest, summary);
                     }
-                } else if id.starts_with("diff_file:") {
+                } else if let Some(rest) = id.strip_prefix("diff_file:") {
                     if let Ok(file) = serde_json::from_value::<DiffFileContents>(val) {
-                        self.apply_diff_file(file);
+                        self.apply_diff_file(rest, file);
                     }
                 } else if id.starts_with("__term_sub:") {
                     if let Ok(sub) = serde_json::from_value::<TerminalSubscribed>(val) {
@@ -999,13 +1011,26 @@ impl AppState {
                 "notifications-changed" => {
                     self.apply_shell_push(kind.as_str(), payload);
                 }
-                "data-changed" => self.routines_on_data_changed(&payload),
+                "data-changed" => {
+                    self.routines_on_data_changed(&payload);
+                    self.settings_on_data_changed(&payload);
+                }
                 _ => {}
             },
             NetEvent::TerminalFrame(bytes) => {
                 let _ = self.terminal_grid.apply_bytes(&bytes);
             }
         }
+    }
+
+    /// True when a modal dialog or confirmation overlay is currently open.
+    pub(crate) fn has_blocking_modal(&self) -> bool {
+        self.shell.new_project_open
+            || self.shell.new_agent_open
+            || self.shell.confirm.is_some()
+            || self.settings.has_modal_open()
+            || self.routines.dialog_open
+            || self.routines.confirm_delete.is_some()
     }
 
     /// Wipe every demo-seeded field once the UI connects to or hydrates from a live server,

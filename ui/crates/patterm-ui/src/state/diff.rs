@@ -85,7 +85,31 @@ impl AppState {
         self.show_selected_diff();
     }
 
-    pub(crate) fn apply_diff_file(&mut self, file: DiffFileContents) {
+    fn diff_file_reply_matches<'a>(&self, rest: &'a str) -> Option<&'a str> {
+        let (wt_id, after_wt) = rest.split_once(':')?;
+        let (scope, path) = after_wt.split_once(':')?;
+        let (cur_wt, cur_scope) = self.diff_review.source.as_ref()?;
+        if cur_wt == wt_id && cur_scope == scope {
+            Some(path)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn on_diff_file_failed(&mut self, rest: &str, error: String) {
+        let Some(path) = self.diff_file_reply_matches(rest).map(str::to_owned) else {
+            return;
+        };
+        self.diff_review.notes.insert(path.clone(), error);
+        if self.diff_review.selected.as_deref() == Some(path.as_str()) {
+            self.diff_state.set_files(Vec::new());
+        }
+    }
+
+    pub(crate) fn apply_diff_file(&mut self, rest: &str, file: DiffFileContents) {
+        if self.diff_file_reply_matches(rest).is_none() {
+            return;
+        }
         if file.binary {
             self.diff_review
                 .notes
@@ -147,7 +171,7 @@ impl AppState {
             return;
         }
         net.send(NetCommand::HttpGet {
-            id: format!("diff_file:{wt_id}:{path}"),
+            id: format!("diff_file:{wt_id}:{scope}:{path}"),
             path: format!(
                 "/api/worktrees/{}/diff/file?path={}&scope={scope}",
                 url_encode_component(wt_id),

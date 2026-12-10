@@ -51,9 +51,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     launch::mount_new_project(s, kit, mobile, &mut layer);
     launch::mount_new_agent(s, kit, mobile, &mut layer);
     launch::mount_confirm(s, kit, mobile, &mut layer);
-    palette::mount(s, kit, h, mobile, &mut layer);
     settings::mount_modals(s, kit, mobile, &mut layer);
     routines::mount_dialogs(s, kit, mobile, &mut layer);
+    palette::mount(s, kit, h, mobile, &mut layer);
     // `Cmd+K` / `Ctrl+K` reaches the palette even while a text field holds focus.
     rune_kit::root(root.on_key_preview(palette::handle_key), layer)
 }
@@ -1130,7 +1130,7 @@ mod verification {
             let mut rt = demo_rt(vw, vh);
             assert!(find_live(&rt, "palette-dialog").is_none());
 
-            chord(&mut rt, Key::Text("k".into()), Mods { ctrl: true, ..Mods::default() });
+            chord(&mut rt, Key::Command('k'), Mods { ctrl: true, ..Mods::default() });
             assert!(rt.state.nav.palette.open, "Ctrl+K opens the palette ({vw})");
             let dialog = find_live(&rt, "palette-dialog").expect("palette mounts");
             assert_in_viewport(&dialog, vw, vh, vh, "palette dialog");
@@ -1160,18 +1160,23 @@ mod verification {
             send_key(&mut rt, Key::Enter);
             assert!(!rt.state.nav.palette.open);
             assert!(rt.state.shell.new_project_open, "Enter ran New project");
+
+            // While a modal is open, Cmd+K / Ctrl+K must not open the palette behind it.
+            chord(&mut rt, Key::Command('k'), Mods { cmd: true, ..Mods::default() });
+            assert!(!rt.state.nav.palette.open, "Cmd+K ignored over open modal ({vw})");
+
             rt.update(|s, _| s.close_new_project());
             settle(&mut rt);
 
-            // Escape closes it; Ctrl+K toggles it too.
-            chord(&mut rt, Key::Text("k".into()), Mods { ctrl: true, ..Mods::default() });
+            // Escape closes it; Cmd+K / Ctrl+K toggles it too.
+            chord(&mut rt, Key::Command('k'), Mods { cmd: true, ..Mods::default() });
             assert!(rt.state.nav.palette.open);
             assert!(rt.state.nav.palette.query.text.is_empty(), "reopening clears the query");
             send_key(&mut rt, Key::Escape);
             assert!(!rt.state.nav.palette.open);
             assert!(find_live(&rt, "palette-dialog").is_none());
-            chord(&mut rt, Key::Text("k".into()), Mods { ctrl: true, ..Mods::default() });
-            chord(&mut rt, Key::Text("k".into()), Mods { ctrl: true, ..Mods::default() });
+            chord(&mut rt, Key::Command('k'), Mods { ctrl: true, ..Mods::default() });
+            chord(&mut rt, Key::Command('k'), Mods { ctrl: true, ..Mods::default() });
             assert!(!rt.state.nav.palette.open);
         }
     }

@@ -12,6 +12,7 @@ use patterm_protocol::bots::{
     ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotPurview, BotSettings,
     default_assistant_look,
 };
+use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harnesses::{
     HarnessId, HarnessInstallation, HarnessList, HarnessPreset, HarnessPresetSettings,
     HarnessStatus,
@@ -206,6 +207,10 @@ pub struct SettingsUiState {
     pub mobile_list_open: bool,
     pub error: Option<String>,
     loaded: bool,
+    appearance_loaded: bool,
+    bots_loaded: bool,
+    presets_loaded: bool,
+    notifications_loaded: bool,
 
     // Look & feel
     pub appearance: AppearanceSettings,
@@ -254,6 +259,10 @@ impl SettingsUiState {
             mobile_list_open: true,
             error: None,
             loaded: false,
+            appearance_loaded: false,
+            bots_loaded: false,
+            presets_loaded: false,
+            notifications_loaded: false,
             appearance: AppearanceSettings::default(),
             ui_font_combo: ComboboxState::default(),
             terminal_font_combo: ComboboxState::default(),
@@ -281,6 +290,15 @@ impl SettingsUiState {
         }
     }
 
+    /// True when any settings editor dialog or confirmation modal is open.
+    pub fn has_modal_open(&self) -> bool {
+        self.label_editor.is_some()
+            || self.bot_editor.is_some()
+            || self.preset_editor.is_some()
+            || self.mcp_editor.is_some()
+            || self.confirm.is_some()
+    }
+
     /// Wipe every demo record so live hydration starts clean, keeping the open page.
     pub fn reset_for_live(&mut self) {
         let section = self.section;
@@ -294,6 +312,10 @@ impl SettingsUiState {
     pub fn demo() -> Self {
         let mut st = Self::live();
         st.loaded = true;
+        st.appearance_loaded = true;
+        st.bots_loaded = true;
+        st.presets_loaded = true;
+        st.notifications_loaded = true;
         st.mobile_list_open = false;
         st.appearance.ui_font.preset = UiFontPreset::Custom;
         st.appearance.ui_font.custom_family = font_family("Aptos, ui-sans-serif, system-ui");
@@ -738,8 +760,44 @@ impl AppState {
     /// A new connection reads settings again.
     pub(crate) fn settings_on_connected(&mut self) {
         self.settings.loaded = false;
+        self.settings.appearance_loaded = false;
+        self.settings.bots_loaded = false;
+        self.settings.presets_loaded = false;
+        self.settings.notifications_loaded = false;
         if self.tab == Tab::Settings {
             self.ensure_settings_loaded();
+        }
+    }
+
+    /// Live refresh when another client or agent changes settings or MCP servers.
+    pub(crate) fn settings_on_data_changed(&mut self, payload: &Value) {
+        let Some(topics) = payload.get("topics") else {
+            return;
+        };
+        let topics: Vec<ChangeTopic> = serde_json::from_value(topics.clone()).unwrap_or_default();
+        let settings_changed = topics.contains(&ChangeTopic::Settings);
+        let mcp_changed = topics.contains(&ChangeTopic::McpServers);
+        if !settings_changed && !mcp_changed {
+            return;
+        }
+        if self.tab != Tab::Settings {
+            self.settings.loaded = false;
+            return;
+        }
+        if !self.settings_live() {
+            return;
+        }
+        if settings_changed {
+            self.settings_get("appearance", "/api/settings/appearance");
+            self.settings_get("labels", "/api/settings/status-labels");
+            self.settings_get("bots", "/api/settings/bots");
+            self.settings_get("harnesses", "/api/harnesses");
+            self.settings_get("presets", "/api/settings/harness-presets");
+            self.settings_get("hosts", "/api/hosts");
+            self.settings_get("notifications", "/api/settings/notifications");
+        }
+        if mcp_changed {
+            self.settings_get("mcp", "/api/mcp-servers");
         }
     }
 
@@ -754,13 +812,19 @@ impl AppState {
         if !ok {
             self.settings.error = Some(error.unwrap_or_else(|| "Settings request failed".into()));
             // A failed write reloads the page's records so local state matches the server.
+            // A failed initial GET clears `loaded` so revisiting Settings retries it.
             match kind {
+                "appearance" | "labels" | "bots" | "harnesses" | "presets" | "mcp" | "hosts"
+                | "notifications" => {
+                    self.settings.loaded = false;
+                }
                 "label_save" | "label_delete" => {
                     self.settings_get("labels", "/api/settings/status-labels")
                 }
                 "bots_save" => self.settings_get("bots", "/api/settings/bots"),
                 "presets_save" => self.settings_get("presets", "/api/settings/harness-presets"),
                 "mcp_save" | "mcp_delete" => self.settings_get("mcp", "/api/mcp-servers"),
+                "unpair" => self.settings_get("hosts", "/api/hosts"),
                 "appearance_save" => self.settings_get("appearance", "/api/settings/appearance"),
                 "notifications_save" => {
                     self.settings_get("notifications", "/api/settings/notifications")
@@ -781,6 +845,7 @@ impl AppState {
                     st.ui_font_custom = TextEdit::new(a.ui_font.custom_family.as_str());
                     st.terminal_font_custom = TextEdit::new(a.terminal_font.custom_family.as_str());
                     st.appearance = a;
+                    st.appearance_loaded = true;
                 }
             }
             "labels" | "label_save" | "label_delete" => {
@@ -793,6 +858,7 @@ impl AppState {
                     st.bots = read.settings.bots;
                     st.bot_user_name = read.settings.user_name;
                     st.bots_revision = read.revision;
+                    st.bots_loaded = true;
                     if kind == "bots" {
                         st.remote_bots = read.remote;
                     }
@@ -806,6 +872,7 @@ impl AppState {
             "presets" | "presets_save" => {
                 if let Ok(p) = serde_json::from_value::<HarnessPresetSettings>(val) {
                     st.presets = p;
+                    st.presets_loaded = true;
                 }
             }
             "mcp" => {
@@ -831,6 +898,7 @@ impl AppState {
             "notifications" | "notifications_save" => {
                 if let Ok(n) = serde_json::from_value::<NotificationSettings>(val) {
                     st.notifications = n;
+                    st.notifications_loaded = true;
                 }
             }
             _ => {}
@@ -840,6 +908,12 @@ impl AppState {
     // ── Look & feel ────────────────────────────────────────────────────────
 
     fn settings_save_appearance(&mut self) {
+        if self.settings_live() && !self.settings.appearance_loaded {
+            self.settings.error =
+                Some("Still loading appearance settings — retrying from server".into());
+            self.settings_get("appearance", "/api/settings/appearance");
+            return;
+        }
         let body = serde_json::to_value(&self.settings.appearance).ok();
         self.settings_send(NetCommand::HttpPut {
             id: "settings:appearance_save".into(),
@@ -1007,6 +1081,11 @@ impl AppState {
     // ── Bots ───────────────────────────────────────────────────────────────
 
     fn settings_save_bots(&mut self) {
+        if self.settings_live() && !self.settings.bots_loaded {
+            self.settings.error = Some("Still loading bots — retrying from server".into());
+            self.settings_get("bots", "/api/settings/bots");
+            return;
+        }
         let body = json!({
             "bots": self.settings.bots,
             "revision": self.settings.bots_revision,
@@ -1121,6 +1200,12 @@ impl AppState {
     // ── Harnesses & presets ────────────────────────────────────────────────
 
     fn settings_save_presets(&mut self) {
+        if self.settings_live() && !self.settings.presets_loaded {
+            self.settings.error =
+                Some("Still loading harness presets — retrying from server".into());
+            self.settings_get("presets", "/api/settings/harness-presets");
+            return;
+        }
         let body = serde_json::to_value(&self.settings.presets).ok();
         self.settings_send(NetCommand::HttpPut {
             id: "settings:presets_save".into(),
@@ -1447,6 +1532,12 @@ impl AppState {
     // ── Notifications ──────────────────────────────────────────────────────
 
     fn settings_save_notifications(&mut self) {
+        if self.settings_live() && !self.settings.notifications_loaded {
+            self.settings.error =
+                Some("Still loading notification settings — retrying from server".into());
+            self.settings_get("notifications", "/api/settings/notifications");
+            return;
+        }
         let body = serde_json::to_value(&self.settings.notifications).ok();
         self.settings_send(NetCommand::HttpPut {
             id: "settings:notifications_save".into(),

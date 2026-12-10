@@ -538,16 +538,6 @@ impl AppState {
                     action: PaletteAction::StopResponse,
                 });
             }
-            rows.push(PaletteRow {
-                id: format!("integrated:new:{}", sess.process_id),
-                label: "New conversation".into(),
-                hint: None,
-                hint_below: false,
-                section: PaletteSection::Current,
-                glyph: PaletteGlyph::NewConversation,
-                drills: false,
-                action: PaletteAction::NewConversation,
-            });
             if let Some(wt) = self
                 .worktrees
                 .iter()
@@ -580,7 +570,7 @@ impl AppState {
             rows.push(PaletteRow {
                 id: "renderer:new-conversation".into(),
                 label: "New conversation".into(),
-                hint: Some("Ctrl+N".into()),
+                hint: None,
                 hint_below: false,
                 section: PaletteSection::Create,
                 glyph: PaletteGlyph::NewConversation,
@@ -871,10 +861,14 @@ impl AppState {
     /// `Cmd+K` / `Ctrl+K` toggles; while open, `Up`/`Down` move, `Enter` runs (twice for a
     /// confirmation) and `Escape` disarms, then closes.
     pub fn palette_key(&mut self, ev: &KeyEvent) -> bool {
-        let shortcut = (ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
-            && !ev.mods.alt
-            && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("k"));
+        let shortcut = ev.is_command('k')
+            || ((ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+                && !ev.mods.alt
+                && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("k")));
         if shortcut {
+            if !self.nav.palette.open && self.has_blocking_modal() {
+                return false;
+            }
             self.toggle_palette();
             return true;
         }

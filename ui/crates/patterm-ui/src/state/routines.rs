@@ -420,6 +420,9 @@ impl AppState {
                 body["run_at"] = json!(format_iso_offset(at, local_offset_secs()));
             }
         }
+        if let Some(tz) = local_iana_timezone() {
+            body["timezone"] = json!(tz);
+        }
         if d.editing.is_none() {
             body["enabled"] = json!(true);
         }
@@ -722,9 +725,12 @@ impl AppState {
                     self.routines.draft.pending = false;
                     match result.filter(|_| ok).map(serde_json::from_value::<RoutineRecord>) {
                         Some(Ok(record)) => {
-                            let matches_draft = self.routines.draft.editing.is_none()
-                                || self.routines.draft.editing.as_deref()
-                                    == Some(record.routine_id.as_str());
+                            let matches_draft = if id == "routines:save:new" {
+                                self.routines.draft.editing.is_none()
+                            } else {
+                                self.routines.draft.editing.as_deref()
+                                    == Some(record.routine_id.as_str())
+                            };
                             self.routines.replace(record);
                             if self.routines.dialog_open && matches_draft {
                                 self.close_routine_dialog();
@@ -1004,6 +1010,41 @@ pub fn local_offset_secs() -> i64 {
     #[cfg(not(target_arch = "wasm32"))]
     {
         0
+    }
+}
+
+/// Best-effort client IANA timezone name (matches `Intl.DateTimeFormat().resolvedOptions().timeZone`
+/// on web; reads `TZ` / `/etc/localtime` zoneinfo symlink on native Linux/macOS).
+fn local_iana_timezone() -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let opts = js_sys::Intl::DateTimeFormat::new(
+            &js_sys::Array::new(),
+            &js_sys::Object::new(),
+        )
+        .resolved_options();
+        js_sys::Reflect::get(&opts, &wasm_bindgen::JsValue::from_str("timeZone"))
+            .ok()
+            .and_then(|v| v.as_string())
+            .filter(|s| !s.trim().is_empty())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if let Ok(tz) = std::env::var("TZ") {
+            let trimmed = tz.trim().trim_start_matches(':');
+            if !trimmed.is_empty() && trimmed.contains('/') {
+                return Some(trimmed.to_owned());
+            }
+        }
+        if let Ok(link) = std::fs::read_link("/etc/localtime") {
+            let text = link.to_string_lossy();
+            if let Some((_, zone)) = text.split_once("zoneinfo/") {
+                if !zone.is_empty() {
+                    return Some(zone.to_owned());
+                }
+            }
+        }
+        None
     }
 }
 
