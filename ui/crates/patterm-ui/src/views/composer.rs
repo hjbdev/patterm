@@ -1,19 +1,20 @@
-//! The floating composer: prompt entry, working state, stop/queue, keyboard-navigable
-//! model & reasoning selectors (`Combobox` / `Select`), and the inline `@` mention popup
-//! (`PopupList`) triggered directly by typing `@`.
-//!
-//! All pickers are mounted into the root overlay `layer` via `components::select::*` so
-//! every dropdown is viewport-clamped, bounded in height, scrollable, and keyboard-driven.
+//! The floating composer (`IntegratedComposer.vue` — Penpot Page 04):
+//! - `bg-muted/50` (`#1E1E20`), `border-foreground/[0.07]`, `rounded-xl` (`12px`),
+//! - Borderless `MentionChip` pills (`bg-purple-400/15`, `text-purple-200`, `r=10.8`, NO border),
+//! - ONE unified `ControlPicker` (`Combobox`) for ALL selectors (Model, Reasoning, Mode, Agent)
+//!   with borderless `h-8` ghost triggers + identical `w-80` `#1C1C1C` `1px #27272A` menus,
+//! - `32×32` `rounded-md` (`10.8px`) Send/Stop buttons,
+//! - Inline `@` mention popup (`PopupList`) triggered by typing `@`.
 
 use patterm_protocol::conversation::ControlSelector;
-use rune::{El, GrowthSpec, PillStyle, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
-use rune_kit::{ComboboxOption, Kit, Placement, PopupItem, SelectOption, TextArea};
+use rune::{Color, El, GrowthSpec, PillStyle, ScrollSpec, col, el, icon, row, spacer, text};
+use rune_kit::{ComboboxOption, Kit, Placement, PopupItem, TextArea};
 use rune_theme_opencode::icons as glyphs;
 
 use crate::components;
+use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
 use crate::state::conversation::MentionKind;
-use crate::theme::{self, icons};
 use crate::views::conversation_cards::{self, compact_tokens, context_percent, usage_tone};
 
 /// The composer column: interactive cards, the prompt card, its toolbar, and any open
@@ -30,10 +31,10 @@ pub fn region(
     let mut column = col()
         .key("conv-composer-region")
         .w_full()
-        .max_w(800.0)
+        .max_w(sz::CONVERSATION_MAX_W)
         .self_center()
-        .px(if mobile { 10.0 } else { 24.0 })
-        .pb(if mobile { 10.0 } else { 14.0 })
+        .px(if mobile { 10.0 } else { 16.0 })
+        .pb(if mobile { 10.0 } else { 16.0 })
         .pt(4.0)
         .gap(8.0);
 
@@ -68,18 +69,18 @@ fn composer_card(
     compact_bar: bool,
     layer: &mut Vec<El>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let state = conversation_cards::effective_status(s);
     let working = state == "working";
     let status_detail = s.conversation.state_detail(state);
 
     let mention_bg = c.mention_bg;
     let mention_fg = c.mention_fg;
-    let mention_border = c.mention_border;
 
+    // Borderless MentionChip matching MentionChip.vue (purple-400/15, purple-200, r=10.8, NO ring!)
     let editor = TextArea::new(&s.composer)
         .plain()
-        .placeholder("Message agent…  type @ to mention")
+        .placeholder("Message agent, type @ for agents, / for commands")
         .label("Message composer")
         .width(None)
         .auto_grow(1, 6)
@@ -87,8 +88,7 @@ fn composer_card(
             PillStyle::new()
                 .bg(mention_bg)
                 .fg(mention_fg)
-                .ring(mention_border, 1.0)
-                .radius(5.0)
+                .radius(r::MD)
                 .pad_x(6.0)
                 .margin_x(2.0)
         })
@@ -102,15 +102,15 @@ fn composer_card(
     let mut toolbar = row()
         .key("conv-composer-bar")
         .w_full()
+        .min_h(44.0)
         .px(8.0)
-        .pb(7.0)
-        .pt(2.0)
-        .gap(6.0)
+        .pb(4.0)
+        .gap(8.0)
         .center_y()
         .child(
             col()
-                .w(22.0)
-                .h(22.0)
+                .w(28.0)
+                .h(sz::BTN_SM)
                 .center()
                 .child(
                     icon(icons::harness_icon(&active_harness(s)), 14.0).color(c.text_muted),
@@ -122,13 +122,13 @@ fn composer_card(
         if mobile && index > 0 {
             continue;
         }
-        toolbar = toolbar.child(selector_control(s, selector, mobile || compact_bar, k, layer));
+        toolbar = toolbar.child(selector_control(s, selector, k, layer));
     }
     if s.conversation.selectors().is_empty() {
         if let Some(model) = active_model(s) {
             toolbar = toolbar.child(
                 text(model)
-                    .font(TextStyle::new(12.5, 440.0).lh(16.0))
+                    .font(ty::compact())
                     .color(c.text_muted)
                     .single_line(),
             );
@@ -154,17 +154,19 @@ fn composer_card(
             row()
                 .key("conv-stop-btn")
                 .role("button")
+                .focusable(true)
                 .label("Stop response")
                 .help("Stop the running turn")
-                .w(30.0)
-                .h(30.0)
-                .radius(15.0)
+                .w(sz::BTN_SM)
+                .h(sz::BTN_SM)
+                .radius(r::MD)
+                .continuous_corners()
                 .center()
-                .fill(c.muted)
-                .hover_fill(c.muted_hover)
-                .press_scale(0.94)
+                .fill(c.primary)
+                .hover_brightness(0.92)
+                .press_scale(0.95)
                 .on_press(|st: &mut AppState| st.interrupt_agent())
-                .child(icon(&glyphs::STOP, 12.0).color(c.primary)),
+                .child(icon(&glyphs::STOP, 12.0).color(c.primary_fg)),
         );
     }
 
@@ -172,21 +174,27 @@ fn composer_card(
         row()
             .key("conv-send-btn")
             .role("button")
+            .focusable(true)
             .label(if working { "Queue prompt" } else { "Send message" })
             .help(if working {
                 "The agent is working: this joins its queue"
             } else {
                 "Send message"
             })
-            .w(30.0)
-            .h(30.0)
-            .radius(15.0)
+            .w(sz::BTN_SM)
+            .h(sz::BTN_SM)
+            .radius(r::MD)
+            .continuous_corners()
             .center()
-            .fill(c.primary)
+            .fill(if working { c.muted } else { c.primary })
             .hover_brightness(0.92)
-            .press_scale(0.94)
+            .press_scale(0.95)
             .on_press(|st: &mut AppState| st.send_chat_message())
-            .child(icon(&icons::ARROW_UP, 15.0).color(c.primary_fg)),
+            .child(icon(&icons::ARROW_UP, 16.0).color(if working {
+                c.primary
+            } else {
+                c.primary_fg
+            })),
     );
 
     mount_mention_popup(s, k, layer);
@@ -196,16 +204,15 @@ fn composer_card(
         .w_full()
         .fill(c.composer_bg)
         .border(1.0, c.border_subtle)
-        .radius(16.0)
+        .radius(r::XL)
         .continuous_corners()
-        .shadow(2.0, 12.0, rune::Color::BLACK.alpha(0.35))
+        .shadow(1.0, 3.0, Color::BLACK.alpha(0.35))
         .child(
             col()
                 .key("conv-composer-input-wrap")
                 .w_full()
                 .px(8.0)
-                .pt(6.0)
-                .pb(2.0)
+                .pt(4.0)
                 .child(editor),
         )
         .child(toolbar)
@@ -221,13 +228,12 @@ fn active_model(s: &AppState) -> Option<String> {
     s.active_session().and_then(|session| session.model.clone())
 }
 
-/// Renders one composer selector using our shared keyboard-navigable primitives:
-/// - `components::searchable_select` (`Combobox`) for models or lists with > 6 options
-/// - `components::inline_select` (`Select`) for compact option sets (e.g. Reasoning, Agent)
+/// Renders EVERY composer selector (Model, Reasoning, Mode, Agent, etc.) with ONE unified
+/// `IntegratedControlPicker` primitive (`components::searchable_select`) so triggers,
+/// search bars, borders (`1px solid #27272A`), and `w-80` (`320px`) popovers are 100% identical.
 fn selector_control(
     s: &AppState,
     selector: &ControlSelector,
-    compact: bool,
     k: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
@@ -239,81 +245,47 @@ fn selector_control(
         .map(|option| option.label.clone())
         .unwrap_or_else(|| selector.value.clone());
 
-    let use_searchable = selector.id == "model" || selector.options.len() > 6;
-    if use_searchable {
-        let state = s.conversation.combo(&selector.id);
-        let options: Vec<ComboboxOption> = selector
-            .options
-            .iter()
-            .map(|opt| {
-                let mut item = ComboboxOption::new(opt.value.clone(), opt.label.clone());
-                if let Some(desc) = &opt.description {
-                    item = item.detail(desc.clone());
-                }
-                item
-            })
-            .collect();
-        let trigger_text = if compact {
-            current_label
-        } else {
-            format!("{}: {current_label}", selector.label)
-        };
-        let trigger = components::inline_trigger(
-            trigger_text,
-            state.is_open(),
-            format!("Change {}", selector.label.to_lowercase()),
-        );
-        let access_id = selector.id.clone();
-        let choose_id = selector.id.clone();
-        components::searchable_select(
-            key,
-            state,
-            &options,
-            move |st: &mut AppState| st.conversation.combo_mut(&access_id),
-            Some(selector.value.as_str()),
-            selector.label.clone(),
-            format!("Search {}…", selector.label.to_lowercase()),
-            320.0,
-            Placement::TopStart,
-            Some(trigger),
-            None,
-            move |st: &mut AppState, val, _| st.configure_selector(&choose_id, val),
-            k,
-            layer,
-        )
-    } else {
-        let state = s.conversation.select(&selector.id);
-        let options: Vec<SelectOption> = selector
-            .options
-            .iter()
-            .map(|opt| {
-                let mut item = SelectOption::new(opt.value.clone(), opt.label.clone());
-                if let Some(desc) = &opt.description {
-                    item = item.detail(desc.clone());
-                }
-                item
-            })
-            .collect();
-        let access_id = selector.id.clone();
-        let choose_id = selector.id.clone();
-        components::inline_select(
-            key,
-            state,
-            &options,
-            move |st: &mut AppState| st.conversation.select_mut(&access_id),
-            Some(selector.value.as_str()),
-            selector.label.clone(),
-            Placement::TopStart,
-            move |st: &mut AppState, val, _| st.configure_selector(&choose_id, val),
-            k,
-            layer,
-        )
-    }
+    let state = s.conversation.combo(&selector.id);
+    let options: Vec<ComboboxOption> = selector
+        .options
+        .iter()
+        .map(|opt| {
+            let mut item = ComboboxOption::new(opt.value.clone(), opt.label.clone());
+            if let Some(desc) = &opt.description {
+                item = item.detail(desc.clone());
+            }
+            item
+        })
+        .collect();
+
+    let trigger = components::inline_trigger(
+        current_label,
+        state.is_open(),
+        format!("{}: change {}", selector.label, selector.label.to_lowercase()),
+    );
+    let access_id = selector.id.clone();
+    let choose_id = selector.id.clone();
+    components::searchable_select(
+        key,
+        state,
+        &options,
+        move |st: &mut AppState| st.conversation.combo_mut(&access_id),
+        Some(selector.value.as_str()),
+        selector.label.clone(),
+        format!("Search {}…", selector.label.to_lowercase()),
+        sz::CONTROL_PICKER_W,
+        Placement::TopStart,
+        Some(trigger),
+        None,
+        move |st: &mut AppState, val, _| st.configure_selector(&choose_id, val),
+        k,
+        layer,
+    )
 }
 
 /// Mounts the inline `@` mention `PopupList` anchored to `conv-composer-card` when typing `@`.
 fn mount_mention_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
-    let c = theme::c();
+    let c = ds::c();
     let open = s.active_mention_query().is_some();
     let candidates = if open {
         s.mention_candidates()
@@ -329,7 +301,7 @@ fn mount_mention_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                 MentionKind::Agent(harness) => icons::harness_icon(harness),
             };
             let mut item = PopupItem::new(entry.id.clone(), entry.label.clone())
-                .leading(icon(glyph, 13.0).color(c.text_muted));
+                .leading(icon(glyph, 14.0).color(c.text_muted));
             if let Some(detail) = &entry.detail {
                 item = item.description(detail.clone());
             }
@@ -347,7 +319,7 @@ fn mount_mention_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         open,
         items,
         active,
-        "No matching agents, processes or worktrees",
+        "No matching agents, bots, or processes",
         |st: &mut AppState, i| st.conversation.mention_active = i,
         |st: &mut AppState, id, _| {
             if let Some(entry) = st.mention_candidates().into_iter().find(|e| e.id == id) {
@@ -361,7 +333,7 @@ fn mount_mention_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
 }
 
 fn usage_meter(s: &AppState) -> Option<El> {
-    let c = theme::c();
+    let c = ds::c();
     let usage = s.conversation.usage()?;
     let percent = context_percent(usage);
     let tone = usage_tone(percent);
@@ -373,9 +345,9 @@ fn usage_meter(s: &AppState) -> Option<El> {
             compact_tokens(usage.context_tokens.unwrap_or(0))
         ),
     };
-    let track = col().w(30.0).h(4.0).radius(2.0).fill(c.border_strong).child(
+    let track = col().w(24.0).h(4.0).radius(2.0).fill(c.border_strong).child(
         el()
-            .w(30.0 * (percent.unwrap_or(0) as f32 / 100.0).max(0.06))
+            .w(24.0 * (percent.unwrap_or(0) as f32 / 100.0).max(0.06))
             .h(4.0)
             .radius(2.0)
             .fill(tone),
@@ -384,6 +356,7 @@ fn usage_meter(s: &AppState) -> Option<El> {
         row()
             .key("conv-usage")
             .role("button")
+            .focusable(true)
             .label(label)
             .help(
                 conversation_cards::usage_rows(usage)
@@ -392,21 +365,24 @@ fn usage_meter(s: &AppState) -> Option<El> {
                     .collect::<Vec<_>>()
                     .join("\n"),
             )
-            .h(24.0)
+            .h(sz::BTN_XS)
             .px(6.0)
             .gap(6.0)
-            .radius(6.0)
+            .radius(r::MD)
             .center_y()
-            .fill(if open { c.chip_active } else { rune::Color::TRANSPARENT })
-            .hover_fill(c.chip_hover)
-            .press_fill(c.chip_active)
+            .fill(if open { c.chip_active } else { Color::TRANSPARENT })
+            .hover_fill(c.row_hover)
+            .press_scale(0.97)
             .on_press(|st: &mut AppState| st.conversation.usage_open = !st.conversation.usage_open)
             .child(track)
-            .children(percent.map(|percent| {
-                text(format!("{percent}%"))
-                    .font(TextStyle::new(11.5, 460.0).lh(14.0))
-                    .color(c.text_muted)
-                    .single_line()
-            })),
+            .child(
+                text(match percent {
+                    Some(pct) => format!("{pct}%"),
+                    None => compact_tokens(usage.context_tokens.unwrap_or(0)),
+                })
+                .font(ty::caption())
+                .color(c.text_muted)
+                .single_line(),
+            ),
     )
 }

@@ -6,6 +6,7 @@ use rune::{Cx, El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::Kit;
 
 use crate::components;
+use crate::ds::{r, sz, ty};
 use crate::motion;
 use crate::state::context::ProjectPageKind;
 use crate::state::shell::{MobileSection, session_waiting};
@@ -80,47 +81,50 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
     root
 }
 
+/// Vue `SidebarList.vue:43-58` phone header: 15px semibold title + 44×44 `rounded-lg` ghost icons
+/// (Bell + SquarePen, NO white or filled circle).
 fn header(s: &AppState, title: &str, subtitle: Option<String>, show_new: bool) -> El {
     let c = theme::c();
-    let mut title_row = row().w_full().min_w(0.0).gap(8.0).center_y().child(
+    let mut title_row = row().w_full().min_w(0.0).gap(4.0).center_y().child(
         text(title.to_owned())
-            .font(TextStyle::new(19.0, 660.0).lh(24.0))
+            .font(ty::sidebar_title())
             .color(c.primary)
             .grow(1.0)
             .min_w(0.0)
             .truncate(),
     );
+    title_row = title_row.child(components::bell_button(s));
     if show_new {
         title_row = title_row.child(
             row()
                 .key("mobile-new-agent")
                 .role("button")
                 .label("New agent")
-                .w(32.0)
-                .h(32.0)
-                .radius(9.0)
+                .focusable(true)
+                .w(44.0)
+                .h(44.0)
+                .radius(r::LG)
+                .continuous_corners()
                 .center()
-                .fill(c.chip_bg)
-                .hover_fill(c.chip_hover)
-                .press_fill(c.chip_active)
-                .press_scale(0.94)
+                .hover_fill(c.row_hover)
+                .press_fill(c.row_active)
+                .press_scale(0.95)
                 .on_press(|st: &mut AppState| st.open_new_agent())
-                .child(icon(&icons::PLUS, 17.0).color(c.text_soft)),
+                .child(icon(&icons::SQUARE_PEN, 18.0).color(c.text_soft)),
         );
     }
-    title_row = title_row.child(components::bell_button(s));
 
     col()
         .key("mobile-section-header")
         .w_full()
         .px(12.0)
-        .pt(10.0)
-        .pb(8.0)
+        .pt(8.0)
+        .pb(4.0)
         .gap(2.0)
         .child(title_row)
         .children(subtitle.map(|sub| {
             text(sub)
-                .font(TextStyle::new(12.0, 400.0).lh(16.0))
+                .font(ty::tool_row())
                 .color(c.text_muted)
                 .single_line()
         }))
@@ -179,12 +183,13 @@ fn threads_section(s: &AppState, _k: &Kit) -> El {
                 .key(format!("m-thread-{}", sess.id))
                 .role("button")
                 .label(sess.title.clone())
+                .focusable(true)
                 .w_full()
-                .min_h(58.0)
+                .min_h(56.0)
                 .px(10.0)
                 .py(9.0)
                 .gap(10.0)
-                .radius(11.0)
+                .radius(r::TAB)
                 .continuous_corners()
                 .items_center()
                 .fill(c.surface)
@@ -194,15 +199,19 @@ fn threads_section(s: &AppState, _k: &Kit) -> El {
                     tx.instant();
                     st.select_session(&id);
                 })
-                .child(col().pt(2.0).child(theme::status_dot(&sess.activity)))
+                .child(col().pt(2.0).child(theme::status_dot(if waiting {
+                    "question"
+                } else {
+                    sess.activity.as_str()
+                })))
                 .child(
                     col()
                         .grow(1.0)
                         .min_w(0.0)
-                        .gap(3.0)
+                        .gap(2.0)
                         .child(
                             text(sess.title.clone())
-                                .font(TextStyle::new(15.0, 540.0).lh(19.0))
+                                .font(ty::context_header())
                                 .color(c.primary)
                                 .truncate(),
                         )
@@ -212,12 +221,12 @@ fn threads_section(s: &AppState, _k: &Kit) -> El {
                                 .min_w(0.0)
                                 .center_y()
                                 .child(
-                                    icon(icons::harness_icon(&sess.harness), 12.0)
-                                        .color(c.text_faint),
+                                    icon(icons::harness_icon(&sess.harness), 13.0)
+                                        .color(c.text_muted),
                                 )
                                 .child(
                                     text(subtitle)
-                                        .font(TextStyle::new(12.5, 400.0).lh(16.0))
+                                        .font(ty::sub_135())
                                         .color(c.text_muted)
                                         .grow(1.0)
                                         .min_w(0.0)
@@ -234,7 +243,6 @@ fn threads_section(s: &AppState, _k: &Kit) -> El {
                                 .as_ref()
                                 .map(|label| components::status_label_pill(label, true)),
                         )
-                        .children(waiting.then(components::waiting_chip))
                         .children((unread > 0).then(|| components::unread_badge(unread, high)))
                         .children(sess.is_snoozed().then(components::snooze_indicator))
                         .children(sess.host.as_ref().map(|h| components::host_badge(h))),
@@ -242,18 +250,33 @@ fn threads_section(s: &AppState, _k: &Kit) -> El {
         }));
     }
 
+    // Vue `WorkbenchLayout.vue:45`: phone list sits inside a `#151515` card (`mx-1.5 mt-1.5 rounded-xl border-t white/5`).
     col()
         .key("mobile-threads")
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
         .w_full()
-        .child(header(s, "Threads", Some(subtitle), true))
-        .children(
-            components::next_waiting_pill(s)
-                .map(|pill| row().w_full().px(10.0).pb(8.0).child(pill)),
+        .px(6.0)
+        .pt(6.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .w_full()
+                .radius(r::XL)
+                .continuous_corners()
+                .clip_soft(0.0)
+                .fill(c.surface)
+                .border_sides([1.0, 0.0, 0.0, 0.0], c.tool_section)
+                .child(header(s, "Threads", Some(subtitle), true))
+                .children(
+                    components::next_waiting_pill(s)
+                        .map(|pill| row().w_full().px(10.0).pb(6.0).child(pill)),
+                )
+                .child(list),
         )
-        .child(list)
 }
 
 fn terminals_section(s: &AppState) -> El {
@@ -483,12 +506,63 @@ fn context_section(s: &AppState) -> El {
                 .child(page_link("History", ProjectPageKind::History))
                 .child(
                     row()
+                        .key("ctx-open-terminals")
+                        .role("button")
+                        .label("Terminals")
+                        .focusable(true)
+                        .h(34.0)
+                        .px(11.0)
+                        .radius(r::MD)
+                        .continuous_corners()
+                        .center()
+                        .fill(c.chip_bg)
+                        .hover_fill(c.chip_hover)
+                        .press_scale(0.96)
+                        .on_press_tx(|st: &mut AppState, tx| {
+                            tx.instant();
+                            st.open_mobile_section(MobileSection::Terminals);
+                        })
+                        .child(
+                            text("Terminals")
+                                .font(ty::tool_row_medium())
+                                .color(c.text_soft)
+                                .single_line(),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("ctx-open-diff")
+                        .role("button")
+                        .label("Diff")
+                        .focusable(true)
+                        .h(34.0)
+                        .px(11.0)
+                        .radius(r::MD)
+                        .continuous_corners()
+                        .center()
+                        .fill(c.chip_bg)
+                        .hover_fill(c.chip_hover)
+                        .press_scale(0.96)
+                        .on_press_tx(|st: &mut AppState, tx| {
+                            tx.instant();
+                            st.open_mobile_section(MobileSection::Diff);
+                        })
+                        .child(
+                            text("Diff")
+                                .font(ty::tool_row_medium())
+                                .color(c.text_soft)
+                                .single_line(),
+                        ),
+                )
+                .child(
+                    row()
                         .key("ctx-open-session-sheet")
                         .role("button")
                         .label("Session context")
+                        .focusable(true)
                         .h(34.0)
                         .px(11.0)
-                        .radius(9.0)
+                        .radius(r::MD)
                         .continuous_corners()
                         .center()
                         .fill(c.chip_bg)
@@ -501,7 +575,7 @@ fn context_section(s: &AppState) -> El {
                         })
                         .child(
                             text("Session context")
-                                .font(TextStyle::new(13.0, 500.0).lh(16.0))
+                                .font(ty::tool_row_medium())
                                 .color(c.text_soft)
                                 .single_line(),
                         ),
@@ -592,96 +666,169 @@ fn context_section(s: &AppState) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .w_full()
-        .child(header(s, "Context", None, true))
-        .child(body)
+        .px(6.0)
+        .pt(6.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .w_full()
+                .radius(r::XL)
+                .continuous_corners()
+                .clip_soft(0.0)
+                .fill(c.surface)
+                .border_sides([1.0, 0.0, 0.0, 0.0], c.tool_section)
+                .child(header(s, "Library", None, true))
+                .child(body),
+        )
 }
 
-fn nav_item(s: &AppState, section: MobileSection) -> El {
+/// One tab in Vue `PhoneTabBar.vue:108-116`:
+/// 56×28 `rounded-full bg-white/[0.12]` active pill behind 20px icon + single-line 11px label.
+fn phone_tab_item(
+    key: &'static str,
+    label: String,
+    active: bool,
+    glyph: El,
+    on_press: impl Fn(&mut AppState, &mut rune::Tx) + 'static,
+) -> El {
     let c = theme::c();
-    let active = s.shell.mobile_section == section;
-    let active_bot_name: Option<&str> = (section == MobileSection::Bots).then(|| {
-        s.bots
-            .selected()
-            .map(|b| b.name.as_str())
-            .or_else(|| s.shell.active_bot().map(|b| b.name.as_str()))
-    }).flatten();
-    let icon_color = if active { c.primary } else { c.text_muted };
-
-    let glyph = match section {
-        MobileSection::Threads => row().child(icon(&icons::COMMENT, 18.0).color(icon_color)),
-        MobileSection::Bots => match active_bot_name {
-            Some(name) => row().child(components::avatar_tile(name, 20.0)),
-            None => row().child(icon(&icons::BOT, 18.0).color(icon_color)),
-        },
-        MobileSection::Terminals => row().child(icon(&icons::TERMINAL, 18.0).color(icon_color)),
-        MobileSection::Diff => row().child(icon(&icons::BRANCH, 18.0).color(icon_color)),
-        MobileSection::Context => row().child(icon(&icons::MORE, 18.0).color(icon_color)),
-    };
-
     col()
-        .key(format!("mobile-nav-{}", section.label()))
+        .key(key)
         .role("tab")
-        .label(section.label())
+        .label(label.clone())
+        .focusable(true)
         .grow(1.0)
         .min_w(0.0)
         .items_center()
-        .gap(3.0)
-        .on_press_tx(move |st: &mut AppState, tx| {
-            tx.instant();
-            st.open_mobile_section(section);
-        })
-        .child(row().h(3.0).w_full().center().children(active.then(|| {
-            el().key("mobile-nav-pill")
-                .matched("mobile-nav-pill")
-                .matched_in_place()
-                .matched_motion(motion::INDICATOR)
-                .w(20.0)
-                .h(3.0)
-                .radius(1.5)
-                .fill(c.primary)
-        })))
-        .child(row().h(22.0).center().child(glyph))
+        .justify_center()
+        .gap(2.0)
+        .on_press_tx(on_press)
         .child(
-            text(section.label().to_owned())
-                .font(TextStyle::new(10.5, if active { 620.0 } else { 440.0 }).lh(13.0))
+            row()
+                .w(56.0)
+                .h(28.0)
+                .radius(r::FULL)
+                .center()
+                .fill(if active {
+                    c.rail_active
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .child(glyph),
+        )
+        .child(
+            text(label)
+                .font(ty::phone_tab(active))
                 .color(if active { c.primary } else { c.text_muted })
                 .single_line(),
-        )
-        .children(
-            active_bot_name.map(|name| {
-                text(short_bot_name(name))
-                    .font(TextStyle::new(9.0, 440.0).lh(11.0))
-                    .color(c.text_faint)
-                    .single_line()
-            }),
         )
 }
 
 fn short_bot_name(name: &str) -> String {
     let first = name.split_whitespace().next().unwrap_or(name);
-    if first.chars().count() > 9 {
-        format!("{}…", first.chars().take(8).collect::<String>())
+    if first.chars().count() > 10 {
+        format!("{}…", first.chars().take(9).collect::<String>())
     } else {
         first.to_owned()
     }
 }
 
+/// Vue `PhoneTabBar.vue:108-116` & Penpot Page 04:
+/// 4 tabs (`Threads`, active bot avatar + name, `Projects`, `Library`) on `#080808` (`h-14` = 56px)
+/// with **no top border**!
 fn bottom_nav(s: &AppState, bottom_pad: f32) -> El {
     let c = theme::c();
+    let threads_active = s.shell.mobile_section == MobileSection::Threads && !s.project_menu_open;
+    let bots_active = s.shell.mobile_section == MobileSection::Bots && !s.project_menu_open;
+    let projects_active = s.project_menu_open;
+    let library_active = matches!(
+        s.shell.mobile_section,
+        MobileSection::Context | MobileSection::Terminals | MobileSection::Diff
+    ) && !s.project_menu_open;
+
+    let active_bot_name: Option<&str> = s
+        .bots
+        .selected()
+        .map(|b| b.name.as_str())
+        .or_else(|| s.shell.active_bot().map(|b| b.name.as_str()));
+    let bot_label = active_bot_name
+        .map(short_bot_name)
+        .unwrap_or_else(|| "Bots".to_owned());
+    let bot_glyph = match active_bot_name {
+        Some(name) => components::avatar_tile(name, 22.0),
+        None => icon(&icons::BOT, 20.0).color(if bots_active { c.primary } else { c.text_muted }),
+    };
+
     row()
         .key("mobile-nav")
         .w_full()
-        .px(4.0)
-        .pt(5.0)
-        .pb(5.0 + bottom_pad)
+        .h(sz::PHONE_TAB_BAR_H + bottom_pad)
+        .px(6.0)
+        .pb(bottom_pad)
         .gap(2.0)
-        .fill(c.surface)
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell)
-        .children(
-            MobileSection::ALL
-                .into_iter()
-                .map(|section| nav_item(s, section)),
-        )
+        .center_y()
+        .fill(c.frame)
+        .child(phone_tab_item(
+            "mobile-nav-Threads",
+            "Threads".into(),
+            threads_active,
+            icon(&icons::MESSAGES_SQUARE, 20.0).color(if threads_active {
+                c.primary
+            } else {
+                c.text_muted
+            }),
+            |st, tx| {
+                tx.instant();
+                st.project_menu_open = false;
+                st.open_mobile_section(MobileSection::Threads);
+            },
+        ))
+        .child(phone_tab_item(
+            "mobile-nav-Bots",
+            bot_label,
+            bots_active,
+            bot_glyph,
+            |st, tx| {
+                tx.instant();
+                st.project_menu_open = false;
+                if st.shell.mobile_section == MobileSection::Bots {
+                    st.shell.bot_picker_open = !st.shell.bot_picker_open;
+                } else {
+                    st.open_mobile_section(MobileSection::Bots);
+                }
+            },
+        ))
+        .child(phone_tab_item(
+            "mobile-nav-Projects",
+            "Projects".into(),
+            projects_active,
+            icon(&icons::FOLDER, 20.0).color(if projects_active {
+                c.primary
+            } else {
+                c.text_muted
+            }),
+            |st, tx| {
+                tx.instant();
+                st.project_menu_open = !st.project_menu_open;
+            },
+        ))
+        .child(phone_tab_item(
+            "mobile-nav-Library",
+            "Library".into(),
+            library_active,
+            icon(&icons::LIBRARY, 20.0).color(if library_active {
+                c.primary
+            } else {
+                c.text_muted
+            }),
+            |st, tx| {
+                tx.instant();
+                st.project_menu_open = false;
+                st.open_mobile_section(MobileSection::Context);
+            },
+        ))
 }
 
 fn project_sheet(s: &AppState, bottom_pad: f32) -> El {

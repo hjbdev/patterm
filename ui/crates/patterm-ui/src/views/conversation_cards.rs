@@ -16,6 +16,7 @@ use rune_kit::{Kit, TextInput};
 use rune_theme_opencode::icons as glyphs;
 
 use crate::components::forms;
+use crate::ds::{r, ty};
 use crate::motion;
 use crate::state::conversation::{answer_key, field_key};
 use crate::state::AppState;
@@ -33,8 +34,9 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
     if let Some(card) = close_card(s, k) {
         out.push(card);
     }
-    for permission in s.conversation.permissions() {
-        out.push(permission_card(s, k, permission, mobile));
+    let perms = s.conversation.permissions();
+    if let Some(first_perm) = perms.first() {
+        out.push(permission_card(s, k, first_perm, perms.len(), mobile));
     }
     for request in s.conversation.questions() {
         out.push(question_card(s, k, request, mobile));
@@ -57,14 +59,14 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
 }
 
 // ---------------------------------------------------------------------------
-// Shared card chrome
+// Shared card chrome (Vue `rounded-xl border-border bg-background p-4 shadow-sm`)
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tone {
     Primary,
     Neutral,
-    Danger,
+    Ghost,
 }
 
 fn shell(key: impl Into<String>) -> El {
@@ -73,13 +75,13 @@ fn shell(key: impl Into<String>) -> El {
         .key(key.into())
         .w_full()
         .min_w(0.0)
-        .gap(8.0)
-        .padding(12.0)
-        .radius(12.0)
+        .gap(10.0)
+        .padding(16.0)
+        .radius(r::XL)
         .continuous_corners()
-        .fill(c.popover)
-        .border(1.0, c.border_subtle)
-        .shadow(1.0, 10.0, rune::Color::BLACK.alpha(0.28))
+        .fill(c.surface)
+        .border(1.0, c.border)
+        .shadow(0.0, 2.0, rune::Color::BLACK.alpha(0.28))
 }
 
 fn header(glyph: &'static rune::Icon, tint: rune::Color, title: &str, tag: Option<String>) -> El {
@@ -92,7 +94,7 @@ fn header(glyph: &'static rune::Icon, tint: rune::Color, title: &str, tag: Optio
         .child(icon(glyph, 14.0).color(tint))
         .child(
             text(title.to_owned())
-                .font(TextStyle::new(13.0, 560.0).lh(18.0))
+                .font(ty::ui_control())
                 .color(c.primary)
                 .grow(1.0)
                 .min_w(0.0)
@@ -103,12 +105,12 @@ fn header(glyph: &'static rune::Icon, tint: rune::Color, title: &str, tag: Optio
                 .h(20.0)
                 .max_w(190.0)
                 .px(7.0)
-                .radius(10.0)
+                .radius(r::FULL)
                 .center()
                 .fill(c.chip_bg)
                 .child(
                     text(tag)
-                        .font(TextStyle::new(11.5, 460.0).lh(14.0))
+                        .font(ty::host_badge())
                         .color(c.text_muted)
                         .truncate(),
                 )
@@ -124,9 +126,12 @@ fn card_button(
     k: &Kit,
 ) -> El {
     let btn = match tone {
-        Tone::Primary => forms::compact_primary_button(label, disabled, on_press, k),
-        Tone::Neutral => forms::compact_secondary_button(label, disabled, on_press, k),
-        Tone::Danger => forms::compact_danger_button(label, disabled, on_press, k),
+        Tone::Primary => forms::xs_primary_button(label, disabled, on_press, k),
+        Tone::Neutral => forms::xs_secondary_button(label, disabled, on_press, k),
+        Tone::Ghost => {
+            let _ = disabled;
+            forms::xs_ghost_button(label, on_press, k)
+        }
     };
     btn.key(key.into())
 }
@@ -137,48 +142,66 @@ fn note(kind: &str, body: &str, danger: bool) -> El {
         .key(format!("note-{kind}"))
         .w_full()
         .min_w(0.0)
-        .font(TextStyle::new(12.0, 400.0).lh(17.0))
+        .font(ty::caption())
         .color(if danger { c.danger } else { c.text_muted })
         .wrap()
         .selectable(true)
 }
 
+/// Vue `IntegratedConversation.vue:65`: `pre rounded-lg bg-muted/40 px-3 py-2 font-mono text-xs leading-5`.
 fn mono_block(key: impl Into<String>, body: impl Into<String>, danger: bool) -> El {
     let c = theme::c();
     text(body.into())
         .key(key.into())
         .w_full()
         .min_w(0.0)
-        .px(10.0)
-        .py(7.0)
-        .radius(8.0)
+        .px(12.0)
+        .py(8.0)
+        .radius(r::LG)
         .continuous_corners()
-        .fill(c.tool_block_bg)
-        .border(1.0, c.border_subtle)
-        .font(TextStyle::new(12.0, 400.0).mono().lh(18.0))
+        .fill(c.muted.alpha(0.40))
+        .font(ty::mono_xs())
         .color(if danger { c.danger } else { c.text_soft })
         .wrap()
         .selectable(true)
 }
 
 // ---------------------------------------------------------------------------
-// Approval
+// Approval (Vue `IntegratedConversation.vue:38-87` & Penpot Page 03)
 // ---------------------------------------------------------------------------
 
-fn permission_card(s: &AppState, k: &Kit, permission: &Permission, mobile: bool) -> El {
+fn permission_card(
+    s: &AppState,
+    k: &Kit,
+    permission: &Permission,
+    total_count: usize,
+    mobile: bool,
+) -> El {
     let c = theme::c();
     let request_id = permission.id.clone();
 
     let mut body: Vec<El> = Vec::new();
-    body.push(header(
-        &icons::WARNING,
-        c.warning,
-        "Approval required",
-        permission.tool_kind.clone(),
-    ));
-    body.push(note("perm-action", &permission.action, false));
+    // Vue shows muted xs "1 of N requests" above the 14/500 action text (no `?` icon or title).
+    if total_count > 1 {
+        body.push(
+            text(format!("1 of {total_count} requests"))
+                .font(ty::caption())
+                .color(c.text_muted)
+                .single_line(),
+        );
+    }
+    body.push(
+        text(permission.action.clone())
+            .key("note-perm-action")
+            .w_full()
+            .min_w(0.0)
+            .font(ty::ui_control())
+            .color(c.primary)
+            .wrap()
+            .selectable(true),
+    );
     if let Some(command) = &permission.command {
-        body.push(mono_block("perm-command", format!("$ {command}"), false));
+        body.push(mono_block("perm-command", command.clone(), false));
     }
     if let Some(patch) = &permission.patch {
         body.push(mono_block("perm-patch", cap_lines(patch, 14), false));
@@ -204,8 +227,8 @@ fn permission_card(s: &AppState, k: &Kit, permission: &Permission, mobile: bool)
             text(format!("in {}", shorten_path(cwd)))
                 .w_full()
                 .min_w(0.0)
-                .font(TextStyle::new(11.5, 400.0).lh(15.0))
-                .color(c.text_faint)
+                .font(ty::host_badge())
+                .color(c.text_muted)
                 .truncate(),
         );
     }
@@ -214,11 +237,11 @@ fn permission_card(s: &AppState, k: &Kit, permission: &Permission, mobile: bool)
         let draft = s.conversation.reject_note.clone();
         body.push(
             TextInput::new(&draft)
-                .placeholder("Optional note for the agent if you reject")
+                .placeholder("Optional note for the agent if you deny")
                 .label("Rejection note")
                 .width(None)
-                .height(30.0)
-                .text_style(TextStyle::new(12.5, 400.0).lh(17.0))
+                .height(32.0)
+                .text_style(ty::compact())
                 .on_edit(|st: &mut AppState| &mut st.conversation.reject_note)
                 .build(k),
         );
@@ -237,19 +260,20 @@ fn permission_card(s: &AppState, k: &Kit, permission: &Permission, mobile: bool)
     let reject_label = permission
         .reject_label
         .clone()
-        .unwrap_or_else(|| "Reject".into());
+        .unwrap_or_else(|| "Deny".into());
 
+    // Vue `IntegratedConversation.vue:85-87`: `h-7` (28px) buttons:
+    // ghost `Deny` (foreground text) · secondary `Always allow` · primary `Allow once` on right.
     let mut buttons = row()
         .w_full()
         .min_w(0.0)
         .gap(8.0)
-        .center_y()
-        .children((!mobile).then(|| spacer()));
+        .center_y();
     let reject_id = request_id.clone();
     buttons = buttons.child(card_button(
         format!("perm-reject-{}", permission.id),
         reject_label,
-        Tone::Danger,
+        Tone::Ghost,
         false,
         move |st: &mut AppState| {
             st.reply_permission(&reject_id, PermissionChoice::Reject);
@@ -287,7 +311,29 @@ fn permission_card(s: &AppState, k: &Kit, permission: &Permission, mobile: bool)
     }
     body.push(buttons);
 
-    shell(format!("perm-card-{}", permission.id)).children(body)
+    let card = shell(format!("perm-card-{}", permission.id)).children(body);
+    if total_count > 1 {
+        // Vue `IntegratedConversation.vue:38-39`: stacked depth card peeking 4px below (`inset-x-1.5`).
+        col()
+            .key(format!("perm-stack-{}", permission.id))
+            .w_full()
+            .min_w(0.0)
+            .child(card)
+            .child(
+                row()
+                    .w_full()
+                    .px(6.0)
+                    .child(
+                        el().w_full()
+                            .h(4.0)
+                            .corners([0.0, 0.0, r::XL, r::XL])
+                            .fill(c.surface)
+                            .border_sides([0.0, 1.0, 1.0, 1.0], c.border),
+                    ),
+            )
+    } else {
+        card
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -18,6 +18,7 @@ use rune::{Cursor, Cx, El, col, el, icon, row, spacer};
 use rune_kit::Kit;
 
 use crate::components;
+use crate::ds::{r, sz};
 use crate::motion;
 use crate::state::{AppState, ConnState, Tab};
 use crate::theme::{self, icons};
@@ -87,7 +88,7 @@ fn mode_rail(s: &AppState) -> El {
 
     col()
         .key("mode-rail")
-        .w(56.0)
+        .w(sz::RAIL_W)
         .h_full()
         .py(10.0)
         .items_center()
@@ -100,7 +101,7 @@ fn mode_rail(s: &AppState) -> El {
                 .child(rail_btn(
                     s,
                     Tab::Conversation,
-                    &icons::COMMENT,
+                    &icons::MESSAGES_SQUARE,
                     "Conversation",
                 ))
                 .child(rail_btn(
@@ -112,7 +113,7 @@ fn mode_rail(s: &AppState) -> El {
                 .child(rail_btn(s, Tab::Terminal, &icons::TERMINAL, "Terminals"))
                 .child(rail_btn(s, Tab::Diff, &icons::BRANCH, "Diff Review"))
                 .child(rail_btn(s, Tab::Figure, &icons::CUBE, "Figures"))
-                .child(rail_btn(s, Tab::ProjectPages, &icons::FOLDER, "Project pages")),
+                .child(rail_btn(s, Tab::ProjectPages, &icons::LIBRARY, "Library")),
         )
         .child(spacer())
         .child(
@@ -128,9 +129,10 @@ fn mode_rail(s: &AppState) -> El {
                         .role("button")
                         .label("Toggle session context")
                         .help("Session context")
+                        .focusable(true)
                         .w(36.0)
                         .h(36.0)
-                        .radius(10.0)
+                        .radius(r::XL)
                         .continuous_corners()
                         .center()
                         .fill(if s.context.sidebar_open {
@@ -149,7 +151,7 @@ fn mode_rail(s: &AppState) -> El {
                             }
                         })
                         .child(
-                            icon(&context_sidebar::icons::TODO, 16.0).color(
+                            icon(&icons::LIST_TODO, 16.0).color(
                                 if s.context.sidebar_open {
                                     c.primary
                                 } else {
@@ -165,7 +167,7 @@ fn mode_rail(s: &AppState) -> El {
                         .center()
                         .gap(4.0)
                         .help(s.conn_detail.clone())
-                        .child(el().w(7.0).h(7.0).radius(3.5).fill(conn_dot_color)),
+                        .child(el().w(7.0).h(7.0).radius(r::FULL).fill(conn_dot_color)),
                 )
                 .child(
                     row()
@@ -173,9 +175,10 @@ fn mode_rail(s: &AppState) -> El {
                         .role("button")
                         .label("Reconnect to server")
                         .help("Reconnect / Refresh")
+                        .focusable(true)
                         .w(36.0)
                         .h(36.0)
-                        .radius(10.0)
+                        .radius(r::XL)
                         .continuous_corners()
                         .center()
                         .fill(c.frame)
@@ -199,7 +202,7 @@ fn rail_btn(s: &AppState, tab: Tab, glyph: &'static rune::Icon, label: &str) -> 
                 .matched_in_place()
                 .matched_motion(motion::INDICATOR)
                 .pin(Some(0.0), Some(10.0), None, None)
-                .w(3.0)
+                .w(4.0)
                 .h(20.0)
                 .corners([0.0, 2.0, 2.0, 0.0])
                 .fill(c.primary),
@@ -211,9 +214,10 @@ fn rail_btn(s: &AppState, tab: Tab, glyph: &'static rune::Icon, label: &str) -> 
             .role("tab")
             .label(label)
             .help(label)
+            .focusable(true)
             .w(40.0)
             .h(40.0)
-            .radius(11.0)
+            .radius(r::XL)
             .continuous_corners()
             .center()
             .fill(if active { c.rail_active } else { c.frame })
@@ -249,7 +253,7 @@ pub(crate) fn workspace_card(
         .min_w(0.0)
         .min_h(0.0)
         .w_full()
-        .radius(12.0)
+        .radius(r::XL)
         .continuous_corners()
         .clip_soft(0.0)
         .instant_changes()
@@ -432,29 +436,26 @@ mod verification {
         let mut state = AppState::demo();
         state.tab = Tab::Conversation;
         state.conversation = ConversationUiState::demo_shell();
-        state.conversation.select_mut("reasoning").open();
+        // All composer selectors (model, reasoning, mode) use ONE unified Combobox primitive
+        // matching Vue `IntegratedControlPicker.vue` so their popover borders & surfaces never diverge.
+        state
+            .conversation
+            .combo_mut("reasoning")
+            .step(ComboboxEvent::Toggle {
+                current: Some("medium"),
+            });
 
         let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
 
-        // Select mounts its anchored listbox menu strictly inside the viewport.
-        let menu = rt
-            .elements()
-            .into_iter()
-            .find(|e| {
-                !e.exiting
-                    && e.key
-                        .as_deref()
-                        .is_some_and(|k| k.starts_with("conv-sel-reasoning-") && k != "conv-sel-reasoning-trigger" && k != "conv-sel-reasoning-scrim")
-            })
-            .expect("reasoning select overlay should be mounted");
-        assert_in_viewport(&menu, 1280.0, 800.0, 320.0, "reasoning select");
+        let menu = find_live(&rt, "conv-sel-reasoning-content")
+            .expect("reasoning combobox popover should be mounted");
+        assert_in_viewport(&menu, 1280.0, 800.0, 320.0, "reasoning combobox");
 
-        // Focus enters the first option ("low"); Down twice -> "high", Enter chooses & closes.
-        send_key(&mut rt, Key::Down);
+        // Down steps from "medium" -> "high", Enter chooses & closes.
         send_key(&mut rt, Key::Down);
         send_key(&mut rt, Key::Enter);
-        assert!(!rt.state.conversation.select("reasoning").is_open());
+        assert!(!rt.state.conversation.combo("reasoning").is_open());
         let val = rt
             .state
             .conversation
@@ -464,27 +465,39 @@ mod verification {
             .map(|s| s.value.as_str());
         assert_eq!(val, Some("high"));
 
-        // Re-open, Home -> "low", Enter chooses & closes.
-        rt.update(|s, _| s.conversation.select_mut("reasoning").open());
+        // Re-open, type "low", Enter chooses & closes.
+        rt.update(|s, _| {
+            s.conversation
+                .combo_mut("reasoning")
+                .step(ComboboxEvent::Toggle {
+                    current: Some("high"),
+                });
+        });
         settle(&mut rt);
-        send_key(&mut rt, Key::Home);
+        send_key(&mut rt, Key::Text("low".into()));
         send_key(&mut rt, Key::Enter);
-        assert!(!rt.state.conversation.select("reasoning").is_open());
-        let after_home = rt
+        assert!(!rt.state.conversation.combo("reasoning").is_open());
+        let after_filter = rt
             .state
             .conversation
             .selectors()
             .iter()
             .find(|s| s.id == "reasoning")
             .map(|s| s.value.as_str());
-        assert_eq!(after_home, Some("low"));
+        assert_eq!(after_filter, Some("low"));
 
         // Re-open and press Escape -> closes without changing selection.
-        rt.update(|s, _| s.conversation.select_mut("reasoning").open());
+        rt.update(|s, _| {
+            s.conversation
+                .combo_mut("reasoning")
+                .step(ComboboxEvent::Toggle {
+                    current: Some("low"),
+                });
+        });
         settle(&mut rt);
-        assert!(rt.state.conversation.select("reasoning").is_open());
+        assert!(rt.state.conversation.combo("reasoning").is_open());
         send_key(&mut rt, Key::Escape);
-        assert!(!rt.state.conversation.select("reasoning").is_open());
+        assert!(!rt.state.conversation.combo("reasoning").is_open());
         let after_esc = rt
             .state
             .conversation

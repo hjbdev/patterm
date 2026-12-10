@@ -15,12 +15,6 @@ use crate::theme::{self, icons as kit_icons};
 pub(crate) mod icons {
     use rune::Icon;
 
-    pub static TODO: Icon = Icon {
-        name: "context-todo",
-        view: 24.0,
-        body: r#"<rect x="3" y="4.5" width="18" height="15" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M7.5 12.2l3 3 6-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
-    };
-
     pub static NOTE: Icon = Icon {
         name: "context-note",
         view: 24.0,

@@ -3,10 +3,11 @@
 //! (`SegmentedControl`, `Checkbox`, `Button`), and `components::searchable_select` (`Combobox`).
 
 use patterm_protocol::harnesses::HarnessId;
-use rune::{El, TextStyle, col, row, text};
+use rune::{El, col, row, text};
 use rune_kit::{ComboboxOption, Kit, Placement, TextArea, TextInput};
 
 use crate::components::{self, forms};
+use crate::ds::ty;
 use crate::state::shell::preset_models;
 use crate::state::{AppState, ConnState};
 use crate::theme::{self, icons};
@@ -112,7 +113,7 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
                 .child(components::avatar_tile(&project_name, 22.0))
                 .child(
                     text(project_name)
-                        .font(TextStyle::new(12.5, 520.0).lh(16.0))
+                        .font(ty::compact_125())
                         .color(c.text_soft)
                         .truncate(),
                 )
@@ -158,7 +159,7 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         )
         .children(s.shell.launch_error.clone().map(|err| {
             text(err)
-                .font(TextStyle::new(12.5, 440.0).lh(16.0))
+                .font(ty::caption())
                 .color(c.danger)
                 .wrap()
         }));
@@ -266,7 +267,7 @@ pub fn mount_new_project(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El
         ))
         .children(s.shell.project_error.clone().map(|err| {
             text(err)
-                .font(TextStyle::new(12.5, 440.0).lh(16.0))
+                .font(ty::caption())
                 .color(c.danger)
                 .wrap()
         }));

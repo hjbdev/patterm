@@ -1,10 +1,11 @@
 //! Desktop sidebar matching Patterm's borderless dark-zinc panel beside the floating card.
 
 use patterm_protocol::notifications::NotificationUrgency;
-use rune::{El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune::{El, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{ComboboxOption, Kit, Placement};
 
 use crate::components;
+use crate::ds::{r, sz, ty};
 use crate::motion;
 use crate::state::shell::session_waiting;
 use crate::state::{AppState, ConnState, Tab};
@@ -56,12 +57,13 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .key("sb-proj-toggle")
         .role("button")
         .label(format!("Switch project ({proj_name})"))
+        .focusable(true)
         .w_full()
         .min_w(0.0)
         .h(38.0)
         .px(6.0)
         .gap(8.0)
-        .radius(8.0)
+        .radius(r::MD)
         .continuous_corners()
         .center_y()
         .fill(if proj_open { c.row_active } else { c.frame })
@@ -75,20 +77,20 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .gap(1.0)
                 .child(
                     text(proj_name)
-                        .font(TextStyle::new(13.5, 560.0).lh(17.0))
+                        .font(ty::section_title())
                         .color(c.primary)
                         .truncate(),
                 )
                 .children(proj_host.map(|h| {
                     text(format!("on {h}"))
-                        .font(TextStyle::new(11.0, 400.0).lh(13.0))
-                        .color(c.text_faint)
+                        .font(ty::host_badge())
+                        .color(c.text_muted_80)
                         .single_line()
                 })),
         )
         .children((!proj_sessions.is_empty()).then(|| {
             text(format!("{}", proj_sessions.len()))
-                .font(TextStyle::new(12.0, 500.0).lh(14.0))
+                .font(ty::caption_medium())
                 .color(c.text_muted)
                 .single_line()
         }))
@@ -98,6 +100,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .key("sb-proj-new")
         .role("button")
         .label("New project")
+        .focusable(true)
         .w_full()
         .px(10.0)
         .py(8.0)
@@ -109,10 +112,10 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             st.shell.project_combo.close();
             st.open_new_project();
         })
-        .child(icon(&icons::PLUS, 13.0).color(c.text_muted))
+        .child(icon(&icons::PLUS, 14.0).color(c.text_muted))
         .child(
             text("New project…")
-                .font(TextStyle::new(12.5, 440.0).lh(16.0))
+                .font(ty::compact())
                 .color(c.text_soft)
                 .grow(1.0)
                 .single_line(),
@@ -126,7 +129,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         active_proj,
         "Project",
         "Search projects…",
-        242.0,
+        280.0,
         Placement::BottomStart,
         Some(proj_trigger),
         Some(new_project_footer),
@@ -143,14 +146,14 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let switcher_col = col().key("sb-proj-header").w_full().gap(4.0).child(
         row()
             .w_full()
-            .gap(3.0)
+            .gap(4.0)
             .center_y()
             .child(proj_picker)
             .child(components::icon_button(
                 "sb-new-project",
                 &icons::PLUS,
                 "New project",
-                28.0,
+                32.0,
                 |st: &mut AppState| st.open_new_project(),
             )),
     );
@@ -165,6 +168,11 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             let subtitle = components::session_subtitle(sess);
             let unread = s.shell.unread_for(&sess.process_id);
             let waiting = session_waiting(sess);
+            let row_activity = if waiting {
+                "question"
+            } else {
+                sess.activity.as_str()
+            };
 
             row()
                 .key(format!("sess-row-{}", sess.id))
@@ -176,12 +184,14 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .key(format!("sess-{}", sess.id))
                         .role("button")
                         .label(sess.title.clone())
+                        .focusable(true)
                         .grow(1.0)
                         .min_w(0.0)
+                        .min_h(sz::SIDEBAR_ROW_H)
                         .px(8.0)
-                        .py(7.0)
-                        .gap(8.0)
-                        .radius(8.0)
+                        .py(6.0)
+                        .gap(10.0)
+                        .radius(r::TAB)
                         .continuous_corners()
                         .items_start()
                         .fill(if selected { c.row_active } else { c.frame })
@@ -190,23 +200,40 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             tx.instant();
                             st.select_session(&id);
                         })
-                        .child(col().pt(3.0).child(theme::status_dot(&sess.activity)))
+                        .child(col().pt(2.0).child(theme::status_dot(row_activity)))
                         .child(
                             col()
                                 .grow(1.0)
                                 .min_w(0.0)
                                 .gap(2.0)
                                 .child(
-                                    text(sess.title.clone())
-                                        .font(
-                                            TextStyle::new(
-                                                13.6,
-                                                if selected { 540.0 } else { 440.0 },
-                                            )
-                                            .lh(18.0),
+                                    row()
+                                        .w_full()
+                                        .min_w(0.0)
+                                        .gap(6.0)
+                                        .center_y()
+                                        .child(
+                                            text(sess.title.clone())
+                                                .font(if selected {
+                                                    ty::ui_control()
+                                                } else {
+                                                    ty::body()
+                                                })
+                                                .color(if selected {
+                                                    c.primary
+                                                } else {
+                                                    c.text_soft
+                                                })
+                                                .grow(1.0)
+                                                .min_w(0.0)
+                                                .truncate(),
                                         )
-                                        .color(if selected { c.primary } else { c.text_soft })
-                                        .truncate(),
+                                        // Vue `SidebarFamily.vue:43`: StatusLabelPill dot mode (8px).
+                                        .children(
+                                            sess.status_label
+                                                .as_ref()
+                                                .map(|label| components::status_label_pill(label, true)),
+                                        ),
                                 )
                                 .child(
                                     row()
@@ -214,41 +241,24 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                                         .min_w(0.0)
                                         .center_y()
                                         .child(
-                                            icon(icons::harness_icon(&sess.harness), 11.5)
-                                                .color(c.text_faint),
+                                            icon(icons::harness_icon(&sess.harness), 12.0)
+                                                .color(c.text_muted),
                                         )
                                         .child(
                                             text(subtitle)
-                                                .font(TextStyle::new(11.5, 400.0).lh(15.0))
+                                                .font(ty::caption())
                                                 .color(c.text_muted)
                                                 .grow(1.0)
                                                 .min_w(0.0)
                                                 .truncate(),
                                         )
                                         .children(sess.is_snoozed().then(components::snooze_indicator)),
-                                )
-                                .children(sess.status_label.as_ref().map(|label| {
-                                    row()
-                                        .pt(1.0)
-                                        .child(components::status_label_pill(label, false))
-                                })),
+                                ),
                         )
                         .child(
                             col()
                                 .gap(3.0)
                                 .items_end()
-                                .children(waiting.then(|| {
-                                    el().w(7.0).h(7.0).radius(3.5).fill(c.warning).help(
-                                        sess.asking
-                                            .clone()
-                                            .or_else(|| {
-                                                sess.close_request
-                                                    .as_ref()
-                                                    .map(|req| req.summary.clone())
-                                            })
-                                            .unwrap_or_else(|| "Waiting on you".into()),
-                                    )
-                                }))
                                 .children(
                                     (unread > 0).then(|| components::unread_badge(unread, high)),
                                 )
@@ -259,8 +269,9 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     row()
                         .w(24.0)
                         .h(24.0)
-                        .radius(7.0)
+                        .radius(r::TAB)
                         .center()
+                        .focusable(true)
                         .hover_fill(c.row_hover)
                         .press_fill(c.row_active)
                         .press_scale(0.94)
@@ -268,7 +279,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .role("button")
                         .label(format!("Close {}", sess.title))
                         .on_press(move |st: &mut AppState| st.ask_close_session(&close_id))
-                        .child(icon(&icons::CLOSE, 12.0).color(c.text_faint)),
+                        .child(icon(&icons::CLOSE, 12.0).color(c.text_muted)),
                 )
         }));
 
@@ -292,24 +303,26 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .key(format!("proc-{}", p.id))
                             .role("button")
                             .label(p.name.clone())
+                            .focusable(true)
                             .grow(1.0)
                             .min_w(0.0)
+                            .h(sz::SIDEBAR_ROW_H)
                             .px(8.0)
-                            .py(6.0)
-                            .gap(8.0)
-                            .radius(8.0)
+                            .gap(10.0)
+                            .radius(r::TAB)
                             .continuous_corners()
                             .center_y()
                             .fill(if selected { c.row_active } else { c.frame })
                             .hover_fill(c.row_hover)
                             .on_press(move |st: &mut AppState| st.select_pty(&pty_id))
-                            .child(icon(&icons::TERMINAL, 13.5).color(c.text_muted))
+                            .child(icon(&icons::TERMINAL, 14.0).color(c.text_muted))
                             .child(
                                 text(p.name.clone())
-                                    .font(
-                                        TextStyle::new(13.0, if selected { 520.0 } else { 440.0 })
-                                            .lh(17.0),
-                                    )
+                                    .font(if selected {
+                                        ty::ui_control()
+                                    } else {
+                                        ty::body()
+                                    })
                                     .color(if selected { c.primary } else { c.text_soft })
                                     .grow(1.0)
                                     .min_w(0.0)
@@ -321,8 +334,9 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                         row()
                             .w(24.0)
                             .h(24.0)
-                            .radius(7.0)
+                            .radius(r::TAB)
                             .center()
+                            .focusable(true)
                             .hover_fill(c.row_hover)
                             .press_fill(c.row_active)
                             .press_scale(0.94)
@@ -330,7 +344,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                             .role("button")
                             .label(format!("Close {}", p.name))
                             .on_press(move |st: &mut AppState| st.ask_close_process(&close_id))
-                            .child(icon(&icons::CLOSE, 12.0).color(c.text_faint)),
+                            .child(icon(&icons::CLOSE, 12.0).color(c.text_muted)),
                     )
             }))
     });
@@ -347,22 +361,25 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .key(format!("wt-{}", w.id))
                     .role("button")
                     .label(w.branch.clone())
+                    .focusable(true)
                     .w_full()
+                    .h(sz::SIDEBAR_ROW_H)
                     .px(8.0)
-                    .py(6.0)
-                    .gap(8.0)
-                    .radius(8.0)
+                    .gap(10.0)
+                    .radius(r::TAB)
                     .continuous_corners()
                     .center_y()
                     .fill(if selected { c.row_active } else { c.frame })
                     .hover_fill(c.row_hover)
                     .on_press(move |st: &mut AppState| st.select_worktree(&wt_id))
-                    .child(icon(&icons::BRANCH, 13.5).color(c.text_muted))
+                    .child(icon(&icons::FOLDER_GIT_2, 14.0).color(c.text_muted))
                     .child(
                         text(w.branch.clone())
-                            .font(
-                                TextStyle::new(13.0, if selected { 520.0 } else { 440.0 }).lh(17.0),
-                            )
+                            .font(if selected {
+                                ty::ui_control()
+                            } else {
+                                ty::body()
+                            })
                             .color(if selected { c.primary } else { c.text_soft })
                             .grow(1.0)
                             .min_w(0.0)
@@ -376,7 +393,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .grow(1.0)
         .min_h(0.0)
         .w_full()
-        .gap(16.0)
+        .gap(14.0)
         .instant_changes()
         .scroll(ScrollSpec::default())
         .child(
@@ -391,7 +408,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     "sb-new-agent",
                     &icons::PLUS,
                     "New agent",
-                    24.0,
+                    32.0,
                     |st: &mut AppState| st.open_new_agent(),
                 )),
         )
@@ -405,7 +422,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         ConnState::Connecting => ("Connecting", c.warning),
         ConnState::AuthRequired => ("Locked", c.warning),
         ConnState::Disconnected => ("Offline", c.danger),
-        ConnState::Demo => ("Offline Demo", c.text_faint),
+        ConnState::Demo => ("Offline Demo", c.text_muted),
     };
 
     let footer = row()
@@ -416,10 +433,10 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .gap(6.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell)
-        .child(el().w(6.5).h(6.5).radius(3.25).fill(conn_dot))
+        .child(el().w(6.5).h(6.5).radius(r::FULL).fill(conn_dot))
         .child(
             text(conn_label)
-                .font(TextStyle::new(12.0, 440.0).lh(15.0))
+                .font(ty::caption())
                 .color(c.text_muted)
                 .single_line(),
         )
@@ -428,15 +445,16 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             row()
                 .role("button")
                 .label("Reconnect")
+                .focusable(true)
                 .px(8.0)
                 .py(4.0)
-                .radius(6.0)
+                .radius(r::MD)
                 .fill(c.chip_bg)
                 .hover_fill(c.chip_hover)
                 .on_press(|st: &mut AppState| st.reconnect())
                 .child(
                     text("Reconnect")
-                        .font(TextStyle::new(11.5, 500.0).lh(14.0))
+                        .font(ty::caption_medium())
                         .color(c.text_soft)
                         .single_line(),
                 )
@@ -444,7 +462,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     col()
         .key("sidebar-panel")
-        .w(258.0)
+        .w(sz::SIDEBAR_W)
         .h_full()
         .min_h(0.0)
         .py(8.0)

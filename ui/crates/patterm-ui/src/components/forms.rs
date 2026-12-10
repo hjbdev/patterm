@@ -1,27 +1,25 @@
 //! Reusable, keyboard-accessible form controls backed by `rune_kit`
-//! (`Button`, `Checkbox`, `RadioGroup`, `Switch`, `SegmentedControl`).
-//!
-//! Always compose views out of these primitives rather than hand-rolling raw
-//! `row().fill().on_press(...)` buttons, checkboxes, radios, switches, or tab bars.
+//! (`Button`, `Checkbox`, `RadioGroup`, `Switch`, `SegmentedControl`), tuned 1:1 to Penpot
+//! Page 02 Core Primitives.
 
-use rune::{El, Icon, TextStyle, Tx, text};
+use rune::{El, Icon, Tx, row, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Kit, RadioGroup, RadioItem, RadioSurface,
     SegmentedControl, Switch,
 };
 
-use crate::theme;
+use crate::ds::{self, r, sz, ty};
 
-/// Consistent muted form-field label.
+/// Consistent muted form-field label (`12px / 500`).
 pub fn field_label(label: impl Into<String>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     text(label.into())
-        .font(TextStyle::new(11.5, 560.0).lh(15.0))
+        .font(ty::compact())
         .color(c.text_muted)
         .single_line()
 }
 
-/// Primary call-to-action button (`ButtonVariant::Contrast`).
+/// Primary call-to-action button (`h-9` 36px, `#FAFAFA` fill, `#18181B` text, `r=10.8`).
 pub fn primary_button<S: 'static>(
     label: impl Into<String>,
     disabled: bool,
@@ -36,7 +34,7 @@ pub fn primary_button<S: 'static>(
         .build(k)
 }
 
-/// Compact primary button for dense card footers and inline bars.
+/// Small primary button (`h-8` 32px, `size="sm"`).
 pub fn compact_primary_button<S: 'static>(
     label: impl Into<String>,
     disabled: bool,
@@ -51,7 +49,22 @@ pub fn compact_primary_button<S: 'static>(
         .build(k)
 }
 
-/// Secondary neutral button (`ButtonVariant::Neutral`).
+/// Extra-compact primary button (`h-7` 28px — PermissionCard `Allow once`).
+pub fn xs_primary_button<S: 'static>(
+    label: impl Into<String>,
+    disabled: bool,
+    on_press: impl Fn(&mut S) + 'static,
+    k: &Kit,
+) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::Small)
+        .disabled(disabled)
+        .on_press(on_press)
+        .build(k)
+}
+
+/// Secondary neutral button (`h-9` 36px, `#27272A` fill, borderless, `r=10.8`).
 pub fn secondary_button<S: 'static>(
     label: impl Into<String>,
     disabled: bool,
@@ -66,7 +79,7 @@ pub fn secondary_button<S: 'static>(
         .build(k)
 }
 
-/// Compact secondary button for card toolbars and inline actions.
+/// Small secondary button (`h-8` 32px, `size="sm"`).
 pub fn compact_secondary_button<S: 'static>(
     label: impl Into<String>,
     disabled: bool,
@@ -81,7 +94,22 @@ pub fn compact_secondary_button<S: 'static>(
         .build(k)
 }
 
-/// Quiet ghost button (`ButtonVariant::Ghost`).
+/// Extra-compact secondary button (`h-7` 28px — PermissionCard `Always allow`).
+pub fn xs_secondary_button<S: 'static>(
+    label: impl Into<String>,
+    disabled: bool,
+    on_press: impl Fn(&mut S) + 'static,
+    k: &Kit,
+) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Small)
+        .disabled(disabled)
+        .on_press(on_press)
+        .build(k)
+}
+
+/// Quiet ghost button (`h-8` 32px, borderless, foreground text).
 pub fn ghost_button<S: 'static>(
     label: impl Into<String>,
     on_press: impl Fn(&mut S) + 'static,
@@ -94,37 +122,85 @@ pub fn ghost_button<S: 'static>(
         .build(k)
 }
 
-/// Destructive button (`ButtonVariant::Danger`).
+/// Extra-compact ghost button (`h-7` 28px — PermissionCard `Deny`, Terminal header actions).
+pub fn xs_ghost_button<S: 'static>(
+    label: impl Into<String>,
+    on_press: impl Fn(&mut S) + 'static,
+    k: &Kit,
+) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press(on_press)
+        .build(k)
+}
+
+/// Destructive button (`h-9` 36px, `#F87171` fill, `#151515` text, borderless).
+/// Matches Vue `Button.vue` `variant="destructive"` (`bg-destructive text-destructive-foreground`).
 pub fn danger_button<S: 'static>(
     label: impl Into<String>,
     disabled: bool,
     on_press: impl Fn(&mut S) + 'static,
-    k: &Kit,
+    _k: &Kit,
 ) -> El {
-    Button::new(label)
-        .variant(ButtonVariant::Danger)
-        .control_size(ControlSize::Large)
-        .disabled(disabled)
-        .on_press(on_press)
-        .build(k)
+    destructive_button_inner(
+        label.into(),
+        sz::BTN_DEFAULT,
+        16.0,
+        ty::ui_control(),
+        disabled,
+        on_press,
+    )
 }
 
-/// Compact destructive button for inline reject/cancel/stop actions.
+/// Small destructive button (`h-8` 32px).
 pub fn compact_danger_button<S: 'static>(
     label: impl Into<String>,
     disabled: bool,
     on_press: impl Fn(&mut S) + 'static,
-    k: &Kit,
+    _k: &Kit,
 ) -> El {
-    Button::new(label)
-        .variant(ButtonVariant::Danger)
-        .control_size(ControlSize::Regular)
-        .disabled(disabled)
-        .on_press(on_press)
-        .build(k)
+    destructive_button_inner(
+        label.into(),
+        sz::BTN_SM,
+        12.0,
+        ty::compact(),
+        disabled,
+        on_press,
+    )
 }
 
-/// Keyboard-accessible checkbox backed by `rune_kit::Checkbox`.
+fn destructive_button_inner<S: 'static>(
+    label: String,
+    height: f32,
+    px: f32,
+    font: rune::TextStyle,
+    disabled: bool,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let c = ds::c();
+    let mut btn = row()
+        .role("button")
+        .label(label.clone())
+        .focusable(!disabled)
+        .h(height)
+        .px(px)
+        .radius(r::MD)
+        .continuous_corners()
+        .center()
+        .fill(c.danger)
+        .opacity(if disabled { 0.5 } else { 1.0 })
+        .child(text(label).font(font).color(c.surface).single_line());
+    if !disabled {
+        btn = btn
+            .hover_brightness(0.92)
+            .press_scale(0.97)
+            .on_press(on_press);
+    }
+    btn
+}
+
+/// Keyboard-accessible monochrome checkbox (`Checkbox.vue`: `#FAFAFA` checked + `#18181B` mark).
 pub fn checkbox<S: 'static>(
     checked: bool,
     label: impl Into<String>,
@@ -139,7 +215,7 @@ pub fn checkbox<S: 'static>(
     cb.build(k)
 }
 
-/// Keyboard-accessible toggle switch backed by `rune_kit::Switch`.
+/// Keyboard-accessible monochrome borderless switch (`Switch.vue`: 36×20, flat, no blue).
 pub fn switch<S: 'static>(
     checked: bool,
     label: impl Into<String>,
@@ -196,7 +272,7 @@ pub fn segmented<S: 'static, L: AsRef<str>>(
     ctrl.build(k)
 }
 
-/// Keyboard-navigable segmented tab bar (`tablist`) with sliding raised indicator.
+/// Keyboard-navigable segmented tab bar (`tablist`) matching `TabsList.vue`.
 pub fn segmented_tabs<S: 'static, L: AsRef<str>>(
     labels: &[L],
     selected: Option<usize>,

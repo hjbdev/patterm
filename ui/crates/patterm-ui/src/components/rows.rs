@@ -1,29 +1,29 @@
-//! Shared list section headers, subtitles, and empty states.
+//! Shared list section headers, subtitles, and empty states tuned to `ds::ty`.
 
-use rune::{El, TextStyle, col, text};
+use rune::{El, col, text};
 
+use crate::ds::{self, ty};
 use crate::state::SessionEntry;
-use crate::theme;
 
-/// Muted uppercase/small section header used inside sidebars and lists.
+/// Section header inside sidebars and lists (`12.5px / 500` muted).
 pub fn section_label(label: &str) -> El {
-    let c = theme::c();
+    let c = ds::c();
     text(label)
         .px(8.0)
         .pb(2.0)
-        .font(TextStyle::new(12.0, 500.0).lh(16.0))
-        .color(c.text_faint)
+        .font(ty::compact_125())
+        .color(c.text_muted)
         .single_line()
 }
 
-/// Centered empty or loading notice inside a pane.
+/// Centered empty or loading notice inside a pane (`EmptyState.vue`).
 pub fn empty_state(
     key: impl Into<String>,
     title: impl Into<String>,
     subtitle: Option<String>,
     is_error: bool,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     col()
         .key(key.into())
         .grow(1.0)
@@ -34,13 +34,13 @@ pub fn empty_state(
         .gap(6.0)
         .child(
             text(title.into())
-                .font(TextStyle::new(14.5, 500.0).lh(20.0))
+                .font(ty::ui_control())
                 .color(if is_error { c.danger } else { c.primary })
                 .wrap(),
         )
         .children(subtitle.map(|sub| {
             text(sub)
-                .font(TextStyle::new(13.0, 400.0).lh(18.0))
+                .font(ty::tool_row())
                 .color(c.text_muted)
                 .wrap()
         }))

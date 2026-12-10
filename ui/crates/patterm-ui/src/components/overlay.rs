@@ -1,28 +1,32 @@
-//! Spring-animated popovers and mobile bottom sheets.
+//! Spring-animated popovers and mobile bottom sheets tuned 1:1 to Penpot Page 03.
 
-use rune::{Color, El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune::{Color, El, ScrollSpec, col, el, row, text};
 
+use crate::ds::{self, r, ty};
 use crate::motion;
-use crate::theme::{self, icons};
 
-/// Raised popover container with subtle top-down spring pop-in.
+/// Raised popover container matching `PopoverContent.vue` (`bg-popover #1C1C1C`,
+/// `1px solid #27272A`, `rounded-md` 10.8px, `shadow-md`).
 pub fn popover_card(key: impl Into<String>, children: impl IntoIterator<Item = El>) -> El {
-    let c = theme::c();
+    let c = ds::c();
     motion::apply_popover(
         col()
             .key(key.into())
             .w_full()
             .padding(4.0)
             .gap(2.0)
-            .radius(9.0)
+            .radius(r::MD)
             .continuous_corners()
             .fill(c.popover)
-            .border(1.0, c.border_subtle)
+            .border(1.0, c.border)
+            .shadow(4.0, 14.0, Color::BLACK.alpha(0.42))
             .children(children),
     )
 }
 
-/// Mobile bottom sheet with dimmed backdrop fade and spring slide-up entrance.
+/// Mobile bottom sheet matching `ResponsiveMenu.vue` & `IntegratedControlDrawer.vue` (Penpot Page 03):
+/// - `bg-background` (`#151515`), full `border-border` (`#27272A`), `rounded-t-2xl` (`16px`),
+/// - centred `48×6` drag handle (`muted-foreground/40`), `18px / 600` title (no Done button).
 pub fn bottom_sheet<S: 'static>(
     key_prefix: &str,
     title: &str,
@@ -30,43 +34,33 @@ pub fn bottom_sheet<S: 'static>(
     on_close: fn(&mut S),
     body_children: impl IntoIterator<Item = El>,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let sheet = motion::apply_sheet(
         col()
             .key(format!("{key_prefix}-sheet"))
             .w_full()
-            .corners([16.0, 16.0, 0.0, 0.0])
+            .corners([r::R2XL, r::R2XL, 0.0, 0.0])
             .continuous_corners()
-            .fill(c.popover)
-            .border_sides([1.0, 0.0, 0.0, 0.0], c.border_strong)
-            .pt(14.0)
-            .px(12.0)
+            .fill(c.surface)
+            .border(1.0, c.border)
+            .shadow(12.0, 28.0, Color::BLACK.alpha(0.55))
+            .pt(10.0)
+            .px(16.0)
             .pb(14.0 + bottom_pad)
-            .gap(8.0)
+            .gap(10.0)
             .child(
-                row()
-                    .w_full()
-                    .px(6.0)
-                    .center_y()
-                    .child(
-                        text(title.to_owned())
-                            .font(TextStyle::new(16.0, 600.0).lh(22.0))
-                            .color(c.primary),
-                    )
-                    .child(spacer())
-                    .child(
-                        row()
-                            .role("button")
-                            .label(format!("Close {title}"))
-                            .w(32.0)
-                            .h(32.0)
-                            .radius(8.0)
-                            .center()
-                            .hover_fill(c.row_hover)
-                            .press_scale(0.94)
-                            .on_press(on_close)
-                            .child(icon(&icons::CLOSE, 15.0).color(c.text_muted)),
-                    ),
+                row().w_full().center().py(2.0).child(
+                    el().w(48.0)
+                        .h(6.0)
+                        .radius(r::FULL)
+                        .fill(c.text_muted.alpha(0.40)),
+                ),
+            )
+            .child(
+                text(title.to_owned())
+                    .font(ty::dialog_title())
+                    .color(c.primary)
+                    .single_line(),
             )
             .child(
                 col()
@@ -74,7 +68,7 @@ pub fn bottom_sheet<S: 'static>(
                     .w_full()
                     .min_h(0.0)
                     .max_h(440.0)
-                    .gap(4.0)
+                    .gap(2.0)
                     .scroll(ScrollSpec::default())
                     .children(body_children),
             ),
@@ -84,7 +78,7 @@ pub fn bottom_sheet<S: 'static>(
         col()
             .key(format!("{key_prefix}-overlay"))
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(Color::BLACK.alpha(0.55))
+            .fill(Color::BLACK.alpha(0.65))
             .child(el().grow(1.0).w_full().on_press(on_close))
             .child(sheet),
     )

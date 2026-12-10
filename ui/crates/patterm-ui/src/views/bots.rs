@@ -11,6 +11,7 @@ use rune_kit::{Kit, Loader, TextArea};
 use rune_theme_opencode::icons::GLOBE;
 
 use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
+use crate::ds::{r, sz, ty};
 use crate::state::bots::SendState;
 use crate::state::{AppState, BotItem};
 use crate::theme::{self, icons};
@@ -172,13 +173,14 @@ fn bot_picker_row(s: &AppState, k: &Kit, bot: &BotItem) -> El {
         .key(key)
         .role("button")
         .label(format!("Open {}", bot.name))
+        .focusable(true)
         .w_full()
         .min_h(52.0)
         .px(8.0)
         .py(8.0)
         .gap(10.0)
         .items_center()
-        .radius(10.0)
+        .radius(r::TAB)
         .continuous_corners()
         .fill(if selected { c.row_active } else { c.surface })
         .hover_fill(if selected { c.row_active } else { c.row_hover })
@@ -199,24 +201,25 @@ fn bot_picker_row(s: &AppState, k: &Kit, bot: &BotItem) -> El {
                         .center_y()
                         .child(
                             text(bot.name.clone())
-                                .font(
-                                    TextStyle::new(14.0, if selected { 550.0 } else { 460.0 })
-                                        .lh(19.0),
-                                )
+                                .font(if selected {
+                                    ty::ui_control()
+                                } else {
+                                    ty::body()
+                                })
                                 .color(c.primary)
                                 .min_w(0.0)
                                 .truncate(),
                         )
                         .children(bot.host.as_ref().map(|host| {
                             text(host.clone())
-                                .font(TextStyle::new(11.5, 400.0).lh(15.0))
-                                .color(c.text_faint)
+                                .font(ty::host_badge())
+                                .color(c.text_muted_80)
                                 .single_line()
                         })),
                 )
                 .child(
                     text(line)
-                        .font(TextStyle::new(12.5, 400.0).lh(16.0))
+                        .font(ty::compact())
                         .color(
                             if bot.activity == "permission" || bot.activity == "question" {
                                 c.warning
@@ -229,7 +232,7 @@ fn bot_picker_row(s: &AppState, k: &Kit, bot: &BotItem) -> El {
         )
         .children(
             (bot.activity == "permission" || bot.activity == "question")
-                .then(|| el().w(7.0).h(7.0).radius(3.5).fill(c.warning)),
+                .then(|| icon(&icons::QUESTION_MARK, 14.0).color(c.warning)),
         )
 }
 
@@ -267,7 +270,7 @@ fn chat_pane(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
                 .children(working.then(|| working_indicator(k))),
         );
 
-    let composer = composer(k, &s.bots.composer, bot, mobile);
+    let composer = composer(k, &s.bots.composer, bot, working, mobile);
     let mut pane = col()
         .key("bot-chat-pane")
         .grow(1.0)
@@ -390,9 +393,10 @@ fn back_to_picker() -> El {
         .key("bot-back")
         .role("button")
         .label("Back to bots")
-        .w(38.0)
-        .h(38.0)
-        .radius(9.0)
+        .focusable(true)
+        .w(44.0)
+        .h(44.0)
+        .radius(r::LG)
         .continuous_corners()
         .center()
         .hover_fill(c.row_hover)
@@ -527,20 +531,76 @@ fn working_indicator(k: &Kit) -> El {
         )
 }
 
-fn composer(k: &Kit, draft: &rune::TextEdit, bot: &BotItem, mobile: bool) -> El {
+/// Bot chat composer matching Vue `BotChat.vue:236-320` & Penpot Page 04:
+/// external 40px circular `+` button + `rounded-[22px]` pill field (`border-foreground/[0.07]`)
+/// with a single 32px circular Send/Stop slot on the right.
+fn composer(k: &Kit, draft: &rune::TextEdit, bot: &BotItem, working: bool, mobile: bool) -> El {
     let c = theme::c();
-    let placeholder = format!("Message {}...", bot.name);
+    let placeholder = format!("Message {}…", bot.name);
 
-    let card = col()
+    let attach_btn = row()
+        .key("bot-attach-btn")
+        .role("button")
+        .label("Attach file")
+        .help("Attach")
+        .focusable(true)
+        .w(40.0)
+        .h(40.0)
+        .radius(r::FULL)
+        .center()
+        .fill(c.composer_bg)
+        .hover_fill(c.row_hover)
+        .press_fill(c.row_active)
+        .press_scale(0.95)
+        .child(icon(&icons::PLUS, 18.0).color(c.text_muted));
+
+    let action_btn = if working {
+        row()
+            .key("bot-stop-btn")
+            .role("button")
+            .label("Stop bot")
+            .focusable(true)
+            .w(32.0)
+            .h(32.0)
+            .radius(r::FULL)
+            .center()
+            .fill(c.muted)
+            .hover_fill(c.muted_hover)
+            .press_scale(0.94)
+            .child(icon(&icons::STOP, 14.0).color(c.primary))
+    } else {
+        row()
+            .key("bot-send-btn")
+            .role("button")
+            .label("Send message")
+            .focusable(true)
+            .w(32.0)
+            .h(32.0)
+            .radius(r::FULL)
+            .center()
+            .fill(c.primary)
+            .hover_brightness(0.92)
+            .press_scale(0.94)
+            .on_press(|st: &mut AppState| st.send_bot_message())
+            .child(icon(&icons::ARROW_UP, 16.0).color(c.primary_fg))
+    };
+
+    let field = row()
         .key("bot-composer-card")
-        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(44.0)
+        .pl(14.0)
+        .pr(6.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
         .fill(c.composer_bg)
         .border(1.0, c.border_subtle)
-        .radius(16.0)
+        .radius(r::BOT_COMPOSER)
         .continuous_corners()
-        .shadow(2.0, 12.0, Color::BLACK.alpha(0.35))
         .child(
-            col().w_full().px(8.0).pt(6.0).pb(2.0).child(
+            col().grow(1.0).min_w(0.0).child(
                 TextArea::new(draft)
                     .plain()
                     .placeholder(placeholder)
@@ -552,48 +612,20 @@ fn composer(k: &Kit, draft: &rune::TextEdit, bot: &BotItem, mobile: bool) -> El 
                     .build(k),
             ),
         )
-        .child(
-            row()
-                .key("bot-composer-bar")
-                .w_full()
-                .px(10.0)
-                .pb(8.0)
-                .pt(2.0)
-                .gap(6.0)
-                .center_y()
-                .child(
-                    text(format!("To {}", bot.name))
-                        .font(TextStyle::new(12.0, 440.0).lh(16.0))
-                        .color(c.text_faint)
-                        .single_line(),
-                )
-                .child(spacer())
-                .child(
-                    row()
-                        .key("bot-send-btn")
-                        .role("button")
-                        .label("Send message")
-                        .w(32.0)
-                        .h(32.0)
-                        .radius(16.0)
-                        .center()
-                        .fill(c.primary)
-                        .hover_brightness(0.92)
-                        .press_scale(0.94)
-                        .on_press(|st: &mut AppState| st.send_bot_message())
-                        .child(icon(&icons::ARROW_UP, 16.0).color(c.primary_fg)),
-                ),
-        );
+        .child(action_btn);
 
-    col()
+    row()
         .key("bot-composer-wrap")
         .w_full()
-        .max_w(820.0)
+        .max_w(sz::CONVERSATION_MAX_W)
         .self_center()
         .px(if mobile { 10.0 } else { 22.0 })
         .pb(if mobile { 10.0 } else { 14.0 })
         .pt(4.0)
-        .child(card)
+        .gap(8.0)
+        .items_end()
+        .child(attach_btn)
+        .child(field)
 }
 
 // ---------------------------------------------------------------------------
@@ -647,6 +679,7 @@ fn transcript_body(s: &AppState, md_style: &rune_kit::MarkdownStyle, mobile: boo
         TranscriptHooks {
             key_prefix: "bot-",
             show_working_dot: false,
+            bot_bubbles: true,
             on_toggle_expand: toggle_bot_row,
             on_retry_send: AppState::retry_bot_message,
         },

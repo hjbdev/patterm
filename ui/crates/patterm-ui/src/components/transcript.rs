@@ -7,9 +7,10 @@
 use std::collections::HashSet;
 
 use patterm_protocol::conversation::{MessageKind, Role};
-use rune::{Color, El, GrowthSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune::{Color, El, GrowthSpec, col, icon, row, spacer, text};
 use rune_kit::{Markdown, MarkdownStyle};
 
+use crate::ds::{self, r, ty};
 use crate::motion;
 use crate::state::{AppState, ChatRow};
 use crate::theme::{self, icons};
@@ -33,6 +34,7 @@ pub struct TranscriptItem<'a> {
 pub struct TranscriptHooks {
     pub key_prefix: &'static str,
     pub show_working_dot: bool,
+    pub bot_bubbles: bool,
     pub on_toggle_expand: fn(&mut AppState, &str),
     pub on_retry_send: fn(&mut AppState, &str),
 }
@@ -120,12 +122,12 @@ fn render_tool_group(
         .label(format!("{} {}", label.0, label.1))
         .focusable(true)
         .w_full()
-        .px(2.0)
+        .px(4.0)
         .py(5.0)
         .gap(5.0)
-        .radius(6.0)
+        .radius(r::SM)
         .center_y()
-        .opacity(if open { 1.0 } else { 0.62 })
+        .opacity(if open { 1.0 } else { 0.55 })
         .hover_fill(c.row_hover)
         .on_press_tx(move |st: &mut AppState, tx| {
             on_toggle(st, &toggle_key);
@@ -133,13 +135,13 @@ fn render_tool_group(
         })
         .child(
             text(label.0)
-                .font(TextStyle::new(13.0, 440.0).lh(18.0))
+                .font(ty::tool_row())
                 .color(c.text_muted)
                 .single_line(),
         )
         .children((!label.1.is_empty()).then(|| {
             text(label.1)
-                .font(TextStyle::new(13.0, 500.0).lh(18.0))
+                .font(ty::tool_row_medium())
                 .color(c.primary)
                 .shrink()
                 .truncate()
@@ -151,7 +153,7 @@ fn render_tool_group(
                 } else {
                     &icons::CHEVRON_RIGHT
                 },
-                13.0,
+                14.0,
             )
             .color(c.text_muted),
         );
@@ -206,12 +208,17 @@ fn render_quiet_row(
             .label("Reasoning")
             .focusable(true)
             .w_full()
-            .px(if nested { 8.0 } else { 2.0 })
+            .px(if nested { 8.0 } else { 4.0 })
             .py(4.0)
             .gap(6.0)
-            .radius(6.0)
+            .radius(r::SM)
             .center_y()
-            .opacity(if open || nested { 0.9 } else { 0.62 })
+            .opacity(if open || nested { 0.9 } else { 0.55 })
+            .fill(if open {
+                c.tool_section
+            } else {
+                Color::TRANSPARENT
+            })
             .hover_fill(c.row_hover)
             .on_press_tx(move |st: &mut AppState, tx| {
                 on_toggle(st, &toggle_key);
@@ -219,7 +226,7 @@ fn render_quiet_row(
             })
             .child(
                 text("Thought")
-                    .font(TextStyle::new(13.0, 460.0).lh(18.0))
+                    .font(ty::tool_row_medium())
                     .color(c.text_muted)
                     .single_line(),
             )
@@ -230,7 +237,7 @@ fn render_quiet_row(
                     } else {
                         &icons::CHEVRON_RIGHT
                     },
-                    13.0,
+                    14.0,
                 )
                 .color(c.text_muted),
             );
@@ -247,7 +254,7 @@ fn render_quiet_row(
                 text(m.text.clone())
                     .px(8.0)
                     .py(4.0)
-                    .font(TextStyle::new(13.0, 400.0).lh(19.0))
+                    .font(ty::tool_row())
                     .color(c.text_muted)
                     .wrap()
                     .selectable(true),
@@ -267,6 +274,8 @@ fn render_quiet_row(
     let toggle_key = key.clone();
     let keep_hdr = hdr_key.clone();
 
+    // Vue `.tool-row`: sits outside `.tool-block`, no leading caret, `rounded 0.5rem`,
+    // hover white/3%, expanded white/5%.
     let mut header = row()
         .key(hdr_key)
         .role("button")
@@ -274,17 +283,22 @@ fn render_quiet_row(
         .focusable(true)
         .w_full()
         .min_w(0.0)
-        .px(if nested { 8.0 } else { 2.0 })
+        .px(if nested { 8.0 } else { 4.0 })
         .py(4.5)
         .gap(8.0)
-        .radius(6.0)
+        .radius(r::SM)
         .center_y()
         .opacity(if open {
             1.0
         } else if nested {
             0.85
         } else {
-            0.62
+            0.55
+        })
+        .fill(if open {
+            c.tool_section
+        } else {
+            Color::TRANSPARENT
         })
         .hover_fill(c.row_hover)
         .on_press_tx(move |st: &mut AppState, tx| {
@@ -293,7 +307,7 @@ fn render_quiet_row(
         })
         .child(
             text(title)
-                .font(TextStyle::new(13.0, 460.0).lh(18.0))
+                .font(ty::tool_row_medium())
                 .color(if m.tool_failed { c.danger } else { c.primary })
                 .single_line(),
         );
@@ -301,7 +315,7 @@ fn render_quiet_row(
     if !target.is_empty() {
         header = header.child(
             text(target)
-                .font(TextStyle::new(13.0, 400.0).lh(18.0))
+                .font(ty::tool_row())
                 .color(c.text_muted)
                 .grow(1.0)
                 .min_w(0.0)
@@ -319,9 +333,9 @@ fn render_quiet_row(
                 } else {
                     &icons::CHEVRON_RIGHT
                 },
-                13.0,
+                14.0,
             )
-            .color(c.text_faint),
+            .color(c.text_muted),
         );
     }
 
@@ -342,7 +356,7 @@ fn render_quiet_row(
             .radius(10.0)
             .continuous_corners()
             .fill(c.tool_block_bg)
-            .border(1.0, c.border_subtle);
+            .border(1.0, c.tool_border);
 
         if let Some(cmd) = &m.tool_command {
             let has_out = !m.text.trim().is_empty();
@@ -353,17 +367,17 @@ fn render_quiet_row(
                 .py(8.0)
                 .gap(8.0)
                 .items_start()
-                .fill(Color::WHITE.alpha(0.025))
+                .fill(c.tool_cmd_bg)
                 .child(
                     text("$")
-                        .font(TextStyle::new(12.5, 500.0).mono().lh(19.0))
+                        .font(ty::mono_sm())
                         .color(c.success)
                         .single_line(),
                 )
                 .child(
                     text(cmd.clone())
-                        .font(TextStyle::new(12.5, 400.0).mono().lh(19.0))
-                        .color(c.text_soft)
+                        .font(ty::mono_sm())
+                        .color(c.tool_code)
                         .grow(1.0)
                         .min_w(0.0)
                         .wrap()
@@ -375,46 +389,41 @@ fn render_quiet_row(
                     "Copy command",
                 ));
             if has_out {
-                cmd_row = cmd_row.border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell);
+                cmd_row = cmd_row.border_sides([0.0, 0.0, 1.0, 0.0], c.tool_section);
             }
             block = block.child(cmd_row);
         }
 
         if !m.text.trim().is_empty() {
             let preview = cap_lines(&m.text, 16);
-            block = block
-                .child(
-                    row()
-                        .key(format!("{p}tool-output-hdr-{}", m.id))
-                        .w_full()
-                        .px(12.0)
-                        .pt(6.0)
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            text("Output")
-                                .font(TextStyle::new(11.0, 500.0).lh(14.0))
-                                .color(c.text_faint)
-                                .single_line(),
-                        )
-                        .child(spacer())
-                        .child(copy_button(
-                            format!("{p}copy-out-{}", m.id),
-                            m.text.clone(),
-                            "Copy output",
-                        )),
-                )
-                .child(
-                    text(preview)
-                        .w_full()
-                        .px(12.0)
-                        .pb(8.0)
-                        .pt(2.0)
-                        .font(TextStyle::new(12.5, 400.0).mono().lh(19.0))
-                        .color(if m.tool_failed { c.danger } else { c.text_muted })
-                        .wrap()
-                        .selectable(true),
-                );
+            block = block.child(
+                row()
+                    .key(format!("{p}tool-output-{}", m.id))
+                    .w_full()
+                    .min_w(0.0)
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .items_start()
+                    .child(
+                        text(preview)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .font(ty::mono_sm())
+                            .color(if m.tool_failed {
+                                c.danger
+                            } else {
+                                c.tool_target
+                            })
+                            .wrap()
+                            .selectable(true),
+                    )
+                    .child(copy_button(
+                        format!("{p}copy-out-{}", m.id),
+                        m.text.clone(),
+                        "Copy output",
+                    )),
+            );
         }
 
         container = container.child(block);
@@ -444,7 +453,7 @@ fn render_text_or_notice(
             .arrives_whole()
             .child(
                 col().pt(2.0).child(
-                    icon(&icons::WARNING, 13.0).color(if m.tool_failed {
+                    icon(&icons::WARNING, 14.0).color(if m.tool_failed {
                         c.danger
                     } else {
                         c.warning
@@ -453,7 +462,7 @@ fn render_text_or_notice(
             )
             .child(
                 text(m.text.clone())
-                    .font(TextStyle::new(12.5, 400.0).lh(18.0))
+                    .font(ty::compact())
                     .color(if m.tool_failed {
                         c.danger
                     } else {
@@ -471,63 +480,88 @@ fn render_text_or_notice(
                 _ => None,
             };
 
+            // Vue `ConversationTranscript.vue:59-60,84-94` & `BotChat.vue:68-89`:
+            // Failed send keeps the bubble borderless (NO red stroke); status & Retry sit below.
+            let bubble_opacity = if pending {
+                0.50
+            } else if hooks.bot_bubbles && failure.is_some() {
+                0.60
+            } else {
+                1.0
+            };
+
             let mut bubble = col()
                 .min_w(0.0)
                 .max_w(if mobile { 300.0 } else { 540.0 })
                 .px(14.0)
-                .py(9.5)
-                .radius(14.0)
+                .py(8.5)
                 .continuous_corners()
-                .fill(c.muted)
-                .opacity(if pending { 0.7 } else { 1.0 })
+                .fill(if hooks.bot_bubbles {
+                    c.bot_user_bubble
+                } else {
+                    c.muted
+                })
+                .opacity(bubble_opacity)
                 .child(
                     text(m.text.clone())
-                        .font(TextStyle::new(14.0, 400.0).lh(21.0))
+                        .font(ty::body())
                         .color(c.primary)
                         .wrap_anywhere()
                         .selectable(true),
                 );
+            bubble = if hooks.bot_bubbles {
+                bubble.corners([r::BOT_BUBBLE, r::BOT_BUBBLE, r::MD, r::BOT_BUBBLE])
+            } else {
+                bubble.radius(r::XL)
+            };
+
+            let mut stack = col()
+                .w_full()
+                .min_w(0.0)
+                .max_w(if mobile { 300.0 } else { 540.0 })
+                .gap(4.0)
+                .items_end()
+                .child(bubble);
 
             if let Some(error) = failure {
                 let on_retry = hooks.on_retry_send;
-                bubble = bubble
-                    .border(1.0, c.danger.alpha(0.45))
-                    .child(
-                        row()
-                            .key(format!("{p}send-failed-{}", m.id))
-                            .w_full()
-                            .min_w(0.0)
-                            .gap(8.0)
-                            .pt(6.0)
-                            .center_y()
-                            .child(
-                                text("Not sent")
-                                    .font(TextStyle::new(11.5, 520.0).lh(15.0))
-                                    .color(c.danger)
-                                    .single_line(),
-                            )
-                            .child(
-                                text(error)
-                                    .font(TextStyle::new(11.5, 400.0).lh(15.0))
-                                    .color(c.text_muted)
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .truncate(),
-                            )
-                            .child(retry_button(p, m.id.clone(), on_retry)),
-                    );
+                stack = stack.child(
+                    row()
+                        .key(format!("{p}send-failed-{}", m.id))
+                        .w_full()
+                        .min_w(0.0)
+                        .justify_end()
+                        .gap(6.0)
+                        .px(2.0)
+                        .center_y()
+                        .child(icon(&icons::WARNING, 12.0).color(c.danger))
+                        .child(
+                            text("Not sent")
+                                .font(ty::caption_medium())
+                                .color(c.danger)
+                                .single_line(),
+                        )
+                        .children((!error.is_empty()).then(|| {
+                            text(error)
+                                .font(ty::caption())
+                                .color(c.danger)
+                                .shrink()
+                                .min_w(0.0)
+                                .truncate()
+                        }))
+                        .child(retry_button(p, m.id.clone(), hooks.bot_bubbles, on_retry)),
+                );
             } else if pending {
-                bubble = bubble.child(
+                stack = stack.child(
                     row()
                         .key(format!("{p}send-pending-{}", m.id))
-                        .gap(6.0)
-                        .pt(4.0)
+                        .gap(5.0)
+                        .px(2.0)
                         .center_y()
-                        .child(el().w(5.0).h(5.0).radius(2.5).fill(c.text_muted))
                         .child(
                             text("Sending…")
-                                .font(TextStyle::new(11.5, 440.0).lh(15.0))
-                                .color(c.text_faint)
+                                .font(ty::caption())
+                                .color(c.text_muted)
                                 .single_line(),
                         ),
                 );
@@ -539,32 +573,46 @@ fn render_text_or_notice(
                 .min_w(0.0)
                 .justify_end()
                 .arrives_whole()
-                .child(bubble)
+                .child(stack)
         }
         _ => {
+            let md = Markdown::new(&m.text)
+                .streaming(m.streaming)
+                .selectable(true)
+                .scroll_wide(true)
+                .wrap_anywhere(true)
+                .render(md_style);
+
+            let content = if hooks.bot_bubbles {
+                col()
+                    .min_w(0.0)
+                    .max_w(if mobile { 300.0 } else { 580.0 })
+                    .px(14.0)
+                    .py(9.0)
+                    .corners([r::BOT_BUBBLE, r::BOT_BUBBLE, r::BOT_BUBBLE, r::MD])
+                    .continuous_corners()
+                    .fill(c.composer_bg)
+                    .child(md)
+            } else {
+                md
+            };
+
             let mut body = col()
                 .key(format!("{p}row-{}", m.id))
                 .w_full()
                 .min_w(0.0)
                 .gap(8.0)
                 .streaming(m.streaming)
-                .child(
-                    Markdown::new(&m.text)
-                        .streaming(m.streaming)
-                        .selectable(true)
-                        .scroll_wide(true)
-                        .wrap_anywhere(true)
-                        .render(md_style),
-                );
+                .child(content);
             if hooks.show_working_dot && m.streaming {
                 body = body.child(
                     row()
                         .gap(6.0)
                         .center_y()
-                        .child(el().w(6.0).h(6.0).radius(3.0).fill(c.success))
+                        .child(icon(&icons::STATUS_RING_WORKING, 14.0).color(c.text_soft))
                         .child(
-                            text("Working...")
-                                .font(TextStyle::new(12.0, 440.0).lh(16.0))
+                            text("Working…")
+                                .font(ty::caption())
                                 .color(c.text_muted)
                                 .single_line(),
                         ),
@@ -578,6 +626,7 @@ fn render_text_or_notice(
 fn retry_button(
     prefix: &'static str,
     message_id: String,
+    bot_style: bool,
     on_retry: fn(&mut AppState, &str),
 ) -> El {
     let c = theme::c();
@@ -587,34 +636,33 @@ fn retry_button(
         .label("Retry sending")
         .focusable(true)
         .h(22.0)
-        .px(8.0)
-        .radius(6.0)
+        .px(6.0)
+        .radius(r::MD)
         .continuous_corners()
         .center()
-        .fill(c.chip_bg)
-        .hover_fill(c.chip_hover)
-        .press_fill(c.chip_active)
+        .hover_fill(c.row_hover)
+        .press_fill(c.row_active)
         .press_scale(0.96)
         .on_press(move |st: &mut AppState| on_retry(st, &message_id))
         .child(
             text("Retry")
-                .font(TextStyle::new(11.5, 520.0).lh(14.0))
-                .color(c.primary)
+                .font(ty::caption_medium())
+                .color(if bot_style { c.primary } else { c.danger })
                 .single_line(),
         )
 }
 
 fn copy_button(key: String, content: String, label: &str) -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key(key)
         .role("button")
         .label(label.to_owned())
         .help(label.to_owned())
         .focusable(true)
-        .w(20.0)
-        .h(20.0)
-        .radius(5.0)
+        .w(24.0)
+        .h(24.0)
+        .radius(r::TAB)
         .center()
         .hover_fill(c.chip_hover)
         .press_fill(c.chip_active)
@@ -622,7 +670,7 @@ fn copy_button(key: String, content: String, label: &str) -> El {
         .on_press_tx(move |_st: &mut AppState, tx: &mut rune::Tx| {
             tx.copy(content.clone());
         })
-        .child(icon(&rune_theme_opencode::icons::COPY, 11.0).color(c.text_faint))
+        .child(icon(&icons::COPY, 12.0).color(c.text_muted))
 }
 
 fn cap_lines(s: &str, max_lines: usize) -> String {

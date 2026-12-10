@@ -565,11 +565,8 @@ impl AppState {
             return;
         };
         self.shell.confirm = Some(ConfirmDialog {
-            heading: "Close agent?".into(),
-            body: format!(
-                "{} will stop. History and resume stay available.",
-                sess.title
-            ),
+            heading: format!("Close {}?", sess.title),
+            body: "This stops the agent and any subagents and processes it started.".into(),
             confirm_label: "Close agent".into(),
             action: ConfirmAction::CloseSession {
                 session_id: sess.id.clone(),
@@ -584,9 +581,9 @@ impl AppState {
             return;
         };
         self.shell.confirm = Some(ConfirmDialog {
-            heading: "Close terminal?".into(),
-            body: format!("{} will be stopped.", proc.name),
-            confirm_label: "Close terminal".into(),
+            heading: format!("Close {}?", proc.name),
+            body: "This stops the process.".into(),
+            confirm_label: "Close process".into(),
             action: ConfirmAction::CloseProcess {
                 process_id: proc.id.clone(),
                 label: proc.name.clone(),

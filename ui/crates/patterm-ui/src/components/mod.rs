@@ -10,7 +10,9 @@ pub mod select;
 pub mod status;
 pub mod transcript;
 
-pub use chips::{context_chip, icon_button, mobile_back_button, seg_button, status_dot};
+pub use chips::{
+    context_chip, diff_seg_groove, icon_button, mobile_back_button, seg_button, status_dot,
+};
 pub use modal::{confirm_dialog, modal_dialog};
 pub use notifications::{
     bell_button, desktop_panel as notification_panel, tray_items, tray_items_prefixed,

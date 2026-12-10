@@ -1,0 +1,189 @@
+//! Lucide SVG icon catalog + Patterm agent harness icons, matching the exact icons
+//! verified across Penpot Pages 02–05 and Patterm Vue.
+
+use rune::Icon;
+pub use rune_theme_opencode::icons::{
+    ARROW_LEFT, ARROW_UP, BRANCH, CHECK, CHEVRON_DOWN, CHEVRON_LEFT, CHEVRON_RIGHT, CLOSE,
+    COMMENT, CUBE, FOLDER, PLUS, RESET, STOP, TERMINAL, WARNING,
+};
+
+pub static CLAUDE_CODE: Icon = Icon {
+    name: "claude-code",
+    view: 24.0,
+    body: r#"<path fill="currentColor" fill-rule="evenodd" clip-rule="evenodd" d="M20.998 10.949H24v3.102h-3v3.028h-1.487V20H18v-2.921h-1.487V20H15v-2.921H9V20H7.488v-2.921H6V20H4.487v-2.921H3V14.05H0V10.95h3V5h17.998v5.949zM6 10.949h1.488V8.102H6v2.847zm10.51 0H18V8.102h-1.49v2.847z"/>"#,
+};
+
+pub static CODEX: Icon = Icon {
+    name: "codex",
+    view: 24.0,
+    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M9.205 8.658v-2.26c0-.19.072-.333.238-.428l4.543-2.616c.619-.357 1.356-.523 2.117-.523 2.854 0 4.662 2.212 4.662 4.566 0 .167 0 .357-.024.547l-4.71-2.759a.797.797 0 00-.856 0l-5.97 3.473zm10.609 8.8V12.06c0-.333-.143-.57-.429-.737l-5.97-3.473 1.95-1.118a.433.433 0 01.476 0l4.543 2.617c1.309.76 2.189 2.378 2.189 3.948 0 1.808-1.07 3.473-2.76 4.163zM7.802 12.703l-1.95-1.142c-.167-.095-.239-.238-.239-.428V5.899c0-2.545 1.95-4.472 4.591-4.472 1 0 1.927.333 2.712.928L8.23 5.067c-.285.166-.428.404-.428.737v6.898zM12 15.128l-2.795-1.57v-3.33L12 8.658l2.795 1.57v3.33L12 15.128zm1.796 7.23c-1 0-1.927-.332-2.712-.927l4.686-2.712c.285-.166.428-.404.428-.737v-6.898l1.974 1.142c.167.095.238.238.238.428v5.233c0 2.545-1.974 4.472-4.614 4.472zm-5.637-5.303l-4.544-2.617c-1.308-.761-2.188-2.378-2.188-3.948A4.482 4.482 0 014.21 6.327v5.423c0 .333.143.571.428.738l5.947 3.449-1.95 1.118a.432.432 0 01-.476 0zm-.262 3.9c-2.688 0-4.662-2.021-4.662-4.519 0-.19.024-.38.047-.57l4.686 2.71c.286.167.571.167.856 0l5.97-3.448v2.26c0 .19-.07.333-.237.428l-4.543 2.616c-.619.357-1.356.523-2.117.523zm5.899 2.83a5.947 5.947 0 005.827-4.756C22.287 18.339 24 15.84 24 13.296c0-1.665-.713-3.282-1.998-4.448.119-.5.19-.999.19-1.498 0-3.401-2.759-5.947-5.946-5.947-.642 0-1.26.095-1.88.31A5.962 5.962 0 0010.205 0a5.947 5.947 0 00-5.827 4.757C1.713 5.447 0 7.945 0 10.49c0 1.666.713 3.283 1.998 4.448-.119.5-.19 1-.19 1.499 0 3.401 2.759 5.946 5.946 5.946.642 0 1.26-.095 1.88-.309a5.96 5.96 0 004.162 1.713z"/>"#,
+};
+
+pub static OPENCODE: Icon = Icon {
+    name: "opencode",
+    view: 24.0,
+    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M16 6H8v12h8V6zm4 16H4V2h16v20z"/>"#,
+};
+
+pub static ANTIGRAVITY: Icon = Icon {
+    name: "antigravity",
+    view: 24.0,
+    body: r#"<path fill="currentColor" fill-rule="evenodd" d="M21.751 22.607c1.34 1.005 3.35.335 1.508-1.508C17.73 15.74 18.904 1 12.037 1 5.17 1 6.342 15.74.815 21.1c-2.01 2.009.167 2.511 1.507 1.506 5.192-3.517 4.857-9.714 9.715-9.714 4.857 0 4.522 6.197 9.714 9.715z"/>"#,
+};
+
+pub static CHEVRONS_UP_DOWN: Icon = Icon {
+    name: "chevrons-up-down",
+    view: 24.0,
+    body: r#"<path d="m7 15 5 5 5-5M7 9l5-5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static SEARCH: Icon = Icon {
+    name: "search",
+    view: 24.0,
+    body: r#"<circle cx="11" cy="11" r="8" fill="none" stroke="currentColor" stroke-width="2"/><path d="m21 21-4.3-4.3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
+};
+
+pub static PAPERCLIP: Icon = Icon {
+    name: "paperclip",
+    view: 24.0,
+    body: r#"<path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static TARGET: Icon = Icon {
+    name: "target",
+    view: 24.0,
+    body: r#"<circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="6" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+};
+
+pub static COPY: Icon = Icon {
+    name: "copy",
+    view: 24.0,
+    body: r#"<rect width="14" height="14" x="8" y="8" rx="2" ry="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
+};
+
+pub static CHECK_CHECK: Icon = Icon {
+    name: "check-check",
+    view: 24.0,
+    body: r#"<path d="M18 6 7 17l-5-5m20-2-7.5 7.5L13 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static COLUMNS_2: Icon = Icon {
+    name: "columns-2",
+    view: 24.0,
+    body: r#"<rect width="18" height="18" x="3" y="3" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 3v18" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+};
+
+pub static ROWS_2: Icon = Icon {
+    name: "rows-2",
+    view: 24.0,
+    body: r#"<rect width="18" height="18" x="3" y="3" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M3 12h18" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+};
+
+pub static MINIMIZE_2: Icon = Icon {
+    name: "minimize-2",
+    view: 24.0,
+    body: r#"<polyline points="4 14 10 14 10 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><polyline points="20 10 14 10 14 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><line x1="14" x2="21" y1="10" y2="3" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><line x1="3" x2="10" y1="21" y2="14" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
+};
+
+pub static FOLDER_GIT_2: Icon = Icon {
+    name: "folder-git-2",
+    view: 24.0,
+    body: r#"<path d="M9 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H20a2 2 0 0 1 2 2v5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="13" cy="12" r="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M18 19c-2.8 0-5-2.2-5-5v8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="20" cy="19" r="2" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+};
+
+pub static LINK_2: Icon = Icon {
+    name: "link-2",
+    view: 24.0,
+    body: r#"<path d="M9 17H7A5 5 0 0 1 7 7h2m6 0h2a5 5 0 1 1 0 10h-2M8 12h8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static MONITOR_PLAY: Icon = Icon {
+    name: "monitor-play",
+    view: 24.0,
+    body: r#"<path d="m10 7 5 3-5 3Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><rect width="20" height="14" x="2" y="3" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 17v4M8 21h8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
+};
+
+pub static LIST_TODO: Icon = Icon {
+    name: "list-todo",
+    view: 24.0,
+    body: r#"<rect x="3" y="5" width="6" height="6" rx="1" fill="none" stroke="currentColor" stroke-width="2"/><path d="m3 17 2 2 4-4M13 6h8M13 12h8M13 18h8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static SQUARE_PEN: Icon = Icon {
+    name: "square-pen",
+    view: 24.0,
+    body: r#"<path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static MESSAGES_SQUARE: Icon = Icon {
+    name: "messages-square",
+    view: 24.0,
+    body: r#"<path d="M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>"#,
+};
+
+pub static LIBRARY: Icon = Icon {
+    name: "library",
+    view: 24.0,
+    body: r#"<path d="m16 6 4 14M12 6v14M8 8v12M4 4v16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static QUESTION_MARK: Icon = Icon {
+    name: "question-mark",
+    view: 24.0,
+    body: r#"<path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="17.5" r="1" fill="currentColor"/>"#,
+};
+
+pub static STATUS_RING_WORKING: Icon = Icon {
+    name: "status-ring-working",
+    view: 24.0,
+    body: r#"<circle cx="12" cy="12" r="7" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="2"/><path d="M12 5a7 7 0 0 1 7 7" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>"#,
+};
+
+pub static REFRESH: Icon = Icon {
+    name: "refresh",
+    view: 24.0,
+    body: r#"<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8M21 3v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static BELL: Icon = Icon {
+    name: "bell",
+    view: 24.0,
+    body: r#"<path d="M18 8a6 6 0 1 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static BOT: Icon = Icon {
+    name: "bot",
+    view: 24.0,
+    body: r#"<rect x="4" y="8" width="16" height="12" rx="3.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 4v4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="9" cy="14" r="1.3" fill="currentColor"/><circle cx="15" cy="14" r="1.3" fill="currentColor"/>"#,
+};
+
+pub static MORE: Icon = Icon {
+    name: "more",
+    view: 24.0,
+    body: r#"<circle cx="5" cy="12" r="1.6" fill="currentColor"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/>"#,
+};
+
+pub static CLOCK: Icon = Icon {
+    name: "clock",
+    view: 24.0,
+    body: r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub static LAYERS: Icon = Icon {
+    name: "layers",
+    view: 24.0,
+    body: r#"<path d="M12 3 3 8l9 5 9-5-9-5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="m3 13 9 5 9-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+pub fn harness_icon(harness: &str) -> &'static Icon {
+    let lower = harness.to_ascii_lowercase();
+    if lower.contains("claude") {
+        &CLAUDE_CODE
+    } else if lower.contains("codex") || lower.contains("openai") {
+        &CODEX
+    } else if lower.contains("opencode") {
+        &OPENCODE
+    } else {
+        &ANTIGRAVITY
+    }
+}

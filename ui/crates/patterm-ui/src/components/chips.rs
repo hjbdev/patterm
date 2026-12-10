@@ -1,93 +1,115 @@
-//! Status dots, context chips, segmented pills, and icon buttons.
+//! StatusRing indicators, context chips, DiffViewOptions segments, and icon buttons
+//! matching Penpot Pages 02 & 04.
 
-use rune::{El, Icon, TextStyle, col, el, icon, row, text};
+use rune::{Color, El, Icon, col, el, icon, row, text};
 
+use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
-use crate::theme::{self, icons};
 
-/// Activity indicator matching Patterm's status column.
+/// Activity indicator matching Vue's `StatusRing.vue` + `lib/statusIcons.ts` (Penpot Page 02 & 04):
+/// - Working/thinking: monochrome 16px rotating comet ring (`#FAFAFA` over `#D4D4D8 @ 22%`)
+/// - Permission/question: warning `?` glyph (`#F6A823`)
+/// - Error: destructive `×` glyph (`#F87171`)
+/// - Idle: monochrome 16px hollow ring (`#D4D4D8 @ 22%`)
+///
+/// Never uses filled green dots.
 pub fn status_dot(activity: &str) -> El {
-    let p = theme::c();
-    let dot = match activity {
-        "working" | "thinking" => el().w(8.0).h(8.0).radius(4.0).fill(p.success),
-        "permission" | "question" => el().w(8.0).h(8.0).radius(4.0).fill(p.warning),
-        "error" => el().w(8.0).h(8.0).radius(4.0).fill(p.danger),
+    let p = ds::c();
+    let glyph = match activity {
+        "working" | "thinking" => icon(&icons::STATUS_RING_WORKING, 16.0).color(p.primary),
+        "permission" | "question" => icon(&icons::QUESTION_MARK, 16.0).color(p.warning),
+        "error" => icon(&icons::CLOSE, 16.0).color(p.danger),
         _ => el()
-            .w(8.0)
-            .h(8.0)
-            .radius(4.0)
-            .border(1.5, p.text_muted.alpha(0.55)),
+            .w(12.0)
+            .h(12.0)
+            .radius(6.0)
+            .border(1.8, p.status_ring_idle),
     };
-    col().w(14.0).h(14.0).center().child(dot)
+    col().w(16.0).h(16.0).center().child(glyph)
 }
 
-/// Translucent context header chip matching `CHIP` in `resources/js/Components/session-context/rowAction.ts`.
+/// Borderless translucent context header chip matching `CHIP` in
+/// `resources/js/Components/session-context/rowAction.ts` (Penpot Page 04 & 05):
+/// `h-[30px] rounded-md (10.8) bg-white/[0.06] (open: /14) px-2.5 text-[13px] foreground/85`,
+/// 14px muted icon, **NO border**.
 pub fn context_chip<S: 'static>(
     glyph: &'static Icon,
     label: impl Into<String>,
     active: bool,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    let p = theme::c();
+    let p = ds::c();
     let label = label.into();
     let rest_fill = if active { p.chip_active } else { p.chip_bg };
-    let mut chip = row()
+    row()
         .role("button")
+        .focusable(true)
         .label(label.clone())
-        .h(30.0)
+        .h(sz::CONTEXT_CHIP_H)
         .px(10.0)
         .gap(6.0)
-        .radius(7.0)
+        .radius(r::MD)
         .continuous_corners()
         .center_y()
         .fill(rest_fill)
         .hover_fill(if active { p.chip_active } else { p.chip_hover })
         .press_fill(p.chip_active)
-        .press_scale(0.97)
+        .press_scale(0.98)
         .on_press(on_press)
-        .child(icon(glyph, 13.5).color(if active { p.primary } else { p.text_muted }))
+        .child(icon(glyph, 14.0).color(if active { p.primary } else { p.text_muted }))
         .child(
             text(label)
-                .font(TextStyle::new(13.0, 440.0).lh(16.0))
+                .font(ty::tool_row())
                 .color(if active { p.primary } else { p.text_soft })
                 .single_line(),
-        );
-    if active {
-        chip = chip.border(1.0, p.border_strong);
-    }
-    chip
+        )
 }
 
-/// Compact segmented toggle button (used for diff scope/mode, filter bars, etc.).
+/// Compact `DiffViewOptions.vue` segment button (`h-6 rounded-[5px] text-xs`,
+/// active `bg-primary/10`, borderless).
 pub fn seg_button<S: 'static>(
     label: impl Into<String>,
     active: bool,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
     let label = label.into();
     row()
         .role("button")
+        .focusable(true)
         .label(label.clone())
-        .h(28.0)
-        .px(10.0)
-        .radius(7.0)
+        .h(24.0)
+        .px(8.0)
+        .radius(r::SEG)
         .continuous_corners()
         .center()
-        .fill(if active { c.chip_active } else { c.chip_bg })
-        .hover_fill(c.chip_hover)
-        .press_fill(c.chip_active)
-        .press_scale(0.97)
+        .fill(if active { c.row_active } else { Color::TRANSPARENT })
+        .hover_fill(c.row_hover)
+        .press_fill(c.row_active)
+        .press_scale(0.98)
         .on_press(on_press)
         .child(
             text(label)
-                .font(TextStyle::new(12.5, if active { 540.0 } else { 440.0 }).lh(16.0))
-                .color(if active { c.primary } else { c.text_soft })
+                .font(ty::compact())
+                .color(if active { c.primary } else { c.text_muted })
                 .single_line(),
         )
 }
 
-/// Square icon button with crisp hover fill and subtle press scale.
+/// Borderless `DiffViewOptions` groove (`bg-muted/40 rounded-tab (7) p-0.5`).
+pub fn diff_seg_groove(children: impl IntoIterator<Item = El>) -> El {
+    let c = ds::c();
+    row()
+        .padding(2.0)
+        .gap(2.0)
+        .radius(r::TAB)
+        .continuous_corners()
+        .fill(c.muted.alpha(0.40))
+        .center_y()
+        .children(children)
+}
+
+/// Square ghost icon button (`r=10.8`, focusable, borderless).
 pub fn icon_button<S: 'static>(
     key: impl Into<String>,
     glyph: &'static Icon,
@@ -95,33 +117,36 @@ pub fn icon_button<S: 'static>(
     size: f32,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
-    let c = theme::c();
+    let c = ds::c();
+    let glyph_size = if size <= 28.0 { 14.0 } else { 16.0 };
     row()
         .key(key.into())
         .role("button")
+        .focusable(true)
         .label(label.into())
         .w(size)
         .h(size)
-        .radius(9.0)
+        .radius(r::MD)
         .continuous_corners()
         .center()
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
         .press_scale(0.95)
         .on_press(on_press)
-        .child(icon(glyph, 16.0).color(c.text_soft))
+        .child(icon(glyph, glyph_size).color(c.text_muted))
 }
 
 /// Shared back button (`<-` to Phone Home list) matching `PhoneBackButton.vue`.
 pub fn mobile_back_button() -> El {
-    let c = theme::c();
+    let c = ds::c();
     row()
         .key("mobile-back-btn")
         .role("button")
-        .label("Back to agents")
-        .w(38.0)
-        .h(38.0)
-        .radius(9.0)
+        .focusable(true)
+        .label("Back to home")
+        .w(sz::TOUCH_MIN_H)
+        .h(sz::TOUCH_MIN_H)
+        .radius(r::LG)
         .continuous_corners()
         .center()
         .hover_fill(c.row_hover)
@@ -131,5 +156,5 @@ pub fn mobile_back_button() -> El {
             tx.instant();
             st.open_mobile_home();
         })
-        .child(icon(&icons::ARROW_LEFT, 18.0).color(c.text_soft))
+        .child(icon(&icons::ARROW_LEFT, 18.0).color(c.primary))
 }

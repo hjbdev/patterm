@@ -1,9 +1,11 @@
 //! Streaming agent conversation view styled after Patterm's Vue transcript & floating composer.
 
-use rune::{Cx, El, GrowthSpec, ScrollSpec, TextStyle, col, icon, row, text};
+use rune::{Cx, El, GrowthSpec, ScrollSpec, col, row, text};
 use rune_kit::Kit;
 
+use crate::components;
 use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
+use crate::ds::{sz, ty};
 use crate::state::{AppState, Tab};
 use crate::theme::{self, icons};
 use crate::views::composer;
@@ -21,19 +23,15 @@ pub fn view(
     let title = session
         .map(|it| it.title.clone())
         .unwrap_or_else(|| "Conversation".into());
-    let harness = session
-        .map(|it| it.harness.clone())
-        .unwrap_or_else(|| "agent".into());
-    let activity = session
-        .map(|it| it.activity.clone())
-        .unwrap_or_else(|| "idle".into());
+    let host = session.and_then(|it| it.host.clone());
+    let status_label = session.and_then(|it| it.status_label.clone());
 
     let active_proj_id = s.selected_project_id.as_deref();
-    let active_wt_branch = s
-        .selected_worktree_id
-        .as_deref()
-        .and_then(|id| s.worktrees.iter().find(|w| w.id == id))
-        .map(|w| w.branch.clone());
+    let active_wt_count = s
+        .worktrees
+        .iter()
+        .filter(|w| active_proj_id.is_none_or(|pid| w.project_id == pid))
+        .count();
     let proc_count = s
         .processes
         .iter()
@@ -42,10 +40,12 @@ pub fn view(
 
     let h_pad = if mobile { 12.0 } else { 24.0 };
 
+    // Vue `ContextHeader.vue:7-15`: borderless on `#151515`, title `15.5/500` (phone `16/500`)
+    // + optional HostBadge + full StatusLabelPill (no status dot beside title).
     let mut title_row = row()
         .key("conv-title-row")
         .w_full()
-        .gap(6.0)
+        .gap(8.0)
         .center_y();
     if mobile {
         title_row = title_row.child(super::mobile_back_btn());
@@ -53,13 +53,21 @@ pub fn view(
     title_row = title_row
         .child(
             text(title)
-                .font(TextStyle::new(if mobile { 16.0 } else { 15.5 }, 540.0).lh(21.0))
+                .font(if mobile {
+                    ty::context_header_mobile()
+                } else {
+                    ty::context_header()
+                })
                 .color(c.primary)
-                .grow(1.0)
+                .shrink()
                 .truncate(),
         )
-        .child(icon(icons::harness_icon(&harness), 13.5).color(c.text_muted))
-        .child(theme::status_dot(&activity));
+        .children(host.as_ref().map(|h| components::host_badge(h)))
+        .children(
+            status_label
+                .as_ref()
+                .map(|label| components::status_label_pill(label, false)),
+        );
 
     let mut chips = row()
         .key("conv-context-chips")
@@ -72,15 +80,19 @@ pub fn view(
     } else {
         chips.flex_wrap()
     };
-    // Phones keep the composer bar one row, so the agent's state leads here instead.
     let state = conversation_cards::effective_status(s);
     if mobile && state != "idle" {
         chips = chips.child(conversation_cards::status_pill(state, None));
     }
-    if let Some(branch) = active_wt_branch {
+    if active_wt_count > 0 {
+        let label = if active_wt_count == 1 {
+            "1 worktree".to_owned()
+        } else {
+            format!("{active_wt_count} worktrees")
+        };
         chips = chips.child(theme::context_chip(
-            &icons::BRANCH,
-            branch,
+            &icons::FOLDER_GIT_2,
+            label,
             false,
             |st: &mut AppState| {
                 st.open_tab(Tab::Diff);
@@ -89,16 +101,40 @@ pub fn view(
     }
     if proc_count > 0 {
         let label = if proc_count == 1 {
-            "1 terminal".to_owned()
+            s.processes
+                .iter()
+                .find(|p| active_proj_id.is_none_or(|pid| p.project_id == pid))
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "1 server".to_owned())
         } else {
-            format!("{proc_count} terminals")
+            format!("{proc_count} servers")
         };
         chips = chips.child(theme::context_chip(
-            &icons::TERMINAL,
+            &icons::MONITOR_PLAY,
             label,
             false,
             |st: &mut AppState| {
                 st.open_tab(Tab::Terminal);
+            },
+        ));
+    }
+    let todo_count = s.context.todos.len();
+    if todo_count > 0 {
+        let label = if todo_count == 1 {
+            "1 todo".to_owned()
+        } else {
+            format!("{todo_count} todos")
+        };
+        chips = chips.child(theme::context_chip(
+            &icons::LIST_TODO,
+            label,
+            s.context.sidebar_open,
+            |st: &mut AppState| {
+                st.context.sidebar_open = !st.context.sidebar_open;
+                if st.context.sidebar_open {
+                    st.ensure_session_context_loaded();
+                    st.ensure_context_loaded();
+                }
             },
         ));
     }
@@ -118,11 +154,11 @@ pub fn view(
     let header = col()
         .key("conv-header")
         .w_full()
-        .max_w(800.0)
+        .max_w(sz::CONVERSATION_MAX_W)
         .self_center()
         .px(h_pad)
-        .pt(if mobile { 6.0 } else { 14.0 })
-        .pb(10.0)
+        .pt(if mobile { 6.0 } else { 16.0 })
+        .pb(12.0)
         .gap(8.0)
         .fill(c.surface)
         .child(title_row)
@@ -151,6 +187,7 @@ pub fn view(
         TranscriptHooks {
             key_prefix: "",
             show_working_dot: true,
+            bot_bubbles: false,
             on_toggle_expand: AppState::toggle_row_expanded,
             on_retry_send: AppState::retry_send,
         },
@@ -171,7 +208,7 @@ pub fn view(
             .center()
             .child(
                 text(msg)
-                    .font(TextStyle::new(13.5, 440.0).lh(19.0))
+                    .font(ty::body())
                     .color(color)
                     .wrap(),
             )
@@ -188,7 +225,7 @@ pub fn view(
             col()
                 .key("conv-transcript-col")
                 .w_full()
-                .max_w(800.0)
+                .max_w(sz::CONVERSATION_MAX_W)
                 .self_center()
                 .px(if mobile { 14.0 } else { 24.0 })
                 .pt(8.0)

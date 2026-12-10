@@ -1,16 +1,19 @@
-//! Reusable, focus-trapped modal dialogs backed by `rune_kit::Dialog`.
-//!
-//! Every dialog mounts into the root overlay `layer` (`rune_kit::root`) so it traps Tab focus,
-//! dismisses on Escape and outside press, restores focus to the triggering element on close,
-//! clamps its height to the viewport, and scrolls overflowing bodies cleanly.
+//! Reusable, focus-trapped modal dialogs backed by `rune_kit::Dialog`, tuned 1:1 to
+//! `DialogContent.vue` & `CloseConfirmDialog.vue` (Penpot Page 03):
+//! - `bg-background` (`#151515`), `1px #27272A`, `rounded-lg` (`12.8px`), `p-6` (`24px`),
+//! - `18px / 600` title, `14px` muted body, **NO header or footer divider lines**,
+//! - `sm:max-w-sm` (`384px`) confirm dialog width, right-aligned Secondary Cancel + CTA.
 
-use rune::{El, ScrollSpec, TextStyle, col, row, text};
+use rune::{El, ScrollSpec, col, row, spacer, text};
 use rune_kit::{Dialog, Kit};
 
 use crate::components::forms;
-use crate::theme;
+use crate::ds::{self, sz, ty};
 
 /// Focus-trapped, viewport-clamped modal dialog backed by `rune_kit::Dialog`.
+///
+/// Renders any footer inside the padded body column (with `pt(16.0)`) so there is no
+/// horizontal divider rule — matching `DialogContent.vue`.
 #[allow(clippy::too_many_arguments)]
 pub fn modal_dialog<S: 'static>(
     key: impl Into<String>,
@@ -24,32 +27,40 @@ pub fn modal_dialog<S: 'static>(
     k: &Kit,
     layer: &mut Vec<El>,
 ) {
-    let mut dlg = Dialog::new(key, title)
-        .open(open)
-        .fit()
-        .width(width)
-        .on_close(on_close)
+    let mut stack = col()
+        .w_full()
+        .min_w(0.0)
+        .shrink()
+        .min_h(0.0)
+        .px(24.0)
+        .pb(24.0)
+        .gap(16.0)
         .child(
             col()
                 .w_full()
                 .min_w(0.0)
                 .shrink()
                 .min_h(0.0)
-                .px(16.0)
-                .pb(14.0)
                 .scroll(ScrollSpec::default())
                 .child(body),
         );
+    if let Some(f) = footer {
+        stack = stack.child(row().w_full().center_y().child(spacer()).child(f));
+    }
+
+    let mut dlg = Dialog::new(key, title)
+        .open(open)
+        .fit()
+        .width(width)
+        .on_close(on_close)
+        .child(stack);
     if let Some(desc) = description {
         dlg = dlg.description(desc);
-    }
-    if let Some(f) = footer {
-        dlg = dlg.footer(f);
     }
     dlg.build(k, layer);
 }
 
-/// Standard confirmation modal dialog with Cancel + primary/danger confirm action.
+/// Standard confirmation dialog matching `CloseConfirmDialog.vue` (`384px`, no dividers).
 #[allow(clippy::too_many_arguments)]
 pub fn confirm_dialog<S: 'static>(
     key: impl Into<String>,
@@ -65,21 +76,21 @@ pub fn confirm_dialog<S: 'static>(
     k: &Kit,
     layer: &mut Vec<El>,
 ) {
-    let c = theme::c();
+    let c = ds::c();
     let cancel_for_btn = on_cancel.clone();
     let content = col()
         .w_full()
         .gap(8.0)
         .child(
             text(body.into())
-                .font(TextStyle::new(13.0, 400.0).lh(18.0))
+                .font(ty::body())
                 .color(c.text_muted)
                 .wrap(),
         )
         .children(note.map(|n| {
             text(n)
-                .font(TextStyle::new(11.5, 440.0).lh(15.0))
-                .color(c.text_faint)
+                .font(ty::caption())
+                .color(c.text_muted_80)
                 .wrap()
         }));
 
@@ -100,7 +111,7 @@ pub fn confirm_dialog<S: 'static>(
         heading,
         None,
         open,
-        if mobile { 356.0 } else { 420.0 },
+        if mobile { 356.0 } else { sz::CONFIRM_DIALOG_W },
         content,
         Some(footer),
         on_cancel,
