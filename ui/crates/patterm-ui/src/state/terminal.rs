@@ -7,7 +7,8 @@ use crate::terminal::{TerminalGrid, TerminalProvider};
 
 impl TerminalProvider for AppState {
     fn terminal_grid_for_compositor(&self) -> Option<&TerminalGrid> {
-        if self.tab == Tab::Terminal && !self.show_sign_in() {
+        let drawer = self.shell.terminal_drawer_open && !self.tab.is_standalone();
+        if (self.tab == Tab::Terminal || drawer) && !self.show_sign_in() {
             Some(&self.terminal_grid)
         } else {
             None

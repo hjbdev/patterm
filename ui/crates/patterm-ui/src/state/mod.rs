@@ -35,7 +35,7 @@ pub use self::bots::BotsState;
 pub use self::shell::MobileSection;
 pub use self::types::{
     BotEntry, BotItem, BotSessionEntry, ChatRow, ConnState, MobileScreen, ProcessEntry,
-    ProjectEntry, SessionEntry, StatusLabelEntry, Tab, WorktreeEntry,
+    ProjectEntry, SessionEntry, SidebarMode, StatusLabelEntry, Tab, WorktreeEntry,
 };
 use self::conversation::ConversationUiState;
 use self::workbench::{HeldWorkbench, PatchOutcome};
@@ -515,6 +515,13 @@ impl AppState {
     }
 
     pub fn open_tab(&mut self, tab: Tab) {
+        if tab.is_standalone() && !self.tab.is_standalone() {
+            self.shell.last_workbench_tab = self.tab;
+        }
+        if tab == Tab::Terminal {
+            // One terminal surface at a time: the full page replaces the drawer.
+            self.shell.terminal_drawer_open = false;
+        }
         self.tab = tab;
         self.shell.notification_tray_open = false;
         match tab {
@@ -657,8 +664,15 @@ impl AppState {
         self.drawer_open = false;
         self.project_menu_open = false;
         self.tab = Tab::Terminal;
+        self.shell.terminal_drawer_open = false;
         self.bind_pty(pty_id);
         self.enter_mobile_detail();
+    }
+
+    /// Bind the drawer's terminal and subscribe it while the current page stays put.
+    fn bind_drawer_pty(&mut self, pty_id: &str) {
+        self.bind_pty(pty_id);
+        self.ensure_terminal_subscribed();
     }
 
     fn bind_pty(&mut self, pty_id: &str) {
@@ -899,7 +913,7 @@ impl AppState {
                 }
                 if matches!(
                     id.as_str(),
-                    "notifications" | "launch_agent" | "create_project" | "close_process"
+                    "notifications" | "launch_agent" | "create_project" | "close_process" | "spawn_terminal"
                 ) {
                     self.apply_shell_rpc(&id, ok, result, error);
                     return;
@@ -1139,11 +1153,22 @@ impl AppState {
                 .map(|w| w.id.clone());
         }
 
+        if let Some(pending) = self.shell.pending_drawer_process.clone() {
+            if let Some(pty) = self
+                .processes
+                .iter()
+                .find(|p| p.id == pending || p.pty_process_id == pending)
+                .map(|p| p.pty_process_id.clone())
+            {
+                self.shell.pending_drawer_process = None;
+                self.bind_drawer_pty(&pty);
+            }
+        }
         if let Some(net) = self.net.clone() {
             if let Some(proc_id) = self.active_agent_process_id().map(str::to_owned) {
                 self.fetch_and_subscribe_agent(net, &proc_id);
             }
-            if self.tab == Tab::Terminal {
+            if self.tab == Tab::Terminal || self.shell.terminal_drawer_open {
                 self.ensure_terminal_subscribed();
             }
             if self.tab == Tab::Diff {

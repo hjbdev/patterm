@@ -1,43 +1,66 @@
 //! Desktop sidebar matching Patterm's borderless dark-zinc panel beside the floating card.
 
 use patterm_protocol::notifications::NotificationUrgency;
-use rune::{Color, El, ScrollSpec, col, el, icon, row, spacer, text};
+use rune::{Color, El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{ComboboxOption, Kit, Placement};
 
 use crate::components;
 use crate::ds::{r, sz, ty};
 use crate::motion;
-use crate::state::shell::session_waiting;
+use crate::state::context::ProjectPageKind;
 use crate::state::palette::DayGroup;
-use crate::state::{AppState, ConnState, SessionEntry, Tab};
+use crate::state::settings::SettingsSection;
+use crate::state::shell::session_waiting;
+use crate::state::{AppState, SessionEntry, SidebarMode, Tab};
 use crate::theme::{self, icons};
 
 pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = theme::c();
+    let panel = col()
+        .key("sidebar-panel")
+        .w(sz::SIDEBAR_W)
+        .h_full()
+        .min_h(0.0)
+        .pt(4.0)
+        .pb(8.0)
+        .px(6.0)
+        .gap(2.0)
+        .motion(motion::ACCORDION)
+        .fill(c.frame);
+    let panel = match s.sidebar_mode() {
+        SidebarMode::Projects => panel
+            .child(project_header(s, k, layer))
+            .child(page_links(s))
+            .child(threads_header(s, "Threads"))
+            .child(scroll_list(agents_list(s))),
+        SidebarMode::Threads => panel
+            .child(threads_header(s, "Threads"))
+            .child(scroll_list(agents_list(s))),
+        SidebarMode::Bots => panel.child(bots_header()).child(scroll_list(bots_list(s))),
+    };
+    panel.child(footer(s))
+}
+
+fn scroll_list(list: El) -> El {
+    col()
+        .key("sb-scroll")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .pb(8.0)
+        .instant_changes()
+        .scroll(ScrollSpec::default())
+        .child(list)
+}
+
+/// `ProjectHomePanel.vue` header: the project switcher (logo, name, chevrons) and `+`.
+fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let c = theme::c();
     let active_proj = s.selected_project_id.as_deref();
-    let active_pty = s.selected_pty_id.as_deref();
-    let active_wt = s.selected_worktree_id.as_deref();
-
-    let proj_session_count = s
-        .sessions
-        .iter()
-        .filter(|sess| active_proj.is_none_or(|pid| sess.project_id == pid))
-        .count();
-    let proj_ptys: Vec<_> = s
-        .processes
-        .iter()
-        .filter(|p| active_proj.is_none_or(|pid| p.project_id == pid))
-        .collect();
-    let proj_worktrees: Vec<_> = s
-        .worktrees
-        .iter()
-        .filter(|w| active_proj.is_none_or(|pid| w.project_id == pid))
-        .collect();
-
     let active_project = s.active_project();
     let proj_name = active_project
         .map(|p| p.name.clone())
-        .unwrap_or_else(|| "Projects".into());
+        .unwrap_or_else(|| "Choose a project".into());
     let proj_host = active_project.and_then(|p| p.host.clone());
 
     let proj_options: Vec<ComboboxOption> = s
@@ -55,45 +78,30 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let proj_trigger = row()
         .key("sb-proj-toggle")
         .role("button")
-        .label(format!("Switch project ({proj_name})"))
+        .label(format!("{proj_name}, switch project"))
         .focusable(true)
         .w_full()
         .min_w(0.0)
-        .h(38.0)
-        .px(6.0)
-        .gap(8.0)
-        .radius(r::MD)
-        .continuous_corners()
+        .h(40.0)
+        .px(8.0)
+        .gap(10.0)
+        .radius(r::LG)
         .center_y()
-        .fill(if proj_open { c.row_active } else { Color::TRANSPARENT })
-        .hover_fill(if proj_open { c.row_active } else { c.chip_bg })
+        .fill(if proj_open { c.chip_bg } else { Color::TRANSPARENT })
+        .hover_fill(c.chip_bg)
         .press_fill(c.row_active)
-        .child(components::avatar_tile(&proj_name, 24.0))
+        .children(active_project.map(|p| components::avatar_tile(&p.name, 24.0)))
         .child(
-            col()
-                .grow(1.0)
+            text(proj_name)
+                .font(ty::sidebar_title())
+                .color(c.primary)
+                .shrink()
                 .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(proj_name)
-                        .font(ty::section_title())
-                        .color(c.primary)
-                        .truncate(),
-                )
-                .children(proj_host.map(|h| {
-                    text(format!("on {h}"))
-                        .font(ty::host_badge())
-                        .color(c.text_muted_80)
-                        .single_line()
-                })),
+                .truncate(),
         )
-        .children((proj_session_count > 0).then(|| {
-            text(format!("{proj_session_count}"))
-                .font(ty::caption_medium())
-                .color(c.text_muted)
-                .single_line()
-        }))
-        .child(icon(&icons::CHEVRON_DOWN, 14.0).color(c.text_muted));
+        .children(proj_host.as_deref().map(components::host_badge))
+        .child(spacer())
+        .child(icon(&icons::CHEVRONS_UP_DOWN, 14.0).color(c.text_muted));
 
     let new_project_footer = row()
         .key("sb-proj-new")
@@ -127,7 +135,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         |st: &mut AppState| &mut st.shell.project_combo,
         active_proj,
         "Project",
-        "Search projects…",
+        "Find a project",
         280.0,
         Placement::BottomStart,
         Some(proj_trigger),
@@ -142,218 +150,83 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     .grow(1.0)
     .min_w(0.0);
 
-    let switcher_col = col().key("sb-proj-header").w_full().gap(4.0).child(
-        row()
-            .w_full()
-            .gap(4.0)
-            .center_y()
-            .child(proj_picker)
-            .child(components::icon_button(
-                "sb-new-project",
-                &icons::PLUS,
-                "New project",
-                32.0,
-                |st: &mut AppState| st.open_new_project(),
-            )),
-    );
-
-    let sessions_list = agents_list(s);
-
-    let terminals_list = (!proj_ptys.is_empty()).then(|| {
-        col()
-            .key("sb-terminals")
-            .gap(2.0)
-            .child(components::section_label("Terminals"))
-            .children(proj_ptys.into_iter().map(|p| {
-                let selected =
-                    s.tab == Tab::Terminal && active_pty == Some(p.pty_process_id.as_str());
-                let pty_id = p.pty_process_id.clone();
-                let close_id = p.id.clone();
-                row()
-                    .key(format!("proc-{}", p.id))
-                    .hover_group()
-                    .role("button")
-                    .label(p.name.clone())
-                    .focusable(true)
-                    .w_full()
-                    .min_w(0.0)
-                    .h(sz::SIDEBAR_ROW_H)
-                    .px(8.0)
-                    .gap(8.0)
-                    .radius(r::TAB)
-                    .continuous_corners()
-                    .center_y()
-                    .fill(if selected { c.row_active } else { Color::TRANSPARENT })
-                    .hover_fill(if selected { c.row_active } else { c.muted.alpha(0.50) })
-                    .on_press(move |st: &mut AppState| st.select_pty(&pty_id))
-                    .child(icon(&icons::TERMINAL, 14.0).color(c.text_muted))
-                    .child(
-                        text(p.name.clone())
-                            .font(if selected {
-                                ty::ui_control()
-                            } else {
-                                ty::body()
-                            })
-                            .color(if selected { c.primary } else { c.text_soft })
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-                    .children(p.host.as_ref().map(|h| components::host_badge(h)))
-                    .child(close_row_button(
-                        format!("proc-close-{}", p.id),
-                        format!("Close {}", p.name),
-                        "Close terminal",
-                        move |st: &mut AppState| st.ask_close_process(&close_id),
-                    ))
-            }))
-    });
-
-    let worktrees_list = (!proj_worktrees.is_empty()).then(|| {
-        col()
-            .key("sb-worktrees")
-            .gap(2.0)
-            .child(components::section_label("Worktrees"))
-            .children(proj_worktrees.into_iter().map(|w| {
-                let selected = s.tab == Tab::Diff && active_wt == Some(w.id.as_str());
-                let wt_id = w.id.clone();
-                row()
-                    .key(format!("wt-{}", w.id))
-                    .role("button")
-                    .label(w.branch.clone())
-                    .focusable(true)
-                    .w_full()
-                    .h(sz::SIDEBAR_ROW_H)
-                    .px(8.0)
-                    .gap(10.0)
-                    .radius(r::TAB)
-                    .continuous_corners()
-                    .center_y()
-                    .fill(if selected { c.row_active } else { Color::TRANSPARENT })
-                    .hover_fill(if selected { c.row_active } else { c.muted.alpha(0.50) })
-                    .on_press(move |st: &mut AppState| st.select_worktree(&wt_id))
-                    .child(icon(&icons::FOLDER_GIT_2, 14.0).color(c.text_muted))
-                    .child(
-                        text(w.branch.clone())
-                            .font(if selected {
-                                ty::ui_control()
-                            } else {
-                                ty::body()
-                            })
-                            .color(if selected { c.primary } else { c.text_soft })
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-            }))
-    });
-
-    let scroll_body = col()
-        .key("sb-scroll")
-        .grow(1.0)
-        .min_h(0.0)
+    row()
+        .key("sb-proj-header")
         .w_full()
-        .gap(14.0)
-        .instant_changes()
-        .scroll(ScrollSpec::default())
-        .child(agents_header(s))
-        .children((!s.nav.sidebar.only_waiting).then(|| components::next_waiting_pill(s)).flatten())
-        .child(sessions_list)
-        .children(terminals_list)
-        .children(worktrees_list);
-
-    let (conn_label, conn_dot) = match s.conn {
-        ConnState::Live => ("Live", c.success),
-        ConnState::Connecting => ("Connecting", c.warning),
-        ConnState::AuthRequired => ("Locked", c.warning),
-        ConnState::Disconnected => ("Offline", c.danger),
-        ConnState::Demo => ("Offline Demo", c.text_muted),
-    };
-
-    let footer = row()
-        .key("sb-footer")
-        .w_full()
-        .pt(8.0)
-        .px(6.0)
-        .gap(6.0)
+        .h(44.0)
+        .gap(2.0)
         .center_y()
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell)
-        .child(el().w(6.5).h(6.5).radius(r::FULL).fill(conn_dot))
-        .child(
-            text(conn_label)
-                .font(ty::caption())
-                .color(c.text_muted)
-                .single_line(),
-        )
-        .child(spacer())
-        .children((s.conn != ConnState::Live).then(|| {
-            row()
-                .role("button")
-                .label("Reconnect")
-                .focusable(true)
-                .px(8.0)
-                .py(4.0)
-                .radius(r::MD)
-                .fill(c.chip_bg)
-                .hover_fill(c.chip_hover)
-                .on_press(|st: &mut AppState| st.reconnect())
-                .child(
-                    text("Reconnect")
-                        .font(ty::caption_medium())
-                        .color(c.text_soft)
-                        .single_line(),
-                )
-        }));
-
-    col()
-        .key("sidebar-panel")
-        .w(sz::SIDEBAR_W)
-        .h_full()
-        .min_h(0.0)
-        .py(8.0)
-        .px(8.0)
-        .gap(10.0)
-        .motion(motion::ACCORDION)
-        .fill(c.frame)
-        .border_sides([0.0, 0.0, 0.0, 1.0], c.border_shell)
-        .child(switcher_col)
-        .child(scroll_body)
-        .child(footer)
+        .child(proj_picker)
+        .child(ghost_btn("sb-new-project", &icons::PLUS, "New project", 32.0, |st| {
+            st.open_new_project()
+        }))
 }
 
-/// `SidebarList.vue` desktop header: the list's title (Agents ⇄ All agents), the one-click
-/// "Needs you" filter (`h-7 px-2 text-[12.5px]`), and the `+` new conversation button.
-fn agents_header(s: &AppState) -> El {
+/// `ProjectHomePanel.vue` page links: compact `h-7` chips under the switcher.
+fn page_links(s: &AppState) -> El {
     let c = theme::c();
-    let all = s.nav.sidebar.all_agents;
+    let pid = s.selected_project_id.as_deref();
+    let worktrees = s
+        .worktrees
+        .iter()
+        .filter(|w| pid.is_none_or(|id| w.project_id == id))
+        .count();
+    let link = |page: ProjectPageKind, glyph: &'static rune::Icon, count: usize| -> El {
+        let current = s.tab == Tab::ProjectPages && s.context.page == page;
+        let label = page.label();
+        row()
+            .key(format!("sb-page-{}", label.to_lowercase()))
+            .role("button")
+            .label(label)
+            .checked(current)
+            .focusable(true)
+            .h(28.0)
+            .px(8.0)
+            .gap(6.0)
+            .radius(r::MD)
+            .center_y()
+            .fill(if current { c.primary.alpha(0.10) } else { c.primary.alpha(0.035) })
+            .hover_fill(if current { c.primary.alpha(0.10) } else { c.primary.alpha(0.07) })
+            .press_scale(0.97)
+            .on_press_tx(move |st: &mut AppState, tx| {
+                tx.instant();
+                st.context.page = page;
+                st.open_tab(Tab::ProjectPages);
+            })
+            .child(icon(glyph, 14.0).color(if current { c.primary } else { c.text_muted }))
+            .child(
+                text(label)
+                    .font(ty::compact_125())
+                    .color(if current { c.primary } else { c.text_muted })
+                    .single_line(),
+            )
+            .children((count > 0).then(|| {
+                text(count.to_string())
+                    .font(ty::compact())
+                    .color(c.text_muted.alpha(0.70))
+                    .single_line()
+            }))
+    };
+    row()
+        .key("sb-page-links")
+        .w_full()
+        .px(2.0)
+        .pt(4.0)
+        .pb(4.0)
+        .gap(4.0)
+        .flex_wrap()
+        .child(link(ProjectPageKind::Worktrees, &icons::FOLDER_GIT_2, worktrees))
+        .child(link(ProjectPageKind::History, &icons::HISTORY, 0))
+        .child(link(ProjectPageKind::Todos, &icons::LIST_TODO, 0))
+        .child(link(ProjectPageKind::Scratchpads, &icons::NOTEBOOK_PEN, 0))
+}
+
+/// `SidebarList.vue` desktop header (`h-11`): the list's title, the one-click "Needs you"
+/// filter (`h-7 px-2 text-[12.5px]`), and the `+` new conversation button.
+fn threads_header(s: &AppState, title: &str) -> El {
+    let c = theme::c();
     let pressed = s.nav.sidebar.only_waiting;
     let waiting = s.sidebar_waiting_count();
-
-    let title = row()
-        .key("sb-view-toggle")
-        .role("button")
-        .label(if all { "Show this project's agents" } else { "Show all agents" })
-        .help(if all { "Showing all agents, by day" } else { "Showing this project's agents" })
-        .focusable(true)
-        .h(28.0)
-        .px(8.0)
-        .gap(4.0)
-        .radius(r::MD)
-        .continuous_corners()
-        .center_y()
-        .hover_fill(c.chip_bg)
-        .press_fill(c.chip_hover)
-        .on_press_tx(|st: &mut AppState, tx| {
-            tx.instant();
-            st.toggle_all_agents();
-        })
-        .child(
-            text(if all { "All agents" } else { "Agents" })
-                .font(ty::compact_125())
-                .color(c.text_muted)
-                .single_line(),
-        )
-        .child(icon(&icons::CHEVRONS_UP_DOWN, 12.0).color(c.text_muted.alpha(0.60)));
 
     let mut needs = row()
         .key("sb-needs-you")
@@ -366,7 +239,6 @@ fn agents_header(s: &AppState) -> El {
         .px(8.0)
         .gap(4.0)
         .radius(r::MD)
-        .continuous_corners()
         .center_y()
         .fill(if pressed { c.amber_badge.alpha(0.15) } else { Color::TRANSPARENT })
         .hover_fill(if pressed { c.amber_badge.alpha(0.20) } else { c.chip_bg })
@@ -393,18 +265,227 @@ fn agents_header(s: &AppState) -> El {
     row()
         .key("sb-agents-header")
         .w_full()
+        .h(44.0)
+        .pl(8.0)
         .gap(4.0)
         .center_y()
-        .child(title)
-        .child(spacer())
+        .child(
+            text(title.to_owned())
+                .font(ty::sidebar_title())
+                .color(c.primary)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
         .child(needs)
-        .child(components::icon_button(
-            "sb-new-agent",
-            &icons::PLUS,
-            "New conversation",
-            32.0,
-            |st: &mut AppState| st.open_new_conversation(),
-        ))
+        .child(ghost_btn("sb-new-agent", &icons::PLUS, "New conversation", 32.0, |st| {
+            st.open_new_conversation()
+        }))
+}
+
+/// `BotsPanel.vue` header: `Bots` and Manage bots.
+fn bots_header() -> El {
+    let c = theme::c();
+    row()
+        .key("sb-bots-header")
+        .w_full()
+        .h(44.0)
+        .pl(8.0)
+        .gap(4.0)
+        .center_y()
+        .child(
+            text("Bots")
+                .font(ty::sidebar_title())
+                .color(c.primary)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(ghost_btn("sb-manage-bots", &icons::SETTINGS, "Manage bots", 32.0, |st| {
+            st.open_settings(SettingsSection::Bots)
+        }))
+}
+
+/// `BotList.vue` panel rows: each enabled bot with its avatar, purview and activity.
+fn bots_list(s: &AppState) -> El {
+    let c = theme::c();
+    let bots: Vec<_> = s.bots.bots.iter().filter(|b| b.enabled).collect();
+    let mut list = col().key("sb-bots").w_full().gap(2.0);
+    if bots.is_empty() {
+        return list.child(
+            text("No bots are on")
+                .font(ty::body())
+                .color(c.text_muted)
+                .px(10.0)
+                .py(8.0)
+                .wrap(),
+        );
+    }
+    let active = (s.tab == Tab::Bots)
+        .then(|| s.bots.selected_bot_id.as_deref())
+        .flatten();
+    let high = s.shell.highest_urgency() == Some(NotificationUrgency::High);
+    list = list.children(bots.into_iter().map(|bot| {
+        let selected = active == Some(bot.id.as_str());
+        let waiting = matches!(bot.activity.as_str(), "question" | "permission");
+        let unread = bot
+            .process_id
+            .as_deref()
+            .map(|pid| s.shell.unread_for(pid))
+            .unwrap_or(0);
+        let id = bot.id.clone();
+        row()
+            .key(format!("sb-bot-{}", bot.id))
+            .role("button")
+            .label(bot.name.clone())
+            .checked(selected)
+            .focusable(true)
+            .w_full()
+            .min_w(0.0)
+            .h(44.0)
+            .px(8.0)
+            .gap(10.0)
+            .radius(r::TAB)
+            .center_y()
+            .fill(row_rest(selected, waiting))
+            .hover_fill(row_hover(selected, waiting))
+            .on_press_tx(move |st: &mut AppState, tx| {
+                tx.instant();
+                st.open_tab(Tab::Bots);
+                st.select_bot(&id);
+            })
+            .child(components::avatar_tile(&bot.name, 24.0))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        text(bot.name.clone())
+                            .font(if selected { ty::ui_control() } else { ty::body() })
+                            .color(if selected { c.primary } else { c.text_soft })
+                            .truncate(),
+                    )
+                    .child(
+                        text(bot.scope_label.clone())
+                            .font(ty::caption())
+                            .color(c.text_muted)
+                            .truncate(),
+                    ),
+            )
+            .children(bot.host.as_deref().map(components::host_badge))
+            .child(if unread > 0 {
+                components::unread_badge(unread, high)
+            } else {
+                theme::status_dot(bot.activity.as_str())
+            })
+    }));
+    list
+}
+
+/// `SidebarList.vue:166-182` footer: the Terminals drawer toggle and the collapse button.
+fn footer(s: &AppState) -> El {
+    let c = theme::c();
+    let open = s.shell.terminal_drawer_open;
+    let count = s.project_processes().len();
+    row()
+        .key("sb-footer")
+        .w_full()
+        .pt(8.0)
+        .px(2.0)
+        .gap(2.0)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell)
+        .child(
+            row()
+                .key("sb-terminals")
+                .role("button")
+                .label("Toggle terminals drawer")
+                .help("Terminals  Ctrl+`")
+                .checked(open)
+                .focusable(true)
+                .h(32.0)
+                .px(8.0)
+                .gap(6.0)
+                .radius(r::TAB)
+                .center_y()
+                .fill(if open { c.primary.alpha(0.10) } else { Color::TRANSPARENT })
+                .hover_fill(if open { c.primary.alpha(0.10) } else { c.muted.alpha(0.50) })
+                .on_press_tx(|st: &mut AppState, tx| {
+                    tx.instant();
+                    st.toggle_terminal_drawer();
+                })
+                .child(icon(&icons::SQUARE_TERMINAL, 16.0).color(if open { c.primary } else { c.text_muted }))
+                .child(
+                    text("Terminals")
+                        .font(ty::body())
+                        .color(if open { c.primary } else { c.text_muted })
+                        .single_line(),
+                )
+                .children((count > 0).then(|| {
+                    text(count.to_string())
+                        .font(ty::caption())
+                        .color(c.text_muted.alpha(0.75))
+                        .single_line()
+                })),
+        )
+        .child(spacer())
+        .child(ghost_btn("sb-collapse", &icons::PANEL_LEFT, "Hide sidebar", 32.0, |st| {
+            st.toggle_sidebar_collapsed()
+        }))
+}
+
+/// A ghost icon button (`h-8 w-8 rounded-lg`), transparent at rest.
+fn ghost_btn(
+    key: &'static str,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    size: f32,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let c = theme::c();
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .w(size)
+        .h(size)
+        .radius(r::LG)
+        .center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.chip_bg)
+        .press_fill(c.row_active)
+        .press_scale(0.95)
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            on_press(st);
+        })
+        .child(icon(glyph, 16.0).color(c.text_muted))
+}
+
+/// A row's resting fill: selected `primary/10`, else the amber `TabWash` on rows waiting on
+/// the user, else transparent (never an opaque fill under a translucent hover).
+fn row_rest(selected: bool, waiting: bool) -> Color {
+    let c = theme::c();
+    if selected {
+        c.row_active
+    } else if waiting {
+        c.warning.alpha(0.10)
+    } else {
+        Color::TRANSPARENT
+    }
+}
+
+fn row_hover(selected: bool, waiting: bool) -> Color {
+    let c = theme::c();
+    if selected {
+        c.row_active
+    } else if waiting {
+        c.warning.alpha(0.14)
+    } else {
+        c.muted.alpha(0.50)
+    }
 }
 
 /// The family tree for one agent: its subagents at any depth, in spawn order.
@@ -531,6 +612,8 @@ fn server_badge(s: &AppState, sess: &SessionEntry) -> Option<El> {
     )
 }
 
+/// `SidebarFamily.vue:16-53`: a compact single-line `34px` row; a second line shows only what
+/// a waiting agent asks or a snooze reminder, and rows at a prompt carry the amber wash.
 fn session_row(s: &AppState, sess: &SessionEntry, members: usize, folded: bool) -> El {
     let c = theme::c();
     let high = s.shell.highest_urgency() == Some(NotificationUrgency::High);
@@ -538,7 +621,6 @@ fn session_row(s: &AppState, sess: &SessionEntry, members: usize, folded: bool) 
         s.tab == Tab::Conversation && s.selected_session_id.as_deref() == Some(sess.id.as_str());
     let id = sess.id.clone();
     let close_id = sess.id.clone();
-    let subtitle = components::session_subtitle(sess);
     let unread = s.shell.unread_for(&sess.process_id);
     let waiting = session_waiting(sess);
     let row_activity = if waiting {
@@ -546,13 +628,19 @@ fn session_row(s: &AppState, sess: &SessionEntry, members: usize, folded: bool) 
     } else {
         sess.activity.as_str()
     };
-    let project_name = s
+    let wash = matches!(row_activity, "question" | "permission");
+    let project = s
         .nav
         .sidebar
         .all_agents
         .then(|| s.projects.iter().find(|p| p.id == sess.project_id))
-        .flatten()
-        .map(|p| p.name.clone());
+        .flatten();
+    let second_line = sess.asking.clone().or_else(|| {
+        sess.snooze
+            .as_ref()
+            .and_then(|z| z.reminder.clone())
+            .filter(|r| !r.is_empty())
+    });
 
     let family_toggle = (members > 0).then(|| {
         let root = sess.id.clone();
@@ -595,32 +683,6 @@ fn session_row(s: &AppState, sess: &SessionEntry, members: usize, folded: bool) 
             )
     });
 
-    let mut sub_line = row()
-        .gap(5.0)
-        .min_w(0.0)
-        .center_y()
-        .child(icon(icons::harness_icon(&sess.harness), 12.0).color(c.text_muted));
-    if let Some(name) = project_name {
-        sub_line = sub_line.child(
-            text(name)
-                .font(ty::caption())
-                .color(c.text_muted_80)
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        );
-    }
-    sub_line = sub_line
-        .child(
-            text(subtitle)
-                .font(ty::caption())
-                .color(c.text_muted)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .children(sess.is_snoozed().then(components::snooze_indicator));
-
     // Vue `SidebarFamily.vue:87-90`: unread badge and hover-revealed CloseRowButton share a
     // single 20×20 trailing slot inside the row so nothing shifts on hover and there is no
     // split-button seam.
@@ -642,6 +704,49 @@ fn session_row(s: &AppState, sess: &SessionEntry, members: usize, folded: bool) 
         )
         .child(close_btn);
 
+    let first_line = row()
+        .w_full()
+        .min_w(0.0)
+        .h(20.0)
+        .gap(6.0)
+        .center_y()
+        .children(project.map(|p| components::avatar_tile(&p.name, 15.0).help(p.name.clone())))
+        .child(
+            text(sess.title.clone())
+                .font(TextStyle::new(14.0, if selected { 500.0 } else { 400.0 }).lh(20.0))
+                .color(if selected { c.primary } else { c.text_soft })
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        // Vue `SidebarFamily.vue:43`: StatusLabelPill dot mode (8px).
+        .children(
+            sess.status_label
+                .as_ref()
+                .map(|label| components::status_label_pill(label, true)),
+        )
+        .children(sess.host.as_ref().map(|h| components::host_badge(h)))
+        .child(spacer())
+        .children(sess.is_snoozed().then(components::snooze_indicator))
+        .children(server_badge(s, sess))
+        .children(family_toggle)
+        .child(trailing_slot);
+
+    let body = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(first_line)
+        .children(second_line.map(|line| {
+            text(line)
+                .font(ty::tool_row())
+                .color(if waiting { c.primary.alpha(0.75) } else { c.text_muted })
+                .w_full()
+                .min_w(0.0)
+                .truncate()
+        }));
+
+    let two_lines = body_has_second_line(sess);
     row()
         .key(format!("sess-{}", sess.id))
         .hover_group()
@@ -652,54 +757,27 @@ fn session_row(s: &AppState, sess: &SessionEntry, members: usize, folded: bool) 
         .min_w(0.0)
         .min_h(sz::SIDEBAR_ROW_H)
         .px(8.0)
-        .py(6.0)
+        .py(if two_lines { 8.0 } else { 7.0 })
         .gap(10.0)
         .radius(r::TAB)
-        .continuous_corners()
         .items_start()
-        .fill(if selected { c.row_active } else { Color::TRANSPARENT })
-        .hover_fill(if selected { c.row_active } else { c.muted.alpha(0.50) })
+        .fill(row_rest(selected, wash))
+        .hover_fill(row_hover(selected, wash))
         .on_press_tx(move |st: &mut AppState, tx| {
             tx.instant();
             st.select_session(&id);
         })
-        .child(col().pt(2.0).child(theme::status_dot(row_activity)))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(4.0)
-                        .center_y()
-                        .child(
-                            text(sess.title.clone())
-                                .font(if selected {
-                                    ty::ui_control()
-                                } else {
-                                    ty::body()
-                                })
-                                .color(if selected { c.primary } else { c.text_soft })
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate(),
-                        )
-                        // Vue `SidebarFamily.vue:43`: StatusLabelPill dot mode (8px).
-                        .children(
-                            sess.status_label
-                                .as_ref()
-                                .map(|label| components::status_label_pill(label, true)),
-                        )
-                        .children(sess.host.as_ref().map(|h| components::host_badge(h)))
-                        .children(server_badge(s, sess))
-                        .children(family_toggle)
-                        .child(trailing_slot),
-                )
-                .child(sub_line),
-        )
+        .child(row().w(16.0).h(20.0).center().child(theme::status_dot(row_activity)))
+        .child(body)
+}
+
+fn body_has_second_line(sess: &SessionEntry) -> bool {
+    sess.asking.is_some()
+        || sess
+            .snooze
+            .as_ref()
+            .and_then(|z| z.reminder.as_deref())
+            .is_some_and(|r| !r.is_empty())
 }
 
 /// Vue `CloseRowButton.vue`: 20×20 rounded inline close button hidden at rest and faded in
@@ -747,8 +825,7 @@ fn day_heading(s: &AppState, day: DayGroup, sessions: &[&SessionEntry], first: b
         .px(8.0)
         .gap(6.0)
         .radius(r::TAB)
-        .continuous_corners()
-        .center_y()
+                .center_y()
         .hover_fill(c.muted.alpha(0.5))
         .on_press_tx(move |st: &mut AppState, tx| {
             tx.instant();

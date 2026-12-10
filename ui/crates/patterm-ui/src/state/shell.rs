@@ -15,7 +15,7 @@ use rune::TextEdit;
 use rune_kit::ComboboxState;
 use serde_json::{Value, json};
 
-use super::types::{BotEntry, ProjectEntry, SessionEntry};
+use super::types::{BotEntry, ProjectEntry, SessionEntry, SidebarMode};
 use super::{AppState, ConnState, MobileScreen, Tab};
 use crate::net::NetCommand;
 
@@ -24,15 +24,18 @@ use crate::net::NetCommand;
 pub enum MobileSection {
     Threads,
     Bots,
+    /// The phone's Projects home (`PhoneHome.vue`): every project with its status summary.
+    Projects,
     Terminals,
     Diff,
     Context,
 }
 
 impl MobileSection {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Threads,
         Self::Bots,
+        Self::Projects,
         Self::Terminals,
         Self::Diff,
         Self::Context,
@@ -42,6 +45,7 @@ impl MobileSection {
         match self {
             Self::Threads => "Threads",
             Self::Bots => "Bots",
+            Self::Projects => "Projects",
             Self::Terminals => "Terminals",
             Self::Diff => "Diff",
             Self::Context => "Context",
@@ -130,6 +134,18 @@ pub struct ShellUiState {
     pub project_pending: bool,
 
     pub confirm: Option<ConfirmDialog>,
+
+    /// The desktop sidebar's rail mode. Threads and Projects follow `nav.sidebar.all_agents`
+    /// (see [`AppState::sidebar_mode`]); Bots is held here.
+    pub sidebar_mode: SidebarMode,
+    /// The desktop sidebar is folded away to the rail.
+    pub sidebar_collapsed: bool,
+    /// The bottom terminal drawer inside the workspace card (`useTerminalDrawer`).
+    pub terminal_drawer_open: bool,
+    /// The workbench tab a standalone page (Settings, Usage, Routines) returns to.
+    pub last_workbench_tab: Tab,
+    /// A shell the drawer just asked for, opened once the workbench lists it.
+    pub pending_drawer_process: Option<String>,
 }
 
 impl ShellUiState {
@@ -158,6 +174,11 @@ impl ShellUiState {
             project_error: None,
             project_pending: false,
             confirm: None,
+            sidebar_mode: SidebarMode::Projects,
+            sidebar_collapsed: false,
+            terminal_drawer_open: false,
+            last_workbench_tab: Tab::Conversation,
+            pending_drawer_process: None,
         }
     }
 
@@ -242,6 +263,11 @@ impl ShellUiState {
             project_error: None,
             project_pending: false,
             confirm: None,
+            sidebar_mode: SidebarMode::Projects,
+            sidebar_collapsed: false,
+            terminal_drawer_open: false,
+            last_workbench_tab: Tab::Conversation,
+            pending_drawer_process: None,
         }
     }
 
@@ -264,6 +290,9 @@ impl ShellUiState {
         self.project_error = None;
         self.project_pending = false;
         self.confirm = None;
+        self.terminal_drawer_open = false;
+        self.last_workbench_tab = Tab::Conversation;
+        self.pending_drawer_process = None;
     }
 
     pub fn unread_for(&self, process_id: &str) -> u32 {
@@ -729,6 +758,10 @@ impl AppState {
                     self.enter_mobile_detail();
                 }
             }
+            MobileSection::Projects => {
+                self.shell.mobile_section = section;
+                self.mobile_screen = MobileScreen::Home;
+            }
             MobileSection::Terminals => {
                 self.shell.mobile_section = section;
                 if let Some(pty_id) = self.selected_pty_id.clone() {
@@ -748,6 +781,143 @@ impl AppState {
                 self.mobile_screen = MobileScreen::Home;
             }
         }
+    }
+
+    /// The desktop sidebar's mode. Threads and Projects follow All agents, which the palette
+    /// can also toggle, so the two stay in step as `sidebarMode.ts` keeps them.
+    pub fn sidebar_mode(&self) -> SidebarMode {
+        match self.shell.sidebar_mode {
+            SidebarMode::Bots => SidebarMode::Bots,
+            _ if self.nav.sidebar.all_agents => SidebarMode::Threads,
+            _ => SidebarMode::Projects,
+        }
+    }
+
+    /// Choose a rail mode: it switches the sidebar panel and shows the sidebar if folded.
+    pub fn choose_sidebar_mode(&mut self, mode: SidebarMode) {
+        self.shell.sidebar_mode = mode;
+        self.shell.sidebar_collapsed = false;
+        match mode {
+            SidebarMode::Threads => self.nav.sidebar.all_agents = true,
+            SidebarMode::Projects => self.nav.sidebar.all_agents = false,
+            SidebarMode::Bots => self.ensure_bots_loaded(),
+        }
+    }
+
+    pub fn toggle_sidebar_collapsed(&mut self) {
+        self.shell.sidebar_collapsed = !self.shell.sidebar_collapsed;
+    }
+
+    /// Families waiting on the user across every project (the Threads rail badge).
+    pub fn threads_waiting_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|sess| !sess.is_snoozed() && session_waiting(sess))
+            .count()
+    }
+
+    /// The Bots rail dot: `Some(true)` amber when a bot waits on the user, `Some(false)` for an
+    /// unread reply, `None` when quiet.
+    pub fn bots_attention(&self) -> Option<bool> {
+        let enabled = || self.bots.bots.iter().filter(|b| b.enabled);
+        if enabled().any(|b| matches!(b.activity.as_str(), "question" | "permission")) {
+            return Some(true);
+        }
+        enabled()
+            .any(|b| {
+                b.process_id
+                    .as_deref()
+                    .is_some_and(|pid| self.shell.unread_for(pid) > 0)
+            })
+            .then_some(false)
+    }
+
+    /// The project's processes the drawer and the sidebar footer count.
+    pub fn project_processes(&self) -> Vec<&super::types::ProcessEntry> {
+        let pid = self.selected_project_id.as_deref();
+        self.processes
+            .iter()
+            .filter(|p| pid.is_none_or(|id| p.project_id == id) && !p.pty_process_id.is_empty())
+            .collect()
+    }
+
+    /// Show or hide the bottom terminal drawer; opening it subscribes its terminal.
+    pub fn toggle_terminal_drawer(&mut self) {
+        self.shell.terminal_drawer_open = !self.shell.terminal_drawer_open;
+        if self.shell.terminal_drawer_open {
+            if self
+                .selected_pty_id
+                .as_deref()
+                .is_none_or(|id| !self.project_processes().iter().any(|p| p.pty_process_id == id))
+            {
+                if let Some(first) = self.project_processes().first().map(|p| p.pty_process_id.clone()) {
+                    self.bind_drawer_pty(&first);
+                    return;
+                }
+            }
+            self.ensure_terminal_subscribed();
+        }
+    }
+
+    /// Switch the drawer's terminal without leaving the current page.
+    pub fn select_drawer_pty(&mut self, pty_id: &str) {
+        self.shell.terminal_drawer_open = true;
+        self.bind_drawer_pty(pty_id);
+    }
+
+    /// The drawer's `+`: open a shell in the active project (`spawnDrawerShell`).
+    pub fn spawn_drawer_terminal(&mut self) {
+        let Some(project_id) = self.active_project().map(|p| p.id.clone()) else {
+            return;
+        };
+        self.shell.terminal_drawer_open = true;
+        if self.conn == ConnState::Live {
+            if let Some(net) = &self.net {
+                net.send(NetCommand::HttpPost {
+                    id: "spawn_terminal".into(),
+                    path: "/api/processes".into(),
+                    body: Some(json!({ "project_id": project_id })),
+                });
+            }
+            return;
+        }
+        // Demo mode never touches the network: append a local shell.
+        let short = super::uuid::new_v4();
+        let short = &short[..8];
+        let pty = format!("pty_{short}");
+        self.processes.push(super::types::ProcessEntry {
+            id: format!("proc_{short}"),
+            owner_process_id: None,
+            project_id,
+            name: "zsh".into(),
+            command: String::new(),
+            status: "running".into(),
+            activity: "idle".into(),
+            pty_process_id: pty.clone(),
+            worktree_id: None,
+            host: None,
+        });
+        self.bind_drawer_pty(&pty);
+    }
+
+    /// Pop the drawer's terminal out to the full Terminal page.
+    pub fn pop_out_drawer_terminal(&mut self) {
+        self.shell.terminal_drawer_open = false;
+        match self.selected_pty_id.clone() {
+            Some(pty) => self.select_pty(&pty),
+            None => self.open_tab(Tab::Terminal),
+        }
+    }
+
+    /// Leave a standalone page (Settings, Usage, Routines) for the workbench tab it opened
+    /// from. Returns false when no standalone page is open.
+    pub fn leave_standalone_page(&mut self) -> bool {
+        if !self.tab.is_standalone() {
+            return false;
+        }
+        let back = self.shell.last_workbench_tab;
+        self.open_tab(if back.is_standalone() { Tab::Conversation } else { back });
+        true
     }
 
     /// Open a bot's slot from the picker, remembering it as the last bot.
@@ -821,6 +991,18 @@ impl AppState {
                 true
             }
             "close_process" => true,
+            "spawn_terminal" => {
+                if ok {
+                    let pty = result
+                        .as_ref()
+                        .and_then(|v| v.get("process_id").or_else(|| v.get("processId")))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    self.shell.pending_drawer_process = pty;
+                    self.request_workbench_sync(false);
+                }
+                true
+            }
             _ => false,
         }
     }

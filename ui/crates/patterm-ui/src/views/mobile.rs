@@ -35,6 +35,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
         match s.shell.mobile_section {
             MobileSection::Threads => threads_section(s, k),
             MobileSection::Bots => bots_section(s, k, cx),
+            MobileSection::Projects => projects_section(s),
             MobileSection::Terminals => terminals_section(s),
             MobileSection::Diff => col()
                 .grow(1.0)
@@ -47,6 +48,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
         }
     };
 
+    let tabs_shown = phone_tabs_shown(s);
     let mut root = col()
         .key("root-mobile")
         .w_full()
@@ -55,6 +57,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
         .hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)
         .instant_changes()
         .pt(safe[0])
+        .pb(if tabs_shown { 0.0 } else { bottom_pad })
         .child(
             col()
                 .key("mobile-content")
@@ -64,7 +67,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
                 .w_full()
                 .child(content),
         )
-        .child(bottom_nav(s, bottom_pad));
+        .children(tabs_shown.then(|| bottom_nav(s, bottom_pad)));
 
     if s.project_menu_open {
         root = root.child(project_sheet(s, bottom_pad));
@@ -81,54 +84,65 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
     root
 }
 
+/// `WorkbenchLayout.vue` `phoneTabsShown`: the tab bar sits under the pages that belong to a
+/// tab (lists, the Library and a bot's chat) and leaves an open conversation, terminal, diff
+/// or app page the whole screen.
+pub(crate) fn phone_tabs_shown(s: &AppState) -> bool {
+    if s.mobile_screen != MobileScreen::Detail || s.shell.mobile_section == MobileSection::Bots {
+        return true;
+    }
+    !matches!(
+        s.tab,
+        Tab::Conversation
+            | Tab::NewConversation
+            | Tab::Terminal
+            | Tab::Diff
+            | Tab::Figure
+            | Tab::Settings
+            | Tab::Usage
+            | Tab::Routines
+    )
+}
+
 /// Vue `SidebarList.vue:43-58` phone header: 15px semibold title + 44×44 `rounded-lg` ghost icons
 /// (Bell + SquarePen, NO white or filled circle).
 fn header(s: &AppState, title: &str, subtitle: Option<String>, show_new: bool) -> El {
+    header_with(s, title, subtitle, show_new, None)
+}
+
+/// The phone list header: an optional back chevron, the title, then Search, Bell and the
+/// section's `+` (`SquarePen` for a new conversation, `Plus` for a new project).
+fn header_with(
+    s: &AppState,
+    title: &str,
+    subtitle: Option<String>,
+    show_new: bool,
+    back: Option<El>,
+) -> El {
     let c = theme::c();
-    let mut title_row = row().w_full().min_w(0.0).gap(4.0).center_y().child(
-        text(title.to_owned())
-            .font(ty::sidebar_title())
-            .color(c.primary)
-            .grow(1.0)
-            .min_w(0.0)
-            .truncate(),
-    );
-    title_row = title_row.child(components::bell_button(s)).child(
-        row()
-            .key("mobile-settings")
-            .role("button")
-            .label("Settings")
-            .focusable(true)
-            .w(44.0)
-            .h(44.0)
-            .radius(r::LG)
-            .continuous_corners()
-            .center()
-            .hover_fill(c.row_hover)
-            .press_fill(c.row_active)
-            .press_scale(0.95)
-            .on_press(|st: &mut AppState| st.open_mobile_settings())
-            .child(icon(&icons::SETTINGS, 18.0).color(c.text_soft)),
-    );
-    if show_new {
-        title_row = title_row.child(
-            row()
-                .key("mobile-new-agent")
-                .role("button")
-                .label("New agent")
-                .focusable(true)
-                .w(44.0)
-                .h(44.0)
-                .radius(r::LG)
-                .continuous_corners()
-                .center()
-                .hover_fill(c.row_hover)
-                .press_fill(c.row_active)
-                .press_scale(0.95)
-                .on_press(|st: &mut AppState| st.open_new_agent())
-                .child(icon(&icons::SQUARE_PEN, 18.0).color(c.text_soft)),
-        );
-    }
+    let title_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
+        .center_y()
+        .children(back)
+        .child(
+            text(title.to_owned())
+                .font(ty::sidebar_title())
+                .color(c.primary)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(phone_action("mobile-search", &icons::SEARCH, "Search or jump to", |st| {
+            st.open_palette()
+        }))
+        .child(components::bell_button(s))
+        .children(show_new.then(|| {
+            phone_action("mobile-new-agent", &icons::SQUARE_PEN, "New conversation", |st| {
+                st.open_new_conversation()
+            })
+        }));
 
     col()
         .key("mobile-section-header")
@@ -146,6 +160,34 @@ fn header(s: &AppState, title: &str, subtitle: Option<String>, show_new: bool) -
         }))
 }
 
+/// A 44×44 `rounded-lg` ghost header action (`PHONE_ACTION`), transparent at rest.
+fn phone_action(
+    key: &'static str,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let c = theme::c();
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .w(44.0)
+        .h(44.0)
+        .radius(r::LG)
+        .center()
+        .fill(rune::Color::TRANSPARENT)
+        .hover_fill(c.row_hover)
+        .press_fill(c.row_active)
+        .press_scale(0.95)
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            on_press(st);
+        })
+        .child(icon(glyph, 19.0).color(c.text_soft))
+}
+
 fn threads_section(s: &AppState, _k: &Kit) -> El {
     let c = theme::c();
     let project_name = |project_id: &str| {
@@ -155,12 +197,41 @@ fn threads_section(s: &AppState, _k: &Kit) -> El {
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "Project".into())
     };
-    let count = s.sessions.len();
+    // Threads lists every project's agents; a project opened from Projects lists its own.
+    let all = s.nav.sidebar.all_agents || s.active_project().is_none();
+    let pid = s.active_project().map(|p| p.id.clone());
+    let scoped: Vec<_> = s
+        .sessions
+        .iter()
+        .filter(|sess| all || pid.as_deref() == Some(sess.project_id.as_str()))
+        .collect();
+    let count = scoped.len();
+    let projects_in_scope = {
+        let mut ids: Vec<&str> = scoped.iter().map(|x| x.project_id.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.len()
+    };
     let subtitle = if count == 0 {
         "No active threads".to_owned()
+    } else if all {
+        format!(
+            "{count} active across {projects_in_scope} project{}",
+            if projects_in_scope == 1 { "" } else { "s" }
+        )
     } else {
-        format!("{count} active across {} projects", s.projects.len())
+        format!("{count} active")
     };
+    let title = if all {
+        "Threads".to_owned()
+    } else {
+        s.active_project().map(|p| p.name.clone()).unwrap_or_else(|| "Threads".into())
+    };
+    let back = (!all).then(|| {
+        phone_action("mobile-back-projects", &icons::CHEVRON_LEFT, "Back to Projects", |st| {
+            st.open_mobile_section(MobileSection::Projects)
+        })
+    });
 
     let mut list = col()
         .key("mobile-threads-list")
@@ -171,7 +242,7 @@ fn threads_section(s: &AppState, _k: &Kit) -> El {
         .gap(2.0)
         .scroll(ScrollSpec::default());
 
-    if s.sessions.is_empty() {
+    if scoped.is_empty() {
         list = list.child(components::empty_state(
             "mobile-threads-empty",
             "No active threads",
@@ -179,15 +250,20 @@ fn threads_section(s: &AppState, _k: &Kit) -> El {
             false,
         ));
     } else {
-        list = list.children(s.sessions.iter().map(|sess| {
+        list = list.children(scoped.into_iter().map(|sess| {
             let id = sess.id.clone();
             let unread = s.shell.unread_for(&sess.process_id);
             let high = s.shell.highest_urgency()
                 == Some(patterm_protocol::notifications::NotificationUrgency::High);
             let waiting = session_waiting(sess);
             let subtitle = {
-                let mut sub = project_name(&sess.project_id);
-                sub.push_str(" · ");
+                let mut sub = if all {
+                    let mut name = project_name(&sess.project_id);
+                    name.push_str(" · ");
+                    name
+                } else {
+                    String::new()
+                };
                 sub.push_str(&sess.harness);
                 if let Some(model) = &sess.model {
                     sub.push_str(" · ");
@@ -206,8 +282,7 @@ fn threads_section(s: &AppState, _k: &Kit) -> El {
                 .py(9.0)
                 .gap(10.0)
                 .radius(r::TAB)
-                .continuous_corners()
-                .items_center()
+                        .items_center()
                 .fill(rune::Color::TRANSPARENT)
                 .hover_fill(c.row_hover)
                 .press_fill(c.row_active)
@@ -282,14 +357,172 @@ fn threads_section(s: &AppState, _k: &Kit) -> El {
                 .min_h(0.0)
                 .w_full()
                 .radius(r::XL)
-                .continuous_corners()
+                        .clip_soft(0.0)
+                .fill(c.surface)
+                .border_sides([1.0, 0.0, 0.0, 0.0], c.tool_section)
+                .child(header_with(s, &title, Some(subtitle), true, back))
+                .child(list),
+        )
+}
+
+/// `PhoneHome.vue` Projects: every project with its logo, a status summary
+/// (`1 needs you · 1 working · 1 idle`), its thread count and a chevron.
+fn projects_section(s: &AppState) -> El {
+    let c = theme::c();
+    let mut list = col()
+        .key("mobile-projects-list")
+        .w_full()
+        .min_h(0.0)
+        .grow(1.0)
+        .padding(8.0)
+        .gap(2.0)
+        .scroll(ScrollSpec::default());
+
+    if s.projects.is_empty() {
+        list = list.child(components::empty_state(
+            "mobile-projects-empty",
+            "No projects yet",
+            Some("Add one with + above.".into()),
+            false,
+        ));
+    } else {
+        list = list.children(s.projects.iter().map(|p| {
+            let sessions: Vec<_> = s.sessions.iter().filter(|x| x.project_id == p.id).collect();
+            let waiting = sessions.iter().filter(|x| session_waiting(x)).count();
+            let working = sessions
+                .iter()
+                .filter(|x| !session_waiting(x) && matches!(x.activity.as_str(), "working" | "thinking"))
+                .count();
+            let idle = sessions.len() - waiting - working;
+            let mut summary = row().gap(0.0).min_w(0.0).center_y();
+            let mut parts: Vec<(String, rune::Color)> = Vec::new();
+            if waiting > 0 {
+                parts.push((format!("{waiting} needs you"), c.amber_badge));
+            }
+            if working > 0 {
+                parts.push((format!("{working} working"), c.text_muted));
+            }
+            if idle > 0 {
+                parts.push((format!("{idle} idle"), c.text_muted));
+            }
+            if parts.is_empty() {
+                parts.push(("No threads".into(), c.text_muted));
+            }
+            let last = parts.len() - 1;
+            for (i, (part, color)) in parts.into_iter().enumerate() {
+                let label = if i < last { format!("{part} · ") } else { part };
+                summary = summary.child(text(label).font(ty::sub_135()).color(color).single_line());
+            }
+            let id = p.id.clone();
+            row()
+                .key(format!("m-proj-{}", p.id))
+                .role("button")
+                .label(p.name.clone())
+                .focusable(true)
+                .w_full()
+                .min_h(64.0)
+                .px(12.0)
+                .py(10.0)
+                .gap(12.0)
+                .radius(r::TAB)
+                .center_y()
+                .fill(rune::Color::TRANSPARENT)
+                .hover_fill(c.row_hover)
+                .press_fill(c.row_active)
+                .on_press_tx(move |st: &mut AppState, tx| {
+                    tx.instant();
+                    st.select_project(&id);
+                    st.nav.sidebar.all_agents = false;
+                    st.shell.mobile_section = MobileSection::Threads;
+                    st.mobile_screen = MobileScreen::Home;
+                })
+                .child(components::avatar_tile(&p.name, 32.0))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .min_w(0.0)
+                                .center_y()
+                                .child(
+                                    text(p.name.clone())
+                                        .font(ty::context_header())
+                                        .color(c.primary)
+                                        .shrink()
+                                        .min_w(0.0)
+                                        .truncate(),
+                                )
+                                .children(p.host.as_ref().map(|h| components::host_badge(h))),
+                        )
+                        .child(summary),
+                )
+                .children((waiting > 0).then(|| el().w(7.0).h(7.0).radius(r::FULL).fill(c.amber_badge)))
+                .child(
+                    text(sessions.len().to_string())
+                        .font(TextStyle::new(14.0, 400.0).lh(18.0))
+                        .color(c.text_muted)
+                        .single_line(),
+                )
+                .child(icon(&icons::CHEVRON_RIGHT, 16.0).color(c.text_faint))
+        }));
+    }
+
+    col()
+        .key("mobile-projects")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .w_full()
+        .px(6.0)
+        .pt(6.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .w_full()
+                .radius(r::XL)
                 .clip_soft(0.0)
                 .fill(c.surface)
                 .border_sides([1.0, 0.0, 0.0, 0.0], c.tool_section)
-                .child(header(s, "Threads", Some(subtitle), true))
-                .children(
-                    components::next_waiting_pill(s)
-                        .map(|pill| row().w_full().px(10.0).pb(6.0).child(pill)),
+                .child(
+                    col()
+                        .key("mobile-section-header")
+                        .w_full()
+                        .px(12.0)
+                        .pt(8.0)
+                        .pb(4.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .center_y()
+                                .child(
+                                    text("Projects")
+                                        .font(ty::sidebar_title())
+                                        .color(c.primary)
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .truncate(),
+                                )
+                                .child(phone_action(
+                                    "mobile-search",
+                                    &icons::SEARCH,
+                                    "Search or jump to",
+                                    |st| st.open_palette(),
+                                ))
+                                .child(components::bell_button(s))
+                                .child(phone_action(
+                                    "mobile-new-project",
+                                    &icons::PLUS,
+                                    "New project",
+                                    |st| st.open_new_project(),
+                                )),
+                        ),
                 )
                 .child(list),
         )
@@ -327,8 +560,7 @@ fn terminals_section(s: &AppState) -> El {
                 .py(8.0)
                 .gap(10.0)
                 .radius(11.0)
-                .continuous_corners()
-                .items_center()
+                        .items_center()
                 .fill(rune::Color::TRANSPARENT)
                 .hover_fill(c.row_hover)
                 .press_fill(c.row_active)
@@ -396,8 +628,7 @@ fn bots_section(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                 .min_h(0.0)
                 .w_full()
                 .radius(12.0)
-                .continuous_corners()
-                .clip_soft(0.0)
+                        .clip_soft(0.0)
                 .instant_changes()
                 .fill(c.surface)
                 .border(1.0, c.border_shell)
@@ -481,8 +712,7 @@ fn context_section(s: &AppState) -> El {
             .h(34.0)
             .px(11.0)
             .radius(9.0)
-            .continuous_corners()
-            .center()
+                .center()
             .fill(c.chip_bg)
             .hover_fill(c.chip_hover)
             .press_fill(c.chip_active)
@@ -529,8 +759,7 @@ fn context_section(s: &AppState) -> El {
                         .h(34.0)
                         .px(11.0)
                         .radius(r::MD)
-                        .continuous_corners()
-                        .center()
+                                        .center()
                         .fill(c.chip_bg)
                         .hover_fill(c.chip_hover)
                         .press_scale(0.96)
@@ -554,8 +783,7 @@ fn context_section(s: &AppState) -> El {
                         .h(34.0)
                         .px(11.0)
                         .radius(r::MD)
-                        .continuous_corners()
-                        .center()
+                                        .center()
                         .fill(c.chip_bg)
                         .hover_fill(c.chip_hover)
                         .press_scale(0.96)
@@ -579,8 +807,7 @@ fn context_section(s: &AppState) -> El {
                         .h(34.0)
                         .px(11.0)
                         .radius(r::MD)
-                        .continuous_corners()
-                        .center()
+                                        .center()
                         .fill(c.chip_bg)
                         .hover_fill(c.chip_hover)
                         .press_scale(0.96)
@@ -596,6 +823,20 @@ fn context_section(s: &AppState) -> El {
                                 .single_line(),
                         ),
                 ),
+        )
+        .child(components::section_label("App"))
+        .child(
+            row()
+                .w_full()
+                .px(4.0)
+                .pb(8.0)
+                .gap(6.0)
+                .flex_wrap()
+                .child(app_link("ctx-open-settings", "Settings", |st| st.open_mobile_settings()))
+                .child(app_link("ctx-open-scheduled", "Scheduled", |st| {
+                    st.open_mobile_tab(Tab::Routines)
+                }))
+                .child(app_link("ctx-open-usage", "Usage", |st| st.open_mobile_tab(Tab::Usage))),
         )
         .child(components::section_label("Projects"))
         .children(projects)
@@ -691,12 +932,38 @@ fn context_section(s: &AppState) -> El {
                 .min_h(0.0)
                 .w_full()
                 .radius(r::XL)
-                .continuous_corners()
-                .clip_soft(0.0)
+                        .clip_soft(0.0)
                 .fill(c.surface)
                 .border_sides([1.0, 0.0, 0.0, 0.0], c.tool_section)
                 .child(header(s, "Library", None, true))
                 .child(body),
+        )
+}
+
+/// A Library chip opening one of the app's own pages (Settings waits in the Library).
+fn app_link(key: &'static str, label: &'static str, on_press: impl Fn(&mut AppState) + 'static) -> El {
+    let c = theme::c();
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .h(34.0)
+        .px(11.0)
+        .radius(r::MD)
+        .center()
+        .fill(c.chip_bg)
+        .hover_fill(c.chip_hover)
+        .press_scale(0.96)
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            on_press(st);
+        })
+        .child(
+            text(label)
+                .font(ty::tool_row_medium())
+                .color(c.text_soft)
+                .single_line(),
         )
 }
 
@@ -707,9 +974,27 @@ fn phone_tab_item(
     label: String,
     active: bool,
     glyph: El,
+    badge: usize,
     on_press: impl Fn(&mut AppState, &mut rune::Tx) + 'static,
 ) -> El {
     let c = theme::c();
+    let badge_el = (badge > 0).then(|| {
+        row()
+            .pin(None, Some(-2.0), Some(10.0), None)
+            .h(16.0)
+            .min_w(16.0)
+            .px(4.0)
+            .radius(r::FULL)
+            .center()
+            .fill(c.amber_badge)
+            .border(2.0, c.frame)
+            .child(
+                text(badge.to_string())
+                    .font(ty::meta_11())
+                    .color(c.primary_fg)
+                    .single_line(),
+            )
+    });
     col()
         .key(key)
         .role("tab")
@@ -732,7 +1017,8 @@ fn phone_tab_item(
                 } else {
                     rune::Color::TRANSPARENT
                 })
-                .child(glyph),
+                .child(glyph)
+                .children(badge_el),
         )
         .child(
             text(label)
@@ -756,9 +1042,14 @@ fn short_bot_name(name: &str) -> String {
 /// with **no top border**!
 fn bottom_nav(s: &AppState, bottom_pad: f32) -> El {
     let c = theme::c();
-    let threads_active = s.shell.mobile_section == MobileSection::Threads && !s.project_menu_open;
+    let threads_active = s.shell.mobile_section == MobileSection::Threads
+        && s.nav.sidebar.all_agents
+        && !s.project_menu_open;
     let bots_active = s.shell.mobile_section == MobileSection::Bots && !s.project_menu_open;
-    let projects_active = s.project_menu_open;
+    // A project opened from Projects is that tab's page; Threads is All agents.
+    let projects_active = s.project_menu_open
+        || s.shell.mobile_section == MobileSection::Projects
+        || (s.shell.mobile_section == MobileSection::Threads && !s.nav.sidebar.all_agents);
     let library_active = matches!(
         s.shell.mobile_section,
         MobileSection::Context | MobileSection::Terminals | MobileSection::Diff
@@ -795,9 +1086,11 @@ fn bottom_nav(s: &AppState, bottom_pad: f32) -> El {
             } else {
                 c.text_muted
             }),
+            s.threads_waiting_count(),
             |st, tx| {
                 tx.instant();
                 st.project_menu_open = false;
+                st.nav.sidebar.all_agents = true;
                 st.open_mobile_section(MobileSection::Threads);
             },
         ))
@@ -806,6 +1099,7 @@ fn bottom_nav(s: &AppState, bottom_pad: f32) -> El {
             bot_label,
             bots_active,
             bot_glyph,
+            0,
             |st, tx| {
                 tx.instant();
                 st.project_menu_open = false;
@@ -825,9 +1119,11 @@ fn bottom_nav(s: &AppState, bottom_pad: f32) -> El {
             } else {
                 c.text_muted
             }),
+            0,
             |st, tx| {
                 tx.instant();
-                st.project_menu_open = !st.project_menu_open;
+                st.project_menu_open = false;
+                st.open_mobile_section(MobileSection::Projects);
             },
         ))
         .child(phone_tab_item(
@@ -839,6 +1135,7 @@ fn bottom_nav(s: &AppState, bottom_pad: f32) -> El {
             } else {
                 c.text_muted
             }),
+            0,
             |st, tx| {
                 tx.instant();
                 st.project_menu_open = false;

@@ -18,15 +18,16 @@ pub mod settings;
 pub mod sidebar;
 pub mod sign_in;
 pub mod terminal;
+pub mod terminal_drawer;
 pub mod usage;
 
-use rune::{Cursor, Cx, El, col, el, icon, row, spacer};
+use rune::{Color, Cursor, Cx, El, col, el, icon, row, spacer, text};
 use rune_kit::Kit;
 
 use crate::components;
-use crate::ds::{r, sz};
+use crate::ds::{r, sz, ty};
 use crate::motion;
-use crate::state::{AppState, ConnState, Tab};
+use crate::state::{AppState, SidebarMode, Tab};
 use crate::theme::{self, icons};
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
@@ -44,6 +45,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let mut layer: Vec<El> = Vec::new();
     let root = if mobile {
         mobile::view(s, kit, cx, &mut layer)
+    } else if s.tab.is_standalone() {
+        standalone_page(s, kit, cx, &mut layer)
     } else {
         desktop_layout(s, kit, cx, &mut layer)
     };
@@ -67,7 +70,7 @@ fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<
         .fill(c.frame)
         .hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)
         .child(mode_rail(s))
-        .child(sidebar::view(s, k, layer))
+        .children((!s.shell.sidebar_collapsed).then(|| sidebar::view(s, k, layer)))
         .child(
             col()
                 .key("desktop-main-wrap")
@@ -86,21 +89,93 @@ fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<
     root
 }
 
+/// `WorkbenchLayout.vue` `showStandalonePage`: Settings, Usage and Routines take the whole
+/// window, without the rail or sidebar, under an `h-11` header with a back button.
+fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
+    let c = theme::c();
+    let content = match s.tab {
+        Tab::Settings => settings::view(s, k, cx, false, layer),
+        Tab::Usage => usage::view(s, k, false),
+        _ => routines::view(s, k, false),
+    };
+    let mut root = col()
+        .key("standalone-page")
+        .w_full()
+        .h_full()
+        .fill(c.frame)
+        .hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)
+        .child(
+            row()
+                .key("standalone-header")
+                .w_full()
+                .h(44.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    row()
+                        .key("standalone-back")
+                        .role("button")
+                        .label("Back to workbench")
+                        .help("Back  Esc")
+                        .focusable(true)
+                        .w(32.0)
+                        .h(32.0)
+                        .radius(r::LG)
+                        .center()
+                        .fill(Color::TRANSPARENT)
+                        .hover_fill(c.chip_bg)
+                        .press_fill(c.row_active)
+                        .press_scale(0.94)
+                        .on_press_tx(|st: &mut AppState, tx| {
+                            tx.instant();
+                            st.leave_standalone_page();
+                        })
+                        .child(icon(&icons::ARROW_LEFT, 16.0).color(c.text_muted)),
+                )
+                .child(
+                    text(s.tab.standalone_title())
+                        .font(ty::section_title())
+                        .color(c.primary)
+                        .single_line(),
+                ),
+        )
+        .child(
+            col()
+                .key("workspace-card")
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .mx(8.0)
+                .mb(8.0)
+                .radius(r::XL)
+                .clip_soft(0.0)
+                .instant_changes()
+                .fill(c.surface)
+                .border(1.0, c.border_shell)
+                .child(content),
+        );
+    if s.shell.notification_tray_open {
+        root = root.child(components::notification_panel(s));
+    }
+    root
+}
+
+/// `SidebarModeRail.vue`: the three sidebar modes, pinned bots, then Search, Notifications
+/// and the app's own pages at the foot.
 fn mode_rail(s: &AppState) -> El {
     let c = theme::c();
-    let conn_dot_color = match s.conn {
-        ConnState::Live => c.success,
-        ConnState::Connecting => c.warning,
-        ConnState::AuthRequired => c.warning,
-        ConnState::Disconnected => c.danger,
-        ConnState::Demo => c.text_muted,
-    };
+    let waiting = s.threads_waiting_count();
+    let bots_dot = s.bots_attention();
 
     col()
         .key("mode-rail")
+        .role("navigation")
+        .label("Sidebar")
         .w(sz::RAIL_W)
         .h_full()
-        .py(10.0)
+        .pt(10.0)
+        .pb(8.0)
         .items_center()
         .fill(c.frame)
         .child(
@@ -108,139 +183,137 @@ fn mode_rail(s: &AppState) -> El {
                 .gap(6.0)
                 .w_full()
                 .items_center()
-                .child(rail_btn(
+                .child(mode_btn(
                     s,
-                    Tab::Conversation,
+                    SidebarMode::Threads,
                     &icons::MESSAGES_SQUARE,
-                    "Conversation",
+                    (waiting > 0).then_some(RailBadge::Count(waiting)),
                 ))
-                .child(rail_btn(
+                .child(mode_btn(
                     s,
-                    Tab::Bots,
-                    &rune_theme_opencode::icons::MODELS,
-                    "Bots",
+                    SidebarMode::Bots,
+                    &icons::BOT,
+                    bots_dot.map(RailBadge::Dot),
                 ))
-                .child(rail_btn(s, Tab::Terminal, &icons::TERMINAL, "Terminals"))
-                .child(rail_btn(s, Tab::Diff, &icons::BRANCH, "Diff Review"))
-                .child(rail_btn(s, Tab::Figure, &icons::CUBE, "Figures"))
-                .child(rail_btn(s, Tab::ProjectPages, &icons::LIBRARY, "Library")),
+                .child(mode_btn(s, SidebarMode::Projects, &icons::FOLDER, None)),
         )
         .children(pinned_bots(s))
         .child(spacer())
         .child(
             col()
-                .gap(8.0)
+                .key("rail-utilities")
+                .gap(4.0)
                 .items_center()
-                .pt(10.0)
-                .child(
-                    row()
-                        .key("rail-search")
-                        .role("button")
-                        .label("Search or jump to")
-                        .help("Search  Ctrl+K")
-                        .focusable(true)
-                        .w(36.0)
-                        .h(36.0)
-                        .radius(r::XL)
-                        .continuous_corners()
-                        .center()
-                        .fill(if s.nav.palette.open {
-                            c.rail_active
-                        } else {
-                            rune::Color::TRANSPARENT
-                        })
-                        .hover_fill(if s.nav.palette.open {
-                            c.rail_active
-                        } else {
-                            c.chip_bg
-                        })
-                        .press_fill(c.row_active)
-                        .press_scale(0.94)
-                        .on_press_tx(|st: &mut AppState, tx| {
-                            tx.instant();
-                            st.open_palette();
-                        })
-                        .child(icon(&icons::SEARCH, 16.0).color(c.text_muted)),
-                )
-                .child(components::bell_button(s))
-                .child(rail_utility_btn(
-                    s,
-                    Tab::Routines,
-                    &icons::CALENDAR_CLOCK,
-                    "Routines",
+                .pt(8.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell)
+                .children(s.shell.sidebar_collapsed.then(|| {
+                    utility_btn("rail-show-sidebar", &icons::PANEL_LEFT, "Show sidebar", false, |st| {
+                        st.shell.sidebar_collapsed = false;
+                    })
+                }))
+                .child(utility_btn(
+                    "rail-search",
+                    &icons::SEARCH,
+                    "Search or jump to",
+                    s.nav.palette.open,
+                    |st| st.open_palette(),
                 ))
-                .child(rail_utility_btn(s, Tab::Usage, &icons::CHART_COLUMN, "Usage"))
-                .child(settings_rail_btn(s))
-                .child(el().w(28.0).h(1.0).fill(c.border_shell))
-                .child(
-                    row()
-                        .key("rail-context")
-                        .role("button")
-                        .label("Toggle session context")
-                        .help("Session context")
-                        .focusable(true)
-                        .w(36.0)
-                        .h(36.0)
-                        .radius(r::XL)
-                        .continuous_corners()
-                        .center()
-                        .fill(if s.context.sidebar_open {
-                            c.rail_active
-                        } else {
-                            rune::Color::TRANSPARENT
-                        })
-                        .hover_fill(if s.context.sidebar_open {
-                            c.rail_active
-                        } else {
-                            c.chip_bg
-                        })
-                        .press_fill(c.row_active)
-                        .press_scale(0.94)
-                        .on_press(|st: &mut AppState| {
-                            st.context.sidebar_open = !st.context.sidebar_open;
-                            if st.context.sidebar_open {
-                                st.ensure_session_context_loaded();
-                                st.ensure_context_loaded();
-                            }
-                        })
-                        .child(
-                            icon(&icons::LIST_TODO, 16.0).color(
-                                if s.context.sidebar_open {
-                                    c.primary
-                                } else {
-                                    c.text_muted
-                                },
-                            ),
-                        ),
-                )
-                .child(
-                    row()
-                        .w(36.0)
-                        .h(24.0)
-                        .center()
-                        .gap(4.0)
-                        .help(s.conn_detail.clone())
-                        .child(el().w(7.0).h(7.0).radius(r::FULL).fill(conn_dot_color)),
-                )
-                .child(
-                    row()
-                        .key("rail-reconnect")
-                        .role("button")
-                        .label("Reconnect to server")
-                        .help("Reconnect / Refresh")
-                        .focusable(true)
-                        .w(36.0)
-                        .h(36.0)
-                        .radius(r::XL)
-                        .continuous_corners()
-                        .center()
-                        .fill(rune::Color::TRANSPARENT)
-                        .hover_fill(c.chip_bg)
-                        .press_fill(c.row_active)
-                        .on_press(|st: &mut AppState| st.reconnect())
-                        .child(icon(&icons::REFRESH, 16.0).color(c.text_muted)),
-                ),
+                .child(components::bell_button(s))
+                .child(utility_btn(
+                    "rail-scheduled",
+                    &icons::CALENDAR_CLOCK,
+                    "Scheduled",
+                    false,
+                    |st| st.open_tab(Tab::Routines),
+                ))
+                .child(utility_btn("rail-usage", &icons::GAUGE, "Usage", false, |st| {
+                    st.open_tab(Tab::Usage)
+                }))
+                .child(utility_btn("rail-settings", &icons::SETTINGS, "Settings", false, |st| {
+                    let section = st.settings.section;
+                    st.open_settings(section);
+                })),
         )
+}
+
+enum RailBadge {
+    /// Amber count of threads waiting on the user.
+    Count(usize),
+    /// A dot: amber when a bot waits on the user, primary for an unread reply.
+    Dot(bool),
+}
+
+/// A 40×40 `rounded-xl` mode button; the active mode carries the `4×20` white bar.
+fn mode_btn(s: &AppState, mode: SidebarMode, glyph: &'static rune::Icon, badge: Option<RailBadge>) -> El {
+    let c = theme::c();
+    let active = s.sidebar_mode() == mode;
+    let label = mode.label();
+    let mut wrap = row()
+        .key(format!("rail-mode-{}", label.to_lowercase()))
+        .w_full()
+        .h(40.0)
+        .center();
+
+    if active {
+        wrap = wrap.child(
+            el().key("rail-active-bar")
+                .matched("rail-active-bar")
+                .matched_in_place()
+                .matched_motion(motion::INDICATOR)
+                .pin(Some(0.0), Some(10.0), None, None)
+                .w(4.0)
+                .h(20.0)
+                .corners([0.0, 2.0, 2.0, 0.0])
+                .fill(c.primary),
+        );
+    }
+
+    let badge_el = badge.map(|b| match b {
+        RailBadge::Count(n) => row()
+            .pin(None, Some(-2.0), Some(-2.0), None)
+            .h(16.0)
+            .min_w(16.0)
+            .px(4.0)
+            .radius(r::FULL)
+            .center()
+            .fill(c.amber_badge)
+            .child(
+                text(n.to_string())
+                    .font(ty::meta_11())
+                    .color(c.primary_fg)
+                    .single_line(),
+            ),
+        RailBadge::Dot(amber) => el()
+            .pin(None, Some(6.0), Some(6.0), None)
+            .w(8.0)
+            .h(8.0)
+            .radius(r::FULL)
+            .fill(if amber { c.amber_badge } else { c.primary }),
+    });
+
+    wrap.child(
+        row()
+            .key(format!("rail-mode-btn-{}", label.to_lowercase()))
+            .role("tab")
+            .label(label)
+            .help(label)
+            .checked(active)
+            .focusable(true)
+            .w(40.0)
+            .h(40.0)
+            .radius(r::XL)
+            .center()
+            .fill(if active { c.rail_active } else { Color::TRANSPARENT })
+            .hover_fill(if active { c.rail_active } else { c.chip_bg })
+            .press_fill(c.row_active)
+            .press_scale(0.94)
+            .on_press_tx(move |st: &mut AppState, tx| {
+                tx.instant();
+                st.choose_sidebar_mode(mode);
+            })
+            .child(icon(glyph, 18.0).color(if active { c.primary } else { c.text_muted }))
+            .children(badge_el),
+    )
 }
 
 /// `SidebarModeRail.vue` pinned bots: a `w-6 bg-white/8%` divider, then each bot's 24px
@@ -287,9 +360,8 @@ fn pinned_bots(s: &AppState) -> Option<El> {
                         .w(40.0)
                         .h(40.0)
                         .radius(r::XL)
-                        .continuous_corners()
                         .center()
-                        .fill(if selected { c.rail_active } else { rune::Color::TRANSPARENT })
+                        .fill(if selected { c.rail_active } else { Color::TRANSPARENT })
                         .hover_fill(if selected { c.rail_active } else { c.chip_bg })
                         .press_scale(0.94)
                         .on_press(move |st: &mut AppState| {
@@ -302,94 +374,34 @@ fn pinned_bots(s: &AppState) -> Option<El> {
     )
 }
 
-/// Settings gear in the rail's foot utilities (monochrome; `rail_active` when open).
-fn settings_rail_btn(s: &AppState) -> El {
+/// A 36×36 `rounded-xl` foot utility (`UTILITY` in `SidebarModeRail.vue`).
+fn utility_btn(
+    key: &'static str,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    active: bool,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
     let c = theme::c();
-    let active = s.tab == Tab::Settings;
     row()
-        .key("rail-settings")
+        .key(key)
         .role("button")
-        .label("Settings")
-        .help("Settings")
-        .focusable(true)
-        .w(36.0)
-        .h(36.0)
-        .radius(r::XL)
-        .continuous_corners()
-        .center()
-        .fill(if active { c.rail_active } else { rune::Color::TRANSPARENT })
-        .hover_fill(if active { c.rail_active } else { c.chip_bg })
-        .press_fill(c.row_active)
-        .press_scale(0.94)
-        .on_press(|st: &mut AppState| {
-            let section = st.settings.section;
-            st.open_settings(section);
-        })
-        .child(icon(&icons::SETTINGS, 16.0).color(if active { c.primary } else { c.text_muted }))
-}
-
-/// Foot utility button (36×36 `rounded-xl`) for Scheduled routines and Usage.
-fn rail_utility_btn(s: &AppState, tab: Tab, glyph: &'static rune::Icon, label: &str) -> El {
-    let c = theme::c();
-    let active = s.tab == tab;
-    row()
-        .key(format!("rail-{}", label.to_lowercase()))
-        .role("tab")
         .label(label)
         .help(label)
         .focusable(true)
         .w(36.0)
         .h(36.0)
         .radius(r::XL)
-        .continuous_corners()
         .center()
-        .fill(if active { c.rail_active } else { rune::Color::TRANSPARENT })
+        .fill(if active { c.rail_active } else { Color::TRANSPARENT })
         .hover_fill(if active { c.rail_active } else { c.chip_bg })
         .press_fill(c.row_active)
         .press_scale(0.94)
-        .on_press(move |st: &mut AppState| st.open_tab(tab))
-        .child(icon(glyph, 16.0).color(if active { c.primary } else { c.text_muted }))
-}
-
-fn rail_btn(s: &AppState, tab: Tab, glyph: &'static rune::Icon, label: &str) -> El {
-    let c = theme::c();
-    let active = s.tab == tab;
-    let mut wrap = row().key(format!("rail-{label}")).w_full().h(40.0).center();
-
-    if active {
-        wrap = wrap.child(
-            el().key("rail-active-bar")
-                .matched("rail-active-bar")
-                .matched_in_place()
-                .matched_motion(motion::INDICATOR)
-                .pin(Some(0.0), Some(10.0), None, None)
-                .w(4.0)
-                .h(20.0)
-                .corners([0.0, 2.0, 2.0, 0.0])
-                .fill(c.primary),
-        );
-    }
-
-    wrap.child(
-        row()
-            .role("tab")
-            .label(label)
-            .help(label)
-            .focusable(true)
-            .w(40.0)
-            .h(40.0)
-            .radius(r::XL)
-            .continuous_corners()
-            .center()
-            .fill(if active { c.rail_active } else { rune::Color::TRANSPARENT })
-            .hover_fill(if active { c.rail_active } else { c.chip_bg })
-            .press_fill(c.row_active)
-            .press_scale(0.94)
-            .on_press(move |st: &mut AppState| {
-                st.open_tab(tab);
-            })
-            .child(icon(glyph, 18.0).color(if active { c.primary } else { c.text_muted })),
-    )
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            on_press(st);
+        })
+        .child(icon(glyph, 18.0).color(if active { c.primary } else { c.text_muted }))
 }
 
 pub(crate) fn workspace_card(
@@ -412,19 +424,33 @@ pub(crate) fn workspace_card(
         Tab::Routines => routines::view(s, k, mobile),
         Tab::Usage => usage::view(s, k, mobile),
     };
-    col()
+    let drawer = !mobile && s.shell.terminal_drawer_open && s.tab != Tab::Terminal;
+    let card = col()
         .key("workspace-card")
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
         .w_full()
         .radius(r::XL)
-        .continuous_corners()
         .clip_soft(0.0)
         .instant_changes()
-        .fill(c.surface)
-        .border(1.0, c.border_shell)
-        .child(content)
+        .fill(c.surface);
+    // `WorkbenchLayout.vue:45`: desktop `border white/6%`; phone `border-t white/5%` only.
+    let card = if mobile {
+        card.border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell)
+    } else {
+        card.border(1.0, c.border_shell)
+    };
+    card.child(
+        col()
+            .key("workspace-content")
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .w_full()
+            .child(content),
+    )
+    .children(drawer.then(|| terminal_drawer::view(s)))
 }
 
 /// Shared back button (`<-` to Phone Home list) matching `PhoneBackButton.vue`.
@@ -839,15 +865,15 @@ mod verification {
 
     #[test]
     fn mobile_f5_sections_stay_within_phone_viewport() {
-        let sections = [
+        // Lists, the Library and a bot's chat keep the tab bar.
+        let shown = [
             (MobileSection::Threads, MobileScreen::Home, Tab::Conversation),
-            (MobileSection::Threads, MobileScreen::Detail, Tab::Conversation),
+            (MobileSection::Projects, MobileScreen::Home, Tab::Conversation),
             (MobileSection::Bots, MobileScreen::Detail, Tab::Bots),
             (MobileSection::Terminals, MobileScreen::Home, Tab::Terminal),
-            (MobileSection::Diff, MobileScreen::Detail, Tab::Diff),
             (MobileSection::Context, MobileScreen::Home, Tab::Conversation),
         ];
-        for (section, screen, tab) in sections {
+        for (section, screen, tab) in shown {
             let mut state = AppState::demo();
             state.shell.mobile_section = section;
             state.mobile_screen = screen;
@@ -858,6 +884,28 @@ mod verification {
             let nav = find_live(&rt, "mobile-nav")
                 .unwrap_or_else(|| panic!("mobile-nav missing in {section:?}/{screen:?}"));
             assert_in_viewport(&nav, 390.0, 844.0, 140.0, &format!("mobile-nav {section:?}"));
+        }
+        // An open conversation, diff or app page takes the whole screen.
+        let hidden = [
+            (MobileSection::Threads, Tab::Conversation),
+            (MobileSection::Threads, Tab::NewConversation),
+            (MobileSection::Diff, Tab::Diff),
+            (MobileSection::Terminals, Tab::Terminal),
+            (MobileSection::Threads, Tab::Settings),
+            (MobileSection::Threads, Tab::Usage),
+            (MobileSection::Threads, Tab::Routines),
+        ];
+        for (section, tab) in hidden {
+            let mut state = AppState::demo();
+            state.shell.mobile_section = section;
+            state.mobile_screen = MobileScreen::Detail;
+            state.tab = tab;
+            let mut rt = Runtime::new(state, super::view, (390.0, 844.0), Env::new(true, 1.0));
+            settle(&mut rt);
+            assert!(
+                find_live(&rt, "mobile-nav").is_none(),
+                "mobile-nav must hide over an open {tab:?}"
+            );
         }
     }
 
@@ -1516,5 +1564,176 @@ mod verification {
             Some(selected_id.as_str()),
             "clicking inline close must not also select the hovered row"
         );
+    }
+
+    // ── Parity Wave A: shell ───────────────────────────────────────────────
+
+    fn click(rt: &mut Runtime<AppState>, key: &str) {
+        let el = find_live(rt, key).unwrap_or_else(|| panic!("{key} not mounted"));
+        let [x, y, w, h] = el.target;
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        settle(rt);
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+        settle(rt);
+    }
+
+    fn rail_labels(rt: &Runtime<AppState>) -> Vec<String> {
+        let rail = find_live(rt, "mode-rail").expect("mode rail mounted");
+        let [rx, ry, rw, rh] = rail.target;
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting && matches!(e.role, "button" | "tab"))
+            .filter(|e| {
+                let [x, y, w, h] = e.target;
+                x >= rx - 0.5 && x + w <= rx + rw + 0.5 && y >= ry - 0.5 && y + h <= ry + rh + 0.5
+            })
+            .filter_map(|e| e.label)
+            .collect()
+    }
+
+    #[test]
+    fn rail_has_three_modes_and_vue_utilities_only() {
+        let mut state = AppState::demo();
+        state.bots.bots.clear();
+        let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        let labels = rail_labels(&rt);
+        let notifications = labels
+            .iter()
+            .filter(|l| l.starts_with("Notifications"))
+            .count();
+        assert_eq!(notifications, 1, "one bell in the rail: {labels:?}");
+        let rest: Vec<&str> = labels
+            .iter()
+            .map(String::as_str)
+            .filter(|l| !l.starts_with("Notifications"))
+            .collect();
+        assert_eq!(
+            rest,
+            ["Threads", "Bots", "Projects", "Search or jump to", "Scheduled", "Usage", "Settings"],
+            "rail holds the three modes and Vue's foot utilities, in order"
+        );
+        for gone in ["Terminals", "Diff Review", "Figures", "Library", "Reconnect to server", "Toggle session context"] {
+            assert!(!labels.iter().any(|l| l == gone), "{gone} must leave the rail");
+        }
+
+        // Choosing a mode switches the sidebar panel, not the main view.
+        assert_eq!(rt.state.sidebar_mode(), crate::state::SidebarMode::Projects);
+        assert!(find_live(&rt, "sb-page-links").is_some(), "Projects shows its page links");
+        click(&mut rt, "rail-mode-btn-threads");
+        assert_eq!(rt.state.sidebar_mode(), crate::state::SidebarMode::Threads);
+        assert!(rt.state.nav.sidebar.all_agents);
+        assert!(find_live(&rt, "sb-page-links").is_none());
+        assert!(find_live(&rt, "sess-sess_mobile").is_some(), "Threads lists every project");
+        assert_eq!(rt.state.tab, Tab::Conversation);
+        click(&mut rt, "rail-mode-btn-bots");
+        assert_eq!(rt.state.sidebar_mode(), crate::state::SidebarMode::Bots);
+        assert!(find_live(&rt, "sb-bots-header").is_some());
+        assert_eq!(rt.state.tab, Tab::Conversation, "Bots mode keeps the open conversation");
+
+        // A mode unfolds a collapsed sidebar.
+        click(&mut rt, "sb-collapse");
+        assert!(find_live(&rt, "sidebar-panel").is_none());
+        assert!(find_live(&rt, "rail-show-sidebar").is_some());
+        click(&mut rt, "rail-mode-btn-projects");
+        assert!(find_live(&rt, "sidebar-panel").is_some());
+        assert!(find_live(&rt, "sb-page-links").is_some());
+    }
+
+    #[test]
+    fn standalone_pages_hide_rail_and_sidebar_and_back_returns() {
+        for (key, tab, page) in [
+            ("rail-settings", Tab::Settings, None),
+            ("rail-usage", Tab::Usage, Some("usage-page")),
+            ("rail-scheduled", Tab::Routines, Some("routines-page")),
+        ] {
+            let mut rt = demo_rt(1280.0, 800.0);
+            rt.update(|s, _| s.toggle_terminal_drawer());
+            settle(&mut rt);
+            click(&mut rt, key);
+            assert_eq!(rt.state.tab, tab);
+            for gone in ["mode-rail", "sidebar-panel", "terminal-drawer"] {
+                assert!(find_live(&rt, gone).is_none(), "{gone} must not show over {tab:?}");
+            }
+            let card = find_live(&rt, "workspace-card").expect("standalone card");
+            assert_in_viewport(&card, 1280.0, 800.0, 800.0, "standalone card");
+            assert!(card.target[0] <= 9.0, "the card spans the window: {:?}", card.target);
+            if let Some(page) = page {
+                assert!(find_live(&rt, page).is_some(), "{page} mounts standalone");
+            }
+
+            click(&mut rt, "standalone-back");
+            assert_eq!(rt.state.tab, Tab::Conversation, "back returns to the workbench");
+            assert!(find_live(&rt, "mode-rail").is_some());
+            assert!(find_live(&rt, "sidebar-panel").is_some());
+
+            // Escape leaves too.
+            click(&mut rt, key);
+            assert_eq!(rt.state.tab, tab);
+            send_key(&mut rt, Key::Escape);
+            assert_eq!(rt.state.tab, Tab::Conversation, "Escape leaves {tab:?}");
+        }
+    }
+
+    #[test]
+    fn sidebar_terminals_footer_toggles_drawer_inside_workspace_card() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        assert!(find_live(&rt, "terminal-drawer").is_none());
+        for gone in ["sb-worktrees", "sb-terminals-list"] {
+            assert!(find_live(&rt, gone).is_none(), "{gone} no longer lists in the sidebar");
+        }
+        click(&mut rt, "sb-terminals");
+        assert!(rt.state.shell.terminal_drawer_open);
+        let drawer = find_live(&rt, "terminal-drawer").expect("drawer mounted");
+        let card = find_live(&rt, "workspace-card").expect("workspace card");
+        let [dx, dy, dw, dh] = drawer.target;
+        let [cx, cy, cw, ch] = card.target;
+        assert!(
+            dx >= cx - 0.5 && dy >= cy - 0.5 && dx + dw <= cx + cw + 0.5 && dy + dh <= cy + ch + 0.5,
+            "drawer {:?} docks inside the workspace card {:?}",
+            drawer.target,
+            card.target
+        );
+        assert!((dh - super::terminal_drawer::DRAWER_H).abs() < 1.0);
+        assert!((dy + dh - (cy + ch)).abs() < 2.0, "drawer sits at the card's foot");
+        assert!(find_live(&rt, "term-drawer-tab-proc_watch").is_some());
+        assert_eq!(rt.state.tab, Tab::Conversation, "the drawer leaves the page in place");
+
+        // Pop-out moves to the full terminal and closes the drawer.
+        click(&mut rt, "term-drawer-popout");
+        assert_eq!(rt.state.tab, Tab::Terminal);
+        assert!(find_live(&rt, "terminal-drawer").is_none());
+
+        rt.update(|s, _| s.open_tab(Tab::Conversation));
+        settle(&mut rt);
+        click(&mut rt, "sb-terminals");
+        assert!(find_live(&rt, "terminal-drawer").is_some());
+        click(&mut rt, "sb-terminals");
+        assert!(find_live(&rt, "terminal-drawer").is_none());
+    }
+
+    #[test]
+    fn phone_detail_conversation_hides_tab_bar_and_projects_home_lists_projects() {
+        let mut rt = demo_rt(390.0, 844.0);
+        assert!(find_live(&rt, "mobile-nav").is_none(), "open conversation takes the screen");
+        rt.update(|s, _| s.open_mobile_home());
+        settle(&mut rt);
+        assert!(find_live(&rt, "mobile-nav").is_some());
+        assert!(find_live(&rt, "mobile-settings").is_none(), "no Settings gear in phone headers");
+
+        click(&mut rt, "mobile-nav-Projects");
+        assert_eq!(rt.state.shell.mobile_section, MobileSection::Projects);
+        for key in ["mobile-search", "rail-bell", "mobile-new-project", "m-proj-proj_patterm", "m-proj-proj_rune"] {
+            let el = find_live(&rt, key).unwrap_or_else(|| panic!("{key} on phone Projects"));
+            assert_in_viewport(&el, 390.0, 844.0, 844.0, key);
+        }
+        click(&mut rt, "m-proj-proj_rune");
+        assert_eq!(rt.state.selected_project_id.as_deref(), Some("proj_rune"));
+        assert!(find_live(&rt, "m-thread-sess_mobile").is_some());
+        assert!(find_live(&rt, "m-thread-sess_rune_spike").is_none(), "a project lists its own");
+
+        click(&mut rt, "mobile-nav-Threads");
+        assert!(find_live(&rt, "m-thread-sess_rune_spike").is_some(), "Threads lists every project");
     }
 }

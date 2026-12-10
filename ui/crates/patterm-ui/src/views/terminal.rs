@@ -199,7 +199,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .child(canvas_frame)
 }
 
-fn encode_key_to_vt(ev: &KeyEvent) -> Option<String> {
+pub(crate) fn encode_key_to_vt(ev: &KeyEvent) -> Option<String> {
     if ev.mods.cmd {
         return None;
     }

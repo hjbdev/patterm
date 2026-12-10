@@ -21,6 +21,46 @@ pub enum Tab {
     Usage,
 }
 
+impl Tab {
+    /// Settings, Usage and Routines open as full-screen pages without the rail or sidebar
+    /// (`WorkbenchLayout.vue` `showStandalonePage`).
+    pub fn is_standalone(self) -> bool {
+        matches!(self, Self::Settings | Self::Usage | Self::Routines)
+    }
+
+    /// The standalone page's header title.
+    pub fn standalone_title(self) -> &'static str {
+        match self {
+            Self::Settings => "Settings",
+            Self::Usage => "Usage",
+            Self::Routines => "Routines",
+            _ => "",
+        }
+    }
+}
+
+/// What the desktop sidebar shows, chosen in the mode rail (`sidebarMode.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarMode {
+    /// Every project's agents, grouped by day (All agents).
+    Threads,
+    Bots,
+    /// The active project's home: switcher, page links and its threads.
+    Projects,
+}
+
+impl SidebarMode {
+    pub const ALL: [Self; 3] = [Self::Threads, Self::Bots, Self::Projects];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Threads => "Threads",
+            Self::Bots => "Bots",
+            Self::Projects => "Projects",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MobileScreen {
     Home,

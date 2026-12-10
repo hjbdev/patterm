@@ -450,6 +450,12 @@ pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.context.mobile_sheet_open = false;
             return true;
         }
+        // Escape leaves a desktop standalone page (Settings, Usage, Routines) for the
+        // workbench it opened from.
+        if !s.has_blocking_modal() && s.leave_standalone_page() {
+            tx.instant();
+            return true;
+        }
     }
     if s.tab == Tab::Diff {
         s.diff_state.key(ev, tx)
