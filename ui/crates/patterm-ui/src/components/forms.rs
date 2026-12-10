@@ -49,6 +49,55 @@ pub fn compact_primary_button<S: 'static>(
         .build(k)
 }
 
+/// Small primary button with a leading 16px Lucide icon (`size="sm"` + `<Plus />`).
+pub fn compact_primary_icon_button<S: 'static>(
+    label: impl Into<String>,
+    glyph: &'static Icon,
+    disabled: bool,
+    on_press: impl Fn(&mut S) + 'static,
+    k: &Kit,
+) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::Regular)
+        .icon(glyph)
+        .disabled(disabled)
+        .on_press(on_press)
+        .build(k)
+}
+
+/// Small secondary button with a leading Lucide icon (`variant="outline" size="sm"` + icon).
+pub fn compact_secondary_icon_button<S: 'static>(
+    label: impl Into<String>,
+    glyph: &'static Icon,
+    disabled: bool,
+    on_press: impl Fn(&mut S) + 'static,
+    k: &Kit,
+) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::Neutral)
+        .control_size(ControlSize::Regular)
+        .icon(glyph)
+        .disabled(disabled)
+        .on_press(on_press)
+        .build(k)
+}
+
+/// Extra-compact ghost button with a leading Lucide icon (`h-7` 28px row actions).
+pub fn xs_ghost_icon_button<S: 'static>(
+    label: impl Into<String>,
+    glyph: &'static Icon,
+    on_press: impl Fn(&mut S) + 'static,
+    k: &Kit,
+) -> El {
+    Button::new(label)
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .icon(glyph)
+        .on_press(on_press)
+        .build(k)
+}
+
 /// Extra-compact primary button (`h-7` 28px — PermissionCard `Allow once`).
 pub fn xs_primary_button<S: 'static>(
     label: impl Into<String>,
@@ -249,6 +298,17 @@ pub fn switch_only<S: 'static>(
         .build(k)
 }
 
+/// List-row switch (`Switch.vue` inside a row): same flat monochrome track, with the
+/// label kept for assistive tech only so the row's own text names it.
+pub fn row_switch<S: 'static>(
+    checked: bool,
+    accessible_label: impl Into<String>,
+    on_toggle: impl Fn(&mut S) + 'static,
+    k: &Kit,
+) -> El {
+    switch_only(checked, accessible_label, on_toggle, k)
+}
+
 /// Small outline button (`variant="outline" size="sm"`, `h-8` 32px).
 pub fn compact_outline_button<S: 'static>(
     label: impl Into<String>,
@@ -287,7 +347,6 @@ pub fn xs_ghost_danger_button<S: 'static>(
         .on_press(on_press)
         .child(text(label).font(ty::compact()).color(c.danger).single_line())
 }
-
 /// Keyboard-navigable radio group backed by `rune_kit::RadioGroup` (roving arrow keys).
 pub fn radio_group<S: 'static>(
     label: Option<String>,
@@ -323,6 +382,25 @@ pub fn segmented<S: 'static, L: AsRef<str>>(
         .on_pick(on_pick);
     if let Some(ic) = icons {
         ctrl = ctrl.icons(ic);
+    }
+    ctrl.build(k)
+}
+
+/// Icon-only segmented control for narrow widths; each label stays as the segment's
+/// accessible name and tooltip.
+pub fn segmented_icons<S: 'static, L: AsRef<str>>(
+    items: &[(L, &'static Icon)],
+    selected: Option<usize>,
+    accessible_label: impl Into<String>,
+    on_pick: impl Fn(&mut S, usize, &mut Tx) + Clone + 'static,
+    k: &Kit,
+) -> El {
+    let mut ctrl = SegmentedControl::icons_only(items, selected)
+        .label(accessible_label)
+        .fit()
+        .on_pick(on_pick);
+    for (i, (label, _)) in items.iter().enumerate() {
+        ctrl = ctrl.help(i, label.as_ref());
     }
     ctrl.build(k)
 }

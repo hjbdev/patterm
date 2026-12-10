@@ -5,10 +5,12 @@ pub mod conversation;
 pub mod context;
 pub mod diff;
 pub mod palette;
+pub mod routines;
 pub mod settings;
 pub mod shell;
 pub mod terminal;
 pub mod types;
+pub mod usage;
 pub mod uuid;
 pub mod workbench;
 
@@ -64,6 +66,8 @@ pub struct AppState {
     /// Command palette, hero launcher, sidebar view toggles and ContextHeader popovers.
     pub nav: palette::NavUiState,
     pub settings: settings::SettingsUiState,
+    pub routines: routines::RoutinesUiState,
+    pub usage: usage::UsageUiState,
 
     pub messages: Vec<ChatRow>,
     pub expanded_rows: HashSet<String>,
@@ -133,6 +137,8 @@ impl AppState {
             context: context::ContextState::live(),
             nav: palette::NavUiState::live(),
             settings: settings::SettingsUiState::live(),
+            routines: routines::RoutinesUiState::live(),
+            usage: usage::UsageUiState::live(),
             messages: Vec::new(),
             expanded_rows: HashSet::new(),
             conversation_status: "idle".into(),
@@ -386,6 +392,8 @@ impl AppState {
             context: context::ContextState::demo("proj_patterm", "sess_rune_spike"),
             nav: palette::NavUiState::demo(),
             settings: settings::SettingsUiState::demo(),
+            routines: routines::RoutinesUiState::demo(),
+            usage: usage::UsageUiState::demo(),
             messages,
             expanded_rows: HashSet::new(),
             conversation_status: "streaming".into(),
@@ -530,6 +538,8 @@ impl AppState {
             Tab::ProjectPages => self.ensure_context_loaded(),
             Tab::NewConversation => {}
             Tab::Settings => self.ensure_settings_loaded(),
+            Tab::Routines => self.ensure_routines_loaded(),
+            Tab::Usage => self.ensure_usage_loaded(),
         }
     }
 
@@ -790,6 +800,13 @@ impl AppState {
                 }
                 self.context_invalidate();
                 self.settings_on_connected();
+                self.routines.loaded = false;
+                self.usage.loaded_days = None;
+                match self.tab {
+                    Tab::Routines => self.ensure_routines_loaded(),
+                    Tab::Usage => self.ensure_usage_loaded(),
+                    _ => {}
+                }
                 self.request_workbench_sync(false);
                 self.request_notifications();
             }
@@ -870,6 +887,14 @@ impl AppState {
                 }
                 if id.starts_with("ctx") {
                     self.on_context_reply(&id, ok, result, error);
+                    return;
+                }
+                if id.starts_with("routines:") {
+                    self.on_routines_reply(&id, ok, result, error);
+                    return;
+                }
+                if id.starts_with("usage:") {
+                    self.on_usage_reply(&id, ok, result, error);
                     return;
                 }
                 if matches!(
@@ -974,6 +999,7 @@ impl AppState {
                 "notifications-changed" => {
                     self.apply_shell_push(kind.as_str(), payload);
                 }
+                "data-changed" => self.routines_on_data_changed(&payload),
                 _ => {}
             },
             NetEvent::TerminalFrame(bytes) => {
@@ -1005,6 +1031,8 @@ impl AppState {
         self.bots.reset_for_live();
         self.context.reset_for_live();
         self.settings.reset_for_live();
+        self.routines.reset_for_live();
+        self.usage.reset_for_live();
         self.shell.reset_for_live();
         self.nav.reset_for_live();
         self.terminal_grid.clear_for_process("");

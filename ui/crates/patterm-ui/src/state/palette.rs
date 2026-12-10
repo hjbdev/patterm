@@ -449,6 +449,9 @@ impl AppState {
                 ProjectPageKind::Worktrees => "worktrees",
                 ProjectPageKind::History => "history",
             },
+            Tab::Settings => "settings",
+            Tab::Routines => "routines",
+            Tab::Usage => "usage",
         }
     }
 

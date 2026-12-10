@@ -17,6 +17,8 @@ pub enum Tab {
     /// The `NewConversation` hero launcher (HarnessFan + hero composer + target pickers).
     NewConversation,
     Settings,
+    Routines,
+    Usage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
