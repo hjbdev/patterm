@@ -9,6 +9,8 @@ pub mod diff;
 pub mod figure;
 pub mod launch;
 pub mod mobile;
+pub mod new_conversation;
+pub mod palette;
 pub mod project_pages;
 pub mod sidebar;
 pub mod sign_in;
@@ -33,7 +35,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         return sign_in::view(s, kit);
     }
 
-    let (w, _h) = cx.window_size();
+    let (w, h) = cx.window_size();
     let mobile = w < 640.0;
     let mut layer: Vec<El> = Vec::new();
     let root = if mobile {
@@ -45,7 +47,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     launch::mount_new_project(s, kit, mobile, &mut layer);
     launch::mount_new_agent(s, kit, mobile, &mut layer);
     launch::mount_confirm(s, kit, mobile, &mut layer);
-    rune_kit::root(root, layer)
+    palette::mount(s, kit, h, mobile, &mut layer);
+    // `Cmd+K` / `Ctrl+K` reaches the palette even while a text field holds focus.
+    rune_kit::root(root.on_key_preview(palette::handle_key), layer)
 }
 
 fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
@@ -115,12 +119,39 @@ fn mode_rail(s: &AppState) -> El {
                 .child(rail_btn(s, Tab::Figure, &icons::CUBE, "Figures"))
                 .child(rail_btn(s, Tab::ProjectPages, &icons::LIBRARY, "Library")),
         )
+        .children(pinned_bots(s))
         .child(spacer())
         .child(
             col()
                 .gap(8.0)
                 .items_center()
                 .pt(10.0)
+                .child(
+                    row()
+                        .key("rail-search")
+                        .role("button")
+                        .label("Search or jump to")
+                        .help("Search  Ctrl+K")
+                        .focusable(true)
+                        .w(36.0)
+                        .h(36.0)
+                        .radius(r::XL)
+                        .continuous_corners()
+                        .center()
+                        .fill(if s.nav.palette.open {
+                            c.rail_active
+                        } else {
+                            c.frame
+                        })
+                        .hover_fill(c.row_hover)
+                        .press_fill(c.row_active)
+                        .press_scale(0.94)
+                        .on_press_tx(|st: &mut AppState, tx| {
+                            tx.instant();
+                            st.open_palette();
+                        })
+                        .child(icon(&icons::SEARCH, 16.0).color(c.text_muted)),
+                )
                 .child(components::bell_button(s))
                 .child(el().w(28.0).h(1.0).fill(c.border_shell))
                 .child(
@@ -190,6 +221,65 @@ fn mode_rail(s: &AppState) -> El {
         )
 }
 
+/// `SidebarModeRail.vue` pinned bots: a `w-6 bg-white/8%` divider, then each bot's 24px
+/// avatar in a 40px rail button.
+fn pinned_bots(s: &AppState) -> Option<El> {
+    let c = theme::c();
+    let bots: Vec<_> = s.bots.bots.iter().filter(|b| b.enabled).take(4).collect();
+    if bots.is_empty() {
+        return None;
+    }
+    let active = (s.tab == Tab::Bots)
+        .then(|| s.bots.selected_bot_id.clone())
+        .flatten();
+    Some(
+        col()
+            .key("rail-pinned-bots")
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .child(el().my(8.0).w(24.0).h(1.0).fill(c.tree_line))
+            .children(bots.into_iter().map(|bot| {
+                let selected = active.as_deref() == Some(bot.id.as_str());
+                let id = bot.id.clone();
+                let mut wrap = row()
+                    .key(format!("rail-bot-{}", bot.id))
+                    .w_full()
+                    .h(40.0)
+                    .center();
+                if selected {
+                    wrap = wrap.child(
+                        el().pin(Some(0.0), Some(12.0), None, None)
+                            .w(4.0)
+                            .h(16.0)
+                            .corners([0.0, 2.0, 2.0, 0.0])
+                            .fill(c.primary),
+                    );
+                }
+                wrap.child(
+                    row()
+                        .role("button")
+                        .label(bot.name.clone())
+                        .help(bot.name.clone())
+                        .focusable(true)
+                        .w(40.0)
+                        .h(40.0)
+                        .radius(r::XL)
+                        .continuous_corners()
+                        .center()
+                        .fill(if selected { c.rail_active } else { c.frame })
+                        .hover_fill(if selected { c.rail_active } else { c.chip_bg })
+                        .press_scale(0.94)
+                        .on_press(move |st: &mut AppState| {
+                            st.open_tab(Tab::Bots);
+                            st.select_bot(&id);
+                        })
+                        .child(components::avatar_tile(&bot.name, 24.0)),
+                )
+            })),
+    )
+}
+
 fn rail_btn(s: &AppState, tab: Tab, glyph: &'static rune::Icon, label: &str) -> El {
     let c = theme::c();
     let active = s.tab == tab;
@@ -246,6 +336,7 @@ pub(crate) fn workspace_card(
         Tab::Diff => diff::view(s, k, mobile),
         Tab::Figure => figure::view(s, k, cx, mobile),
         Tab::ProjectPages => project_pages::view(s, k, mobile),
+        Tab::NewConversation => new_conversation::view(s, k, mobile, layer),
     };
     col()
         .key("workspace-card")
@@ -947,6 +1038,177 @@ mod verification {
             });
             settle(&mut brt);
             assert!(find_live(&brt, &steps_key).is_some());
+        }
+    }
+
+    // ── Wave 2 Slice A ─────────────────────────────────────────────────────
+
+    fn demo_rt(vw: f32, vh: f32) -> Runtime<AppState> {
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.mobile_screen = MobileScreen::Detail;
+        let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+        rt.on_key = Some(crate::app_on_key);
+        settle(&mut rt);
+        rt
+    }
+
+    fn chord(rt: &mut Runtime<AppState>, key: Key, mods: Mods) {
+        rt.key(KeyEvent { key, mods });
+        settle(rt);
+    }
+
+    #[test]
+    fn palette_opens_with_ctrl_k_filters_navigates_and_escapes() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut rt = demo_rt(vw, vh);
+            assert!(find_live(&rt, "palette-dialog").is_none());
+
+            chord(&mut rt, Key::Text("k".into()), Mods { ctrl: true, ..Mods::default() });
+            assert!(rt.state.nav.palette.open, "Ctrl+K opens the palette ({vw})");
+            let dialog = find_live(&rt, "palette-dialog").expect("palette mounts");
+            assert_in_viewport(&dialog, vw, vh, vh, "palette dialog");
+
+            // Up from the first row wraps to the last; Down wraps back.
+            let len = rt.state.palette_visible().len();
+            assert!(len > 3);
+            send_key(&mut rt, Key::Down);
+            assert_eq!(rt.state.nav.palette.highlighted, 1);
+            send_key(&mut rt, Key::Up);
+            send_key(&mut rt, Key::Up);
+            assert_eq!(rt.state.nav.palette.highlighted, len - 1);
+            send_key(&mut rt, Key::Down);
+            assert_eq!(rt.state.nav.palette.highlighted, 0);
+
+            // Typing filters to ranked matches and resets the highlight.
+            for ch in "new proj".chars() {
+                send_key(&mut rt, Key::Text(ch.to_string()));
+            }
+            assert_eq!(rt.state.nav.palette.query.text, "new proj");
+            let visible = rt.state.palette_visible();
+            assert!(!visible.is_empty() && visible.len() < len);
+            assert_eq!(visible[0].label, "New project");
+            assert_eq!(rt.state.nav.palette.highlighted, 0);
+
+            // Enter runs the highlighted row and closes the palette.
+            send_key(&mut rt, Key::Enter);
+            assert!(!rt.state.nav.palette.open);
+            assert!(rt.state.shell.new_project_open, "Enter ran New project");
+            rt.update(|s, _| s.close_new_project());
+            settle(&mut rt);
+
+            // Escape closes it; Ctrl+K toggles it too.
+            chord(&mut rt, Key::Text("k".into()), Mods { ctrl: true, ..Mods::default() });
+            assert!(rt.state.nav.palette.open);
+            assert!(rt.state.nav.palette.query.text.is_empty(), "reopening clears the query");
+            send_key(&mut rt, Key::Escape);
+            assert!(!rt.state.nav.palette.open);
+            assert!(find_live(&rt, "palette-dialog").is_none());
+            chord(&mut rt, Key::Text("k".into()), Mods { ctrl: true, ..Mods::default() });
+            chord(&mut rt, Key::Text("k".into()), Mods { ctrl: true, ..Mods::default() });
+            assert!(!rt.state.nav.palette.open);
+        }
+    }
+
+    #[test]
+    fn hero_launcher_stays_inside_the_viewport() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut rt = demo_rt(vw, vh);
+            rt.update(|s, _| {
+                s.drawer_open = false;
+                s.open_new_conversation();
+            });
+            settle(&mut rt);
+            assert_eq!(rt.state.tab, Tab::NewConversation);
+            for key in ["hero-fan", "hero-card", "hero-pickers", "hero-send", "hero-attach"] {
+                let el = find_live(&rt, key).unwrap_or_else(|| panic!("{key} mounts at {vw}"));
+                assert_in_viewport(&el, vw, vh, vh, key);
+            }
+            let card = find_live(&rt, "hero-card").unwrap();
+            assert!(card.target[2] <= super::new_conversation::HERO_MAX_W + 0.5);
+            assert!(card.target[3] < 120.0, "an empty prompt keeps the card compact");
+
+            // Choosing a sibling in the fan changes the harness and the placeholder.
+            let before = rt.state.shell.launch_harness;
+            let other = rt
+                .state
+                .launch_harnesses()
+                .into_iter()
+                .find(|h| *h != before)
+                .unwrap();
+            rt.update(|s, _| s.choose_launch_harness(other));
+            settle(&mut rt);
+            assert_eq!(rt.state.shell.launch_harness, other);
+            assert!(find_live(&rt, &format!("hero-fan-{}", other.as_str())).is_some());
+        }
+    }
+
+    #[test]
+    fn sidebar_needs_you_filters_to_waiting_agents() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        let waiting = rt.state.sidebar_waiting_count();
+        assert!(waiting > 0, "demo seeds agents waiting on the user");
+        let pid = rt.state.selected_project_id.clone();
+        let in_project: Vec<String> = rt
+            .state
+            .sessions
+            .iter()
+            .filter(|x| pid.as_deref().is_none_or(|p| x.project_id == p))
+            .map(|x| x.id.clone())
+            .collect();
+        assert!(in_project.len() > waiting);
+        let rows = |rt: &Runtime<AppState>| {
+            in_project
+                .iter()
+                .filter(|id| find_live(rt, &format!("sess-{id}")).is_some())
+                .count()
+        };
+        assert_eq!(rows(&rt), in_project.len());
+
+        rt.update(|s, _| s.toggle_only_waiting());
+        settle(&mut rt);
+        assert!(rt.state.nav.sidebar.only_waiting);
+        assert_eq!(rows(&rt), waiting, "only agents needing the user remain");
+
+        rt.update(|s, _| s.toggle_only_waiting());
+        settle(&mut rt);
+        assert_eq!(rows(&rt), in_project.len());
+    }
+
+    #[test]
+    fn context_header_popovers_stay_inside_the_viewport() {
+        use crate::state::palette::ContextPopover;
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            for which in [ContextPopover::Worktrees, ContextPopover::Todos] {
+                let mut rt = demo_rt(vw, vh);
+                rt.update(|s, _| {
+                    s.drawer_open = false;
+                    s.ensure_context_loaded();
+                    s.ensure_session_context_loaded();
+                });
+                settle(&mut rt);
+                let chip = match which {
+                    ContextPopover::Worktrees => "conv-chip-worktrees",
+                    ContextPopover::Todos => "conv-chip-todos",
+                };
+                assert!(find_live(&rt, chip).is_some(), "{chip} mounts at {vw}");
+                rt.update(|s, _| s.toggle_context_popover(which));
+                settle(&mut rt);
+                let key = match (which, vw < 640.0) {
+                    (ContextPopover::Worktrees, false) => "ctx-pop-worktrees-content",
+                    (ContextPopover::Todos, false) => "ctx-pop-todos-content",
+                    (ContextPopover::Worktrees, true) => "ctx-pop-worktrees-sheet",
+                    (ContextPopover::Todos, true) => "ctx-pop-todos-sheet",
+                };
+                let pop = find_live(&rt, key).unwrap_or_else(|| panic!("{key} mounts at {vw}"));
+                assert_in_viewport(&pop, vw, vh, vh * 0.9, key);
+                if vw >= 640.0 {
+                    assert!((pop.target[2] - crate::ds::sz::CONTEXT_POPOVER_W).abs() < 1.0);
+                }
+
+                send_key(&mut rt, Key::Escape);
+                assert!(rt.state.nav.popover.is_none(), "Escape closes {key}");
+            }
         }
     }
 }

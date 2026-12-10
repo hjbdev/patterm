@@ -4,6 +4,7 @@ pub mod bots;
 pub mod conversation;
 pub mod context;
 pub mod diff;
+pub mod palette;
 pub mod shell;
 pub mod terminal;
 pub mod types;
@@ -59,6 +60,8 @@ pub struct AppState {
 
     pub bots: BotsState,
     pub context: context::ContextState,
+    /// Command palette, hero launcher, sidebar view toggles and ContextHeader popovers.
+    pub nav: palette::NavUiState,
 
     pub messages: Vec<ChatRow>,
     pub expanded_rows: HashSet<String>,
@@ -124,6 +127,7 @@ impl AppState {
             selected_worktree_id: None,
             bots: BotsState::live(),
             context: context::ContextState::live(),
+            nav: palette::NavUiState::live(),
             messages: Vec::new(),
             expanded_rows: HashSet::new(),
             conversation_status: "idle".into(),
@@ -205,6 +209,45 @@ impl AppState {
                 asking: Some("Allow running `pnpm build`?".into()),
                 close_request: None,
                 snooze: None,
+                parent_id: None,
+                activity_at: Some("2026-12-10T16:58:00Z".into()),
+                goal: Some("Port the Wave 2 launcher, palette and sidebar tree to Rune.".into()),
+            },
+            SessionEntry {
+                id: "sess_review".into(),
+                project_id: "proj_patterm".into(),
+                title: "Review: palette keyboard".into(),
+                process_id: "agent_3".into(),
+                status: "running".into(),
+                activity: "working".into(),
+                harness: "claude".into(),
+                model: Some("claude-opus-4-6".into()),
+                host: None,
+                status_label: None,
+                asking: None,
+                close_request: None,
+                snooze: None,
+                parent_id: Some("sess_rune_spike".into()),
+                activity_at: Some("2026-12-10T16:52:00Z".into()),
+                goal: None,
+            },
+            SessionEntry {
+                id: "sess_snap".into(),
+                project_id: "proj_patterm".into(),
+                title: "Snapshot fidelity audit".into(),
+                process_id: "agent_4".into(),
+                status: "running".into(),
+                activity: "idle".into(),
+                harness: "opencode".into(),
+                model: Some("sonnet".into()),
+                host: None,
+                status_label: None,
+                asking: None,
+                close_request: None,
+                snooze: None,
+                parent_id: Some("sess_rune_spike".into()),
+                activity_at: Some("2026-12-10T16:31:00Z".into()),
+                goal: None,
             },
             SessionEntry {
                 id: "sess_protocol".into(),
@@ -223,6 +266,9 @@ impl AppState {
                     snoozed_at: Some("2026-12-08T16:40:00Z".into()),
                     reminder: None,
                 }),
+                parent_id: None,
+                activity_at: Some("2026-12-10T15:20:00Z".into()),
+                goal: None,
             },
             SessionEntry {
                 id: "sess_mobile".into(),
@@ -238,12 +284,34 @@ impl AppState {
                 asking: None,
                 close_request: None,
                 snooze: None,
+                parent_id: None,
+                activity_at: Some("2026-12-09T11:02:00Z".into()),
+                goal: None,
+            },
+            SessionEntry {
+                id: "sess_tokens".into(),
+                project_id: "proj_patterm".into(),
+                title: "Penpot token audit".into(),
+                process_id: "agent_5".into(),
+                status: "running".into(),
+                activity: "question".into(),
+                harness: "codex".into(),
+                model: Some("gpt-5.4".into()),
+                host: None,
+                status_label: None,
+                asking: Some("Keep the 13.5px goal line or round to 14px?".into()),
+                close_request: None,
+                snooze: None,
+                parent_id: None,
+                activity_at: Some("2026-12-04T09:15:00Z".into()),
+                goal: None,
             },
         ];
 
         let processes = vec![
             ProcessEntry {
                 id: "proc_watch".into(),
+                owner_process_id: Some("agent_1".into()),
                 project_id: "proj_patterm".into(),
                 name: "cargo-check".into(),
                 command: "cargo check --manifest-path ui/Cargo.toml".into(),
@@ -255,6 +323,7 @@ impl AppState {
             },
             ProcessEntry {
                 id: "proc_shell".into(),
+                owner_process_id: None,
                 project_id: "proj_patterm".into(),
                 name: "zsh".into(),
                 command: String::new(),
@@ -305,6 +374,7 @@ impl AppState {
             selected_worktree_id: Some("wt_spike".into()),
             bots: BotsState::demo(),
             context: context::ContextState::demo("proj_patterm", "sess_rune_spike"),
+            nav: palette::NavUiState::demo(),
             messages,
             expanded_rows: HashSet::new(),
             conversation_status: "streaming".into(),
@@ -441,6 +511,7 @@ impl AppState {
             }
             Tab::Figure => {}
             Tab::ProjectPages => self.ensure_context_loaded(),
+            Tab::NewConversation => {}
         }
     }
 
@@ -771,6 +842,13 @@ impl AppState {
                     }
                     return;
                 }
+                if id == palette::PALETTE_LIST_ID || id == palette::PALETTE_RUN_ID {
+                    self.palette_on_reply(&id, ok, result, error);
+                    return;
+                }
+                if id == "launch_agent" {
+                    self.launcher_on_launch_reply(ok, result.as_ref());
+                }
                 if id.starts_with("ctx") {
                     self.on_context_reply(&id, ok, result, error);
                     return;
@@ -817,6 +895,11 @@ impl AppState {
                     }
                 } else if let Some(rest) = id.strip_prefix("diff:") {
                     if let Ok(summary) = serde_json::from_value::<DiffSummary>(val) {
+                        self.note_worktree_stats(
+                            rest,
+                            summary.totals.additions,
+                            summary.totals.deletions,
+                        );
                         self.apply_diff_summary(rest, summary);
                     }
                 } else if id.starts_with("diff_file:") {
@@ -903,6 +986,7 @@ impl AppState {
         self.bots.reset_for_live();
         self.context.reset_for_live();
         self.shell.reset_for_live();
+        self.nav.reset_for_live();
         self.terminal_grid.clear_for_process("");
         self.diff_file_diffs.clear();
         self.diff_summary_label = "No changes".into();

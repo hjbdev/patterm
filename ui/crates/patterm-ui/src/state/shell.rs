@@ -483,6 +483,9 @@ impl AppState {
                 asking: None,
                 close_request: None,
                 snooze: None,
+                parent_id: None,
+                activity_at: None,
+                goal: None,
             },
         );
         self.messages.clear();

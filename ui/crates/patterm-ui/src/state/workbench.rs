@@ -321,6 +321,17 @@ pub fn project_snapshot(
                 asking: s.asking.clone(),
                 close_request: s.close_request.clone(),
                 snooze: s.snooze.clone(),
+                parent_id: s.parent_id.clone(),
+                activity_at: s.activity_at.clone().or_else(|| Some(s.started_at.clone())),
+                goal: s.summary.as_ref().and_then(|summary| {
+                    summary
+                        .status
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .or_else(|| summary.text.lines().map(str::trim).find(|l| !l.is_empty()))
+                        .map(str::to_owned)
+                }),
             });
         }
 
@@ -329,6 +340,7 @@ pub fn project_snapshot(
                 if let Some(pty) = &p.pty_process_id {
                     processes.push(ProcessEntry {
                         id: p.id.clone(),
+                        owner_process_id: p.parent_process_id.clone(),
                         project_id: proj_id.clone(),
                         name: p.name.clone(),
                         command: p.command.clone(),

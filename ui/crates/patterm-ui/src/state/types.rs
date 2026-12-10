@@ -14,6 +14,8 @@ pub enum Tab {
     Diff,
     Figure,
     ProjectPages,
+    /// The `NewConversation` hero launcher (HarnessFan + hero composer + target pickers).
+    NewConversation,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +61,13 @@ pub struct SessionEntry {
     pub close_request: Option<CloseRequestDto>,
     /// Snoozed until its next message, or woken with a reminder still to dismiss.
     pub snooze: Option<AgentSnooze>,
+    /// The session of the agent that spawned this one (`SessionDto.parent_id`).
+    pub parent_id: Option<String>,
+    /// When the process last changed activity, status or name (`SessionDto.activity_at`),
+    /// falling back to `started_at`; drives All agents day grouping.
+    pub activity_at: Option<String>,
+    /// One line from the latest automatic recap (`ContextHeader.vue` goal line).
+    pub goal: Option<String>,
 }
 
 impl SessionEntry {
@@ -93,6 +102,9 @@ pub struct BotEntry {
 #[derive(Clone, Debug)]
 pub struct ProcessEntry {
     pub id: String,
+    /// The agent process that started this command (`Process.parent_process_id`), whose
+    /// sidebar family row shows its server badge.
+    pub owner_process_id: Option<String>,
     pub project_id: String,
     pub name: String,
     pub command: String,

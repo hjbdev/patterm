@@ -367,6 +367,16 @@ pub mod ty {
         TextStyle::new(11.0, if active { 500.0 } else { 400.0 }).lh(14.0)
     }
 
+    /// `Palette group heading / Pinned-bar label` — 11 / 500 (`text-[11px] font-medium`).
+    pub fn label_11() -> TextStyle {
+        TextStyle::new(11.0, 500.0).lh(16.0)
+    }
+
+    /// `Palette row description / footer hints / server badge` — 11 / 400 (`text-[11px] leading-4`).
+    pub fn meta_11() -> TextStyle {
+        TextStyle::new(11.0, 400.0).lh(16.0)
+    }
+
     /// `Micro / Slider end labels / Inline time` — 10 / 400.
     pub fn micro() -> TextStyle {
         TextStyle::new(10.0, 400.0).lh(13.0)

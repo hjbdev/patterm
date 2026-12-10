@@ -240,6 +240,43 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.context.sidebar_open = false;
         s.ensure_context_loaded();
     }),
+    // Wave 2 Slice A: command palette, hero launcher, ContextHeader popovers, sidebar views.
+    ("palette", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.open_palette();
+    }),
+    ("hero-launch", |s| {
+        s.drawer_open = false;
+        s.composer = rune::TextEdit::new("");
+        s.open_new_conversation();
+        s.mobile_screen = MobileScreen::Detail;
+    }),
+    ("context-popover", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.ensure_context_loaded();
+        s.ensure_session_context_loaded();
+        s.nav.popover = Some(crate::state::palette::ContextPopover::Worktrees);
+    }),
+    ("context-popover-todos", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.ensure_context_loaded();
+        s.ensure_session_context_loaded();
+        s.nav.popover = Some(crate::state::palette::ContextPopover::Todos);
+    }),
+    ("sidebar-all-agents", |s| {
+        s.tab = Tab::Conversation;
+        s.nav.sidebar.all_agents = true;
+    }),
+    ("sidebar-needs-you", |s| {
+        s.tab = Tab::Conversation;
+        s.nav.sidebar.only_waiting = true;
+    }),
     ("history", |s| {
         s.tab = Tab::ProjectPages;
         s.mobile_screen = MobileScreen::Detail;
@@ -263,48 +300,59 @@ fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
             s.figure.set_waker(waker);
         }),
         poll: Some(|s: &mut AppState, now: f64, tx: &mut Tx| s.poll(now, tx)),
-        on_key: Some(|s: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
-            if ev.key == Key::Escape
-                && !ev.mods.ctrl
-                && !ev.mods.alt
-                && !ev.mods.cmd
-                && !ev.mods.logo
-            {
-                if s.shell.confirm.is_some() {
-                    s.cancel_confirm();
-                    return true;
-                }
-                if s.shell.new_agent_open {
-                    s.close_new_agent();
-                    return true;
-                }
-                if s.shell.new_project_open {
-                    s.close_new_project();
-                    return true;
-                }
-                if s.shell.notification_tray_open {
-                    s.shell.notification_tray_open = false;
-                    return true;
-                }
-                if s.shell.bot_picker_open {
-                    s.shell.bot_picker_open = false;
-                    return true;
-                }
-                if s.project_menu_open {
-                    s.project_menu_open = false;
-                    return true;
-                }
-                if s.context.mobile_sheet_open {
-                    s.context.mobile_sheet_open = false;
-                    return true;
-                }
-            }
-            if s.tab == Tab::Diff {
-                s.diff_state.key(ev, tx)
-            } else {
-                false
-            }
-        }),
+        on_key: Some(app_on_key),
+    }
+}
+
+/// Window keys unhandled by the focused control: the palette (`Cmd+K`, and its keys while
+/// open) first, then Escape dismissal of shell overlays, then diff review keys.
+pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if views::palette::handle_key(s, ev, tx) {
+        return true;
+    }
+    if ev.key == Key::Escape
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && !ev.mods.cmd
+        && !ev.mods.logo
+    {
+        if s.shell.confirm.is_some() {
+            s.cancel_confirm();
+            return true;
+        }
+        if s.shell.new_agent_open {
+            s.close_new_agent();
+            return true;
+        }
+        if s.shell.new_project_open {
+            s.close_new_project();
+            return true;
+        }
+        if s.shell.notification_tray_open {
+            s.shell.notification_tray_open = false;
+            return true;
+        }
+        if s.shell.bot_picker_open {
+            s.shell.bot_picker_open = false;
+            return true;
+        }
+        if s.project_menu_open {
+            s.project_menu_open = false;
+            return true;
+        }
+        if s.nav.popover.is_some() {
+            s.close_context_popover();
+            return true;
+        }
+        if s.context.mobile_sheet_open {
+            s.context.mobile_sheet_open = false;
+            return true;
+        }
+    }
+    if s.tab == Tab::Diff {
+        s.diff_state.key(ev, tx)
+    } else {
+        false
     }
 }
 

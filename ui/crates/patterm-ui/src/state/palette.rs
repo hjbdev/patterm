@@ -1,0 +1,1085 @@
+//! Wave 2 navigation state: the `CommandPalette` (`Cmd+K`), the `NewConversation` hero
+//! launcher, the sidebar's view toggles (Needs you, All agents, family folding), and the
+//! `ContextHeader` chip popovers.
+//!
+//! Live rows come from the workbench projection plus `GET /api/commands`
+//! (`patterm_protocol::palette::CommandList`); backend rows run through
+//! `POST /api/commands/run` (`RunCommand`). Demo fixtures live only in [`NavUiState::demo`].
+
+use std::collections::{HashMap, HashSet};
+
+use patterm_protocol::harnesses::HarnessId;
+use rune::{Key, KeyEvent, TextEdit};
+use rune_kit::ComboboxState;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use super::context::ProjectPageKind;
+use super::shell::{MobileSection, session_waiting};
+use super::types::SessionEntry;
+use super::{AppState, ConnState, MobileScreen, Tab, url_encode_component};
+use crate::net::NetCommand;
+
+/// Request IDs this module owns on the shared `RpcReply` channel.
+pub const PALETTE_LIST_ID: &str = "palette_commands";
+pub const PALETTE_RUN_ID: &str = "palette_run";
+
+/// A `patterm_protocol::palette::Command` as the client reads it back (the protocol type is
+/// serialise-only on the server).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ServerCommand {
+    pub id: String,
+    pub label: String,
+    pub hint: Option<String>,
+    pub confirmation: Option<String>,
+    pub confirm_verb: Option<String>,
+    /// `current`, `agent`, `process`, `create`, `navigation`, `worktree`, `project`, `app`.
+    pub group: String,
+    /// `backend`, `navigate`, `renderer`, `page`.
+    pub kind: String,
+    pub input: Option<Value>,
+    pub target: Option<ServerTarget>,
+    pub primary: Option<String>,
+    pub result: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ServerTarget {
+    pub kind: String,
+    pub project_id: String,
+    pub process_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ServerCommandList {
+    #[serde(default)]
+    commands: Vec<ServerCommand>,
+}
+
+/// The palette's sections, ordered as `SECTION_TITLES` in `lib/commandPalette.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PaletteSection {
+    Current,
+    Create,
+    Navigation,
+    Agents,
+    Processes,
+    Worktrees,
+    Projects,
+    App,
+}
+
+impl PaletteSection {
+    fn from_group(group: &str) -> Self {
+        match group {
+            "current" => Self::Current,
+            "create" => Self::Create,
+            "agent" => Self::Agents,
+            "process" => Self::Processes,
+            "worktree" => Self::Worktrees,
+            "project" => Self::Projects,
+            "app" => Self::App,
+            _ => Self::Navigation,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Current => "Current",
+            Self::Create => "Create",
+            Self::Navigation => "Go to",
+            Self::Agents => "Agents",
+            Self::Processes => "Processes",
+            Self::Worktrees => "Worktrees",
+            Self::Projects => "Projects",
+            Self::App => "Patterm",
+        }
+    }
+}
+
+/// The leading glyph of a palette row (mapped to `ds::icons` in the view).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteGlyph {
+    Harness(String),
+    Status(String),
+    Stop,
+    NewConversation,
+    Review,
+    SessionContext,
+    Rocket,
+    Todo,
+    Scratchpad,
+    Worktree,
+    History,
+    Folder,
+    Terminal,
+    GoTo,
+    Arrow,
+}
+
+/// What Enter does on a row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteAction {
+    NewConversation,
+    NewProject,
+    StopResponse,
+    ReviewChanges,
+    ToggleSessionContext,
+    ProjectPage(ProjectPageKind),
+    GotoSession(String),
+    GotoProject(String),
+    GotoTerminal(String),
+    /// A backend row from `GET /api/commands`, run with `POST /api/commands/run`.
+    Server {
+        id: String,
+        confirmation: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct PaletteRow {
+    pub id: String,
+    pub label: String,
+    pub hint: Option<String>,
+    /// Rows for things (agents, projects) describe them under the name instead of at the right.
+    pub hint_below: bool,
+    pub section: PaletteSection,
+    pub glyph: PaletteGlyph,
+    /// Drill-in rows end with a chevron rather than an ellipsis.
+    pub drills: bool,
+    pub action: PaletteAction,
+}
+
+/// A rendered group of rows sharing a heading (top level only; search results are flat).
+#[derive(Clone, Debug)]
+pub struct PaletteGroup {
+    pub title: Option<String>,
+    pub rows: Vec<(usize, PaletteRow)>,
+}
+
+pub struct PaletteState {
+    pub open: bool,
+    pub query: TextEdit,
+    pub highlighted: usize,
+    /// A destructive row waiting for a second Enter (`armedId` in `CommandPalette.vue`).
+    pub armed: Option<String>,
+    pub server_commands: Vec<ServerCommand>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+impl PaletteState {
+    fn new() -> Self {
+        Self {
+            open: false,
+            query: TextEdit::new(""),
+            highlighted: 0,
+            armed: None,
+            server_commands: Vec::new(),
+            loading: false,
+            error: None,
+        }
+    }
+}
+
+/// The `NewConversation` hero launcher's pickers. Harness, prompt, preset and worktree reuse
+/// `ShellUiState`'s launch fields so both the dialog and the hero launch through
+/// [`AppState::launch_agent`].
+#[derive(Default)]
+pub struct LauncherState {
+    pub project_combo: ComboboxState,
+    pub worktree_combo: ComboboxState,
+    pub preset_combo: ComboboxState,
+}
+
+/// The `ContextHeader` chip whose `w-[22rem]` popover is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextPopover {
+    Worktrees,
+    Todos,
+}
+
+/// Sidebar list view options (`SidebarList.vue`).
+#[derive(Default)]
+pub struct SidebarViewState {
+    /// "Needs you" pressed: list only agents waiting on the user.
+    pub only_waiting: bool,
+    /// All agents across projects, grouped by day of last activity.
+    pub all_agents: bool,
+    /// Families whose subagent tree is folded.
+    pub folded_families: HashSet<String>,
+    /// Day groups folded to their count.
+    pub folded_days: HashSet<String>,
+}
+
+pub struct NavUiState {
+    pub palette: PaletteState,
+    pub launcher: LauncherState,
+    pub sidebar: SidebarViewState,
+    pub popover: Option<ContextPopover>,
+    /// The ContextHeader goal line shows the whole recap.
+    pub goal_open: bool,
+    /// `+additions -deletions` per worktree, learnt from diff summaries.
+    pub worktree_stats: HashMap<String, (u64, u64)>,
+    /// A fixed `YYYY-MM-DD` "today" for deterministic demo snapshots.
+    pub today_override: Option<String>,
+}
+
+impl NavUiState {
+    /// Empty navigation state for live startup: no stats, no server rows, no fixed clock.
+    pub fn live() -> Self {
+        Self {
+            palette: PaletteState::new(),
+            launcher: LauncherState::default(),
+            sidebar: SidebarViewState::default(),
+            popover: None,
+            goal_open: false,
+            worktree_stats: HashMap::new(),
+            today_override: None,
+        }
+    }
+
+    /// Offline fixtures: diff stats for the demo worktrees and a pinned date.
+    pub fn demo() -> Self {
+        let mut s = Self::live();
+        s.worktree_stats.insert("wt_ctx".into(), (412, 87));
+        s.worktree_stats.insert("wt_spike".into(), (96, 12));
+        s.worktree_stats.insert("wt_main".into(), (31, 4));
+        s.today_override = Some("2026-12-10".into());
+        s
+    }
+
+    pub fn reset_for_live(&mut self) {
+        *self = Self::live();
+    }
+}
+
+/// Day groups for All agents (`SidebarList.vue` day entries).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DayGroup {
+    Today,
+    Yesterday,
+    Earlier,
+}
+
+impl DayGroup {
+    pub const ALL: [Self; 3] = [Self::Today, Self::Yesterday, Self::Earlier];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::Yesterday => "Yesterday",
+            Self::Earlier => "Earlier",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Today => "today",
+            Self::Yesterday => "yesterday",
+            Self::Earlier => "earlier",
+        }
+    }
+}
+
+pub fn harness_label(harness: &str) -> &'static str {
+    match HarnessId::parse(harness) {
+        Some(HarnessId::Claude) => "Claude Code",
+        Some(HarnessId::Codex) => "Codex",
+        Some(HarnessId::OpenCode) => "OpenCode",
+        Some(HarnessId::Agy) => "Antigravity",
+        None => "Agent",
+    }
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_day(s: &str) -> Option<i64> {
+    let date = s.get(..10)?;
+    let mut parts = date.split('-');
+    let y = parts.next()?.parse().ok()?;
+    let m = parts.next()?.parse().ok()?;
+    let d = parts.next()?.parse().ok()?;
+    Some(days_from_civil(y, m, d))
+}
+
+fn today_days() -> Option<i64> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let ms = js_sys::Date::now();
+        Some((ms / 86_400_000.0).floor() as i64)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_secs();
+        Some((secs / 86_400) as i64)
+    }
+}
+
+/// Lower is better; `None` hides the row (`rankedCommands` in `lib/commandPalette.ts`).
+fn match_score(row: &PaletteRow, query: &str) -> Option<u8> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let label = row.label.to_lowercase();
+    if label.starts_with(&q) {
+        return Some(0);
+    }
+    if label
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.starts_with(&q))
+    {
+        return Some(1);
+    }
+    if label.contains(&q) {
+        return Some(2);
+    }
+    if row
+        .hint
+        .as_deref()
+        .is_some_and(|h| h.to_lowercase().contains(&q))
+    {
+        return Some(3);
+    }
+    let mut chars = label.chars();
+    q.chars()
+        .filter(|c| !c.is_whitespace())
+        .all(|qc| chars.any(|lc| lc == qc))
+        .then_some(4)
+}
+
+fn session_subject(sess: &SessionEntry) -> String {
+    let state = if session_waiting(sess) {
+        "Needs you"
+    } else {
+        match sess.activity.as_str() {
+            "working" | "thinking" => "Working",
+            "error" => "Failed",
+            _ => "Idle",
+        }
+    };
+    format!("{} · {state}", harness_label(&sess.harness))
+}
+
+impl AppState {
+    // ── Command palette ────────────────────────────────────────────────────
+
+    pub fn open_palette(&mut self) {
+        let p = &mut self.nav.palette;
+        p.open = true;
+        p.query = TextEdit::new("");
+        p.highlighted = 0;
+        p.armed = None;
+        p.error = None;
+        self.nav.popover = None;
+        self.request_palette_commands();
+    }
+
+    pub fn close_palette(&mut self) {
+        let p = &mut self.nav.palette;
+        p.open = false;
+        p.armed = None;
+    }
+
+    pub fn toggle_palette(&mut self) {
+        if self.nav.palette.open {
+            self.close_palette();
+        } else {
+            self.open_palette();
+        }
+    }
+
+    /// `GET /api/commands` with the client's routed context as its query.
+    fn request_palette_commands(&mut self) {
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        let mut query = Vec::new();
+        if let Some(pid) = &self.selected_project_id {
+            query.push(format!("active_project_id={}", url_encode_component(pid)));
+        }
+        query.push(format!("active_tab={}", self.palette_tab_name()));
+        if self.tab == Tab::Conversation {
+            if let Some(sess) = self.active_session() {
+                query.push(format!("active_session_id={}", url_encode_component(&sess.id)));
+                query.push(format!(
+                    "active_process_id={}",
+                    url_encode_component(&sess.process_id)
+                ));
+            }
+        }
+        if self.tab == Tab::Terminal {
+            if let Some(pty) = &self.selected_pty_id {
+                query.push(format!("active_terminal_id={}", url_encode_component(pty)));
+            }
+        }
+        self.nav.palette.loading = true;
+        net.send(NetCommand::HttpGet {
+            id: PALETTE_LIST_ID.into(),
+            path: format!("/api/commands?{}", query.join("&")),
+        });
+    }
+
+    fn palette_tab_name(&self) -> &'static str {
+        match self.tab {
+            Tab::Conversation | Tab::NewConversation => "agents",
+            Tab::Bots => "bots",
+            Tab::Terminal => "terminals",
+            Tab::Diff => "worktrees",
+            Tab::Figure => "agents",
+            Tab::ProjectPages => match self.context.page {
+                ProjectPageKind::Todos => "todos",
+                ProjectPageKind::Scratchpads => "scratchpads",
+                ProjectPageKind::Worktrees => "worktrees",
+                ProjectPageKind::History => "history",
+            },
+        }
+    }
+
+    fn palette_context(&self) -> Value {
+        let session = (self.tab == Tab::Conversation)
+            .then(|| self.active_session())
+            .flatten();
+        json!({
+            "active_project_id": self.selected_project_id,
+            "active_terminal_id": (self.tab == Tab::Terminal).then(|| self.selected_pty_id.clone()).flatten(),
+            "active_tab": self.palette_tab_name(),
+            "active_session_id": session.map(|s| s.id.clone()),
+            "active_process_id": session.map(|s| s.process_id.clone()),
+        })
+    }
+
+    /// Replies for [`PALETTE_LIST_ID`] and [`PALETTE_RUN_ID`].
+    pub(crate) fn palette_on_reply(
+        &mut self,
+        id: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        match id {
+            PALETTE_LIST_ID => {
+                self.nav.palette.loading = false;
+                if !ok {
+                    self.nav.palette.error =
+                        Some(error.unwrap_or_else(|| "Could not load commands.".into()));
+                    return;
+                }
+                let list = result
+                    .and_then(|v| serde_json::from_value::<ServerCommandList>(v).ok())
+                    .unwrap_or_default();
+                self.nav.palette.server_commands = list.commands;
+                self.clamp_palette_highlight();
+            }
+            PALETTE_RUN_ID => {
+                if !ok {
+                    self.shell.launch_error = None;
+                    self.conn_detail = error.unwrap_or_else(|| "Command failed".into());
+                    return;
+                }
+                let Some(result) = result else { return };
+                if let Some(nav) = result.get("navigate") {
+                    let project = nav.get("projectId").and_then(Value::as_str);
+                    let session = nav.get("sessionId").and_then(Value::as_str);
+                    if let Some(pid) = project {
+                        if self.selected_project_id.as_deref() != Some(pid) {
+                            self.select_project(pid);
+                        }
+                    }
+                    if let Some(sid) = session {
+                        self.select_session(sid);
+                    }
+                }
+                if result.get("refresh").and_then(Value::as_bool) == Some(true) {
+                    self.request_workbench_sync(false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Every row the palette offers before filtering, in section order.
+    pub fn palette_rows(&self) -> Vec<PaletteRow> {
+        let mut rows = Vec::new();
+        let project_id = self.selected_project_id.clone();
+        let current = (self.tab == Tab::Conversation)
+            .then(|| self.active_session())
+            .flatten();
+
+        if let Some(sess) = current {
+            if matches!(sess.activity.as_str(), "working" | "thinking") {
+                rows.push(PaletteRow {
+                    id: format!("integrated:interrupt:{}", sess.process_id),
+                    label: "Stop response".into(),
+                    hint: None,
+                    hint_below: false,
+                    section: PaletteSection::Current,
+                    glyph: PaletteGlyph::Stop,
+                    drills: false,
+                    action: PaletteAction::StopResponse,
+                });
+            }
+            rows.push(PaletteRow {
+                id: format!("integrated:new:{}", sess.process_id),
+                label: "New conversation".into(),
+                hint: None,
+                hint_below: false,
+                section: PaletteSection::Current,
+                glyph: PaletteGlyph::NewConversation,
+                drills: false,
+                action: PaletteAction::NewConversation,
+            });
+            if let Some(wt) = self
+                .worktrees
+                .iter()
+                .find(|w| Some(&w.id) == self.selected_worktree_id.as_ref())
+            {
+                rows.push(PaletteRow {
+                    id: format!("renderer:review:{}", sess.id),
+                    label: "Review changes".into(),
+                    hint: Some(wt.branch.rsplit('/').next().unwrap_or(&wt.branch).to_owned()),
+                    hint_below: false,
+                    section: PaletteSection::Current,
+                    glyph: PaletteGlyph::Review,
+                    drills: false,
+                    action: PaletteAction::ReviewChanges,
+                });
+            }
+            rows.push(PaletteRow {
+                id: format!("renderer:session-context:{}", sess.id),
+                label: "Open session context".into(),
+                hint: None,
+                hint_below: false,
+                section: PaletteSection::Current,
+                glyph: PaletteGlyph::SessionContext,
+                drills: false,
+                action: PaletteAction::ToggleSessionContext,
+            });
+        }
+
+        if project_id.is_some() {
+            rows.push(PaletteRow {
+                id: "renderer:new-conversation".into(),
+                label: "New conversation".into(),
+                hint: Some("Ctrl+N".into()),
+                hint_below: false,
+                section: PaletteSection::Create,
+                glyph: PaletteGlyph::NewConversation,
+                drills: false,
+                action: PaletteAction::NewConversation,
+            });
+            rows.push(PaletteRow {
+                id: "page:launch".into(),
+                label: "Launch agent…".into(),
+                hint: Some(harness_label(self.shell.launch_harness.as_str()).into()),
+                hint_below: false,
+                section: PaletteSection::Create,
+                glyph: PaletteGlyph::Rocket,
+                drills: true,
+                action: PaletteAction::NewConversation,
+            });
+        }
+        rows.push(PaletteRow {
+            id: "renderer:project-create".into(),
+            label: "New project".into(),
+            hint: None,
+            hint_below: false,
+            section: PaletteSection::Create,
+            glyph: PaletteGlyph::Folder,
+            drills: false,
+            action: PaletteAction::NewProject,
+        });
+
+        if let Some(pid) = &project_id {
+            for (label, kind, glyph) in [
+                ("Todos", ProjectPageKind::Todos, PaletteGlyph::Todo),
+                ("Scratchpads", ProjectPageKind::Scratchpads, PaletteGlyph::Scratchpad),
+                ("Worktrees", ProjectPageKind::Worktrees, PaletteGlyph::Worktree),
+                ("Conversation history", ProjectPageKind::History, PaletteGlyph::History),
+            ] {
+                rows.push(PaletteRow {
+                    id: format!("navigate:project-tab:{pid}:{}", label.to_lowercase()),
+                    label: label.into(),
+                    hint: None,
+                    hint_below: false,
+                    section: PaletteSection::Navigation,
+                    glyph,
+                    drills: false,
+                    action: PaletteAction::ProjectPage(kind),
+                });
+            }
+        }
+
+        for sess in self.sessions.iter().filter(|s| {
+            project_id.as_deref().is_none_or(|pid| s.project_id == pid)
+                && current.is_none_or(|c| c.id != s.id)
+        }) {
+            rows.push(PaletteRow {
+                id: format!("goto:{}", sess.id),
+                label: sess.title.clone(),
+                hint: Some(session_subject(sess)),
+                hint_below: true,
+                section: PaletteSection::Agents,
+                glyph: PaletteGlyph::Harness(sess.harness.clone()),
+                drills: false,
+                action: PaletteAction::GotoSession(sess.id.clone()),
+            });
+        }
+
+        for proc in self
+            .processes
+            .iter()
+            .filter(|p| project_id.as_deref().is_none_or(|pid| p.project_id == pid))
+        {
+            rows.push(PaletteRow {
+                id: format!("navigate:process:{}", proc.id),
+                label: proc.name.clone(),
+                hint: (!proc.command.is_empty() && proc.command != proc.name)
+                    .then(|| proc.command.clone()),
+                hint_below: true,
+                section: PaletteSection::Processes,
+                glyph: PaletteGlyph::Terminal,
+                drills: false,
+                action: PaletteAction::GotoTerminal(proc.pty_process_id.clone()),
+            });
+        }
+
+        for project in self
+            .projects
+            .iter()
+            .filter(|p| project_id.as_deref() != Some(p.id.as_str()))
+        {
+            rows.push(PaletteRow {
+                id: format!("navigate:project:{}", project.id),
+                label: project.name.clone(),
+                hint: Some(match &project.host {
+                    Some(host) => format!("{} · on {host}", project.path),
+                    None => project.path.clone(),
+                }),
+                hint_below: true,
+                section: PaletteSection::Projects,
+                glyph: PaletteGlyph::Folder,
+                drills: false,
+                action: PaletteAction::GotoProject(project.id.clone()),
+            });
+        }
+
+        // Backend rows the server offers here, such as Restart or Quit. Navigate, renderer,
+        // page and text-entry rows have local equivalents above.
+        let known: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
+        for cmd in &self.nav.palette.server_commands {
+            if cmd.kind != "backend" || cmd.input.is_some() || known.contains(&cmd.id) {
+                continue;
+            }
+            rows.push(PaletteRow {
+                id: cmd.id.clone(),
+                label: cmd.label.clone(),
+                hint: cmd.hint.clone().or_else(|| cmd.primary.clone()),
+                hint_below: cmd.target.is_some(),
+                section: PaletteSection::from_group(&cmd.group),
+                glyph: if cmd.target.as_ref().is_some_and(|t| t.kind == "process") {
+                    PaletteGlyph::Terminal
+                } else {
+                    PaletteGlyph::Arrow
+                },
+                drills: false,
+                action: PaletteAction::Server {
+                    id: cmd.id.clone(),
+                    confirmation: cmd.confirmation.clone(),
+                },
+            });
+        }
+
+        // Stable sort by section keeps each section's rows together, as the Vue catalogue does.
+        let order = [
+            PaletteSection::Current,
+            PaletteSection::Create,
+            PaletteSection::Agents,
+            PaletteSection::Processes,
+            PaletteSection::Navigation,
+            PaletteSection::Worktrees,
+            PaletteSection::Projects,
+            PaletteSection::App,
+        ];
+        rows.sort_by_key(|r| order.iter().position(|s| *s == r.section).unwrap_or(99));
+        rows
+    }
+
+    /// Rows matching the current query, ranked; unfiltered rows keep section order.
+    pub fn palette_visible(&self) -> Vec<PaletteRow> {
+        let query = self.nav.palette.query.text.clone();
+        let mut scored: Vec<(u8, usize, PaletteRow)> = self
+            .palette_rows()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, row)| match_score(&row, &query).map(|s| (s, i, row)))
+            .collect();
+        if !query.trim().is_empty() {
+            scored.sort_by_key(|(s, i, _)| (*s, *i));
+        }
+        scored.into_iter().map(|(_, _, row)| row).collect()
+    }
+
+    /// Visible rows grouped under section headings; a query flattens them.
+    pub fn palette_groups(&self) -> Vec<PaletteGroup> {
+        let rows = self.palette_visible();
+        if !self.nav.palette.query.text.trim().is_empty() {
+            return vec![PaletteGroup {
+                title: None,
+                rows: rows.into_iter().enumerate().collect(),
+            }];
+        }
+        let current_title = self.active_session().map(|s| s.title.clone());
+        let mut groups: Vec<PaletteGroup> = Vec::new();
+        let mut last: Option<PaletteSection> = None;
+        for (i, row) in rows.into_iter().enumerate() {
+            if last == Some(row.section) {
+                if let Some(g) = groups.last_mut() {
+                    g.rows.push((i, row));
+                }
+                continue;
+            }
+            last = Some(row.section);
+            let title = if row.section == PaletteSection::Current {
+                current_title.clone().unwrap_or_else(|| "Current".into())
+            } else {
+                row.section.title().into()
+            };
+            groups.push(PaletteGroup {
+                title: Some(title),
+                rows: vec![(i, row)],
+            });
+        }
+        groups
+    }
+
+    fn clamp_palette_highlight(&mut self) {
+        let len = self.palette_visible().len();
+        let p = &mut self.nav.palette;
+        if len == 0 {
+            p.highlighted = 0;
+        } else if p.highlighted >= len {
+            p.highlighted = len - 1;
+        }
+    }
+
+    pub fn palette_query_changed(&mut self) {
+        self.nav.palette.highlighted = 0;
+        self.nav.palette.armed = None;
+    }
+
+    pub fn palette_move(&mut self, delta: i32) {
+        let len = self.palette_visible().len() as i32;
+        if len == 0 {
+            return;
+        }
+        let p = &mut self.nav.palette;
+        p.armed = None;
+        p.highlighted = ((p.highlighted as i32 + delta).rem_euclid(len)) as usize;
+    }
+
+    pub fn palette_hover(&mut self, index: usize) {
+        if self.nav.palette.highlighted != index {
+            self.nav.palette.highlighted = index;
+            self.nav.palette.armed = None;
+        }
+    }
+
+    pub fn palette_run_highlighted(&mut self) {
+        let rows = self.palette_visible();
+        let Some(row) = rows.get(self.nav.palette.highlighted).cloned() else {
+            return;
+        };
+        self.palette_run(row);
+    }
+
+    pub fn palette_run_index(&mut self, index: usize) {
+        self.nav.palette.highlighted = index;
+        self.palette_run_highlighted();
+    }
+
+    fn palette_run(&mut self, row: PaletteRow) {
+        if let PaletteAction::Server {
+            confirmation: Some(_),
+            ..
+        } = &row.action
+        {
+            if self.nav.palette.armed.as_deref() != Some(row.id.as_str()) {
+                self.nav.palette.armed = Some(row.id.clone());
+                return;
+            }
+        }
+        self.close_palette();
+        match row.action {
+            PaletteAction::NewConversation => self.open_new_conversation(),
+            PaletteAction::NewProject => self.open_new_project(),
+            PaletteAction::StopResponse => self.interrupt_agent(),
+            PaletteAction::ReviewChanges => self.open_tab(Tab::Diff),
+            PaletteAction::ToggleSessionContext => {
+                self.context.sidebar_open = true;
+                self.ensure_session_context_loaded();
+                self.ensure_context_loaded();
+            }
+            PaletteAction::ProjectPage(kind) => {
+                self.context.page = kind;
+                self.open_tab(Tab::ProjectPages);
+            }
+            PaletteAction::GotoSession(id) => self.select_session(&id),
+            PaletteAction::GotoProject(id) => self.select_project(&id),
+            PaletteAction::GotoTerminal(pty) => self.select_pty(&pty),
+            PaletteAction::Server { id, confirmation } => {
+                if let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) {
+                    let mut input = Map::new();
+                    if confirmation.is_some() {
+                        input.insert("confirmed".into(), Value::Bool(true));
+                    }
+                    net.send(NetCommand::HttpPost {
+                        id: PALETTE_RUN_ID.into(),
+                        path: "/api/commands/run".into(),
+                        body: Some(json!({
+                            "id": id,
+                            "context": self.palette_context(),
+                            "input": input,
+                        })),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Keyboard for the palette and its global shortcut. Returns true when consumed.
+    ///
+    /// `Cmd+K` / `Ctrl+K` toggles; while open, `Up`/`Down` move, `Enter` runs (twice for a
+    /// confirmation) and `Escape` disarms, then closes.
+    pub fn palette_key(&mut self, ev: &KeyEvent) -> bool {
+        let shortcut = (ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+            && !ev.mods.alt
+            && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("k"));
+        if shortcut {
+            self.toggle_palette();
+            return true;
+        }
+        if !self.nav.palette.open {
+            return false;
+        }
+        let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
+        match ev.key {
+            Key::Down if plain => {
+                self.palette_move(1);
+                true
+            }
+            Key::Up if plain => {
+                self.palette_move(-1);
+                true
+            }
+            Key::Enter if plain => {
+                self.palette_run_highlighted();
+                true
+            }
+            Key::Escape if plain => {
+                if self.nav.palette.armed.take().is_none() {
+                    self.close_palette();
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    // ── Hero launcher ──────────────────────────────────────────────────────
+
+    /// The `NewConversation` hero: a project with nothing open starts its next agent here.
+    pub fn open_new_conversation(&mut self) {
+        self.tab = Tab::NewConversation;
+        self.shell.notification_tray_open = false;
+        self.shell.launch_error = None;
+        self.shell.launch_pending = false;
+        self.shell.launch_worktree = self
+            .selected_worktree_id
+            .clone()
+            .filter(|id| {
+                self.worktrees.iter().any(|w| {
+                    &w.id == id && Some(&w.project_id) == self.selected_project_id.as_ref()
+                })
+            });
+        self.nav.launcher.project_combo.close();
+        self.nav.launcher.worktree_combo.close();
+        self.nav.launcher.preset_combo.close();
+        if self.mobile_screen == MobileScreen::Home {
+            self.mobile_screen = MobileScreen::Detail;
+            crate::history::push_detail();
+        }
+        self.shell.mobile_section = MobileSection::Threads;
+    }
+
+    /// The agent CLIs the HarnessFan offers, in `claude, codex, opencode, agy` order: the
+    /// server's available installations once a snapshot arrives, else every harness (demo).
+    pub fn launch_harnesses(&self) -> Vec<HarnessId> {
+        let installed: Vec<HarnessId> = self
+            .held_workbench
+            .as_ref()
+            .map(|held| {
+                HarnessId::ALL
+                    .into_iter()
+                    .filter(|id| {
+                        held.snapshot.harnesses.iter().any(|h| {
+                            h.harness == *id
+                                && h.status == patterm_protocol::harnesses::HarnessStatus::Available
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if installed.is_empty() && self.live_hydrated && self.held_workbench.is_some() {
+            return Vec::new();
+        }
+        if installed.is_empty() {
+            HarnessId::ALL.to_vec()
+        } else {
+            installed
+        }
+    }
+
+    pub fn choose_launch_harness(&mut self, harness: HarnessId) {
+        if self.shell.launch_harness != harness {
+            self.shell.launch_harness = harness;
+            self.shell.launch_preset = 0;
+        }
+    }
+
+    /// Hero send: launches through the same flow as the New agent dialog.
+    pub fn launch_from_hero(&mut self) {
+        self.launch_agent();
+    }
+
+    /// `POST /api/agents` answered (`LaunchedAgent`): leave the hero for the new agent.
+    pub(crate) fn launcher_on_launch_reply(&mut self, ok: bool, result: Option<&Value>) {
+        if !ok || self.tab != Tab::NewConversation {
+            return;
+        }
+        self.shell.launch_prompt = TextEdit::new("");
+        if let Some(sid) = result
+            .and_then(|v| v.get("session_id").or_else(|| v.get("sessionId")))
+            .and_then(Value::as_str)
+        {
+            self.selected_session_id = Some(sid.to_owned());
+            self.tab = Tab::Conversation;
+        }
+    }
+
+    // ── Sidebar view ───────────────────────────────────────────────────────
+
+    /// Waiting agents in the sidebar's scope (`waitingCount`).
+    pub fn sidebar_waiting_count(&self) -> usize {
+        let pid = self.selected_project_id.as_deref();
+        self.sessions
+            .iter()
+            .filter(|s| self.nav.sidebar.all_agents || pid.is_none_or(|p| s.project_id == p))
+            .filter(|s| session_waiting(s))
+            .count()
+    }
+
+    pub fn toggle_only_waiting(&mut self) {
+        self.nav.sidebar.only_waiting = !self.nav.sidebar.only_waiting;
+    }
+
+    pub fn toggle_all_agents(&mut self) {
+        self.nav.sidebar.all_agents = !self.nav.sidebar.all_agents;
+    }
+
+    pub fn toggle_family(&mut self, root_id: &str) {
+        let folded = &mut self.nav.sidebar.folded_families;
+        if !folded.remove(root_id) {
+            folded.insert(root_id.to_owned());
+        }
+    }
+
+    pub fn toggle_day(&mut self, day: DayGroup) {
+        let folded = &mut self.nav.sidebar.folded_days;
+        if !folded.remove(day.id()) {
+            folded.insert(day.id().to_owned());
+        }
+    }
+
+    /// Which day group a session falls in, from its last activity.
+    pub fn session_day(&self, sess: &SessionEntry) -> DayGroup {
+        let today = self
+            .nav
+            .today_override
+            .as_deref()
+            .and_then(parse_day)
+            .or_else(today_days);
+        match (today, sess.activity_at.as_deref().and_then(parse_day)) {
+            (Some(t), Some(d)) if d >= t => DayGroup::Today,
+            (Some(t), Some(d)) if d == t - 1 => DayGroup::Yesterday,
+            (None, _) => DayGroup::Today,
+            _ => DayGroup::Earlier,
+        }
+    }
+
+    /// Owned running processes started by an agent (`processesByOwner`).
+    pub fn owned_processes(&self, process_id: &str) -> Vec<&super::types::ProcessEntry> {
+        self.processes
+            .iter()
+            .filter(|p| p.owner_process_id.as_deref() == Some(process_id))
+            .collect()
+    }
+
+    // ── ContextHeader popovers ────────────────────────────────────────────
+
+    pub fn toggle_context_popover(&mut self, which: ContextPopover) {
+        if self.nav.popover == Some(which) {
+            self.nav.popover = None;
+        } else {
+            self.nav.popover = Some(which);
+            self.ensure_session_context_loaded();
+            self.ensure_context_loaded();
+        }
+    }
+
+    pub fn close_context_popover(&mut self) {
+        self.nav.popover = None;
+    }
+
+    /// `ContextPinBar` Pin: keep the list beside the conversation.
+    pub fn pin_context_popover(&mut self) {
+        self.nav.popover = None;
+        self.context.sidebar_open = true;
+        self.ensure_session_context_loaded();
+        self.ensure_context_loaded();
+    }
+
+    /// `ContextPinBar` Tab: open the list as its project page.
+    pub fn tab_context_popover(&mut self, which: ContextPopover) {
+        self.nav.popover = None;
+        self.context.page = match which {
+            ContextPopover::Worktrees => ProjectPageKind::Worktrees,
+            ContextPopover::Todos => ProjectPageKind::Todos,
+        };
+        self.open_tab(Tab::ProjectPages);
+    }
+
+    /// Record a worktree's `+additions -deletions` from a `diff:` reply.
+    pub(crate) fn note_worktree_stats(&mut self, request: &str, additions: u64, deletions: u64) {
+        let wt = request.split_once(':').map(|(w, _)| w).unwrap_or(request);
+        self.nav
+            .worktree_stats
+            .insert(wt.to_owned(), (additions, deletions));
+    }
+}
