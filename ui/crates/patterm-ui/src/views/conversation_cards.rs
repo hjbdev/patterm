@@ -18,7 +18,7 @@ use rune_theme_opencode::icons as glyphs;
 use crate::components::forms;
 use crate::ds::{r, ty};
 use crate::motion;
-use crate::state::conversation::{answer_key, field_key};
+use crate::state::conversation::{NotifyRequest, answer_key, field_key};
 use crate::state::AppState;
 use crate::theme::{self, icons};
 
@@ -37,6 +37,9 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
     let perms = s.conversation.permissions();
     if let Some(first_perm) = perms.first() {
         out.push(permission_card(s, k, first_perm, perms.len(), mobile));
+    }
+    for request in s.conversation.visible_notifies() {
+        out.push(notify_card(request, k));
     }
     for request in s.conversation.questions() {
         out.push(question_card(s, k, request, mobile));
@@ -340,66 +343,152 @@ fn permission_card(
 // Questions
 // ---------------------------------------------------------------------------
 
+/// `IntegratedQuestionCard.vue` (Penpot Page 05). Several questions show one at a time:
+/// desktop steps with header chips (`✓` when answered), a phone counts `Question 1 of N`;
+/// Back / Next / Send answers move through them, and Send stops at the first unanswered one.
 fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool) -> El {
     let c = theme::c();
+    let total = request.questions.len();
+    let step = s.conversation.question_step(request);
     let mut body: Vec<El> = Vec::new();
-    let heading = request
-        .questions
-        .first()
-        .and_then(|q| q.header.clone())
-        .unwrap_or_else(|| "Question".into());
-    body.push(header(
-        &icons::COMMENT,
-        c.accent_blue,
-        if request.questions.len() > 1 {
-            "Questions"
-        } else {
-            heading.as_str()
-        },
-        None,
-    ));
 
-    for question in &request.questions {
+    if total > 1 && mobile {
+        body.push(
+            text(format!("Question {} of {total}", step + 1))
+                .key(format!("question-count-{}", request.id))
+                .font(ty::caption())
+                .color(c.text_muted)
+                .mb(2.0)
+                .single_line(),
+        );
+    } else if total > 1 {
+        body.push(
+            row()
+                .key(format!("question-nav-{}", request.id))
+                .role("navigation")
+                .label("Questions")
+                .w_full()
+                .min_w(0.0)
+                .ml(-8.0)
+                .mb(8.0)
+                .gap(4.0)
+                .flex_wrap()
+                .children(request.questions.iter().enumerate().map(|(index, question)| {
+                    let current = index == step;
+                    let answered = s.conversation.answered(request, question);
+                    let id = request.id.clone();
+                    let label = question
+                        .header
+                        .clone()
+                        .unwrap_or_else(|| format!("Question {}", index + 1));
+                    row()
+                        .key(format!("question-step-{}-{index}", request.id))
+                        .role("button")
+                        .focusable(true)
+                        .label(label.clone())
+                        .px(8.0)
+                        .py(2.0)
+                        .gap(6.0)
+                        .radius(r::MD)
+                        .continuous_corners()
+                        .center_y()
+                        .fill(if current { c.muted.alpha(0.60) } else { rune::Color::TRANSPARENT })
+                        .hover_fill(c.muted.alpha(0.40))
+                        .on_press(move |st: &mut AppState| st.question_go(&id, index))
+                        .children(answered.then(|| {
+                            icon(&icons::CHECK, 12.0)
+                                .color(if current { c.primary } else { c.text_muted })
+                                .label("Answered")
+                        }))
+                        .child(
+                            text(label)
+                                .font(ty::caption())
+                                .color(if current { c.primary } else { c.text_muted })
+                                .single_line(),
+                        )
+                })),
+        );
+    }
+
+    if let Some(question) = request.questions.get(step) {
         let key = answer_key(&request.id, &question.key);
         body.extend(question_block(s, k, request, question, &key, mobile));
     }
 
-    let ready = request
+    // Footer: the validation note, then Back, Next or Send.
+    let last = step + 1 >= total;
+    let attempted = s.conversation.question_attempted.contains(&request.id);
+    let unanswered = request
         .questions
-        .iter()
-        .all(|question| s.conversation.ready(request, question));
-    let copy = request.clone();
-    body.push(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .center_y()
-            .children((!mobile).then(|| spacer()))
-            .children((!ready && !mobile).then(|| {
-                text("Answer each question to send")
-                    .font(TextStyle::new(11.5, 400.0).lh(15.0))
-                    .color(c.text_faint)
-                    .single_line()
-            }))
-            .child(spacer())
-            .child(card_button(
-                format!("question-send-{}", request.id),
-                if request.questions.len() > 1 {
-                    "Send answers"
-                } else {
-                    "Send answer"
-                },
-                Tone::Primary,
-                !ready,
-                move |st: &mut AppState| st.reply_question(&copy),
-                k,
-            )),
-    );
+        .get(step)
+        .is_some_and(|q| !s.conversation.ready(request, q));
+    let grow = |el: El| if mobile { el.grow(1.0) } else { el };
+    let mut footer = row()
+        .key(format!("question-footer-{}", request.id))
+        .w_full()
+        .min_w(0.0)
+        .mt(12.0)
+        .gap(8.0)
+        .center_y();
+    if attempted && unanswered {
+        footer = footer.child(
+            text("Answer this question to send.")
+                .key(format!("question-missing-{}", request.id))
+                .role("alert")
+                .font(ty::caption())
+                .color(c.danger)
+                .single_line(),
+        );
+    }
+    if !mobile || step > 0 {
+        footer = footer.child(spacer());
+    }
+    if step > 0 {
+        let id = request.id.clone();
+        let back = move |st: &mut AppState| st.question_go(&id, step - 1);
+        footer = footer.child(grow(
+            if mobile {
+                forms::secondary_button("Back", false, back, k)
+            } else {
+                forms::xs_ghost_button("Back", back, k)
+            }
+            .key(format!("question-back-{}", request.id)),
+        ));
+    }
+    if !last {
+        let id = request.id.clone();
+        let next = move |st: &mut AppState| st.question_go(&id, step + 1);
+        footer = footer.child(grow(
+            if mobile {
+                forms::primary_button("Next", false, next, k)
+            } else {
+                forms::xs_primary_button("Next", false, next, k)
+            }
+            .key(format!("question-next-{}", request.id)),
+        ));
+    } else {
+        let copy = request.clone();
+        let label = if total > 1 { "Send answers" } else { "Send answer" };
+        let send = move |st: &mut AppState| st.question_send(&copy);
+        footer = footer.child(grow(
+            if mobile {
+                forms::primary_button(label, false, send, k)
+            } else {
+                forms::xs_primary_button(label, false, send, k)
+            }
+            .key(format!("question-send-{}", request.id)),
+        ));
+    }
+    body.push(footer);
 
-    shell(format!("question-card-{}", request.id)).children(body)
+    shell(format!("question-card-{}", request.id))
+        .gap(0.0)
+        .radius(if mobile { r::BOT_BUBBLE } else { r::XL })
+        .children(body)
 }
 
+/// One question: header (single questions only), the question, `Choose any that apply.`,
+/// option rows (`bg-muted/40` when chosen) and the `Something else…` row.
 fn question_block(
     s: &AppState,
     k: &Kit,
@@ -410,104 +499,323 @@ fn question_block(
 ) -> Vec<El> {
     let c = theme::c();
     let mut out = Vec::new();
-    out.push(
-        text(question.question.clone())
-            .w_full()
-            .min_w(0.0)
-            .pt(2.0)
-            .font(TextStyle::new(13.0, 520.0).lh(18.0))
-            .color(c.primary)
-            .wrap(),
-    );
-    if let Some(header) = &question.header {
+    if let Some(header) = question.header.as_ref().filter(|_| request.questions.len() == 1) {
         out.push(
             text(header.clone())
                 .w_full()
-                .font(TextStyle::new(11.5, 460.0).lh(15.0))
-                .color(c.text_faint)
+                .mb(2.0)
+                .font(ty::caption())
+                .color(c.text_muted)
                 .single_line(),
         );
     }
-    if question.multiple {
-        out.push(note("q-multiple", "Choose any that apply.", false));
-    }
-
-    if question.multiple {
-        for option in &question.options {
-            let chosen = s.conversation.chosen(key, &option.label);
-            let label = option.label.clone();
-            let toggle_key = key.to_owned();
-            let opt_key = format!("qopt-{}-{}-{}", request.id, question.key, option.label);
-            out.push(
-                forms::checkbox(
-                    chosen,
-                    option.label.clone(),
-                    option.description.clone(),
-                    move |st: &mut AppState| {
-                        st.conversation.toggle_choice(&toggle_key, &label, true);
-                    },
-                    k,
-                )
-                .key(opt_key),
-            );
-        }
-    } else if !question.options.is_empty() {
-        let items = question
-            .options
-            .iter()
-            .map(|option| {
-                let chosen = s.conversation.chosen(key, &option.label);
-                let label = option.label.clone();
-                let toggle_key = key.to_owned();
-                let cb: Box<dyn Fn(&mut AppState)> = Box::new(move |st: &mut AppState| {
-                    st.conversation.toggle_choice(&toggle_key, &label, false);
-                });
-                (option.label.clone(), option.description.clone(), chosen, cb)
+    out.push(
+        text(question.question.clone())
+            .key(format!("question-text-{}-{}", request.id, question.key))
+            .w_full()
+            .min_w(0.0)
+            .font(if mobile {
+                ty::question_mobile()
+            } else {
+                ty::ui_control()
             })
-            .collect();
+            .color(c.primary)
+            .wrap(),
+    );
+    if question.multiple {
         out.push(
-            forms::radio_group(Some(question.question.clone()), items, k)
-                .key(format!("qgroup-{}-{}", request.id, question.key)),
+            text("Choose any that apply.")
+                .w_full()
+                .mt(2.0)
+                .font(ty::caption())
+                .color(c.text_muted)
+                .single_line(),
         );
     }
 
-    let _ = mobile;
+    let mut options = col()
+        .key(format!("question-options-{}-{}", request.id, question.key))
+        .w_full()
+        .min_w(0.0)
+        .ml(-8.0)
+        .mt(8.0)
+        .gap(2.0);
+    for option in &question.options {
+        let chosen = s.conversation.chosen(key, &option.label);
+        let label = option.label.clone();
+        let toggle_key = key.to_owned();
+        let multiple = question.multiple;
+        options = options.child(
+            option_row(
+                format!("qopt-{}-{}-{}", request.id, question.key, option.label),
+                multiple,
+                chosen,
+                mobile,
+                &option.label,
+                move |st: &mut AppState| {
+                    st.conversation
+                        .choose_question_option(&toggle_key, &label, multiple);
+                },
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        text(option.label.clone())
+                            .font(option_font(mobile))
+                            .color(c.primary)
+                            .wrap(),
+                    )
+                    .children(option.description.clone().map(|d| {
+                        text(d).font(ty::caption()).color(c.text_muted).wrap()
+                    })),
+            ),
+        );
+    }
 
     if question.custom {
         let draft = s.conversation.drafts.get(key).cloned().unwrap_or_default();
         let edit_key = key.to_owned();
-        let clear_key = key.to_owned();
-        out.push(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(9.0)
-                .items_center()
-                .child(spacer().w(16.0))
+        let change_key = key.to_owned();
+        let multiple = question.multiple;
+        let advance = request.clone();
+        let no_options = question.options.is_empty();
+        let input = TextInput::new(&draft)
+            .plain()
+            .placeholder(if no_options {
+                "Type your answer"
+            } else {
+                "Type your own answer"
+            })
+            .label(format!("Your own answer to {}", question.question))
+            .width(None)
+            .height(if no_options { 32.0 } else { 18.0 })
+            .text_style(if no_options { ty::ui_row() } else { ty::caption() })
+            .on_edit(move |st: &mut AppState| {
+                st.conversation.drafts.entry(edit_key.clone()).or_default()
+            })
+            .on_change(move |st: &mut AppState, _| {
+                st.conversation.question_other.insert(change_key.clone());
+                if !multiple {
+                    st.conversation.answers.remove(&change_key);
+                }
+            })
+            .on_submit(move |st: &mut AppState, _| st.question_advance(&advance))
+            .build(k)
+            .grow(1.0);
+        if no_options {
+            options = options.child(
+                row()
+                    .key(format!("qcustom-{}-{}", request.id, question.key))
+                    .w_full()
+                    .px(8.0)
+                    .radius(r::LG)
+                    .hover_fill(c.muted.alpha(0.40))
+                    .child(input),
+            );
+        } else {
+            let checked = s.conversation.other_checked(key, multiple);
+            let toggle_key = key.to_owned();
+            options = options.child(
+                option_row(
+                    format!("qother-{}-{}", request.id, question.key),
+                    multiple,
+                    checked,
+                    mobile,
+                    "Something else",
+                    move |st: &mut AppState| {
+                        st.conversation.toggle_question_other(&toggle_key, multiple);
+                    },
+                )
                 .child(
-                    TextInput::new(&draft)
-                        .placeholder(if question.options.is_empty() {
-                            "Type your answer"
-                        } else {
-                            "Something else…"
-                        })
-                        .label(format!("Your own answer to {}", question.question))
-                        .width(None)
-                        .height(30.0)
-                        .text_style(TextStyle::new(12.5, 400.0).lh(17.0))
-                        .on_edit(move |st: &mut AppState| {
-                            st.conversation.drafts.entry(edit_key.clone()).or_default()
-                        })
-                        .on_change(move |st: &mut AppState, _| {
-                            st.conversation.answers.remove(&clear_key);
-                        })
-                        .build(k)
-                        .grow(1.0),
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(
+                            text("Something else…")
+                                .font(option_font(mobile))
+                                .color(c.primary)
+                                .single_line(),
+                        )
+                        .child(input),
+                ),
+            );
+        }
+    }
+    out.push(options);
+    out
+}
+
+fn option_font(mobile: bool) -> TextStyle {
+    if mobile {
+        ty::option_mobile()
+    } else {
+        ty::ui_row()
+    }
+}
+
+/// An answer row: `rounded-lg px-2 py-1.5 hover:bg-muted/40` (phones `min-h-12 rounded-xl
+/// py-3`), `bg-muted/40` when chosen, with a checkbox or radio mark.
+fn option_row(
+    key: String,
+    multiple: bool,
+    chosen: bool,
+    mobile: bool,
+    label: &str,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let c = theme::c();
+    row()
+        .key(key)
+        .role(if multiple { "checkbox" } else { "radio" })
+        .focusable(true)
+        .label(label.to_owned())
+        .checked(chosen)
+        .w_full()
+        .min_w(0.0)
+        .min_h(if mobile { 48.0 } else { 0.0 })
+        .px(8.0)
+        .py(if mobile { 12.0 } else { 6.0 })
+        .gap(12.0)
+        .radius(if mobile { r::XL } else { r::LG })
+        .continuous_corners()
+        .items_start()
+        .fill(if chosen { c.muted.alpha(0.40) } else { rune::Color::TRANSPARENT })
+        .hover_fill(c.muted.alpha(0.40))
+        .on_press(on_press)
+        .child(choice_mark(multiple, chosen))
+}
+
+/// `Checkbox.vue` (`#FAFAFA` square + `#18181B` check) or `RADIO_CLASS` (filled ring with a
+/// dark centre), unchecked `white/25` hairline.
+fn choice_mark(multiple: bool, chosen: bool) -> El {
+    let c = theme::c();
+    let mark = col()
+        .w(16.0)
+        .h(16.0)
+        .mt(2.0)
+        .radius(if multiple { r::BASE } else { r::FULL })
+        .center()
+        .a11y_hidden();
+    match (multiple, chosen) {
+        (true, true) => mark
+            .fill(c.primary)
+            .child(icon(&icons::CHECK, 12.0).color(c.primary_fg)),
+        (false, true) => mark
+            .fill(c.primary)
+            .child(el().w(6.0).h(6.0).radius(r::FULL).fill(c.primary_fg)),
+        _ => mark.border(1.0, c.checkbox_border),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NotifyUser (`NotifyUserCard.vue`, Penpot Page 05)
+// ---------------------------------------------------------------------------
+
+/// An agent's `notify_user` request, laid out like a figure: the title row (with an
+/// `Urgent` pill and time), then a `rounded-lg border bg-card p-4` box with the message and,
+/// when a child's request went to its parent, `GitFork` "Sent to the parent agent".
+pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
+    let c = theme::c();
+    let md_style = theme::patterm_markdown_style(k);
+    let id = request.id.clone();
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .mb(6.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(request.title.clone())
+                .font(ty::ui_control())
+                .color(c.primary)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap(),
+        );
+    if request.urgent {
+        header = header.child(
+            row()
+                .key(format!("notify-urgent-{}", request.id))
+                .h(20.0)
+                .px(8.0)
+                .radius(r::FULL)
+                .center()
+                .fill(c.warning.alpha(0.12))
+                .child(
+                    text("Urgent")
+                        .font(ty::caption())
+                        .color(c.warning)
+                        .single_line(),
+                ),
+        );
+    }
+    if let Some(time) = request.time_label() {
+        header = header.child(
+            text(time)
+                .font(ty::caption())
+                .color(c.text_muted)
+                .single_line(),
+        );
+    }
+    header = header.child(
+        crate::components::icon_button(
+            format!("notify-dismiss-{}", request.id),
+            &icons::CLOSE,
+            format!("Dismiss {}", request.title),
+            24.0,
+            move |st: &mut AppState| st.conversation.dismiss_notify(&id),
+        )
+        .help("Dismiss"),
+    );
+
+    let mut panel = col()
+        .key(format!("notify-body-{}", request.id))
+        .w_full()
+        .min_w(0.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(r::LG)
+        .continuous_corners()
+        .fill(c.surface)
+        .border(
+            1.0,
+            if request.urgent { c.warning.alpha(0.40) } else { c.border },
+        );
+    if !request.message.is_empty() {
+        panel = panel.child(
+            rune_kit::Markdown::new(&request.message)
+                .selectable(true)
+                .wrap_anywhere(true)
+                .render(&md_style),
+        );
+    }
+    if request.routed_to_parent {
+        panel = panel.child(
+            row()
+                .key(format!("notify-routed-{}", request.id))
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::GIT_FORK, 14.0).color(c.text_muted))
+                .child(
+                    text("Sent to the parent agent")
+                        .font(ty::caption())
+                        .color(c.text_muted)
+                        .single_line(),
                 ),
         );
     }
 
-    out
+    col()
+        .key(format!("notify-card-{}", request.id))
+        .role("region")
+        .label(request.title.clone())
+        .w_full()
+        .min_w(0.0)
+        .py(4.0)
+        .child(header)
+        .child(panel)
 }
 
 // ---------------------------------------------------------------------------
@@ -1310,5 +1618,132 @@ pub fn usage_tone(percent: Option<u32>) -> rune::Color {
         Some(percent) if percent >= 90 => c.danger,
         Some(percent) if percent >= 75 => c.warning,
         _ => c.text_soft,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use crate::state::conversation::{ConversationUiState, answer_key};
+    use crate::state::{AppState, MobileScreen, Tab};
+
+    const Q: &str = "q_demo_1";
+
+    fn settle(rt: &mut Runtime<AppState>) {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn live(rt: &Runtime<AppState>, key: &str) -> bool {
+        rt.elements()
+            .into_iter()
+            .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    }
+
+    fn step(rt: &Runtime<AppState>) -> usize {
+        rt.state.conversation.question_step.get(Q).copied().unwrap_or(0)
+    }
+
+    /// A tall window so the transcript, both cards and the composer all fit unscrolled.
+    fn open(conversation: ConversationUiState, size: (f32, f32)) -> Runtime<AppState> {
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.mobile_screen = MobileScreen::Detail;
+        state.drawer_open = false;
+        state.conversation = conversation;
+        let mut rt = Runtime::new(state, crate::views::view, size, Env::new(true, 1.0));
+        settle(&mut rt);
+        rt
+    }
+
+    fn fresh_questions() -> ConversationUiState {
+        let mut conversation = ConversationUiState::demo_prompts();
+        conversation.question_step.clear();
+        conversation.answers.remove(&answer_key(Q, "target"));
+        conversation.answers.remove(&answer_key(Q, "scope"));
+        if let Some(snapshot) = &mut conversation.snapshot {
+            snapshot.permissions.clear();
+        }
+        conversation
+    }
+
+    #[test]
+    fn multi_step_question_walks_next_back_and_send_stops_at_the_unanswered_one() {
+        let mut rt = open(fresh_questions(), (1280.0, 1800.0));
+        let next = format!("question-next-{Q}");
+        let back = format!("question-back-{Q}");
+        let send = format!("question-send-{Q}");
+        let missing = format!("question-missing-{Q}");
+
+        // Step 1 of 2: Next only, and the desktop step chips.
+        assert_eq!(step(&rt), 0);
+        assert!(live(&rt, &next) && !live(&rt, &back) && !live(&rt, &send));
+        assert!(live(&rt, &format!("question-step-{Q}-0")));
+        assert!(live(&rt, &format!("qopt-{Q}-target-Desktop")));
+
+        rt.click(&next);
+        settle(&mut rt);
+        assert_eq!(step(&rt), 1);
+        assert!(live(&rt, &back) && live(&rt, &send) && !live(&rt, &next));
+        assert!(live(&rt, &format!("qopt-{Q}-scope-Transcript")));
+
+        // Send with nothing chosen returns to the first unanswered question and says why.
+        rt.click(&send);
+        settle(&mut rt);
+        assert_eq!(step(&rt), 0);
+        assert!(live(&rt, &missing));
+        assert!(rt.state.conversation.snapshot.as_ref().is_some_and(|s| !s.questions.is_empty()));
+
+        // Answering clears the note; the header chip jumps straight to step 2.
+        rt.click(&format!("qopt-{Q}-target-Desktop"));
+        settle(&mut rt);
+        assert!(!live(&rt, &missing));
+        rt.click(&format!("question-step-{Q}-1"));
+        settle(&mut rt);
+        assert_eq!(step(&rt), 1);
+        assert!(live(&rt, &missing), "step 2 is still unanswered after a failed send");
+        rt.click(&back);
+        settle(&mut rt);
+        assert_eq!(step(&rt), 0);
+        rt.click(&next);
+        settle(&mut rt);
+
+        // Choose two surfaces (multiple), then send: the card leaves and its state is cleared.
+        rt.click(&format!("qopt-{Q}-scope-Transcript"));
+        rt.click(&format!("qopt-{Q}-scope-Composer & cards"));
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.conversation.answers.get(&answer_key(Q, "scope")).map(Vec::len),
+            Some(2)
+        );
+        rt.click(&send);
+        settle(&mut rt);
+        assert!(!live(&rt, &format!("question-card-{Q}")));
+        assert!(!rt.state.conversation.question_step.contains_key(Q));
+        assert!(!rt.state.conversation.question_attempted.contains(Q));
+    }
+
+    #[test]
+    fn phone_counts_questions_instead_of_chips() {
+        let rt = open(fresh_questions(), (390.0, 1800.0));
+        assert!(live(&rt, &format!("question-count-{Q}")));
+        assert!(!live(&rt, &format!("question-step-{Q}-0")));
+    }
+
+    #[test]
+    fn notify_cards_mark_urgency_and_routing_and_dismiss() {
+        let mut rt = open(ConversationUiState::demo_notify(), (1280.0, 1800.0));
+        assert!(live(&rt, "notify-card-notify_demo_1"));
+        assert!(!live(&rt, "notify-urgent-notify_demo_1"));
+        assert!(!live(&rt, "notify-routed-notify_demo_1"));
+        assert!(live(&rt, "notify-urgent-notify_demo_2"));
+        assert!(live(&rt, "notify-routed-notify_demo_2"));
+
+        rt.click("notify-dismiss-notify_demo_1");
+        settle(&mut rt);
+        assert!(!live(&rt, "notify-card-notify_demo_1"));
+        assert!(live(&rt, "notify-card-notify_demo_2"));
     }
 }

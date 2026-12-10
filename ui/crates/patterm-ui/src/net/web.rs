@@ -75,6 +75,12 @@ impl WebNet {
                     http_post(state, id, path, body).await;
                 });
             }
+            NetCommand::HttpUpload { id, path, file } => {
+                let state = self.state.clone();
+                spawn_local(async move {
+                    http_upload(state, id, path, file).await;
+                });
+            }
             NetCommand::Reconnect => {
                 connect_flow(self.state.clone());
             }
@@ -371,8 +377,52 @@ async fn http_post(state: Rc<RefCell<WebState>>, id: String, path: String, body:
     let server_url = state.borrow().server_url.clone();
     let sink = state.borrow().sink.clone();
     let url = api_url(&server_url, &path);
-    let text_body = body.map(|b| b.to_string());
-    match fetch_text("POST", &url, text_body.as_deref()).await {
+    let body = body.map(|b| {
+        (
+            "application/json",
+            wasm_bindgen::JsValue::from_str(&b.to_string()),
+        )
+    });
+    report_post(&sink, id, fetch_with_body("POST", &url, body).await);
+}
+
+/// Reads a picked file (works without JSPI), then posts its bytes.
+async fn http_upload(
+    state: Rc<RefCell<WebState>>,
+    id: String,
+    path: String,
+    file: rune::FileHandle,
+) {
+    let server_url = state.borrow().server_url.clone();
+    let sink = state.borrow().sink.clone();
+    let bytes = match file.read().await {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            (sink)(NetEvent::RpcReply {
+                id,
+                ok: false,
+                result: None,
+                error: Some(format!("Could not read the file: {err}")),
+            });
+            return;
+        }
+    };
+    let url = api_url(&server_url, &path);
+    let body = js_sys::Uint8Array::from(bytes.as_slice());
+    report_post(
+        &sink,
+        id,
+        fetch_with_body(
+            "POST",
+            &url,
+            Some(("application/octet-stream", body.into())),
+        )
+        .await,
+    );
+}
+
+fn report_post(sink: &EventSink, id: String, response: Result<(u16, String), String>) {
+    match response {
         Ok((status, text)) if (200..300).contains(&status) => {
             let parsed = if text.trim().is_empty() {
                 Ok(Value::Null)
@@ -421,17 +471,26 @@ async fn http_post(state: Rc<RefCell<WebState>>, id: String, path: String, body:
 }
 
 async fn fetch_text(method: &str, url: &str, body: Option<&str>) -> Result<(u16, String), String> {
+    let body = body.map(|b| ("application/json", wasm_bindgen::JsValue::from_str(b)));
+    fetch_with_body(method, url, body).await
+}
+
+async fn fetch_with_body(
+    method: &str,
+    url: &str,
+    body: Option<(&str, wasm_bindgen::JsValue)>,
+) -> Result<(u16, String), String> {
     let window = web_sys::window().ok_or_else(|| "no global window".to_owned())?;
     let init = RequestInit::new();
     init.set_method(method);
     init.set_credentials(RequestCredentials::Include);
-    if let Some(b) = body {
+    if let Some((content_type, b)) = body {
         let headers = Headers::new().map_err(|e| format!("{e:?}"))?;
         headers
-            .set("Content-Type", "application/json")
+            .set("Content-Type", content_type)
             .map_err(|e| format!("{e:?}"))?;
         init.set_headers(&headers);
-        init.set_body(&wasm_bindgen::JsValue::from_str(b));
+        init.set_body(&b);
     }
 
     let resp_val = JsFuture::from(window.fetch_with_str_and_init(url, &init))

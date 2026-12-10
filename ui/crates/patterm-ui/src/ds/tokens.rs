@@ -401,6 +401,31 @@ pub mod ty {
     pub fn mono_xs() -> TextStyle {
         TextStyle::new(12.0, 400.0).mono().lh(18.0)
     }
+
+    /// `DiffStat` in the file tree / file bar — 11 / 400 mono (`text-[11px] tabular-nums`).
+    pub fn diff_stat() -> TextStyle {
+        TextStyle::new(11.0, 400.0).mono().lh(16.0)
+    }
+
+    /// `DiffFileStatus` chip letter — 10 / 600 mono (`font-mono text-[10px] font-semibold`).
+    pub fn status_chip() -> TextStyle {
+        TextStyle::new(10.0, 600.0).mono().lh(10.0)
+    }
+
+    /// `DiffFileTree` row — 13 / 400 (`text-[13px]`).
+    pub fn tree_row() -> TextStyle {
+        tool_row()
+    }
+
+    /// Phone question text — 15 / 500 (`max-sm:text-[15px] max-sm:leading-snug`).
+    pub fn question_mobile() -> TextStyle {
+        TextStyle::new(15.0, 500.0).lh(20.5)
+    }
+
+    /// Phone answer row — 14.5 / 400 (`max-sm:text-[14.5px]`).
+    pub fn option_mobile() -> TextStyle {
+        TextStyle::new(14.5, 400.0).lh(20.0)
+    }
 }
 
 /// Shared elevation shadow helpers so all popovers, selects, menus, and dialogs stay uniform.

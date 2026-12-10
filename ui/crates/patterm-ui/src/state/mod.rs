@@ -86,6 +86,8 @@ pub struct AppState {
     pub diff_file_diffs: Vec<(String, FileDiff)>,
     pub diff_loading: bool,
     pub diff_error: Option<String>,
+    /// The changed-file tree, filters and open file.
+    pub diff_review: diff::DiffReview,
 
     pub figure: FigureHost,
     pub net: Option<NetClient>,
@@ -149,6 +151,7 @@ impl AppState {
             diff_file_diffs: Vec::new(),
             diff_loading: false,
             diff_error: None,
+            diff_review: diff::DiffReview::default(),
             figure: FigureHost::demo(),
             net: None,
             next_msg_seq: 1,
@@ -170,8 +173,12 @@ impl AppState {
         composer.anchor = composer.text.len();
         composer.focus = composer.text.len();
 
-        let demo_diffs = build_demo_diffs();
-        let mut diff_state = DiffState::new(demo_diffs);
+        let (diff_review, demo_diffs) = diff::DiffReview::demo();
+        let selected_diff = demo_diffs
+            .iter()
+            .find(|(path, _)| diff_review.selected.as_deref() == Some(path.as_str()))
+            .map(|(_, diff)| diff.clone());
+        let mut diff_state = DiffState::new(selected_diff.into_iter().collect());
         diff_state.set_mode(DiffMode::Split);
 
         let projects = vec![
@@ -392,10 +399,16 @@ impl AppState {
             diff_state,
             diff_scope: DiffScope::Branch,
             diff_mode: DiffMode::Split,
-            diff_summary_label: "2 files  +19  -6".into(),
-            diff_file_diffs: Vec::new(),
+            diff_summary_label: format!(
+                "{} files  +{}  -{}",
+                diff_review.files.len(),
+                diff_review.files.iter().map(|f| f.additions).sum::<u64>(),
+                diff_review.files.iter().map(|f| f.deletions).sum::<u64>(),
+            ),
+            diff_file_diffs: demo_diffs,
             diff_loading: false,
             diff_error: None,
+            diff_review,
             figure: FigureHost::demo(),
             net: None,
             next_msg_seq: 1,
@@ -580,11 +593,7 @@ impl AppState {
             self.bind_worktree(&wt_id);
         } else {
             self.selected_worktree_id = None;
-            self.diff_loaded_for = None;
-            self.diff_file_diffs.clear();
-            self.diff_summary_label = "No changes".into();
-            self.diff_error = None;
-            self.diff_state.set_files(Vec::new());
+            self.reset_diff();
         }
         self.context_on_project_changed();
         if self.tab == Tab::ProjectPages {
@@ -661,11 +670,7 @@ impl AppState {
         let changed = self.selected_worktree_id.as_deref() != Some(worktree_id);
         self.selected_worktree_id = Some(worktree_id.to_owned());
         if changed {
-            self.diff_loaded_for = None;
-            self.diff_file_diffs.clear();
-            self.diff_summary_label = "No changes".into();
-            self.diff_error = None;
-            self.diff_state.set_files(Vec::new());
+            self.reset_diff();
         }
         if self.tab == Tab::Diff {
             self.ensure_diff_loaded();
@@ -817,6 +822,10 @@ impl AppState {
                 }
                 if id.starts_with("bot_") {
                     self.bots_on_net_reply(&id, ok, result, error);
+                    return;
+                }
+                if let Some(attachment) = id.strip_prefix("upload:") {
+                    self.on_upload_reply(attachment, ok, result, error);
                     return;
                 }
                 if id == "workbench" {
@@ -988,11 +997,8 @@ impl AppState {
         self.shell.reset_for_live();
         self.nav.reset_for_live();
         self.terminal_grid.clear_for_process("");
-        self.diff_file_diffs.clear();
-        self.diff_summary_label = "No changes".into();
-        self.diff_error = None;
-        self.diff_state.set_files(Vec::new());
-        self.diff_loaded_for = None;
+        self.reset_diff();
+        self.diff_review = diff::DiffReview::default();
     }
 
     fn sync_from_held_workbench(&mut self) {
@@ -1152,48 +1158,3 @@ fn build_demo_messages() -> Vec<ChatRow> {
     ]
 }
 
-fn build_demo_diffs() -> Vec<FileDiff> {
-    let old_proto = r#"#[derive(Clone, Debug, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkbenchSnapshot {
-    pub projects: Vec<ProjectWorkbench>,
-    pub harnesses: Vec<HarnessInstallation>,
-    pub sidebar_state: SidebarState,
-    pub terminal_available: bool,
-}"#;
-    let new_proto = r#"#[derive(Clone, Debug, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkbenchSnapshot {
-    pub projects: Vec<ProjectWorkbench>,
-    pub harnesses: Vec<HarnessInstallation>,
-    pub sidebar_state: SidebarState,
-    pub terminal_available: bool,
-}"#;
-
-    let old_compositor = r#"impl Compositor<AppState> for TerminalCompositor {
-    fn animating(&self) -> bool {
-        true
-    }
-}"#;
-    let new_compositor = r#"impl<S: TerminalProvider + 'static> Compositor<S> for TerminalCompositor {
-    fn animating(&self) -> bool {
-        false // 0% idle GPU & CPU when terminal is at rest
-    }
-    fn draws_own(&self) -> bool {
-        self.drew_terminal
-    }
-}"#;
-
-    vec![
-        FileDiff::from_texts(
-            "crates/patterm-protocol/src/workbench.rs",
-            old_proto,
-            new_proto,
-        ),
-        FileDiff::from_texts(
-            "ui/crates/patterm-ui/src/terminal/compositor.rs",
-            old_compositor,
-            new_compositor,
-        ),
-    ]
-}

@@ -29,6 +29,13 @@ pub enum NetCommand {
         path: String,
         body: Option<Value>,
     },
+    /// `POST` a picked file's bytes (`application/octet-stream`), as `POST /api/upload` takes.
+    /// The transport reads the handle off the UI thread.
+    HttpUpload {
+        id: String,
+        path: String,
+        file: rune::FileHandle,
+    },
     TerminalSubscribe {
         process_id: String,
         cols: u16,
@@ -198,6 +205,7 @@ pub(crate) fn build_ws_payload(ws_id: u64, cmd: &NetCommand) -> Option<(String, 
         NetCommand::SignIn { .. }
         | NetCommand::HttpGet { .. }
         | NetCommand::HttpPost { .. }
+        | NetCommand::HttpUpload { .. }
         | NetCommand::Reconnect => {
             return None;
         }
