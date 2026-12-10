@@ -93,6 +93,9 @@ async fn run_loop(server_url: String, mut rx: UnboundedReceiver<NetCommand>, sin
                         NetCommand::HttpPost { id, path, body } => {
                             spawn_http_post(shared.clone(), id, path, body);
                         }
+                        NetCommand::HttpUpload { id, path, file } => {
+                            spawn_http_upload(shared.clone(), id, path, file);
+                        }
                         NetCommand::Reconnect => break,
                         _ => {}
                     }
@@ -185,6 +188,9 @@ async fn run_loop(server_url: String, mut rx: UnboundedReceiver<NetCommand>, sin
                                 NetCommand::HttpPost { id, path, body } => {
                                     spawn_http_post(shared.clone(), id, path, body);
                                 }
+                                NetCommand::HttpUpload { id, path, file } => {
+                                    spawn_http_upload(shared.clone(), id, path, file);
+                                }
                                 NetCommand::Reconnect => {
                                     let _ = ws_write.close().await;
                                     break;
@@ -259,6 +265,9 @@ async fn wait_or_command(
                     }
                     NetCommand::HttpPost { id, path, body } => {
                         spawn_http_post(shared.clone(), id, path, body);
+                    }
+                    NetCommand::HttpUpload { id, path, file } => {
+                        spawn_http_upload(shared.clone(), id, path, file);
                     }
                     NetCommand::Reconnect => return true,
                     _ => {}
@@ -348,68 +357,116 @@ fn spawn_http_post(
     body: Option<Value>,
 ) {
     tokio::spawn(async move {
-        let url = if path.starts_with("http://") || path.starts_with("https://") {
-            path
-        } else if path.starts_with('/') {
-            format!("{}{}", shared.server_url, path)
-        } else {
-            format!("{}/{}", shared.server_url, path)
-        };
+        let url = absolute_url(&shared, path);
         let mut req = shared.http.post(&url).header(ORIGIN, &shared.origin);
         if let Some(body) = &body {
             req = req.json(body);
         }
-        match req.send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                if status == StatusCode::UNAUTHORIZED {
-                    (shared.sink)(NetEvent::AuthRequired {
-                        detail: "Session expired or unauthorized".to_owned(),
-                    });
-                }
-                let text = resp.text().await.unwrap_or_default();
-                if status.is_success() {
-                    match serde_json::from_str::<Value>(&text) {
-                        Ok(val) => (shared.sink)(NetEvent::RpcReply {
-                            id,
-                            ok: true,
-                            result: Some(val),
-                            error: None,
-                        }),
-                        Err(_) if text.trim().is_empty() => (shared.sink)(NetEvent::RpcReply {
-                            id,
-                            ok: true,
-                            result: Some(Value::Null),
-                            error: None,
-                        }),
-                        Err(e) => (shared.sink)(NetEvent::RpcReply {
-                            id,
-                            ok: false,
-                            result: None,
-                            error: Some(format!("JSON decode error: {e}")),
-                        }),
-                    }
-                } else {
-                    let msg = serde_json::from_str::<Value>(&text)
-                        .ok()
-                        .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
-                        .unwrap_or_else(|| format!("HTTP {status}"));
-                    (shared.sink)(NetEvent::RpcReply {
+        report_post(&shared, id, req).await;
+    });
+}
+
+/// Reads a picked file on a blocking worker, then posts its bytes.
+fn spawn_http_upload(
+    shared: std::sync::Arc<SharedHttp>,
+    id: String,
+    path: String,
+    file: rune::FileHandle,
+) {
+    tokio::spawn(async move {
+        let bytes = match tokio::task::spawn_blocking(move || file.read_bytes()).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) => {
+                (shared.sink)(NetEvent::RpcReply {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some(format!("Could not read the file: {err}")),
+                });
+                return;
+            }
+            Err(err) => {
+                (shared.sink)(NetEvent::RpcReply {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some(err.to_string()),
+                });
+                return;
+            }
+        };
+        let url = absolute_url(&shared, path);
+        let req = shared
+            .http
+            .post(&url)
+            .header(ORIGIN, &shared.origin)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes);
+        report_post(&shared, id, req).await;
+    });
+}
+
+fn absolute_url(shared: &SharedHttp, path: String) -> String {
+    if path.starts_with("http://") || path.starts_with("https://") {
+        path
+    } else if path.starts_with('/') {
+        format!("{}{}", shared.server_url, path)
+    } else {
+        format!("{}/{}", shared.server_url, path)
+    }
+}
+
+async fn report_post(shared: &SharedHttp, id: String, req: reqwest::RequestBuilder) {
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            if status == StatusCode::UNAUTHORIZED {
+                (shared.sink)(NetEvent::AuthRequired {
+                    detail: "Session expired or unauthorized".to_owned(),
+                });
+            }
+            let text = resp.text().await.unwrap_or_default();
+            if status.is_success() {
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(val) => (shared.sink)(NetEvent::RpcReply {
+                        id,
+                        ok: true,
+                        result: Some(val),
+                        error: None,
+                    }),
+                    Err(_) if text.trim().is_empty() => (shared.sink)(NetEvent::RpcReply {
+                        id,
+                        ok: true,
+                        result: Some(Value::Null),
+                        error: None,
+                    }),
+                    Err(e) => (shared.sink)(NetEvent::RpcReply {
                         id,
                         ok: false,
                         result: None,
-                        error: Some(msg),
-                    });
+                        error: Some(format!("JSON decode error: {e}")),
+                    }),
                 }
+            } else {
+                let msg = serde_json::from_str::<Value>(&text)
+                    .ok()
+                    .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
+                    .unwrap_or_else(|| format!("HTTP {status}"));
+                (shared.sink)(NetEvent::RpcReply {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some(msg),
+                });
             }
-            Err(err) => (shared.sink)(NetEvent::RpcReply {
-                id,
-                ok: false,
-                result: None,
-                error: Some(err.to_string()),
-            }),
         }
-    });
+        Err(err) => (shared.sink)(NetEvent::RpcReply {
+            id,
+            ok: false,
+            result: None,
+            error: Some(err.to_string()),
+        }),
+    }
 }
 
 fn spawn_http_get(shared: std::sync::Arc<SharedHttp>, id: String, path: String) {

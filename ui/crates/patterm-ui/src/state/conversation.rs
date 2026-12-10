@@ -8,13 +8,13 @@ use patterm_protocol::agents::{
     PermissionChoice, QueueAction,
 };
 use patterm_protocol::conversation::{
-    Change, ControlOption, ControlSelector, Controls, DeliveryStatus, FormConditionOp, FormField,
+    Change, ControlOption, ControlSelector, Controls, NativeCommand, DeliveryStatus, FormConditionOp, FormField,
     FormFieldType, FormOption, FormRequest, Goal, GoalStatus, Message, MessageKind, Permission,
     Question, QuestionOption, QuestionRequest, QueueDelivery, QueuedMessage, Role, Snapshot,
     Task, TaskStatus, Tool, Usage, UsageLimit,
 };
 use patterm_protocol::notifications::CloseRequestDecision;
-use rune::{Key, KeyEvent, TextEdit};
+use rune::{FileDialogOptions, FileHandle, Key, KeyEvent, TextEdit, Tx};
 use rune_kit::list_nav::{NavAction, NavPolicy};
 use rune_kit::{ComboboxState, SelectState};
 use serde_json::{Map, Value};
@@ -51,6 +51,26 @@ pub struct ConversationUiState {
     /// When the user dismisses `@` mentions with Escape, remember the query so the popup
     /// stays closed until the `@` token changes or the caret leaves it.
     pub mention_dismissed_query: Option<String>,
+    /// Active highlighted row in the inline `/` command popup.
+    pub slash_active: usize,
+    /// The `/query` an Escape dismissed, so the menu stays shut until the query changes.
+    pub slash_dismissed_query: Option<String>,
+    /// Files attached to the next prompt (`IntegratedComposer.vue:131-148`).
+    pub attachments: Vec<ComposerAttachment>,
+    /// Attachments sent with each prompt, so a failed send retries with them.
+    pub sent_attachments: HashMap<String, Value>,
+    /// The phone `IntegratedControlDrawer` bottom sheet.
+    pub drawer: ControlDrawerState,
+    /// The question each multi-step `QuestionRequest` is showing, by request id.
+    pub question_step: HashMap<String, usize>,
+    /// Requests whose Send found an unanswered question, so the note shows only after trying.
+    pub question_attempted: HashSet<String>,
+    /// Answer keys whose "Something else" row is chosen, even before any text is typed.
+    pub question_other: HashSet<String>,
+    /// `notify_user` requests from the transcript, newest last.
+    pub notifies: Vec<NotifyRequest>,
+    /// Notify cards the owner acknowledged.
+    pub notify_dismissed: HashSet<String>,
 }
 
 /// Kind of entity offered in the inline `@` mention popup.
@@ -387,6 +407,11 @@ impl AppState {
             self.conversation.mention_dismissed_query = None;
             self.conversation.mention_active = 0;
         }
+        let slash = self.composer_slash_query();
+        if self.conversation.slash_dismissed_query != slash {
+            self.conversation.slash_dismissed_query = None;
+            self.conversation.slash_active = 0;
+        }
     }
 
     /// Dismiss the inline `@` mention popup for the current `@query` token.
@@ -496,9 +521,29 @@ impl AppState {
 
     pub fn send_chat_message(&mut self) {
         let raw = self.composer.text.trim().to_owned();
-        if raw.is_empty() {
+        if raw.is_empty() && self.conversation.attachments.is_empty() {
             return;
         }
+        // Like Vue's `canSend`: uploads must finish, and failed or remote files come off first.
+        if self.attachments_block_send().is_some() {
+            return;
+        }
+        let attachments = Value::Array(
+            self.conversation
+                .attachments
+                .iter()
+                .filter_map(|attachment| {
+                    attachment.path.as_ref().map(|path| {
+                        serde_json::json!({
+                            "path": path,
+                            "name": attachment.name,
+                            "mime": attachment.mime,
+                        })
+                    })
+                })
+                .collect(),
+        );
+        self.conversation.attachments.clear();
         self.composer = TextEdit::new("");
 
         self.next_msg_seq += 1;
@@ -518,7 +563,10 @@ impl AppState {
             streaming: false,
         });
 
-        if !self.send_prompt(&message_id, &raw) {
+        self.conversation
+            .sent_attachments
+            .insert(message_id.clone(), attachments.clone());
+        if !self.send_prompt(&message_id, &raw, attachments) {
             // Demo mode: there is no harness to answer, so accept it locally.
             self.conversation.optimistic.remove(&message_id);
         }
@@ -538,7 +586,13 @@ impl AppState {
         self.conversation
             .optimistic
             .insert(message_id.to_owned(), None);
-        if !self.send_prompt(message_id, &text) {
+        let attachments = self
+            .conversation
+            .sent_attachments
+            .get(message_id)
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        if !self.send_prompt(message_id, &text, attachments) {
             self.conversation.optimistic.remove(message_id);
         }
     }
@@ -564,14 +618,15 @@ impl AppState {
         );
     }
 
-    fn send_prompt(&self, message_id: &str, text: &str) -> bool {        self.agent_rpc(
+    fn send_prompt(&self, message_id: &str, text: &str, attachments: Value) -> bool {
+        self.agent_rpc(
             format!("agent_send:{message_id}"),
             "patterm:agent:send",
             serde_json::json!({
                 "message_id": message_id,
                 "text": text,
                 "references": [],
-                "attachments": [],
+                "attachments": attachments,
             }),
         )
     }
@@ -667,7 +722,10 @@ impl AppState {
             let key = answer_key(&request.id, &question.key);
             self.conversation.answers.remove(&key);
             self.conversation.drafts.remove(&key);
+            self.conversation.question_other.remove(&key);
         }
+        self.conversation.question_step.remove(&request.id);
+        self.conversation.question_attempted.remove(&request.id);
     }
 
     pub fn reply_form(&mut self, form: &FormRequest, action: FormChoice) {
@@ -832,6 +890,13 @@ impl AppState {
             self.conversation.optimistic.remove(id);
         }
 
+        self.conversation.notifies = conv
+            .snapshot
+            .messages
+            .iter()
+            .filter_map(notify_request)
+            .collect();
+
         let len = conv.snapshot.messages.len();
         self.messages = conv
             .snapshot
@@ -860,6 +925,7 @@ impl AppState {
                         self.messages.retain(|r| r.id != client_id);
                         self.conversation.optimistic.remove(&client_id);
                     }
+                    self.conversation.track_notify(&message);
                     let row = chat_row_from_message(*message, false);
                     if let Some(existing) = self.messages.iter_mut().find(|r| r.id == row.id) {
                         *existing = row;
@@ -1092,6 +1158,24 @@ impl ConversationUiState {
                 id: "q_demo_1".into(),
                 questions: vec![
                     Question {
+                        key: "target".into(),
+                        question: "Which build should the parity pass target first?".into(),
+                        header: Some("Target".into()),
+                        options: vec![
+                            QuestionOption {
+                                label: "Desktop".into(),
+                                description: Some("The native Linux window at 1280×800.".into()),
+                            },
+                            QuestionOption {
+                                label: "Browser".into(),
+                                description: Some("The WASM bundle behind the dev proxy.".into()),
+                            },
+                        ],
+                        multiple: false,
+                        custom: true,
+                        optional: Some(false),
+                    },
+                    Question {
                         key: "scope".into(),
                         question: "Which surfaces should the conversation pass cover?".into(),
                         header: Some("Scope".into()),
@@ -1269,7 +1353,7 @@ impl ConversationUiState {
             }),
             controls: Controls {
                 selectors: demo_selectors(),
-                commands: Vec::new(),
+                commands: demo_commands(),
                 revision: Some("7".into()),
                 goals: None,
             },
@@ -1294,7 +1378,11 @@ impl ConversationUiState {
             snapshot.tasks.clear();
             snapshot.goal = None;
         }
-        // Show the chosen state: two checked surfaces, as if already picked.
+        // Show the second step: the target is answered, two surfaces are checked.
+        state
+            .answers
+            .insert(answer_key("q_demo_1", "target"), vec!["Desktop".into()]);
+        state.question_step.insert("q_demo_1".into(), 1);
         state.answers.insert(
             answer_key("q_demo_1", "scope"),
             vec!["Composer & cards".into(), "Transcript".into()],
@@ -1354,6 +1442,164 @@ impl ConversationUiState {
     }
 }
 
+impl ConversationUiState {
+    /// Composer attachments in every chip state (Penpot Page 05): ready image, uploading,
+    /// failed upload with retry, and a file stored on another machine.
+    pub fn demo_attachments() -> Vec<ComposerAttachment> {
+        let chip = |id: &str, name: &str, size: Option<u64>, status: AttachmentStatus| {
+            ComposerAttachment {
+                id: id.into(),
+                name: name.into(),
+                mime: attachment_mime(name),
+                size,
+                status,
+                path: Some(format!("/uploads/demo/{name}")),
+                route: None,
+                file: None,
+            }
+        };
+        vec![
+            chip("att_demo_1", "screenshot.png", Some(253_952), AttachmentStatus::Ready),
+            chip("att_demo_2", "design-notes.pdf", None, AttachmentStatus::Uploading),
+            chip(
+                "att_demo_3",
+                "trace.zip",
+                Some(26_214_400),
+                AttachmentStatus::Error("File is larger than 10 MiB".into()),
+            ),
+            ComposerAttachment {
+                route: Some("workstation:process_9".into()),
+                ..chip("att_demo_4", "diagram.png", Some(81_920), AttachmentStatus::Ready)
+            },
+        ]
+    }
+
+    /// `notify_user` requests: a normal one and an urgent one routed to the parent agent.
+    pub fn demo_notifies() -> Vec<NotifyRequest> {
+        vec![
+            NotifyRequest {
+                id: "notify_demo_1".into(),
+                title: "Review is ready".into(),
+                message: "Three findings, all minor. The branch can merge once CI passes.".into(),
+                urgent: false,
+                routed_to_parent: false,
+                created_at: Some("2026-12-10T09:41:00Z".into()),
+            },
+            NotifyRequest {
+                id: "notify_demo_2".into(),
+                title: "Need the staging password".into(),
+                message: "The deploy step asks for a password that is not in the secrets store."
+                    .into(),
+                urgent: true,
+                routed_to_parent: true,
+                created_at: Some("2026-12-10T11:02:00Z".into()),
+            },
+        ]
+    }
+
+    /// Notify cards above an idle composer.
+    pub fn demo_notify() -> Self {
+        let mut state = Self::demo_shell();
+        if let Some(snapshot) = &mut state.snapshot {
+            snapshot.queue.clear();
+            snapshot.tasks.clear();
+            snapshot.goal = None;
+        }
+        state.notifies = Self::demo_notifies();
+        state
+    }
+
+    /// The phone settings drawer: a long model list, a reasoning slider with a Default
+    /// level, and a short mode list.
+    pub fn demo_drawer() -> Self {
+        let mut state = Self::demo_shell();
+        if let Some(snapshot) = &mut state.snapshot {
+            snapshot.queue.clear();
+            snapshot.tasks.clear();
+            snapshot.goal = None;
+            snapshot.controls.selectors = vec![
+                ControlSelector {
+                    id: "model".into(),
+                    label: "Model".into(),
+                    value: "claude-opus-5.5".into(),
+                    options: [
+                        ("claude-opus-5.5", "Claude Opus 5.5", "Anthropic"),
+                        ("claude-sonnet-5.5", "Claude Sonnet 5.5", "Anthropic"),
+                        ("claude-haiku-5.5", "Claude Haiku 5.5", "Anthropic"),
+                        ("gpt-6.2-astra", "GPT-6.2 Astra", "OpenAI"),
+                        ("gpt-6.2-sol", "GPT-6.2 Sol", "OpenAI"),
+                        ("grok-4.7", "Grok 4.7", "OpenCode Go"),
+                        ("muse-ember-1.1", "Muse Ember 1.1 Free", "OpenCode"),
+                        ("subq-savant-1.4", "SubQ Savant 1.4 Free", "OpenCode Go"),
+                    ]
+                    .into_iter()
+                    .map(|(value, label, provider)| ControlOption {
+                        value: value.into(),
+                        label: label.into(),
+                        description: Some(provider.into()),
+                    })
+                    .collect(),
+                },
+                ControlSelector {
+                    id: "reasoning".into(),
+                    label: "Reasoning".into(),
+                    value: "high".into(),
+                    options: [
+                        ("default", "Default (Medium)"),
+                        ("low", "Low"),
+                        ("medium", "Medium"),
+                        ("high", "High"),
+                        ("xhigh", "XHigh"),
+                        ("max", "Max"),
+                    ]
+                    .into_iter()
+                    .map(|(value, label)| ControlOption {
+                        value: value.into(),
+                        label: label.into(),
+                        description: None,
+                    })
+                    .collect(),
+                },
+                ControlSelector {
+                    id: "mode".into(),
+                    label: "Mode".into(),
+                    value: "code".into(),
+                    options: [("ask", "Ask"), ("code", "Code"), ("plan", "Plan")]
+                        .into_iter()
+                        .map(|(value, label)| ControlOption {
+                            value: value.into(),
+                            label: label.into(),
+                            description: None,
+                        })
+                        .collect(),
+                },
+            ];
+        }
+        state.drawer.open = true;
+        state
+    }
+}
+
+/// The harness's demo slash commands.
+pub fn demo_commands() -> Vec<NativeCommand> {
+    [
+        ("compact", "Summarise the conversation to free context"),
+        ("compact-history", "Compact older turns only"),
+        ("clear", "Start a fresh conversation"),
+        ("context", "Show what fills the context window"),
+        ("cost", "Show this session's token usage and cost"),
+        ("init", "Write an AGENTS.md for this repository"),
+        ("review", "Review the current branch"),
+        ("model", "Switch the model"),
+    ]
+    .into_iter()
+    .map(|(name, description)| NativeCommand {
+        name: name.into(),
+        description: Some(description.into()),
+    })
+    .collect()
+}
+
 /// The composer's demo selectors: a model picker and a reasoning picker.
 pub fn demo_selectors() -> Vec<ControlSelector> {
     vec![
@@ -1391,5 +1637,724 @@ fn title_case(value: &str) -> String {
     match chars.next() {
         Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
         None => String::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slash commands (`IntegratedComposer.vue` `slashQuery` / `rankCommands`)
+// ---------------------------------------------------------------------------
+
+impl ConversationUiState {
+    /// The harness's native slash commands.
+    pub fn commands(&self) -> &[NativeCommand] {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.controls.commands.as_slice())
+            .unwrap_or_default()
+    }
+}
+
+/// Ranks exact names first, then prefixes, then matches at a word boundary, then any
+/// substring. Shorter names win ties; an empty query keeps the provider order.
+pub fn rank_commands(commands: &[NativeCommand], query: &str) -> Vec<NativeCommand> {
+    let needle = query.to_lowercase();
+    if needle.is_empty() {
+        return commands.to_vec();
+    }
+    let rank = |name: &str| -> Option<u8> {
+        if name == needle {
+            return Some(0);
+        }
+        if name.starts_with(&needle) {
+            return Some(1);
+        }
+        let index = name.find(&needle)?;
+        let boundary = name[..index]
+            .chars()
+            .last()
+            .is_some_and(|ch| !ch.is_ascii_alphanumeric());
+        Some(if boundary { 2 } else { 3 })
+    };
+    let mut ranked: Vec<(u8, usize, usize, &NativeCommand)> = commands
+        .iter()
+        .enumerate()
+        .filter_map(|(order, command)| {
+            let name = command.name.to_lowercase();
+            rank(&name).map(|r| (r, name.len(), order, command))
+        })
+        .collect();
+    ranked.sort_by_key(|(r, len, order, _)| (*r, *len, *order));
+    ranked.into_iter().map(|(_, _, _, c)| c.clone()).collect()
+}
+
+impl AppState {
+    /// The `/query` when the whole draft is one leading slash token (`^/([^\s]*)$`).
+    pub fn composer_slash_query(&self) -> Option<String> {
+        let rest = self.composer.text.strip_prefix('/')?;
+        (!rest.chars().any(char::is_whitespace)).then(|| rest.to_lowercase())
+    }
+
+    /// The slash query while the command menu should show: the harness has commands and
+    /// the owner has not dismissed this query with Escape.
+    pub fn active_slash_query(&self) -> Option<String> {
+        if self.conversation.commands().is_empty() {
+            return None;
+        }
+        let query = self.composer_slash_query()?;
+        (self.conversation.slash_dismissed_query.as_deref() != Some(query.as_str()))
+            .then_some(query)
+    }
+
+    pub fn slash_candidates(&self) -> Vec<NativeCommand> {
+        match self.active_slash_query() {
+            Some(query) => rank_commands(self.conversation.commands(), &query),
+            None => Vec::new(),
+        }
+    }
+
+    /// Native commands go to the harness as text: the draft becomes `/name ` with the caret
+    /// at its end, which also closes the menu.
+    pub fn complete_slash(&mut self, name: &str) {
+        // Edit in place (select all, then insert) so the field keeps focus and undo.
+        self.composer.anchor = 0;
+        self.composer.focus = self.composer.text.len();
+        self.composer.insert(&format!("/{name} "));
+        self.composer.anchor = self.composer.focus;
+        self.conversation.slash_active = 0;
+        self.conversation.slash_dismissed_query = None;
+    }
+
+    pub fn dismiss_slash(&mut self) {
+        self.conversation.slash_dismissed_query = self.composer_slash_query();
+        self.conversation.slash_active = 0;
+    }
+
+    /// `TextArea::on_key_preview` for the `/` menu: Up/Down, Tab/Enter complete, Escape closes.
+    pub fn handle_composer_slash_key(&mut self, ev: &KeyEvent) -> bool {
+        if self.active_slash_query().is_none() {
+            return false;
+        }
+        let entries = self.slash_candidates();
+        let active = self
+            .conversation
+            .slash_active
+            .min(entries.len().saturating_sub(1));
+        let no_mods =
+            !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
+        if ev.key == Key::Tab && no_mods {
+            let Some(entry) = entries.get(active) else {
+                return false;
+            };
+            let name = entry.name.clone();
+            self.complete_slash(&name);
+            return true;
+        }
+        match NavPolicy::search_list(false).decode(ev, 6) {
+            Some(NavAction::Escape) => {
+                self.dismiss_slash();
+                true
+            }
+            Some(NavAction::Move { step, .. }) => {
+                if let Some(next) = step.target(Some(active), entries.len(), true) {
+                    self.conversation.slash_active = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            Some(NavAction::Activate) => {
+                let Some(entry) = entries.get(active) else {
+                    return false;
+                };
+                let name = entry.name.clone();
+                self.complete_slash(&name);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Attachments (`POST /api/upload?name=&process_id=`)
+// ---------------------------------------------------------------------------
+
+/// The server's upload cap (`patterm-server` `MAX_UPLOAD_BYTES`).
+pub const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AttachmentStatus {
+    Uploading,
+    Ready,
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct ComposerAttachment {
+    pub id: String,
+    pub name: String,
+    pub mime: String,
+    pub size: Option<u64>,
+    pub status: AttachmentStatus,
+    /// Where the server stored it, once uploaded.
+    pub path: Option<String>,
+    /// The agent process the upload was stored for.
+    pub route: Option<String>,
+    /// Kept so a failed upload can be retried.
+    pub file: Option<FileHandle>,
+}
+
+impl ComposerAttachment {
+    pub fn image(&self) -> bool {
+        self.mime.starts_with("image/")
+    }
+
+    /// Stored for an agent other than the one this composer talks to, such as one on a
+    /// paired host: it cannot be sent from here.
+    pub fn remote(&self, active_process: Option<&str>) -> bool {
+        self.route
+            .as_deref()
+            .is_some_and(|route| Some(route) != active_process)
+    }
+
+    /// The chip's 10px subtitle.
+    pub fn subtitle(&self, remote: bool) -> String {
+        if remote {
+            return "On another machine: choose its project or attach again".into();
+        }
+        match &self.status {
+            AttachmentStatus::Uploading => "Uploading…".into(),
+            AttachmentStatus::Error(error) => error.clone(),
+            AttachmentStatus::Ready => self.size.map(format_bytes).unwrap_or_else(|| "Ready".into()),
+        }
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{} KiB", (bytes as f64 / 1024.0).round() as u64)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// A MIME type from the file name, for the send payload.
+pub fn attachment_mime(name: &str) -> String {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "md" | "markdown" => "text/markdown",
+        "txt" | "log" | "csv" | "rs" | "ts" | "js" | "vue" | "toml" | "yaml" | "yml" => {
+            "text/plain"
+        }
+        _ => "application/octet-stream",
+    }
+    .to_owned()
+}
+
+impl AppState {
+    /// Opens the platform file picker (`<input type="file">` on the web).
+    pub fn pick_attachments(&mut self, tx: &mut Tx) {
+        let options = FileDialogOptions {
+            title: "Attach files".into(),
+            ..FileDialogOptions::default()
+        };
+        tx.pick_files(options, |st: &mut AppState, result, _tx| {
+            if let Ok(Some(handles)) = result {
+                for handle in handles {
+                    st.add_attachment(handle);
+                }
+            }
+        });
+    }
+
+    pub fn add_attachment(&mut self, file: FileHandle) {
+        let id = uuid::new_v4();
+        let name = file.name().to_owned();
+        let size = file.size();
+        let mime = file
+            .mime()
+            .map(str::to_owned)
+            .unwrap_or_else(|| attachment_mime(&name));
+        let too_large = size.is_some_and(|bytes| bytes > MAX_ATTACHMENT_BYTES);
+        self.conversation.attachments.push(ComposerAttachment {
+            id: id.clone(),
+            name,
+            mime,
+            size,
+            status: if too_large {
+                AttachmentStatus::Error("File is larger than 10 MiB".into())
+            } else {
+                AttachmentStatus::Uploading
+            },
+            path: None,
+            route: self.active_agent_process_id().map(str::to_owned),
+            file: Some(file),
+        });
+        if !too_large {
+            self.upload_attachment(&id);
+        }
+    }
+
+    fn upload_attachment(&mut self, id: &str) {
+        let process = self.active_agent_process_id().map(str::to_owned);
+        let live = self.conn == ConnState::Live;
+        let net = self.net.clone();
+        let Some(attachment) = self.conversation.attachments.iter_mut().find(|a| a.id == id) else {
+            return;
+        };
+        let (Some(net), true, Some(file)) = (net, live, attachment.file.clone()) else {
+            // Offline (demo): there is no store to upload to, so the file is ready locally.
+            attachment.status = AttachmentStatus::Ready;
+            return;
+        };
+        attachment.status = AttachmentStatus::Uploading;
+        let mut path = format!("/api/upload?name={}", url_encode_component(&attachment.name));
+        if let Some(process) = &process {
+            path.push_str(&format!("&process_id={}", url_encode_component(process)));
+        }
+        net.send(NetCommand::HttpUpload {
+            id: format!("upload:{id}"),
+            path,
+            file,
+        });
+    }
+
+    pub fn retry_attachment(&mut self, id: &str) {
+        if self
+            .conversation
+            .attachments
+            .iter()
+            .any(|a| a.id == id && a.file.is_some())
+        {
+            self.upload_attachment(id);
+        }
+    }
+
+    pub fn remove_attachment(&mut self, id: &str) {
+        self.conversation.attachments.retain(|a| a.id != id);
+    }
+
+    /// `POST /api/upload` answered with `{ path }`, or failed.
+    pub(crate) fn on_upload_reply(
+        &mut self,
+        id: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        let Some(attachment) = self.conversation.attachments.iter_mut().find(|a| a.id == id) else {
+            return;
+        };
+        let path = result
+            .as_ref()
+            .and_then(|v| v.get("path"))
+            .and_then(Value::as_str);
+        match (ok, path) {
+            (true, Some(path)) => {
+                attachment.path = Some(path.to_owned());
+                attachment.status = AttachmentStatus::Ready;
+            }
+            _ => {
+                attachment.status = AttachmentStatus::Error(
+                    error.unwrap_or_else(|| "The upload failed".into()),
+                );
+            }
+        }
+    }
+
+    /// Why Send is blocked by the attachments, if it is.
+    pub fn attachments_block_send(&self) -> Option<&'static str> {
+        let active = self.active_agent_process_id();
+        let attachments = &self.conversation.attachments;
+        if attachments
+            .iter()
+            .any(|a| a.status == AttachmentStatus::Uploading)
+        {
+            return Some("Wait for attachments to finish uploading");
+        }
+        if attachments
+            .iter()
+            .any(|a| matches!(a.status, AttachmentStatus::Error(_)) || a.remote(active))
+        {
+            return Some("Remove failed attachments first");
+        }
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phone agent settings drawer (`IntegratedControlDrawer.vue`)
+// ---------------------------------------------------------------------------
+
+/// Selector ids that are reasoning levels, least first, when a host advertises none.
+pub const REASONING_SELECTOR_IDS: &[&str] = &["reasoning", "effort", "variant", "thought_level"];
+/// The level value meaning "the harness default".
+pub const DEFAULT_LEVEL: &str = "default";
+/// List pages get a search field past this many options.
+pub const DRAWER_FILTER_AFTER: usize = 6;
+
+#[derive(Default)]
+pub struct ControlDrawerState {
+    pub open: bool,
+    /// The list selector whose options page is showing.
+    pub editing: Option<String>,
+    pub filter: TextEdit,
+    /// The level under a reasoning slider's thumb while it moves, by selector id.
+    pub dragging: HashMap<String, usize>,
+}
+
+/// A reasoning selector's levels, least first, without `default`; empty for other selectors.
+pub fn reasoning_levels(selector: &ControlSelector) -> Vec<&ControlOption> {
+    if !REASONING_SELECTOR_IDS.contains(&selector.id.as_str()) {
+        return Vec::new();
+    }
+    selector
+        .options
+        .iter()
+        .filter(|option| option.value != DEFAULT_LEVEL)
+        .collect()
+}
+
+pub fn has_default_level(selector: &ControlSelector) -> bool {
+    selector.options.iter().any(|option| option.value == DEFAULT_LEVEL)
+}
+
+pub fn selected_label(selector: &ControlSelector) -> String {
+    selector
+        .options
+        .iter()
+        .find(|option| option.value == selector.value)
+        .map(|option| option.label.clone())
+        .unwrap_or_else(|| selector.label.clone())
+}
+
+/// Default sits where its label says it resolves, such as "Default (Medium)".
+pub fn level_index(selector: &ControlSelector) -> usize {
+    let levels = reasoning_levels(selector);
+    if let Some(exact) = levels.iter().position(|level| level.value == selector.value) {
+        return exact;
+    }
+    let label = selected_label(selector);
+    levels
+        .iter()
+        .position(|level| label.contains(&format!("({})", level.label)))
+        .unwrap_or(0)
+}
+
+impl AppState {
+    pub fn open_control_drawer(&mut self) {
+        self.conversation.close_all_pickers();
+        self.conversation.drawer = ControlDrawerState {
+            open: true,
+            ..ControlDrawerState::default()
+        };
+    }
+
+    pub fn close_control_drawer(&mut self) {
+        self.conversation.drawer = ControlDrawerState::default();
+    }
+
+    pub fn drawer_edit(&mut self, selector_id: &str) {
+        self.conversation.drawer.editing = Some(selector_id.to_owned());
+        self.conversation.drawer.filter = TextEdit::new("");
+    }
+
+    pub fn drawer_back(&mut self) {
+        self.conversation.drawer.editing = None;
+        self.conversation.drawer.filter = TextEdit::new("");
+    }
+
+    /// Escape: a list page returns to the root first, then the drawer closes.
+    pub fn drawer_escape(&mut self) -> bool {
+        if !self.conversation.drawer.open {
+            return false;
+        }
+        if self.conversation.drawer.editing.is_some() {
+            self.drawer_back();
+        } else {
+            self.close_control_drawer();
+        }
+        true
+    }
+
+    /// The drawer stays open so several settings can change in one visit.
+    pub fn drawer_choose(&mut self, selector_id: &str, value: &str) {
+        let current = self
+            .conversation
+            .selectors()
+            .iter()
+            .find(|s| s.id == selector_id)
+            .map(|s| s.value.clone());
+        if current.as_deref() != Some(value) {
+            self.configure_selector(selector_id, value);
+        }
+        self.conversation.drawer.dragging.remove(selector_id);
+    }
+
+    /// A reasoning slider moved to `index`; `done` commits the level.
+    pub fn drawer_set_level(&mut self, selector_id: &str, index: usize, done: bool) {
+        let Some(selector) = self
+            .conversation
+            .selectors()
+            .iter()
+            .find(|s| s.id == selector_id)
+            .cloned()
+        else {
+            return;
+        };
+        let levels = reasoning_levels(&selector);
+        let index = index.min(levels.len().saturating_sub(1));
+        if done {
+            if let Some(level) = levels.get(index) {
+                let value = level.value.clone();
+                self.drawer_choose(selector_id, &value);
+            }
+        } else {
+            self.conversation
+                .drawer
+                .dragging
+                .insert(selector_id.to_owned(), index);
+        }
+    }
+
+    /// The editing selector's options matching the page's search.
+    pub fn drawer_options(&self) -> Vec<ControlOption> {
+        let Some(id) = self.conversation.drawer.editing.as_deref() else {
+            return Vec::new();
+        };
+        let Some(selector) = self.conversation.selectors().iter().find(|s| s.id == id) else {
+            return Vec::new();
+        };
+        let query = self.conversation.drawer.filter.text.trim().to_lowercase();
+        selector
+            .options
+            .iter()
+            .filter(|option| {
+                query.is_empty()
+                    || option.label.to_lowercase().contains(&query)
+                    || option.value.to_lowercase().contains(&query)
+                    || option
+                        .description
+                        .as_deref()
+                        .is_some_and(|d| d.to_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-step questions (`IntegratedQuestionCard.vue`)
+// ---------------------------------------------------------------------------
+
+impl ConversationUiState {
+    pub fn question_step(&self, request: &QuestionRequest) -> usize {
+        self.question_step
+            .get(&request.id)
+            .copied()
+            .unwrap_or(0)
+            .min(request.questions.len().saturating_sub(1))
+    }
+
+    /// An option or typed text is chosen (optional questions are not "answered").
+    pub fn answered(&self, request: &QuestionRequest, question: &Question) -> bool {
+        let key = answer_key(&request.id, &question.key);
+        !self.custom_text(&key).is_empty()
+            || self.answers.get(&key).is_some_and(|chosen| !chosen.is_empty())
+    }
+
+    /// Whether the "Something else" row reads as chosen.
+    pub fn other_checked(&self, key: &str, multiple: bool) -> bool {
+        let chosen = self.question_other.contains(key) || !self.custom_text(key).is_empty();
+        if multiple {
+            chosen
+        } else {
+            chosen && self.answers.get(key).is_none_or(|a| a.is_empty())
+        }
+    }
+
+    /// Choose an option. A single answer drops any typed text; a multiple answer toggles.
+    pub fn choose_question_option(&mut self, key: &str, label: &str, multiple: bool) {
+        if multiple {
+            self.toggle_choice(key, label, true);
+        } else {
+            self.question_other.remove(key);
+            self.drafts.remove(key);
+            self.choose_only(key, label);
+        }
+    }
+
+    /// Choosing "Something else" clears a single answer's option; unticking drops the text.
+    pub fn toggle_question_other(&mut self, key: &str, multiple: bool) {
+        let checked = self.other_checked(key, multiple);
+        if checked {
+            self.question_other.remove(key);
+            self.drafts.remove(key);
+        } else {
+            self.question_other.insert(key.to_owned());
+            if !multiple {
+                self.answers.remove(key);
+            }
+        }
+    }
+}
+
+impl AppState {
+    pub fn question_go(&mut self, request_id: &str, step: usize) {
+        self.conversation
+            .question_step
+            .insert(request_id.to_owned(), step);
+    }
+
+    /// Send, or show the first unanswered question instead.
+    pub fn question_send(&mut self, request: &QuestionRequest) {
+        let unanswered = request
+            .questions
+            .iter()
+            .position(|q| !self.conversation.ready(request, q));
+        match unanswered {
+            None => {
+                self.conversation.question_attempted.remove(&request.id);
+                self.reply_question(request);
+            }
+            Some(index) => {
+                self.question_go(&request.id, index);
+                self.conversation
+                    .question_attempted
+                    .insert(request.id.clone());
+            }
+        }
+    }
+
+    /// Enter in a typed answer: next question, or send on the last.
+    pub fn question_advance(&mut self, request: &QuestionRequest) {
+        let step = self.conversation.question_step(request);
+        if step + 1 >= request.questions.len() {
+            self.question_send(request);
+        } else {
+            self.question_go(&request.id, step + 1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `notify_user` requests (`NotifyUserCard.vue`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotifyRequest {
+    /// The transcript message id.
+    pub id: String,
+    pub title: String,
+    pub message: String,
+    pub urgent: bool,
+    /// The child's request went to its parent agent instead of the owner.
+    pub routed_to_parent: bool,
+    pub created_at: Option<String>,
+}
+
+impl NotifyRequest {
+    /// `HH:MM` from an RFC 3339 timestamp.
+    pub fn time_label(&self) -> Option<String> {
+        let at = self.created_at.as_deref()?;
+        at.get(11..16)
+            .filter(|t| t.as_bytes().get(2) == Some(&b':'))
+            .map(str::to_owned)
+    }
+}
+
+/// The `notify_user` request a tool message carries, if it is one.
+pub fn notify_request(message: &Message) -> Option<NotifyRequest> {
+    let tool = message.tool.as_ref()?;
+    let is_notify = tool.name.ends_with("notify_user")
+        || tool.tool.as_deref() == Some("notify_user");
+    if !is_notify {
+        return None;
+    }
+    let input = tool.input.as_ref().map(unwrap_tool_args);
+    let field = |key: &str| {
+        input
+            .and_then(|args| args.get(key))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let routed = tool
+        .result
+        .as_ref()
+        .and_then(output_status)
+        .is_some_and(|status| status == "routed_to_parent");
+    Some(NotifyRequest {
+        id: message.id.clone(),
+        title: field("title").unwrap_or_else(|| "Needs your input".into()),
+        message: field("message").unwrap_or_default(),
+        urgent: field("urgency").as_deref() == Some("high"),
+        routed_to_parent: routed,
+        created_at: message.created_at.clone(),
+    })
+}
+
+/// Tool input, unwrapped from a code-mode `{ arguments }` / `{ args }` envelope.
+fn unwrap_tool_args(input: &Value) -> &Value {
+    ["arguments", "args"]
+        .iter()
+        .find_map(|key| input.get(*key).filter(|v| v.is_object()))
+        .unwrap_or(input)
+}
+
+/// `status` from a tool result: an object, JSON text, or MCP `content: [{ text }]`.
+fn output_status(result: &Value) -> Option<String> {
+    match result {
+        Value::Object(map) => {
+            if let Some(status) = map.get("status").and_then(Value::as_str) {
+                return Some(status.to_owned());
+            }
+            map.get("content")
+                .or_else(|| map.get("output"))
+                .and_then(output_status)
+        }
+        Value::Array(items) => items.iter().find_map(|item| {
+            item.get("text").and_then(output_status).or_else(|| output_status(item))
+        }),
+        Value::String(text) => serde_json::from_str::<Value>(text.trim())
+            .ok()
+            .filter(|v| !v.is_string())
+            .and_then(|v| output_status(&v)),
+        _ => None,
+    }
+}
+
+impl ConversationUiState {
+    pub fn track_notify(&mut self, message: &Message) {
+        let Some(request) = notify_request(message) else {
+            return;
+        };
+        if let Some(existing) = self.notifies.iter_mut().find(|n| n.id == request.id) {
+            *existing = request;
+        } else {
+            self.notifies.push(request);
+        }
+    }
+
+    /// Requests the owner has not acknowledged yet.
+    pub fn visible_notifies(&self) -> impl Iterator<Item = &NotifyRequest> {
+        self.notifies
+            .iter()
+            .filter(|n| !self.notify_dismissed.contains(&n.id))
+    }
+
+    pub fn dismiss_notify(&mut self, id: &str) {
+        self.notify_dismissed.insert(id.to_owned());
     }
 }

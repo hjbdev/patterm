@@ -175,6 +175,62 @@ pub static LAYERS: Icon = Icon {
     body: r#"<path d="M12 3 3 8l9 5 9-5-9-5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="m3 13 9 5 9-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+/// Lucide `gauge` — phone composer button that opens the agent settings drawer.
+pub static GAUGE: Icon = Icon {
+    name: "gauge",
+    view: 24.0,
+    body: r#"<path d="m12 14 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M3.34 19a10 10 0 1 1 17.32 0" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Lucide `git-fork` — `NotifyUserCard` "Sent to the parent agent".
+pub static GIT_FORK: Icon = Icon {
+    name: "git-fork",
+    view: 24.0,
+    body: r#"<circle cx="12" cy="18" r="3" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="6" cy="6" r="3" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="18" cy="6" r="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9M12 12v3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Lucide `list-tree` — compact diff viewer's "Show changed files" button.
+pub static LIST_TREE: Icon = Icon {
+    name: "list-tree",
+    view: 24.0,
+    body: r#"<path d="M21 12h-8M21 6H8M21 18h-8M3 6v4c0 1.1.9 2 2 2h3M3 10v6c0 1.1.9 2 2 2h3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Lucide `panel-left` — collapses the desktop diff file tree.
+pub static PANEL_LEFT: Icon = Icon {
+    name: "panel-left",
+    view: 24.0,
+    body: r#"<rect width="18" height="18" x="3" y="3" rx="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M9 3v18" fill="none" stroke="currentColor" stroke-width="2"/>"#,
+};
+
+/// Lucide `file` — non-image attachment chip.
+pub static FILE: Icon = Icon {
+    name: "file",
+    view: 24.0,
+    body: r#"<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M14 2v4a2 2 0 0 0 2 2h4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Lucide `image` — image attachment thumbnail placeholder.
+pub static IMAGE: Icon = Icon {
+    name: "image",
+    view: 24.0,
+    body: r#"<rect width="18" height="18" x="3" y="3" rx="2" ry="2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="9" cy="9" r="2" fill="none" stroke="currentColor" stroke-width="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Lucide `loader-circle` — attachment upload in progress.
+pub static LOADER_CIRCLE: Icon = Icon {
+    name: "loader-circle",
+    view: 24.0,
+    body: r#"<path d="M21 12a9 9 0 1 1-6.219-8.56" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Lucide `rotate-cw` — retry a failed attachment upload (`↻`).
+pub static ROTATE_CW: Icon = Icon {
+    name: "rotate-cw",
+    view: 24.0,
+    body: r#"<path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M21 3v5h-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 pub fn harness_icon(harness: &str) -> &'static Icon {
     let lower = harness.to_ascii_lowercase();
     if lower.contains("claude") {

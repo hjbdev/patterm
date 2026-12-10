@@ -138,6 +138,58 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
         s.conversation_status = "working".into();
         s.demo_failed_send();
     }),
+    // Wave 2 Slice B: composer menus and attachments, notify cards, phone drawer, diff tree.
+    ("slash-menu", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.conversation = ConversationUiState::demo_shell();
+        if let Some(snapshot) = s.conversation.snapshot.as_mut() {
+            snapshot.queue.clear();
+            snapshot.tasks.clear();
+            snapshot.goal = None;
+        }
+        s.conversation.attachments = ConversationUiState::demo_attachments();
+        s.conversation_status = "idle".into();
+        s.composer = rune::TextEdit::new("/co");
+        s.composer.anchor = 3;
+        s.composer.focus = 3;
+        s.on_composer_changed();
+        for row in &mut s.messages {
+            row.streaming = false;
+        }
+    }),
+    ("notify-card", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.conversation = ConversationUiState::demo_notify();
+        s.conversation_status = "idle".into();
+        s.composer = rune::TextEdit::new("");
+        for row in &mut s.messages {
+            row.streaming = false;
+        }
+    }),
+    ("control-drawer", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.conversation = ConversationUiState::demo_drawer();
+        s.conversation_status = "idle".into();
+        s.composer = rune::TextEdit::new("");
+        for row in &mut s.messages {
+            row.streaming = false;
+        }
+    }),
+    ("diff-tree", |s| {
+        s.tab = Tab::Diff;
+        s.mobile_screen = MobileScreen::Detail;
+        s.shell.mobile_section = MobileSection::Diff;
+        s.toggle_diff_mode(DiffMode::Unified);
+        s.diff_review.exclude_docs = true;
+        s.diff_review.exclude_tests = true;
+        s.diff_review.sheet_open = true;
+    }),
     ("composer-models", |s| {
         s.tab = Tab::Conversation;
         s.mobile_screen = MobileScreen::Detail;

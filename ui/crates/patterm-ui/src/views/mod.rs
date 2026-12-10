@@ -3,6 +3,7 @@
 pub mod bots;
 pub mod conversation;
 pub mod composer;
+pub mod control_drawer;
 pub mod context_sidebar;
 pub mod conversation_cards;
 pub mod diff;
@@ -243,7 +244,7 @@ pub(crate) fn workspace_card(
         Tab::Conversation => conversation::view(s, k, cx, mobile, layer),
         Tab::Bots => bots::view(s, k, cx, mobile),
         Tab::Terminal => terminal::view(s, k, mobile),
-        Tab::Diff => diff::view(s, k, mobile),
+        Tab::Diff => diff::view(s, k, mobile, layer),
         Tab::Figure => figure::view(s, k, cx, mobile),
         Tab::ProjectPages => project_pages::view(s, k, mobile),
     };
