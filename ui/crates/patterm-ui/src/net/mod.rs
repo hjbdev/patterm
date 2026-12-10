@@ -29,6 +29,15 @@ pub enum NetCommand {
         path: String,
         body: Option<Value>,
     },
+    HttpPut {
+        id: String,
+        path: String,
+        body: Option<Value>,
+    },
+    HttpDelete {
+        id: String,
+        path: String,
+    },
     TerminalSubscribe {
         process_id: String,
         cols: u16,
@@ -198,6 +207,8 @@ pub(crate) fn build_ws_payload(ws_id: u64, cmd: &NetCommand) -> Option<(String, 
         NetCommand::SignIn { .. }
         | NetCommand::HttpGet { .. }
         | NetCommand::HttpPost { .. }
+        | NetCommand::HttpPut { .. }
+        | NetCommand::HttpDelete { .. }
         | NetCommand::Reconnect => {
             return None;
         }

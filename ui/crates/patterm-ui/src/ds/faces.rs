@@ -7,6 +7,11 @@ use rune::Color;
 
 use super::tokens::{c, c_hex};
 
+/// All 15 status label colours in picker order (`STATUS_LABEL_COLORS` in `statusLabels.ts`):
+/// red, orange, amber, yellow, lime, green, teal, cyan, sky, blue, indigo, violet, purple,
+/// pink, graphite.
+pub const STATUS_COLORS: [StatusLabelColor; 15] = StatusLabelColor::ALL;
+
 /// Resolved colours for a single `StatusLabelPill`.
 #[derive(Clone, Copy, Debug)]
 pub struct StatusLabelPalette {

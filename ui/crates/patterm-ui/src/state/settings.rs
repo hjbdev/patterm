@@ -1,0 +1,1589 @@
+//! Settings surface state: the section rail, each page's records, their editors, and the
+//! live HTTP loaders and mutations behind them.
+//!
+//! Every mutation updates local state first. Connected to a live server it also sends the
+//! matching request (`settings:*` reply IDs) and adopts the server's answer; in the offline
+//! demo the local change is the whole story. Demo fixtures exist only in
+//! [`SettingsUiState::demo`]; [`SettingsUiState::live`] starts empty.
+
+use std::collections::BTreeMap;
+
+use patterm_protocol::bots::{
+    ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotPurview, BotSettings,
+    default_assistant_look,
+};
+use patterm_protocol::harnesses::{
+    HarnessId, HarnessInstallation, HarnessList, HarnessPreset, HarnessPresetSettings,
+    HarnessStatus,
+};
+use patterm_protocol::hosts::{
+    HostIdentity, HostOverview, PeerDirection, PeerHost, PeerLinkState, PeerLinkStatus, ProjectLink,
+};
+use patterm_protocol::mcp_servers::{
+    McpAuth, McpDelivery, McpServerList, McpServerView, McpTransport, SaveMcpServer,
+    SaveMcpTransport,
+};
+use patterm_protocol::notifications::{DeliveryLevel, NotificationSettings, NotificationUrgency};
+use patterm_protocol::settings::{
+    AppearanceSettings, DiffViewer, FontFamily, TerminalFontPreset, UiFontPreset,
+};
+use patterm_protocol::status_labels::{
+    StatusLabel, StatusLabelColor, StatusLabelCreator, StatusLabelSettings,
+};
+use rune::TextEdit;
+use rune_kit::ComboboxState;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{AppState, ConnState, Tab, url_encode_component, uuid};
+use crate::net::NetCommand;
+
+/// Most labels the server keeps (`STATUS_LABEL_LIMIT`).
+pub const STATUS_LABEL_LIMIT: usize = 30;
+
+/// The MIT licence, embedded so Settings › About works offline.
+pub const LICENCE_TEXT: &str = include_str!("../../../../../LICENSE");
+
+const PACKAGE_JSON: &str = include_str!("../../../../../package.json");
+
+/// The Patterm release this build belongs to, read from the root `package.json`.
+pub fn patterm_version() -> &'static str {
+    PACKAGE_JSON
+        .lines()
+        .find_map(|line| {
+            let rest = line.trim().strip_prefix("\"version\":")?;
+            Some(rest.trim().trim_end_matches(',').trim_matches('"'))
+        })
+        .unwrap_or("dev")
+}
+
+/// The settings pages, in rail order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SettingsSection {
+    LookAndFeel,
+    StatusLabels,
+    Bots,
+    Harnesses,
+    McpServers,
+    HostsAndAccess,
+    Notifications,
+    About,
+}
+
+impl SettingsSection {
+    pub const ALL: [Self; 8] = [
+        Self::LookAndFeel,
+        Self::Harnesses,
+        Self::Bots,
+        Self::StatusLabels,
+        Self::Notifications,
+        Self::McpServers,
+        Self::HostsAndAccess,
+        Self::About,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LookAndFeel => "Look & feel",
+            Self::StatusLabels => "Status labels",
+            Self::Bots => "Bots",
+            Self::Harnesses => "Harnesses",
+            Self::McpServers => "MCP servers",
+            Self::HostsAndAccess => "Hosts & access",
+            Self::Notifications => "Notifications",
+            Self::About => "About",
+        }
+    }
+
+    /// The rail group heading the page sits under (`SettingsPage.vue` `GROUPS`).
+    pub fn group(self) -> &'static str {
+        match self {
+            Self::LookAndFeel => "Workspace",
+            Self::Harnesses | Self::Bots | Self::StatusLabels => "Agents",
+            Self::Notifications => "Activity",
+            Self::McpServers | Self::HostsAndAccess => "Connections",
+            Self::About => "System",
+        }
+    }
+
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::LookAndFeel => "look",
+            Self::StatusLabels => "status-labels",
+            Self::Bots => "bots",
+            Self::Harnesses => "harnesses",
+            Self::McpServers => "mcp",
+            Self::HostsAndAccess => "hosts",
+            Self::Notifications => "notifications",
+            Self::About => "about",
+        }
+    }
+}
+
+/// The Add/Edit status label dialog.
+#[derive(Clone, Debug)]
+pub struct LabelEditor {
+    pub id: Option<String>,
+    pub name: TextEdit,
+    pub color: StatusLabelColor,
+    pub description: TextEdit,
+    pub error: Option<String>,
+}
+
+/// Which user projects a bot reaches, as the editor offers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BotScope {
+    None,
+    Named,
+    All,
+}
+
+/// The Add/Edit bot dialog.
+#[derive(Clone, Debug)]
+pub struct BotEditor {
+    pub id: Option<String>,
+    pub name: TextEdit,
+    pub harness: HarnessId,
+    pub model: TextEdit,
+    pub scope: BotScope,
+    pub enabled: bool,
+    pub assistant: bool,
+    pub error: Option<String>,
+}
+
+/// The Add/Edit model preset dialog.
+#[derive(Clone, Debug)]
+pub struct PresetEditor {
+    pub id: Option<String>,
+    pub harness: HarnessId,
+    pub name: TextEdit,
+    pub model: TextEdit,
+    pub reasoning: TextEdit,
+    pub make_default: bool,
+    pub error: Option<String>,
+}
+
+/// How a new MCP server is reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum McpKind {
+    Stdio,
+    Http,
+}
+
+/// The Add MCP server dialog.
+#[derive(Clone, Debug)]
+pub struct McpEditor {
+    pub name: TextEdit,
+    pub kind: McpKind,
+    /// The command line (stdio) or URL (HTTP).
+    pub target: TextEdit,
+    pub delivery: McpDelivery,
+    pub error: Option<String>,
+}
+
+/// A destructive action waiting on the owner's confirmation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsConfirm {
+    Unpair { host_id: String, name: String },
+    RemoveMcp { id: String, name: String },
+}
+
+/// `GET`/`PUT /api/settings/bots`: the list and the revision the next save sends back.
+#[derive(Clone, Debug, Default, Deserialize)]
+struct BotsRead {
+    #[serde(flatten)]
+    settings: BotSettings,
+    #[serde(default)]
+    revision: Option<String>,
+    #[serde(default)]
+    remote: Vec<Bot>,
+}
+
+/// Settings state held on `AppState`.
+pub struct SettingsUiState {
+    pub section: SettingsSection,
+    /// Phone layout: the section list shows instead of a page.
+    pub mobile_list_open: bool,
+    pub error: Option<String>,
+    loaded: bool,
+
+    // Look & feel
+    pub appearance: AppearanceSettings,
+    pub ui_font_combo: ComboboxState,
+    pub terminal_font_combo: ComboboxState,
+    pub ui_font_custom: TextEdit,
+    pub terminal_font_custom: TextEdit,
+
+    // Status labels
+    pub labels: Vec<StatusLabel>,
+    pub label_editor: Option<LabelEditor>,
+
+    // Bots
+    pub bots: Vec<Bot>,
+    pub remote_bots: Vec<Bot>,
+    pub bot_user_name: Option<String>,
+    bots_revision: Option<String>,
+    pub bot_editor: Option<BotEditor>,
+
+    // Harnesses & presets
+    pub harnesses: Vec<HarnessInstallation>,
+    pub presets: HarnessPresetSettings,
+    pub preset_editor: Option<PresetEditor>,
+
+    // MCP servers
+    pub mcp_servers: Vec<McpServerView>,
+    pub mcp_editor: Option<McpEditor>,
+
+    // Hosts & access
+    pub hosts: Option<HostOverview>,
+
+    // Notifications
+    pub notifications: NotificationSettings,
+
+    // About
+    pub licence_open: bool,
+
+    pub confirm: Option<SettingsConfirm>,
+}
+
+impl SettingsUiState {
+    /// Clean empty settings for a live server: nothing shows until the server answers.
+    pub fn live() -> Self {
+        Self {
+            section: SettingsSection::LookAndFeel,
+            mobile_list_open: true,
+            error: None,
+            loaded: false,
+            appearance: AppearanceSettings::default(),
+            ui_font_combo: ComboboxState::default(),
+            terminal_font_combo: ComboboxState::default(),
+            ui_font_custom: TextEdit::new(""),
+            terminal_font_custom: TextEdit::new(""),
+            labels: Vec::new(),
+            label_editor: None,
+            bots: Vec::new(),
+            remote_bots: Vec::new(),
+            bot_user_name: None,
+            bots_revision: None,
+            bot_editor: None,
+            harnesses: Vec::new(),
+            presets: HarnessPresetSettings {
+                presets: Vec::new(),
+                default_preset_id_by_harness: Default::default(),
+            },
+            preset_editor: None,
+            mcp_servers: Vec::new(),
+            mcp_editor: None,
+            hosts: None,
+            notifications: NotificationSettings::default(),
+            licence_open: false,
+            confirm: None,
+        }
+    }
+
+    /// Wipe every demo record so live hydration starts clean, keeping the open page.
+    pub fn reset_for_live(&mut self) {
+        let section = self.section;
+        let list = self.mobile_list_open;
+        *self = Self::live();
+        self.section = section;
+        self.mobile_list_open = list;
+    }
+
+    /// Offline demo fixtures for every page.
+    pub fn demo() -> Self {
+        let mut st = Self::live();
+        st.loaded = true;
+        st.mobile_list_open = false;
+        st.appearance.ui_font.preset = UiFontPreset::Custom;
+        st.appearance.ui_font.custom_family = font_family("Aptos, ui-sans-serif, system-ui");
+        st.ui_font_custom = TextEdit::new("Aptos, ui-sans-serif, system-ui");
+        st.appearance.personal_project = true;
+        st.appearance.conversation_tool_names = true;
+
+        st.labels = vec![
+            demo_label(
+                "label_review",
+                "Waiting for review",
+                StatusLabelColor::Amber,
+                "A review of your work is running and you are waiting for its findings.",
+                StatusLabelCreator::User,
+            ),
+            demo_label(
+                "label_ci",
+                "Waiting for CI",
+                StatusLabelColor::Green,
+                "A pull request is open and CI is still running.",
+                StatusLabelCreator::User,
+            ),
+            demo_label(
+                "label_input",
+                "Needs your input",
+                StatusLabelColor::Red,
+                "You need a decision or a credential from the user.",
+                StatusLabelCreator::Agent,
+            ),
+        ];
+
+        let mut assistant = new_bot(ASSISTANT_BOT_ID, "Assistant", HarnessId::Codex);
+        assistant.model = Some("gpt-5.4".into());
+        assistant.purview = BotPurview::All;
+        let mut scout = new_bot("bot_scout", "Scout", HarnessId::Claude);
+        scout.model = Some("claude-opus-4-6".into());
+        scout.purview = BotPurview::Projects {
+            project_ids: vec!["proj_patterm".into(), "proj_rune".into()],
+        };
+        let mut night = new_bot("bot_night", "Night shift", HarnessId::OpenCode);
+        night.enabled = false;
+        st.bots = vec![assistant, scout, night];
+        st.bots_revision = Some("demo".into());
+
+        st.harnesses = vec![
+            demo_harness(
+                HarnessId::Claude,
+                "/usr/bin/claude",
+                Some("2.4.1"),
+                HarnessStatus::Available,
+            ),
+            demo_harness(
+                HarnessId::Codex,
+                "/usr/bin/codex",
+                Some("0.98.0"),
+                HarnessStatus::Available,
+            ),
+            demo_harness(
+                HarnessId::OpenCode,
+                "/home/me/.local/bin/opencode",
+                Some("1.3.7"),
+                HarnessStatus::Available,
+            ),
+            demo_harness(HarnessId::Agy, "", None, HarnessStatus::Missing),
+        ];
+        let mut presets = HarnessPresetSettings::seeded();
+        presets.presets.push(HarnessPreset {
+            id: "preset_opus_high".into(),
+            harness: HarnessId::Claude,
+            name: "Opus deep".into(),
+            model: Some("claude-opus-4-6".into()),
+            reasoning: Some("high".into()),
+            service_tier: None,
+            look: None,
+        });
+        presets.presets.push(HarnessPreset {
+            id: "preset_codex_fast".into(),
+            harness: HarnessId::Codex,
+            name: "Fast".into(),
+            model: Some("gpt-5.4".into()),
+            reasoning: Some("low".into()),
+            service_tier: Some("priority".into()),
+            look: None,
+        });
+        presets
+            .default_preset_id_by_harness
+            .set(HarnessId::Claude, Some("preset_opus_high".into()));
+        st.presets = presets;
+
+        st.mcp_servers = vec![
+            demo_mcp(
+                "mcp_linear",
+                "linear",
+                true,
+                McpDelivery::Codemode,
+                McpTransport::Http {
+                    url: "https://mcp.linear.app/mcp".into(),
+                    headers: BTreeMap::new(),
+                    auth: McpAuth::Oauth,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
+                    oauth_scopes: None,
+                },
+            ),
+            demo_mcp(
+                "mcp_fs",
+                "filesystem",
+                true,
+                McpDelivery::Direct,
+                McpTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec![
+                        "-y".into(),
+                        "@modelcontextprotocol/server-filesystem".into(),
+                    ],
+                    env: BTreeMap::new(),
+                },
+            ),
+            demo_mcp(
+                "mcp_sentry",
+                "sentry",
+                false,
+                McpDelivery::Codemode,
+                McpTransport::Http {
+                    url: "https://mcp.sentry.dev/mcp".into(),
+                    headers: BTreeMap::new(),
+                    auth: McpAuth::None,
+                    oauth_client_id: None,
+                    oauth_client_secret: None,
+                    oauth_scopes: None,
+                },
+            ),
+        ];
+
+        st.hosts = Some(HostOverview {
+            identity: HostIdentity {
+                host_id: "host_local".into(),
+                name: "workstation".into(),
+            },
+            accepts_pairing: true,
+            pairing_blocked: None,
+            password_set: true,
+            peers: vec![
+                demo_peer("host_mac", "mac-studio", PeerLinkState::Connected, 2),
+                demo_peer("host_laptop", "travel-laptop", PeerLinkState::Offline, 0),
+            ],
+        });
+
+        st.notifications.quiet_routine_turns = true;
+        st
+    }
+}
+
+fn demo_label(
+    id: &str,
+    name: &str,
+    color: StatusLabelColor,
+    description: &str,
+    created_by: StatusLabelCreator,
+) -> StatusLabel {
+    StatusLabel {
+        id: id.into(),
+        name: name.into(),
+        color,
+        description: description.into(),
+        created_by,
+    }
+}
+
+fn demo_harness(
+    harness: HarnessId,
+    path: &str,
+    version: Option<&str>,
+    status: HarnessStatus,
+) -> HarnessInstallation {
+    HarnessInstallation {
+        id: format!("harness_{}", harness.as_str()),
+        harness,
+        executable_path: path.into(),
+        version: version.map(str::to_owned),
+        status,
+        discovered_at: "2026-12-08T09:00:00Z".into(),
+        last_checked_at: "2026-12-10T09:00:00Z".into(),
+        capabilities: None,
+    }
+}
+
+fn demo_mcp(
+    id: &str,
+    name: &str,
+    enabled: bool,
+    delivery: McpDelivery,
+    transport: McpTransport,
+) -> McpServerView {
+    McpServerView {
+        id: id.into(),
+        name: name.into(),
+        enabled,
+        delivery,
+        transport,
+        override_count: 0,
+        created_at: "2026-12-01T10:00:00Z".into(),
+        updated_at: "2026-12-09T10:00:00Z".into(),
+        sign_in: None,
+    }
+}
+
+fn demo_peer(id: &str, name: &str, state: PeerLinkState, links: usize) -> PeerHost {
+    PeerHost {
+        host_id: id.into(),
+        name: name.into(),
+        direction: PeerDirection::Outbound,
+        url: Some(format!("https://{name}.tailnet.example")),
+        grant_id: None,
+        show_agents: true,
+        created_at: "2026-11-20T10:00:00Z".into(),
+        last_connected_at: Some("2026-12-10T09:00:00Z".into()),
+        last_error: None,
+        link: PeerLinkStatus {
+            state,
+            error: None,
+            since: "2026-12-10T09:00:00Z".into(),
+        },
+        projects: (0..links)
+            .map(|i| ProjectLink {
+                host_id: id.into(),
+                project_id: format!("proj_{i}"),
+                project_name: format!("project-{i}"),
+                remote_project_id: format!("remote_{i}"),
+                remote_project_name: format!("project-{i}"),
+                created_at: "2026-11-20T10:00:00Z".into(),
+            })
+            .collect(),
+    }
+}
+
+/// A new bot with the settings `BotSettings.vue` gives one.
+fn new_bot(id: &str, name: &str, harness: HarnessId) -> Bot {
+    Bot {
+        id: id.into(),
+        name: name.into(),
+        host: None,
+        harness,
+        model: None,
+        reasoning: None,
+        service_tier: None,
+        avatar: BotAvatar {
+            kind: BotAvatarKind::Face,
+            look: default_assistant_look(),
+            emoji: None,
+            picture: None,
+        },
+        purview: BotPurview::None,
+        instructions: String::new(),
+        enabled: true,
+        memory: true,
+        memory_budget_tokens: 4000,
+        voice: Default::default(),
+        digests: false,
+        focus: false,
+        requests: false,
+        discord: Default::default(),
+    }
+}
+
+/// A trimmed CSS font family, via the protocol's checked deserialiser.
+pub fn font_family(value: &str) -> FontFamily {
+    serde_json::from_value(Value::String(value.to_owned())).unwrap_or_default()
+}
+
+/// The kebab-case wire name of a serde unit enum, such as `jetbrains-nerd`.
+pub fn wire_name<T: serde::Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_default()
+}
+
+pub const UI_FONTS: [(UiFontPreset, &str); 6] = [
+    (UiFontPreset::Inter, "Inter"),
+    (UiFontPreset::Geist, "Geist"),
+    (UiFontPreset::FiraSans, "Fira Sans"),
+    (UiFontPreset::IbmPlexSans, "IBM Plex Sans"),
+    (UiFontPreset::System, "System"),
+    (UiFontPreset::Custom, "Custom"),
+];
+
+pub const TERMINAL_FONTS: [(TerminalFontPreset, &str); 10] = [
+    (
+        TerminalFontPreset::JetbrainsNerd,
+        "JetBrains Mono Nerd Font",
+    ),
+    (TerminalFontPreset::JetbrainsMono, "JetBrains Mono"),
+    (TerminalFontPreset::GeistMono, "Geist Mono"),
+    (TerminalFontPreset::FiraCode, "Fira Code"),
+    (TerminalFontPreset::Iosevka, "Iosevka"),
+    (TerminalFontPreset::IbmPlexMono, "IBM Plex Mono"),
+    (TerminalFontPreset::SourceCodePro, "Source Code Pro"),
+    (TerminalFontPreset::ComicMono, "Comic Mono"),
+    (TerminalFontPreset::SystemMono, "System monospace"),
+    (TerminalFontPreset::Custom, "Custom"),
+];
+
+pub fn harness_label(harness: HarnessId) -> &'static str {
+    match harness {
+        HarnessId::Claude => "Claude Code",
+        HarnessId::Codex => "Codex",
+        HarnessId::OpenCode => "OpenCode",
+        HarnessId::Agy => "Antigravity",
+    }
+}
+
+pub fn purview_label(purview: &BotPurview) -> String {
+    match purview {
+        BotPurview::None => "No projects".into(),
+        BotPurview::All => "All projects".into(),
+        BotPurview::Projects { project_ids } => match project_ids.len() {
+            1 => "1 project".into(),
+            n => format!("{n} projects"),
+        },
+    }
+}
+
+/// The notification sources Settings lists, with their labels.
+pub const NOTIFICATION_SOURCES: [(&str, &str); 7] = [
+    ("agent_requests", "Agent requests"),
+    ("integrated_permission", "Permission prompts"),
+    ("integrated_turn_finished", "Finished turns"),
+    ("agent_failures", "Agent failures"),
+    ("process_terminal", "Process exits"),
+    ("process_failures", "Process failures"),
+    ("process_bells", "Terminal bells"),
+];
+
+pub fn source_level(n: &NotificationSettings, key: &str) -> DeliveryLevel {
+    let s = &n.sources;
+    match key {
+        "agent_requests" => s.agent_requests,
+        "integrated_permission" => s.integrated_permission,
+        "integrated_turn_finished" => s.integrated_turn_finished,
+        "agent_failures" => s.agent_failures,
+        "process_terminal" => s.process_terminal,
+        "process_failures" => s.process_failures,
+        _ => s.process_bells,
+    }
+}
+
+fn set_source_level(n: &mut NotificationSettings, key: &str, level: DeliveryLevel) {
+    let s = &mut n.sources;
+    let slot = match key {
+        "agent_requests" => &mut s.agent_requests,
+        "integrated_permission" => &mut s.integrated_permission,
+        "integrated_turn_finished" => &mut s.integrated_turn_finished,
+        "agent_failures" => &mut s.agent_failures,
+        "process_terminal" => &mut s.process_terminal,
+        "process_failures" => &mut s.process_failures,
+        _ => &mut s.process_bells,
+    };
+    *slot = level;
+}
+
+fn save_transport(transport: &McpTransport) -> SaveMcpTransport {
+    match transport.clone() {
+        McpTransport::Stdio { command, args, env } => {
+            SaveMcpTransport::Stdio { command, args, env }
+        }
+        McpTransport::Http {
+            url,
+            headers,
+            auth,
+            oauth_client_id,
+            oauth_client_secret,
+            oauth_scopes,
+        } => SaveMcpTransport::Http {
+            url,
+            headers,
+            auth,
+            oauth_client_id,
+            oauth_client_secret,
+            oauth_scopes,
+        },
+    }
+}
+
+impl AppState {
+    fn settings_live(&self) -> bool {
+        self.conn == ConnState::Live && self.net.is_some()
+    }
+
+    fn settings_send(&self, cmd: NetCommand) {
+        if self.conn != ConnState::Live {
+            return;
+        }
+        if let Some(net) = &self.net {
+            net.send(cmd);
+        }
+    }
+
+    fn settings_get(&self, id: &str, path: &str) {
+        self.settings_send(NetCommand::HttpGet {
+            id: format!("settings:{id}"),
+            path: path.into(),
+        });
+    }
+
+    /// Open Settings on a page.
+    pub fn open_settings(&mut self, section: SettingsSection) {
+        self.settings.section = section;
+        self.settings.mobile_list_open = false;
+        self.open_tab(Tab::Settings);
+    }
+
+    /// Phone: open Settings on its section list.
+    pub fn open_mobile_settings(&mut self) {
+        self.settings.mobile_list_open = true;
+        self.open_mobile_tab(Tab::Settings);
+    }
+
+    pub fn settings_select(&mut self, section: SettingsSection) {
+        self.settings.section = section;
+        self.settings.mobile_list_open = false;
+        self.settings.confirm = None;
+    }
+
+    /// Load every page's records once per connection.
+    pub fn ensure_settings_loaded(&mut self) {
+        if self.settings.loaded || !self.settings_live() {
+            return;
+        }
+        self.settings.loaded = true;
+        self.settings.error = None;
+        self.settings_get("appearance", "/api/settings/appearance");
+        self.settings_get("labels", "/api/settings/status-labels");
+        self.settings_get("bots", "/api/settings/bots");
+        self.settings_get("harnesses", "/api/harnesses");
+        self.settings_get("presets", "/api/settings/harness-presets");
+        self.settings_get("mcp", "/api/mcp-servers");
+        self.settings_get("hosts", "/api/hosts");
+        self.settings_get("notifications", "/api/settings/notifications");
+    }
+
+    /// A new connection reads settings again.
+    pub(crate) fn settings_on_connected(&mut self) {
+        self.settings.loaded = false;
+        if self.tab == Tab::Settings {
+            self.ensure_settings_loaded();
+        }
+    }
+
+    pub(crate) fn settings_on_net_reply(
+        &mut self,
+        id: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        let kind = id.strip_prefix("settings:").unwrap_or(id);
+        if !ok {
+            self.settings.error = Some(error.unwrap_or_else(|| "Settings request failed".into()));
+            // A failed write reloads the page's records so local state matches the server.
+            match kind {
+                "label_save" | "label_delete" => {
+                    self.settings_get("labels", "/api/settings/status-labels")
+                }
+                "bots_save" => self.settings_get("bots", "/api/settings/bots"),
+                "presets_save" => self.settings_get("presets", "/api/settings/harness-presets"),
+                "mcp_save" | "mcp_delete" => self.settings_get("mcp", "/api/mcp-servers"),
+                "appearance_save" => self.settings_get("appearance", "/api/settings/appearance"),
+                "notifications_save" => {
+                    self.settings_get("notifications", "/api/settings/notifications")
+                }
+                _ => {}
+            }
+            return;
+        }
+        if kind == "mcp_delete" {
+            self.settings_get("mcp", "/api/mcp-servers");
+            return;
+        }
+        let val = result.unwrap_or(Value::Null);
+        let st = &mut self.settings;
+        match kind {
+            "appearance" | "appearance_save" => {
+                if let Ok(a) = serde_json::from_value::<AppearanceSettings>(val) {
+                    st.ui_font_custom = TextEdit::new(a.ui_font.custom_family.as_str());
+                    st.terminal_font_custom = TextEdit::new(a.terminal_font.custom_family.as_str());
+                    st.appearance = a;
+                }
+            }
+            "labels" | "label_save" | "label_delete" => {
+                if let Ok(l) = serde_json::from_value::<StatusLabelSettings>(val) {
+                    st.labels = l.labels;
+                }
+            }
+            "bots" | "bots_save" => {
+                if let Ok(read) = serde_json::from_value::<BotsRead>(val) {
+                    st.bots = read.settings.bots;
+                    st.bot_user_name = read.settings.user_name;
+                    st.bots_revision = read.revision;
+                    if kind == "bots" {
+                        st.remote_bots = read.remote;
+                    }
+                }
+            }
+            "harnesses" => {
+                if let Ok(list) = serde_json::from_value::<HarnessList>(val) {
+                    st.harnesses = list.harnesses;
+                }
+            }
+            "presets" | "presets_save" => {
+                if let Ok(p) = serde_json::from_value::<HarnessPresetSettings>(val) {
+                    st.presets = p;
+                }
+            }
+            "mcp" => {
+                if let Ok(list) = serde_json::from_value::<McpServerList>(val) {
+                    st.mcp_servers = list.servers;
+                }
+            }
+            "mcp_save" => {
+                if let Ok(view) = serde_json::from_value::<McpServerView>(val) {
+                    if let Some(slot) = st.mcp_servers.iter_mut().find(|s| s.id == view.id) {
+                        *slot = view;
+                    } else {
+                        st.mcp_servers.retain(|s| !s.id.starts_with("pending_"));
+                        st.mcp_servers.push(view);
+                    }
+                }
+            }
+            "hosts" | "unpair" => {
+                if let Ok(h) = serde_json::from_value::<HostOverview>(val) {
+                    st.hosts = Some(h);
+                }
+            }
+            "notifications" | "notifications_save" => {
+                if let Ok(n) = serde_json::from_value::<NotificationSettings>(val) {
+                    st.notifications = n;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ── Look & feel ────────────────────────────────────────────────────────
+
+    fn settings_save_appearance(&mut self) {
+        let body = serde_json::to_value(&self.settings.appearance).ok();
+        self.settings_send(NetCommand::HttpPut {
+            id: "settings:appearance_save".into(),
+            path: "/api/settings/appearance".into(),
+            body,
+        });
+    }
+
+    pub fn settings_set_personal_project(&mut self, on: bool) {
+        self.settings.appearance.personal_project = on;
+        self.settings_save_appearance();
+    }
+
+    pub fn settings_set_tool_names(&mut self, on: bool) {
+        self.settings.appearance.conversation_tool_names = on;
+        self.settings_save_appearance();
+    }
+
+    pub fn settings_set_import_toasts(&mut self, on: bool) {
+        self.settings.appearance.history_import_toasts = on;
+        self.settings_save_appearance();
+    }
+
+    pub fn settings_set_terminal_container(&mut self, on: bool) {
+        self.settings.appearance.terminal_container = on;
+        self.settings_save_appearance();
+    }
+
+    pub fn settings_set_ui_font(&mut self, wire: &str) {
+        if let Some((preset, _)) = UI_FONTS.iter().find(|(p, _)| wire_name(p) == wire) {
+            self.settings.appearance.ui_font.preset = *preset;
+            self.settings_save_appearance();
+        }
+    }
+
+    pub fn settings_set_terminal_font(&mut self, wire: &str) {
+        if let Some((preset, _)) = TERMINAL_FONTS.iter().find(|(p, _)| wire_name(p) == wire) {
+            self.settings.appearance.terminal_font.preset = *preset;
+            self.settings_save_appearance();
+        }
+    }
+
+    /// Applies the custom font fields as typed; saves on Enter.
+    pub fn settings_sync_custom_fonts(&mut self, save: bool) {
+        let ui = font_family(&self.settings.ui_font_custom.text);
+        let term = font_family(&self.settings.terminal_font_custom.text);
+        self.settings.appearance.ui_font.custom_family = ui;
+        self.settings.appearance.terminal_font.custom_family = term;
+        if save {
+            self.settings_save_appearance();
+        }
+    }
+
+    pub fn settings_set_diff_viewer(&mut self, viewer: DiffViewer) {
+        self.settings.appearance.diff_viewer = viewer;
+        self.settings_save_appearance();
+    }
+
+    // ── Status labels ──────────────────────────────────────────────────────
+
+    pub fn settings_add_label(&mut self) {
+        let used: Vec<StatusLabelColor> = self.settings.labels.iter().map(|l| l.color).collect();
+        let color = StatusLabelColor::ALL
+            .into_iter()
+            .find(|c| !used.contains(c))
+            .unwrap_or(StatusLabelColor::Blue);
+        self.settings.label_editor = Some(LabelEditor {
+            id: None,
+            name: TextEdit::new(""),
+            color,
+            description: TextEdit::new(""),
+            error: None,
+        });
+    }
+
+    pub fn settings_edit_label(&mut self, id: &str) {
+        let Some(label) = self.settings.labels.iter().find(|l| l.id == id) else {
+            return;
+        };
+        self.settings.label_editor = Some(LabelEditor {
+            id: Some(label.id.clone()),
+            name: TextEdit::new(label.name.as_str()),
+            color: label.color,
+            description: TextEdit::new(label.description.as_str()),
+            error: None,
+        });
+    }
+
+    pub fn settings_close_label_editor(&mut self) {
+        self.settings.label_editor = None;
+    }
+
+    pub fn settings_pick_label_color(&mut self, color: StatusLabelColor) {
+        if let Some(ed) = self.settings.label_editor.as_mut() {
+            ed.color = color;
+        }
+    }
+
+    pub fn settings_apply_label_editor(&mut self) {
+        let Some(ed) = self.settings.label_editor.as_mut() else {
+            return;
+        };
+        let name = ed.name.text.trim().to_owned();
+        if name.is_empty() {
+            ed.error = Some("Give the label a name.".into());
+            return;
+        }
+        if name.chars().count() > 40 {
+            ed.error = Some("A label name has at most 40 characters.".into());
+            return;
+        }
+        let id = ed.id.clone();
+        if self
+            .settings
+            .labels
+            .iter()
+            .any(|l| Some(&l.id) != id.as_ref() && l.name.to_lowercase() == name.to_lowercase())
+        {
+            ed.error = Some(format!("There is already a label called {name}."));
+            return;
+        }
+        let color = ed.color;
+        let description = ed.description.text.trim().to_owned();
+        self.settings.label_editor = None;
+
+        let live = self.settings_live();
+        match &id {
+            Some(id) => {
+                if let Some(label) = self.settings.labels.iter_mut().find(|l| &l.id == id) {
+                    label.name = name.clone();
+                    label.color = color;
+                    label.description = description.clone();
+                }
+            }
+            // Live, a new label appears once the server gives it an ID.
+            None if !live => self.settings.labels.push(StatusLabel {
+                id: format!("label_{}", uuid::new_v4()),
+                name: name.clone(),
+                color,
+                description: description.clone(),
+                created_by: StatusLabelCreator::User,
+            }),
+            None => {}
+        }
+        self.settings_send(NetCommand::HttpPost {
+            id: "settings:label_save".into(),
+            path: "/api/settings/status-labels".into(),
+            body: Some(json!({
+                "id": id,
+                "name": name,
+                "color": color.as_str(),
+                "description": description,
+            })),
+        });
+    }
+
+    pub fn settings_delete_label(&mut self, id: &str) {
+        self.settings.labels.retain(|l| l.id != id);
+        self.settings_send(NetCommand::HttpDelete {
+            id: "settings:label_delete".into(),
+            path: format!("/api/settings/status-labels/{}", url_encode_component(id)),
+        });
+    }
+
+    // ── Bots ───────────────────────────────────────────────────────────────
+
+    fn settings_save_bots(&mut self) {
+        let body = json!({
+            "bots": self.settings.bots,
+            "revision": self.settings.bots_revision,
+        });
+        self.settings_send(NetCommand::HttpPut {
+            id: "settings:bots_save".into(),
+            path: "/api/settings/bots".into(),
+            body: Some(body),
+        });
+    }
+
+    pub fn settings_toggle_bot(&mut self, id: &str) {
+        if let Some(bot) = self.settings.bots.iter_mut().find(|b| b.id == id) {
+            bot.enabled = !bot.enabled;
+            self.settings_save_bots();
+        }
+    }
+
+    pub fn settings_add_bot(&mut self) {
+        self.settings.bot_editor = Some(BotEditor {
+            id: None,
+            name: TextEdit::new(""),
+            harness: HarnessId::Codex,
+            model: TextEdit::new(""),
+            scope: BotScope::None,
+            enabled: true,
+            assistant: false,
+            error: None,
+        });
+    }
+
+    pub fn settings_edit_bot(&mut self, id: &str) {
+        let Some(bot) = self.settings.bots.iter().find(|b| b.id == id) else {
+            return;
+        };
+        self.settings.bot_editor = Some(BotEditor {
+            id: Some(bot.id.clone()),
+            name: TextEdit::new(bot.name.as_str()),
+            harness: bot.harness,
+            model: TextEdit::new(bot.model.as_deref().unwrap_or("")),
+            scope: match bot.purview {
+                BotPurview::None => BotScope::None,
+                BotPurview::All => BotScope::All,
+                BotPurview::Projects { .. } => BotScope::Named,
+            },
+            enabled: bot.enabled,
+            assistant: bot.id == ASSISTANT_BOT_ID,
+            error: None,
+        });
+    }
+
+    pub fn settings_close_bot_editor(&mut self) {
+        self.settings.bot_editor = None;
+    }
+
+    pub fn settings_apply_bot_editor(&mut self) {
+        let Some(ed) = self.settings.bot_editor.as_mut() else {
+            return;
+        };
+        let name = ed.name.text.trim().to_owned();
+        if name.is_empty() {
+            ed.error = Some("Give the bot a name.".into());
+            return;
+        }
+        let model = Some(ed.model.text.trim().to_owned()).filter(|m| !m.is_empty());
+        let (id, harness, scope, enabled) = (ed.id.clone(), ed.harness, ed.scope, ed.enabled);
+        self.settings.bot_editor = None;
+        let purview_for = |current: &BotPurview| match scope {
+            BotScope::None => BotPurview::None,
+            BotScope::All => BotPurview::All,
+            BotScope::Named => match current {
+                BotPurview::Projects { .. } => current.clone(),
+                _ => BotPurview::Projects {
+                    project_ids: Vec::new(),
+                },
+            },
+        };
+        match id {
+            Some(id) => {
+                if let Some(bot) = self.settings.bots.iter_mut().find(|b| b.id == id) {
+                    if bot.harness != harness {
+                        bot.reasoning = None;
+                        bot.service_tier = None;
+                    }
+                    bot.name = name;
+                    bot.harness = harness;
+                    bot.model = model;
+                    bot.purview = purview_for(&bot.purview);
+                    bot.enabled = enabled;
+                }
+            }
+            None => {
+                let mut bot = new_bot(&format!("bot_{}", uuid::new_v4()), &name, harness);
+                bot.model = model;
+                bot.purview = purview_for(&BotPurview::None);
+                bot.enabled = enabled;
+                self.settings.bots.push(bot);
+            }
+        }
+        self.settings_save_bots();
+    }
+
+    pub fn settings_delete_bot(&mut self, id: &str) {
+        if id == ASSISTANT_BOT_ID {
+            return;
+        }
+        self.settings.bots.retain(|b| b.id != id);
+        self.settings.bot_editor = None;
+        self.settings_save_bots();
+    }
+
+    // ── Harnesses & presets ────────────────────────────────────────────────
+
+    fn settings_save_presets(&mut self) {
+        let body = serde_json::to_value(&self.settings.presets).ok();
+        self.settings_send(NetCommand::HttpPut {
+            id: "settings:presets_save".into(),
+            path: "/api/settings/harness-presets".into(),
+            body,
+        });
+    }
+
+    pub fn settings_make_default_preset(&mut self, id: &str) {
+        let Some(harness) = self
+            .settings
+            .presets
+            .presets
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.harness)
+        else {
+            return;
+        };
+        self.settings
+            .presets
+            .default_preset_id_by_harness
+            .set(harness, Some(id.to_owned()));
+        self.settings_save_presets();
+    }
+
+    pub fn settings_add_preset(&mut self, harness: HarnessId) {
+        self.settings.preset_editor = Some(PresetEditor {
+            id: None,
+            harness,
+            name: TextEdit::new(""),
+            model: TextEdit::new(""),
+            reasoning: TextEdit::new(""),
+            make_default: false,
+            error: None,
+        });
+    }
+
+    pub fn settings_edit_preset(&mut self, id: &str) {
+        let Some(p) = self.settings.presets.presets.iter().find(|p| p.id == id) else {
+            return;
+        };
+        let is_default = self
+            .settings
+            .presets
+            .default_preset_id_by_harness
+            .get(p.harness)
+            == Some(id);
+        self.settings.preset_editor = Some(PresetEditor {
+            id: Some(p.id.clone()),
+            harness: p.harness,
+            name: TextEdit::new(p.name.as_str()),
+            model: TextEdit::new(p.model.as_deref().unwrap_or("")),
+            reasoning: TextEdit::new(p.reasoning.as_deref().unwrap_or("")),
+            make_default: is_default,
+            error: None,
+        });
+    }
+
+    pub fn settings_close_preset_editor(&mut self) {
+        self.settings.preset_editor = None;
+    }
+
+    pub fn settings_apply_preset_editor(&mut self) {
+        let Some(ed) = self.settings.preset_editor.as_mut() else {
+            return;
+        };
+        let name = ed.name.text.trim().to_owned();
+        if name.is_empty() {
+            ed.error = Some("Give the preset a name.".into());
+            return;
+        }
+        let model = Some(ed.model.text.trim().to_owned()).filter(|m| !m.is_empty());
+        let reasoning = Some(ed.reasoning.text.trim().to_owned()).filter(|m| !m.is_empty());
+        if reasoning.is_some() && model.is_none() {
+            ed.error = Some("Reasoning needs a model.".into());
+            return;
+        }
+        let (id, harness, make_default) = (ed.id.clone(), ed.harness, ed.make_default);
+        if self.settings.presets.presets.iter().any(|p| {
+            p.harness == harness
+                && Some(&p.id) != id.as_ref()
+                && p.name.to_lowercase() == name.to_lowercase()
+        }) {
+            if let Some(ed) = self.settings.preset_editor.as_mut() {
+                ed.error = Some(format!(
+                    "{} already has a preset called {name}.",
+                    harness_label(harness)
+                ));
+            }
+            return;
+        }
+        self.settings.preset_editor = None;
+        let id = match id {
+            Some(id) => {
+                if let Some(p) = self
+                    .settings
+                    .presets
+                    .presets
+                    .iter_mut()
+                    .find(|p| p.id == id)
+                {
+                    p.name = name;
+                    p.model = model;
+                    p.reasoning = reasoning;
+                }
+                id
+            }
+            None => {
+                let id = format!("preset_{}", uuid::new_v4());
+                self.settings.presets.presets.push(HarnessPreset {
+                    id: id.clone(),
+                    harness,
+                    name,
+                    model,
+                    reasoning,
+                    service_tier: None,
+                    look: None,
+                });
+                id
+            }
+        };
+        if make_default {
+            self.settings
+                .presets
+                .default_preset_id_by_harness
+                .set(harness, Some(id));
+        }
+        self.settings_save_presets();
+    }
+
+    pub fn settings_delete_preset(&mut self, id: &str) {
+        let Some(harness) = self
+            .settings
+            .presets
+            .presets
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| p.harness)
+        else {
+            return;
+        };
+        self.settings.presets.presets.retain(|p| p.id != id);
+        self.settings.preset_editor = None;
+        let defaults = &mut self.settings.presets.default_preset_id_by_harness;
+        if defaults.get(harness) == Some(id) {
+            let next = self
+                .settings
+                .presets
+                .presets
+                .iter()
+                .find(|p| p.harness == harness)
+                .map(|p| p.id.clone());
+            self.settings
+                .presets
+                .default_preset_id_by_harness
+                .set(harness, next);
+        }
+        self.settings_save_presets();
+    }
+
+    // ── MCP servers ────────────────────────────────────────────────────────
+
+    pub fn settings_toggle_mcp(&mut self, id: &str) {
+        let Some(server) = self.settings.mcp_servers.iter_mut().find(|s| s.id == id) else {
+            return;
+        };
+        server.enabled = !server.enabled;
+        let save = SaveMcpServer {
+            id: Some(server.id.clone()),
+            name: server.name.clone(),
+            enabled: server.enabled,
+            delivery: server.delivery,
+            transport: save_transport(&server.transport),
+        };
+        self.settings_send(NetCommand::HttpPost {
+            id: "settings:mcp_save".into(),
+            path: "/api/mcp-servers".into(),
+            body: serde_json::to_value(save).ok(),
+        });
+    }
+
+    pub fn settings_add_mcp(&mut self) {
+        self.settings.mcp_editor = Some(McpEditor {
+            name: TextEdit::new(""),
+            kind: McpKind::Http,
+            target: TextEdit::new(""),
+            delivery: McpDelivery::Codemode,
+            error: None,
+        });
+    }
+
+    pub fn settings_close_mcp_editor(&mut self) {
+        self.settings.mcp_editor = None;
+    }
+
+    pub fn settings_apply_mcp_editor(&mut self) {
+        let Some(ed) = self.settings.mcp_editor.as_mut() else {
+            return;
+        };
+        let name = ed.name.text.trim().to_owned();
+        let target = ed.target.text.trim().to_owned();
+        if name.is_empty() {
+            ed.error = Some("Give the server a name.".into());
+            return;
+        }
+        if !name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        {
+            ed.error = Some("Use letters, numbers, - and _ in the name.".into());
+            return;
+        }
+        let (transport, view) = match ed.kind {
+            McpKind::Http => {
+                if !(target.starts_with("https://") || target.starts_with("http://")) {
+                    ed.error = Some("Enter the server's http(s) URL.".into());
+                    return;
+                }
+                (
+                    SaveMcpTransport::Http {
+                        url: target.clone(),
+                        headers: BTreeMap::new(),
+                        auth: McpAuth::Oauth,
+                        oauth_client_id: None,
+                        oauth_client_secret: None,
+                        oauth_scopes: None,
+                    },
+                    McpTransport::Http {
+                        url: target,
+                        headers: BTreeMap::new(),
+                        auth: McpAuth::Oauth,
+                        oauth_client_id: None,
+                        oauth_client_secret: None,
+                        oauth_scopes: None,
+                    },
+                )
+            }
+            McpKind::Stdio => {
+                let mut parts = target.split_whitespace().map(str::to_owned);
+                let Some(command) = parts.next() else {
+                    ed.error = Some("Enter the command that starts the server.".into());
+                    return;
+                };
+                let args: Vec<String> = parts.collect();
+                (
+                    SaveMcpTransport::Stdio {
+                        command: command.clone(),
+                        args: args.clone(),
+                        env: BTreeMap::new(),
+                    },
+                    McpTransport::Stdio {
+                        command,
+                        args,
+                        env: BTreeMap::new(),
+                    },
+                )
+            }
+        };
+        let delivery = ed.delivery;
+        self.settings.mcp_editor = None;
+        let pending_id = if self.settings_live() {
+            format!("pending_{}", uuid::new_v4())
+        } else {
+            format!("mcp_{}", uuid::new_v4())
+        };
+        self.settings.mcp_servers.push(McpServerView {
+            id: pending_id,
+            name: name.clone(),
+            enabled: true,
+            delivery,
+            transport: view,
+            override_count: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+            sign_in: None,
+        });
+        let save = SaveMcpServer {
+            id: None,
+            name,
+            enabled: true,
+            delivery,
+            transport,
+        };
+        self.settings_send(NetCommand::HttpPost {
+            id: "settings:mcp_save".into(),
+            path: "/api/mcp-servers".into(),
+            body: serde_json::to_value(save).ok(),
+        });
+    }
+
+    // ── Hosts & confirmations ──────────────────────────────────────────────
+
+    pub fn settings_ask(&mut self, confirm: SettingsConfirm) {
+        self.settings.confirm = Some(confirm);
+    }
+
+    pub fn settings_cancel_confirm(&mut self) {
+        self.settings.confirm = None;
+    }
+
+    pub fn settings_run_confirm(&mut self) {
+        match self.settings.confirm.take() {
+            Some(SettingsConfirm::Unpair { host_id, .. }) => {
+                if let Some(h) = self.settings.hosts.as_mut() {
+                    h.peers.retain(|p| p.host_id != host_id);
+                }
+                self.settings_send(NetCommand::HttpDelete {
+                    id: "settings:unpair".into(),
+                    path: format!("/api/hosts/peers/{}", url_encode_component(&host_id)),
+                });
+            }
+            Some(SettingsConfirm::RemoveMcp { id, .. }) => {
+                self.settings.mcp_servers.retain(|s| s.id != id);
+                self.settings_send(NetCommand::HttpDelete {
+                    id: "settings:mcp_delete".into(),
+                    path: format!("/api/mcp-servers/{}", url_encode_component(&id)),
+                });
+            }
+            None => {}
+        }
+    }
+
+    // ── Notifications ──────────────────────────────────────────────────────
+
+    fn settings_save_notifications(&mut self) {
+        let body = serde_json::to_value(&self.settings.notifications).ok();
+        self.settings_send(NetCommand::HttpPut {
+            id: "settings:notifications_save".into(),
+            path: "/api/settings/notifications".into(),
+            body,
+        });
+    }
+
+    pub fn settings_set_source(&mut self, key: &str, level: DeliveryLevel) {
+        set_source_level(&mut self.settings.notifications, key, level);
+        self.settings_save_notifications();
+    }
+
+    pub fn settings_set_urgency(&mut self, urgency: NotificationUrgency) {
+        self.settings.notifications.minimum_urgency = urgency;
+        self.settings_save_notifications();
+    }
+
+    pub fn settings_toggle_notification(&mut self, key: &str) {
+        let n = &mut self.settings.notifications;
+        match key {
+            "toasts" => n.toasts = !n.toasts,
+            "subagents" => n.subagent_notifications = !n.subagent_notifications,
+            "quiet" => n.quiet_routine_turns = !n.quiet_routine_turns,
+            _ => return,
+        }
+        self.settings_save_notifications();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_settings_start_empty_and_demo_fills_every_page() {
+        let live = SettingsUiState::live();
+        assert!(live.labels.is_empty());
+        assert!(live.bots.is_empty());
+        assert!(live.harnesses.is_empty());
+        assert!(live.presets.presets.is_empty());
+        assert!(live.mcp_servers.is_empty());
+        assert!(live.hosts.is_none());
+        assert!(live.label_editor.is_none());
+        assert!(live.ui_font_custom.text.is_empty());
+
+        let demo = SettingsUiState::demo();
+        assert_eq!(demo.labels.len(), 3);
+        assert!(
+            demo.labels
+                .iter()
+                .any(|l| l.created_by == StatusLabelCreator::Agent)
+        );
+        assert!(!demo.bots.is_empty() && !demo.mcp_servers.is_empty());
+        assert!(demo.hosts.as_ref().is_some_and(|h| !h.peers.is_empty()));
+
+        let mut reset = SettingsUiState::demo();
+        reset.section = SettingsSection::Bots;
+        reset.reset_for_live();
+        assert!(reset.labels.is_empty() && reset.bots.is_empty() && reset.hosts.is_none());
+        assert_eq!(reset.section, SettingsSection::Bots);
+    }
+
+    #[test]
+    fn demo_label_editor_validates_and_saves_locally() {
+        let mut s = AppState::demo();
+        s.settings_add_label();
+        // The new label takes a colour no label uses yet.
+        let color = s.settings.label_editor.as_ref().unwrap().color;
+        assert!(!s.settings.labels.iter().any(|l| l.color == color));
+        s.settings_apply_label_editor();
+        assert!(
+            s.settings.label_editor.as_ref().unwrap().error.is_some(),
+            "empty name refused"
+        );
+        s.settings.label_editor.as_mut().unwrap().name = TextEdit::new("waiting for CI");
+        s.settings_apply_label_editor();
+        assert!(
+            s.settings.label_editor.as_ref().unwrap().error.is_some(),
+            "duplicate name refused ignoring case"
+        );
+        s.settings.label_editor.as_mut().unwrap().name = TextEdit::new("Blocked on deploy");
+        s.settings_pick_label_color(StatusLabelColor::Graphite);
+        s.settings_apply_label_editor();
+        assert!(s.settings.label_editor.is_none());
+        let added = s.settings.labels.last().unwrap();
+        assert_eq!(added.name, "Blocked on deploy");
+        assert_eq!(added.color, StatusLabelColor::Graphite);
+
+        let id = added.id.clone();
+        s.settings_delete_label(&id);
+        assert!(!s.settings.labels.iter().any(|l| l.id == id));
+    }
+
+    #[test]
+    fn live_replies_hydrate_each_page() {
+        let mut s = AppState::live();
+        s.settings_on_net_reply(
+            "settings:labels",
+            true,
+            Some(json!({ "labels": [{ "id": "l1", "name": "Review", "color": "violet", "description": "", "createdBy": "agent" }] })),
+            None,
+        );
+        assert_eq!(s.settings.labels.len(), 1);
+        assert_eq!(s.settings.labels[0].created_by, StatusLabelCreator::Agent);
+
+        s.settings_on_net_reply(
+            "settings:hosts",
+            true,
+            Some(json!({
+                "self": { "host_id": "h", "name": "box" },
+                "accepts_pairing": true,
+                "pairing_blocked": null,
+                "password_set": false,
+                "peers": []
+            })),
+            None,
+        );
+        assert_eq!(s.settings.hosts.as_ref().unwrap().identity.name, "box");
+
+        s.settings_on_net_reply(
+            "settings:bots_save",
+            false,
+            None,
+            Some("Revision conflict".into()),
+        );
+        assert_eq!(s.settings.error.as_deref(), Some("Revision conflict"));
+    }
+
+    #[test]
+    fn version_reads_from_package_json() {
+        assert!(
+            patterm_version()
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())
+        );
+        assert!(LICENCE_TEXT.contains("MIT"));
+    }
+}
