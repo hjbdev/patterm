@@ -9,7 +9,7 @@ use crate::components;
 use crate::ds::{r, sz, ty};
 use crate::state::context::ProjectPageKind;
 use crate::components::status::{ProjectAgentState, WashSide};
-use crate::state::palette::{DayGroup, command_port};
+use crate::state::palette::{DayGroup, SidebarSection, SidebarViewOption, command_port};
 use crate::state::settings::SettingsSection;
 use crate::state::shell::session_waiting;
 use crate::state::{AppState, SessionEntry, SidebarMode, Tab};
@@ -36,10 +36,10 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         SidebarMode::Projects => panel
             .child(project_header(s, k, layer))
             .child(page_links(s))
-            .child(threads_header(s, "Threads"))
+            .child(threads_header(s, k, layer, "Threads"))
             .child(scroll_list(agents_list(s))),
         SidebarMode::Threads => panel
-            .child(threads_header(s, "Threads"))
+            .child(threads_header(s, k, layer, "Threads"))
             .child(scroll_list(agents_list(s))),
         SidebarMode::Bots => panel.child(bots_header()).child(scroll_list(bots_list(s))),
     };
@@ -327,7 +327,7 @@ fn page_links(s: &AppState) -> El {
 
 /// `SidebarList.vue` desktop header (`h-11`): the list's title, the one-click "Needs you"
 /// filter (`h-7 px-2 text-[12.5px]`), and the `+` new conversation button.
-fn threads_header(s: &AppState, title: &str) -> El {
+fn threads_header(s: &AppState, k: &Kit, layer: &mut Vec<El>, title: &str) -> El {
     let c = theme::c();
     let pressed = s.nav.sidebar.only_waiting;
     let waiting = s.sidebar_waiting_count();
@@ -373,18 +373,175 @@ fn threads_header(s: &AppState, title: &str) -> El {
         .pl(8.0)
         .gap(4.0)
         .center_y()
-        .child(
-            text(title.to_owned())
-                .font(ty::sidebar_title())
-                .color(c.primary)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
+        .child(view_options(s, k, layer, title, "sb"))
+        .child(spacer())
         .child(needs)
         .child(ghost_btn("sb-new-agent", &icons::PLUS, "New conversation", 32.0, |st| {
             st.open_new_conversation()
         }))
+}
+
+/// `SidebarViewOptions.vue`: the list heading (`Threads ▾`) opens a menu of checkbox
+/// options that apply to the list at once and keep the menu open. Group by day and Then by
+/// project only apply to Threads (All agents). Shared with the mobile header, keyed by
+/// `prefix`.
+pub fn view_options(
+    s: &AppState,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    title: &str,
+    prefix: &'static str,
+) -> El {
+    let c = theme::c();
+    let open = s.nav.sidebar.view_options_open;
+    let trigger = row()
+        .key(format!("{prefix}-view-options"))
+        .role("button")
+        .label(format!("{title}: view options"))
+        .checked(open)
+        .focusable(true)
+        .h(28.0)
+        .px(8.0)
+        .gap(4.0)
+        .min_w(0.0)
+        .radius(r::TAB)
+        .center_y()
+        .fill(if open {
+            c.muted.alpha(0.5)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(c.muted.alpha(0.5))
+        .on_press_tx(|st: &mut AppState, tx| {
+            tx.instant();
+            st.toggle_sidebar_view_options();
+        })
+        .child(
+            text(title.to_owned())
+                .font(ty::sidebar_title())
+                .color(c.primary)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(icon(&icons::CHEVRON_DOWN, 14.0).color(c.text_muted.alpha(0.6)));
+
+    let item = |option: SidebarViewOption,
+                key: &'static str,
+                glyph: &'static rune::Icon,
+                label: &'static str,
+                indent: bool| {
+        let on = s.sidebar_view_option(option);
+        row()
+            .key(format!("{prefix}-vo-{key}"))
+            .role("menuitemcheckbox")
+            .label(label)
+            .checked(on)
+            .focusable(true)
+            .w_full()
+            .h(32.0)
+            .pl(if indent { 32.0 } else { 8.0 })
+            .pr(8.0)
+            .gap(8.0)
+            .radius(r::SM)
+            .center_y()
+            .fill(Color::TRANSPARENT)
+            .hover_fill(c.muted.alpha(0.60))
+            .on_press_tx(move |st: &mut AppState, tx| {
+                tx.instant();
+                st.toggle_sidebar_view_option(option);
+            })
+            .child(icon(glyph, 16.0).color(c.text_muted))
+            .child(
+                text(label)
+                    .font(ty::ui_row())
+                    .color(c.primary)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .single_line(),
+            )
+            .children(on.then(|| icon(&icons::CHECK, 14.0).color(c.primary)))
+    };
+    let threads = s.nav.sidebar.all_agents || (prefix == "m" && s.active_project().is_none());
+    let mut body = col().key(format!("{prefix}-vo-body")).w_full().gap(1.0);
+    if threads {
+        body = body.child(item(
+            SidebarViewOption::GroupByDay,
+            "day",
+            &icons::CALENDAR_CLOCK,
+            "Group by day",
+            false,
+        ));
+        if s.nav.sidebar.group_by_day {
+            body = body.child(item(
+                SidebarViewOption::GroupByProject,
+                "project",
+                &icons::FOLDERS,
+                "Then by project",
+                true,
+            ));
+        }
+    }
+    body = body
+        .child(item(
+            SidebarViewOption::SortByActivity,
+            "sort",
+            &icons::ARROW_DOWN,
+            "Sort by recent activity",
+            false,
+        ))
+        .child(item(
+            SidebarViewOption::HideWorking,
+            "hide-working",
+            &icons::CIRCLE_SLASH,
+            "Hide working",
+            false,
+        ));
+
+    Popover::new(format!("{prefix}-view-options-pop"))
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::BottomStart)
+        .gutter(4.0)
+        .width(256.0)
+        .padding(4.0)
+        .surface_fill(c.popover)
+        .backdrop_blur(0.0)
+        .label("View options")
+        .child(body)
+        .on_close(|st: &mut AppState| st.close_sidebar_view_options())
+        .build(k, layer)
+}
+
+/// A project sub-heading inside a day (Then by project): compact logo and name.
+fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usize) -> El {
+    let c = theme::c();
+    let project = s.projects.iter().find(|p| p.id == project_id);
+    let name = project.map_or_else(|| project_id.to_owned(), |p| p.name.clone());
+    row()
+        .key(format!("sb-day-{}-project-{project_id}", day.id()))
+        .label(format!("{name}, {count} agents"))
+        .w_full()
+        .h(28.0)
+        .mt(4.0)
+        .pl(12.0)
+        .pr(8.0)
+        .gap(6.0)
+        .center_y()
+        .children(project.map(|p| components::status::project_logo(s, p, 14.0)))
+        .child(
+            text(name)
+                .font(ty::caption())
+                .color(c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(count.to_string())
+                .font(ty::caption())
+                .color(c.text_muted)
+                .single_line(),
+        )
 }
 
 /// `BotsPanel.vue` header: `Bots` and Manage bots.
@@ -1394,40 +1551,129 @@ fn agents_list(s: &AppState) -> El {
         );
     }
 
-    let mut roots = AppState::family_roots(&scope);
-    if view.only_waiting {
-        roots.retain(|root| !root.is_snoozed() && AppState::family_waiting(&scope, root));
-        if roots.is_empty() {
-            return list.child(
-                text("Nothing needs you right now")
-                    .font(ty::body())
-                    .color(c.text_muted)
-                    .px(10.0)
-                    .py(8.0)
-                    .wrap(),
-            );
-        }
-    }
-
-    if !view.all_agents {
-        return list.children(roots.into_iter().map(|sess| family(s, &scope, sess)));
+    let sections = s.sidebar_sections(&scope, view.all_agents);
+    if sections.iter().all(SidebarSection::is_empty) {
+        let empty = if view.only_waiting {
+            "Nothing needs you right now"
+        } else {
+            "No agents to show"
+        };
+        return list.child(
+            text(empty)
+                .font(ty::body())
+                .color(c.text_muted)
+                .px(10.0)
+                .py(8.0)
+                .wrap(),
+        );
     }
 
     let mut first = true;
-    for day in DayGroup::ALL {
-        let in_day: Vec<&SessionEntry> = roots
-            .iter()
-            .copied()
-            .filter(|sess| s.session_day(sess) == day)
-            .collect();
-        if in_day.is_empty() {
+    for section in &sections {
+        let Some(day) = section.day else {
+            list = list.children(section.roots().map(|sess| family(s, &scope, sess)));
             continue;
-        }
+        };
+        let in_day: Vec<&SessionEntry> = section.roots().collect();
         list = list.child(day_heading(s, &scope, day, &in_day, first));
         first = false;
-        if !view.folded_days.contains(day.id()) {
-            list = list.children(in_day.into_iter().map(|sess| family(s, &scope, sess)));
+        if view.folded_days.contains(day.id()) {
+            continue;
+        }
+        for group in &section.groups {
+            if let Some(pid) = group.project_id.as_deref() {
+                list = list.child(project_subheading(s, day, pid, group.roots.len()));
+            }
+            list = list.children(group.roots.iter().map(|sess| family(s, &scope, sess)));
         }
     }
     list
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    use crate::state::{AppState, SidebarMode, Tab};
+
+    fn settle(rt: &mut Runtime<AppState>) {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn find(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    }
+
+    fn tap(rt: &mut Runtime<AppState>, key: &str) {
+        let [x, y, w, h] = find(rt, key).unwrap_or_else(|| panic!("{key}")).target;
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+        settle(rt);
+    }
+
+    fn inside(r: [f32; 4], vw: f32, vh: f32) -> bool {
+        r[0] >= 0.0 && r[1] >= 0.0 && r[0] + r[2] <= vw + 0.5 && r[1] + r[3] <= vh + 0.5
+    }
+
+    #[test]
+    fn threads_heading_opens_view_options_that_regroup_the_list() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.choose_sidebar_mode(SidebarMode::Threads);
+        let (vw, vh) = (1280.0, 800.0);
+        let mut rt = Runtime::new(state, crate::views::view, (vw, vh), Env::new(false, 1.0));
+        rt.on_key = Some(crate::app_on_key);
+        settle(&mut rt);
+        assert!(find(&rt, "sb-day-today").is_some(), "Threads groups by day");
+
+        tap(&mut rt, "sb-view-options");
+        assert!(rt.state.nav.sidebar.view_options_open);
+        for key in [
+            "sb-vo-day",
+            "sb-vo-project",
+            "sb-vo-sort",
+            "sb-vo-hide-working",
+        ] {
+            let r = find(&rt, key)
+                .unwrap_or_else(|| panic!("{key} listed"))
+                .target;
+            assert!(inside(r, vw, vh), "{key} inside the viewport: {r:?}");
+        }
+        let day = find(&rt, "sb-vo-day").unwrap().target;
+        let project = find(&rt, "sb-vo-project").unwrap().target;
+        assert!(
+            project[1] > day[1],
+            "Then by project sits under Group by day"
+        );
+
+        // Then by project: each day gets project sub-headings; the menu stays open.
+        tap(&mut rt, "sb-vo-project");
+        assert!(rt.state.nav.sidebar.group_by_project && rt.state.nav.sidebar.view_options_open);
+        assert!(
+            rt.elements().iter().any(|e| e
+                .key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("sb-day-today-project-"))),
+            "today splits by project"
+        );
+
+        // Group by day off: one flat list, and Then by project leaves the menu.
+        tap(&mut rt, "sb-vo-day");
+        assert!(find(&rt, "sb-day-today").is_none(), "no day headings");
+        assert!(find(&rt, "sb-vo-project").is_none());
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        settle(&mut rt);
+        assert!(
+            !rt.state.nav.sidebar.view_options_open,
+            "Escape closes the menu"
+        );
+    }
 }

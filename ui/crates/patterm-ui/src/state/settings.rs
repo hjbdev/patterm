@@ -6,7 +6,7 @@
 //! demo the local change is the whole story. Demo fixtures exist only in
 //! [`SettingsUiState::demo`]; [`SettingsUiState::live`] starts empty.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use patterm_protocol::auto_summaries::{AutoSummarySettings, SummaryProvider};
 use patterm_protocol::bots::{
@@ -22,7 +22,7 @@ use patterm_protocol::hosts::{
     HostIdentity, HostOverview, PeerDirection, PeerHost, PeerLinkState, PeerLinkStatus, ProjectLink,
 };
 use patterm_protocol::mcp_servers::{
-    McpAuth, McpDelivery, McpServerList, McpServerView, McpTransport, SaveMcpServer,
+    McpAuth, McpDelivery, McpServerList, McpServerView, McpTestResult, McpTransport, SaveMcpServer,
     SaveMcpTransport,
 };
 use patterm_protocol::notifications::{DeliveryLevel, NotificationSettings, NotificationUrgency};
@@ -252,6 +252,47 @@ pub struct PresetEditor {
     pub error: Option<String>,
 }
 
+/// A server's Settings test: under way, or its result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum McpTestState {
+    Running,
+    Done(McpTestResult),
+}
+
+impl McpTestState {
+    /// The line under a tested server: `N tools`, or the error (`testSummary`).
+    pub fn summary(&self) -> Option<(bool, String)> {
+        let Self::Done(r) = self else {
+            return None;
+        };
+        if !r.ok {
+            return Some((
+                false,
+                r.error
+                    .clone()
+                    .unwrap_or_else(|| "Could not connect".into()),
+            ));
+        }
+        let n = r.tools.len();
+        Some((
+            true,
+            format!("OK · {n} {}", if n == 1 { "tool" } else { "tools" }),
+        ))
+    }
+
+    /// Hover detail: the tools' names, or the error (`testTitle`).
+    pub fn title(&self) -> Option<String> {
+        let Self::Done(r) = self else {
+            return None;
+        };
+        Some(if r.ok {
+            r.tools.join(", ")
+        } else {
+            r.error.clone().unwrap_or_default()
+        })
+    }
+}
+
 /// How a new MCP server is reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpKind {
@@ -469,6 +510,8 @@ pub struct SettingsUiState {
     // MCP servers
     pub mcp_servers: Vec<McpServerView>,
     pub mcp_editor: Option<McpEditor>,
+    /// Each server's last Test, by server ID (`tests` in `McpServerSettings.vue`).
+    pub mcp_tests: HashMap<String, McpTestState>,
 
     // Hosts & access
     pub hosts: Option<HostOverview>,
@@ -530,6 +573,7 @@ impl SettingsUiState {
             preset_editor: None,
             mcp_servers: Vec::new(),
             mcp_editor: None,
+            mcp_tests: HashMap::new(),
             hosts: None,
             notifications: NotificationSettings::default(),
             auto_summaries: AutoSummarySettings::default(),
@@ -976,6 +1020,15 @@ fn set_source_level(n: &mut NotificationSettings, key: &str, level: DeliveryLeve
     *slot = level;
 }
 
+/// The request a server's Test sends; its reply comes back as `settings:mcp_test:{id}`.
+fn mcp_test_command(id: &str) -> NetCommand {
+    NetCommand::HttpPost {
+        id: format!("settings:mcp_test:{id}"),
+        path: format!("/api/mcp-servers/{}/test", url_encode_component(id)),
+        body: Some(json!({})),
+    }
+}
+
 fn save_transport(transport: &McpTransport) -> SaveMcpTransport {
     match transport.clone() {
         McpTransport::Stdio { command, args, env } => {
@@ -1139,6 +1192,21 @@ impl AppState {
         error: Option<String>,
     ) {
         let kind = id.strip_prefix("settings:").unwrap_or(id);
+        if let Some(server) = kind.strip_prefix("mcp_test:") {
+            // A failed test shows on its row, never as the page's error.
+            let parsed = result
+                .filter(|_| ok)
+                .and_then(|v| serde_json::from_value::<McpTestResult>(v).ok());
+            let outcome = parsed.unwrap_or_else(|| McpTestResult {
+                ok: false,
+                tools: Vec::new(),
+                error: Some(error.unwrap_or_else(|| "Could not connect".into())),
+            });
+            self.settings
+                .mcp_tests
+                .insert(server.to_owned(), McpTestState::Done(outcome));
+            return;
+        }
         if !ok {
             // Remote access shows its own empty state; its failure needn't mark every page.
             if kind != "remote" {
@@ -1884,6 +1952,46 @@ impl AppState {
         });
     }
 
+    /// Settings › MCP servers Test: connects, lists the server's tools and, when they've
+    /// changed, refreshes what agents see (`POST /api/mcp-servers/{id}/test`).
+    pub fn settings_test_mcp(&mut self, id: &str) {
+        if matches!(self.settings.mcp_tests.get(id), Some(McpTestState::Running)) {
+            return;
+        }
+        if self.conn != ConnState::Live {
+            // Offline demo: an enabled server answers with a few tools, a disabled one
+            // can't be reached.
+            let Some(server) = self.settings.mcp_servers.iter().find(|s| s.id == id) else {
+                return;
+            };
+            let result = if server.enabled {
+                let stem = server.name.to_lowercase().replace(' ', "_");
+                McpTestResult {
+                    ok: true,
+                    tools: ["search", "get", "list"]
+                        .iter()
+                        .map(|t| format!("{stem}_{t}"))
+                        .collect(),
+                    error: None,
+                }
+            } else {
+                McpTestResult {
+                    ok: false,
+                    tools: Vec::new(),
+                    error: Some("Server is turned off".into()),
+                }
+            };
+            self.settings
+                .mcp_tests
+                .insert(id.to_owned(), McpTestState::Done(result));
+            return;
+        }
+        self.settings
+            .mcp_tests
+            .insert(id.to_owned(), McpTestState::Running);
+        self.settings_send(mcp_test_command(id));
+    }
+
     pub fn settings_add_mcp(&mut self) {
         self.settings.mcp_editor = Some(McpEditor {
             name: TextEdit::new(""),
@@ -2067,6 +2175,73 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_test_posts_to_the_server_and_shows_tools_or_the_error() {
+        match mcp_test_command("mcp linear") {
+            NetCommand::HttpPost { id, path, body } => {
+                assert_eq!(id, "settings:mcp_test:mcp linear");
+                assert_eq!(path, "/api/mcp-servers/mcp%20linear/test");
+                assert_eq!(body, Some(json!({})));
+            }
+            other => panic!("expected a POST, got {other:?}"),
+        }
+
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.settings
+            .mcp_tests
+            .insert("mcp_linear".into(), McpTestState::Running);
+        // While running, a second press sends nothing new and keeps the state.
+        s.settings_test_mcp("mcp_linear");
+        assert_eq!(
+            s.settings.mcp_tests.get("mcp_linear"),
+            Some(&McpTestState::Running)
+        );
+
+        s.settings_on_net_reply(
+            "settings:mcp_test:mcp_linear",
+            true,
+            Some(json!({ "ok": true, "tools": ["list_issues", "get_issue"], "error": null })),
+            None,
+        );
+        let done = s.settings.mcp_tests.get("mcp_linear").unwrap();
+        assert_eq!(done.summary(), Some((true, "OK · 2 tools".into())));
+        assert_eq!(done.title().as_deref(), Some("list_issues, get_issue"));
+
+        s.settings_on_net_reply(
+            "settings:mcp_test:mcp_fs",
+            true,
+            Some(json!({ "ok": false, "tools": [], "error": "spawn npx ENOENT" })),
+            None,
+        );
+        assert_eq!(
+            s.settings.mcp_tests["mcp_fs"].summary(),
+            Some((false, "spawn npx ENOENT".into()))
+        );
+
+        // A failed request marks only its row, never the page.
+        s.settings_on_net_reply(
+            "settings:mcp_test:mcp_sentry",
+            false,
+            None,
+            Some("HTTP 502".into()),
+        );
+        assert_eq!(
+            s.settings.mcp_tests["mcp_sentry"].summary(),
+            Some((false, "HTTP 502".into()))
+        );
+        assert!(s.settings.error.is_none());
+        assert_eq!(
+            McpTestState::Done(McpTestResult {
+                ok: true,
+                tools: vec!["one".into()],
+                error: None
+            })
+            .summary(),
+            Some((true, "OK · 1 tool".into()))
+        );
+    }
 
     #[test]
     fn live_settings_start_empty_and_demo_fills_every_page() {

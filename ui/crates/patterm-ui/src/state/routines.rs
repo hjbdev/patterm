@@ -6,8 +6,7 @@
 //! `/api/automation-runs` through `NetClient`; demo mode edits the same records locally
 //! and never touches the network. Fixtures exist only in [`RoutinesUiState::demo`].
 //!
-//! The wire types mirror `patterm_protocol::automations` on the server, declared here
-//! because this branch's protocol crate predates that module.
+//! The wire types are `patterm_protocol::automations`, shared with the server.
 
 use std::collections::HashMap;
 
@@ -19,7 +18,6 @@ use patterm_protocol::routines::{
 };
 use rune::TextEdit;
 use rune_kit::ComboboxState;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::{AppState, ConnState, url_encode_component};
@@ -35,208 +33,53 @@ const PAGE: usize = 30;
 // Wire types (`/api/automations`, `/api/automation-runs`)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AutomationTrigger {
-    At {
-        at: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tz: Option<String>,
-    },
-    Every {
-        every: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tz: Option<String>,
-    },
-    Cron {
-        cron: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        tz: Option<String>,
-    },
+pub use patterm_protocol::automations::{
+    AutomationAction, AutomationList, AutomationOutcome, AutomationRecord, AutomationRunRecord,
+    AutomationRuns, AutomationStatus, AutomationTarget, AutomationTrigger,
+};
+
+/// Whether an automation runs a zero-token Psychoscript check rather than a prompt.
+pub fn is_code(action: &AutomationAction) -> bool {
+    matches!(action, AutomationAction::Code { .. })
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AutomationAction {
-    Code {
-        code: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        args: Option<Value>,
-    },
-    Prompt {
-        prompt: String,
-    },
-}
-
-impl AutomationAction {
-    pub fn is_code(&self) -> bool {
-        matches!(self, Self::Code { .. })
+/// Title-case status label for badges.
+pub fn status_label(status: AutomationStatus) -> &'static str {
+    match status {
+        AutomationStatus::Active => "Active",
+        AutomationStatus::Paused => "Paused",
+        AutomationStatus::Done => "Done",
     }
 }
 
-fn default_delivery() -> RoutineDelivery {
-    RoutineDelivery::Notification
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum AutomationTarget {
-    WakeBot {
-        bot_id: String,
-    },
-    WakeSession {
-        process_id: String,
-    },
-    SpawnAgent {
-        harness: RoutineHarness,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        preset: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        model: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        reasoning: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        service_tier: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        worktree_id: Option<String>,
-        #[serde(default = "default_delivery")]
-        delivery: RoutineDelivery,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        delivery_bot_id: Option<String>,
-    },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AutomationStatus {
-    Active,
-    Paused,
-    Done,
-}
-
-impl AutomationStatus {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Active => "Active",
-            Self::Paused => "Paused",
-            Self::Done => "Done",
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AutomationOutcome {
-    Quiet,
-    Fired,
-    Skipped,
-    Failed,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AutomationRunRecord {
-    pub id: String,
-    pub automation_id: String,
-    pub scheduled_for: String,
-    #[serde(default)]
-    pub started_at: Option<String>,
-    #[serde(default)]
-    pub reported_at: Option<String>,
-    #[serde(default)]
-    pub finished_at: Option<String>,
-    #[serde(default)]
-    pub duration_ms: Option<i64>,
-    pub status: RoutineRunStatus,
-    #[serde(default)]
-    pub outcome: Option<AutomationOutcome>,
-    #[serde(default)]
-    pub output: Option<String>,
-    #[serde(default)]
-    pub state_changed: bool,
-    #[serde(default)]
-    pub report_status: Option<RoutineReportStatus>,
-    #[serde(default)]
-    pub needs_you: bool,
-    #[serde(default)]
-    pub excerpt: Option<String>,
-    #[serde(default)]
-    pub report: Option<String>,
-    #[serde(default)]
-    pub live: bool,
-    #[serde(default)]
-    pub session_id: Option<String>,
-    #[serde(default)]
-    pub process_id: Option<String>,
-    #[serde(default)]
-    pub project_id: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct AutomationRecord {
-    pub id: String,
-    #[serde(default)]
-    pub project_id: Option<String>,
-    #[serde(default)]
-    pub project_name: Option<String>,
-    pub name: String,
-    pub status: AutomationStatus,
-    pub trigger: AutomationTrigger,
-    #[serde(default)]
-    pub timezone: String,
-    #[serde(default)]
-    pub expires_at: Option<String>,
-    pub action: AutomationAction,
-    pub target: AutomationTarget,
-    #[serde(default)]
-    pub script_hash: Option<String>,
-    #[serde(default)]
-    pub approved_capabilities: Vec<String>,
-    #[serde(default)]
-    pub state: Option<Value>,
-    #[serde(default)]
-    pub run_count: i64,
-    #[serde(default)]
-    pub consecutive_failures: i64,
-    #[serde(default)]
-    pub next_run_at: Option<String>,
-    #[serde(default)]
-    pub last_run_at: Option<String>,
-    #[serde(default)]
-    pub last_outcome: Option<AutomationOutcome>,
-    #[serde(default)]
-    pub last_output: Option<String>,
-    #[serde(default)]
-    pub created_by: Option<RoutineCreator>,
-    #[serde(default)]
-    pub last_run: Option<AutomationRunRecord>,
-    #[serde(default)]
-    pub waiting_run: Option<AutomationRunRecord>,
-    #[serde(default)]
-    pub created_at: String,
-    #[serde(default)]
-    pub updated_at: String,
+/// A listed automation: the server's record plus display fields derived from it.
+/// Derefs to the record, so it reads like one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Routine {
+    pub record: AutomationRecord,
     /// Wall-clock `HH:MM` the trigger fires at, for weekly cron lines and one-shots;
-    /// empty for intervals and irregular cron lines. Derived, never sent.
-    #[serde(skip)]
+    /// empty for intervals and irregular cron lines. Never sent.
     pub time: String,
 }
 
-impl AutomationRecord {
-    /// Fills the derived fields after the record arrives or changes.
-    fn hydrate(mut self) -> Self {
-        self.time = trigger_time(&self.trigger);
-        self
+impl From<AutomationRecord> for Routine {
+    fn from(record: AutomationRecord) -> Self {
+        let time = trigger_time(&record.trigger);
+        Self { record, time }
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AutomationList {
-    pub automations: Vec<AutomationRecord>,
+impl std::ops::Deref for Routine {
+    type Target = AutomationRecord;
+    fn deref(&self) -> &AutomationRecord {
+        &self.record
+    }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AutomationRuns {
-    pub runs: Vec<AutomationRunRecord>,
+impl std::ops::DerefMut for Routine {
+    fn deref_mut(&mut self) -> &mut AutomationRecord {
+        &mut self.record
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -426,7 +269,7 @@ impl RoutineDraft {
 }
 
 pub struct RoutinesUiState {
-    pub routines: Vec<AutomationRecord>,
+    pub routines: Vec<Routine>,
     /// Run history per automation, newest first.
     pub runs: HashMap<String, Vec<AutomationRunRecord>>,
     /// Newest runs across every automation (`GET /api/automation-runs`).
@@ -503,7 +346,7 @@ impl RoutinesUiState {
         self.clock.unwrap_or_else(now_secs)
     }
 
-    pub fn routine(&self, id: &str) -> Option<&AutomationRecord> {
+    pub fn routine(&self, id: &str) -> Option<&Routine> {
         self.routines.iter().find(|r| r.id == id)
     }
 
@@ -521,7 +364,7 @@ impl RoutinesUiState {
     }
 
     fn replace(&mut self, record: AutomationRecord) {
-        let record = record.hydrate();
+        let record = Routine::from(record);
         if let Some(slot) = self.routines.iter_mut().find(|r| r.id == record.id) {
             *slot = record;
         } else {
@@ -545,7 +388,7 @@ impl RoutinesUiState {
 
     /// `attention` in `RoutinesPage.vue`: waiting runs, failures, and runs from the last
     /// day that need a look.
-    pub fn attention(&self) -> Vec<(&AutomationRecord, Option<&AutomationRunRecord>)> {
+    pub fn attention(&self) -> Vec<(&Routine, Option<&AutomationRunRecord>)> {
         let now = self.now();
         self.routines
             .iter()
@@ -578,7 +421,7 @@ impl Default for RoutinesUiState {
 
 impl AppState {
     /// Automations in the current scope and search.
-    pub fn visible_routines(&self) -> Vec<&AutomationRecord> {
+    pub fn visible_routines(&self) -> Vec<&Routine> {
         let q = self.routines.query.text.trim().to_lowercase();
         let project = self.selected_project_id.as_deref();
         self.routines
@@ -883,7 +726,7 @@ impl AppState {
             .editing
             .as_deref()
             .and_then(|id| self.routines.routine(id))
-            .filter(|r| r.action.is_code())
+            .filter(|r| is_code(&r.action))
         {
             return existing.action.clone();
         }
@@ -941,7 +784,7 @@ impl AppState {
                 } else {
                     json!(expires)
                 };
-                if !action.is_code() {
+                if !is_code(&action) {
                     body["action"] = json!(action);
                 }
                 if existing.status != AutomationStatus::Done {
@@ -1052,12 +895,12 @@ impl AppState {
             last_output: existing.as_ref().and_then(|r| r.last_output.clone()),
             created_by: existing
                 .as_ref()
-                .and_then(|r| r.created_by.clone())
-                .or(Some(RoutineCreator {
+                .map(|r| r.created_by.clone())
+                .unwrap_or(RoutineCreator {
                     kind: RoutineCreatorType::User,
                     id: None,
                     name: None,
-                })),
+                }),
             last_run: existing.as_ref().and_then(|r| r.last_run.clone()),
             waiting_run: existing.as_ref().and_then(|r| r.waiting_run.clone()),
             created_at: existing
@@ -1067,7 +910,6 @@ impl AppState {
             updated_at: format_iso(now),
             action,
             target,
-            time: String::new(),
         };
         if existing.is_none() {
             self.routines.next_local_id += 1;
@@ -1124,7 +966,7 @@ impl AppState {
             return;
         }
         let project_id = a.project_id.clone();
-        let is_code = a.action.is_code();
+        let is_code = is_code(&a.action);
         if self.conn == ConnState::Live {
             if let Some(net) = &self.net {
                 net.send(NetCommand::HttpPost {
@@ -1242,11 +1084,8 @@ impl AppState {
                     .map(serde_json::from_value::<AutomationList>)
                 {
                     Some(Ok(list)) => {
-                        self.routines.routines = list
-                            .automations
-                            .into_iter()
-                            .map(AutomationRecord::hydrate)
-                            .collect();
+                        self.routines.routines =
+                            list.automations.into_iter().map(Routine::from).collect();
                         self.routines.error = None;
                     }
                     Some(Err(e)) => {
@@ -1885,10 +1724,7 @@ fn next_weekly(now: i64, days: &[i64], hh: u8, mm: u8) -> Option<i64> {
 // Demo fixtures (only reachable from `RoutinesUiState::demo`)
 // ---------------------------------------------------------------------------
 
-fn demo_fixtures() -> (
-    Vec<AutomationRecord>,
-    HashMap<String, Vec<AutomationRunRecord>>,
-) {
+fn demo_fixtures() -> (Vec<Routine>, HashMap<String, Vec<AutomationRunRecord>>) {
     let iso = |offset: i64| format_iso(DEMO_NOW + offset);
     let h = 3600;
     #[allow(clippy::too_many_arguments)]
@@ -2048,11 +1884,11 @@ fn demo_fixtures() -> (
         Some("TypeError: fetch failed (api.github.com unreachable)"),
     )];
 
-    let user = Some(RoutineCreator {
+    let user = RoutineCreator {
         kind: RoutineCreatorType::User,
         id: None,
         name: None,
-    });
+    };
     let spawn = |harness: RoutineHarness, model: Option<&str>| AutomationTarget::SpawnAgent {
         harness,
         preset: None,
@@ -2095,7 +1931,6 @@ fn demo_fixtures() -> (
         waiting_run: None,
         created_at: iso(-30 * 24 * h),
         updated_at: iso(-2 * 24 * h),
-        time: String::new(),
     };
     let last = |runs: &[AutomationRunRecord]| runs.first().cloned();
 
@@ -2185,11 +2020,11 @@ fn demo_fixtures() -> (
                 process_id: "process_7".into(),
             },
             next_run_at: Some(iso(17 * h + 55 * 60)),
-            created_by: Some(RoutineCreator {
+            created_by: RoutineCreator {
                 kind: RoutineCreatorType::Agent,
                 id: Some("sess_rune_spike".into()),
                 name: Some("Rune Frontend Spike".into()),
-            }),
+            },
             ..base("routine_followup", "Follow up on wasm check", None)
         },
         AutomationRecord {
@@ -2200,10 +2035,7 @@ fn demo_fixtures() -> (
             ..base("routine_tidy", "Weekend worktree tidy", None)
         },
     ];
-    let routines = routines
-        .into_iter()
-        .map(AutomationRecord::hydrate)
-        .collect();
+    let routines = routines.into_iter().map(Routine::from).collect();
 
     let mut runs = HashMap::new();
     runs.insert("routine_roundup".to_owned(), roundup_runs);
@@ -2256,6 +2088,27 @@ mod tests {
     }
 
     #[test]
+    fn live_list_reply_takes_protocol_records_and_derives_times() {
+        // Records serialised by the server's own `patterm_protocol::automations` types.
+        let (fixtures, _) = demo_fixtures();
+        let records: Vec<AutomationRecord> = fixtures.into_iter().map(|r| r.record).collect();
+        let payload = serde_json::to_value(AutomationList {
+            automations: records.clone(),
+        })
+        .unwrap();
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.routines.routines.clear();
+        s.on_routines_reply("routines:list", true, Some(payload), None);
+        assert!(s.routines.error.is_none(), "{:?}", s.routines.error);
+        let got: Vec<&AutomationRecord> = s.routines.routines.iter().map(|r| &r.record).collect();
+        assert_eq!(got, records.iter().collect::<Vec<_>>());
+        let roundup = s.routines.routine("routine_roundup").unwrap();
+        assert_eq!(roundup.time, "16:30");
+        assert_eq!(status_label(roundup.status), "Active");
+    }
+
+    #[test]
     fn automations_and_runs_deserialize_from_the_api() {
         let list: AutomationList = serde_json::from_value(json!({
             "automations": [
@@ -2294,9 +2147,9 @@ mod tests {
         .expect("automation list parses");
         assert_eq!(list.automations.len(), 2);
         let code = &list.automations[0];
-        assert!(code.action.is_code());
+        assert!(is_code(&code.action));
         assert_eq!(code.last_outcome, Some(AutomationOutcome::Quiet));
-        let prompt = list.automations[1].clone().hydrate();
+        let prompt = Routine::from(list.automations[1].clone());
         assert_eq!(prompt.status, AutomationStatus::Paused);
         assert_eq!(prompt.time, "16:30");
         assert!(matches!(
@@ -2406,7 +2259,7 @@ mod tests {
             .map(|r| r.id.clone())
             .expect("code automation listed");
         let watch = s.routines.routine(&id).unwrap();
-        assert!(watch.action.is_code());
+        assert!(is_code(&watch.action));
         assert_eq!(watch.next_run_at, Some(format_iso(DEMO_NOW + 600)));
 
         // Pausing clears the next run; resuming schedules it again.

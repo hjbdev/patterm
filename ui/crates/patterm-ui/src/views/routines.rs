@@ -218,7 +218,7 @@ fn section_heading(label: &str) -> El {
 
 fn kind_badge(a: &AutomationRecord) -> El {
     status_badge(
-        if a.action.is_code() {
+        if crate::state::routines::is_code(&a.action) {
             "Script"
         } else {
             "Prompt"
@@ -329,7 +329,7 @@ fn list_page(s: &AppState, k: &Kit, mobile: bool) -> El {
         if s.routines.routines.is_empty() {
             content = content.child(empty_card(k));
         } else {
-            let recurring: Vec<&AutomationRecord> = visible
+            let recurring: Vec<&crate::state::routines::Routine> = visible
                 .iter()
                 .copied()
                 .filter(|a| {
@@ -339,7 +339,7 @@ fn list_page(s: &AppState, k: &Kit, mobile: bool) -> El {
                     )
                 })
                 .collect();
-            let mut once: Vec<&AutomationRecord> = visible
+            let mut once: Vec<&crate::state::routines::Routine> = visible
                 .iter()
                 .copied()
                 .filter(|a| {
@@ -527,9 +527,7 @@ fn routine_row(s: &AppState, a: &AutomationRecord, k: &Kit, mobile: bool) -> El 
         sub.push_str(" · ");
         sub.push_str(&next_run_label(a));
     }
-    if let Some(by) = a
-        .created_by
-        .as_ref()
+    if let Some(by) = Some(&a.created_by)
         .filter(|cb| cb.kind == RoutineCreatorType::Agent)
         .and_then(|cb| cb.name.as_deref())
     {
@@ -573,7 +571,10 @@ fn routine_row(s: &AppState, a: &AutomationRecord, k: &Kit, mobile: bool) -> El 
             k,
         )
     });
-    let status = status_badge(a.status.label(), status_tone(a.status));
+    let status = status_badge(
+        crate::state::routines::status_label(a.status),
+        status_tone(a.status),
+    );
     let open_id = id.clone();
 
     let base = row()
