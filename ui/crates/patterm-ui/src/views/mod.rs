@@ -406,7 +406,7 @@ fn pinned_bots(s: &AppState) -> Option<El> {
                         st.open_tab(Tab::Bots);
                         st.select_bot(&id);
                     })
-                    .child(components::avatar_tile(&bot.name, 24.0))
+                    .child(bots::bot_avatar(s, bot, 24.0, s.bots.is_working(bot)))
                     .children(
                         (!selected)
                             .then(|| bot.process_id.as_deref().and_then(|pid| s.unread_urgency(pid)))
@@ -1843,6 +1843,23 @@ mod verification {
             let rail = find_live(rt, "mode-rail").expect("mode rail mounted");
             let [rx, _, rw, _] = rail.target;
             let rail_right = rx + rw + 0.5;
+            // A responding pinned bot's `BotAvatar` comet (`inset: -3px`) keeps a faint static
+            // track; only its opacity is exempt, never motion.
+            let comets: Vec<[f32; 4]> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| {
+                    !e.exiting
+                        && e.target[0] < rail_right
+                        && e.key.as_deref().is_some_and(|k| k.starts_with("bot-avatar-"))
+                })
+                .map(|e| [e.target[0] - 3.5, e.target[1] - 3.5, e.target[2] + 7.0, e.target[3] + 7.0])
+                .collect();
+            let in_comet = |r: [f32; 4]| {
+                comets.iter().any(|c| {
+                    r[0] >= c[0] && r[1] >= c[1] && r[0] + r[2] <= c[0] + c[2] && r[1] + r[3] <= c[1] + c[3]
+                })
+            };
             for e in rt.elements() {
                 // Only inspect elements inside the 56px mode rail (exclude the notification popover at x=64).
                 if e.target[0] >= rail_right && e.rect[0] >= rail_right {
@@ -1853,7 +1870,7 @@ mod verification {
                 let dw = (e.rect[2] - e.target[2]).abs();
                 let dh = (e.rect[3] - e.target[3]).abs();
                 assert!(
-                    !e.exiting && e.opacity >= 0.99 && dx <= 0.1 && dy <= 0.1 && dw <= 0.1 && dh <= 0.1,
+                    !e.exiting && (e.opacity >= 0.99 || in_comet(e.rect)) && dx <= 0.1 && dy <= 0.1 && dw <= 0.1 && dh <= 0.1,
                     "[{tag}] unexpected rail animation on key={:?} label={:?} exiting={} op={:.2} rect={:?} target={:?}",
                     e.key, e.label, e.exiting, e.opacity, e.rect, e.target
                 );

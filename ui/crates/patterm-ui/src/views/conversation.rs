@@ -123,6 +123,24 @@ pub fn view(
         composer::region(s, k, mobile, cards_max_h, window_w < 1080.0, layer)
     };
 
+    // `IntegratedConversation.vue`: the task drawer covers the transcript and composer
+    // (`absolute inset-0`), below the context header, and leaves them `inert` meanwhile.
+    let drawer = conversation_cards::task_drawer(s);
+    let (transcript, composer_region) = if drawer.is_some() {
+        (transcript.inert(), composer_region.inert())
+    } else {
+        (transcript, composer_region)
+    };
+    let body = col()
+        .key("conv-body")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .w_full()
+        .child(transcript)
+        .child(composer_region)
+        .children(drawer);
+
     col()
         .key("conv-pane")
         .grow(1.0)
@@ -132,8 +150,7 @@ pub fn view(
         .h_full()
         .fill(c.surface)
         .child(header)
-        .child(transcript)
-        .child(composer_region)
+        .child(body)
 }
 
 /// `MessageScrollerButton.vue:63`: `size="icon"` is `h-9 w-9`.
@@ -382,15 +399,18 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
     // Lists open in the Session context panel count as pinned beside the conversation.
     let pinned = ctx_state.sidebar_open && !mobile;
     let open = |which| s.nav.popover == Some(which);
+    // Desktop wraps; a phone keeps one row that scrolls sideways (`max-sm:flex-nowrap
+    // max-sm:overflow-x-auto`), so the strip never costs the transcript a second row.
     let mut strip = row()
         .key("conv-context-chips")
-        .w_full()
         .min_w(0.0)
-        .mt(if mobile { 6.0 } else { 10.0 })
         .gap(6.0)
-        .center_y()
-        // Wrapping keeps a 390px phone's strip inside the header instead of clipping it.
-        .flex_wrap();
+        .center_y();
+    strip = if mobile {
+        strip
+    } else {
+        strip.w_full().mt(10.0).flex_wrap()
+    };
 
     let mut chip = |which: ContextPopover, glyph: &'static Icon, label: String, pin: bool, rows: Vec<El>| -> El {
         let is_open = open(which);
@@ -491,7 +511,7 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
 
     let add_open = open(ContextPopover::Add);
     let add_rows = add_rows(s, k, mobile);
-    strip.child(context_popover(
+    let strip = strip.child(context_popover(
         ContextPopover::Add,
         add_open,
         add_chip(add_open, mobile),
@@ -499,7 +519,17 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
         k,
         mobile,
         layer,
-    ))
+    ));
+    if !mobile {
+        return strip;
+    }
+    row()
+        .key("conv-context-chips-scroll")
+        .w_full()
+        .min_w(0.0)
+        .mt(6.0)
+        .scroll_x()
+        .child(strip)
 }
 
 /// `ContextHeader.vue:18-27` goal line: the recap's one line in `13.5px` muted with a 14px
@@ -1060,6 +1090,42 @@ mod tests {
         rt.pointer_down(x + w * 0.5, y + h * 0.5);
         rt.pointer_up(x + w * 0.5, y + h * 0.5);
         settle(rt);
+    }
+
+    #[test]
+    fn phone_context_chips_stay_on_one_scrolling_row() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.mobile_screen = MobileScreen::Detail;
+        let mut rt = Runtime::new(state, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
+        rt.update(|s, _| s.ensure_session_context_loaded());
+        settle(&mut rt);
+
+        let chips: Vec<[f32; 4]> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("conv-chip-")))
+            .map(|e| e.target)
+            .collect();
+        assert!(chips.len() >= 4, "worktrees, todos, scratchpads and +: {chips:?}");
+        for chip in &chips {
+            assert!((chip[1] - chips[0][1]).abs() < 0.5, "one row: {chips:?}");
+            assert_eq!(chip[3], 32.0, "h-8 phone chips");
+        }
+        let [_, _, w, h] = find(&rt, "conv-context-chips-scroll").expect("scroll row").target;
+        assert!((h - 32.0).abs() < 0.5, "a single 32px row: {h}");
+        assert!(w <= 390.0);
+    }
+
+    #[test]
+    fn desktop_context_chips_still_wrap_without_a_scroller() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.mobile_screen = MobileScreen::Detail;
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        assert!(find(&rt, "conv-context-chips").is_some());
+        assert!(find(&rt, "conv-context-chips-scroll").is_none());
     }
 
     #[test]
