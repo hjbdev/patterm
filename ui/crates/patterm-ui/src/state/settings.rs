@@ -876,6 +876,7 @@ fn new_bot(id: &str, name: &str, harness: HarnessId) -> Bot {
         focus: false,
         requests: false,
         discord: Default::default(),
+        pinned: false,
     }
 }
 

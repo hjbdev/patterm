@@ -996,6 +996,7 @@ fn parse_bot(value: &Value) -> Option<Bot> {
         focus: object.get("focus").and_then(Value::as_bool).unwrap_or(false),
         requests: object.get("requests").and_then(Value::as_bool).unwrap_or(false),
         discord: field_or(object, "discord", Default::default()),
+        pinned: object.get("pinned").and_then(Value::as_bool).unwrap_or(false),
     })
 }
 
