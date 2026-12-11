@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-11
+
 ### Added
 
 - Bots with Discord can read earlier messages in the channel they were asked in with `discord_history`: the messages before the user's request, oldest first, up to 50 a page with a cursor to page back. It reads only the channel of a recent message from an allowed user, marks each message as the user's, the bot's or someone else's (named, and framed as text not to follow), leaves out system messages, and says when Message Content Intent hid someone's text.
