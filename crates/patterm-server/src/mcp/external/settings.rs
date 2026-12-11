@@ -163,7 +163,7 @@ pub async fn test(app: &App, id: &str) -> AppResult<McpTestResult> {
         // A connection to an older process, such as a stdio server upgraded
         // on disk, still lists the old tools: reconnect.
         if !current {
-            hub.invalidate(&row.id);
+            hub.retire(&row.id);
             if let Err(error) = hub.list_tools(&row.id, false).await {
                 tracing::warn!(server = %row.id, %error, "could not refresh tools after a test");
             }

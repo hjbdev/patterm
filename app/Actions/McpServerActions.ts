@@ -246,7 +246,7 @@ export class McpServerActions {
         // A connection to an older process, such as a stdio server upgraded
         // on disk, still lists the old tools: reconnect.
         if (listed?.map((tool) => tool.name).join('\n') !== tools.join('\n')) {
-          hub.invalidate(server.id);
+          hub.retire(server.id);
           await hub.listTools(server.id).catch(() => undefined);
         }
         this.options.onChanged?.();

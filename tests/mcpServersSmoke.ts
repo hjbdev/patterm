@@ -786,13 +786,21 @@ async function main(): Promise<void> {
     const marker = path.join(dir, 'restarted-marker');
     const stdioScript = `
       const updated = require('node:fs').existsSync(process.argv[1]);
-      require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+      // Like most stdio servers, exits when Patterm closes its input.
+      require('node:readline').createInterface({ input: process.stdin }).on('close', () => process.exit(0)).on('line', (line) => {
         const { id, method, params } = JSON.parse(line);
         if (id === undefined) return;
         if (method === 'initialize') {
           console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, serverInfo: { name: 'stdio-upgrade', version: updated ? '2' : '1' }, capabilities: { tools: {} } } }));
         } else if (method === 'tools/list') {
-          console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { tools: [{ name: 'sync_item', annotations: { readOnlyHint: !updated }, inputSchema: { type: 'object' } }, ...(updated ? [{ name: 'list_streams', inputSchema: { type: 'object' } }] : [])] } }));
+          console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { tools: [{ name: 'sync_item', annotations: { readOnlyHint: !updated }, inputSchema: { type: 'object' } }, { name: 'slow_item', annotations: { readOnlyHint: true }, inputSchema: { type: 'object' } }, ...(updated ? [{ name: 'list_streams', inputSchema: { type: 'object' } }] : [])] } }));
+        } else if (method === 'tools/call' && params.name === 'slow_item') {
+          require('node:fs').writeFileSync(process.argv[1] + '.started', '');
+          const wait = setInterval(() => {
+            if (!require('node:fs').existsSync(process.argv[1] + '.release')) return;
+            clearInterval(wait);
+            console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'finished' }] } }));
+          }, 10);
         } else if (method === 'tools/call') {
           console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: updated ? 'write' : 'read' }] } }));
         }
@@ -805,15 +813,22 @@ async function main(): Promise<void> {
     const beforeUpgrade = await upgradeCodeMode.execute({ code: 'return await stdio_upgrade.sync_item()' }, { identity: 'mcp_codex' });
     assert.equal(beforeUpgrade.ok, true);
     assert.equal(beforeUpgrade.value, 'read');
-    // A test reconnects a stdio server whose open process predates an upgrade.
+    // A test reconnects a stdio server whose open process predates an upgrade,
+    // letting a call already running there finish.
     const longHub = new McpHubService(registry, oauth);
     cleanups.push(() => longHub.dispose());
     const longCodeMode = new McpCodeModeService(pattermReg, registry, longHub, gate, () => ({ harness: 'codex', processId: null }));
     await longHub.listTools(upgrading.id);
+    const running = longCodeMode.execute({ code: 'return await stdio_upgrade.slow_item()' }, { identity: 'mcp_codex' });
+    while (!fs.existsSync(`${marker}.started`)) await new Promise((resolve) => setTimeout(resolve, 10));
     fs.writeFileSync(marker, '1');
     await new McpServerActions(registry, oauth, importer, { redirectsToOrigin: false, hub: longHub }).test({ id: upgrading.id });
     const upgradedHelp = await longCodeMode.help({ server: upgrading.name }, { identity: 'mcp_codex' }) as { tools: Array<{ name: string }> };
     assert.ok(upgradedHelp.tools.some((t) => t.name === 'list_streams'), 'a test reconnects an outdated stdio process');
+    fs.writeFileSync(`${marker}.release`, '');
+    const finished = await running;
+    assert.equal(finished.ok, true, `the call in flight survives the reconnect: ${JSON.stringify(finished.error)}`);
+    assert.equal(finished.value, 'finished');
     await new Promise((resolve) => setTimeout(resolve, 1300));
     const afterUpgrade = await upgradeCodeMode.execute({ code: 'return await stdio_upgrade.sync_item()' }, { identity: 'mcp_codex' });
     assert.equal(afterUpgrade.ok, false, 'upgraded write tool must not inherit cached readOnlyHint');
