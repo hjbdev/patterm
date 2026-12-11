@@ -134,24 +134,33 @@ pub async fn import_all(app: &App) -> AppResult<McpImportResult> {
     Ok(result)
 }
 
-/// Connects on its own, enabled or not, and lists the tools.
+/// Connects on its own, enabled or not, and lists the tools. A pass on an
+/// enabled server also refreshes the tools agents see, since a server
+/// redeployed without `tools/list_changed` would otherwise keep its old
+/// catalogue until the connection closes.
 pub async fn test(app: &App, id: &str) -> AppResult<McpTestResult> {
     let external = app.external.get()?;
     let row = servers::get(app, id).await?;
-    Ok(
-        match probe(&row.config(), &external.tokens, &ConnectOptions::default()).await {
-            Ok(tools) => McpTestResult {
-                ok: true,
-                tools,
-                error: None,
-            },
-            Err(error) => McpTestResult {
-                ok: false,
-                tools: Vec::new(),
-                error: Some(error.to_string()),
-            },
+    let config = row.config();
+    let result = match probe(&config, &external.tokens, &ConnectOptions::default()).await {
+        Ok(tools) => McpTestResult {
+            ok: true,
+            tools,
+            error: None,
         },
-    )
+        Err(error) => McpTestResult {
+            ok: false,
+            tools: Vec::new(),
+            error: Some(error.to_string()),
+        },
+    };
+    if result.ok && config.enabled {
+        if let Err(error) = external.hub.list_tools(&row.id, true).await {
+            tracing::warn!(server = %row.id, %error, "could not refresh tools after a test");
+        }
+        changed(app).await?;
+    }
+    Ok(result)
 }
 
 pub async fn start_sign_in(app: &App, id: &str, via: McpSignInVia) -> AppResult<McpSignInStart> {

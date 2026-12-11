@@ -43,7 +43,7 @@ async function startFakeService(options: {
   redirectMcpTo?: string;
 } = {}) {
   const { cimd = false, dcr = true, rejectDcr = false, customPrmPath, challengeScope, expectedClientId, validateJsonRpcBeforeAuth = false, redirectMcpTo } = options;
-  const state = { registrations: 0, refreshes: 0, access: 'at-1', refresh: 'rt-1', challenges: new Map<string, string>(), redirects: [] as string[], tokenGate: null as Promise<void> | null, authorizeClientIds: [] as string[], tokenClientIds: [] as string[], scopes: [] as string[] };
+  const state = { registrations: 0, refreshes: 0, access: 'at-1', refresh: 'rt-1', challenges: new Map<string, string>(), redirects: [] as string[], tokenGate: null as Promise<void> | null, authorizeClientIds: [] as string[], tokenClientIds: [] as string[], scopes: [] as string[], extraTools: [] as Array<{ name: string; description: string; inputSchema: { type: 'object' } }> };
   let base = '';
   const server = http.createServer(async (request, response) => {
     const url = new URL(request.url ?? '/', base);
@@ -144,7 +144,8 @@ async function startFakeService(options: {
             tools: [
               { name: 'echo', description: 'Echo arguments back.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } } },
               { name: 'read_item', description: 'Read an item.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }, annotations: { readOnlyHint: true } },
-              { name: 'mutate_item', description: 'Update an item.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }, annotations: { readOnlyHint: false } }
+              { name: 'mutate_item', description: 'Update an item.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }, annotations: { readOnlyHint: false } },
+              ...state.extraTools
             ]
           }
         });
@@ -667,6 +668,19 @@ async function main(): Promise<void> {
     assert.ok(overview.namespaces.some((n) => n.server === 'linear-acme' && n.namespace === 'linear_acme'), 'hyphenated server names become valid JS identifiers');
     const serverHelp = await codeMode.help({ server: 'linear-acme' }, { identity: 'mcp_agy' }) as { tools: Array<{ name: string; policy: string }> };
     assert.deepEqual(serverHelp.tools.map((t) => [t.name, t.policy]), [['echo', 'ask'], ['read_item', 'allow'], ['mutate_item', 'ask']], 'external reads allow by default while writes and unannotated tools ask');
+
+    // A redeploy that adds a tool without tools/list_changed: Test refreshes the catalogue agents see.
+    service.state.extraTools.push({ name: 'list_streams', description: 'List streams.', inputSchema: { type: 'object' } });
+    const staleHelp = await codeMode.help({ server: 'linear-acme' }, { identity: 'mcp_agy' }) as { tools: Array<{ name: string }> };
+    assert.ok(!staleHelp.tools.some((t) => t.name === 'list_streams'), 'help answers from the cached catalogue');
+    let testChanges = 0;
+    const hubActions = new McpServerActions(registry, oauth, importer, { redirectsToOrigin: false, hub, onChanged: () => { testChanges += 1; } });
+    assert.ok((await hubActions.test({ id: remote.id })).tools.includes('list_streams'));
+    const freshHelp = await codeMode.help({ server: 'linear-acme' }, { identity: 'mcp_agy' }) as { tools: Array<{ name: string }> };
+    assert.ok(freshHelp.tools.some((t) => t.name === 'list_streams'), 'a passing test refreshes the catalogue agents see');
+    assert.equal(testChanges, 1, 'a passing test announces the refreshed catalogue');
+    service.state.extraTools.length = 0;
+    await hub.listTools(remote.id, { refresh: true });
 
     // Chaining non-destructive Patterm peripheral + read-only external MCP tool runs with zero prompts.
     const autoRun = await codeMode.execute({

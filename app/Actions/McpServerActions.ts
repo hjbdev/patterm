@@ -238,6 +238,12 @@ export class McpServerActions {
         })(),
         new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error('The server did not answer within 20 seconds')), TEST_TIMEOUT_MS); })
       ]);
+      // A server redeployed without tools/list_changed would otherwise keep
+      // serving agents its old catalogue until the connection closes.
+      if (server.enabled && this.options.hub) {
+        await this.options.hub.listTools(server.id, { refresh: true }).catch(() => undefined);
+        this.options.onChanged?.();
+      }
       return { ok: true, tools, error: null };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
