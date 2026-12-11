@@ -147,6 +147,9 @@ fn composer_card(
     let mention_bg = c.mention_bg;
     let mention_fg = c.mention_fg;
 
+    // Vue `IntegratedComposer.vue:386`: `min-h-14 max-h-44 px-4 pt-3 pb-1 text-sm leading-5`.
+    // Build with `composer_kit()` (`14/20`, `padding: 0`) and apply `px(16) pt(12) pb(4)` directly
+    // on the `textbox_container` so padding isn't doubled and clicking anywhere in the inset focuses.
     let editor = TextArea::new(&s.composer)
         .plain()
         .placeholder(placeholder(s, ended))
@@ -170,7 +173,10 @@ fn composer_card(
             st.handle_composer_slash_key(ev) || st.handle_composer_mention_key(ev)
         })
         .on_submit(|st: &mut AppState, _| st.send_chat_message())
-        .build(k);
+        .build(ds::kit::composer_kit())
+        .px(16.0)
+        .pt(12.0)
+        .pb(4.0);
 
     // `flex min-h-11 items-center gap-2 px-2 pb-1`. Only the pickers, goal chip and status
     // shrink; Attach, Gauge and Send/Stop keep their 32px so a 390px phone never pushes them
@@ -433,9 +439,6 @@ fn composer_card(
                 .key("conv-composer-input-wrap")
                 .w_full()
                 .min_h(56.0)
-                .px(16.0)
-                .pt(12.0)
-                .pb(4.0)
                 .child(editor),
         )
         .child(toolbar);
@@ -1408,5 +1411,43 @@ mod tests {
         rt.update(|s, _| s.composer = rune::TextEdit::new("next"));
         settle(&mut rt);
         assert!(live(&rt, "conv-send-btn") && !live(&rt, "conv-stop-btn"));
+    }
+
+    #[test]
+    fn composer_padding_and_height_match_vue_without_double_insets() {
+        let rt = desk();
+        let card = element(&rt, "conv-composer-card");
+        let wrap = element(&rt, "conv-composer-input-wrap");
+        let input = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.path.contains("conv-composer-input-wrap") && e.key.as_deref() == Some("input")
+            })
+            .expect("composer input");
+        let left_inset = input.target[0] - card.target[0];
+        let top_inset = input.target[1] - card.target[1];
+        assert!(
+            (left_inset - 16.0).abs() <= 1.5,
+            "left inset {left_inset} must match Vue px-4 (16px), card={:?} input={:?}",
+            card.target,
+            input.target
+        );
+        assert!(
+            (top_inset - 12.0).abs() <= 1.5,
+            "top inset {top_inset} must match Vue pt-3 (12px), card={:?} input={:?}",
+            card.target,
+            input.target
+        );
+        assert!(
+            (wrap.target[3] - 56.0).abs() <= 2.0,
+            "empty input wrap height {} must match Vue min-h-14 (56px)",
+            wrap.target[3]
+        );
+        assert!(
+            (card.target[3] - 100.0).abs() <= 3.0,
+            "empty composer card height {} must match Vue 100px (56 + 44)",
+            card.target[3]
+        );
     }
 }

@@ -358,6 +358,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         };
         let can_send = !s.shell.launch_prompt.text.trim().is_empty() && !s.shell.launch_pending;
         let placeholder = format!("What should {} work on?", harness_label(current.as_str()));
+        // Vue `IntegratedComposer.vue:383`: `px-1 py-1 text-[15px] leading-6 min-h-6`.
         let editor = TextArea::new(&s.shell.launch_prompt)
             .plain()
             .placeholder(placeholder.clone())
@@ -366,8 +367,10 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .auto_grow(1, 7)
             .on_edit(|st: &mut AppState| &mut st.shell.launch_prompt)
             .on_submit(|st: &mut AppState, _| st.launch_from_hero())
-            .build(k)
+            .build(ds::kit::hero_composer_kit())
             .key("hero-input")
+            .px(4.0)
+            .py(4.0)
             .grow(1.0)
             .min_w(0.0)
             .self_center();

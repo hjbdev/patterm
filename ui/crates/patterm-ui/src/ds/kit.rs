@@ -24,6 +24,35 @@ pub fn patterm_kit() -> &'static Kit {
     KITS[srgb as usize].get_or_init(|| rune::theme::with_blend(srgb, build_kit))
 }
 
+/// Borderless zero-padding `TextArea` kit (`14/20`, `padding: 0`) for inline composers whose
+/// outer box sets Vue's exact `px`/`pt`/`pb` directly on the returned editor container.
+pub fn composer_kit() -> &'static Kit {
+    static KITS: [OnceLock<Kit>; 2] = [const { OnceLock::new() }; 2];
+    let srgb = rune::theme::blends_srgb();
+    KITS[srgb as usize].get_or_init(|| {
+        let mut k = patterm_kit().clone();
+        k.metrics.text_area = Some(TextAreaMetrics {
+            style: ty::ui_row(),
+            padding: 0.0,
+        });
+        k
+    })
+}
+
+/// Zero-padding `15/24` `TextArea` kit matching Vue's hero launcher composer (`text-[15px] leading-6`).
+pub fn hero_composer_kit() -> &'static Kit {
+    static KITS: [OnceLock<Kit>; 2] = [const { OnceLock::new() }; 2];
+    let srgb = rune::theme::blends_srgb();
+    KITS[srgb as usize].get_or_init(|| {
+        let mut k = patterm_kit().clone();
+        k.metrics.text_area = Some(TextAreaMetrics {
+            style: TextStyle::new(15.0, 400.0).lh(24.0),
+            padding: 0.0,
+        });
+        k
+    })
+}
+
 fn build_kit() -> Kit {
     let p = c();
     let mut k = rune_theme_opencode::kit(true).clone();

@@ -529,7 +529,7 @@ fn working_indicator(k: &Kit) -> El {
 /// Bot chat composer matching Vue `BotChat.vue:236-320` & Penpot Page 04:
 /// external 40px circular `+` button + `rounded-[22px]` pill field (`border-foreground/[0.07]`)
 /// with a single 32px circular Send/Stop slot on the right.
-fn composer(k: &Kit, draft: &rune::TextEdit, bot: &BotItem, working: bool, mobile: bool) -> El {
+fn composer(_k: &Kit, draft: &rune::TextEdit, bot: &BotItem, working: bool, mobile: bool) -> El {
     let c = theme::c();
     let placeholder = format!("Message {}…", bot.name);
 
@@ -603,7 +603,9 @@ fn composer(k: &Kit, draft: &rune::TextEdit, bot: &BotItem, working: bool, mobil
                     .auto_grow(1, 6)
                     .on_edit(|st: &mut AppState| &mut st.bots.composer)
                     .on_submit(|st: &mut AppState, _| st.send_bot_message())
-                    .build(k),
+                    .build(crate::ds::kit::composer_kit())
+                    .px(2.0)
+                    .py(4.0),
             ),
         )
         .child(action_btn);
