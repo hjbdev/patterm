@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use patterm_protocol::agents::{AgentConversation, ConversationEvents};
 use patterm_protocol::bots::{ASSISTANT_BOT_ID, Bot, BotPurview, BotRelayState, BotState};
-use patterm_protocol::conversation::{Change, DeliveryStatus, Message, MessageKind, Role, Tool};
+use patterm_protocol::conversation::{Change, DeliveryStatus, Message, MessageKind, Role};
 use rune::TextEdit;
 use serde::Deserialize;
 use serde_json::Value;
@@ -132,13 +132,8 @@ impl BotsState {
                 id: message_id.to_owned(),
                 role: Role::User,
                 kind: MessageKind::Text,
-                title: None,
                 text,
-                tool_name: None,
-                tool_target: None,
-                tool_command: None,
-                tool_failed: false,
-                streaming: false,
+                ..ChatRow::default()
             },
             send: SendState::Pending,
             error: None,
@@ -225,13 +220,9 @@ impl BotsState {
                             id: id.clone(),
                             role: Role::Assistant,
                             kind: message_kind.unwrap_or(MessageKind::Text),
-                            title: None,
                             text: delta.clone(),
-                            tool_name: None,
-                            tool_target: None,
-                            tool_command: None,
-                            tool_failed: false,
                             streaming: true,
+                            ..ChatRow::default()
                         }));
                     }
                 }
@@ -659,16 +650,11 @@ impl AppState {
             id: reply_id,
             role: Role::Assistant,
             kind: MessageKind::Text,
-            title: None,
             text: format!(
                 "Got it — I'll pick that up now.\n\n> {}\n\nI'll report back when it lands.",
                 sent.lines().next().unwrap_or_default()
             ),
-            tool_name: None,
-            tool_target: None,
-            tool_command: None,
-            tool_failed: false,
-            streaming: false,
+            ..ChatRow::default()
         }));
         if let Some(bot) = self.bots.bots.iter_mut().find(|b| b.id == bot_id) {
             bot.activity = "working".into();
@@ -722,6 +708,7 @@ fn item_from_bot(bot: Bot, state: Option<&BotState>, is_remote: bool) -> BotItem
         reasoning: bot.reasoning.clone(),
         assistant,
         enabled: bot.enabled,
+        pinned: assistant,
         remote: is_remote || bot.host.is_some(),
         scope_label,
         cross_project,
@@ -749,6 +736,7 @@ fn stub_bot_from_session(session: &BotSessionEntry) -> BotItem {
         reasoning: None,
         assistant,
         enabled: true,
+        pinned: assistant,
         remote: session.host.is_some(),
         scope_label: if assistant {
             "All projects".to_owned()
@@ -795,119 +783,7 @@ fn accent_for(id: &str) -> usize {
 }
 
 fn chat_row_from_message(m: Message, streaming: bool) -> ChatRow {
-    let mut title = m.title;
-    let mut text = m.text;
-    let mut tool_name = None;
-    let mut tool_target = None;
-    let mut tool_command = None;
-    let mut tool_failed = false;
-
-    if let Some(tool) = m.tool {
-        let (label, target, command, output, failed) = classify_tool(&tool);
-        tool_name = Some(tool.name);
-        if title.is_none() {
-            title = Some(label);
-        }
-        tool_target = target;
-        tool_command = command;
-        tool_failed = failed;
-        if text.trim().is_empty() {
-            if let Some(output) = output {
-                text = output;
-            }
-        }
-    }
-
-    ChatRow {
-        id: m.id,
-        role: m.role,
-        kind: m.kind,
-        title,
-        text,
-        tool_name,
-        tool_target,
-        tool_command,
-        tool_failed,
-        streaming,
-    }
-}
-
-fn json_str<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a str> {
-    let object = value.as_object()?;
-    for key in keys {
-        if let Some(found) = object.get(*key).and_then(Value::as_str) {
-            if !found.trim().is_empty() {
-                return Some(found.trim());
-            }
-        }
-    }
-    None
-}
-
-fn classify_tool(tool: &Tool) -> (String, Option<String>, Option<String>, Option<String>, bool) {
-    let lower = tool.name.to_ascii_lowercase();
-    let input = tool.input.as_ref().unwrap_or(&Value::Null);
-    let state = tool.state.as_ref().unwrap_or(&Value::Null);
-    let result = tool.result.as_ref().unwrap_or(&Value::Null);
-
-    let command =
-        json_str(input, &["commandLine", "CommandLine", "command", "cmd"]).map(str::to_owned);
-    let path = json_str(
-        input,
-        &[
-            "path",
-            "Path",
-            "file_path",
-            "filePath",
-            "target_file",
-            "uri",
-        ],
-    )
-    .map(shorten_path);
-    let query = json_str(input, &["pattern", "query", "Query", "Pattern"]).map(str::to_owned);
-
-    let title = if lower.contains("run_command") || lower == "bash" || lower.contains("shell") {
-        "Run".to_owned()
-    } else if lower.contains("read_file") || lower == "read" || lower == "view_file" {
-        "Read".to_owned()
-    } else if lower.contains("edit_file")
-        || lower == "edit"
-        || lower.contains("write_file")
-        || lower == "write"
-    {
-        "Edit".to_owned()
-    } else if lower.contains("grep")
-        || lower.contains("search")
-        || lower == "glob"
-        || lower.contains("find")
-    {
-        "Search".to_owned()
-    } else if let (Some(server), Some(name)) = (&tool.server, &tool.tool) {
-        format!("{server}.{name}")
-    } else {
-        tool.name.clone()
-    };
-
-    let target = command.clone().or(path).or(query);
-    let output = json_str(
-        result,
-        &["output", "stdout", "stderr", "text", "error", "message"],
-    )
-    .or_else(|| json_str(state, &["output", "stdout", "stderr", "error"]))
-    .map(str::to_owned);
-    let failed = matches!(json_str(state, &["status"]), Some("error" | "failed"))
-        || json_str(result, &["error"]).is_some();
-
-    (title, target, command, output, failed)
-}
-
-fn shorten_path(path: &str) -> String {
-    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if parts.len() <= 3 {
-        path.to_owned()
-    } else {
-        parts[parts.len() - 3..].join("/")
-    }
+    super::chat_row::from_message(m, streaming)
 }
 
 // ---------------------------------------------------------------------------
@@ -1005,6 +881,7 @@ fn demo_bot(
         reasoning: None,
         assistant: is_assistant_id(id),
         enabled: true,
+        pinned: matches!(id, "assistant" | "catwalk"),
         remote: remote || host.is_some(),
         scope_label: scope_label.into(),
         cross_project,
@@ -1025,13 +902,8 @@ fn demo_user(id: &str, text: &str) -> BotMessage {
         id: id.into(),
         role: Role::User,
         kind: MessageKind::Text,
-        title: None,
         text: text.into(),
-        tool_name: None,
-        tool_target: None,
-        tool_command: None,
-        tool_failed: false,
-        streaming: false,
+        ..ChatRow::default()
     })
 }
 
@@ -1040,13 +912,9 @@ fn demo_assistant(id: &str, text: &str, streaming: bool) -> BotMessage {
         id: id.into(),
         role: Role::Assistant,
         kind: MessageKind::Text,
-        title: None,
         text: text.into(),
-        tool_name: None,
-        tool_target: None,
-        tool_command: None,
-        tool_failed: false,
         streaming,
+        ..ChatRow::default()
     })
 }
 
@@ -1066,8 +934,7 @@ fn demo_tool(
         tool_name: Some(title.to_ascii_lowercase()),
         tool_target: Some(target.into()),
         tool_command: command.map(str::to_owned),
-        tool_failed: false,
-        streaming: false,
+        ..ChatRow::default()
     })
 }
 
@@ -1076,13 +943,8 @@ fn demo_reasoning(id: &str, text: &str) -> BotMessage {
         id: id.into(),
         role: Role::Assistant,
         kind: MessageKind::Reasoning,
-        title: None,
         text: text.into(),
-        tool_name: None,
-        tool_target: None,
-        tool_command: None,
-        tool_failed: false,
-        streaming: false,
+        ..ChatRow::default()
     })
 }
 
@@ -1133,13 +995,8 @@ fn demo_assistant_conversation() -> Vec<BotMessage> {
                 id: "bot-a9".into(),
                 role: Role::User,
                 kind: MessageKind::Text,
-                title: None,
                 text: "Also rebase the bots branch on main.".into(),
-                tool_name: None,
-                tool_target: None,
-                tool_command: None,
-                tool_failed: false,
-                streaming: false,
+                ..ChatRow::default()
             },
             send: SendState::Failed,
             error: Some("Connection dropped before the message was accepted.".into()),

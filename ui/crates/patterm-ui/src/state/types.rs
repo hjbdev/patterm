@@ -180,6 +180,8 @@ pub struct BotItem {
     /// True for the built-in assistant, which reaches every project.
     pub assistant: bool,
     pub enabled: bool,
+    /// True when the bot is pinned to the left mode rail (`SidebarModeRail.vue`).
+    pub pinned: bool,
     /// A paired host's bot, listed here but set up there.
     pub remote: bool,
     /// A short purview label such as `All projects` or `3 projects`.
@@ -226,4 +228,21 @@ pub struct ChatRow {
     pub tool_command: Option<String>,
     pub tool_failed: bool,
     pub streaming: bool,
+}
+
+impl Default for ChatRow {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            role: Role::Assistant,
+            kind: MessageKind::Text,
+            title: None,
+            text: String::new(),
+            tool_name: None,
+            tool_target: None,
+            tool_command: None,
+            tool_failed: false,
+            streaming: false,
+        }
+    }
 }

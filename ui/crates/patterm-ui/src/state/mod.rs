@@ -1,6 +1,7 @@
 //! Modular application state, navigation, demo fixtures, and live event dispatch.
 
 pub mod bots;
+pub mod chat_row;
 pub mod conversation;
 pub mod context;
 pub mod diff;
@@ -1207,6 +1208,7 @@ fn build_demo_messages() -> Vec<ChatRow> {
             tool_command: None,
             tool_failed: false,
             streaming: false,
+            ..ChatRow::default()
         },
         ChatRow {
             id: "m2".into(),
@@ -1219,6 +1221,7 @@ fn build_demo_messages() -> Vec<ChatRow> {
             tool_command: None,
             tool_failed: false,
             streaming: false,
+            ..ChatRow::default()
         },
         ChatRow {
             id: "m3".into(),
@@ -1231,6 +1234,7 @@ fn build_demo_messages() -> Vec<ChatRow> {
             tool_command: Some("cargo check --manifest-path ui/Cargo.toml --target wasm32-unknown-unknown".into()),
             tool_failed: false,
             streaming: false,
+            ..ChatRow::default()
         },
         ChatRow {
             id: "m4".into(),
@@ -1243,6 +1247,7 @@ fn build_demo_messages() -> Vec<ChatRow> {
             tool_command: None,
             tool_failed: false,
             streaming: true,
+            ..ChatRow::default()
         },
     ]
 }

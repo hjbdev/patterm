@@ -1101,8 +1101,7 @@ mod verification {
                             .then(|| "/very/long/workspace/path/without/spaces/file.rs".into()),
                         tool_command: (kind == MessageKind::Tool)
                             .then(|| "cargo check --manifest-path ui/Cargo.toml".into()),
-                        tool_failed: false,
-                        streaming: false,
+                        ..ChatRow::default()
                     }
                 })
                 .collect();
@@ -1134,9 +1133,7 @@ mod verification {
                 text: "contents".into(),
                 tool_name: Some("read_file".into()),
                 tool_target: Some("src/lib.rs".into()),
-                tool_command: None,
-                tool_failed: false,
-                streaming: false,
+                ..ChatRow::default()
             },
             ChatRow {
                 id: "t2".into(),
@@ -1145,10 +1142,8 @@ mod verification {
                 title: Some("Check".into()),
                 text: "ok".into(),
                 tool_name: Some("bash".into()),
-                tool_target: None,
                 tool_command: Some("cargo test".into()),
-                tool_failed: false,
-                streaming: false,
+                ..ChatRow::default()
             },
         ];
         let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
