@@ -2,12 +2,14 @@
 
 use patterm_protocol::notifications::NotificationUrgency;
 use rune::{Color, El, LoopSpec, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
-use rune_kit::{ComboboxOption, Kit, Placement};
+use patterm_protocol::projects::ProjectKind;
+use rune_kit::{ComboboxOption, Kit, Placement, Popover};
 
 use crate::components;
 use crate::ds::{r, sz, ty};
 use crate::state::context::ProjectPageKind;
-use crate::state::palette::DayGroup;
+use crate::components::status::WashSide;
+use crate::state::palette::{DayGroup, command_port};
 use crate::state::settings::SettingsSection;
 use crate::state::shell::session_waiting;
 use crate::state::{AppState, SessionEntry, SidebarMode, Tab};
@@ -102,31 +104,49 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(spacer())
         .child(icon(&icons::CHEVRONS_UP_DOWN, 14.0).color(c.text_muted));
 
-    let new_project_footer = row()
-        .key("sb-proj-new")
-        .role("button")
-        .label("New project")
-        .focusable(true)
+    // `ProjectHomePanel.vue` switcher foot (`MENU_ROW`, `h-9 text-[14px]`): New project… and
+    // All projects.
+    let menu_row = |key: &'static str, glyph: &'static rune::Icon, label: &'static str| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .w_full()
+            .h(36.0)
+            .px(8.0)
+            .gap(10.0)
+            .radius(r::MD)
+            .center_y()
+            .fill(Color::TRANSPARENT)
+            .hover_fill(c.muted.alpha(0.50))
+            .child(icon(glyph, 16.0).color(c.text_muted))
+            .child(
+                text(label)
+                    .font(ty::ui_row())
+                    .color(c.primary)
+                    .grow(1.0)
+                    .single_line(),
+            )
+    };
+    let switcher_footer = col()
+        .key("sb-proj-footer")
         .w_full()
-        .px(10.0)
-        .py(8.0)
-        .gap(7.0)
-        .center_y()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.row_hover)
-        .on_press_tx(|st: &mut AppState, tx| {
-            tx.instant();
-            st.shell.project_combo.close();
-            st.open_new_project();
-        })
-        .child(icon(&icons::PLUS, 14.0).color(c.text_muted))
-        .child(
-            text("New project…")
-                .font(ty::compact())
-                .color(c.text_soft)
-                .grow(1.0)
-                .single_line(),
-        );
+        .gap(1.0)
+        .child(menu_row("sb-proj-new", &icons::PLUS, "New project…").on_press_tx(
+            |st: &mut AppState, tx| {
+                tx.instant();
+                st.shell.project_combo.close();
+                st.open_new_project();
+            },
+        ))
+        .child(menu_row("sb-proj-all", &icons::FOLDERS, "All projects").on_press_tx(
+            |st: &mut AppState, tx| {
+                tx.instant();
+                st.shell.project_combo.close();
+                st.choose_sidebar_mode(SidebarMode::Threads);
+            },
+        ));
 
     let proj_picker = components::searchable_select(
         "sb-proj-picker",
@@ -139,7 +159,7 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         280.0,
         Placement::BottomStart,
         Some(proj_trigger),
-        Some(new_project_footer),
+        Some(switcher_footer),
         |st: &mut AppState, id, tx| {
             tx.instant();
             st.select_project(id);
@@ -157,9 +177,74 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .gap(2.0)
         .center_y()
         .child(proj_picker)
-        .child(ghost_btn("sb-new-project", &icons::PLUS, "New project", 32.0, |st| {
-            st.open_new_project()
-        }))
+        .children(active_project.map(|_| project_menu(s, k, layer)))
+}
+
+/// `ProjectMenu.vue`: the `MoreHorizontal` (`h-8 w-8`) menu of the project's own actions.
+fn project_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let c = theme::c();
+    let open = s.project_menu_open;
+    let trigger = ghost_btn("sb-project-menu", &icons::MORE, "Project actions", 32.0, |st| {
+        st.project_menu_open = !st.project_menu_open;
+    });
+    let item = |key: &'static str, glyph: &'static rune::Icon, label: &'static str| {
+        row()
+            .key(key)
+            .role("menuitem")
+            .label(label)
+            .focusable(true)
+            .w_full()
+            .h(32.0)
+            .px(8.0)
+            .gap(8.0)
+            .radius(r::SM)
+            .center_y()
+            .fill(Color::TRANSPARENT)
+            .hover_fill(c.muted.alpha(0.60))
+            .child(icon(glyph, 16.0).color(c.text_muted))
+            .child(text(label).font(ty::ui_row()).color(c.primary).single_line())
+    };
+    Popover::new("sb-project-menu-pop")
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::BottomEnd)
+        .gutter(4.0)
+        .width(208.0)
+        .padding(4.0)
+        .surface_fill(c.popover)
+        .backdrop_blur(0.0)
+        .label("Project actions")
+        .child(
+            col()
+                .key("sb-project-menu-body")
+                .w_full()
+                .gap(1.0)
+                .child(item("sb-pm-new-conv", &icons::MESSAGE_SQUARE_PLUS, "New conversation").on_press_tx(
+                    |st: &mut AppState, tx| {
+                        tx.instant();
+                        st.project_menu_open = false;
+                        st.open_new_conversation();
+                    },
+                ))
+                .child(item("sb-pm-new-term", &icons::SQUARE_TERMINAL, "New terminal").on_press_tx(
+                    |st: &mut AppState, tx| {
+                        tx.instant();
+                        st.project_menu_open = false;
+                        st.spawn_drawer_terminal();
+                    },
+                ))
+                .child(item("sb-pm-context", &icons::PANEL_RIGHT, "Session context").on_press_tx(
+                    |st: &mut AppState, tx| {
+                        tx.instant();
+                        st.project_menu_open = false;
+                        st.context.sidebar_open = true;
+                        st.ensure_context_loaded();
+                        st.ensure_session_context_loaded();
+                    },
+                )),
+        )
+        .on_close(|st: &mut AppState| st.project_menu_open = false)
+        .build(k, layer)
 }
 
 /// `ProjectHomePanel.vue` page links: compact `h-7` chips under the switcher.
@@ -215,7 +300,12 @@ fn page_links(s: &AppState) -> El {
         .pb(4.0)
         .gap(4.0)
         .flex_wrap()
-        .child(link(ProjectPageKind::Worktrees, &icons::FOLDER_GIT_2, worktrees))
+        // The Personal project is not a repository, so it has no worktrees.
+        .children(
+            s.active_project()
+                .is_none_or(|p| p.kind != ProjectKind::Personal)
+                .then(|| link(ProjectPageKind::Worktrees, &icons::FOLDER_GIT_2, worktrees)),
+        )
         .child(link(ProjectPageKind::History, &icons::HISTORY, 0))
         .child(link(ProjectPageKind::Todos, &icons::LIST_TODO, 0))
         .child(link(ProjectPageKind::Scratchpads, &icons::NOTEBOOK_PEN, 0))
@@ -306,7 +396,9 @@ fn bots_header() -> El {
         }))
 }
 
-/// `BotList.vue` panel rows: each enabled bot with its avatar, purview and activity.
+/// `BotList.vue` panel rows (`items-start gap-2.5 px-2 py-2`): the avatar, the name with its
+/// host, pin toggle and unread dot, then a second line: what it asks in amber, else its last
+/// reply, else its purview.
 fn bots_list(s: &AppState) -> El {
     let c = theme::c();
     let bots: Vec<_> = s.bots.bots.iter().filter(|b| b.enabled).collect();
@@ -324,60 +416,102 @@ fn bots_list(s: &AppState) -> El {
     let active = (s.tab == Tab::Bots)
         .then(|| s.bots.selected_bot_id.as_deref())
         .flatten();
-    let high = s.shell.highest_urgency() == Some(NotificationUrgency::High);
     list = list.children(bots.into_iter().map(|bot| {
         let selected = active == Some(bot.id.as_str());
-        let waiting = matches!(bot.activity.as_str(), "question" | "permission");
-        let unread = bot
-            .process_id
-            .as_deref()
-            .map(|pid| s.shell.unread_for(pid))
-            .unwrap_or(0);
+        let asking = matches!(bot.activity.as_str(), "question" | "permission")
+            || s.bot_waiting_helper(bot);
+        let unread = if selected {
+            None
+        } else {
+            bot.process_id.as_deref().and_then(|pid| s.unread_urgency(pid))
+        };
+        let preview = s.bot_preview(&bot.id);
+        let (line, line_color) = if asking {
+            ("Waiting for you".to_owned(), c.amber_badge.alpha(0.90))
+        } else if let Some(preview) = preview {
+            (preview, c.primary.alpha(0.90))
+        } else {
+            (bot.scope_label.clone(), c.text_muted)
+        };
         let id = bot.id.clone();
+        let pin_id = bot.id.clone();
+        let pinned = bot.pinned;
         row()
             .key(format!("sb-bot-{}", bot.id))
+            .hover_group()
             .role("button")
             .label(bot.name.clone())
             .checked(selected)
             .focusable(true)
             .w_full()
             .min_w(0.0)
-            .h(44.0)
             .px(8.0)
+            .py(8.0)
             .gap(10.0)
             .radius(r::TAB)
-            .center_y()
-            .fill(row_rest(selected, waiting))
-            .hover_fill(row_hover(selected, waiting))
+            .items_start()
+            .fill(row_rest(selected))
+            .hover_fill(row_hover(selected))
             .on_press_tx(move |st: &mut AppState, tx| {
                 tx.instant();
                 st.open_tab(Tab::Bots);
                 st.select_bot(&id);
             })
-            .child(components::avatar_tile(&bot.name, 24.0))
+            .child(col().pt(2.0).child(components::avatar_tile(&bot.name, 24.0)))
             .child(
                 col()
                     .grow(1.0)
                     .min_w(0.0)
                     .child(
-                        text(bot.name.clone())
-                            .font(if selected { ty::ui_control() } else { ty::body() })
-                            .color(if selected { c.primary } else { c.text_soft })
-                            .truncate(),
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .h(20.0)
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                text(bot.name.clone())
+                                    .font(TextStyle::new(14.0, if selected { 500.0 } else { 400.0 }).lh(20.0))
+                                    .color(if selected { c.primary } else { c.text_soft })
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .truncate(),
+                            )
+                            .children(bot.host.as_deref().map(components::host_badge))
+                            .child(spacer())
+                            .child(
+                                row()
+                                    .key(format!("sb-bot-pin-{}", bot.id))
+                                    .role("button")
+                                    .label(if pinned { "Unpin from rail" } else { "Pin to rail" })
+                                    .help(if pinned { "Unpin from rail" } else { "Pin to rail" })
+                                    .checked(pinned)
+                                    .focusable(true)
+                                    .w(20.0)
+                                    .h(20.0)
+                                    .radius(r::BASE)
+                                    .center()
+                                    .group_opacity(if pinned { 1.0 } else { 0.0 }, 1.0)
+                                    .fill(Color::TRANSPARENT)
+                                    .hover_fill(c.chip_hover)
+                                    .on_press_tx(move |st: &mut AppState, tx| {
+                                        tx.instant();
+                                        st.set_bot_pinned(&pin_id, !pinned);
+                                    })
+                                    .child(icon(&icons::PIN, 12.0).color(c.text_muted.alpha(0.70))),
+                            )
+                            .children(components::status::urgency_dot(unread).map(|dot| dot.mr(4.0))),
                     )
                     .child(
-                        text(bot.scope_label.clone())
-                            .font(ty::caption())
-                            .color(c.text_muted)
+                        text(line)
+                            .font(TextStyle::new(13.5, 400.0).lh(18.0))
+                            .color(line_color)
+                            .w_full()
+                            .min_w(0.0)
+                            .mt(2.0)
                             .truncate(),
                     ),
             )
-            .children(bot.host.as_deref().map(components::host_badge))
-            .child(if unread > 0 {
-                components::unread_badge(unread, high)
-            } else {
-                theme::status_dot(bot.activity.as_str())
-            })
     }));
     list
 }
@@ -429,9 +563,12 @@ fn footer(s: &AppState) -> El {
                 })),
         )
         .child(spacer())
-        .child(ghost_btn("sb-collapse", &icons::PANEL_LEFT, "Hide sidebar", 32.0, |st| {
-            st.toggle_sidebar_collapsed()
-        }))
+        .child(
+            ghost_btn("sb-collapse", &icons::PANEL_LEFT_CLOSE, "Hide sidebar", 28.0, |st| {
+                st.toggle_sidebar_collapsed()
+            })
+            .radius(r::TAB),
+        )
 }
 
 /// A ghost icon button (`h-8 w-8 rounded-lg`), transparent at rest.
@@ -461,31 +598,19 @@ fn ghost_btn(
             tx.instant();
             on_press(st);
         })
-        .child(icon(glyph, 16.0).color(c.text_muted))
+        .child(icon(glyph, if size <= 28.0 { 14.0 } else { 16.0 }).color(c.text_muted))
 }
 
-/// A row's resting fill: selected `primary/10`, else the amber `TabWash` on rows waiting on
-/// the user, else transparent (never an opaque fill under a translucent hover).
-fn row_rest(selected: bool, waiting: bool) -> Color {
+/// A row's resting fill: selected `bg-primary/10`, else transparent (never an opaque fill
+/// under a translucent hover); rows needing the user carry a [`components::status::tab_wash`].
+fn row_rest(selected: bool) -> Color {
     let c = theme::c();
-    if selected {
-        c.row_active
-    } else if waiting {
-        c.warning.alpha(0.10)
-    } else {
-        Color::TRANSPARENT
-    }
+    if selected { c.row_active } else { Color::TRANSPARENT }
 }
 
-fn row_hover(selected: bool, waiting: bool) -> Color {
+fn row_hover(selected: bool) -> Color {
     let c = theme::c();
-    if selected {
-        c.row_active
-    } else if waiting {
-        c.warning.alpha(0.14)
-    } else {
-        c.muted.alpha(0.50)
-    }
+    if selected { c.row_active } else { c.muted.alpha(0.50) }
 }
 
 /// The family tree for one agent: its subagents at any depth, in spawn order.
@@ -497,53 +622,223 @@ fn children_of<'a>(scope: &[&'a SessionEntry], parent: &str) -> Vec<&'a SessionE
         .collect()
 }
 
-fn descendant_count(scope: &[&SessionEntry], parent: &str) -> usize {
-    children_of(scope, parent)
-        .into_iter()
-        .map(|child| 1 + descendant_count(scope, &child.id))
-        .sum()
+/// Every subagent below `parent`, at any depth.
+fn descendants<'a>(scope: &[&'a SessionEntry], parent: &str) -> Vec<&'a SessionEntry> {
+    let mut out = Vec::new();
+    for child in children_of(scope, parent) {
+        out.push(child);
+        out.extend(descendants(scope, &child.id));
+    }
+    out
 }
 
-fn descendant_working(scope: &[&SessionEntry], parent: &str) -> bool {
-    children_of(scope, parent).into_iter().any(|child| {
-        matches!(child.activity.as_str(), "working" | "thinking")
-            || descendant_working(scope, &child.id)
-    })
+/// A row's own activity as the sidebar shows it (`sidebar.activity`): waiting agents read as
+/// their prompt, an agent asking to close as `closing`.
+fn row_activity(sess: &SessionEntry) -> &str {
+    if session_waiting(sess) {
+        if sess.activity == "permission" { "permission" } else { "question" }
+    } else if sess.close_request.is_some() {
+        "closing"
+    } else {
+        sess.activity.as_str()
+    }
+}
+
+/// `subagentPulse`: the most pressing prompt or failure among the subagents below.
+fn subagent_pulse(below: &[&SessionEntry]) -> Option<&'static str> {
+    let acts: Vec<&str> = below.iter().map(|x| row_activity(x)).collect();
+    if acts.iter().any(|a| *a == "permission") {
+        Some("permission")
+    } else if acts.iter().any(|a| *a == "question") {
+        Some("question")
+    } else if acts.iter().any(|a| *a == "error") {
+        Some("error")
+    } else {
+        None
+    }
+}
+
+/// `subagentCountClass`: amber for a waiting subagent, red for a failed one, else muted.
+fn subagent_count_color(pulse: Option<&str>) -> Color {
+    let c = theme::c();
+    match pulse {
+        Some("permission" | "question") => c.warning,
+        Some("error") => c.danger,
+        _ => c.text_muted,
+    }
+}
+
+/// `TabWash.vue`: the row's own prompt washes from its icon; a subagent's from the far end.
+fn row_wash(own: &str, pulse: Option<&str>, key: String) -> Option<El> {
+    components::status::tab_wash(own, WashSide::Start)
+        .or_else(|| pulse.and_then(|p| components::status::tab_wash(p, WashSide::End)))
+        .map(|wash| wash.key(key))
+}
+
+/// `familyUrgency` / `nodeUrgency`: open, the agent's own unread; folded, `high` while anyone
+/// below needs the user, else the most urgent unread among it, its subagents and their servers.
+fn folded_urgency(
+    s: &AppState,
+    sess: &SessionEntry,
+    below: &[&SessionEntry],
+    folded: bool,
+) -> Option<NotificationUrgency> {
+    let own = s.unread_urgency(&sess.process_id);
+    if !folded {
+        return own;
+    }
+    if below.iter().any(|x| session_waiting(x)) {
+        return Some(NotificationUrgency::High);
+    }
+    std::iter::once(sess)
+        .chain(below.iter().copied())
+        .flat_map(|x| {
+            std::iter::once(s.unread_urgency(&x.process_id)).chain(
+                s.owned_processes(&x.process_id)
+                    .into_iter()
+                    .map(|p| s.unread_urgency(&p.id)),
+            )
+        })
+        .flatten()
+        .max()
+}
+
+/// `MemberCount.vue`: a `10px` tabular count over a small chevron that flips up while the
+/// members show, in a `h-5 rounded px-1` toggle tinted by the subagents' state.
+fn member_toggle(key: String, toggle_id: String, members: usize, folded: bool, color: Color) -> El {
+    let c = theme::c();
+    let label = if members == 1 {
+        "1 subagent".to_owned()
+    } else {
+        format!("{members} subagents")
+    };
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("{} {label}", if folded { "Show" } else { "Hide" }))
+        .help(label)
+        .h(20.0)
+        .px(4.0)
+        .radius(r::BASE)
+        .center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.chip_hover)
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            st.toggle_family(&toggle_id);
+        })
+        .child(
+            col()
+                .h(16.0)
+                .min_w(7.0)
+                .items_center()
+                .child(
+                    text(members.to_string())
+                        .font(TextStyle::new(10.0, 500.0).lh(10.0))
+                        .color(color)
+                        .single_line(),
+                )
+                .child(
+                    icon(if folded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_UP }, 8.0)
+                        .color(color),
+                ),
+        )
+}
+
+/// The unread dot and the hover close button sharing one 20×20 slot, so nothing moves.
+fn trailing_slot(key_id: &str, urgency: Option<NotificationUrgency>, close: El) -> El {
+    row()
+        .key(format!("sess-trail-{key_id}"))
+        .w(20.0)
+        .h(20.0)
+        .center()
+        .children(components::status::urgency_dot(urgency).map(|dot| {
+            dot.key(format!("sess-unread-{key_id}"))
+                .group_opacity(1.0, 0.0)
+        }))
+        .child(close.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+}
+
+/// The family whose thread is selected: its root, and the path down to the selected agent.
+fn selected_path(s: &AppState) -> Option<Vec<String>> {
+    if s.tab != Tab::Conversation {
+        return None;
+    }
+    let mut id = s.selected_session_id.clone()?;
+    let mut path = vec![id.clone()];
+    while let Some(parent) = s
+        .sessions
+        .iter()
+        .find(|x| x.id == id)
+        .and_then(|x| x.parent_id.clone())
+    {
+        path.push(parent.clone());
+        id = parent;
+        if path.len() > 64 {
+            break;
+        }
+    }
+    Some(path)
 }
 
 /// `SidebarFamily.vue` + `styles.css` `.sidebar-tree`: members hang off a 1px `white/8%` line,
 /// each with a 9px stub into its status glyph; the last member's line stops at its stub.
 fn family(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry) -> El {
-    family_node(s, scope, sess, true)
-}
-
-fn family_node(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, is_root: bool) -> El {
-    let c = theme::c();
-    let members = descendant_count(scope, &sess.id);
-    let working_member = descendant_working(scope, &sess.id);
     let folded = s.nav.sidebar.folded_families.contains(&sess.id);
+    let parent_host = if s.nav.sidebar.all_agents {
+        s.projects
+            .iter()
+            .find(|p| p.id == sess.project_id)
+            .and_then(|p| p.host.clone())
+    } else {
+        s.active_project().and_then(|p| p.host.clone())
+    };
+    let path = selected_path(s);
     let mut block = col()
         .key(format!("sb-family-{}", sess.id))
         .w_full()
-        .child(session_row(s, sess, members, folded, is_root, working_member));
-    let kids = children_of(scope, &sess.id);
-    if !kids.is_empty() && !folded {
-        let last = kids.len() - 1;
-        block = block.child(
-            col()
-                .key(format!("sb-tree-{}", sess.id))
-                .w_full()
-                .pl(16.0)
-                .children(kids.into_iter().enumerate().map(|(i, kid)| {
+        .child(session_row(s, scope, sess, folded, parent_host.as_deref(), path.as_deref()));
+    if !folded {
+        block = block.children(member_tree(s, scope, sess, 1, path.as_deref()));
+    }
+    block
+}
+
+/// `SidebarNode.vue`: the members below `parent`, indented on the tree line up to
+/// `MAX_INDENT_DEPTH` (5); deeper members stay at that indent.
+fn member_tree(
+    s: &AppState,
+    scope: &[&SessionEntry],
+    parent: &SessionEntry,
+    depth: usize,
+    path: Option<&[String]>,
+) -> Option<El> {
+    const MAX_INDENT_DEPTH: usize = 5;
+    let c = theme::c();
+    let kids = children_of(scope, &parent.id);
+    if kids.is_empty() {
+        return None;
+    }
+    let indent = depth <= MAX_INDENT_DEPTH;
+    let last = kids.len() - 1;
+    Some(
+        col()
+            .key(format!("sb-tree-{}", parent.id))
+            .w_full()
+            .pl(if indent { 16.0 } else { 0.0 })
+            .children(kids.into_iter().enumerate().map(|(i, kid)| {
+                let folded = s.nav.sidebar.folded_families.contains(&kid.id);
+                let mut member = col()
+                    .key(format!("sb-member-{}", kid.id))
+                    .w_full()
+                    .pl(if indent { 4.0 } else { 0.0 });
+                if indent {
                     let vertical = if i == last {
                         el().pin(Some(0.0), Some(0.0), None, None).w(1.0).h(17.0)
                     } else {
                         el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(1.0)
                     };
-                    col()
-                        .key(format!("sb-member-{}", kid.id))
-                        .w_full()
-                        .pl(4.0)
+                    member = member
                         .child(vertical.fill(c.tree_line).a11y_hidden())
                         .child(
                             el().pin(Some(1.0), Some(16.0), None, None)
@@ -551,33 +846,130 @@ fn family_node(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, is_ro
                                 .h(1.0)
                                 .fill(c.tree_line)
                                 .a11y_hidden(),
-                        )
-                        .child(family_node(s, scope, kid, false))
-                })),
-        );
-    }
-    block
+                        );
+                }
+                member = member.child(member_row(s, scope, kid, parent.host.as_deref(), folded, path));
+                if !folded {
+                    member = member.children(member_tree(s, scope, kid, depth + 1, path));
+                }
+                member
+            })),
+    )
 }
 
-/// A port from a command such as `pnpm dev --port 5173` or `serve :8080` (`processPort`).
-fn command_port(command: &str) -> Option<&str> {
-    let mut words = command.split_whitespace().peekable();
-    while let Some(word) = words.next() {
-        if matches!(word, "--port" | "-p" | "--listen") {
-            if let Some(next) = words.peek().filter(|w| w.chars().all(|ch| ch.is_ascii_digit())) {
-                return Some(next);
-            }
-        }
-        if let Some(port) = word.strip_prefix("--port=") {
-            return Some(port);
-        }
-        if let Some(port) = word.rsplit(':').next().filter(|p| {
-            word.contains(':') && !p.is_empty() && p.len() <= 5 && p.chars().all(|ch| ch.is_ascii_digit())
-        }) {
-            return Some(port);
-        }
-    }
-    None
+/// `SidebarMemberRow.vue`: a fixed `h-[34px]` single-line subagent row with no server pill; its
+/// text dims outside the selected thread, and a folded member holding the selection lights up.
+fn member_row(
+    s: &AppState,
+    scope: &[&SessionEntry],
+    sess: &SessionEntry,
+    parent_host: Option<&str>,
+    folded: bool,
+    path: Option<&[String]>,
+) -> El {
+    let c = theme::c();
+    let below = descendants(scope, &sess.id);
+    let members = below.len();
+    let own = row_activity(sess);
+    let pulse = subagent_pulse(&below);
+    let selected =
+        s.tab == Tab::Conversation && s.selected_session_id.as_deref() == Some(sess.id.as_str());
+    let holds_selection = folded
+        && members > 0
+        && s.tab == Tab::Conversation
+        && below
+            .iter()
+            .any(|x| s.selected_session_id.as_deref() == Some(x.id.as_str()));
+    let lit = selected || holds_selection;
+    let dimmed = path.is_some_and(|p| !p.iter().any(|id| id == &sess.id));
+    let id = sess.id.clone();
+    let close_id = sess.id.clone();
+    let working = matches!(own, "working" | "thinking")
+        || below.iter().any(|x| matches!(x.activity.as_str(), "working" | "thinking"));
+    let dot_activity = if matches!(own, "permission" | "question" | "error" | "closing") {
+        own
+    } else if working {
+        "working"
+    } else {
+        own
+    };
+
+    let close_btn = close_row_button(
+        format!("sess-close-{}", sess.id),
+        format!("Close {}", sess.title),
+        "Close agent",
+        move |st: &mut AppState| st.ask_close_session(&close_id),
+    );
+
+    row()
+        .key(format!("sess-{}", sess.id))
+        .hover_group()
+        .role("button")
+        .label(sess.title.clone())
+        .focusable(true)
+        .w_full()
+        .min_w(0.0)
+        .h(sz::SIDEBAR_ROW_H)
+        .pl(8.0)
+        .pr(6.0)
+        .gap(10.0)
+        .radius(r::TAB)
+        .center_y()
+        .fill(row_rest(lit))
+        .hover_fill(row_hover(lit))
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            st.select_session(&id);
+        })
+        .children(row_wash(own, pulse, format!("sess-wash-{}", sess.id)))
+        .child(
+            row()
+                .key(format!("sess-lead-{}", sess.id))
+                .w(16.0)
+                .h(16.0)
+                .center()
+                .child(theme::status_dot(dot_activity).key(format!("sess-lead-status-{}", sess.id))),
+        )
+        .child(
+            text(sess.title.clone())
+                .key(format!("sess-title-{}", sess.id))
+                .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                .color(if lit {
+                    c.primary
+                } else if dimmed {
+                    c.text_muted.alpha(0.80)
+                } else {
+                    c.text_soft
+                })
+                .group_color(if lit { c.primary } else { c.text_soft })
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .children(sess.status_label.as_ref().map(|label| {
+            components::status_label_pill(label, true).key(format!("sess-status-{}", sess.id))
+        }))
+        .children(
+            sess.host
+                .as_deref()
+                .filter(|h| Some(*h) != parent_host)
+                .map(|h| components::host_badge(h).key(format!("sess-host-{}", sess.id))),
+        )
+        .child(spacer().key(format!("sess-spacer-{}", sess.id)))
+        .children((members > 0).then(|| {
+            member_toggle(
+                format!("sess-fam-{}", sess.id),
+                sess.id.clone(),
+                members,
+                folded,
+                subagent_count_color(pulse),
+            )
+        }))
+        .child(trailing_slot(
+            &sess.id,
+            folded_urgency(s, sess, &below, folded),
+            close_btn,
+        ))
 }
 
 /// The owned-server pill on a family row (`TerminalSquare 12px` + `:port` or count).
@@ -609,6 +1001,7 @@ fn server_badge(s: &AppState, sess: &SessionEntry) -> Option<El> {
             .gap(2.0)
             .radius(r::BASE)
             .center_y()
+            .fill(Color::TRANSPARENT)
             .hover_fill(c.chip_hover)
             .on_press_tx(move |st: &mut AppState, tx| {
                 tx.instant();
@@ -624,46 +1017,43 @@ fn server_badge(s: &AppState, sess: &SessionEntry) -> Option<El> {
     )
 }
 
-/// `SidebarFamily.vue:16-53`: a compact single-line `34px` row; a second line shows only what
-/// a waiting agent asks or a snooze reminder, and rows at a prompt carry the amber wash.
+/// `SidebarFamily.vue:16-53`: the root agent's row, a compact `34px` line; a second line shows
+/// only what a waiting agent asks or a snooze reminder, and a row needing the user carries the
+/// amber wash.
 ///
-/// One leading icon column: the status ring, or in Threads ("All agents") on root rows the
-/// project's logo (with a working comet circling it while busy). `?`, `✕` and `✓` take the
-/// leading column instead, moving the project logo beside the title.
+/// One leading icon column: the status ring, or in Threads ("All agents") the project's logo
+/// (with a working comet circling it while busy). `?`, `✕` and `✓` take the leading column
+/// instead, moving the project logo beside the title.
 fn session_row(
     s: &AppState,
+    scope: &[&SessionEntry],
     sess: &SessionEntry,
-    members: usize,
     folded: bool,
-    is_root: bool,
-    working_member: bool,
+    parent_host: Option<&str>,
+    path: Option<&[String]>,
 ) -> El {
     let c = theme::c();
-    let high = s.shell.highest_urgency() == Some(NotificationUrgency::High);
-    let selected =
+    let below = descendants(scope, &sess.id);
+    let members = below.len();
+    let in_family = |id: &str| id == sess.id || below.iter().any(|x| x.id == id);
+    let selected_self =
         s.tab == Tab::Conversation && s.selected_session_id.as_deref() == Some(sess.id.as_str());
+    // A folded family holding the selection is highlighted, so you can see where you are.
+    let family_selected = path.is_some_and(|p| p.iter().any(|id| in_family(id)));
+    let selected = selected_self || (folded && family_selected);
     let id = sess.id.clone();
     let close_id = sess.id.clone();
-    let unread = s.shell.unread_for(&sess.process_id);
     let waiting = session_waiting(sess);
-    let row_activity = if waiting {
-        if sess.activity == "permission" {
-            "permission"
-        } else {
-            "question"
-        }
-    } else if sess.close_request.is_some() {
-        "closing"
-    } else {
-        sess.activity.as_str()
-    };
-    let wash = matches!(row_activity, "question" | "permission");
-    let working = matches!(row_activity, "working" | "thinking") || working_member;
-    // Matches `countInRing` in `lib/rowActivity.ts` + `logoSlot` in `SidebarFamily.vue:157`:
-    // in All agents, root rows place the project logo in the status column unless `?`, `✕` or
-    // `✓` holds that column.
-    let count_in_ring = !matches!(row_activity, "permission" | "question" | "error" | "closing" | "dead");
-    let project = (is_root && s.nav.sidebar.all_agents)
+    let own = row_activity(sess);
+    let pulse = subagent_pulse(&below);
+    let working = matches!(own, "working" | "thinking")
+        || below.iter().any(|x| matches!(x.activity.as_str(), "working" | "thinking"));
+    // Matches `countInRing` in `lib/rowActivity.ts` + `logoSlot` in `SidebarFamily.vue:157`.
+    let count_in_ring = !matches!(own, "permission" | "question" | "error" | "closing" | "dead");
+    let project = s
+        .nav
+        .sidebar
+        .all_agents
         .then(|| s.projects.iter().find(|p| p.id == sess.project_id))
         .flatten();
     let logo_slot = project.is_some() && count_in_ring;
@@ -674,69 +1064,12 @@ fn session_row(
             .filter(|r| !r.is_empty())
     });
 
-    let family_toggle = (members > 0).then(|| {
-        let root = sess.id.clone();
-        let label = if members == 1 {
-            "1 subagent".to_owned()
-        } else {
-            format!("{members} subagents")
-        };
-        row()
-            .key(format!("sb-family-toggle-{}", sess.id))
-            .role("button")
-            .label(format!("{} {label}", if folded { "Show" } else { "Hide" }))
-            .help(label)
-            .h(20.0)
-            .px(4.0)
-            .gap(1.0)
-            .radius(r::BASE)
-            .center_y()
-            .hover_fill(c.chip_hover)
-            .on_press_tx(move |st: &mut AppState, tx| {
-                tx.instant();
-                st.toggle_family(&root);
-            })
-            .child(
-                text(members.to_string())
-                    .font(ty::meta_11())
-                    .color(c.text_muted)
-                    .single_line(),
-            )
-            .child(
-                icon(
-                    if folded {
-                        &icons::CHEVRON_RIGHT
-                    } else {
-                        &icons::CHEVRON_DOWN
-                    },
-                    12.0,
-                )
-                .color(c.text_muted.alpha(0.60)),
-            )
-    });
-
-    // Vue `SidebarFamily.vue:87-90`: unread badge and hover-revealed CloseRowButton share a
-    // single 20×20 trailing slot inside the row so nothing shifts on hover and there is no
-    // split-button seam.
     let close_btn = close_row_button(
         format!("sess-close-{}", sess.id),
         format!("Close {}", sess.title),
         "Close agent",
         move |st: &mut AppState| st.ask_close_session(&close_id),
-    )
-    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
-
-    let trailing_slot = row()
-        .key(format!("sess-trail-{}", sess.id))
-        .w(20.0)
-        .h(20.0)
-        .center()
-        .children((unread > 0).then(|| {
-            components::unread_badge(unread, high)
-                .key(format!("sess-unread-{}", sess.id))
-                .group_opacity(1.0, 0.0)
-        }))
-        .child(close_btn);
+    );
 
     let leading = if let (true, Some(p)) = (logo_slot, project) {
         row()
@@ -755,11 +1088,7 @@ fn session_row(
                     .looping(LoopSpec::rotation(1.1))
             }))
     } else {
-        let dot_activity = if count_in_ring && working {
-            "working"
-        } else {
-            row_activity
-        };
+        let dot_activity = if count_in_ring && working { "working" } else { own };
         theme::status_dot(dot_activity).key(format!("sess-lead-status-{}", sess.id))
     };
 
@@ -778,7 +1107,7 @@ fn session_row(
         .child(
             text(sess.title.clone())
                 .key(format!("sess-title-{}", sess.id))
-                .font(TextStyle::new(14.0, if selected { 500.0 } else { 400.0 }).lh(20.0))
+                .font(TextStyle::new(14.0, if family_selected { 500.0 } else { 400.0 }).lh(20.0))
                 .color(if selected { c.primary } else { c.text_soft })
                 .shrink()
                 .min_w(0.0)
@@ -790,7 +1119,8 @@ fn session_row(
         }))
         .children(
             sess.host
-                .as_ref()
+                .as_deref()
+                .filter(|h| Some(*h) != parent_host)
                 .map(|h| components::host_badge(h).key(format!("sess-host-{}", sess.id))),
         )
         .child(spacer().key(format!("sess-spacer-{}", sess.id)))
@@ -799,8 +1129,20 @@ fn session_row(
                 .then(|| components::snooze_indicator().key(format!("sess-snooze-{}", sess.id))),
         )
         .children(server_badge(s, sess).map(|el| el.key(format!("sess-srv-{}", sess.id))))
-        .children(family_toggle.map(|el| el.key(format!("sess-fam-{}", sess.id))))
-        .child(trailing_slot);
+        .children((members > 0).then(|| {
+            member_toggle(
+                format!("sess-fam-{}", sess.id),
+                sess.id.clone(),
+                members,
+                folded,
+                subagent_count_color(pulse),
+            )
+        }))
+        .child(trailing_slot(
+            &sess.id,
+            folded_urgency(s, sess, &below, folded),
+            close_btn,
+        ));
 
     let body = col()
         .grow(1.0)
@@ -831,12 +1173,13 @@ fn session_row(
         .gap(10.0)
         .radius(r::TAB)
         .items_start()
-        .fill(row_rest(selected, wash))
-        .hover_fill(row_hover(selected, wash))
+        .fill(row_rest(selected))
+        .hover_fill(row_hover(selected))
         .on_press_tx(move |st: &mut AppState, tx| {
             tx.instant();
             st.select_session(&id);
         })
+        .children(row_wash(own, pulse, format!("sess-wash-{}", sess.id)))
         .child(
             row()
                 .key(format!("sess-lead-{}", sess.id))
@@ -890,10 +1233,19 @@ fn close_row_button(
 
 /// A day heading in All agents (`h-8 rounded-tab px-2 text-[13.5px] font-semibold`); folded,
 /// it shows who needs you and its count.
-fn day_heading(s: &AppState, day: DayGroup, sessions: &[&SessionEntry], first: bool) -> El {
+fn day_heading(
+    s: &AppState,
+    scope: &[&SessionEntry],
+    day: DayGroup,
+    sessions: &[&SessionEntry],
+    first: bool,
+) -> El {
     let c = theme::c();
     let open = !s.nav.sidebar.folded_days.contains(day.id());
-    let waiting = sessions.iter().filter(|x| session_waiting(x)).count();
+    let waiting = sessions
+        .iter()
+        .filter(|x| !x.is_snoozed() && AppState::family_waiting(scope, x))
+        .count();
     row()
         .key(format!("sb-day-{}", day.id()))
         .role("button")
@@ -905,7 +1257,8 @@ fn day_heading(s: &AppState, day: DayGroup, sessions: &[&SessionEntry], first: b
         .px(8.0)
         .gap(6.0)
         .radius(r::TAB)
-                .center_y()
+        .center_y()
+        .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.5))
         .on_press_tx(move |st: &mut AppState, tx| {
             tx.instant();
@@ -944,38 +1297,14 @@ fn day_heading(s: &AppState, day: DayGroup, sessions: &[&SessionEntry], first: b
         )
 }
 
-/// The Agents list: project families, or All agents by day; "Needs you" narrows it to agents
-/// waiting on the user.
+/// The Agents list: project families, or All agents by day; "Needs you" narrows it to the
+/// families waiting on the user (leaving out snoozed ones), each with its tree.
 fn agents_list(s: &AppState) -> El {
     let c = theme::c();
     let view = &s.nav.sidebar;
-    let active_proj = s.selected_project_id.as_deref();
-    let scope: Vec<&SessionEntry> = s
-        .sessions
-        .iter()
-        .filter(|sess| view.all_agents || active_proj.is_none_or(|pid| sess.project_id == pid))
-        .collect();
+    let scope = s.sidebar_scope();
 
     let mut list = col().key("sb-sessions").w_full().gap(2.0);
-
-    if view.only_waiting {
-        let waiting: Vec<_> = scope.iter().copied().filter(|x| session_waiting(x)).collect();
-        if waiting.is_empty() {
-            return list.child(
-                text("Nothing needs you right now")
-                    .font(ty::body())
-                    .color(c.text_muted)
-                    .px(10.0)
-                    .py(8.0)
-                    .wrap(),
-            );
-        }
-        return list.children(
-            waiting
-                .into_iter()
-                .map(|sess| session_row(s, sess, 0, true, true, false)),
-        );
-    }
 
     if scope.is_empty() {
         return list.child(
@@ -988,15 +1317,20 @@ fn agents_list(s: &AppState) -> El {
         );
     }
 
-    let roots: Vec<&SessionEntry> = scope
-        .iter()
-        .copied()
-        .filter(|sess| {
-            sess.parent_id
-                .as_deref()
-                .is_none_or(|pid| !scope.iter().any(|x| x.id == pid))
-        })
-        .collect();
+    let mut roots = AppState::family_roots(&scope);
+    if view.only_waiting {
+        roots.retain(|root| !root.is_snoozed() && AppState::family_waiting(&scope, root));
+        if roots.is_empty() {
+            return list.child(
+                text("Nothing needs you right now")
+                    .font(ty::body())
+                    .color(c.text_muted)
+                    .px(10.0)
+                    .py(8.0)
+                    .wrap(),
+            );
+        }
+    }
 
     if !view.all_agents {
         return list.children(roots.into_iter().map(|sess| family(s, &scope, sess)));
@@ -1012,7 +1346,7 @@ fn agents_list(s: &AppState) -> El {
         if in_day.is_empty() {
             continue;
         }
-        list = list.child(day_heading(s, day, &in_day, first));
+        list = list.child(day_heading(s, &scope, day, &in_day, first));
         first = false;
         if !view.folded_days.contains(day.id()) {
             list = list.children(in_day.into_iter().map(|sess| family(s, &scope, sess)));

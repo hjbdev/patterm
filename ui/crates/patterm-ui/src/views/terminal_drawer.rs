@@ -2,10 +2,12 @@
 //! a `h-9` tab strip of the project's processes with `+`, pop-out and hide actions, over the
 //! GPU terminal surface.
 
-use rune::{Color, El, KeyEvent, col, el, icon, row, text};
+use rune::{Color, El, KeyEvent, TextStyle, col, el, icon, row, text};
 
+use crate::components;
 use crate::ds::{r, ty};
 use crate::state::AppState;
+use crate::state::palette::command_port;
 use crate::terminal::{TERM_SLOT, cell_metrics_pt};
 use crate::theme::{self, icons};
 
@@ -31,17 +33,24 @@ pub fn view(s: &AppState) -> El {
             let selected = active.is_some_and(|a| a.id == p.id);
             let pty = p.pty_process_id.clone();
             let close_id = p.id.clone();
+            // The agent that started it, by name (`ownerOf`).
+            let owner = p
+                .owner_process_id
+                .as_deref()
+                .and_then(|owner| s.sessions.iter().find(|x| x.process_id == owner))
+                .map(|x| x.title.clone());
             row()
                 .key(format!("term-drawer-tab-{}", p.id))
                 .hover_group()
                 .role("tab")
                 .label(p.name.clone())
+                .checked(selected)
                 .focusable(true)
                 .h(28.0)
                 .max_w(224.0)
                 .min_w(0.0)
                 .pl(8.0)
-                .pr(4.0)
+                .pr(24.0)
                 .gap(6.0)
                 .radius(r::TAB)
                 .center_y()
@@ -54,31 +63,51 @@ pub fn view(s: &AppState) -> El {
                 .child(theme::status_dot(p.activity.as_str()))
                 .child(
                     text(p.name.clone())
-                        .font(ty::caption_medium())
+                        .font(TextStyle::new(12.5, 400.0).lh(17.0))
                         .color(if selected { c.primary } else { c.text_muted })
+                        .group_color(c.primary)
                         .shrink()
                         .min_w(0.0)
                         .truncate(),
                 )
+                .children(command_port(&p.command).map(|port| {
+                    text(format!(":{port}"))
+                        .font(ty::mono_xs())
+                        .color(c.text_muted)
+                        .single_line()
+                }))
+                .children(owner.map(|owner| {
+                    text(format!("· {owner}"))
+                        .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                        .color(c.text_muted)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate()
+                }))
+                .children(p.host.as_deref().map(components::host_badge))
                 .child(
                     row()
                         .key(format!("term-drawer-close-{}", p.id))
+                        .pin(None, Some(5.0), Some(2.0), None)
                         .role("button")
                         .label(format!("Close {}", p.name))
                         .help("Close terminal")
                         .focusable(true)
-                        .w(20.0)
-                        .h(20.0)
+                        .w(18.0)
+                        .h(18.0)
                         .radius(r::BASE)
                         .center()
                         .group_opacity(if selected { 0.7 } else { 0.0 }, 1.0)
                         .fill(Color::TRANSPARENT)
                         .hover_fill(c.chip_hover)
-                        .on_press(move |st: &mut AppState| st.ask_close_process(&close_id))
+                        .on_press_tx(move |st: &mut AppState, tx| {
+                            tx.instant();
+                            st.ask_close_process(&close_id);
+                        })
                         .child(icon(&icons::CLOSE, 12.0).color(c.text_muted)),
                 )
         }))
-        .child(drawer_btn("term-drawer-new", &icons::PLUS, "New terminal", |st| {
+        .child(drawer_btn("term-drawer-new", &icons::PLUS, "New terminal", 14.0, |st| {
             st.spawn_drawer_terminal();
         }));
 
@@ -94,8 +123,9 @@ pub fn view(s: &AppState) -> El {
         .children(active.map(|_| {
             drawer_btn(
                 "term-drawer-popout",
-                &icons::ARROW_UP_RIGHT,
+                &icons::MAXIMIZE_2,
                 "Open terminal full page",
+                14.0,
                 |st| st.pop_out_drawer_terminal(),
             )
         }))
@@ -103,6 +133,7 @@ pub fn view(s: &AppState) -> El {
             "term-drawer-hide",
             &icons::CHEVRON_DOWN,
             "Hide terminals",
+            16.0,
             |st| st.shell.terminal_drawer_open = false,
         ));
 
@@ -138,13 +169,42 @@ pub fn view(s: &AppState) -> El {
             .grow(1.0)
             .min_h(0.0)
             .w_full()
+            .padding(16.0)
+            .gap(10.0)
             .center()
             .child(
                 text("No terminals running in this view.")
-                    .font(ty::caption())
+                    .font(TextStyle::new(13.0, 400.0).lh(18.0))
                     .color(c.text_muted)
                     .single_line(),
             )
+            .children(s.selected_project_id.is_some().then(|| {
+                row()
+                    .key("term-drawer-open")
+                    .role("button")
+                    .label("Open a terminal")
+                    .focusable(true)
+                    .h(32.0)
+                    .px(12.0)
+                    .gap(6.0)
+                    .radius(r::MD)
+                    .center_y()
+                    .fill(Color::TRANSPARENT)
+                    .border(1.0, c.border)
+                    .hover_fill(c.muted)
+                    .press_scale(0.98)
+                    .on_press_tx(|st: &mut AppState, tx| {
+                        tx.instant();
+                        st.spawn_drawer_terminal();
+                    })
+                    .child(icon(&icons::SQUARE_TERMINAL, 14.0).color(c.primary))
+                    .child(
+                        text("Open a terminal")
+                            .font(ty::compact())
+                            .color(c.primary)
+                            .single_line(),
+                    )
+            }))
     };
 
     col()
@@ -165,6 +225,7 @@ fn drawer_btn(
     key: &'static str,
     glyph: &'static rune::Icon,
     label: &'static str,
+    glyph_size: f32,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
     let c = theme::c();
@@ -181,6 +242,9 @@ fn drawer_btn(
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.50))
         .press_fill(c.row_active)
-        .on_press(on_press)
-        .child(icon(glyph, 14.0).color(c.text_muted))
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            on_press(st);
+        })
+        .child(icon(glyph, glyph_size).color(c.text_muted))
 }

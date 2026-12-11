@@ -197,7 +197,7 @@ fn mode_rail(s: &AppState) -> El {
                     &icons::BOT,
                     bots_dot.map(RailBadge::Dot),
                 ))
-                .child(mode_btn(s, SidebarMode::Projects, &icons::FOLDER, None)),
+                .child(mode_btn(s, SidebarMode::Projects, &icons::FOLDERS, None)),
         )
         .children(pinned_bots(s))
         .child(spacer().key("rail-spacer"))
@@ -280,7 +280,7 @@ fn mode_btn(s: &AppState, mode: SidebarMode, glyph: &'static rune::Icon, badge: 
             .fill(c.amber_badge)
             .child(
                 text(n.to_string())
-                    .font(ty::meta_11())
+                    .font(rune::TextStyle::new(10.0, 600.0).lh(10.0))
                     .color(c.primary_fg)
                     .single_line(),
             ),
@@ -317,11 +317,11 @@ fn mode_btn(s: &AppState, mode: SidebarMode, glyph: &'static rune::Icon, badge: 
     )
 }
 
-/// `SidebarModeRail.vue` pinned bots: a `w-6 bg-white/8%` divider, then each bot's 24px
-/// avatar in a 40px rail button.
+/// `SidebarModeRail.vue` pinned bots: a `w-6 bg-white/8%` divider, then each pinned bot's 24px
+/// avatar in a 40px rail button, with its unread dot and an amber dot while a helper waits.
 fn pinned_bots(s: &AppState) -> Option<El> {
     let c = theme::c();
-    let bots: Vec<_> = s.bots.bots.iter().filter(|b| b.enabled).take(4).collect();
+    let bots: Vec<_> = s.bots.bots.iter().filter(|b| b.enabled && b.pinned).collect();
     if bots.is_empty() {
         return None;
     }
@@ -377,7 +377,26 @@ fn pinned_bots(s: &AppState) -> Option<El> {
                         st.open_tab(Tab::Bots);
                         st.select_bot(&id);
                     })
-                    .child(components::avatar_tile(&bot.name, 24.0));
+                    .child(components::avatar_tile(&bot.name, 24.0))
+                    .children(
+                        (!selected)
+                            .then(|| bot.process_id.as_deref().and_then(|pid| s.unread_urgency(pid)))
+                            .flatten()
+                            .and_then(|u| components::status::urgency_dot(Some(u)))
+                            .map(|dot| {
+                                dot.key(format!("rail-bot-unread-{}", bot.id))
+                                    .pin(None, Some(4.0), Some(4.0), None)
+                            }),
+                    )
+                    .children(s.bot_waiting_helper(bot).then(|| {
+                        el().key(format!("rail-bot-helper-{}", bot.id))
+                            .pin(None, None, Some(4.0), Some(4.0))
+                            .w(8.0)
+                            .h(8.0)
+                            .radius(r::FULL)
+                            .fill(c.amber_badge)
+                            .a11y_hidden()
+                    }));
                 if selected {
                     btn = btn.border(1.0, Color::WHITE.alpha(0.16));
                 }
@@ -1369,39 +1388,48 @@ mod verification {
     fn sidebar_needs_you_filters_to_waiting_agents() {
         let mut rt = demo_rt(1280.0, 800.0);
         let waiting = rt.state.sidebar_waiting_count();
-        assert!(waiting > 0, "demo seeds agents waiting on the user");
-        let pid = rt.state.selected_project_id.clone();
-        let in_project: Vec<String> = rt
-            .state
-            .sessions
-            .iter()
-            .filter(|x| pid.as_deref().is_none_or(|p| x.project_id == p))
-            .map(|x| x.id.clone())
-            .collect();
-        assert!(in_project.len() > waiting);
-        let rows = |rt: &Runtime<AppState>| {
-            in_project
-                .iter()
+        assert!(waiting > 0, "demo seeds families waiting on the user");
+        let (waiting_roots, quiet_roots): (Vec<String>, Vec<String>) = {
+            let scope = rt.state.sidebar_scope();
+            let roots = AppState::family_roots(&scope);
+            let (w, q): (Vec<_>, Vec<_>) = roots
+                .into_iter()
+                .partition(|r| !r.is_snoozed() && AppState::family_waiting(&scope, r));
+            (
+                w.into_iter().map(|r| r.id.clone()).collect(),
+                q.into_iter().map(|r| r.id.clone()).collect(),
+            )
+        };
+        assert_eq!(waiting_roots.len(), waiting, "Needs you counts families");
+        assert!(!quiet_roots.is_empty());
+        let shown = |rt: &Runtime<AppState>, ids: &[String]| {
+            ids.iter()
                 .filter(|id| find_live(rt, &format!("sess-{id}")).is_some())
                 .count()
         };
-        assert_eq!(rows(&rt), in_project.len());
+        assert_eq!(shown(&rt, &quiet_roots), quiet_roots.len());
 
         rt.update(|s, _| s.toggle_only_waiting());
         settle(&mut rt);
         assert!(rt.state.nav.sidebar.only_waiting);
-        assert_eq!(rows(&rt), waiting, "only agents needing the user remain");
+        assert_eq!(shown(&rt, &waiting_roots), waiting, "waiting families remain");
+        assert_eq!(shown(&rt, &quiet_roots), 0, "families not needing the user leave");
 
         rt.update(|s, _| s.toggle_only_waiting());
         settle(&mut rt);
-        assert_eq!(rows(&rt), in_project.len());
+        assert_eq!(shown(&rt, &quiet_roots), quiet_roots.len());
     }
 
     #[test]
     fn context_header_popovers_stay_inside_the_viewport() {
         use crate::state::palette::ContextPopover;
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
-            for which in [ContextPopover::Worktrees, ContextPopover::Todos] {
+            for which in [
+                ContextPopover::Worktrees,
+                ContextPopover::Todos,
+                ContextPopover::Scratchpads,
+                ContextPopover::Add,
+            ] {
                 let mut rt = demo_rt(vw, vh);
                 rt.update(|s, _| {
                     s.drawer_open = false;
@@ -1410,22 +1438,27 @@ mod verification {
                 });
                 settle(&mut rt);
                 let chip = match which {
-                    ContextPopover::Worktrees => "conv-chip-worktrees",
-                    ContextPopover::Todos => "conv-chip-todos",
+                    ContextPopover::Add => "conv-chip-add".to_owned(),
+                    other => format!("conv-chip-{}", other.title().to_lowercase()),
                 };
-                assert!(find_live(&rt, chip).is_some(), "{chip} mounts at {vw}");
+                assert!(find_live(&rt, &chip).is_some(), "{chip} mounts at {vw}");
                 rt.update(|s, _| s.toggle_context_popover(which));
                 settle(&mut rt);
-                let key = match (which, vw < 640.0) {
-                    (ContextPopover::Worktrees, false) => "ctx-pop-worktrees-content",
-                    (ContextPopover::Todos, false) => "ctx-pop-todos-content",
-                    (ContextPopover::Worktrees, true) => "ctx-pop-worktrees-sheet",
-                    (ContextPopover::Todos, true) => "ctx-pop-todos-sheet",
-                };
+                let key = format!(
+                    "{}-{}",
+                    which.key(),
+                    if vw < 640.0 { "sheet" } else { "content" }
+                );
+                let key = key.as_str();
                 let pop = find_live(&rt, key).unwrap_or_else(|| panic!("{key} mounts at {vw}"));
                 assert_in_viewport(&pop, vw, vh, vh * 0.9, key);
                 if vw >= 640.0 {
-                    assert!((pop.target[2] - crate::ds::sz::CONTEXT_POPOVER_W).abs() < 1.0);
+                    let want = match which {
+                        ContextPopover::Add => 224.0,
+                        ContextPopover::Scratchpads => 288.0,
+                        _ => crate::ds::sz::CONTEXT_POPOVER_W,
+                    };
+                    assert!((pop.target[2] - want).abs() < 1.0, "{key} width");
                 }
 
                 send_key(&mut rt, Key::Escape);
@@ -1909,5 +1942,139 @@ mod verification {
         assert!(find_live(&rt, "sess-lead-status-sess_review").is_some());
         assert!(find_live(&rt, "sess-lead-logo-sess_review").is_none());
         assert!(find_live(&rt, "sess-proj-sess_review").is_none());
+    }
+
+    // ── Prod parity pass 2, slice C ────────────────────────────────────────
+
+    fn chip_order(rt: &Runtime<AppState>) -> Vec<String> {
+        let strip = find_live(rt, "conv-context-chips").expect("chip strip");
+        let [sx, sy, sw, sh] = strip.target;
+        let mut chips: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| {
+                let key = e.key.clone()?;
+                key.starts_with("conv-chip-").then_some((e.target, key))
+            })
+            .filter(|([x, y, w, h], _)| {
+                *x >= sx - 0.5 && *y >= sy - 0.5 && x + w <= sx + sw + 0.5 && y + h <= sy + sh + 0.5
+            })
+            .collect();
+        chips.sort_by(|a, b| {
+            (a.0[1], a.0[0])
+                .partial_cmp(&(b.0[1], b.0[0]))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        chips.into_iter().map(|(_, k)| k).collect()
+    }
+
+    #[test]
+    fn context_chips_follow_vue_order_and_hide_empty_session_kinds() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        rt.update(|s, _| {
+            s.ensure_context_loaded();
+            s.ensure_session_context_loaded();
+        });
+        settle(&mut rt);
+        let order = chip_order(&rt);
+        let rank = |k: &str| order.iter().position(|x| x == k);
+        let expected = [
+            "conv-chip-worktrees",
+            "conv-chip-links",
+            "conv-chip-servers",
+            "conv-chip-agents",
+            "conv-chip-todos",
+            "conv-chip-scratchpads",
+            "conv-chip-add",
+        ];
+        let present: Vec<usize> = expected.iter().filter_map(|k| rank(k)).collect();
+        assert!(present.windows(2).all(|w| w[0] < w[1]), "chip order {order:?}");
+        assert_eq!(order.last().map(String::as_str), Some("conv-chip-add"), "+ comes last");
+        assert!(find_live(&rt, "conv-inline-figure").is_none(), "no figure under the transcript");
+        assert!(
+            !rt.elements().iter().any(|e| e.label.as_deref() == Some("Figure")),
+            "no invented Figure chip"
+        );
+
+        // A session with nothing linked shows no worktree or todo chip, even though the
+        // project has both.
+        rt.update(|s, _| {
+            s.context.session_worktrees.clear();
+            s.context.session_todos.clear();
+        });
+        settle(&mut rt);
+        assert!(!rt.state.context.worktrees.is_empty() && !rt.state.context.todos.is_empty());
+        assert!(find_live(&rt, "conv-chip-worktrees").is_none());
+        assert!(find_live(&rt, "conv-chip-todos").is_none());
+        assert!(find_live(&rt, "conv-chip-add").is_some());
+    }
+
+    #[test]
+    fn add_chip_opens_add_to_this_agent_instead_of_the_context_panel() {
+        use crate::state::palette::ContextPopover;
+        let mut rt = demo_rt(1280.0, 800.0);
+        rt.update(|s, _| s.context.sidebar_open = false);
+        settle(&mut rt);
+        click(&mut rt, "conv-chip-add");
+        assert_eq!(rt.state.nav.popover, Some(ContextPopover::Add));
+        assert!(!rt.state.context.sidebar_open, "+ no longer toggles the context panel");
+        for key in ["ctx-add-worktree", "ctx-add-todo", "ctx-add-scratchpad", "ctx-add-link"] {
+            assert!(find_live(&rt, key).is_some(), "{key} listed");
+        }
+
+        // Linking a worktree from the picker adds it to the agent offline.
+        click(&mut rt, "ctx-add-worktree");
+        let wt = rt
+            .state
+            .context
+            .worktrees
+            .iter()
+            .find(|w| !rt.state.context.session_worktrees.iter().any(|x| x.id == w.id))
+            .map(|w| w.id.clone());
+        if let Some(wt) = wt {
+            click(&mut rt, &format!("ctx-add-wt-{wt}"));
+            assert!(rt.state.context.session_worktrees.iter().any(|x| x.id == wt));
+            assert!(rt.state.nav.popover.is_none());
+        }
+    }
+
+    #[test]
+    fn rail_lists_only_pinned_bots_and_pin_toggle_updates_it() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        assert!(find_live(&rt, "rail-bot-btn-assistant").is_some());
+        assert!(find_live(&rt, "rail-bot-btn-catwalk").is_some());
+        assert!(
+            find_live(&rt, "rail-bot-btn-workstation:sentinel").is_none(),
+            "an unpinned bot stays off the rail"
+        );
+        rt.update(|s, _| s.set_bot_pinned("workstation:sentinel", true));
+        settle(&mut rt);
+        assert!(find_live(&rt, "rail-bot-btn-workstation:sentinel").is_some());
+        rt.update(|s, _| s.set_bot_pinned("catwalk", false));
+        settle(&mut rt);
+        assert!(find_live(&rt, "rail-bot-btn-catwalk").is_none());
+    }
+
+    #[test]
+    fn transcript_shows_jump_to_end_once_scrolled_up() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        rt.update(|s, _| {
+            for i in 0..80 {
+                s.messages.push(crate::state::ChatRow {
+                    id: format!("filler-{i}"),
+                    text: format!("Filler message {i} with enough words to take a line."),
+                    ..crate::state::ChatRow::default()
+                });
+            }
+        });
+        settle(&mut rt);
+        assert!(find_live(&rt, "conv-jump-end").is_none(), "at the end, no jump button");
+        rt.update(|_, tx| tx.scroll_to_y("conv-transcript-scroll", 0.0));
+        settle(&mut rt);
+        assert!(rt.state.nav.transcript_far);
+        click(&mut rt, "conv-jump-end");
+        settle(&mut rt);
+        assert!(find_live(&rt, "conv-jump-end").is_none(), "jumping to the end hides it");
     }
 }

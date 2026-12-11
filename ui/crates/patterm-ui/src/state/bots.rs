@@ -252,7 +252,7 @@ impl BotsState {
             .map(|b| b.id.clone())
     }
 
-    fn apply_overview(&mut self, wire: BotsOverviewWire) {
+    fn apply_overview(&mut self, wire: BotsOverviewWire, pinned: &HashMap<String, bool>) {
         let states: HashMap<String, BotState> = wire
             .states
             .into_iter()
@@ -269,6 +269,11 @@ impl BotsState {
         let mut add = |bot: Bot, is_remote: bool| {
             let state = states.get(&bot.id);
             let mut item = item_from_bot(bot, state, is_remote);
+            if let Some(&flag) = pinned.get(&item.id) {
+                item.pinned = flag;
+            } else if let Some(old) = previous.get(&item.id) {
+                item.pinned = old.pinned;
+            }
             if let Some(old) = previous.get(&item.id) {
                 item.activity = old.activity.clone();
                 if item.process_id.is_none() {
@@ -368,6 +373,36 @@ impl BotsState {
 }
 
 impl AppState {
+    /// Pin a bot to the mode rail, or unpin it (`setBotPinned`). The rail keeps the choice for
+    /// this session; bot settings written by this client don't carry it yet.
+    pub fn set_bot_pinned(&mut self, bot_id: &str, pinned: bool) {
+        if let Some(bot) = self.bots.bots.iter_mut().find(|b| b.id == bot_id) {
+            bot.pinned = pinned;
+        }
+    }
+
+    /// A helper the bot started is waiting on the user (`waitingHelper`).
+    pub fn bot_waiting_helper(&self, bot: &BotItem) -> bool {
+        let Some(session_id) = bot.session_id.as_deref() else {
+            return false;
+        };
+        self.sessions
+            .iter()
+            .any(|s| s.parent_id.as_deref() == Some(session_id) && super::shell::session_waiting(s))
+    }
+
+    /// The first line of the bot's last reply, as its row previews it.
+    pub fn bot_preview(&self, bot_id: &str) -> Option<String> {
+        self.bots
+            .conversations
+            .get(bot_id)?
+            .iter()
+            .rev()
+            .find(|m| m.row.role == Role::Assistant && m.row.kind == MessageKind::Text)
+            .and_then(|m| m.row.text.lines().map(str::trim).find(|l| !l.is_empty()))
+            .map(str::to_owned)
+    }
+
     /// Read the bot list once a live connection is up.
     pub fn ensure_bots_loaded(&mut self) {
         if self.conn != ConnState::Live || self.bots.loaded || self.bots.settings_in_flight {
@@ -559,8 +594,9 @@ impl AppState {
             self.bots.loading = false;
             if ok {
                 if let Some(value) = result {
+                    let pinned = pinned_flags(&value);
                     if let Ok(wire) = serde_json::from_value::<BotsOverviewWire>(value) {
-                        self.bots.apply_overview(wire);
+                        self.bots.apply_overview(wire, &pinned);
                         self.bots.loaded = true;
                         self.bots_ensure_conversation();
                         return;
@@ -763,6 +799,21 @@ fn stub_bot_from_session(session: &BotSessionEntry) -> BotItem {
             session.activity.clone()
         },
     }
+}
+
+/// `pinned` from each bot in a `GET /api/settings/bots` body, which the protocol `Bot` leaves
+/// out, keyed by ID (remote bots by their host-qualified ID as listed).
+fn pinned_flags(value: &Value) -> HashMap<String, bool> {
+    ["bots", "remote"]
+        .iter()
+        .filter_map(|list| value.get(*list).and_then(Value::as_array))
+        .flatten()
+        .filter_map(|bot| {
+            let id = bot.get("id")?.as_str()?.to_owned();
+            let pinned = bot.get("pinned")?.as_bool()?;
+            Some((id, pinned))
+        })
+        .collect()
 }
 
 fn is_assistant_id(id: &str) -> bool {

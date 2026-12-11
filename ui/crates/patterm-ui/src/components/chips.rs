@@ -39,32 +39,53 @@ pub fn status_dot(activity: &str) -> El {
 pub fn context_chip<S: 'static>(
     glyph: &'static Icon,
     label: impl Into<String>,
-    active: bool,
+    open: bool,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    context_chip_state(glyph, label, open, false, on_press)
+}
+
+/// [`context_chip`] with its pinned state: open is `data-[state=open]:bg-white/[0.14]
+/// text-foreground` (the icon stays `CHIP_ICON` muted); pinned beside the conversation is
+/// `PINNED` `bg-white/[0.1] text-foreground`.
+pub fn context_chip_state<S: 'static>(
+    glyph: &'static Icon,
+    label: impl Into<String>,
+    open: bool,
+    pinned: bool,
     on_press: impl Fn(&mut S) + 'static,
 ) -> El {
     let p = ds::c();
     let label = label.into();
-    let rest_fill = if active { p.chip_active } else { p.chip_bg };
+    let rest_fill = if open {
+        p.chip_active
+    } else if pinned {
+        p.chip_hover
+    } else {
+        p.chip_bg
+    };
     row()
         .role("button")
         .focusable(true)
         .label(label.clone())
+        .checked(open)
         .h(sz::CONTEXT_CHIP_H)
         .px(10.0)
         .gap(6.0)
         .radius(r::MD)
         .center_y()
         .fill(rest_fill)
-        .hover_fill(if active { p.chip_active } else { p.chip_hover })
+        .hover_fill(if open { p.chip_active } else { p.chip_hover })
         .press_fill(p.chip_active)
         .press_scale(0.98)
         .on_press(on_press)
-        .child(icon(glyph, 14.0).color(if active { p.primary } else { p.text_muted }))
+        .child(icon(glyph, 14.0).color(p.text_muted))
         .child(
             text(label)
                 .font(ty::tool_row())
-                .color(if active { p.primary } else { p.text_soft })
-                .single_line(),
+                .color(if open || pinned { p.primary } else { p.text_soft })
+                .max_w(192.0)
+                .truncate(),
         )
 }
 
@@ -110,7 +131,8 @@ pub fn diff_seg_groove(children: impl IntoIterator<Item = El>) -> El {
         .children(children)
 }
 
-/// Square ghost icon button (`r=10.8`, focusable, borderless).
+/// Square ghost icon button (`Button variant="ghost" size="icon"`): transparent at rest,
+/// `hover:bg-muted` with the muted glyph turning foreground; `r=10.8`, borderless.
 pub fn icon_button<S: 'static>(
     key: impl Into<String>,
     glyph: &'static Icon,
@@ -120,20 +142,28 @@ pub fn icon_button<S: 'static>(
 ) -> El {
     let c = ds::c();
     let glyph_size = if size <= 28.0 { 14.0 } else { 16.0 };
+    let label = label.into();
     row()
         .key(key.into())
+        .hover_group()
         .role("button")
         .focusable(true)
-        .label(label.into())
+        .label(label.clone())
+        .help(label)
         .w(size)
         .h(size)
         .radius(r::MD)
         .center()
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.muted)
+        .press_fill(c.chip_active)
         .press_scale(0.95)
         .on_press(on_press)
-        .child(icon(glyph, glyph_size).color(c.text_muted))
+        .child(
+            icon(glyph, glyph_size)
+                .color(c.text_muted)
+                .group_color(c.primary),
+        )
 }
 
 /// Shared back button (`<-` to Phone Home list) matching `PhoneBackButton.vue`.
