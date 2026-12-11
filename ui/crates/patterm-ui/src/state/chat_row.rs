@@ -183,7 +183,262 @@ fn strip_hint(body: &str, hint: &str) -> String {
     }
 }
 
+// ── Antigravity timer prompt tails (`withoutAgyTimerTail`) ─────────────────
+
+/// Hides the timer prompt tail agy records inside an assistant step. Requires the native
+/// clock footer and a matching timer in the adjacent accepted delivery; the report stays a
+/// separate row. Only applies when `provider` is `agy`. `accepted` says whether a row's
+/// delivery was accepted (optimistic rows still pending or failed are not).
+pub fn hide_agy_timer_tails(
+    rows: &mut [ChatRow],
+    provider: Option<&str>,
+    accepted: impl Fn(&ChatRow) -> bool,
+) {
+    if provider != Some("agy") {
+        return;
+    }
+    for i in 0..rows.len().saturating_sub(1) {
+        let (head, tail) = rows.split_at_mut(i + 1);
+        let next = &tail[0];
+        if !accepted(next) {
+            continue;
+        }
+        if let Some(text) = without_agy_timer_tail(&head[i], next) {
+            head[i].text = text;
+        }
+    }
+}
+
+fn without_agy_timer_tail(message: &ChatRow, next: &ChatRow) -> Option<String> {
+    if message.role != Role::Assistant
+        || message.kind != MessageKind::Text
+        || message.parent_id.is_some()
+        || next.parent_id.is_some()
+        || next.role != Role::User
+        || next.kind != MessageKind::Text
+    {
+        return None;
+    }
+    let text = &message.text;
+    let footer = agy_clock_footer(text)?;
+    if !is_agent_report(&next.text) && !is_patterm_timer(&next.text) {
+        return None;
+    }
+    let mut headers = timer_headers(&text[..footer]);
+    let (start, id) = headers.next()?;
+    if headers.next().is_some() {
+        return None;
+    }
+    let before = &text[..start];
+    let ends_blank = before
+        .strip_suffix('\n')
+        .map(|b| b.strip_suffix('\r').unwrap_or(b))
+        .is_some_and(|b| b.ends_with('\n'));
+    if !ends_blank || before.trim().is_empty() {
+        return None;
+    }
+    let confirmed = timer_headers(&next.text)
+        .any(|(at, other)| other == id && is_timer_paragraph(&next.text, at));
+    (confirmed && is_timer_paragraph(text, start)).then(|| before.trim_end().to_owned())
+}
+
+/// Byte offset where the agy clock footer starts, when the text ends with one.
+fn agy_clock_footer(text: &str) -> Option<usize> {
+    fn line_break(s: &str) -> Option<&str> {
+        let s = s.strip_suffix('\n')?;
+        Some(s.strip_suffix('\r').unwrap_or(s))
+    }
+    let s = text.trim_end().strip_suffix("</ADDITIONAL_METADATA>")?;
+    let s = line_break(s)?;
+    let s = s.strip_suffix('.')?;
+    let (s, stamp) = s.rsplit_once("The current local time is: ")?;
+    if !is_iso_time(stamp) {
+        return None;
+    }
+    let s = line_break(s)?.strip_suffix("<ADDITIONAL_METADATA>")?;
+    let s = line_break(s)?.strip_suffix("</USER_REQUEST>")?;
+    let s = s.strip_suffix('\n')?;
+    Some(s.strip_suffix('\r').unwrap_or(s).len())
+}
+
+/// `\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})`.
+fn is_iso_time(s: &str) -> bool {
+    fn digits(s: &str, n: usize) -> Option<&str> {
+        (s.len() >= n && s.as_bytes()[..n].iter().all(u8::is_ascii_digit)).then(|| &s[n..])
+    }
+    let parse = || -> Option<()> {
+        let s = digits(s, 4)?.strip_prefix('-')?;
+        let s = digits(s, 2)?.strip_prefix('-')?;
+        let s = digits(s, 2)?.strip_prefix('T')?;
+        let s = digits(s, 2)?.strip_prefix(':')?;
+        let s = digits(s, 2)?.strip_prefix(':')?;
+        let mut s = digits(s, 2)?;
+        if let Some(frac) = s.strip_prefix('.') {
+            let n = frac.bytes().take_while(u8::is_ascii_digit).count();
+            if n == 0 {
+                return None;
+            }
+            s = &frac[n..];
+        }
+        if s == "Z" {
+            return Some(());
+        }
+        let s = s.strip_prefix(['+', '-'])?;
+        let s = digits(s, 2)?.strip_prefix(':')?;
+        digits(s, 2)?.is_empty().then_some(())
+    };
+    parse().is_some()
+}
+
+/// Every `[Patterm timer timer_<12 hex> (…): condition met]` line, with its byte offset
+/// and timer id.
+fn timer_headers(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    let mut offset = 0;
+    text.split('\n').filter_map(move |raw| {
+        let start = offset;
+        offset += raw.len() + 1;
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let rest = line.strip_prefix("[Patterm timer ")?;
+        let id = rest.get(..18)?;
+        let hex = id.strip_prefix("timer_")?;
+        if !hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        let rest = &rest[18..];
+        let ok = rest == ": condition met]"
+            || rest
+                .strip_prefix(" (")
+                .and_then(|r| r.strip_suffix("): condition met]"))
+                .is_some_and(|r| !r.contains('\r'));
+        ok.then_some((start, id))
+    })
+}
+
+/// `^\[report from ([^\s\]:]+): ([^\]]+)\](?:\r?\n|$)`.
+fn is_agent_report(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("[report from ") else {
+        return false;
+    };
+    let Some((id, rest)) = rest.split_once(':') else {
+        return false;
+    };
+    if id.is_empty() || id.contains(|c: char| c.is_whitespace() || c == ']') {
+        return false;
+    }
+    let Some((status, after)) = rest.strip_prefix(' ').and_then(|r| r.split_once(']')) else {
+        return false;
+    };
+    !status.is_empty() && (after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n"))
+}
+
+/// `PATTERM_MESSAGE` with kind `timer`.
+fn is_patterm_timer(text: &str) -> bool {
+    let Some(rest) = text.strip_prefix("[Patterm timer") else {
+        return false;
+    };
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return false;
+    }
+    let line = match rest.split_once('\n') {
+        Some((line, _)) => line.strip_suffix('\r').unwrap_or(line),
+        None => rest,
+    };
+    line.ends_with(']')
+}
+
+/// Whether the header at `at` opens a top-level Markdown paragraph, so a literal header in
+/// a fenced block or a quote doesn't count. Approximates markdown-it's block rules: the
+/// header must sit outside any open fence, at the start of the text or after a blank line,
+/// a closing fence, an ATX heading or a thematic break.
+fn is_timer_paragraph(text: &str, at: usize) -> bool {
+    let mut fence: Option<(u8, usize)> = None;
+    let mut prev: Option<&str> = None;
+    let mut prev_closed_fence = false;
+    let lines: Vec<&str> = text[..at].split('\n').collect();
+    // `text[..at]` ends with '\n' (or is empty), so the last item is empty.
+    for raw in &lines[..lines.len() - 1] {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let marker = fence_marker(line);
+        prev_closed_fence = false;
+        match (fence, marker) {
+            (Some((ch, len)), Some((mch, mlen, info)))
+                if ch == mch && mlen >= len && info.trim().is_empty() =>
+            {
+                fence = None;
+                prev_closed_fence = true;
+            }
+            (Some(_), _) => {}
+            (None, Some((mch, mlen, _))) => fence = Some((mch, mlen)),
+            (None, None) => {}
+        }
+        prev = Some(line);
+    }
+    if fence.is_some() {
+        return false;
+    }
+    match prev {
+        None => true,
+        Some(line) => {
+            let t = line.trim();
+            t.is_empty() || prev_closed_fence || is_atx_heading(line) || is_thematic_break(line)
+        }
+    }
+}
+
+/// A fence opener or closer: up to three spaces, then three or more backticks or tildes.
+fn fence_marker(line: &str) -> Option<(u8, usize, &str)> {
+    let indent = line.bytes().take_while(|b| *b == b' ').count();
+    if indent > 3 {
+        return None;
+    }
+    let rest = &line[indent..];
+    let ch = *rest.as_bytes().first()?;
+    if ch != b'`' && ch != b'~' {
+        return None;
+    }
+    let len = rest.bytes().take_while(|b| *b == ch).count();
+    let info = &rest[len..];
+    (len >= 3 && !(ch == b'`' && info.contains('`'))).then_some((ch, len, info))
+}
+
+fn is_atx_heading(line: &str) -> bool {
+    let indent = line.bytes().take_while(|b| *b == b' ').count();
+    if indent > 3 {
+        return false;
+    }
+    let rest = &line[indent..];
+    let hashes = rest.bytes().take_while(|b| *b == b'#').count();
+    (1..=6).contains(&hashes)
+        && rest[hashes..]
+            .chars()
+            .next()
+            .is_none_or(|c| c == ' ' || c == '\t')
+}
+
+fn is_thematic_break(line: &str) -> bool {
+    let indent = line.bytes().take_while(|b| *b == b' ').count();
+    if indent > 3 {
+        return false;
+    }
+    let rest: Vec<char> = line[indent..]
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    rest.len() >= 3 && matches!(rest[0], '-' | '*' | '_') && rest.iter().all(|c| *c == rest[0])
+}
+
 // ── Attachments (`normaliseTranscriptAttachments`) ─────────────────────────
+
+/// Under a video in the user's row (`VideoAttachments.ts` `VIDEO_DETAIL`): the agent got
+/// the file's path rather than the video itself.
+pub const VIDEO_DETAIL: &str = "Video · sent to the agent as a file path";
 
 fn attachment(raw: &Map<String, Value>) -> Option<ChatAttachment> {
     let s = |k: &str| raw.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
@@ -209,9 +464,11 @@ fn attachment(raw: &Map<String, Value>) -> Option<ChatAttachment> {
     } else {
         AttachmentKind::File
     };
+    // Both backends label a video `VIDEO_DETAIL`; older rows fall back to it too.
+    let video = super::conversation::is_video_mime(mime).then_some(VIDEO_DETAIL);
     Some(ChatAttachment {
         name: name.unwrap_or_else(|| "Attachment".to_owned()),
-        detail: s("detail").or(path).map(str::to_owned),
+        detail: s("detail").or(video).or(path).map(str::to_owned),
         kind,
     })
 }
@@ -1249,5 +1506,105 @@ mod tests {
         assert_eq!(row.attachments.len(), 1);
         assert_eq!(row.attachments[0].name, "shot.png");
         assert_eq!(row.attachments[0].kind, AttachmentKind::Image);
+    }
+
+    fn agy_rows(assistant: &str, next: Option<&str>) -> Vec<ChatRow> {
+        let mut rows = vec![ChatRow {
+            id: "a".into(),
+            role: Role::Assistant,
+            text: assistant.into(),
+            ..ChatRow::default()
+        }];
+        if let Some(text) = next {
+            rows.push(from_message(
+                Message::new("u", Role::User, MessageKind::Text, text),
+                false,
+            ));
+        }
+        rows
+    }
+
+    fn hidden(assistant: &str, next: Option<&str>, provider: Option<&str>) -> String {
+        let mut rows = agy_rows(assistant, next);
+        hide_agy_timer_tails(&mut rows, provider, |_| true);
+        rows.remove(0).text
+    }
+
+    #[test]
+    fn agy_timer_tails_are_hidden_like_transcript_projection() {
+        let header = "[Patterm timer timer_123456abcdef (watch reviewers): condition met]";
+        let reply = "The checks passed. Ready for verification.";
+        let callback =
+            format!("{header}\n- process_7: reported completed\nRead the result and re-arm.");
+        let footer = "\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-08T17:00:08+01:00.\n</ADDITIONAL_METADATA>";
+        let contaminated = format!("{reply}\n\n{callback}{footer}");
+        let report = format!(
+            "[report from process_7: completed]\nReviewer report for process_7.\n\n{header}\n- process_7: still working"
+        );
+
+        let mut rows = agy_rows(&contaminated, Some(&report));
+        hide_agy_timer_tails(&mut rows, Some("agy"), |_| true);
+        assert_eq!(rows[0].text, reply);
+        assert_eq!(rows[1].text, report);
+        assert!(matches!(rows[1].sender, RowSender::Agent { .. }));
+
+        // A bare timer delivery confirms it too, and stays a Patterm row.
+        let mut rows = agy_rows(&contaminated, Some(&callback));
+        hide_agy_timer_tails(&mut rows, Some("agy"), |_| true);
+        assert_eq!(rows[0].text, reply);
+        assert!(matches!(rows[1].sender, RowSender::Patterm { .. }));
+
+        // Other providers keep the text.
+        assert_eq!(
+            hidden(&contaminated, Some(&report), Some("claude")),
+            contaminated
+        );
+        assert_eq!(hidden(&contaminated, Some(&report), None), contaminated);
+
+        // An unaccepted delivery does not confirm it.
+        let mut rows = agy_rows(&contaminated, Some(&report));
+        hide_agy_timer_tails(&mut rows, Some("agy"), |r| r.id != "u");
+        assert_eq!(rows[0].text, contaminated);
+
+        let other_timer = report.replace("123456abcdef", "ffffffffffff");
+        let ordinary = format!("Ordinary user input\n\n{callback}");
+        let fenced_report =
+            format!("[report from process_7: completed]\n\n```text\n{callback}\n```");
+        let no_footer = format!("{reply}\n\n{callback}");
+        let continued = format!("{contaminated}\nContinued reply.");
+        let fenced = format!("Example:\n\n```text\n\n{callback}{footer}");
+        let quoted = format!(
+            "Example:\n\n> \n> {}{footer}",
+            callback.replace('\n', "\n> ")
+        );
+        let cases: [(&str, Option<&str>); 9] = [
+            (&contaminated, None),
+            (&contaminated, Some(&other_timer)),
+            (&contaminated, Some(&ordinary)),
+            (&contaminated, Some(&fenced_report)),
+            (&no_footer, Some(&report)),
+            (&continued, Some(&report)),
+            (&fenced, Some(&report)),
+            (&quoted, Some(&report)),
+            // Nothing before the header.
+            (&format!("{callback}{footer}"), Some(&report)),
+        ];
+        for (text, next) in cases {
+            assert_eq!(hidden(text, next, Some("agy")), text, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn sent_videos_say_the_agent_got_the_path() {
+        let mut message = user("watch this");
+        let mut video = Map::new();
+        video.insert("type".into(), json!("file"));
+        video.insert("name".into(), json!("clip.mp4"));
+        video.insert("mime".into(), json!("video/mp4"));
+        video.insert("path".into(), json!("/uploads/clip.mp4"));
+        message.attachments.push(video);
+        let row = from_message(message, false);
+        assert_eq!(row.attachments[0].detail.as_deref(), Some(VIDEO_DETAIL));
+        assert_eq!(row.attachments[0].kind, AttachmentKind::File);
     }
 }

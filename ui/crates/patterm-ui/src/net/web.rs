@@ -14,6 +14,8 @@ use web_sys::{
     Response, WebSocket,
 };
 
+use crate::state::conversation::{http_error_message, upload_timeout_ms};
+
 use super::{EventSink, NetCommand, NetEvent, build_ws_payload, parse_ws_text};
 
 #[derive(Clone)]
@@ -314,10 +316,7 @@ async fn perform_sign_in(state: Rc<RefCell<WebState>>, password: String) -> bool
             true
         }
         Ok((status, text)) => {
-            let msg = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
-                .unwrap_or_else(|| format!("HTTP {status}"));
+            let msg = http_error_message(&text).unwrap_or_else(|| format!("HTTP {status}"));
             (sink)(NetEvent::RpcReply {
                 id: "__sign_in".to_owned(),
                 ok: false,
@@ -365,10 +364,7 @@ async fn http_get(state: Rc<RefCell<WebState>>, id: String, path: String) {
                     detail: "Sign in required (401)".to_owned(),
                 });
             }
-            let msg = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
-                .unwrap_or_else(|| format!("HTTP {status}"));
+            let msg = http_error_message(&text).unwrap_or_else(|| format!("HTTP {status}"));
             (sink)(NetEvent::RpcReply {
                 id,
                 ok: false,
@@ -426,14 +422,16 @@ async fn http_upload(
         }
     };
     let url = api_url(&server_url, &path);
+    let timeout = upload_timeout_ms(bytes.len() as u64);
     let body = js_sys::Uint8Array::from(bytes.as_slice());
     report_post(
         &sink,
         id,
-        fetch_with_body(
+        fetch_with_init(
             "POST",
             &url,
             Some(("application/octet-stream", body.into())),
+            Some(timeout),
         )
         .await,
     );
@@ -468,10 +466,7 @@ fn report_post(sink: &EventSink, id: String, response: Result<(u16, String), Str
                     detail: "Sign in required (401)".to_owned(),
                 });
             }
-            let msg = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
-                .unwrap_or_else(|| format!("HTTP {status}"));
+            let msg = http_error_message(&text).unwrap_or_else(|| format!("HTTP {status}"));
             (sink)(NetEvent::RpcReply {
                 id,
                 ok: false,
@@ -498,6 +493,27 @@ async fn fetch_with_body(
     url: &str,
     body: Option<(&str, wasm_bindgen::JsValue)>,
 ) -> Result<(u16, String), String> {
+    fetch_with_init(method, url, body, None).await
+}
+
+/// `AbortSignal.timeout(ms)`, where the browser has it.
+fn timeout_signal(ms: u64) -> Option<wasm_bindgen::JsValue> {
+    let global = js_sys::global();
+    let abort = js_sys::Reflect::get(&global, &"AbortSignal".into()).ok()?;
+    let timeout: js_sys::Function = js_sys::Reflect::get(&abort, &"timeout".into())
+        .ok()?
+        .dyn_into()
+        .ok()?;
+    timeout.call1(&abort, &(ms as f64).into()).ok()
+}
+
+/// A fetch that aborts after `timeout_ms`, when given.
+async fn fetch_with_init(
+    method: &str,
+    url: &str,
+    body: Option<(&str, wasm_bindgen::JsValue)>,
+    timeout_ms: Option<u64>,
+) -> Result<(u16, String), String> {
     let window = web_sys::window().ok_or_else(|| "no global window".to_owned())?;
     let init = RequestInit::new();
     init.set_method(method);
@@ -509,6 +525,10 @@ async fn fetch_with_body(
             .map_err(|e| format!("{e:?}"))?;
         init.set_headers(&headers);
         init.set_body(&b);
+    }
+    if let Some(signal) = timeout_ms.and_then(timeout_signal) {
+        js_sys::Reflect::set(init.as_ref(), &"signal".into(), &signal)
+            .map_err(|e| format!("{e:?}"))?;
     }
 
     let resp_val = JsFuture::from(window.fetch_with_str_and_init(url, &init))
