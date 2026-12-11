@@ -125,7 +125,7 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
                         .center()
                         .fill(Color::TRANSPARENT)
                         .hover_fill(c.chip_bg)
-                        .press_fill(c.row_active)
+                        .press_fill(c.chip_hover)
                         .press_scale(0.94)
                         .on_press_tx(|st: &mut AppState, tx| {
                             tx.instant();
@@ -177,9 +177,11 @@ fn mode_rail(s: &AppState) -> El {
         .pt(10.0)
         .pb(8.0)
         .items_center()
+        .instant_changes()
         .fill(c.frame)
         .child(
             col()
+                .key("rail-modes")
                 .gap(6.0)
                 .w_full()
                 .items_center()
@@ -198,7 +200,7 @@ fn mode_rail(s: &AppState) -> El {
                 .child(mode_btn(s, SidebarMode::Projects, &icons::FOLDER, None)),
         )
         .children(pinned_bots(s))
-        .child(spacer())
+        .child(spacer().key("rail-spacer"))
         .child(
             col()
                 .key("rail-utilities")
@@ -248,18 +250,16 @@ fn mode_btn(s: &AppState, mode: SidebarMode, glyph: &'static rune::Icon, badge: 
     let c = theme::c();
     let active = s.sidebar_mode() == mode;
     let label = mode.label();
+    let slug = label.to_lowercase();
     let mut wrap = row()
-        .key(format!("rail-mode-{}", label.to_lowercase()))
+        .key(format!("rail-mode-{slug}"))
         .w_full()
         .h(40.0)
         .center();
 
     if active {
         wrap = wrap.child(
-            el().key("rail-active-bar")
-                .matched("rail-active-bar")
-                .matched_in_place()
-                .matched_motion(motion::INDICATOR)
+            el().key(format!("rail-mode-bar-{slug}"))
                 .pin(Some(0.0), Some(10.0), None, None)
                 .w(4.0)
                 .h(20.0)
@@ -270,6 +270,7 @@ fn mode_btn(s: &AppState, mode: SidebarMode, glyph: &'static rune::Icon, badge: 
 
     let badge_el = badge.map(|b| match b {
         RailBadge::Count(n) => row()
+            .key(format!("rail-mode-badge-{slug}"))
             .pin(None, Some(-2.0), Some(-2.0), None)
             .h(16.0)
             .min_w(16.0)
@@ -284,6 +285,7 @@ fn mode_btn(s: &AppState, mode: SidebarMode, glyph: &'static rune::Icon, badge: 
                     .single_line(),
             ),
         RailBadge::Dot(amber) => el()
+            .key(format!("rail-mode-badge-{slug}"))
             .pin(None, Some(6.0), Some(6.0), None)
             .w(8.0)
             .h(8.0)
@@ -293,7 +295,7 @@ fn mode_btn(s: &AppState, mode: SidebarMode, glyph: &'static rune::Icon, badge: 
 
     wrap.child(
         row()
-            .key(format!("rail-mode-btn-{}", label.to_lowercase()))
+            .key(format!("rail-mode-btn-{slug}"))
             .role("tab")
             .label(label)
             .help(label)
@@ -305,8 +307,7 @@ fn mode_btn(s: &AppState, mode: SidebarMode, glyph: &'static rune::Icon, badge: 
             .center()
             .fill(if active { c.rail_active } else { Color::TRANSPARENT })
             .hover_fill(if active { c.rail_active } else { c.chip_bg })
-            .press_fill(c.row_active)
-            .press_scale(0.94)
+            .press_fill(if active { c.rail_active } else { c.chip_hover })
             .on_press_tx(move |st: &mut AppState, tx| {
                 tx.instant();
                 st.choose_sidebar_mode(mode);
@@ -333,7 +334,13 @@ fn pinned_bots(s: &AppState) -> Option<El> {
             .w_full()
             .items_center()
             .gap(6.0)
-            .child(el().my(8.0).w(24.0).h(1.0).fill(c.tree_line))
+            .child(
+                el().key("rail-pinned-divider")
+                    .my(8.0)
+                    .w(24.0)
+                    .h(1.0)
+                    .fill(c.tree_line),
+            )
             .children(bots.into_iter().map(|bot| {
                 let selected = active.as_deref() == Some(bot.id.as_str());
                 let id = bot.id.clone();
@@ -344,32 +351,37 @@ fn pinned_bots(s: &AppState) -> Option<El> {
                     .center();
                 if selected {
                     wrap = wrap.child(
-                        el().pin(Some(0.0), Some(12.0), None, None)
+                        el().key(format!("rail-bot-bar-{}", bot.id))
+                            .pin(Some(0.0), Some(12.0), None, None)
                             .w(4.0)
                             .h(16.0)
                             .corners([0.0, 2.0, 2.0, 0.0])
                             .fill(c.primary),
                     );
                 }
-                wrap.child(
-                    row()
-                        .role("button")
-                        .label(bot.name.clone())
-                        .help(bot.name.clone())
-                        .focusable(true)
-                        .w(40.0)
-                        .h(40.0)
-                        .radius(r::XL)
-                        .center()
-                        .fill(if selected { c.rail_active } else { Color::TRANSPARENT })
-                        .hover_fill(if selected { c.rail_active } else { c.chip_bg })
-                        .press_scale(0.94)
-                        .on_press(move |st: &mut AppState| {
-                            st.open_tab(Tab::Bots);
-                            st.select_bot(&id);
-                        })
-                        .child(components::avatar_tile(&bot.name, 24.0)),
-                )
+                let mut btn = row()
+                    .key(format!("rail-bot-btn-{}", bot.id))
+                    .role("button")
+                    .label(bot.name.clone())
+                    .help(bot.name.clone())
+                    .focusable(true)
+                    .w(40.0)
+                    .h(40.0)
+                    .radius(r::XL)
+                    .center()
+                    .fill(if selected { c.rail_active } else { Color::TRANSPARENT })
+                    .hover_fill(if selected { c.rail_active } else { c.chip_bg })
+                    .press_fill(if selected { c.rail_active } else { c.chip_hover })
+                    .on_press_tx(move |st: &mut AppState, tx| {
+                        tx.instant();
+                        st.open_tab(Tab::Bots);
+                        st.select_bot(&id);
+                    })
+                    .child(components::avatar_tile(&bot.name, 24.0));
+                if selected {
+                    btn = btn.border(1.0, Color::WHITE.alpha(0.16));
+                }
+                wrap.child(btn)
             })),
     )
 }
@@ -395,8 +407,7 @@ fn utility_btn(
         .center()
         .fill(if active { c.rail_active } else { Color::TRANSPARENT })
         .hover_fill(if active { c.rail_active } else { c.chip_bg })
-        .press_fill(c.row_active)
-        .press_scale(0.94)
+        .press_fill(if active { c.rail_active } else { c.chip_hover })
         .on_press_tx(move |st: &mut AppState, tx| {
             tx.instant();
             on_press(st);
@@ -1742,5 +1753,130 @@ mod verification {
 
         click(&mut rt, "mobile-nav-Threads");
         assert!(find_live(&rt, "m-thread-sess_rune_spike").is_some(), "Threads lists every project");
+    }
+
+    #[test]
+    fn mode_rail_animations_have_no_morphing_ghosts_or_hover_dimming() {
+        let mut rt = demo_rt(1280.0, 800.0);
+
+        let assert_rail_clean = |rt: &Runtime<AppState>, tag: &str| {
+            let rail = find_live(rt, "mode-rail").expect("mode rail mounted");
+            let [rx, _, rw, _] = rail.target;
+            let rail_right = rx + rw + 0.5;
+            for e in rt.elements() {
+                // Only inspect elements inside the 56px mode rail (exclude the notification popover at x=64).
+                if e.target[0] >= rail_right && e.rect[0] >= rail_right {
+                    continue;
+                }
+                let dx = (e.rect[0] - e.target[0]).abs();
+                let dy = (e.rect[1] - e.target[1]).abs();
+                let dw = (e.rect[2] - e.target[2]).abs();
+                let dh = (e.rect[3] - e.target[3]).abs();
+                assert!(
+                    !e.exiting && e.opacity >= 0.99 && dx <= 0.1 && dy <= 0.1 && dw <= 0.1 && dh <= 0.1,
+                    "[{tag}] unexpected rail animation on key={:?} label={:?} exiting={} op={:.2} rect={:?} target={:?}",
+                    e.key, e.label, e.exiting, e.opacity, e.rect, e.target
+                );
+            }
+        };
+
+        let fill_at = |rt: &Runtime<AppState>, [x, y, w, h]: [f32; 4]| -> f32 {
+            rt.instances
+                .iter()
+                .find(|i| {
+                    i.params[1] == 0.0
+                        && (i.rect[0] - x).abs() < 1.0
+                        && (i.rect[1] - y).abs() < 1.0
+                        && (i.rect[2] - w).abs() < 1.0
+                        && (i.rect[3] - h).abs() < 1.0
+                })
+                .map(|i| i.fill[0])
+                .unwrap_or(0.0)
+        };
+
+        // 1. Clicking pinned bots must not morph buttons into indicator bars or leave ghost fades.
+        for key in ["rail-bot-btn-assistant", "rail-bot-btn-catwalk"] {
+            let el = find_live(&rt, key).expect(key);
+            let [x, y, w, h] = el.target;
+            rt.pointer_move(x + w * 0.5, y + h * 0.5);
+            for f in 0..4 {
+                rt.frame(1.0 / 60.0);
+                assert_rail_clean(&rt, &format!("{key}-hover-f{f}"));
+            }
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.frame(1.0 / 60.0);
+            assert_rail_clean(&rt, &format!("{key}-down"));
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            for f in 0..10 {
+                rt.frame(1.0 / 60.0);
+                assert_rail_clean(&rt, &format!("{key}-up-f{f}"));
+            }
+            settle(&mut rt);
+        }
+        assert!(find_live(&rt, "rail-bot-bar-catwalk").is_some());
+        assert!(find_live(&rt, "rail-bot-bar-assistant").is_none());
+
+        // 2. Switching modes must snap cleanly with zero post-release bounce or ghosts.
+        for (btn_key, bar_key) in [
+            ("rail-mode-btn-threads", "rail-mode-bar-threads"),
+            ("rail-mode-btn-bots", "rail-mode-bar-bots"),
+            ("rail-mode-btn-projects", "rail-mode-bar-projects"),
+        ] {
+            let el = find_live(&rt, btn_key).expect(btn_key);
+            let [x, y, w, h] = el.target;
+            rt.pointer_move(x + w * 0.5, y + h * 0.5);
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.frame(1.0 / 60.0);
+            assert_rail_clean(&rt, &format!("{btn_key}-down"));
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            for f in 0..8 {
+                rt.frame(1.0 / 60.0);
+                assert_rail_clean(&rt, &format!("{btn_key}-up-f{f}"));
+            }
+            assert!(find_live(&rt, bar_key).is_some(), "{bar_key} mounted");
+            settle(&mut rt);
+        }
+
+        // 3. Collapsing and expanding the sidebar must not shift or ghost rail utilities.
+        for key in ["sb-collapse", "rail-show-sidebar"] {
+            let el = find_live(&rt, key).expect(key);
+            let [x, y, w, h] = el.target;
+            rt.pointer_move(x + w * 0.5, y + h * 0.5);
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            for f in 0..8 {
+                rt.frame(1.0 / 60.0);
+                assert_rail_clean(&rt, &format!("{key}-f{f}"));
+            }
+            settle(&mut rt);
+        }
+
+        // 4. Bell button hover matches other utilities (6% white) and never dims when open + hovered.
+        let bell = find_live(&rt, "rail-bell").expect("rail-bell");
+        let [bx, by, bw, bh] = bell.target;
+        rt.pointer_move(500.0, 500.0);
+        settle(&mut rt);
+        rt.pointer_move(bx + bw * 0.5, by + bh * 0.5);
+        let mut prev = 0.0f32;
+        for f in 0..12 {
+            rt.frame(1.0 / 60.0);
+            let cur = fill_at(&rt, bell.target);
+            assert!(cur + 1e-4 >= prev, "bell hover-in dipped at f{f}: {prev} -> {cur}");
+            prev = cur;
+        }
+        assert!((prev - 0.06).abs() < 0.005, "bell hover fill should reach 6% white, got {prev}");
+
+        rt.pointer_down(bx + bw * 0.5, by + bh * 0.5);
+        rt.pointer_up(bx + bw * 0.5, by + bh * 0.5);
+        settle(&mut rt);
+        assert!(rt.state.shell.notification_tray_open);
+        let hovered_open = fill_at(&rt, bell.target);
+        rt.pointer_move(500.0, 500.0);
+        settle(&mut rt);
+        let unhovered_open = fill_at(&rt, bell.target);
+        assert!(
+            (hovered_open - 0.12).abs() < 0.005 && (unhovered_open - 0.12).abs() < 0.005,
+            "open bell must stay at 12% white both hovered ({hovered_open}) and unhovered ({unhovered_open})"
+        );
     }
 }

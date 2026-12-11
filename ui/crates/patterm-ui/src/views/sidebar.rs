@@ -6,7 +6,6 @@ use rune_kit::{ComboboxOption, Kit, Placement};
 
 use crate::components;
 use crate::ds::{r, sz, ty};
-use crate::motion;
 use crate::state::context::ProjectPageKind;
 use crate::state::palette::DayGroup;
 use crate::state::settings::SettingsSection;
@@ -25,7 +24,7 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .pb(8.0)
         .px(6.0)
         .gap(2.0)
-        .motion(motion::ACCORDION)
+        .instant_changes()
         .fill(c.frame);
     let panel = match s.sidebar_mode() {
         SidebarMode::Projects => panel
@@ -115,7 +114,8 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .center_y()
         .fill(Color::TRANSPARENT)
         .hover_fill(c.row_hover)
-        .on_press(|st: &mut AppState| {
+        .on_press_tx(|st: &mut AppState, tx| {
+            tx.instant();
             st.shell.project_combo.close();
             st.open_new_project();
         })
@@ -455,7 +455,7 @@ fn ghost_btn(
         .center()
         .fill(Color::TRANSPARENT)
         .hover_fill(c.chip_bg)
-        .press_fill(c.row_active)
+        .press_fill(c.chip_hover)
         .press_scale(0.95)
         .on_press_tx(move |st: &mut AppState, tx| {
             tx.instant();
@@ -695,24 +695,32 @@ fn session_row(s: &AppState, sess: &SessionEntry, members: usize, folded: bool) 
     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
 
     let trailing_slot = row()
+        .key(format!("sess-trail-{}", sess.id))
         .w(20.0)
         .h(20.0)
         .center()
-        .children(
-            (unread > 0)
-                .then(|| components::unread_badge(unread, high).group_opacity(1.0, 0.0)),
-        )
+        .children((unread > 0).then(|| {
+            components::unread_badge(unread, high)
+                .key(format!("sess-unread-{}", sess.id))
+                .group_opacity(1.0, 0.0)
+        }))
         .child(close_btn);
 
     let first_line = row()
+        .key(format!("sess-line-{}", sess.id))
         .w_full()
         .min_w(0.0)
         .h(20.0)
         .gap(6.0)
         .center_y()
-        .children(project.map(|p| components::avatar_tile(&p.name, 15.0).help(p.name.clone())))
+        .children(project.map(|p| {
+            components::avatar_tile(&p.name, 15.0)
+                .key(format!("sess-proj-{}", sess.id))
+                .help(p.name.clone())
+        }))
         .child(
             text(sess.title.clone())
+                .key(format!("sess-title-{}", sess.id))
                 .font(TextStyle::new(14.0, if selected { 500.0 } else { 400.0 }).lh(20.0))
                 .color(if selected { c.primary } else { c.text_soft })
                 .shrink()
@@ -720,16 +728,21 @@ fn session_row(s: &AppState, sess: &SessionEntry, members: usize, folded: bool) 
                 .truncate(),
         )
         // Vue `SidebarFamily.vue:43`: StatusLabelPill dot mode (8px).
+        .children(sess.status_label.as_ref().map(|label| {
+            components::status_label_pill(label, true).key(format!("sess-status-{}", sess.id))
+        }))
         .children(
-            sess.status_label
+            sess.host
                 .as_ref()
-                .map(|label| components::status_label_pill(label, true)),
+                .map(|h| components::host_badge(h).key(format!("sess-host-{}", sess.id))),
         )
-        .children(sess.host.as_ref().map(|h| components::host_badge(h)))
-        .child(spacer())
-        .children(sess.is_snoozed().then(components::snooze_indicator))
-        .children(server_badge(s, sess))
-        .children(family_toggle)
+        .child(spacer().key(format!("sess-spacer-{}", sess.id)))
+        .children(
+            sess.is_snoozed()
+                .then(|| components::snooze_indicator().key(format!("sess-snooze-{}", sess.id))),
+        )
+        .children(server_badge(s, sess).map(|el| el.key(format!("sess-srv-{}", sess.id))))
+        .children(family_toggle.map(|el| el.key(format!("sess-fam-{}", sess.id))))
         .child(trailing_slot);
 
     let body = col()
@@ -804,7 +817,10 @@ fn close_row_button(
         .hover_fill(c.chip_hover)
         .press_fill(c.chip_active)
         .press_scale(0.92)
-        .on_press(on_press)
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            on_press(st);
+        })
         .child(icon(&icons::CLOSE, 14.0).color(c.text_muted))
 }
 

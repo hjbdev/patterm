@@ -23,6 +23,7 @@ fn badge_fill(s: &AppState) -> Color {
 pub fn bell_button(s: &AppState) -> El {
     let c = ds::c();
     let count = s.shell.unread_total();
+    let open = s.shell.notification_tray_open;
     row()
         .key("rail-bell")
         .role("button")
@@ -37,26 +38,17 @@ pub fn bell_button(s: &AppState) -> El {
         .h(36.0)
         .radius(r::XL)
         .center()
-        .fill(if s.shell.notification_tray_open {
-            c.rail_active
-        } else {
-            Color::TRANSPARENT
-        })
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .press_scale(0.95)
-        .on_press(|st: &mut AppState| {
+        .fill(if open { c.rail_active } else { Color::TRANSPARENT })
+        .hover_fill(if open { c.rail_active } else { c.chip_bg })
+        .press_fill(if open { c.rail_active } else { c.chip_hover })
+        .on_press_tx(|st: &mut AppState, tx| {
+            tx.instant();
             st.shell.notification_tray_open = !st.shell.notification_tray_open;
         })
-        .child(
-            icon(&icons::BELL, 16.0).color(if s.shell.notification_tray_open {
-                c.primary
-            } else {
-                c.text_muted
-            }),
-        )
+        .child(icon(&icons::BELL, 18.0).color(if open { c.primary } else { c.text_muted }))
         .children((count > 0).then(|| {
             row()
+                .key("rail-bell-badge")
                 .pin(None, Some(4.0), Some(4.0), None)
                 .h(14.0)
                 .min_w(14.0)
@@ -229,7 +221,10 @@ pub fn desktop_panel(s: &AppState) -> El {
                 .center()
                 .hover_fill(c.row_hover)
                 .press_scale(0.97)
-                .on_press(|st: &mut AppState| st.mark_all_notifications_read())
+                .on_press_tx(|st: &mut AppState, tx| {
+                    tx.instant();
+                    st.mark_all_notifications_read();
+                })
                 .child(icon(&icons::CHECK_CHECK, 14.0).color(c.text_muted))
                 .child(
                     text("Mark all read")
@@ -249,7 +244,10 @@ pub fn desktop_panel(s: &AppState) -> El {
                 .center()
                 .hover_fill(c.row_hover)
                 .press_scale(0.95)
-                .on_press(|st: &mut AppState| st.shell.notification_tray_open = false)
+                .on_press_tx(|st: &mut AppState, tx| {
+                    tx.instant();
+                    st.shell.notification_tray_open = false;
+                })
                 .child(icon(&icons::CLOSE, 14.0).color(c.text_muted)),
         );
 
