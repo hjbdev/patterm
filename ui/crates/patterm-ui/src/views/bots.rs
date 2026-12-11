@@ -4,21 +4,33 @@
 //! chat alone: a header lined up with the conversation (`max-w-[50rem]`), a quiet messenger
 //! feed of grey bubbles grouped into runs with times between them, and a pill composer. A
 //! phone keeps a picker the Bots tab can open; [`bot_picker_list`] is shared with its sheet.
+//!
+//! The feed is the bot's own message timeline (Bot Chat v2): Patterm and Discord messages,
+//! voice call markers, and the typing dots while it responds. Its tools and reasoning stay in
+//! the `⋯` › Work log drawer.
 
-use patterm_protocol::bots::{BotAvatarKind, default_assistant_look};
-use patterm_protocol::conversation::{MessageKind, Role};
+use patterm_protocol::bots::{BotAvatarKind, BotMessageRole, default_assistant_look};
 use patterm_protocol::harnesses::ProfileLook;
 use rune::{
-    Color, Cx, El, GrowthSpec, LoopSpec, ScrollSpec, SurfaceFit, TextStyle, col, el, icon, row,
-    text,
+    Color, Cx, El, GrowthSpec, Icon, Key, KeyEvent, LoopSpec, ScrollSpec, SurfaceFit, TextStyle,
+    Transition, Tx, col, el, icon, row, text,
 };
 use rune_kit::{Kit, Loader, Markdown, MarkdownStyle, Placement, Popover, TextArea, glyphs};
 
+use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 use crate::ds::{self, r, sz, ty};
+use crate::motion;
 use crate::state::bots::{BotMessage, SendState};
 use crate::state::routines::{local_offset_secs, now_secs, parse_iso};
 use crate::state::{AppState, BotItem, ConnState};
 use crate::theme::{self, icons};
+
+/// Lucide `phone`, for a voice call marker that has ended.
+static PHONE: Icon = Icon {
+    name: "phone",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>"#,
+};
 
 /// `RUN_GAP` in `botChat.ts`: same sender within five minutes joins the run above.
 const RUN_GAP_SECS: i64 = 5 * 60;
@@ -28,6 +40,8 @@ const STAMP_GAP_SECS: i64 = 15 * 60;
 const HEADER_AVATAR: f32 = 28.0;
 const ROW_AVATAR: f32 = 24.0;
 const EMPTY_AVATAR: f32 = 72.0;
+/// The Work log sheet's `max-w-2xl`.
+const WORK_LOG_MAX_W: f32 = 672.0;
 /// `max-w-[74%]` / `max-w-[82%]` of the 800px column (user), `82%` / `88%` (bot).
 const USER_BUBBLE_MAX_W: f32 = 592.0;
 const BOT_BUBBLE_MAX_W: f32 = 656.0;
@@ -54,6 +68,10 @@ pub fn view(s: &AppState, k: &Kit, _cx: &mut Cx<AppState>, mobile: bool) -> El {
         Some(bot) if !show_picker => chat_pane(s, k, bot, mobile, &mut layer),
         _ => picker_pane(s, mobile),
     };
+    // The Work log slides over the chat, which stays a pure messenger underneath.
+    let work_log = selected
+        .filter(|bot| !show_picker && s.bots.work_log_open && bot.process_id.is_some())
+        .map(|bot| work_log_drawer(s, k, bot, mobile));
 
     col()
         .key(if mobile {
@@ -67,7 +85,16 @@ pub fn view(s: &AppState, k: &Kit, _cx: &mut Cx<AppState>, mobile: bool) -> El {
         .w_full()
         .h_full()
         .fill(c.surface)
+        // Escape closes the Work log from anywhere on the page.
+        .on_key(|st: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == Key::Escape && st.close_bot_work_log() {
+                tx.instant();
+                return true;
+            }
+            false
+        })
         .child(body)
+        .children(work_log)
         .children(layer)
 }
 
@@ -150,6 +177,7 @@ fn bot_picker_row(s: &AppState, bot: &BotItem) -> El {
     let c = ds::c();
     let selected = s.bots.selected_bot_id.as_deref() == Some(bot.id.as_str());
     let working = s.bots.is_working(bot);
+    let responding = s.bot_responding(&bot.id);
     let needs_you = bot.activity == "permission" || bot.activity == "question";
     let id = bot.id.clone();
     let line = if working {
@@ -184,7 +212,7 @@ fn bot_picker_row(s: &AppState, bot: &BotItem) -> El {
             tx.instant();
             st.select_bot(&id);
         })
-        .child(bot_avatar(s, bot, ROW_AVATAR, working && !selected))
+        .child(bot_avatar(s, bot, ROW_AVATAR, responding && !selected))
         .child(
             col()
                 .grow(1.0)
@@ -222,7 +250,7 @@ fn bot_picker_row(s: &AppState, bot: &BotItem) -> El {
 // ---------------------------------------------------------------------------
 
 /// `BotAvatar.vue`: the bot's face, emoji or Patterm's mark at `size`, with a comet ring
-/// while it replies, a `?` badge when it needs you, and dimmed once it has exited.
+/// while it replies (pass [`AppState::bot_responding`], never background work), a `?` badge when it needs you, and dimmed once it has exited.
 pub fn bot_avatar(s: &AppState, bot: &BotItem, size: f32, responding: bool) -> El {
     let c = ds::c();
     let dead = bot.activity == "dead";
@@ -400,7 +428,7 @@ fn chat_pane(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut Vec
     if !live {
         pane = pane.child(stopped_bar(s, bot));
     }
-    pane.child(feed(s, k, bot, mobile, live))
+    pane.child(feed(s, k, bot, mobile))
         .child(composer(s, bot, mobile, live))
 }
 
@@ -408,7 +436,7 @@ fn chat_pane(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut Vec
 /// `text-sm font-medium` name, `text-xs` muted purview, chips, then the `⋯` menu.
 fn header(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut Vec<El>) -> El {
     let c = ds::c();
-    let working = s.bots.is_working(bot);
+    let responding = s.bot_responding(&bot.id);
 
     let mut line = row().key("bot-header-row").w_full().min_w(0.0).center_y();
     line = if mobile {
@@ -424,7 +452,7 @@ fn header(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut Vec<El
             .px(16.0)
     };
     line = line
-        .child(bot_avatar(s, bot, HEADER_AVATAR, working))
+        .child(bot_avatar(s, bot, HEADER_AVATAR, responding))
         .child(
             col()
                 .grow(1.0)
@@ -601,10 +629,19 @@ fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, layer: &mut Vec<El>) -> El
             st.restart_bot(true);
         });
     }
+    let has_process = bot.process_id.is_some();
+    let mut work_log = item("bot-menu-work-log", "Work log".into(), has_process);
+    if has_process {
+        work_log = work_log.on_press_tx(|st: &mut AppState, tx| {
+            tx.instant();
+            st.open_bot_work_log();
+        });
+    }
     body = body
         .child(restart)
         .child(fresh)
         .child(separator("bot-menu-sep"))
+        .child(work_log)
         .child(
             item("bot-menu-context", "Session context".into(), true).on_press_tx(
                 |st: &mut AppState, tx| {
@@ -762,7 +799,7 @@ fn start_state(s: &AppState, bot: &BotItem) -> El {
 // BotChat feed
 // ---------------------------------------------------------------------------
 
-/// One feed row: a chat message with its place in its run (`botChat.ts` `chatRows`).
+/// One feed row: a timeline message with its place in its run (`botChat.ts` `chatRows`).
 #[derive(Clone, Debug, PartialEq)]
 struct FeedRow {
     index: usize,
@@ -771,25 +808,23 @@ struct FeedRow {
     ends_run: bool,
 }
 
-/// The messages the chat shows: what each side said, not the bot's background work.
-fn is_chat_message(m: &BotMessage) -> bool {
-    matches!(m.row.role, Role::User | Role::Assistant)
-        && m.row.kind == MessageKind::Text
-        && (!m.row.text.trim().is_empty() || m.row.streaming)
+/// Rows with nothing to show (no words, no attachments) stay out of the chat.
+fn is_shown(m: &BotMessage) -> bool {
+    !m.message.text.trim().is_empty() || m.is_voice_marker() || !m.attachment_names().is_empty()
 }
 
 /// `chatRows`: a time between messages more than fifteen minutes apart or on a new day, and
-/// bubbles from one side within five minutes joined into a run. A row without a time (an
-/// optimistic send) joins the row above it.
+/// bubbles from one side within five minutes joined into a run. Voice markers never join.
 fn feed_rows(messages: &[BotMessage], offset: i64, now: i64) -> Vec<FeedRow> {
     let mut rows: Vec<FeedRow> = Vec::new();
-    let mut previous: Option<(Role, Option<i64>)> = None;
+    let mut previous: Option<(BotMessageRole, Option<i64>)> = None;
     let mut previous_day: Option<i64> = None;
     for (index, m) in messages.iter().enumerate() {
-        if !is_chat_message(m) {
+        if !is_shown(m) {
             continue;
         }
-        let at = m.row.created_at.as_deref().and_then(parse_iso);
+        let role = m.message.role;
+        let at = parse_iso(&m.message.created_at);
         let day = at.map(|t| (t + offset).div_euclid(86_400));
         let new_day = day.is_some() && day != previous_day;
         if day.is_some() {
@@ -801,7 +836,8 @@ fn feed_rows(messages: &[BotMessage], offset: i64, now: i64) -> Vec<FeedRow> {
         };
         let stamped = new_day || gap.is_some_and(|g| g > STAMP_GAP_SECS);
         let joins_above = !stamped
-            && previous.is_some_and(|p| p.0 == m.row.role)
+            && role != BotMessageRole::Event
+            && previous.is_some_and(|p| p.0 == role)
             && gap.is_none_or(|g| g < RUN_GAP_SECS);
         let stamp = stamped
             .then(|| at.map(|t| stamp_label(t, offset, now, new_day)))
@@ -817,7 +853,7 @@ fn feed_rows(messages: &[BotMessage], offset: i64, now: i64) -> Vec<FeedRow> {
             joins_above,
             ends_run: true,
         });
-        previous = Some((m.row.role, at.or(previous.and_then(|p| p.1))));
+        previous = Some((role, at.or(previous.and_then(|p| p.1))));
     }
     rows
 }
@@ -859,11 +895,13 @@ fn civil(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// `BotChat.vue` feed: `px-3 py-4 sm:px-4`, a centred `max-w-[50rem]` column of runs.
-fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, live: bool) -> El {
+/// `BotChat.vue` feed: `px-3 py-4 sm:px-4`, a centred `max-w-[50rem]` column of runs, with
+/// `Load older messages` above and the typing dots below while the bot responds.
+fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
     let md_style = theme::patterm_markdown_style(k);
     let messages = s.bots.messages();
-    let working = live && s.bots.is_working(bot);
+    let page = s.bots.page();
+    let presence = s.bots.responding_presence(&bot.id);
     let rows = feed_rows(messages, local_offset_secs(), now_secs());
 
     let mut column = col()
@@ -874,7 +912,10 @@ fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, live: bool) -> El {
         .animated_changes()
         .growth(GrowthSpec::default());
 
-    if rows.is_empty() && !working {
+    if page.can_load_older() {
+        column = column.child(load_older_button(page.loading_older));
+    }
+    if rows.is_empty() && presence.is_none() {
         column = column.child(empty_feed(s, bot));
     } else {
         column = column.children(
@@ -882,8 +923,11 @@ fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, live: bool) -> El {
                 .map(|row| feed_row(&messages[row.index], row, &md_style, mobile)),
         );
     }
-    if working {
-        column = column.child(working_indicator());
+    if let Some(presence) = presence {
+        column = column.child(typing_indicator(
+            presence.emoji.as_deref(),
+            presence.label.as_deref(),
+        ));
     }
 
     col()
@@ -893,6 +937,8 @@ fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, live: bool) -> El {
         .min_h(0.0)
         .w_full()
         .scroll(ScrollSpec::stick_bottom())
+        // An earlier page lands above the row in view without moving it.
+        .scroll_anchor()
         .child(
             col()
                 .w_full()
@@ -900,6 +946,59 @@ fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, live: bool) -> El {
                 .py(16.0)
                 .child(column),
         )
+}
+
+/// `Load older messages`: a ghost `h-7 text-xs` button centred over the first row.
+fn load_older_button(loading: bool) -> El {
+    let c = ds::c();
+    let mut button = row()
+        .key("bot-load-older")
+        .role("button")
+        .label(if loading {
+            "Loading older messages…"
+        } else {
+            "Load older messages"
+        })
+        .focusable(!loading)
+        .h(28.0)
+        .px(10.0)
+        .gap(6.0)
+        .radius(r::MD)
+        .center_y()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(if loading { Color::TRANSPARENT } else { c.muted })
+        .opacity(if loading { 0.6 } else { 1.0 })
+        .children(loading.then(|| {
+            Loader::new()
+                .size(12.0)
+                .color(c.text_muted)
+                .build(theme::patterm_kit())
+        }))
+        .child(
+            text(if loading {
+                "Loading older messages…"
+            } else {
+                "Load older messages"
+            })
+            .font(ty::caption())
+            .color(c.text_muted)
+            .single_line(),
+        );
+    if !loading {
+        button = button
+            .press_scale(0.96)
+            .on_press_tx(|st: &mut AppState, tx| {
+                tx.instant();
+                st.load_older_bot_messages();
+            });
+    }
+    row()
+        .key("bot-load-older-wrap")
+        .w_full()
+        .pb(12.0)
+        .center()
+        .no_scroll_anchor()
+        .child(button)
 }
 
 /// `Loading chat…`, or `Chat with {name}` with its 72px avatar before the first message.
@@ -946,43 +1045,99 @@ fn empty_feed(s: &AppState, bot: &BotItem) -> El {
         )
 }
 
+/// A voice call marker: a centred `rounded-full bg-muted/40` pill, a pulsing dot while the
+/// call is on, else a phone.
+fn voice_pill(m: &BotMessage) -> El {
+    let c = ds::c();
+    let mark = if m.voice_active() {
+        el().key(format!("bot-voice-live-{}", m.key()))
+            .w(8.0)
+            .h(8.0)
+            .radius(r::FULL)
+            .fill(c.success)
+            .looping(LoopSpec::opacity(1.6, 0.0, 0.45, 1.0))
+            .a11y_hidden()
+    } else {
+        icon(&PHONE, 14.0).color(c.text_muted).a11y_hidden()
+    };
+    row()
+        .key(format!("bot-voice-{}", m.key()))
+        .w_full()
+        .my(4.0)
+        .center()
+        .child(
+            row()
+                .role("status")
+                .label(m.message.text.clone())
+                .px(12.0)
+                .py(4.0)
+                .gap(8.0)
+                .radius(r::FULL)
+                .center_y()
+                .fill(c.muted.alpha(0.40))
+                .child(mark)
+                .child(
+                    text(m.message.text.clone())
+                        .font(ty::caption())
+                        .color(c.primary.alpha(0.90))
+                        .single_line(),
+                ),
+        )
+}
+
+/// `Discord` under the last bubble of a run that came through Discord.
+fn channel_label(m: &BotMessage) -> El {
+    let c = ds::c();
+    text("Discord")
+        .key(format!("bot-channel-{}", m.key()))
+        .font(stamp_text())
+        .color(c.text_muted)
+        .pt(4.0)
+        .px(8.0)
+        .single_line()
+}
+
+/// Attachment chips at the top of a user bubble (`rounded-md bg-black/25 text-[11px]`).
+fn attachment_chips(m: &BotMessage) -> Option<El> {
+    let names = m.attachment_names();
+    if names.is_empty() {
+        return None;
+    }
+    let c = ds::c();
+    Some(
+        row()
+            .key(format!("bot-attachments-{}", m.key()))
+            .pb(6.0)
+            .gap(4.0)
+            .flex_wrap()
+            .children(names.into_iter().enumerate().map(|(i, name)| {
+                row()
+                    .key(format!("bot-attachment-{}-{i}", m.key()))
+                    .px(8.0)
+                    .py(2.0)
+                    .gap(4.0)
+                    .radius(r::BASE)
+                    .center_y()
+                    .fill(c.surface.alpha(0.45))
+                    .child(icon(&icons::PAPERCLIP, 12.0).color(c.text_soft))
+                    .child(text(name).font(stamp_text()).color(c.primary).single_line())
+            })),
+    )
+}
+
 fn feed_row(m: &BotMessage, row_info: &FeedRow, md: &MarkdownStyle, mobile: bool) -> El {
     let c = ds::c();
-    let user = m.row.role == Role::User;
-    let failed = m.send == SendState::Failed;
+    let key = m.key().to_owned();
     let small = r::MD;
     let big = r::BOT_BUBBLE;
 
-    let bubble = if user {
-        col()
-            .key(format!("bot-bubble-{}", m.row.id))
-            .min_w(0.0)
-            .max_w(if mobile {
-                USER_BUBBLE_MAX_W_MOBILE
-            } else {
-                USER_BUBBLE_MAX_W
-            })
-            .px(14.0)
-            .py(8.0)
-            // `rounded-[18px] rounded-br-md`, and `rounded-tr-md` joined to the bubble above.
-            .corners([
-                big,
-                if row_info.joins_above { small } else { big },
-                small,
-                big,
-            ])
-            .fill(c.bot_user_bubble)
-            .opacity(if failed { 0.60 } else { 1.0 })
-            .child(
-                text(m.row.text.clone())
-                    .font(bubble_text())
-                    .color(c.primary)
-                    .wrap_anywhere()
-                    .selectable(true),
-            )
+    let side = if m.is_voice_marker() {
+        voice_pill(m)
+    } else if m.message.role == BotMessageRole::User {
+        user_side(m, row_info, mobile)
     } else {
-        col()
-            .key(format!("bot-bubble-{}", m.row.id))
+        let bubble = col()
+            .key(format!("bot-bubble-{key}"))
             .min_w(0.0)
             .max_w(if mobile {
                 BOT_BUBBLE_MAX_W_MOBILE
@@ -1000,26 +1155,84 @@ fn feed_row(m: &BotMessage, row_info: &FeedRow, md: &MarkdownStyle, mobile: bool
             ])
             .fill(c.composer_bg)
             .child(
-                Markdown::new(&m.row.text)
-                    .streaming(m.row.streaming)
+                Markdown::new(&m.message.text)
                     .selectable(true)
                     .scroll_wide(true)
                     .wrap_anywhere(true)
                     .render(md),
-            )
+            );
+        col()
+            .w_full()
+            .min_w(0.0)
+            .items_start()
+            .child(bubble)
+            .children((m.is_discord() && row_info.ends_run).then(|| channel_label(m)))
     };
 
-    let mut side = col().w_full().min_w(0.0).child(bubble);
-    side = if user {
-        side.items_end()
-    } else {
-        side.items_start()
-    };
-    if failed && user {
-        let id = m.row.id.clone();
-        side = side.child(
+    col()
+        .key(format!("bot-row-{key}"))
+        .w_full()
+        .min_w(0.0)
+        // `mb-3` closes a run; `mb-0.5` keeps a run's bubbles tight.
+        .pb(if row_info.ends_run { 12.0 } else { 2.0 })
+        .children(row_info.stamp.clone().map(|label| {
             row()
-                .key(format!("bot-send-failed-{}", m.row.id))
+                .key(format!("bot-stamp-{key}"))
+                .w_full()
+                .pt(16.0)
+                .pb(12.0)
+                .center()
+                .child(
+                    text(label)
+                        .font(stamp_text())
+                        .color(c.text_muted)
+                        .single_line(),
+                )
+        }))
+        .child(side)
+}
+
+/// The user's bubble, right-aligned, with its delivery beneath it: `Sending…` only once slow,
+/// `Not sent` with an inline Retry once failed, otherwise `Discord` when it came from there.
+fn user_side(m: &BotMessage, row_info: &FeedRow, mobile: bool) -> El {
+    let c = ds::c();
+    let key = m.key().to_owned();
+    let failed = m.send == SendState::Failed;
+    let small = r::MD;
+    let big = r::BOT_BUBBLE;
+    let bubble = col()
+        .key(format!("bot-bubble-{key}"))
+        .min_w(0.0)
+        .max_w(if mobile {
+            USER_BUBBLE_MAX_W_MOBILE
+        } else {
+            USER_BUBBLE_MAX_W
+        })
+        .px(14.0)
+        .py(8.0)
+        // `rounded-[18px] rounded-br-md`, and `rounded-tr-md` joined to the bubble above.
+        .corners([
+            big,
+            if row_info.joins_above { small } else { big },
+            small,
+            big,
+        ])
+        .fill(c.bot_user_bubble)
+        .opacity(if failed { 0.60 } else { 1.0 })
+        .children(attachment_chips(m))
+        .children((!m.message.text.is_empty()).then(|| {
+            text(m.message.text.clone())
+                .font(bubble_text())
+                .color(c.primary)
+                .wrap_anywhere()
+                .selectable(true)
+        }));
+
+    let delivery = if failed {
+        let id = key.clone();
+        Some(
+            row()
+                .key(format!("bot-send-failed-{key}"))
                 .role("alert")
                 .help(m.error.clone().unwrap_or_default())
                 .pt(4.0)
@@ -1034,7 +1247,7 @@ fn feed_row(m: &BotMessage, row_info: &FeedRow, md: &MarkdownStyle, mobile: bool
                 )
                 .child(
                     row()
-                        .key(format!("bot-retry-{}", m.row.id))
+                        .key(format!("bot-retry-{key}"))
                         .role("button")
                         .label("Retry")
                         .focusable(true)
@@ -1055,35 +1268,44 @@ fn feed_row(m: &BotMessage, row_info: &FeedRow, md: &MarkdownStyle, mobile: bool
                                 .single_line(),
                         ),
                 ),
-        );
-    }
+        )
+    } else if m.send == SendState::Pending && m.slow {
+        Some(
+            text("Sending…")
+                .key(format!("bot-sending-{key}"))
+                .role("status")
+                .font(stamp_text())
+                .color(c.text_muted)
+                .pt(4.0)
+                .pr(8.0)
+                .single_line(),
+        )
+    } else if m.is_discord() && row_info.ends_run {
+        Some(channel_label(m))
+    } else {
+        None
+    };
 
     col()
-        .key(format!("bot-row-{}", m.row.id))
         .w_full()
         .min_w(0.0)
-        // `mb-3` closes a run; `mb-0.5` keeps a run's bubbles tight.
-        .pb(if row_info.ends_run { 12.0 } else { 2.0 })
-        .children(row_info.stamp.clone().map(|label| {
-            row()
-                .key(format!("bot-stamp-{}", m.row.id))
-                .w_full()
-                .pt(16.0)
-                .pb(12.0)
-                .center()
-                .child(
-                    text(label)
-                        .font(stamp_text())
-                        .color(c.text_muted)
-                        .single_line(),
-                )
-        }))
-        .child(side)
+        .items_end()
+        .child(bubble)
+        .children(delivery)
 }
 
-/// `bot-chat-dots`: three 6px dots in a `h-9` bot bubble, then `Thinking` in 11px.
-fn working_indicator() -> El {
+/// `bot-chat-dots`: three 6px dots in a `h-9` bot bubble, then the presence's emoji and label
+/// (`Thinking` without one) in 11px.
+fn typing_indicator(emoji: Option<&str>, label: Option<&str>) -> El {
     let c = ds::c();
+    let label = label
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .unwrap_or("Thinking");
+    let line = match emoji.map(str::trim).filter(|e| !e.is_empty()) {
+        Some(emoji) => format!("{emoji} {label}"),
+        None => label.to_owned(),
+    };
     let dot = |i: usize| {
         el().key(format!("bot-dot-{i}"))
             .w(6.0)
@@ -1095,7 +1317,7 @@ fn working_indicator() -> El {
     col()
         .key("bot-working")
         .role("status")
-        .label("Thinking")
+        .label(label.to_owned())
         .pb(4.0)
         .gap(4.0)
         .items_start()
@@ -1111,12 +1333,167 @@ fn working_indicator() -> El {
                 .children((0..3).map(dot)),
         )
         .child(
-            text("Thinking")
+            text(line)
+                .key("bot-working-label")
                 .font(stamp_text())
                 .color(c.text_muted)
                 .pl(8.0)
                 .single_line(),
         )
+}
+
+// ---------------------------------------------------------------------------
+// Work log drawer
+// ---------------------------------------------------------------------------
+
+/// `BotPage.vue`'s Work log sheet: a right-hand slide-over (`w-[90vw] max-w-2xl`, full width
+/// on a phone) over a dimmed chat, with `{name} · Work log` and Close, holding the bot's
+/// agent transcript (tools and reasoning) grouped as an agent's page shows it.
+fn work_log_drawer(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
+    let c = ds::c();
+    let md_style = theme::patterm_markdown_style(k);
+    let rows = s.bots.work_log_rows();
+    let items: Vec<TranscriptItem<'_>> = rows
+        .iter()
+        .map(|row| TranscriptItem {
+            row,
+            send: SendDelivery::Sent,
+        })
+        .collect();
+    let grouped = transcript::render_grouped(
+        &items,
+        &s.bots.expanded_rows,
+        &md_style,
+        mobile,
+        TranscriptHooks {
+            key_prefix: "bot-",
+            show_working_dot: false,
+            bot_bubbles: false,
+            on_toggle_expand: AppState::toggle_bot_work_log_row,
+            on_retry_send: |_, _| {},
+        },
+    );
+    let status = if s.bots.work_log_loading && rows.is_empty() {
+        Some((false, "Loading work log…".to_owned()))
+    } else if let Some(error) = &s.bots.work_log_error {
+        Some((true, error.clone()))
+    } else if rows.is_empty() {
+        Some((false, "Nothing in the work log yet.".to_owned()))
+    } else {
+        None
+    };
+
+    let header = row()
+        .key("bot-work-log-header")
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_subtle)
+        .child(
+            text(format!("{} · Work log", bot.name))
+                .font(TextStyle::new(14.0, 500.0).lh(20.0))
+                .color(c.primary)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            row()
+                .key("bot-work-log-close")
+                .role("button")
+                .label("Close")
+                .help("Close (Esc)")
+                .focusable(true)
+                .h(28.0)
+                .px(8.0)
+                .radius(r::MD)
+                .center_y()
+                .fill(Color::TRANSPARENT)
+                .hover_fill(c.muted)
+                .press_scale(0.96)
+                .on_press_tx(|st: &mut AppState, tx| {
+                    tx.instant();
+                    st.close_bot_work_log();
+                })
+                .child(
+                    text("Close")
+                        .font(ty::caption())
+                        .color(c.text_muted)
+                        .single_line(),
+                ),
+        );
+
+    let body = col()
+        .key("bot-work-log-scroll")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .scroll(ScrollSpec::stick_bottom())
+        .child(
+            col()
+                .key("bot-work-log-col")
+                .w_full()
+                .px(16.0)
+                .py(16.0)
+                .children(status.map(|(error, line)| {
+                    text(line)
+                        .key("bot-work-log-status")
+                        .role(if error { "alert" } else { "status" })
+                        .font(ty::caption())
+                        .color(if error { c.danger } else { c.text_muted })
+                        .wrap()
+                }))
+                .children(grouped),
+        );
+
+    let mut panel = col()
+        .key("bot-work-log")
+        .role("dialog")
+        .label("Work log")
+        .focusable(true)
+        .pin(
+            if mobile { Some(0.0) } else { None },
+            Some(0.0),
+            Some(0.0),
+            Some(0.0),
+        )
+        .min_h(0.0)
+        .fill(c.surface)
+        .border_sides([0.0, 0.0, 0.0, 1.0], c.border_subtle)
+        .on_key(|st: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == Key::Escape && st.close_bot_work_log() {
+                tx.instant();
+                return true;
+            }
+            false
+        })
+        .child(header)
+        .child(body);
+    if !mobile {
+        panel = panel.w_frac(0.9).max_w(WORK_LOG_MAX_W);
+    }
+    let panel = panel
+        .animated_changes()
+        .transition(Transition::offset(48.0, 0.0).combined(Transition::opacity()))
+        .transition_motion(motion::SHEET_ENTER, motion::sheet_exit())
+        .enter_in_instant();
+
+    let scrim = motion::apply_backdrop(
+        el().key("bot-work-log-scrim")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .fill(Color::BLACK.alpha(0.40))
+            .a11y_hidden()
+            .on_press(|st: &mut AppState| {
+                st.close_bot_work_log();
+            }),
+    );
+
+    el().key("bot-work-log-layer")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .child(scrim)
+        .child(panel)
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,21 +1629,63 @@ fn composer(s: &AppState, bot: &BotItem, mobile: bool, live: bool) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::ChatRow;
+    use patterm_protocol::bots::BotMessageChannel;
+    use rune::{Env, Mods, Runtime};
 
-    fn msg(id: &str, role: Role, at: Option<&str>) -> BotMessage {
-        BotMessage {
-            row: ChatRow {
-                id: id.into(),
-                role,
-                kind: MessageKind::Text,
-                text: "hi".into(),
-                created_at: at.map(str::to_owned),
-                ..ChatRow::default()
-            },
-            send: SendState::Sent,
-            error: None,
-        }
+    use crate::state::Tab;
+
+    fn msg(id: &str, role: BotMessageRole, at: &str) -> BotMessage {
+        let value = serde_json::json!({
+            "id": id, "botId": "assistant", "role": role, "channel": "patterm",
+            "text": "hi", "metadata": {}, "createdAt": at
+        });
+        let mut app = AppState::demo();
+        app.bots.conversations.clear();
+        app.bots_on_server_push(
+            "assistant-event",
+            serde_json::json!({ "type": "message", "message": value }),
+        );
+        app.bots.conversations["assistant"][0].clone()
+    }
+
+    fn settle(rt: &mut Runtime<AppState>) {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn live_key(rt: &Runtime<AppState>, key: &str) -> bool {
+        rt.elements()
+            .into_iter()
+            .any(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    }
+
+    fn click(rt: &mut Runtime<AppState>, key: &str) {
+        let el = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("{key} not mounted"));
+        let [x, y, w, h] = el.target;
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        settle(rt);
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+        settle(rt);
+    }
+
+    fn bots_rt() -> Runtime<AppState> {
+        let mut state = AppState::demo();
+        state.tab = Tab::Bots;
+        state.bots.selected_bot_id = Some("assistant".into());
+        let mut rt = Runtime::new(
+            state,
+            crate::views::view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        rt
     }
 
     #[test]
@@ -1280,11 +1699,11 @@ mod tests {
     #[test]
     fn runs_join_within_five_minutes_and_stamp_after_fifteen() {
         let messages = vec![
-            msg("a", Role::User, Some("2026-12-11T09:00:00Z")),
-            msg("b", Role::User, Some("2026-12-11T09:02:00Z")),
-            msg("c", Role::Assistant, Some("2026-12-11T09:03:00Z")),
-            msg("d", Role::Assistant, Some("2026-12-11T09:10:00Z")),
-            msg("e", Role::Assistant, Some("2026-12-11T09:40:00Z")),
+            msg("a", BotMessageRole::User, "2026-12-11T09:00:00Z"),
+            msg("b", BotMessageRole::User, "2026-12-11T09:02:00Z"),
+            msg("c", BotMessageRole::Bot, "2026-12-11T09:03:00Z"),
+            msg("d", BotMessageRole::Bot, "2026-12-11T09:10:00Z"),
+            msg("e", BotMessageRole::Bot, "2026-12-11T09:40:00Z"),
         ];
         let now = parse_iso("2026-12-11T12:00:00Z").unwrap();
         let rows = feed_rows(&messages, 0, now);
@@ -1298,17 +1717,13 @@ mod tests {
     }
 
     #[test]
-    fn untimed_rows_join_and_background_work_is_hidden() {
-        let mut tool = msg("t", Role::Assistant, None);
-        tool.row.kind = MessageKind::Tool;
-        let messages = vec![
-            msg("a", Role::Assistant, None),
-            tool,
-            msg("b", Role::Assistant, None),
-        ];
-        let rows = feed_rows(&messages, 0, 0);
-        assert_eq!(rows.iter().map(|r| r.index).collect::<Vec<_>>(), vec![0, 2]);
-        assert!(rows[1].joins_above && rows[0].stamp.is_none());
+    fn voice_markers_never_join_a_run() {
+        let mut a = msg("a", BotMessageRole::Event, "2026-12-11T09:00:00Z");
+        a.message.channel = BotMessageChannel::Voice;
+        let mut b = msg("b", BotMessageRole::Event, "2026-12-11T09:01:00Z");
+        b.message.channel = BotMessageChannel::Voice;
+        let rows = feed_rows(&[a, b], 0, 0);
+        assert!(!rows[1].joins_above);
     }
 
     #[test]
@@ -1318,5 +1733,87 @@ mod tests {
         let older = parse_iso("2026-11-02T23:59:00Z").unwrap();
         assert_eq!(stamp_label(yesterday, 0, now, true), "Yesterday 08:05");
         assert_eq!(stamp_label(older, 0, now, true), "2 Nov 23:59");
+    }
+
+    #[test]
+    fn feed_draws_discord_voice_retry_and_presence() {
+        let rt = bots_rt();
+        assert!(live_key(&rt, "bot-voice-bot-a0"), "voice call pill");
+        assert!(
+            live_key(&rt, "bot-channel-bot-a4"),
+            "Discord under the run's last bubble"
+        );
+        assert!(
+            live_key(&rt, "bot-channel-bot-a3"),
+            "the user's Discord message is labelled"
+        );
+        assert!(
+            !live_key(&rt, "bot-channel-bot-a2"),
+            "Patterm messages carry no label"
+        );
+        assert!(
+            live_key(&rt, "bot-retry-demo-failed-1"),
+            "failed send keeps Retry"
+        );
+        assert!(live_key(&rt, "bot-working"), "presence shows the dots");
+        assert!(!live_key(&rt, "bot-load-older"), "nothing older to load");
+        assert!(
+            !rt.elements()
+                .into_iter()
+                .any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("bot-grp-"))),
+            "tools stay out of the chat"
+        );
+    }
+
+    #[test]
+    fn background_work_shows_no_dots() {
+        let mut rt = bots_rt();
+        rt.update(|s, _| {
+            s.bots.presences.clear();
+        });
+        settle(&mut rt);
+        assert!(!live_key(&rt, "bot-working"));
+    }
+
+    #[test]
+    fn load_older_shows_while_the_server_has_more() {
+        let mut rt = bots_rt();
+        rt.update(|s, _| {
+            let page = s.bots.pages.get_mut("assistant").unwrap();
+            page.has_more = true;
+            page.next_before = Some("cursor".into());
+        });
+        settle(&mut rt);
+        assert!(live_key(&rt, "bot-load-older"));
+    }
+
+    #[test]
+    fn work_log_drawer_opens_from_the_menu_and_escape_closes_it() {
+        let mut rt = bots_rt();
+        assert!(!live_key(&rt, "bot-work-log"));
+        click(&mut rt, "bot-menu-trigger");
+        click(&mut rt, "bot-menu-work-log");
+        assert!(rt.state.bots.work_log_open);
+        assert!(live_key(&rt, "bot-work-log"));
+        assert!(
+            rt.elements()
+                .into_iter()
+                .any(|e| e.key.as_deref().is_some_and(|k| k.starts_with("bot-grp-"))),
+            "the Work log groups the bot's tools"
+        );
+        click(&mut rt, "bot-work-log-close");
+        assert!(!rt.state.bots.work_log_open, "Close closes it");
+
+        rt.update(|s, _| s.open_bot_work_log());
+        settle(&mut rt);
+        // A click inside the drawer gives it focus; Escape then closes it.
+        click(&mut rt, "bot-work-log-header");
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        settle(&mut rt);
+        assert!(!rt.state.bots.work_log_open);
+        assert!(!live_key(&rt, "bot-work-log"));
     }
 }

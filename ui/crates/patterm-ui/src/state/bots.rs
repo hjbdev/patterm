@@ -1,16 +1,19 @@
-//! Bots & Assistant state: the bot list, per-bot conversations, optimistic
-//! sends with retry, and live `assistant-event` reconciliation.
+//! Bots & Assistant state: the bot list, each bot's chat timeline (Bot Chat v2), optimistic
+//! sends with retry, live presence, and the on-demand Work log.
 //!
-//! A bot is an agent conversation with a face: it runs one process, so its
-//! transcript is read from the ordinary agent conversation endpoints and its
-//! turns are sent with `patterm:agent:send`. Bot settings come from
-//! `GET /api/settings/bots`; live state arrives as `assistant-event` pushes.
+//! A bot's chat is its own `bot_messages` timeline (`GET /api/bots/{id}/messages`): what the
+//! user and the bot said in Patterm, on Discord, and the voice call markers. Turns go out with
+//! `patterm:bot:send` under a client UUID, so a retried send is stored and delivered once
+//! (`botChat.ts`). Typing presence (`BotPresence`) alone spins the avatar ring and shows the
+//! dots; background turns and helpers' work leave it still (`bots.ts` `botRows`). The bot's
+//! agent transcript, tools and reasoning included, is read only for the Work log drawer.
 
 use std::collections::{HashMap, HashSet};
 
 use patterm_protocol::agents::{AgentConversation, ConversationEvents};
 use patterm_protocol::bots::{
-    ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotPurview, BotRelayState, BotState,
+    ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotMessage as WireMessage, BotMessageChannel,
+    BotMessageRole, BotPresence, BotPresenceCategory, BotPurview, BotRelayState, BotState,
     default_assistant_look,
 };
 use patterm_protocol::conversation::{Change, DeliveryStatus, Message, MessageKind, Role};
@@ -25,6 +28,13 @@ use super::types::{BotItem, BotSessionEntry, ChatRow, ConnState};
 use super::{AppState, Tab, url_encode_component, uuid};
 use crate::net::NetCommand;
 
+/// `localMessage`'s ID prefix: a row the server hasn't stored yet.
+const LOCAL_PREFIX: &str = "local:";
+/// `BotChat.vue` reads the timeline fifty messages at a time.
+const PAGE_LIMIT: u32 = 50;
+/// A send still waiting after this long says `Sending…` (`deliver`'s 700ms timer).
+const SLOW_SEND_SECS: f64 = 0.7;
+
 /// How an optimistic user turn stands against the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SendState {
@@ -33,22 +43,238 @@ pub enum SendState {
     Failed,
 }
 
-/// One transcript row in a bot's conversation, with the send state of the
-/// optimistic user turn that may still be waiting on the server.
+/// One row of a bot's chat timeline, with the delivery of a local send still on its way.
 #[derive(Clone, Debug)]
 pub struct BotMessage {
-    pub row: ChatRow,
+    pub message: WireMessage,
     pub send: SendState,
+    /// A pending send has waited long enough to say `Sending…`.
+    pub slow: bool,
     pub error: Option<String>,
+    /// The poll clock when this send started waiting, once the poll has seen it.
+    pending_since: Option<f64>,
 }
 
 impl BotMessage {
-    fn sent(row: ChatRow) -> Self {
+    fn stored(message: WireMessage) -> Self {
         Self {
-            row,
+            message,
             send: SendState::Sent,
+            slow: false,
             error: None,
+            pending_since: None,
         }
+    }
+
+    /// `localMessage`: the row shown the moment the user sends.
+    fn local(bot_id: &str, client_id: &str, text: &str, created_at: String) -> Self {
+        let mut metadata = serde_json::Map::new();
+        metadata.insert(
+            "clientMessageId".into(),
+            Value::String(client_id.to_owned()),
+        );
+        Self {
+            message: WireMessage {
+                id: format!("{LOCAL_PREFIX}{client_id}"),
+                bot_id: bot_id.to_owned(),
+                role: BotMessageRole::User,
+                channel: BotMessageChannel::Patterm,
+                text: text.trim().to_owned(),
+                metadata,
+                session_id: None,
+                turn_started_at: None,
+                created_at,
+            },
+            send: SendState::Pending,
+            slow: false,
+            error: None,
+            pending_since: None,
+        }
+    }
+
+    /// `rowKey`: one key for the row's whole life, its client ID once it has one.
+    pub fn key(&self) -> &str {
+        client_message_id(&self.message).unwrap_or(&self.message.id)
+    }
+
+    pub fn client_id(&self) -> Option<&str> {
+        client_message_id(&self.message)
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.message.id.starts_with(LOCAL_PREFIX)
+    }
+
+    /// A voice call marker (`role: event`, `channel: voice`), drawn as a centred pill.
+    pub fn is_voice_marker(&self) -> bool {
+        self.message.role == BotMessageRole::Event
+            && self.message.channel == BotMessageChannel::Voice
+    }
+
+    /// The call is still on (`metadata.status === 'active'`).
+    pub fn voice_active(&self) -> bool {
+        self.message.metadata.get("status").and_then(Value::as_str) == Some("active")
+    }
+
+    pub fn is_discord(&self) -> bool {
+        self.message.channel == BotMessageChannel::Discord
+    }
+
+    /// `attachmentNames`: each attachment's name, else its path's last part.
+    pub fn attachment_names(&self) -> Vec<String> {
+        let Some(list) = self
+            .message
+            .metadata
+            .get("attachments")
+            .and_then(Value::as_array)
+        else {
+            return Vec::new();
+        };
+        list.iter()
+            .filter_map(|item| {
+                let entry = item.as_object()?;
+                let name = entry.get("name").and_then(Value::as_str).map(str::trim);
+                if let Some(name) = name.filter(|n| !n.is_empty()) {
+                    return Some(name.to_owned());
+                }
+                let path = entry.get("path").and_then(Value::as_str).map(str::trim);
+                if let Some(path) = path.filter(|p| !p.is_empty()) {
+                    return Some(path.rsplit('/').next().unwrap_or(path).to_owned());
+                }
+                Some("Attachment".to_owned())
+            })
+            .collect()
+    }
+}
+
+/// `clientMessageId`: the client's UUID kept in a message's metadata.
+pub fn client_message_id(message: &WireMessage) -> Option<&str> {
+    message
+        .metadata
+        .get("clientMessageId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+/// `upsertMessage`: a stored message over the same ID, over the local row with its client ID,
+/// or at the end. Returns true when it was new.
+fn upsert_message(rows: &mut Vec<BotMessage>, incoming: WireMessage) -> bool {
+    let client = client_message_id(&incoming).map(str::to_owned);
+    let index = rows.iter().position(|m| {
+        m.message.id == incoming.id || (client.is_some() && m.client_id() == client.as_deref())
+    });
+    match index {
+        Some(i) => {
+            rows[i] = BotMessage::stored(incoming);
+            false
+        }
+        None => {
+            rows.push(BotMessage::stored(incoming));
+            true
+        }
+    }
+}
+
+/// `confirmLocal`: the server's copy of the message sent with `client_id`, from the send's own
+/// reply. A peer host that doesn't keep client IDs returns a copy without one, so this matches
+/// on the ID the client sent; if the live event already added that copy, the local row goes.
+fn confirm_local(rows: &mut Vec<BotMessage>, client_id: &str, stored: WireMessage) {
+    let local = rows
+        .iter()
+        .position(|m| m.is_local() && m.client_id() == Some(client_id));
+    let Some(local) = local else {
+        upsert_message(rows, stored);
+        return;
+    };
+    if client_message_id(&stored) == Some(client_id) {
+        upsert_message(rows, stored);
+    } else if rows.iter().any(|m| m.message.id == stored.id) {
+        rows.remove(local);
+    } else {
+        let mut stored = stored;
+        stored.metadata.insert(
+            "clientMessageId".into(),
+            Value::String(client_id.to_owned()),
+        );
+        rows[local] = BotMessage::stored(stored);
+    }
+}
+
+/// `withLocalRows`: a fresh page from the server, keeping the rows still on their way to it.
+fn with_local_rows(page: Vec<WireMessage>, current: &[BotMessage]) -> Vec<BotMessage> {
+    let stored: HashSet<String> = page
+        .iter()
+        .filter_map(|m| client_message_id(m).map(str::to_owned))
+        .collect();
+    let mut rows: Vec<BotMessage> = page.into_iter().map(BotMessage::stored).collect();
+    rows.extend(
+        current
+            .iter()
+            .filter(|m| m.is_local() && !m.client_id().is_some_and(|id| stored.contains(id)))
+            .cloned(),
+    );
+    rows
+}
+
+/// `loadOlder`: an earlier page goes in front, skipping anything already shown.
+fn prepend_older(rows: &mut Vec<BotMessage>, older: Vec<WireMessage>) {
+    let seen: HashSet<String> = rows.iter().map(|m| m.message.id.clone()).collect();
+    let mut next: Vec<BotMessage> = older
+        .into_iter()
+        .filter(|m| !seen.contains(&m.id))
+        .map(BotMessage::stored)
+        .collect();
+    next.append(rows);
+    *rows = next;
+}
+
+/// A bot message, with an empty metadata map standing in when an older host leaves it out.
+fn parse_wire_message(value: &Value) -> Option<WireMessage> {
+    let mut value = value.clone();
+    let object = value.as_object_mut()?;
+    object
+        .entry("metadata")
+        .or_insert_with(|| Value::Object(serde_json::Map::new()));
+    if object.get("metadata").is_some_and(Value::is_null) {
+        object.insert("metadata".into(), Value::Object(serde_json::Map::new()));
+    }
+    serde_json::from_value(value).ok()
+}
+
+/// A `BotMessagesPage`, message by message, so one odd row never blanks the chat.
+fn parse_page(value: &Value) -> Option<(Vec<WireMessage>, bool, Option<String>)> {
+    let object = value.as_object()?;
+    let messages = object
+        .get("messages")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(parse_wire_message)
+        .collect();
+    let has_more = object
+        .get("hasMore")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let next_before = object
+        .get("nextBefore")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Some((messages, has_more, next_before))
+}
+
+/// How far a bot's timeline has been read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TimelinePage {
+    pub loaded: bool,
+    pub loading: bool,
+    pub loading_older: bool,
+    pub has_more: bool,
+    pub next_before: Option<String>,
+}
+
+impl TimelinePage {
+    /// `Load older messages` shows while the server says there is more before the first row.
+    pub fn can_load_older(&self) -> bool {
+        self.has_more && self.next_before.is_some()
     }
 }
 
@@ -56,11 +282,22 @@ impl BotMessage {
 pub struct BotsState {
     pub bots: Vec<BotItem>,
     pub selected_bot_id: Option<String>,
-    /// Conversations keyed by bot ID, so switching back is instant.
+    /// Each bot's chat timeline keyed by bot ID, so switching back is instant and a send
+    /// still on its way stays with its bot.
     pub conversations: HashMap<String, Vec<BotMessage>>,
+    /// How far each bot's timeline has been read, keyed by bot ID.
+    pub pages: HashMap<String, TimelinePage>,
+    /// Each bot's live typing presence (`botPresences`), keyed by the bot ID it names.
+    pub presences: HashMap<String, BotPresence>,
+    /// Presence events seen per bot, so a snapshot read across a newer event doesn't put back
+    /// what that event replaced (`presenceEvents`).
+    presence_events: HashMap<String, u64>,
+    /// `presence_events` as they stood when the `/api/bots/state` read went out.
+    states_seen: Option<HashMap<String, u64>>,
     pub loading: bool,
     pub error: Option<String>,
     pub composer: TextEdit,
+    /// Work log tool groups the user opened.
     pub expanded_rows: HashSet<String>,
     /// The mobile picker is showing instead of a conversation.
     pub picker_open: bool,
@@ -73,9 +310,16 @@ pub struct BotsState {
     pub menu_open: bool,
     /// A start or restart is in flight (`BotPage.vue` `busy`).
     pub busy: bool,
+    /// The Work log drawer is open over the selected bot's chat (`workLogOpen`).
+    pub work_log_open: bool,
+    /// Each bot's agent transcript, tools and reasoning included, for the Work log.
+    pub work_log: HashMap<String, Vec<ChatRow>>,
+    pub work_log_loading: bool,
+    pub work_log_error: Option<String>,
     pub(crate) subscribed_process: Option<String>,
     loaded: bool,
     pub(crate) settings_in_flight: bool,
+    states_in_flight: bool,
 }
 
 impl BotsState {
@@ -85,6 +329,10 @@ impl BotsState {
             bots: Vec::new(),
             selected_bot_id: None,
             conversations: HashMap::new(),
+            pages: HashMap::new(),
+            presences: HashMap::new(),
+            presence_events: HashMap::new(),
+            states_seen: None,
             loading: false,
             error: None,
             composer: TextEdit::new(""),
@@ -94,29 +342,20 @@ impl BotsState {
             focus: HashMap::new(),
             menu_open: false,
             busy: false,
+            work_log_open: false,
+            work_log: HashMap::new(),
+            work_log_loading: false,
+            work_log_error: None,
             subscribed_process: None,
             loaded: false,
             settings_in_flight: false,
+            states_in_flight: false,
         }
     }
 
     /// Wipe demo fixtures so live hydration starts completely clean.
     pub fn reset_for_live(&mut self) {
-        self.bots.clear();
-        self.selected_bot_id = None;
-        self.conversations.clear();
-        self.loading = false;
-        self.error = None;
-        self.composer = TextEdit::new("");
-        self.expanded_rows.clear();
-        self.picker_open = false;
-        self.avatars.clear();
-        self.focus.clear();
-        self.menu_open = false;
-        self.busy = false;
-        self.subscribed_process = None;
-        self.loaded = false;
-        self.settings_in_flight = false;
+        *self = Self::live();
     }
 
     pub fn selected(&self) -> Option<&BotItem> {
@@ -127,82 +366,198 @@ impl BotsState {
     }
 
     pub fn messages(&self) -> &[BotMessage] {
-        self.selected_bot_id
-            .as_ref()
-            .and_then(|id| self.conversations.get(id))
+        self.selected_id()
+            .and_then(|id| self.conversations.get(&id))
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
 
+    /// How far the selected bot's timeline has been read.
+    pub fn page(&self) -> TimelinePage {
+        self.selected_id()
+            .and_then(|id| self.pages.get(&id).cloned())
+            .unwrap_or_default()
+    }
+
+    /// The selected bot's Work log rows.
+    pub fn work_log_rows(&self) -> &[ChatRow] {
+        self.selected_id()
+            .and_then(|id| self.work_log.get(&id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// The bot's agent is mid-turn (any turn, background ones included): the composer's
+    /// Stop shows. This never turns the avatar's ring; [`AppState::bot_responding`] does.
     pub fn is_working(&self, bot: &BotItem) -> bool {
         if bot.activity == "working" {
             return true;
         }
-        self.conversations
+        self.work_log
             .get(&bot.id)
-            .is_some_and(|rows| rows.iter().any(|m| m.row.streaming))
+            .is_some_and(|rows| rows.iter().any(|m| m.streaming))
+    }
+
+    /// `botRows` `responding`: the bot is live (not exited) and its chat shows it typing a
+    /// reply to the user. Background turns and helpers' work leave it false.
+    pub fn is_responding(&self, bot_id: &str) -> bool {
+        let Some(bot) = self.bots.iter().find(|b| b.id == bot_id) else {
+            return false;
+        };
+        let live = bot.activity != "dead" && bot.process_id.is_some();
+        live && self.presences.get(bot_id).is_some_and(|p| p.active)
+    }
+
+    /// The selected bot's presence while it is responding, for the typing row's label.
+    pub fn responding_presence(&self, bot_id: &str) -> Option<&BotPresence> {
+        self.is_responding(bot_id)
+            .then(|| self.presences.get(bot_id))
+            .flatten()
     }
 
     fn selected_id(&self) -> Option<String> {
         self.selected().map(|bot| bot.id.clone())
     }
 
-    fn push_optimistic(&mut self, bot_id: &str, message_id: &str, text: String) {
+    /// The timeline a message or presence naming `bot_id` belongs to: the listed bot with that
+    /// ID, else a paired host's bot the owning host names without its host.
+    fn timeline_key(&self, bot_id: &str) -> String {
+        if self.bots.iter().any(|b| b.id == bot_id) {
+            return bot_id.to_owned();
+        }
+        self.bots
+            .iter()
+            .find(|b| bot_ids_match(&b.id, bot_id))
+            .map(|b| b.id.clone())
+            .unwrap_or_else(|| bot_id.to_owned())
+    }
+
+    fn push_optimistic(&mut self, bot_id: &str, client_id: &str, text: &str) {
+        let created_at = super::routines::format_iso(super::routines::now_secs());
         let rows = self.conversations.entry(bot_id.to_owned()).or_default();
-        rows.retain(|m| m.row.id != message_id);
-        rows.push(BotMessage {
-            row: ChatRow {
-                id: message_id.to_owned(),
-                role: Role::User,
-                kind: MessageKind::Text,
-                text,
-                ..ChatRow::default()
-            },
-            send: SendState::Pending,
-            error: None,
-        });
+        rows.retain(|m| m.key() != client_id);
+        rows.push(BotMessage::local(bot_id, client_id, text, created_at));
     }
 
-    fn mark_sent(&mut self, message_id: &str) {
-        for rows in self.conversations.values_mut() {
-            if let Some(m) = rows.iter_mut().find(|m| m.row.id == message_id) {
-                m.send = SendState::Sent;
-                m.error = None;
+    fn find_local_mut(&mut self, client_id: &str) -> Option<&mut BotMessage> {
+        self.conversations
+            .values_mut()
+            .flat_map(|rows| rows.iter_mut())
+            .find(|m| m.is_local() && m.client_id() == Some(client_id))
+    }
+
+    /// The send's reply came back without the stored copy: stop speaking about delivery.
+    fn mark_sent(&mut self, client_id: &str) {
+        if let Some(m) = self.find_local_mut(client_id) {
+            m.send = SendState::Sent;
+            m.slow = false;
+            m.error = None;
+            m.pending_since = None;
+        }
+    }
+
+    /// The send failed: the bubble stays, dimmed, with an inline Retry.
+    fn mark_failed(&mut self, client_id: &str, error: String) {
+        if let Some(m) = self.find_local_mut(client_id) {
+            m.send = SendState::Failed;
+            m.slow = false;
+            m.error = Some(error);
+            m.pending_since = None;
+        }
+    }
+
+    /// The send's own reply: the stored copy takes the local row's place.
+    fn confirm_send(&mut self, client_id: &str, stored: WireMessage) {
+        let key = self
+            .conversations
+            .iter()
+            .find(|(_, rows)| {
+                rows.iter()
+                    .any(|m| m.is_local() && m.client_id() == Some(client_id))
+            })
+            .map(|(k, _)| k.clone())
+            .unwrap_or_else(|| self.timeline_key(&stored.bot_id));
+        let rows = self.conversations.entry(key).or_default();
+        confirm_local(rows, client_id, stored);
+    }
+
+    /// A message from a live `message` / `message_updated` event, in place and once.
+    fn apply_live_message(&mut self, message: WireMessage) {
+        let key = self.timeline_key(&message.bot_id);
+        let rows = self.conversations.entry(key).or_default();
+        upsert_message(rows, message);
+    }
+
+    /// A fresh first page: local sends still on their way stay.
+    fn apply_page(
+        &mut self,
+        bot_id: &str,
+        messages: Vec<WireMessage>,
+        has_more: bool,
+        next_before: Option<String>,
+    ) {
+        let current = self.conversations.remove(bot_id).unwrap_or_default();
+        self.conversations
+            .insert(bot_id.to_owned(), with_local_rows(messages, &current));
+        let page = self.pages.entry(bot_id.to_owned()).or_default();
+        page.loaded = true;
+        page.loading = false;
+        page.has_more = has_more;
+        page.next_before = next_before;
+    }
+
+    fn apply_older(
+        &mut self,
+        bot_id: &str,
+        messages: Vec<WireMessage>,
+        has_more: bool,
+        next_before: Option<String>,
+    ) {
+        prepend_older(
+            self.conversations.entry(bot_id.to_owned()).or_default(),
+            messages,
+        );
+        let page = self.pages.entry(bot_id.to_owned()).or_default();
+        page.loading_older = false;
+        page.has_more = has_more;
+        page.next_before = next_before;
+    }
+
+    /// `applyPresence`: a live presence event.
+    fn apply_presence(&mut self, presence: BotPresence) {
+        let key = self.timeline_key(&presence.bot_id);
+        *self.presence_events.entry(key.clone()).or_default() += 1;
+        self.presences.insert(key, presence);
+    }
+
+    /// `applyPresenceSnapshot`: the server's presences put this host's bots right, unless a
+    /// newer event for that bot arrived while the read was out.
+    fn apply_presence_snapshot(
+        &mut self,
+        presences: Vec<BotPresence>,
+        seen: &HashMap<String, u64>,
+    ) {
+        for presence in presences {
+            let key = self.timeline_key(&presence.bot_id);
+            let now = self.presence_events.get(&key).copied().unwrap_or(0);
+            if now == seen.get(&key).copied().unwrap_or(0) {
+                self.presences.insert(key, presence);
             }
         }
     }
 
-    fn mark_failed(&mut self, message_id: &str, error: String) {
-        for rows in self.conversations.values_mut() {
-            if let Some(m) = rows.iter_mut().find(|m| m.row.id == message_id) {
-                m.send = SendState::Failed;
-                m.error = Some(error.clone());
-            }
-        }
-    }
-
-    /// Replace one bot's transcript with a fetched snapshot, keeping local
-    /// turns the server never accepted (pending or failed sends).
+    /// Replace one bot's Work log with a fetched agent snapshot.
     fn apply_conversation(&mut self, bot_id: &str, conv: AgentConversation) {
         let streaming = matches!(conv.snapshot.status, DeliveryStatus::Working);
         let len = conv.snapshot.messages.len();
-        let mut next: Vec<BotMessage> = conv
+        let rows: Vec<ChatRow> = conv
             .snapshot
             .messages
             .into_iter()
             .enumerate()
-            .map(|(i, m)| BotMessage::sent(chat_row_from_message(m, streaming && i + 1 == len)))
+            .map(|(i, m)| chat_row_from_message(m, streaming && i + 1 == len))
             .collect();
-
-        if let Some(previous) = self.conversations.get(bot_id) {
-            for local in previous {
-                if local.send != SendState::Sent && !next.iter().any(|m| m.row.id == local.row.id) {
-                    next.push(local.clone());
-                }
-            }
-        }
-
-        self.conversations.insert(bot_id.to_owned(), next);
+        self.work_log.insert(bot_id.to_owned(), rows);
         if let Some(bot) = self.bots.iter_mut().find(|b| b.id == bot_id) {
             if streaming {
                 bot.activity = "working".into();
@@ -210,22 +565,21 @@ impl BotsState {
         }
     }
 
+    /// Live agent events for a bot's process: its Work log and its turn status.
     fn apply_bot_events(&mut self, events: &ConversationEvents) {
         let Some(bot_id) = self.bot_id_for_process(&events.process_id) else {
             return;
         };
-        let rows = self.conversations.entry(bot_id.clone()).or_default();
+        let rows = self.work_log.entry(bot_id.clone()).or_default();
 
         for ev in &events.events {
             match &ev.change {
                 Change::Replace { message } => {
                     let row = chat_row_from_message((**message).clone(), false);
-                    if let Some(existing) = rows.iter_mut().find(|m| m.row.id == row.id) {
-                        existing.row = row;
-                        existing.send = SendState::Sent;
-                        existing.error = None;
+                    if let Some(existing) = rows.iter_mut().find(|m| m.id == row.id) {
+                        *existing = row;
                     } else {
-                        rows.push(BotMessage::sent(row));
+                        rows.push(row);
                     }
                 }
                 Change::Append {
@@ -234,19 +588,18 @@ impl BotsState {
                     message_kind,
                     ..
                 } => {
-                    if let Some(existing) = rows.iter_mut().find(|m| &m.row.id == id) {
-                        existing.row.text.push_str(delta);
-                        existing.row.streaming = true;
-                        existing.send = SendState::Sent;
+                    if let Some(existing) = rows.iter_mut().find(|m| &m.id == id) {
+                        existing.text.push_str(delta);
+                        existing.streaming = true;
                     } else {
-                        rows.push(BotMessage::sent(ChatRow {
+                        rows.push(ChatRow {
                             id: id.clone(),
                             role: Role::Assistant,
                             kind: message_kind.unwrap_or(MessageKind::Text),
                             text: delta.clone(),
                             streaming: true,
                             ..ChatRow::default()
-                        }));
+                        });
                     }
                 }
                 Change::Status { status, .. } => {
@@ -259,7 +612,7 @@ impl BotsState {
                     }
                     if !matches!(status, DeliveryStatus::Working) {
                         for m in rows.iter_mut() {
-                            m.row.streaming = false;
+                            m.streaming = false;
                         }
                     }
                 }
@@ -275,7 +628,7 @@ impl BotsState {
             .map(|b| b.id.clone())
     }
 
-    fn apply_overview(&mut self, wire: BotsOverviewWire, pinned: &HashMap<String, bool>) {
+    fn apply_overview(&mut self, wire: BotsOverviewWire) {
         let states: HashMap<String, BotState> = wire
             .states
             .into_iter()
@@ -294,11 +647,6 @@ impl BotsState {
             avatars.insert(bot.id.clone(), bot.avatar.clone());
             let state = states.get(&bot.id);
             let mut item = item_from_bot(bot, state, is_remote);
-            if let Some(&flag) = pinned.get(&item.id) {
-                item.pinned = flag;
-            } else if let Some(old) = previous.get(&item.id) {
-                item.pinned = old.pinned;
-            }
             if let Some(old) = previous.get(&item.id) {
                 item.activity = old.activity.clone();
                 if item.process_id.is_none() {
@@ -397,9 +745,40 @@ impl BotsState {
         }
         changed_process
     }
+
+    /// Stamp sends the poll hasn't seen, and flag those waiting past 700ms as slow. Returns
+    /// whether anything changed and the next time it needs to look again.
+    fn poll_sends(&mut self, now: f64) -> (bool, Option<f64>) {
+        let mut changed = false;
+        let mut next: Option<f64> = None;
+        for m in self
+            .conversations
+            .values_mut()
+            .flat_map(|rows| rows.iter_mut())
+        {
+            if m.send != SendState::Pending || m.slow {
+                continue;
+            }
+            let since = *m.pending_since.get_or_insert(now);
+            let due = since + SLOW_SEND_SECS;
+            if now >= due {
+                m.slow = true;
+                changed = true;
+            } else {
+                next = Some(next.map_or(due, |n: f64| n.min(due)));
+            }
+        }
+        (changed, next)
+    }
 }
 
 impl AppState {
+    /// `botRows` `responding`: the bot is live and typing a reply to the user, which alone
+    /// turns its avatar's ring and shows the chat's dots. Background turns don't.
+    pub fn bot_responding(&self, bot_id: &str) -> bool {
+        self.bots.is_responding(bot_id)
+    }
+
     /// Pin a bot to the mode rail, or unpin it (`setBotPinned`). The rail keeps the choice for
     /// this session; bot settings written by this client don't carry it yet.
     pub fn set_bot_pinned(&mut self, bot_id: &str, pinned: bool) {
@@ -418,24 +797,41 @@ impl AppState {
             .any(|s| s.parent_id.as_deref() == Some(session_id) && super::shell::session_waiting(s))
     }
 
-    /// The first line of the bot's last reply, as its row previews it.
+    /// The first line of the bot's last chat message, as its row previews it.
     pub fn bot_preview(&self, bot_id: &str) -> Option<String> {
         self.bots
             .conversations
             .get(bot_id)?
             .iter()
             .rev()
-            .find(|m| m.row.role == Role::Assistant && m.row.kind == MessageKind::Text)
-            .and_then(|m| m.row.text.lines().map(str::trim).find(|l| !l.is_empty()))
+            .find(|m| m.message.role == BotMessageRole::Bot)
+            .and_then(|m| {
+                m.message
+                    .text
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+            })
             .map(str::to_owned)
     }
 
-    /// Read the bot list once a live connection is up.
+    /// Read the bot list and every bot's relay state and presence once a live connection is up.
     pub fn ensure_bots_loaded(&mut self) {
-        if self.conn != ConnState::Live || self.bots.loaded || self.bots.settings_in_flight {
+        if self.conn != ConnState::Live {
             return;
         }
         let Some(net) = self.net.clone() else { return };
+        if !self.bots.states_in_flight && self.bots.states_seen.is_none() {
+            self.bots.states_in_flight = true;
+            self.bots.states_seen = Some(self.bots.presence_events.clone());
+            net.send(NetCommand::HttpGet {
+                id: "bot_states".into(),
+                path: "/api/bots/state".into(),
+            });
+        }
+        if self.bots.loaded || self.bots.settings_in_flight {
+            return;
+        }
         self.bots.settings_in_flight = true;
         if self.bots.bots.is_empty() {
             self.bots.loading = true;
@@ -444,6 +840,23 @@ impl AppState {
             id: "bot_settings".into(),
             path: "/api/settings/bots".into(),
         });
+    }
+
+    /// The connection came (back) up: read settings, relay states, presences and the open
+    /// timeline again, and subscribe afresh, so anything missed while it was down is put right.
+    pub fn bots_on_connected(&mut self) {
+        self.bots.loaded = false;
+        self.bots.settings_in_flight = false;
+        self.bots.states_in_flight = false;
+        self.bots.states_seen = None;
+        self.bots.subscribed_process = None;
+        for page in self.bots.pages.values_mut() {
+            page.loaded = false;
+            page.loading = false;
+            page.loading_older = false;
+        }
+        self.ensure_bots_loaded();
+        self.bots_ensure_conversation();
     }
 
     /// Open a bot's conversation, switching tabs and subscribing when live.
@@ -458,6 +871,8 @@ impl AppState {
         self.bots.picker_open = false;
         if changed {
             self.bots.error = None;
+            self.bots.menu_open = false;
+            self.bots.work_log_open = false;
         }
         self.ensure_bots_loaded();
         self.bots_ensure_conversation();
@@ -486,6 +901,47 @@ impl AppState {
         self.bots.menu_open = !self.bots.menu_open;
     }
 
+    /// `⋯` › `Work log`: open the drawer over the chat and read the bot's agent transcript.
+    pub fn open_bot_work_log(&mut self) {
+        self.bots.menu_open = false;
+        let Some((bot_id, process_id)) = self
+            .bots
+            .selected()
+            .and_then(|b| b.process_id.clone().map(|p| (b.id.clone(), p)))
+        else {
+            return;
+        };
+        self.bots.work_log_open = true;
+        self.bots.work_log_error = None;
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        if !self.bots.work_log.contains_key(&bot_id) {
+            self.bots.work_log_loading = true;
+        }
+        net.send(NetCommand::HttpGet {
+            id: format!("bot_conv:{process_id}"),
+            path: format!(
+                "/api/agents/{}/conversation",
+                url_encode_component(&process_id)
+            ),
+        });
+        self.bots_ensure_conversation();
+    }
+
+    /// Close the Work log drawer. Returns whether it was open, for an Escape handler.
+    pub fn close_bot_work_log(&mut self) -> bool {
+        std::mem::replace(&mut self.bots.work_log_open, false)
+    }
+
+    /// Open or fold a Work log tool group.
+    pub fn toggle_bot_work_log_row(&mut self, id: &str) {
+        if !self.bots.expanded_rows.remove(id) {
+            self.bots.expanded_rows.insert(id.to_owned());
+        }
+    }
+
     /// `BotPage.vue` `restart(fresh)`: restart a running bot over the socket, or start one
     /// that isn't running, on a new conversation when `fresh`.
     pub fn restart_bot(&mut self, fresh: bool) {
@@ -498,9 +954,9 @@ impl AppState {
         };
         self.bots.error = None;
         if self.conn != ConnState::Live {
-            // Offline demo: the bot simply comes back, fresh when asked.
+            // Offline demo: the bot simply comes back, its Work log fresh when asked.
             if fresh {
-                self.bots.conversations.insert(bot.id.clone(), Vec::new());
+                self.bots.work_log.insert(bot.id.clone(), Vec::new());
             }
             if let Some(item) = self.bots.bots.iter_mut().find(|b| b.id == bot.id) {
                 item.activity = "idle".into();
@@ -525,8 +981,10 @@ impl AppState {
                 body: Some(serde_json::json!({ "fresh": fresh })),
             }),
         }
+        // The chat timeline is the bot's own and outlives conversations; only the agent
+        // transcript starts over.
         if fresh {
-            self.bots.conversations.insert(bot.id.clone(), Vec::new());
+            self.bots.work_log.insert(bot.id.clone(), Vec::new());
         }
     }
 
@@ -571,9 +1029,12 @@ impl AppState {
         if let Some(item) = self.bots.bots.iter_mut().find(|b| b.id == bot.id) {
             item.activity = "idle".into();
         }
-        if let Some(rows) = self.bots.conversations.get_mut(&bot.id) {
+        if let Some(p) = self.bots.presences.get_mut(&bot.id) {
+            p.active = false;
+        }
+        if let Some(rows) = self.bots.work_log.get_mut(&bot.id) {
             for m in rows.iter_mut() {
-                m.row.streaming = false;
+                m.streaming = false;
             }
         }
     }
@@ -627,18 +1088,36 @@ impl AppState {
         self.shell.bot_picker_open = true;
     }
 
+    /// Read the selected bot's chat timeline when it hasn't been, and keep its agent process
+    /// subscribed for its turn status and the Work log.
     pub(crate) fn bots_ensure_conversation(&mut self) {
-        let Some((bot_id, process_id)) = self.bots.selected().and_then(|bot| {
-            bot.process_id
-                .clone()
-                .map(|process_id| (bot.id.clone(), process_id))
-        }) else {
-            return;
-        };
         if self.conn != ConnState::Live {
             return;
         }
         let Some(net) = self.net.clone() else { return };
+        let Some(bot) = self.bots.selected().cloned() else {
+            return;
+        };
+
+        let page = self.bots.pages.entry(bot.id.clone()).or_default();
+        if !page.loaded && !page.loading {
+            page.loading = true;
+            if !self.bots.conversations.contains_key(&bot.id) {
+                self.bots.loading = true;
+            }
+            self.bots.error = None;
+            net.send(NetCommand::HttpGet {
+                id: format!("bot_msgs:{}", bot.id),
+                path: format!(
+                    "/api/bots/{}/messages?limit={PAGE_LIMIT}",
+                    url_encode_component(&bot.id)
+                ),
+            });
+        }
+
+        let Some(process_id) = bot.process_id.clone() else {
+            return;
+        };
         if self.bots.subscribed_process.as_deref() == Some(process_id.as_str()) {
             return;
         }
@@ -653,17 +1132,6 @@ impl AppState {
             });
         }
         self.bots.subscribed_process = Some(process_id.clone());
-        if !self.bots.conversations.contains_key(&bot_id) {
-            self.bots.loading = true;
-        }
-        self.bots.error = None;
-        net.send(NetCommand::HttpGet {
-            id: format!("bot_conv:{process_id}"),
-            path: format!(
-                "/api/agents/{}/conversation",
-                url_encode_component(&process_id)
-            ),
-        });
         net.send(NetCommand::Rpc {
             id: format!("bot_sub:{process_id}"),
             tool: "patterm:agent:subscribe".into(),
@@ -673,12 +1141,44 @@ impl AppState {
                 "snapshot": false,
             }),
         });
+        if self.bots.work_log_open {
+            net.send(NetCommand::HttpGet {
+                id: format!("bot_conv:{process_id}"),
+                path: format!(
+                    "/api/agents/{}/conversation",
+                    url_encode_component(&process_id)
+                ),
+            });
+        }
     }
 
-    /// Send the composer to the selected bot, optimistically.
+    /// `Load older messages`: the page before the first row, in front of it.
+    pub fn load_older_bot_messages(&mut self) {
+        let Some(bot_id) = self.bots.selected_id() else {
+            return;
+        };
+        let page = self.bots.pages.entry(bot_id.clone()).or_default();
+        if page.loading_older || !page.can_load_older() || self.conn != ConnState::Live {
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        let cursor = page.next_before.clone().unwrap_or_default();
+        page.loading_older = true;
+        net.send(NetCommand::HttpGet {
+            id: format!("bot_older:{bot_id}"),
+            path: format!(
+                "/api/bots/{}/messages?before={}&limit={PAGE_LIMIT}",
+                url_encode_component(&bot_id),
+                url_encode_component(&cursor)
+            ),
+        });
+    }
+
+    /// Send the composer to the selected bot, optimistically: the bubble shows and the
+    /// composer clears at once, and the stored copy replaces the bubble when it arrives.
     pub fn send_bot_message(&mut self) {
-        let raw = self.bots.composer.text.trim().to_owned();
-        if raw.is_empty() {
+        let raw = self.bots.composer.text.clone();
+        if raw.trim().is_empty() {
             return;
         }
         let Some(bot_id) = self.bots.selected_id() else {
@@ -692,79 +1192,82 @@ impl AppState {
         self.bots.composer = TextEdit::new("");
         self.bots.error = None;
 
-        let message_id = uuid::new_v4();
-        self.bots.push_optimistic(&bot_id, &message_id, raw.clone());
-
-        if self.conn == ConnState::Live {
-            if let (Some(net), Some(process_id)) = (&self.net, process_id) {
-                net.send(NetCommand::Rpc {
-                    id: format!("bot_send:{message_id}"),
-                    tool: "patterm:agent:send".into(),
-                    arguments: serde_json::json!({
-                        "process_id": process_id,
-                        "message_id": message_id,
-                        "text": raw,
-                        "references": [],
-                        "attachments": [],
-                    }),
-                });
-                return;
-            }
-        }
-
-        // Offline demo: accept the turn and answer it locally.
-        self.bots.mark_sent(&message_id);
-        self.demo_bot_reply(&bot_id, &raw);
+        let client_id = uuid::new_v4();
+        self.bots.push_optimistic(&bot_id, &client_id, &raw);
+        self.deliver_bot_message(&bot_id, &client_id, raw, process_id);
     }
 
-    /// Retry a failed optimistic send after a connection drop.
-    pub fn retry_bot_message(&mut self, message_id: &str) {
-        let Some(bot_id) = self.bots.selected_id() else {
-            return;
-        };
-        let Some((text, process_id)) = self
+    /// Retry a failed send under the same client ID, so the server stores it once.
+    pub fn retry_bot_message(&mut self, client_id: &str) {
+        let Some((bot_id, text)) = self
             .bots
-            .conversations
-            .get(&bot_id)
-            .and_then(|rows| rows.iter().find(|m| m.row.id == message_id))
+            .find_local_mut(client_id)
             .filter(|m| m.send == SendState::Failed)
             .map(|m| {
-                (
-                    m.row.text.clone(),
-                    self.bots.selected().and_then(|b| b.process_id.clone()),
-                )
+                m.send = SendState::Pending;
+                m.slow = false;
+                m.error = None;
+                m.pending_since = None;
+                (m.message.bot_id.clone(), m.message.text.clone())
             })
         else {
             return;
         };
-
-        if let Some(rows) = self.bots.conversations.get_mut(&bot_id) {
-            if let Some(m) = rows.iter_mut().find(|m| m.row.id == message_id) {
-                m.send = SendState::Pending;
-                m.error = None;
-            }
-        }
+        let bot_id = self.bots.timeline_key(&bot_id);
+        let process_id = self
+            .bots
+            .bots
+            .iter()
+            .find(|b| b.id == bot_id)
+            .and_then(|b| b.process_id.clone());
         self.bots.error = None;
+        self.deliver_bot_message(&bot_id, client_id, text, process_id);
+    }
 
+    fn deliver_bot_message(
+        &mut self,
+        bot_id: &str,
+        client_id: &str,
+        text: String,
+        process_id: Option<String>,
+    ) {
         if self.conn == ConnState::Live {
-            if let (Some(net), Some(process_id)) = (&self.net, process_id) {
-                net.send(NetCommand::Rpc {
-                    id: format!("bot_send:{message_id}"),
-                    tool: "patterm:agent:send".into(),
-                    arguments: serde_json::json!({
-                        "process_id": process_id,
-                        "message_id": message_id,
-                        "text": text,
-                        "references": [],
-                        "attachments": [],
-                    }),
-                });
-                return;
+            match (&self.net, process_id) {
+                (Some(net), Some(process_id)) => {
+                    net.send(NetCommand::Rpc {
+                        id: format!("bot_send:{client_id}"),
+                        tool: "patterm:bot:send".into(),
+                        arguments: serde_json::json!({
+                            "bot_id": bot_id,
+                            "process_id": process_id,
+                            "text": text,
+                            "client_message_id": client_id,
+                        }),
+                    });
+                }
+                _ => self
+                    .bots
+                    .mark_failed(client_id, "This bot is not running".into()),
             }
+            return;
         }
 
-        self.bots.mark_sent(message_id);
-        self.demo_bot_reply(&bot_id, &text);
+        // Offline demo: the server's copy comes straight back, then a reply.
+        let mut stored = BotMessage::local(bot_id, client_id, &text, String::new()).message;
+        stored.id = format!("demo-{client_id}");
+        stored.created_at = super::routines::format_iso(super::routines::now_secs());
+        self.bots.confirm_send(client_id, stored);
+        self.demo_bot_reply(bot_id, &text);
+    }
+
+    /// Flag sends still waiting past 700ms as slow (`Sending…`) and ask to be woken for the
+    /// next one due. Wire from `AppState::poll`: `changed |= self.bots_poll(now, tx);`.
+    pub fn bots_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        let (changed, next) = self.bots.poll_sends(now);
+        if let Some(due) = next {
+            tx.wake_at(due);
+        }
+        changed
     }
 
     pub(crate) fn bots_on_net_reply(
@@ -778,14 +1281,11 @@ impl AppState {
             self.bots.settings_in_flight = false;
             self.bots.loading = false;
             if ok {
-                if let Some(value) = result {
-                    let pinned = pinned_flags(&value);
-                    if let Some(wire) = parse_overview(&value) {
-                        self.bots.apply_overview(wire, &pinned);
-                        self.bots.loaded = true;
-                        self.bots_ensure_conversation();
-                        return;
-                    }
+                if let Some(wire) = result.as_ref().and_then(parse_overview) {
+                    self.bots.apply_overview(wire);
+                    self.bots.loaded = true;
+                    self.bots_ensure_conversation();
+                    return;
                 }
                 self.bots.error = Some("Bots could not be read".into());
             } else {
@@ -794,32 +1294,92 @@ impl AppState {
             return;
         }
 
-        if let Some(process_id) = id.strip_prefix("bot_conv:") {
-            self.bots.loading = false;
-            if ok {
-                if let Some(value) = result {
-                    if let Ok(conv) = serde_json::from_value::<AgentConversation>(value) {
-                        if conv.process_id == process_id {
-                            if let Some(bot_id) = self.bots.bot_id_for_process(&conv.process_id) {
-                                self.bots.apply_conversation(&bot_id, conv);
-                            }
-                        }
+        if id == "bot_states" {
+            self.bots.states_in_flight = false;
+            let seen = self.bots.states_seen.clone().unwrap_or_default();
+            match result.filter(|_| ok) {
+                Some(value) => {
+                    let (states, presences) = parse_states(&value);
+                    for state in states {
+                        self.bots.apply_live_state(state);
                     }
-                } else {
-                    self.bots.error = Some("Conversation unavailable".into());
+                    self.bots.apply_presence_snapshot(presences, &seen);
                 }
-            } else {
-                self.bots.error = Some(error.unwrap_or_else(|| "Conversation unavailable".into()));
+                // Without the snapshot the bots keep their last events; read again next time.
+                None => self.bots.states_seen = None,
             }
             return;
         }
 
-        if let Some(message_id) = id.strip_prefix("bot_send:") {
-            if ok {
-                self.bots.mark_sent(message_id);
-            } else {
+        if let Some(bot_id) = id.strip_prefix("bot_msgs:") {
+            self.bots.loading = false;
+            let parsed = result.as_ref().filter(|_| ok).and_then(parse_page);
+            match parsed {
+                Some((messages, has_more, next_before)) => {
+                    self.bots
+                        .apply_page(bot_id, messages, has_more, next_before);
+                }
+                None => {
+                    if let Some(page) = self.bots.pages.get_mut(bot_id) {
+                        page.loading = false;
+                    }
+                    self.bots.error = Some(error.unwrap_or_else(|| "Chat unavailable".into()));
+                }
+            }
+            return;
+        }
+
+        if let Some(bot_id) = id.strip_prefix("bot_older:") {
+            let parsed = result.as_ref().filter(|_| ok).and_then(parse_page);
+            match parsed {
+                Some((messages, has_more, next_before)) => {
+                    self.bots
+                        .apply_older(bot_id, messages, has_more, next_before);
+                }
+                None => {
+                    if let Some(page) = self.bots.pages.get_mut(bot_id) {
+                        page.loading_older = false;
+                    }
+                    self.bots.error =
+                        Some(error.unwrap_or_else(|| "Older messages unavailable".into()));
+                }
+            }
+            return;
+        }
+
+        if let Some(process_id) = id.strip_prefix("bot_conv:") {
+            self.bots.work_log_loading = false;
+            let conv = result
+                .filter(|_| ok)
+                .and_then(|v| serde_json::from_value::<AgentConversation>(v).ok())
+                .filter(|conv| conv.process_id == process_id);
+            match conv {
+                Some(conv) => {
+                    if let Some(bot_id) = self.bots.bot_id_for_process(&conv.process_id) {
+                        self.bots.apply_conversation(&bot_id, conv);
+                    }
+                }
+                None => {
+                    self.bots.work_log_error =
+                        Some(error.unwrap_or_else(|| "Work log unavailable".into()));
+                }
+            }
+            return;
+        }
+
+        if let Some(client_id) = id.strip_prefix("bot_send:") {
+            if !ok {
                 self.bots
-                    .mark_failed(message_id, error.unwrap_or_else(|| "Send failed".into()));
+                    .mark_failed(client_id, error.unwrap_or_else(|| "Send failed".into()));
+                return;
+            }
+            let stored = result
+                .as_ref()
+                .and_then(|v| v.get("message"))
+                .and_then(parse_wire_message);
+            match stored {
+                Some(message) => self.bots.confirm_send(client_id, message),
+                None => self.bots.mark_sent(client_id),
             }
             return;
         }
@@ -864,7 +1424,7 @@ impl AppState {
         // bot_sub / bot_unsub / bot_interrupt replies need no work.
     }
 
-    /// Apply a pushed `assistant-event`. Returns true when it was one.
+    /// Apply a pushed `assistant-event` (`BotEvent`). Returns true when it was one.
     pub(crate) fn bots_on_server_push(&mut self, kind: &str, payload: Value) -> bool {
         if kind != "assistant-event" {
             return false;
@@ -872,9 +1432,12 @@ impl AppState {
         let Some(event_type) = payload.get("type").and_then(Value::as_str) else {
             return true;
         };
-        if event_type == "state" {
-            if let Some(state_val) = payload.get("state") {
-                if let Ok(state) = serde_json::from_value::<BotRelayState>(state_val.clone()) {
+        match event_type {
+            "state" => {
+                let state = payload
+                    .get("state")
+                    .and_then(|v| serde_json::from_value::<BotRelayState>(v.clone()).ok());
+                if let Some(state) = state {
                     let changed_process = self.bots.apply_live_state(state);
                     if changed_process
                         && self
@@ -886,6 +1449,21 @@ impl AppState {
                     }
                 }
             }
+            "message" | "message_updated" => {
+                if let Some(message) = payload.get("message").and_then(parse_wire_message) {
+                    self.bots.apply_live_message(message);
+                }
+            }
+            "presence" => {
+                let presence = payload
+                    .get("presence")
+                    .and_then(|v| serde_json::from_value::<BotPresence>(v.clone()).ok());
+                if let Some(presence) = presence {
+                    self.bots.apply_presence(presence);
+                }
+            }
+            // `realtime` belongs to voice calls, which this client doesn't hold.
+            _ => {}
         }
         true
     }
@@ -904,21 +1482,41 @@ impl AppState {
             .conversations
             .entry(bot_id.to_owned())
             .or_default();
-        let reply_id = format!("demo-reply-{}", rows.len() + 1);
-        rows.push(BotMessage::sent(ChatRow {
-            id: reply_id,
-            role: Role::Assistant,
-            kind: MessageKind::Text,
-            text: format!(
+        let reply = demo_message(
+            &format!("demo-reply-{}", rows.len() + 1),
+            bot_id,
+            BotMessageRole::Bot,
+            BotMessageChannel::Patterm,
+            &format!(
                 "Got it — I'll pick that up now.\n\n> {}\n\nI'll report back when it lands.",
-                sent.lines().next().unwrap_or_default()
+                sent.lines().next().unwrap_or_default().trim()
             ),
-            ..ChatRow::default()
-        }));
-        if let Some(bot) = self.bots.bots.iter_mut().find(|b| b.id == bot_id) {
-            bot.activity = "working".into();
-        }
+            0,
+        );
+        rows.push(BotMessage::stored(reply));
     }
+}
+
+/// `GET /api/bots/state` (`BotStates`), entry by entry.
+fn parse_states(value: &Value) -> (Vec<BotRelayState>, Vec<BotPresence>) {
+    let list = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let states = list("bots")
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect();
+    let presences = list("presences")
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect();
+    (states, presences)
 }
 
 /// The `GET /api/settings/bots` body, flattened the way `BotsOverview` is.
@@ -977,26 +1575,48 @@ fn parse_bot(value: &Value) -> Option<Bot> {
         id,
         name,
         host: opt_str("host"),
-        harness: field_or(object, "harness", patterm_protocol::harnesses::HarnessId::Codex),
+        harness: field_or(
+            object,
+            "harness",
+            patterm_protocol::harnesses::HarnessId::Codex,
+        ),
         model: opt_str("model"),
         reasoning: opt_str("reasoning"),
         service_tier: opt_str("serviceTier"),
         avatar: parse_avatar(object.get("avatar")),
         purview: field_or(object, "purview", BotPurview::None),
         instructions: opt_str("instructions").unwrap_or_default(),
-        enabled: object.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-        memory: object.get("memory").and_then(Value::as_bool).unwrap_or(true),
+        enabled: object
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        memory: object
+            .get("memory")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
         memory_budget_tokens: object
             .get("memoryBudgetTokens")
             .and_then(Value::as_u64)
             .and_then(|n| u32::try_from(n).ok())
             .unwrap_or(4000),
         voice: field_or(object, "voice", Default::default()),
-        digests: object.get("digests").and_then(Value::as_bool).unwrap_or(false),
-        focus: object.get("focus").and_then(Value::as_bool).unwrap_or(false),
-        requests: object.get("requests").and_then(Value::as_bool).unwrap_or(false),
+        digests: object
+            .get("digests")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        focus: object
+            .get("focus")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        requests: object
+            .get("requests")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         discord: field_or(object, "discord", Default::default()),
-        pinned: object.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+        pinned: object
+            .get("pinned")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     })
 }
 
@@ -1088,7 +1708,8 @@ fn item_from_bot(bot: Bot, state: Option<&BotState>, is_remote: bool) -> BotItem
         reasoning: bot.reasoning.clone(),
         assistant,
         enabled: bot.enabled,
-        pinned: assistant,
+        // `bot.pinned` alone, as the rail reads it (`SidebarModeRail.vue`).
+        pinned: bot.pinned,
         remote: is_remote || bot.host.is_some(),
         scope_label,
         cross_project,
@@ -1116,6 +1737,7 @@ fn stub_bot_from_session(session: &BotSessionEntry) -> BotItem {
         reasoning: None,
         assistant,
         enabled: true,
+        // No settings yet: the assistant keeps its rail shortcut until they arrive.
         pinned: assistant,
         remote: session.host.is_some(),
         scope_label: if assistant {
@@ -1143,21 +1765,6 @@ fn stub_bot_from_session(session: &BotSessionEntry) -> BotItem {
             session.activity.clone()
         },
     }
-}
-
-/// `pinned` from each bot in a `GET /api/settings/bots` body, which the protocol `Bot` leaves
-/// out, keyed by ID (remote bots by their host-qualified ID as listed).
-fn pinned_flags(value: &Value) -> HashMap<String, bool> {
-    ["bots", "remote"]
-        .iter()
-        .filter_map(|list| value.get(*list).and_then(Value::as_array))
-        .flatten()
-        .filter_map(|bot| {
-            let id = bot.get("id")?.as_str()?.to_owned();
-            let pinned = bot.get("pinned")?.as_bool()?;
-            Some((id, pinned))
-        })
-        .collect()
 }
 
 fn is_assistant_id(id: &str) -> bool {
@@ -1233,20 +1840,35 @@ impl BotsState {
         ];
 
         let mut conversations = HashMap::new();
-        conversations.insert(
+        conversations.insert("assistant".into(), demo_assistant_timeline());
+        conversations.insert("catwalk".into(), demo_catwalk_timeline());
+        conversations.insert("workstation:sentinel".into(), demo_sentinel_timeline());
+
+        let mut pages = HashMap::new();
+        for id in ["assistant", "catwalk", "workstation:sentinel"] {
+            pages.insert(
+                id.to_owned(),
+                TimelinePage {
+                    loaded: true,
+                    ..TimelinePage::default()
+                },
+            );
+        }
+
+        let mut work_log = HashMap::new();
+        work_log.insert("assistant".into(), demo_assistant_work_log());
+        work_log.insert("catwalk".into(), demo_catwalk_work_log());
+
+        let mut presences = HashMap::new();
+        presences.insert(
             "assistant".into(),
-            demo_timed(
-                demo_assistant_conversation(),
-                &[95, 94, 94, 94, 94, 93, 12, 11, 2],
-            ),
-        );
-        conversations.insert(
-            "catwalk".into(),
-            demo_timed(demo_catwalk_conversation(), &[40, 39, 39, 38]),
-        );
-        conversations.insert(
-            "workstation:sentinel".into(),
-            demo_timed(demo_sentinel_conversation(), &[7, 6]),
+            BotPresence {
+                bot_id: "assistant".into(),
+                active: true,
+                category: Some(BotPresenceCategory::Lookup),
+                emoji: Some("🔎".into()),
+                label: Some("Checking PR #322".into()),
+            },
         );
 
         let mut avatars = HashMap::new();
@@ -1274,29 +1896,232 @@ impl BotsState {
             bots,
             selected_bot_id: Some("assistant".into()),
             conversations,
-            loading: false,
-            error: None,
-            composer: TextEdit::new(""),
-            expanded_rows: HashSet::new(),
-            picker_open: false,
+            pages,
+            presences,
             avatars,
             focus,
-            menu_open: false,
-            busy: false,
-            subscribed_process: None,
+            work_log,
             loaded: true,
-            settings_in_flight: false,
+            ..Self::live()
         }
     }
 }
 
-/// Stamp demo rows `minutes_ago` before now, so the chat shows its runs and times.
-fn demo_timed(mut rows: Vec<BotMessage>, minutes_ago: &[i64]) -> Vec<BotMessage> {
+/// A stored demo message `minutes_ago` before now.
+fn demo_message(
+    id: &str,
+    bot_id: &str,
+    role: BotMessageRole,
+    channel: BotMessageChannel,
+    text: &str,
+    minutes_ago: i64,
+) -> WireMessage {
     let now = super::routines::now_secs();
-    for (row, ago) in rows.iter_mut().zip(minutes_ago) {
-        row.row.created_at = Some(super::routines::format_iso(now - ago * 60));
+    WireMessage {
+        id: id.into(),
+        bot_id: bot_id.into(),
+        role,
+        channel,
+        text: text.into(),
+        metadata: serde_json::Map::new(),
+        session_id: None,
+        turn_started_at: None,
+        created_at: super::routines::format_iso(now - minutes_ago * 60),
     }
+}
+
+fn demo_assistant_timeline() -> Vec<BotMessage> {
+    use BotMessageChannel::{Discord, Patterm, Voice};
+    use BotMessageRole::{Bot, Event, User};
+    let b = "assistant";
+    let mut call_ended = demo_message("bot-a0", b, Event, Voice, "Voice call · 4 min", 180);
+    call_ended
+        .metadata
+        .insert("status".into(), Value::String("ended".into()));
+    let mut rows: Vec<BotMessage> = vec![
+        call_ended,
+        demo_message(
+            "bot-a1",
+            b,
+            User,
+            Patterm,
+            "Morning. Is the release checklist green? Summarise anything still open.",
+            95,
+        ),
+        demo_message(
+            "bot-a2",
+            b,
+            Bot,
+            Patterm,
+            "## Release status\n\nTwo items are still open:\n\n1. **Grouped bot chat** — PR #321 is green and waiting on a review.\n2. **Changelog entry** — drafted, not merged.\n\nEverything else on the checklist has landed.",
+            93,
+        ),
+        demo_message("bot-a3", b, User, Discord, "Any news on #322?", 40),
+        demo_message(
+            "bot-a4",
+            b,
+            Bot,
+            Discord,
+            "Still in review. I'll ping you here when it merges.",
+            39,
+        ),
+        demo_message("bot-a5", b, User, Patterm, "Nice. Ping me when the last one lands.", 12),
+        demo_message(
+            "bot-a6",
+            b,
+            Bot,
+            Patterm,
+            "Watching PR #322 now — I'll report the moment it merges.",
+            11,
+        ),
+    ]
+    .into_iter()
+    .map(BotMessage::stored)
+    .collect();
+    let mut failed = BotMessage::local(
+        b,
+        "demo-failed-1",
+        "Also rebase the bots branch on main.",
+        super::routines::format_iso(super::routines::now_secs() - 120),
+    );
+    failed.send = SendState::Failed;
+    failed.error = Some("Connection dropped before the message was accepted.".into());
+    rows.push(failed);
     rows
+}
+
+fn demo_catwalk_timeline() -> Vec<BotMessage> {
+    use BotMessageChannel::Patterm;
+    use BotMessageRole::{Bot, User};
+    let b = "catwalk";
+    vec![
+        demo_message(
+            "bot-c1",
+            b,
+            User,
+            Patterm,
+            "Review the grouped bot chat slice when it lands, then tell me what you'd change.",
+            40,
+        ),
+        demo_message(
+            "bot-c4",
+            b,
+            Bot,
+            Patterm,
+            "## Review notes\n\n- Grouped turns read cleanly without avatars.\n- Retry sits under the failed bubble, not in the composer.\n- One nit: keep the tool-group disclosure muted until it is open.\n\nNothing blocking.",
+            38,
+        ),
+    ]
+    .into_iter()
+    .map(BotMessage::stored)
+    .collect()
+}
+
+fn demo_sentinel_timeline() -> Vec<BotMessage> {
+    use BotMessageChannel::Patterm;
+    use BotMessageRole::{Bot, User};
+    let b = "workstation:sentinel";
+    vec![
+        demo_message(
+            "bot-s1",
+            b,
+            User,
+            Patterm,
+            "Check the deploy window on workstation and wake me if it moves.",
+            7,
+        ),
+        demo_message(
+            "bot-s2",
+            b,
+            Bot,
+            Patterm,
+            "I need permission to read the workstation deploy log before I can confirm the window. Approve it and I'll continue.",
+            6,
+        ),
+    ]
+    .into_iter()
+    .map(BotMessage::stored)
+    .collect()
+}
+
+fn demo_assistant_work_log() -> Vec<ChatRow> {
+    vec![
+        demo_row(
+            "wl-a1",
+            Role::User,
+            MessageKind::Text,
+            "Morning. Is the release checklist green? Summarise anything still open.",
+        ),
+        demo_row(
+            "wl-a2",
+            Role::Assistant,
+            MessageKind::Reasoning,
+            "The checklist lives in docs, and open PRs answer the rest. Read both before answering.",
+        ),
+        demo_tool(
+            "wl-a3",
+            "Read",
+            "docs/release-checklist.md",
+            None,
+            "# Release checklist\n\n- [x] Protocol serde parity\n- [x] WebGL2 terminal pass\n- [ ] Grouped bot chat\n- [ ] Changelog entry",
+        ),
+        demo_tool(
+            "wl-a4",
+            "Run",
+            "gh pr list --state open",
+            Some("gh pr list --state open"),
+            "321  fix(ui): bot avatar rings      open\n322  feat(ui): timer suffix filter   open",
+        ),
+        demo_row(
+            "wl-a5",
+            Role::Assistant,
+            MessageKind::Text,
+            "Two items are still open: the grouped bot chat and the changelog entry.",
+        ),
+    ]
+}
+
+fn demo_catwalk_work_log() -> Vec<ChatRow> {
+    vec![
+        demo_tool(
+            "wl-c2",
+            "Read",
+            "ui/crates/patterm-ui/src/views/bots.rs",
+            None,
+            "bot chat view: grouped turns, no avatars, retry row",
+        ),
+        demo_tool(
+            "wl-c3",
+            "Run",
+            "cargo check --manifest-path ui/Cargo.toml",
+            Some("mbx check --manifest-path ui/Cargo.toml --bin patterm-ui"),
+            "Finished `dev` profile in 1.84s\n0 warnings",
+        ),
+    ]
+}
+
+fn demo_row(id: &str, role: Role, kind: MessageKind, text: &str) -> ChatRow {
+    ChatRow {
+        id: id.into(),
+        role,
+        kind,
+        text: text.into(),
+        ..ChatRow::default()
+    }
+}
+
+fn demo_tool(id: &str, title: &str, target: &str, command: Option<&str>, output: &str) -> ChatRow {
+    ChatRow {
+        id: id.into(),
+        role: Role::Assistant,
+        kind: MessageKind::Tool,
+        title: Some(title.into()),
+        text: output.into(),
+        tool_name: Some(title.to_ascii_lowercase()),
+        tool_target: Some(target.into()),
+        tool_command: command.map(str::to_owned),
+        ..ChatRow::default()
+    }
 }
 
 fn demo_avatar(kind: BotAvatarKind, color: FaceColor) -> BotAvatar {
@@ -1358,158 +2183,24 @@ fn demo_bot(
     }
 }
 
-fn demo_user(id: &str, text: &str) -> BotMessage {
-    BotMessage::sent(ChatRow {
-        id: id.into(),
-        role: Role::User,
-        kind: MessageKind::Text,
-        text: text.into(),
-        ..ChatRow::default()
-    })
-}
-
-fn demo_assistant(id: &str, text: &str, streaming: bool) -> BotMessage {
-    BotMessage::sent(ChatRow {
-        id: id.into(),
-        role: Role::Assistant,
-        kind: MessageKind::Text,
-        text: text.into(),
-        streaming,
-        ..ChatRow::default()
-    })
-}
-
-fn demo_tool(
-    id: &str,
-    title: &str,
-    target: &str,
-    command: Option<&str>,
-    output: &str,
-) -> BotMessage {
-    BotMessage::sent(ChatRow {
-        id: id.into(),
-        role: Role::Assistant,
-        kind: MessageKind::Tool,
-        title: Some(title.into()),
-        text: output.into(),
-        tool_name: Some(title.to_ascii_lowercase()),
-        tool_target: Some(target.into()),
-        tool_command: command.map(str::to_owned),
-        ..ChatRow::default()
-    })
-}
-
-fn demo_reasoning(id: &str, text: &str) -> BotMessage {
-    BotMessage::sent(ChatRow {
-        id: id.into(),
-        role: Role::Assistant,
-        kind: MessageKind::Reasoning,
-        text: text.into(),
-        ..ChatRow::default()
-    })
-}
-
-fn demo_assistant_conversation() -> Vec<BotMessage> {
-    vec![
-        demo_user(
-            "bot-a1",
-            "Morning. Is the release checklist green? Summarise anything still open.",
-        ),
-        demo_reasoning(
-            "bot-a2",
-            "The checklist lives in docs, and open PRs answer the rest. Read both before answering.",
-        ),
-        demo_tool(
-            "bot-a3",
-            "Read",
-            "docs/release-checklist.md",
-            None,
-            "# Release checklist\n\n- [x] Protocol serde parity\n- [x] WebGL2 terminal pass\n- [ ] Grouped bot chat\n- [ ] Changelog entry",
-        ),
-        demo_tool(
-            "bot-a4",
-            "Run",
-            "gh pr list --state open",
-            Some("gh pr list --state open"),
-            "321  fix(ui): bot avatar rings      open\n322  feat(ui): timer suffix filter   open",
-        ),
-        demo_tool(
-            "bot-a5",
-            "Read",
-            "CHANGELOG.md",
-            None,
-            "## Unreleased\n\n### Added\n- Bots & Assistant grouped chat (WIP)",
-        ),
-        demo_assistant(
-            "bot-a6",
-            "## Release status\n\nTwo items are still open:\n\n1. **Grouped bot chat** — PR #321 is green and waiting on a review.\n2. **Changelog entry** — drafted, not merged.\n\nEverything else on the checklist has landed.",
-            false,
-        ),
-        demo_user("bot-a7", "Nice. Ping me when the last one lands."),
-        demo_assistant(
-            "bot-a8",
-            "Watching PR #322 now — I'll report the moment it merges.",
-            true,
-        ),
-        BotMessage {
-            row: ChatRow {
-                id: "bot-a9".into(),
-                role: Role::User,
-                kind: MessageKind::Text,
-                text: "Also rebase the bots branch on main.".into(),
-                ..ChatRow::default()
-            },
-            send: SendState::Failed,
-            error: Some("Connection dropped before the message was accepted.".into()),
-        },
-    ]
-}
-
-fn demo_catwalk_conversation() -> Vec<BotMessage> {
-    vec![
-        demo_user(
-            "bot-c1",
-            "Review the grouped bot chat slice when it lands, then tell me what you'd change.",
-        ),
-        demo_tool(
-            "bot-c2",
-            "Read",
-            "ui/crates/patterm-ui/src/views/bots.rs",
-            None,
-            "bot chat view: grouped turns, no avatars, retry row",
-        ),
-        demo_tool(
-            "bot-c3",
-            "Run",
-            "cargo check --manifest-path ui/Cargo.toml",
-            Some("mbx check --manifest-path ui/Cargo.toml --bin patterm-ui"),
-            "Finished `dev` profile in 1.84s\n0 warnings",
-        ),
-        demo_assistant(
-            "bot-c4",
-            "## Review notes\n\n- Grouped turns read cleanly without avatars.\n- Retry sits under the failed bubble, not in the composer.\n- One nit: keep the tool-group disclosure muted until it is open.\n\nNothing blocking.",
-            false,
-        ),
-    ]
-}
-
-fn demo_sentinel_conversation() -> Vec<BotMessage> {
-    vec![
-        demo_user(
-            "bot-s1",
-            "Check the deploy window on workstation and wake me if it moves.",
-        ),
-        demo_assistant(
-            "bot-s2",
-            "I need permission to read the workstation deploy log before I can confirm the window. Approve it and I'll continue.",
-            false,
-        ),
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wire(value: Value) -> WireMessage {
+        parse_wire_message(&value).expect("bot message")
+    }
+
+    fn user_msg(id: &str, client: Option<&str>) -> WireMessage {
+        let mut metadata = serde_json::json!({});
+        if let Some(client) = client {
+            metadata["clientMessageId"] = Value::String(client.into());
+        }
+        wire(serde_json::json!({
+            "id": id, "botId": "assistant", "role": "user", "channel": "patterm",
+            "text": "hello", "metadata": metadata, "createdAt": "2026-12-11T09:00:00Z"
+        }))
+    }
 
     #[test]
     fn demo_has_assistant_and_two_bots() {
@@ -1524,50 +2215,356 @@ mod tests {
     #[test]
     fn selected_conversation_keeps_failed_send() {
         let state = BotsState::demo();
-        let messages = state.messages();
-        assert!(messages.iter().any(|m| m.send == SendState::Failed));
+        let failed = state
+            .messages()
+            .iter()
+            .find(|m| m.send == SendState::Failed)
+            .expect("failed send");
+        assert!(failed.is_local());
+        assert_eq!(failed.key(), "demo-failed-1");
     }
 
     #[test]
-    fn optimistic_send_is_reconciled_by_id() {
-        let mut state = BotsState::demo();
-        state.push_optimistic("assistant", "local-1", "hello".into());
+    fn real_pinned_flag_comes_from_bot_settings() {
+        let overview = serde_json::json!({
+            "bots": [
+                { "id": "assistant", "name": "Assistant", "pinned": false },
+                { "id": "catwalk", "name": "Catwalk", "pinned": true }
+            ],
+            "states": [], "remote": []
+        });
+        let mut state = BotsState::live();
+        state.apply_overview(parse_overview(&overview).expect("overview"));
+        let pinned = |id: &str| state.bots.iter().find(|b| b.id == id).unwrap().pinned;
         assert!(
-            state
-                .conversations
-                .get("assistant")
-                .expect("conversation")
+            !pinned("assistant"),
+            "the assistant follows its own setting"
+        );
+        assert!(pinned("catwalk"));
+    }
+
+    /// The live event lands first, then the send's reply: one row, stored, no duplicate.
+    #[test]
+    fn optimistic_send_reconciles_by_client_id_once() {
+        let mut state = BotsState::live();
+        state.push_optimistic("assistant", "c-1", "hello");
+        let rows = &state.conversations["assistant"];
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_local() && rows[0].send == SendState::Pending);
+
+        state.apply_live_message(user_msg("m-1", Some("c-1")));
+        state.confirm_send("c-1", user_msg("m-1", Some("c-1")));
+        let rows = &state.conversations["assistant"];
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].message.id, "m-1");
+        assert_eq!(
+            rows[0].key(),
+            "c-1",
+            "the row keeps its key across the swap"
+        );
+        assert_eq!(rows[0].send, SendState::Sent);
+    }
+
+    /// A peer host that drops client IDs: the reply's copy has none, and the live event
+    /// already added it, so the local row just goes.
+    #[test]
+    fn peer_copy_without_client_id_replaces_the_local_row() {
+        let mut state = BotsState::live();
+        state.push_optimistic("assistant", "c-2", "hello");
+        state.apply_live_message(user_msg("m-2", None));
+        state.confirm_send("c-2", user_msg("m-2", None));
+        let rows = &state.conversations["assistant"];
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message.id, "m-2");
+
+        let mut state = BotsState::live();
+        state.push_optimistic("assistant", "c-3", "hello");
+        state.confirm_send("c-3", user_msg("m-3", None));
+        let rows = &state.conversations["assistant"];
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].key(),
+            "c-3",
+            "the client ID is kept on the stored copy"
+        );
+    }
+
+    #[test]
+    fn failed_send_keeps_its_bubble_and_retries_with_the_same_client_id() {
+        let mut app = AppState::demo();
+        app.bots.mark_failed("demo-failed-1", "timed out".into());
+        let failed = app
+            .bots
+            .messages()
+            .iter()
+            .find(|m| m.key() == "demo-failed-1")
+            .expect("failed row");
+        assert_eq!(failed.send, SendState::Failed);
+        assert_eq!(failed.error.as_deref(), Some("timed out"));
+
+        app.retry_bot_message("demo-failed-1");
+        let rows = app.bots.messages();
+        assert_eq!(
+            rows.iter().filter(|m| m.key() == "demo-failed-1").count(),
+            1,
+            "the retry replaces the bubble rather than adding one"
+        );
+        let row = rows.iter().find(|m| m.key() == "demo-failed-1").unwrap();
+        assert_eq!(row.send, SendState::Sent);
+        assert!(!row.is_local());
+    }
+
+    #[test]
+    fn a_send_says_sending_only_once_it_is_slow() {
+        let mut state = BotsState::live();
+        state.push_optimistic("assistant", "c-4", "hello");
+        let (changed, next) = state.poll_sends(10.0);
+        assert!(!changed);
+        assert_eq!(next, Some(10.0 + SLOW_SEND_SECS));
+        assert!(!state.conversations["assistant"][0].slow);
+        let (changed, next) = state.poll_sends(10.8);
+        assert!(changed && next.is_none());
+        assert!(state.conversations["assistant"][0].slow);
+    }
+
+    #[test]
+    fn a_send_stays_with_its_bot_when_switching() {
+        let mut app = AppState::demo();
+        app.bots.composer = TextEdit::new("for catwalk");
+        app.select_bot("catwalk");
+        app.send_bot_message();
+        app.select_bot("assistant");
+        assert!(
+            app.bots
+                .messages()
                 .iter()
-                .any(|m| m.row.id == "local-1" && m.send == SendState::Pending)
+                .all(|m| m.message.text != "for catwalk")
+        );
+        app.select_bot("catwalk");
+        assert!(
+            app.bots
+                .messages()
+                .iter()
+                .any(|m| m.message.text == "for catwalk")
+        );
+    }
+
+    #[test]
+    fn pages_keep_local_rows_and_older_pages_prepend_once() {
+        let page = serde_json::json!({
+            "messages": [
+                { "id": "m-5", "botId": "assistant", "role": "user", "channel": "patterm",
+                  "text": "stored", "metadata": { "clientMessageId": "c-5" },
+                  "createdAt": "2026-12-11T09:05:00Z" },
+                { "id": "m-6", "botId": "assistant", "role": "bot", "channel": "patterm",
+                  "text": "hi", "createdAt": "2026-12-11T09:06:00Z" }
+            ],
+            "hasMore": true,
+            "nextBefore": "cursor-1"
+        });
+        let mut state = BotsState::live();
+        state.push_optimistic("assistant", "c-5", "stored");
+        state.push_optimistic("assistant", "c-6", "still going");
+        let (messages, has_more, next) = parse_page(&page).expect("page");
+        state.apply_page("assistant", messages, has_more, next);
+        let keys: Vec<_> = state.conversations["assistant"]
+            .iter()
+            .map(BotMessage::key)
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["c-5", "m-6", "c-6"],
+            "the stored send replaced its local row"
+        );
+        let page_state = &state.pages["assistant"];
+        assert!(page_state.loaded && page_state.can_load_older());
+        assert_eq!(page_state.next_before.as_deref(), Some("cursor-1"));
+
+        let older = serde_json::json!({
+            "messages": [
+                { "id": "m-1", "botId": "assistant", "role": "bot", "channel": "patterm",
+                  "text": "earlier", "metadata": {}, "createdAt": "2026-12-10T09:00:00Z" },
+                { "id": "m-6", "botId": "assistant", "role": "bot", "channel": "patterm",
+                  "text": "hi", "metadata": {}, "createdAt": "2026-12-11T09:06:00Z" }
+            ],
+            "hasMore": false
+        });
+        let (messages, has_more, next) = parse_page(&older).expect("older");
+        state.apply_older("assistant", messages, has_more, next);
+        let ids: Vec<_> = state.conversations["assistant"]
+            .iter()
+            .map(|m| m.message.id.as_str())
+            .collect();
+        assert_eq!(ids[0], "m-1");
+        assert_eq!(ids.iter().filter(|id| **id == "m-6").count(), 1);
+        assert!(!state.pages["assistant"].can_load_older());
+    }
+
+    #[test]
+    fn discord_and_voice_messages_carry_their_metadata() {
+        let voice = BotMessage::stored(wire(serde_json::json!({
+            "id": "v-1", "botId": "assistant", "role": "event", "channel": "voice",
+            "text": "Voice call started", "metadata": { "status": "active" },
+            "createdAt": "2026-12-11T09:00:00Z"
+        })));
+        assert!(voice.is_voice_marker() && voice.voice_active());
+
+        let discord = BotMessage::stored(wire(serde_json::json!({
+            "id": "d-1", "botId": "assistant", "role": "user", "channel": "discord",
+            "text": "ping", "metadata": { "attachments": [
+                { "name": "notes.md" }, { "path": "/tmp/shot.png" }, {}
+            ] },
+            "createdAt": "2026-12-11T09:00:00Z"
+        })));
+        assert!(discord.is_discord() && !discord.is_voice_marker());
+        assert_eq!(
+            discord.attachment_names(),
+            vec!["notes.md", "shot.png", "Attachment"]
+        );
+    }
+
+    #[test]
+    fn live_events_upsert_messages_without_duplicates() {
+        let mut app = AppState::demo();
+        let event = serde_json::json!({ "type": "message", "message": {
+            "id": "live-1", "botId": "catwalk", "role": "bot", "channel": "patterm",
+            "text": "first", "metadata": {}, "createdAt": "2026-12-11T09:00:00Z"
+        }});
+        assert!(app.bots_on_server_push("assistant-event", event.clone()));
+        assert!(app.bots_on_server_push("assistant-event", event));
+        let mut updated = serde_json::json!({ "type": "message_updated", "message": {
+            "id": "live-1", "botId": "catwalk", "role": "bot", "channel": "patterm",
+            "text": "edited", "metadata": {}, "createdAt": "2026-12-11T09:00:00Z"
+        }});
+        app.bots_on_server_push("assistant-event", updated.take());
+        let rows: Vec<_> = app.bots.conversations["catwalk"]
+            .iter()
+            .filter(|m| m.message.id == "live-1")
+            .collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message.text, "edited");
+        assert_eq!(app.bot_preview("catwalk").as_deref(), Some("edited"));
+    }
+
+    /// PR #321: a background turn (`working`) leaves the ring still; only presence turns it.
+    #[test]
+    fn responding_needs_live_presence_not_background_work() {
+        let mut app = AppState::demo();
+        app.bots.presences.clear();
+        let catwalk = app
+            .bots
+            .bots
+            .iter_mut()
+            .find(|b| b.id == "catwalk")
+            .unwrap();
+        catwalk.activity = "working".into();
+        let catwalk = catwalk.clone();
+        assert!(
+            app.bots.is_working(&catwalk),
+            "Stop still shows for the turn"
+        );
+        assert!(
+            !app.bot_responding("catwalk"),
+            "background work doesn't spin the ring"
         );
 
-        state.mark_sent("local-1");
-        assert!(
-            state
-                .conversations
-                .get("assistant")
-                .expect("conversation")
-                .iter()
-                .any(|m| m.row.id == "local-1" && m.send == SendState::Sent)
+        let presence = serde_json::json!({ "type": "presence", "presence": {
+            "botId": "catwalk", "active": true, "category": "replying", "label": "Replying"
+        }});
+        app.bots_on_server_push("assistant-event", presence);
+        assert!(app.bot_responding("catwalk"));
+        assert_eq!(
+            app.bots
+                .responding_presence("catwalk")
+                .and_then(|p| p.label.as_deref()),
+            Some("Replying")
         );
+
+        app.bots
+            .bots
+            .iter_mut()
+            .find(|b| b.id == "catwalk")
+            .unwrap()
+            .activity = "dead".into();
+        assert!(
+            !app.bot_responding("catwalk"),
+            "an exited bot never responds"
+        );
+        assert!(!app.bot_responding("nobody"));
+    }
+
+    #[test]
+    fn presence_snapshot_never_undoes_a_newer_event() {
+        let mut state = BotsState::demo();
+        let seen = state.presence_events.clone();
+        state.apply_presence(BotPresence {
+            bot_id: "catwalk".into(),
+            active: true,
+            category: None,
+            emoji: None,
+            label: None,
+        });
+        let stale = |id: &str| BotPresence {
+            bot_id: id.into(),
+            active: false,
+            category: None,
+            emoji: None,
+            label: None,
+        };
+        state.apply_presence_snapshot(vec![stale("catwalk"), stale("assistant")], &seen);
+        assert!(state.presences["catwalk"].active, "the newer event stands");
+        assert!(
+            !state.presences["assistant"].active,
+            "the snapshot clears a missed close"
+        );
+
+        let value = serde_json::json!({
+            "bots": [{ "bot_id": "catwalk", "enabled": true, "process_id": "p",
+                "voice": { "available": false, "active": false },
+                "focus": { "enabled": true, "since": null, "pending": 0, "allowed": true } }],
+            "presences": [{ "botId": "catwalk", "active": false }]
+        });
+        let (states, presences) = parse_states(&value);
+        assert_eq!(states.len(), 1);
+        assert_eq!(presences.len(), 1);
+    }
+
+    #[test]
+    fn work_log_drawer_opens_closes_and_resets_on_bot_switch() {
+        let mut app = AppState::demo();
+        assert!(!app.bots.work_log_open);
+        app.bots.menu_open = true;
+        app.open_bot_work_log();
+        assert!(app.bots.work_log_open && !app.bots.menu_open);
+        assert!(!app.bots.work_log_rows().is_empty());
+        assert!(app.close_bot_work_log());
+        assert!(
+            !app.close_bot_work_log(),
+            "a second Escape has nothing to close"
+        );
+
+        app.open_bot_work_log();
+        app.select_bot("catwalk");
+        assert!(!app.bots.work_log_open, "switching bots closes the drawer");
+
+        app.bots
+            .bots
+            .iter_mut()
+            .find(|b| b.id == "catwalk")
+            .unwrap()
+            .process_id = None;
+        app.open_bot_work_log();
+        assert!(!app.bots.work_log_open, "no process, no Work log");
+
+        app.toggle_bot_work_log_row("grp");
+        assert!(app.bots.expanded_rows.contains("grp"));
+        app.toggle_bot_work_log_row("grp");
+        assert!(!app.bots.expanded_rows.contains("grp"));
     }
 
     #[test]
     fn remote_assistant_matches_unqualified_state() {
         assert!(bot_ids_match("workstation:assistant", "assistant"));
         assert!(!bot_ids_match("workstation:sentinel", "assistant"));
-    }
-
-    #[test]
-    fn failed_send_is_marked_with_its_error() {
-        let mut state = BotsState::demo();
-        state.mark_failed("bot-a9", "timed out".into());
-        let failed = state
-            .messages()
-            .iter()
-            .find(|m| m.row.id == "bot-a9")
-            .expect("failed row");
-        assert_eq!(failed.send, SendState::Failed);
-        assert_eq!(failed.error.as_deref(), Some("timed out"));
     }
 }
