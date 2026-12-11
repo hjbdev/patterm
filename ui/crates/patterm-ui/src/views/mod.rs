@@ -168,19 +168,21 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
         .hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)
         .child(header)
         .child(
-            col()
-                .key("workspace-card")
-                .grow(1.0)
-                .min_w(0.0)
-                .min_h(0.0)
-                .mx(8.0)
-                .mb(8.0)
-                .radius(r::XL)
-                .clip_soft(0.0)
-                .instant_changes()
-                .fill(c.surface)
-                .border(1.0, c.border_shell)
-                .child(content),
+            card_chrome(
+                col()
+                    .key("workspace-card")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    // `mx-1.5 mb-1.5`.
+                    .mx(6.0)
+                    .mb(6.0)
+                    .instant_changes()
+                    .fill(c.surface)
+                    .child(content),
+                CardEdge::Top,
+                [r::XL; 4],
+            ),
         );
     if s.shell.notification_tray_open {
         root = root.child(components::notification_panel(s));
@@ -488,26 +490,49 @@ pub(crate) fn workspace_card(
         .min_w(0.0)
         .min_h(0.0)
         .w_full()
-        .radius(r::XL)
-        .clip_soft(0.0)
         .instant_changes()
-        .fill(c.surface);
-    // `WorkbenchLayout.vue:45`: desktop `border white/6%`; phone `border-t white/5%` only.
-    let card = if mobile {
-        card.border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell)
+        .fill(c.surface)
+        .child(
+            col()
+                .key("workspace-content")
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .w_full()
+                .child(content),
+        )
+        .children(drawer.then(|| terminal_drawer::view(s)));
+    // `WorkbenchLayout.vue:41-45`: desktop `rounded-xl border white/6%`; phone keeps its top
+    // corners rounded under a `border-t` hairline only.
+    if mobile {
+        card_chrome(card, CardEdge::Top, [r::XL, r::XL, 0.0, 0.0])
     } else {
-        card.border(1.0, c.border_shell)
+        card_chrome(card, CardEdge::All, [r::XL; 4])
+    }
+}
+
+/// Which sides of the workspace card carry its `border_shell` hairline.
+#[derive(Clone, Copy)]
+enum CardEdge {
+    All,
+    Top,
+}
+
+/// The workspace card's rounded clip (`overflow-hidden rounded-xl`) and its hairline. The
+/// hairline is its own pinned, pointer-free overlay, drawn after the card's content, so a
+/// filled page (a conversation, the terminal canvas) can never paint over the card's edge.
+fn card_chrome(card: El, edge: CardEdge, radii: [f32; 4]) -> El {
+    let c = theme::c();
+    let hairline = el()
+        .key("workspace-card-border")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .corners(radii)
+        .a11y_hidden();
+    let hairline = match edge {
+        CardEdge::All => hairline.border(1.0, c.border_shell),
+        CardEdge::Top => hairline.border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell),
     };
-    card.child(
-        col()
-            .key("workspace-content")
-            .grow(1.0)
-            .min_w(0.0)
-            .min_h(0.0)
-            .w_full()
-            .child(content),
-    )
-    .children(drawer.then(|| terminal_drawer::view(s)))
+    card.corners(radii).clip_corners(radii).child(hairline)
 }
 
 /// Shared back button (`<-` to Phone Home list) matching `PhoneBackButton.vue`.
@@ -1965,7 +1990,9 @@ mod verification {
         assert!(find_live(&rt, "sess-lead-logo-sess_rune_spike").is_none());
         assert!(find_live(&rt, "sess-proj-sess_rune_spike").is_some());
 
-        // Subagent rows never show a project logo (they keep their own status ring).
+        // Subagent rows never show a project logo (they keep their own status ring). Families
+        // start folded, so open this one first.
+        click(&mut rt, "sess-fam-sess_rune_spike");
         assert!(find_live(&rt, "sess-lead-status-sess_review").is_some());
         assert!(find_live(&rt, "sess-lead-logo-sess_review").is_none());
         assert!(find_live(&rt, "sess-proj-sess_review").is_none());
@@ -2273,5 +2300,217 @@ mod verification {
                 .any(|&(cur, tgt)| cur > grp_closed + 2.0 && cur < tgt - 2.0),
             "transcript tool group must glide through intermediate heights when opening, got {grp_heights:?}"
         );
+    }
+
+    // ── Wave 1A: shell, workspace card and sidebar parity ─────────────────
+
+    #[test]
+    fn workspace_card_has_rounded_clip_and_hairline_over_its_content() {
+        let c = crate::theme::c();
+        for (vw, vh, tab) in [
+            (1280.0, 800.0, Tab::Conversation),
+            (1280.0, 800.0, Tab::Terminal),
+            (1280.0, 800.0, Tab::Settings),
+        ] {
+            let mut rt = demo_rt(vw, vh);
+            rt.update(|s, _| s.open_tab(tab));
+            settle(&mut rt);
+            let card = find_live(&rt, "workspace-card").expect("workspace card");
+            assert!(card.clips, "{tab:?}: the card clips its content");
+            assert!((card.radius - crate::ds::r::XL).abs() < 0.01, "{tab:?}: radius {}", card.radius);
+            let border = find_live(&rt, "workspace-card-border").expect("hairline overlay");
+            assert_eq!(border.border_color, Some(c.border_shell), "{tab:?}: hairline colour");
+            for i in 0..4 {
+                assert!((border.target[i] - card.target[i]).abs() < 0.5, "{tab:?}: overlay covers the card");
+            }
+            // The overlay comes after the content, so it paints over it.
+            let elements = rt.elements();
+            let index = |key: &str| elements.iter().position(|e| e.key.as_deref() == Some(key) && !e.exiting);
+            let content = index("workspace-content")
+                .or_else(|| index("settings-page"))
+                .unwrap_or(0);
+            assert!(index("workspace-card-border").unwrap() > content, "{tab:?}: hairline over content");
+
+            if tab == Tab::Settings {
+                // `mx-1.5 mb-1.5`.
+                assert!((card.target[0] - 6.0).abs() < 0.5, "standalone inset {:?}", card.target);
+                assert!((card.target[0] + card.target[2] - (vw - 6.0)).abs() < 0.5);
+                assert!((card.target[1] + card.target[3] - (vh - 6.0)).abs() < 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_card_pixels_show_rounded_corner_and_hairline_edge() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        rt.update(|s, _| s.open_tab(Tab::Terminal));
+        settle(&mut rt);
+        let pixels = rt
+            .capture_subtree_pixels("workspace-card")
+            .expect("the CPU rasteriser draws the terminal card");
+        let (w, h, rgba) = pixels.to_rgba().expect("rgba");
+        let at = |x: u32, y: u32| {
+            let i = ((y * w + x) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        // The corner lies outside the 12px rounding: nothing of the card is drawn there, so the
+        // frame behind shows through.
+        assert!(at(0, 0)[3] < 8, "corner pixel is clipped: {:?}", at(0, 0));
+        assert!(at(w - 1, h - 1)[3] < 8, "bottom corner clipped: {:?}", at(w - 1, h - 1));
+        // The top edge's middle is the hairline over the surface: lighter than one row inside.
+        let edge = at(w / 2, 0);
+        let inside = at(w / 2, 3);
+        assert!(edge[3] > 200, "edge is drawn: {edge:?}");
+        assert!(
+            edge[0] > inside[0] && edge[1] > inside[1],
+            "hairline {edge:?} shows over the surface {inside:?}"
+        );
+    }
+
+    #[test]
+    fn sidebar_has_left_divider_and_vue_insets() {
+        let c = crate::theme::c();
+        let rt = demo_rt(1280.0, 800.0);
+        let rail = find_live(&rt, "mode-rail").expect("rail");
+        let panel = find_live(&rt, "sidebar-panel").expect("sidebar");
+        assert!((panel.target[0] - (rail.target[0] + rail.target[2])).abs() < 0.5);
+        assert_eq!(panel.border_color, Some(c.border_shell), "left hairline beside the rail");
+        // `py-2 pl-2 pr-1.5`.
+        let header = find_live(&rt, "sb-proj-header").expect("project header");
+        assert!((header.target[0] - (panel.target[0] + 8.0)).abs() < 1.5, "pl-2: {:?}", header.target);
+        assert!((header.target[1] - (panel.target[1] + 8.0)).abs() < 0.5, "pt-2: {:?}", header.target);
+        let right = header.target[0] + header.target[2];
+        assert!((right - (panel.target[0] + panel.target[2] - 6.0)).abs() < 0.5, "pr-1.5: {right}");
+        // `SidebarList.vue:39` `px-0.5` on the list.
+        let list = find_live(&rt, "sb-sessions").expect("agents list");
+        let first = find_live(&rt, "sb-family-sess_rune_spike").expect("first family");
+        assert!((first.target[0] - (list.target[0] + 2.0)).abs() < 0.5, "list px-0.5");
+        assert!((first.target[2] - (list.target[2] - 4.0)).abs() < 0.5);
+        // Footer: `px-1 pt-2`, `text-[13.5px]` Terminals label.
+        let footer = find_live(&rt, "sb-footer").expect("footer");
+        let toggle = find_live(&rt, "sb-terminals").expect("terminals toggle");
+        assert!((toggle.target[0] - (footer.target[0] + 4.0)).abs() < 0.5);
+        let label = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.text.as_deref() == Some("Terminals") && !e.exiting)
+            .expect("Terminals label");
+        assert_eq!(label.text_style.as_ref().map(|t| t.size), Some(13.5));
+    }
+
+    #[test]
+    fn subagent_families_start_collapsed_and_expand_on_click() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        assert!(find_live(&rt, "sess-sess_rune_spike").is_some());
+        for kid in ["sess-sess_review", "sess-sess_snap"] {
+            assert!(find_live(&rt, kid).is_none(), "{kid} hides in a folded family");
+        }
+        let toggle = find_live(&rt, "sess-fam-sess_rune_spike").expect("member toggle");
+        assert_eq!(toggle.label.as_deref(), Some("Show 2 subagents"));
+
+        click(&mut rt, "sess-fam-sess_rune_spike");
+        for kid in ["sess-sess_review", "sess-sess_snap"] {
+            assert!(find_live(&rt, kid).is_some(), "{kid} shows once opened");
+        }
+        let toggle = find_live(&rt, "sess-fam-sess_rune_spike").expect("member toggle");
+        assert_eq!(toggle.label.as_deref(), Some("Hide 2 subagents"));
+
+        click(&mut rt, "sess-fam-sess_rune_spike");
+        assert!(find_live(&rt, "sess-sess_review").is_none(), "folds again");
+    }
+
+    #[test]
+    fn status_ring_is_16px_with_thin_ring_and_count_inside() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        // A root at rest with subagents: its count sits in the ring, the toggle is a chevron.
+        rt.update(|s, _| {
+            let root = s.sessions.iter_mut().find(|x| x.id == "sess_rune_spike").unwrap();
+            root.activity = "idle".into();
+            root.asking = None;
+            root.close_request = None;
+            for kid in s.sessions.iter_mut().filter(|x| x.parent_id.as_deref() == Some("sess_rune_spike")) {
+                kid.activity = "idle".into();
+                kid.asking = None;
+                kid.close_request = None;
+            }
+        });
+        settle(&mut rt);
+        let elements = rt.elements();
+        let status_ix = elements
+            .iter()
+            .position(|e| e.key.as_deref() == Some("sess-lead-status-sess_rune_spike") && !e.exiting)
+            .expect("status ring");
+        let status = &elements[status_ix];
+        assert!((status.target[2] - 16.0).abs() < 0.01 && (status.target[3] - 16.0).abs() < 0.01);
+        let ring = elements
+            .iter()
+            .find(|e| e.parent == Some(status_ix) && e.border_color.is_some())
+            .expect("idle ring");
+        assert!((ring.target[2] - 14.0).abs() < 0.01, "14px ring: {:?}", ring.target);
+        assert_eq!(super::components::chips::IDLE_RING_STROKE, 1.25);
+        let count = find_live(&rt, "sess-lead-status-sess_rune_spike-count").expect("ring count");
+        for i in 0..4 {
+            assert!((count.target[i] - status.target[i]).abs() < 0.5, "count centred in the ring");
+        }
+        let digit = elements
+            .iter()
+            .find(|e| e.text.as_deref() == Some("2") && {
+                let [x, y, w, h] = e.target;
+                x >= status.target[0] && y >= status.target[1]
+                    && x + w <= status.target[0] + 16.5 && y + h <= status.target[1] + 16.5
+            })
+            .expect("count digit inside the ring");
+        assert!(digit.text_style.as_ref().is_some_and(|t| t.size < 9.0));
+        // The member toggle is a bare chevron: no number beside the title.
+        let toggle = find_live(&rt, "sess-fam-sess_rune_spike").expect("toggle");
+        assert!(
+            !elements.iter().any(|e| e.text.as_deref() == Some("2") && {
+                let [x, y, w, h] = e.target;
+                x >= toggle.target[0] && x + w <= toggle.target[0] + toggle.target[2] + 0.5
+                    && y >= toggle.target[1] && y + h <= toggle.target[1] + toggle.target[3] + 0.5
+            }),
+            "the count moved into the ring"
+        );
+        assert!(toggle.target[2] <= 16.0, "bare toggle is narrow: {:?}", toggle.target);
+
+        // A `?` holds the column: no count in it; the toggle shows the count again.
+        rt.update(|s, _| {
+            s.sessions.iter_mut().find(|x| x.id == "sess_rune_spike").unwrap().activity = "question".into();
+        });
+        settle(&mut rt);
+        assert!(find_live(&rt, "sess-lead-status-sess_rune_spike-count").is_none());
+    }
+
+    #[test]
+    fn project_logo_carries_status_bar_for_waiting_and_working() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        // The demo project has an agent waiting on the user.
+        let bar = find_live(&rt, "sb-proj-status-waiting").expect("amber waiting bar");
+        let logo = find_live(&rt, "sb-proj-logo").expect("logo");
+        assert!((bar.target[3] - 2.0).abs() < 0.01, "2px bar");
+        assert!((bar.target[2] - logo.target[2]).abs() < 0.5, "as wide as the logo");
+        assert!((bar.target[1] - (logo.target[1] + logo.target[3] + 3.0)).abs() < 0.5, "5px below its top edge");
+        assert_eq!(bar.fill, crate::theme::c().warning);
+
+        rt.update(|s, _| {
+            for sess in s.sessions.iter_mut() {
+                sess.asking = None;
+                sess.close_request = None;
+                if matches!(sess.activity.as_str(), "permission" | "question" | "error") {
+                    sess.activity = "idle".into();
+                }
+            }
+        });
+        settle(&mut rt);
+        assert!(find_live(&rt, "sb-proj-status-waiting").is_none());
+        assert!(find_live(&rt, "sb-proj-status-working").is_some(), "working track");
+
+        rt.update(|s, _| {
+            for sess in s.sessions.iter_mut() {
+                sess.activity = "idle".into();
+            }
+        });
+        settle(&mut rt);
+        assert!(find_live(&rt, "sb-proj-status-working").is_none(), "an idle project has no bar");
     }
 }

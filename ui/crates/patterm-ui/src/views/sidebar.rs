@@ -8,7 +8,7 @@ use rune_kit::{ComboboxOption, Kit, Placement, Popover};
 use crate::components;
 use crate::ds::{r, sz, ty};
 use crate::state::context::ProjectPageKind;
-use crate::components::status::WashSide;
+use crate::components::status::{ProjectAgentState, WashSide};
 use crate::state::palette::{DayGroup, command_port};
 use crate::state::settings::SettingsSection;
 use crate::state::shell::session_waiting;
@@ -17,17 +17,21 @@ use crate::theme::{self, icons};
 
 pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = theme::c();
+    // `WorkbenchSidebar.vue:7`: `border-l border-white/[0.06] py-2 pl-2 pr-1.5`, a hairline
+    // between the mode rail and the sidebar.
     let panel = col()
         .key("sidebar-panel")
         .w(sz::SIDEBAR_W)
         .h_full()
         .min_h(0.0)
-        .pt(4.0)
+        .pt(8.0)
         .pb(8.0)
-        .px(6.0)
+        .pl(8.0)
+        .pr(6.0)
         .gap(2.0)
         .instant_changes()
-        .fill(c.frame);
+        .fill(c.frame)
+        .border_sides([0.0, 0.0, 0.0, 1.0], c.border_shell);
     let panel = match s.sidebar_mode() {
         SidebarMode::Projects => panel
             .child(project_header(s, k, layer))
@@ -51,7 +55,8 @@ fn scroll_list(list: El) -> El {
         .pb(8.0)
         .instant_changes()
         .scroll(ScrollSpec::default())
-        .child(list)
+        // `SidebarList.vue:39`: `px-0.5 pb-2`.
+        .child(list.px(2.0))
 }
 
 /// `ProjectHomePanel.vue` header: the project switcher (logo, name, chevrons) and `+`.
@@ -91,7 +96,17 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .fill(if proj_open { c.chip_bg } else { Color::TRANSPARENT })
         .hover_fill(c.chip_bg)
         .press_fill(c.row_active)
-        .children(active_project.map(|p| components::project_logo(&p.id, &p.name, p.kind, 24.0)))
+        .children(active_project.map(|p| {
+            components::status::project_status_logo(
+                &p.id,
+                &p.name,
+                p.kind,
+                24.0,
+                project_agent_state(s, &p.id),
+                "sb-proj-status",
+            )
+            .key("sb-proj-logo")
+        }))
         .child(
             text(proj_name)
                 .font(ty::sidebar_title())
@@ -525,7 +540,7 @@ fn footer(s: &AppState) -> El {
         .key("sb-footer")
         .w_full()
         .pt(8.0)
-        .px(2.0)
+        .px(4.0)
         .gap(2.0)
         .center_y()
         .border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell)
@@ -551,7 +566,7 @@ fn footer(s: &AppState) -> El {
                 .child(icon(&icons::SQUARE_TERMINAL, 16.0).color(if open { c.primary } else { c.text_muted }))
                 .child(
                     text("Terminals")
-                        .font(ty::body())
+                        .font(ty::sub_135())
                         .color(if open { c.primary } else { c.text_muted })
                         .single_line(),
                 )
@@ -644,6 +659,28 @@ fn row_activity(sess: &SessionEntry) -> &str {
     }
 }
 
+/// `projectOverview.ts` `agentState` folded over a project's agents for its logo's status bar:
+/// any agent at a prompt or failed makes the project wait; otherwise any working agent makes
+/// it work.
+fn project_agent_state(s: &AppState, project_id: &str) -> Option<ProjectAgentState> {
+    let agents = s.sessions.iter().filter(|x| x.project_id == project_id);
+    let mut working = false;
+    for sess in agents {
+        if session_waiting(sess) || sess.activity == "error" {
+            return Some(ProjectAgentState::Waiting);
+        }
+        working |= matches!(sess.activity.as_str(), "working" | "thinking");
+    }
+    working.then_some(ProjectAgentState::Working)
+}
+
+/// Whether a family's (or member's) subagents show. Families start folded, as Vue's
+/// `SidebarFamily.vue` does, so `nav.sidebar.folded_families` holds the ones opened by hand
+/// (`toggle_family` flips membership either way).
+fn family_open(s: &AppState, id: &str) -> bool {
+    s.nav.sidebar.folded_families.contains(id)
+}
+
 /// `subagentPulse`: the most pressing prompt or failure among the subagents below.
 fn subagent_pulse(below: &[&SessionEntry]) -> Option<&'static str> {
     let acts: Vec<&str> = below.iter().map(|x| row_activity(x)).collect();
@@ -704,8 +741,16 @@ fn folded_urgency(
 }
 
 /// `MemberCount.vue`: a `10px` tabular count over a small chevron that flips up while the
-/// members show, in a `h-5 rounded px-1` toggle tinted by the subagents' state.
-fn member_toggle(key: String, toggle_id: String, members: usize, folded: bool, color: Color) -> El {
+/// members show, in a `h-5 rounded px-1` toggle tinted by the subagents' state. `bare` shows
+/// only the chevron, when the count already sits inside the status ring (`RingCount.vue`).
+fn member_toggle(
+    key: String,
+    toggle_id: String,
+    members: usize,
+    folded: bool,
+    bare: bool,
+    color: Color,
+) -> El {
     let c = theme::c();
     let label = if members == 1 {
         "1 subagent".to_owned()
@@ -732,17 +777,29 @@ fn member_toggle(key: String, toggle_id: String, members: usize, folded: bool, c
                 .h(16.0)
                 .min_w(7.0)
                 .items_center()
-                .child(
+                .justify_center()
+                .children((!bare).then(|| {
                     text(members.to_string())
                         .font(TextStyle::new(10.0, 500.0).lh(10.0))
                         .color(color)
-                        .single_line(),
-                )
+                        .single_line()
+                }))
                 .child(
                     icon(if folded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_UP }, 8.0)
                         .color(color),
                 ),
         )
+}
+
+/// `RowStatus.vue`: the status ring, with the subagent count inside it (`RingCount.vue`) while
+/// the ring shows and the row has subagents.
+fn row_status(activity: &str, count: usize, in_ring: bool, color: Color, key: String) -> El {
+    let ring = theme::status_dot(activity).key(key.clone());
+    if count > 0 && in_ring {
+        ring.child(components::chips::ring_count(count, color).key(format!("{key}-count")))
+    } else {
+        ring
+    }
 }
 
 /// The unread dot and the hover close button sharing one 20×20 slot, so nothing moves.
@@ -784,7 +841,7 @@ fn selected_path(s: &AppState) -> Option<Vec<String>> {
 /// `SidebarFamily.vue` + `styles.css` `.sidebar-tree`: members hang off a 1px `white/8%` line,
 /// each with a 9px stub into its status glyph; the last member's line stops at its stub.
 fn family(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry) -> El {
-    let folded = s.nav.sidebar.folded_families.contains(&sess.id);
+    let folded = !family_open(s, &sess.id);
     let parent_host = if s.nav.sidebar.all_agents {
         s.projects
             .iter()
@@ -827,7 +884,7 @@ fn member_tree(
             .w_full()
             .pl(if indent { 16.0 } else { 0.0 })
             .children(kids.into_iter().enumerate().map(|(i, kid)| {
-                let folded = s.nav.sidebar.folded_families.contains(&kid.id);
+                let folded = !family_open(s, &kid.id);
                 let mut member = col()
                     .key(format!("sb-member-{}", kid.id))
                     .w_full()
@@ -893,6 +950,8 @@ fn member_row(
     } else {
         own
     };
+    // `countInRing`: the count sits in the ring unless a mark holds the status column.
+    let in_ring = !matches!(own, "permission" | "question" | "error" | "closing" | "dead");
 
     let close_btn = close_row_button(
         format!("sess-close-{}", sess.id),
@@ -928,7 +987,13 @@ fn member_row(
                 .w(16.0)
                 .h(16.0)
                 .center()
-                .child(theme::status_dot(dot_activity).key(format!("sess-lead-status-{}", sess.id))),
+                .child(row_status(
+                    dot_activity,
+                    members,
+                    in_ring,
+                    subagent_count_color(pulse),
+                    format!("sess-lead-status-{}", sess.id),
+                )),
         )
         .child(
             text(sess.title.clone())
@@ -962,6 +1027,7 @@ fn member_row(
                 sess.id.clone(),
                 members,
                 folded,
+                in_ring,
                 subagent_count_color(pulse),
             )
         }))
@@ -1089,7 +1155,13 @@ fn session_row(
             }))
     } else {
         let dot_activity = if count_in_ring && working { "working" } else { own };
-        theme::status_dot(dot_activity).key(format!("sess-lead-status-{}", sess.id))
+        row_status(
+            dot_activity,
+            members,
+            count_in_ring,
+            subagent_count_color(pulse),
+            format!("sess-lead-status-{}", sess.id),
+        )
     };
 
     let first_line = row()
@@ -1135,6 +1207,7 @@ fn session_row(
                 sess.id.clone(),
                 members,
                 folded,
+                !logo_slot && count_in_ring,
                 subagent_count_color(pulse),
             )
         }))
@@ -1228,7 +1301,7 @@ fn close_row_button(
             tx.instant();
             on_press(st);
         })
-        .child(icon(&icons::CLOSE, 14.0).color(c.text_muted))
+        .child(icon(&icons::CLOSE, 18.0).color(c.text_muted))
 }
 
 /// A day heading in All agents (`h-8 rounded-tab px-2 text-[13.5px] font-semibold`); folded,

@@ -11,7 +11,8 @@ use crate::state::AppState;
 /// - Permission/question: warning `?` glyph (`#F6A823`)
 /// - Error: destructive `×` glyph (`#F87171`)
 /// - Closing: primary `✓` glyph (`#FAFAFA`)
-/// - Idle: monochrome 16px hollow ring (`#D4D4D8 @ 22%`)
+/// - Idle: monochrome 16px hollow ring (`#D4D4D8 @ 22%`): a 14px circle with a 1.25px stroke,
+///   as `StatusRing.vue`'s mask draws it.
 ///
 /// Never uses filled green dots.
 pub fn status_dot(activity: &str) -> El {
@@ -24,12 +25,32 @@ pub fn status_dot(activity: &str) -> El {
         "error" => icon(&icons::CLOSE, 16.0).color(p.danger),
         "closing" => icon(&icons::CHECK, 14.0).color(p.primary),
         _ => el()
-            .w(12.0)
-            .h(12.0)
-            .radius(6.0)
-            .border(1.8, p.status_ring_idle),
+            .w(IDLE_RING_D)
+            .h(IDLE_RING_D)
+            .radius(IDLE_RING_D / 2.0)
+            .border(IDLE_RING_STROKE, p.status_ring_idle),
     };
     col().w(16.0).h(16.0).center().child(glyph)
+}
+
+/// `StatusRing.vue`: the idle ring's diameter and stroke inside its 16px box.
+pub const IDLE_RING_D: f32 = 14.0;
+pub const IDLE_RING_STROKE: f32 = 1.25;
+
+/// `RingCount.vue`: a subagent count centred inside the 16px status ring, `600` weight at
+/// `ringCount.ts`'s `8.25px`, tinted by the subagents' state. Lay it over a [`status_dot`]
+/// (it pins to the ring's box) and never over a `?`, `✕` or `✓` mark.
+pub fn ring_count(count: usize, color: Color) -> El {
+    row()
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .center()
+        .a11y_hidden()
+        .child(
+            text(count.to_string())
+                .font(rune::TextStyle::new(8.25, 600.0).lh(9.0))
+                .color(color)
+                .single_line(),
+        )
 }
 
 /// Borderless translucent context header chip matching `CHIP` in

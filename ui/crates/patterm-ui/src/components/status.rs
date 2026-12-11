@@ -275,6 +275,57 @@ pub fn project_logo(id: &str, name: &str, kind: ProjectKind, size: f32) -> El {
         )
 }
 
+/// The state of a project's live agents, as `ProjectStatusLogo.vue` folds them: waiting
+/// outranks working; an idle project has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProjectAgentState {
+    Waiting,
+    Working,
+}
+
+/// `ProjectStatusLogo.vue:45-54`: the project's logo with a 2px bar 5px under it, solid amber
+/// while an agent waits on you, or a faint track with a comet sweeping along it while agents
+/// work. `key` names the bar (`{key}-waiting` / `{key}-working`) so tests and motion can find it.
+pub fn project_status_logo(
+    id: &str,
+    name: &str,
+    kind: ProjectKind,
+    size: f32,
+    state: Option<ProjectAgentState>,
+    key: &str,
+) -> El {
+    let c = ds::c();
+    let wrap = el().w(size).h(size).child(project_logo(id, name, kind, size));
+    let Some(state) = state else {
+        return wrap;
+    };
+    let bar = el()
+        .pin(Some(0.0), None, Some(0.0), Some(-5.0))
+        .h(2.0)
+        .radius(1.0)
+        .clip_rounded(1.0)
+        .a11y_hidden();
+    let bar = match state {
+        ProjectAgentState::Waiting => bar.key(format!("{key}-waiting")).fill(c.warning),
+        ProjectAgentState::Working => {
+            // `rgb(212 212 216)`, the status ring's own colour, at the track's 18%.
+            let ring = c.status_ring_idle.alpha(1.0);
+            bar.key(format!("{key}-working")).fill(ring.alpha(0.18)).child(
+                el().w_frac(0.6)
+                    .h(2.0)
+                    .radius(1.0)
+                    .linear_gradient(
+                        std::f32::consts::FRAC_PI_2,
+                        [(0.0, ring.alpha(0.0)), (1.0, ring)],
+                    )
+                    // `translateX(-100%)` to `translateX(170%)` over 1.4s, eased in and out.
+                    .looping(rune::LoopSpec::slide(1.4, [-1.0, 0.0], [1.7, 0.0])),
+            )
+        }
+    };
+    wrap.child(bar)
+}
+
 /// Sidebar/top "Next waiting" jump pill for agents waiting on permission, question, or close.
 pub fn next_waiting_pill(s: &AppState) -> Option<El> {
     let c = ds::c();

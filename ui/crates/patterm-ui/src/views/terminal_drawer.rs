@@ -11,8 +11,8 @@ use crate::state::palette::command_port;
 use crate::terminal::{TERM_SLOT, cell_metrics_pt};
 use crate::theme::{self, icons};
 
-/// The drawer's height (`terminalDrawer.height` default).
-pub const DRAWER_H: f32 = 260.0;
+/// The drawer's height (`useTerminalDrawer.ts:5` `DEFAULT_HEIGHT`).
+pub const DRAWER_H: f32 = 280.0;
 
 pub fn view(s: &AppState) -> El {
     let c = theme::c();
@@ -71,8 +71,9 @@ pub fn view(s: &AppState) -> El {
                         .truncate(),
                 )
                 .children(command_port(&p.command).map(|port| {
+                    // `font-mono text-[11px]`.
                     text(format!(":{port}"))
-                        .font(ty::mono_xs())
+                        .font(TextStyle::new(11.0, 400.0).mono().lh(16.0))
                         .color(c.text_muted)
                         .single_line()
                 }))
@@ -215,7 +216,8 @@ pub fn view(s: &AppState) -> El {
         .h(DRAWER_H)
         .min_h(DRAWER_H)
         .fill(c.surface)
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell)
+        // `TerminalDrawer.vue:4`: `border-t border-white/[0.08]`.
+        .border_sides([1.0, 0.0, 0.0, 0.0], Color::WHITE.alpha(0.08))
         .child(header)
         .child(body)
 }
