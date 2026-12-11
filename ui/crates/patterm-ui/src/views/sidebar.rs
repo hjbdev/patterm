@@ -472,7 +472,12 @@ fn bots_list(s: &AppState) -> El {
                 st.open_tab(Tab::Bots);
                 st.select_bot(&id);
             })
-            .child(col().pt(2.0).child(components::avatar_tile(&bot.name, 24.0)))
+            .child(col().pt(2.0).child(crate::views::bots::bot_avatar(
+                s,
+                bot,
+                24.0,
+                s.bots.is_working(bot) && !selected,
+            )))
             .child(
                 col()
                     .grow(1.0)

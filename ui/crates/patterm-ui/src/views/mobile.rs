@@ -4,7 +4,7 @@
 
 use patterm_protocol::context::{ScratchpadStatus, TodoStatus};
 use patterm_protocol::notifications::NotificationUrgency;
-use rune::{Color, Cx, El, LoopSpec, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune::{Color, Cx, El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::Kit;
 
 use crate::components;
@@ -365,9 +365,10 @@ fn row_status(activity: &str, count: usize, in_ring: bool, color: Color, key: St
     }
 }
 
-/// `MemberCount.vue`: a `10px` count over a small chevron that flips while the members show,
-/// in a `h-5 rounded px-1` toggle tinted by the subagents' state. `bare` drops the count when
-/// the ring already holds it.
+/// `MemberCount.vue` toggle (`h-5 rounded px-1`, tinted by the subagents' state): the `10px`
+/// count and its small chevron side by side on one line, so a 56px phone row never squeezes
+/// them into a column. The chevron flips while the members show; `bare` drops the count when
+/// the status ring already holds it.
 fn member_toggle(id: &str, members: usize, folded: bool, bare: bool, color: Color) -> El {
     let c = theme::c();
     let label = if members == 1 {
@@ -383,30 +384,26 @@ fn member_toggle(id: &str, members: usize, folded: bool, bare: bool, color: Colo
         .checked(!folded)
         .h(20.0)
         .px(4.0)
+        .gap(4.0)
         .radius(r::BASE)
-        .center()
+        .center_y()
         .fill(Color::TRANSPARENT)
         .hover_fill(c.chip_hover)
         .on_press_tx(move |st: &mut AppState, tx| {
             tx.instant();
             st.toggle_family(&toggle_id);
         })
+        .children((!bare).then(|| {
+            text(members.to_string())
+                .key(format!("m-fam-count-{id}"))
+                .font(TextStyle::new(10.0, 500.0).lh(10.0))
+                .color(color)
+                .single_line()
+        }))
         .child(
-            col()
-                .h(16.0)
-                .min_w(7.0)
-                .items_center()
-                .justify_center()
-                .children((!bare).then(|| {
-                    text(members.to_string())
-                        .font(TextStyle::new(10.0, 500.0).lh(10.0))
-                        .color(color)
-                        .single_line()
-                }))
-                .child(
-                    icon(if folded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_UP }, 8.0)
-                        .color(color),
-                ),
+            icon(if folded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_UP }, 8.0)
+                .key(format!("m-fam-chevron-{id}"))
+                .color(color),
         )
 }
 
@@ -424,8 +421,9 @@ fn unread_slot(id: &str, urgency: Option<NotificationUrgency>) -> El {
 
 /// `SidebarFamily.vue` on a phone (`styles.css` `[data-phone-list]`: `py-3`, `15.5px`): the
 /// root agent's compact line, a second line only for what a waiting agent asks or a snooze
-/// reminder. In Threads the project's logo holds the status column (with a working comet)
-/// unless `?`, `✕` or `✓` needs it; the member toggle opens the family below.
+/// reminder. The status ring (with the subagent count inside it) always holds the status
+/// column; in Threads the project's `15px` logo sits in its own slot beside the title, so it
+/// never paints over a working comet. The member toggle opens the family below.
 fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: bool) -> El {
     let c = theme::c();
     let folded = !family_open(s, &sess.id);
@@ -438,7 +436,6 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
     let project = all
         .then(|| s.projects.iter().find(|p| p.id == sess.project_id))
         .flatten();
-    let logo_slot = project.is_some() && in_ring;
     let waiting = session_waiting(sess);
     let second_line = sess.asking.clone().or_else(|| {
         sess.snooze
@@ -452,28 +449,13 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
         s.active_project().and_then(|p| p.host.clone())
     };
 
-    let leading = match project.filter(|_| logo_slot) {
-        Some(p) => row()
-            .key(format!("m-thread-logo-{}", sess.id))
-            .w(14.0)
-            .h(14.0)
-            .center()
-            .child(components::project_logo(&p.id, &p.name, p.kind, 14.0))
-            .children(working.then(|| {
-                // The 16px ring scaled 1.375× (22px) circling the 14px logo.
-                icon(&icons::STATUS_RING_WORKING, 22.0)
-                    .color(c.primary)
-                    .pin(Some(-4.0), Some(-4.0), None, None)
-                    .looping(LoopSpec::rotation(1.1))
-            })),
-        None => row_status(
-            if in_ring && working { "working" } else { own },
-            members,
-            in_ring,
-            subagent_count_color(pulse),
-            format!("m-thread-status-{}", sess.id),
-        ),
-    };
+    let leading = row_status(
+        if in_ring && working { "working" } else { own },
+        members,
+        in_ring,
+        subagent_count_color(pulse),
+        format!("m-thread-status-{}", sess.id),
+    );
 
     let first_line = row()
         .w_full()
@@ -481,8 +463,13 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
         .h(20.0)
         .gap(6.0)
         .center_y()
-        .children(project.filter(|_| !logo_slot).map(|p| {
-            components::project_logo(&p.id, &p.name, p.kind, 15.0)
+        .children(project.map(|p| {
+            row()
+                .key(format!("m-thread-logo-{}", sess.id))
+                .w(15.0)
+                .h(15.0)
+                .center()
+                .child(components::project_logo(&p.id, &p.name, p.kind, 15.0))
         }))
         .child(
             text(sess.title.clone())
@@ -503,7 +490,7 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
         .child(spacer())
         .children(sess.is_snoozed().then(components::snooze_indicator))
         .children((members > 0).then(|| {
-            member_toggle(&sess.id, members, folded, !logo_slot && in_ring, subagent_count_color(pulse))
+            member_toggle(&sess.id, members, folded, in_ring, subagent_count_color(pulse))
         }))
         .child(unread_slot(&sess.id, row_urgency(s, sess, &below, folded)));
 
@@ -1439,17 +1426,20 @@ fn bottom_nav(s: &AppState, bottom_pad: f32) -> El {
         MobileSection::Context | MobileSection::Terminals | MobileSection::Diff
     ) && !s.project_menu_open;
 
-    let active_bot_name: Option<&str> = s
-        .bots
-        .selected()
+    let active_bot = s.bots.selected();
+    let active_bot_name: Option<&str> = active_bot
         .map(|b| b.name.as_str())
         .or_else(|| s.shell.active_bot().map(|b| b.name.as_str()));
     let bot_label = active_bot_name
         .map(short_bot_name)
         .unwrap_or_else(|| "Bots".to_owned());
-    let bot_glyph = match active_bot_name {
-        Some(name) => components::avatar_tile(name, 22.0),
-        None => icon(&icons::BOT, 21.0).color(if bots_active { c.primary } else { c.text_muted }),
+    // `PhoneTabBar.vue`: the active bot's own 22px `BotAvatar`, never a monogram tile.
+    let bot_glyph = match (active_bot, active_bot_name) {
+        (Some(bot), _) => bots::bot_avatar(s, bot, 22.0, false),
+        (None, Some(name)) => components::avatar_tile(name, 22.0),
+        (None, None) => {
+            icon(&icons::BOT, 21.0).color(if bots_active { c.primary } else { c.text_muted })
+        }
     };
 
     row()
@@ -1760,6 +1750,55 @@ mod tests {
         assert!(rt.state.nav.sidebar.only_waiting);
         assert!(find(&rt, "m-thread-sess_protocol").is_none(), "a working family is filtered out");
         assert!(find(&rt, "m-thread-sess_tokens").is_some(), "a waiting family stays");
+    }
+
+    fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+        a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+    }
+
+    fn centre_y(r: [f32; 4]) -> f32 {
+        r[1] + r[3] * 0.5
+    }
+
+    fn set_activity(rt: &mut Runtime<AppState>, id: &str, activity: &str) {
+        if let Some(sess) = rt.state.sessions.iter_mut().find(|s| s.id == id) {
+            sess.activity = activity.into();
+            sess.asking = None;
+        }
+        settle(rt);
+    }
+
+    #[test]
+    fn all_threads_row_keeps_logo_beside_the_ring_and_count_beside_the_chevron() {
+        let mut rt = threads();
+        let id = "sess_rune_spike";
+        // A working family: the comet ring holds the count; the logo gets its own slot.
+        set_activity(&mut rt, id, "working");
+        let ring = find(&rt, &format!("m-thread-status-{id}")).expect("status ring").target;
+        let logo = find(&rt, &format!("m-thread-logo-{id}")).expect("project logo").target;
+        assert!(!overlaps(ring, logo), "logo {logo:?} paints over ring {ring:?}");
+        assert!(logo[0] >= ring[0] + ring[2], "logo sits right of the ring");
+        assert_eq!(logo[2], 15.0, "15px logo");
+        assert!(find(&rt, &format!("m-thread-status-{id}-count")).is_some(), "count in the ring");
+        assert!(find(&rt, &format!("m-fam-count-{id}")).is_none(), "bare toggle");
+        let toggle = find(&rt, &format!("m-fam-{id}")).expect("toggle").target;
+        let chevron = find(&rt, &format!("m-fam-chevron-{id}")).expect("chevron").target;
+        assert!((centre_y(chevron) - centre_y(toggle)).abs() < 1.0, "chevron centred");
+
+        // A failed family: the mark holds the column, so the toggle shows its count, on one
+        // line with the chevron.
+        set_activity(&mut rt, id, "error");
+        let ring = find(&rt, &format!("m-thread-status-{id}")).expect("status mark").target;
+        let logo = find(&rt, &format!("m-thread-logo-{id}")).expect("project logo").target;
+        assert!(!overlaps(ring, logo));
+        let count = find(&rt, &format!("m-fam-count-{id}")).expect("count").target;
+        let chevron = find(&rt, &format!("m-fam-chevron-{id}")).expect("chevron").target;
+        assert!(count[0] + count[2] <= chevron[0], "count {count:?} left of chevron {chevron:?}");
+        assert!(
+            (centre_y(count) - centre_y(chevron)).abs() < 1.0,
+            "count {count:?} and chevron {chevron:?} share a line"
+        );
+        assert!(!overlaps(count, chevron));
     }
 
     #[test]

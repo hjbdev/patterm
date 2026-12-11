@@ -119,6 +119,13 @@ pub enum PaletteGlyph {
     Terminal,
     GoTo,
     Arrow,
+    /// A native selector of the open conversation, by selector ID (`SELECTOR_ICONS`).
+    Selector(String),
+    Rename,
+    Copy,
+    Close,
+    /// Plain choices, such as models, leave out the icon column.
+    None,
 }
 
 /// What Enter does on a row.
@@ -133,6 +140,20 @@ pub enum PaletteAction {
     GotoSession(String),
     GotoProject(String),
     GotoTerminal(String),
+    /// Drill into one of the open conversation's selectors.
+    OpenSelector { id: String, label: String },
+    /// Apply a selector choice through `patterm:agent:configure`.
+    Configure { selector: String, value: String },
+    /// Drill into the rename entry page.
+    OpenRename,
+    /// Rename the open agent to the entry page's text.
+    RenameAgent,
+    /// Drill into the open agent's subagents.
+    OpenSubagents,
+    /// Copy text, such as the process ID, to the clipboard.
+    Copy(String),
+    /// Open the close confirmation for a session.
+    CloseAgent(String),
     /// A backend row from `GET /api/commands`, run with `POST /api/commands/run`.
     Server {
         id: String,
@@ -151,13 +172,63 @@ pub struct PaletteRow {
     pub glyph: PaletteGlyph,
     /// Drill-in rows end with a chevron rather than an ellipsis.
     pub drills: bool,
+    /// The selected choice in a list of choices, marked with a check.
+    pub current: bool,
     pub action: PaletteAction,
+}
+
+/// Pages set settings and destructive actions apart from the rest (`actionCluster`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteCluster {
+    Main,
+    Settings,
+    Danger,
+}
+
+impl PaletteRow {
+    pub fn cluster(&self) -> PaletteCluster {
+        match self.action {
+            PaletteAction::OpenSelector { .. } => PaletteCluster::Settings,
+            PaletteAction::CloseAgent(_) => PaletteCluster::Danger,
+            _ => PaletteCluster::Main,
+        }
+    }
+}
+
+/// The page the palette has drilled into (`pages` in `CommandPalette.vue`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PalettePage {
+    Root,
+    /// One selector's choices, such as the models.
+    Selector { id: String, label: String },
+    /// The rename entry: the query holds the new name.
+    Rename,
+    /// The open agent's direct subagents.
+    Subagents,
+}
+
+impl PalettePage {
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Root => "",
+            Self::Selector { label, .. } => label,
+            Self::Rename => "Rename agent",
+            Self::Subagents => "Go to subagent",
+        }
+    }
+
+    /// Entry pages hold a value in the input instead of a filter.
+    pub fn is_entry(&self) -> bool {
+        matches!(self, Self::Rename)
+    }
 }
 
 /// A rendered group of rows sharing a heading (top level only; search results are flat).
 #[derive(Clone, Debug)]
 pub struct PaletteGroup {
     pub title: Option<String>,
+    /// `mt-1 border-t border-border/60 pt-1` above a page's later clusters.
+    pub divider: bool,
     pub rows: Vec<(usize, PaletteRow)>,
 }
 
@@ -170,6 +241,13 @@ pub struct PaletteState {
     pub server_commands: Vec<ServerCommand>,
     pub loading: bool,
     pub error: Option<String>,
+    /// The page drilled into; `Root` is the catalogue.
+    pub page: PalettePage,
+    /// The catalogue's query and highlight, restored when the page pops.
+    pub root_query: String,
+    pub root_highlighted: usize,
+    /// Text a row asked to copy; the view hands it to the clipboard.
+    pub pending_copy: Option<String>,
 }
 
 impl PaletteState {
@@ -182,6 +260,10 @@ impl PaletteState {
             server_commands: Vec::new(),
             loading: false,
             error: None,
+            page: PalettePage::Root,
+            root_query: String::new(),
+            root_highlighted: 0,
+            pending_copy: None,
         }
     }
 }
@@ -487,6 +569,9 @@ impl AppState {
         p.highlighted = 0;
         p.armed = None;
         p.error = None;
+        p.page = PalettePage::Root;
+        p.root_query.clear();
+        p.root_highlighted = 0;
         self.nav.popover = None;
         self.request_palette_commands();
     }
@@ -495,6 +580,42 @@ impl AppState {
         let p = &mut self.nav.palette;
         p.open = false;
         p.armed = None;
+        p.page = PalettePage::Root;
+    }
+
+    /// Drill into `page`, remembering the catalogue's query and highlight. A list of choices
+    /// opens on the current one; an entry page starts from its current value.
+    pub fn palette_push(&mut self, page: PalettePage) {
+        let value = match &page {
+            PalettePage::Rename => self
+                .palette_current_session()
+                .map(|s| s.title.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let p = &mut self.nav.palette;
+        p.root_query = p.query.text.clone();
+        p.root_highlighted = p.highlighted;
+        p.query = TextEdit::new(&value);
+        p.page = page;
+        p.armed = None;
+        p.error = None;
+        let current = self.palette_visible().iter().position(|r| r.current);
+        self.nav.palette.highlighted = current.unwrap_or(0);
+    }
+
+    /// Back to the catalogue, with its query and highlight as they were.
+    pub fn palette_pop(&mut self) {
+        let p = &mut self.nav.palette;
+        if p.page == PalettePage::Root {
+            return;
+        }
+        p.page = PalettePage::Root;
+        p.query = TextEdit::new(&p.root_query);
+        p.highlighted = p.root_highlighted;
+        p.armed = None;
+        p.error = None;
+        self.clamp_palette_highlight();
     }
 
     pub fn toggle_palette(&mut self) {
@@ -636,6 +757,7 @@ impl AppState {
                     section: PaletteSection::Current,
                     glyph: PaletteGlyph::Stop,
                     drills: false,
+                    current: false,
                     action: PaletteAction::StopResponse,
                 });
             }
@@ -652,6 +774,7 @@ impl AppState {
                     section: PaletteSection::Current,
                     glyph: PaletteGlyph::Review,
                     drills: false,
+                    current: false,
                     action: PaletteAction::ReviewChanges,
                 });
             }
@@ -663,8 +786,10 @@ impl AppState {
                 section: PaletteSection::Current,
                 glyph: PaletteGlyph::SessionContext,
                 drills: false,
+                current: false,
                 action: PaletteAction::ToggleSessionContext,
             });
+            rows.extend(self.palette_session_rows(sess));
         }
 
         if project_id.is_some() {
@@ -676,6 +801,7 @@ impl AppState {
                 section: PaletteSection::Create,
                 glyph: PaletteGlyph::NewConversation,
                 drills: false,
+                current: false,
                 action: PaletteAction::NewConversation,
             });
             rows.push(PaletteRow {
@@ -686,6 +812,7 @@ impl AppState {
                 section: PaletteSection::Create,
                 glyph: PaletteGlyph::Rocket,
                 drills: true,
+                current: false,
                 action: PaletteAction::NewConversation,
             });
         }
@@ -697,6 +824,7 @@ impl AppState {
             section: PaletteSection::Create,
             glyph: PaletteGlyph::Folder,
             drills: false,
+            current: false,
             action: PaletteAction::NewProject,
         });
 
@@ -715,6 +843,7 @@ impl AppState {
                     section: PaletteSection::Navigation,
                     glyph,
                     drills: false,
+                    current: false,
                     action: PaletteAction::ProjectPage(kind),
                 });
             }
@@ -732,6 +861,7 @@ impl AppState {
                 section: PaletteSection::Agents,
                 glyph: PaletteGlyph::Harness(sess.harness.clone()),
                 drills: false,
+                current: false,
                 action: PaletteAction::GotoSession(sess.id.clone()),
             });
         }
@@ -750,6 +880,7 @@ impl AppState {
                 section: PaletteSection::Processes,
                 glyph: PaletteGlyph::Terminal,
                 drills: false,
+                current: false,
                 action: PaletteAction::GotoTerminal(proc.pty_process_id.clone()),
             });
         }
@@ -770,6 +901,7 @@ impl AppState {
                 section: PaletteSection::Projects,
                 glyph: PaletteGlyph::Folder,
                 drills: false,
+                current: false,
                 action: PaletteAction::GotoProject(project.id.clone()),
             });
         }
@@ -793,6 +925,7 @@ impl AppState {
                     PaletteGlyph::Arrow
                 },
                 drills: false,
+                current: false,
                 action: PaletteAction::Server {
                     id: cmd.id.clone(),
                     confirmation: cmd.confirmation.clone(),
@@ -815,11 +948,205 @@ impl AppState {
         rows
     }
 
-    /// Rows matching the current query, ranked; unfiltered rows keep section order.
+    /// The open agent's settings and actions after its main ones (`paletteAgentActions` with
+    /// `withIntegratedSelectors`): its selectors, Rename, the parent and subagent jumps, Copy
+    /// process ID and Close agent.
+    fn palette_session_rows(&self, sess: &SessionEntry) -> Vec<PaletteRow> {
+        let mut rows = Vec::new();
+        let row = |id: String, label: &str, hint: Option<String>, glyph, drills, action| PaletteRow {
+            id,
+            label: label.into(),
+            hint,
+            hint_below: false,
+            section: PaletteSection::Current,
+            glyph,
+            drills,
+            current: false,
+            action,
+        };
+        for selector in self.conversation.selectors().iter().filter(|s| s.options.len() > 1) {
+            let hint = selector
+                .options
+                .iter()
+                .find(|o| o.value == selector.value)
+                .map(|o| o.label.clone())
+                .unwrap_or_else(|| selector.value.clone());
+            rows.push(row(
+                format!("integrated:selector:{}:{}", sess.process_id, selector.id),
+                &selector.label,
+                Some(hint),
+                PaletteGlyph::Selector(selector.id.clone()),
+                true,
+                PaletteAction::OpenSelector {
+                    id: selector.id.clone(),
+                    label: selector.label.clone(),
+                },
+            ));
+        }
+        rows.push(row(
+            format!("process:rename:{}", sess.process_id),
+            "Rename agent…",
+            Some(sess.title.clone()),
+            PaletteGlyph::Rename,
+            false,
+            PaletteAction::OpenRename,
+        ));
+        if let Some(parent) = sess
+            .parent_id
+            .as_deref()
+            .and_then(|pid| self.sessions.iter().find(|s| s.id == pid))
+        {
+            rows.push(row(
+                format!("goto:{}", parent.id),
+                "Go to parent agent",
+                Some(parent.title.clone()),
+                PaletteGlyph::Harness(parent.harness.clone()),
+                false,
+                PaletteAction::GotoSession(parent.id.clone()),
+            ));
+        }
+        let children = self.palette_subagents(sess);
+        match children.as_slice() {
+            [] => {}
+            [child] => rows.push(row(
+                format!("goto:{}", child.id),
+                "Go to subagent",
+                Some(child.title.clone()),
+                PaletteGlyph::Harness(child.harness.clone()),
+                false,
+                PaletteAction::GotoSession(child.id.clone()),
+            )),
+            many => rows.push(row(
+                format!("page:subagents:{}", sess.id),
+                "Go to subagent…",
+                Some(format!("{} subagents", many.len())),
+                PaletteGlyph::GoTo,
+                true,
+                PaletteAction::OpenSubagents,
+            )),
+        }
+        rows.push(row(
+            format!("renderer:copy:{}", sess.process_id),
+            "Copy process ID",
+            Some(sess.process_id.clone()),
+            PaletteGlyph::Copy,
+            false,
+            PaletteAction::Copy(sess.process_id.clone()),
+        ));
+        rows.push(row(
+            format!("process:close:{}", sess.process_id),
+            "Close agent",
+            Some(sess.title.clone()),
+            PaletteGlyph::Close,
+            false,
+            PaletteAction::CloseAgent(sess.id.clone()),
+        ));
+        rows
+    }
+
+    fn palette_current_session(&self) -> Option<&SessionEntry> {
+        (self.tab == Tab::Conversation)
+            .then(|| self.active_session())
+            .flatten()
+    }
+
+    /// The open agent's direct subagents.
+    fn palette_subagents(&self, sess: &SessionEntry) -> Vec<&SessionEntry> {
+        self.sessions
+            .iter()
+            .filter(|s| s.parent_id.as_deref() == Some(sess.id.as_str()))
+            .collect()
+    }
+
+    /// The rows of the page the palette has drilled into.
+    fn palette_page_rows(&self, page: &PalettePage) -> Vec<PaletteRow> {
+        let row = |id: String, label: String, hint: Option<String>, glyph, current, action| PaletteRow {
+            id,
+            label,
+            hint,
+            hint_below: false,
+            section: PaletteSection::Current,
+            glyph,
+            drills: false,
+            current,
+            action,
+        };
+        match page {
+            PalettePage::Root => Vec::new(),
+            PalettePage::Selector { id, .. } => {
+                let Some(selector) = self.conversation.selectors().iter().find(|s| &s.id == id) else {
+                    return Vec::new();
+                };
+                selector
+                    .options
+                    .iter()
+                    .map(|option| {
+                        row(
+                            format!("integrated:configure:{}:{}", selector.id, option.value),
+                            option.label.clone(),
+                            option.description.clone(),
+                            PaletteGlyph::None,
+                            option.value == selector.value,
+                            PaletteAction::Configure {
+                                selector: selector.id.clone(),
+                                value: option.value.clone(),
+                            },
+                        )
+                    })
+                    .collect()
+            }
+            PalettePage::Rename => {
+                let name = self.nav.palette.query.text.trim();
+                vec![row(
+                    "process:rename".into(),
+                    if name.is_empty() {
+                        "Rename agent".into()
+                    } else {
+                        format!("Rename to “{name}”")
+                    },
+                    None,
+                    PaletteGlyph::Rename,
+                    false,
+                    PaletteAction::RenameAgent,
+                )]
+            }
+            PalettePage::Subagents => {
+                let Some(sess) = self.palette_current_session() else {
+                    return Vec::new();
+                };
+                self.palette_subagents(sess)
+                    .into_iter()
+                    .map(|child| PaletteRow {
+                        hint_below: true,
+                        ..row(
+                            format!("goto:{}", child.id),
+                            child.title.clone(),
+                            Some(session_subject(child)),
+                            PaletteGlyph::Harness(child.harness.clone()),
+                            false,
+                            PaletteAction::GotoSession(child.id.clone()),
+                        )
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Rows matching the current query, ranked; unfiltered rows keep section order. A page
+    /// lists its own rows, filtered unless it takes an entry.
     pub fn palette_visible(&self) -> Vec<PaletteRow> {
-        let query = self.nav.palette.query.text.clone();
-        let mut scored: Vec<(u8, usize, PaletteRow)> = self
-            .palette_rows()
+        let page = &self.nav.palette.page;
+        let query = if page.is_entry() {
+            String::new()
+        } else {
+            self.nav.palette.query.text.clone()
+        };
+        let source = if *page == PalettePage::Root {
+            self.palette_rows()
+        } else {
+            self.palette_page_rows(page)
+        };
+        let mut scored: Vec<(u8, usize, PaletteRow)> = source
             .into_iter()
             .enumerate()
             .filter_map(|(i, row)| match_score(&row, &query).map(|s| (s, i, row)))
@@ -830,33 +1157,45 @@ impl AppState {
         scored.into_iter().map(|(_, _, row)| row).collect()
     }
 
-    /// Visible rows grouped under section headings; a query flattens them.
+    /// Visible rows grouped under section headings; a query flattens them. The open agent's
+    /// rows, like a page's, set their settings and Close apart behind a divider.
     pub fn palette_groups(&self) -> Vec<PaletteGroup> {
         let rows = self.palette_visible();
-        if !self.nav.palette.query.text.trim().is_empty() {
+        let page = &self.nav.palette.page;
+        let filtered = !page.is_entry() && !self.nav.palette.query.text.trim().is_empty();
+        if filtered {
             return vec![PaletteGroup {
                 title: None,
+                divider: false,
                 rows: rows.into_iter().enumerate().collect(),
             }];
         }
+        let on_page = *page != PalettePage::Root;
         let current_title = self.active_session().map(|s| s.title.clone());
         let mut groups: Vec<PaletteGroup> = Vec::new();
-        let mut last: Option<PaletteSection> = None;
+        let mut last: Option<(PaletteSection, PaletteCluster)> = None;
         for (i, row) in rows.into_iter().enumerate() {
-            if last == Some(row.section) {
+            let key = (row.section, row.cluster());
+            if last == Some(key) {
                 if let Some(g) = groups.last_mut() {
                     g.rows.push((i, row));
                 }
                 continue;
             }
-            last = Some(row.section);
-            let title = if row.section == PaletteSection::Current {
-                current_title.clone().unwrap_or_else(|| "Current".into())
+            let same_section = last.is_some_and(|(section, _)| section == row.section);
+            last = Some(key);
+            let (title, divider) = if on_page {
+                (None, !groups.is_empty())
+            } else if same_section {
+                (None, true)
+            } else if row.section == PaletteSection::Current {
+                (Some(current_title.clone().unwrap_or_else(|| "Current".into())), false)
             } else {
-                row.section.title().into()
+                (Some(row.section.title().into()), false)
             };
             groups.push(PaletteGroup {
-                title: Some(title),
+                title,
+                divider,
                 rows: vec![(i, row)],
             });
         }
@@ -919,8 +1258,38 @@ impl AppState {
                 return;
             }
         }
+        match &row.action {
+            PaletteAction::OpenSelector { id, label } => {
+                self.palette_push(PalettePage::Selector {
+                    id: id.clone(),
+                    label: label.clone(),
+                });
+                return;
+            }
+            PaletteAction::OpenRename => {
+                self.palette_push(PalettePage::Rename);
+                return;
+            }
+            PaletteAction::OpenSubagents => {
+                self.palette_push(PalettePage::Subagents);
+                return;
+            }
+            PaletteAction::RenameAgent if self.nav.palette.query.text.trim().is_empty() => {
+                self.nav.palette.error = Some("Type a name.".into());
+                return;
+            }
+            _ => {}
+        }
+        let name = self.nav.palette.query.text.trim().to_owned();
         self.close_palette();
         match row.action {
+            PaletteAction::OpenSelector { .. }
+            | PaletteAction::OpenRename
+            | PaletteAction::OpenSubagents => {}
+            PaletteAction::Configure { selector, value } => self.configure_selector(&selector, &value),
+            PaletteAction::RenameAgent => self.palette_rename_agent(&name),
+            PaletteAction::Copy(text) => self.nav.palette.pending_copy = Some(text),
+            PaletteAction::CloseAgent(id) => self.ask_close_session(&id),
             PaletteAction::NewConversation => self.open_new_conversation(),
             PaletteAction::NewProject => self.open_new_project(),
             PaletteAction::StopResponse => self.interrupt_agent(),
@@ -957,10 +1326,32 @@ impl AppState {
         }
     }
 
+    /// Rename the open agent (`process:rename:<pid>` through `POST /api/commands/run`), showing
+    /// the new title at once.
+    fn palette_rename_agent(&mut self, name: &str) {
+        let Some(sess) = self.palette_current_session() else { return };
+        let (session_id, process_id) = (sess.id.clone(), sess.process_id.clone());
+        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+            sess.title = name.to_owned();
+        }
+        if let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) {
+            net.send(NetCommand::HttpPost {
+                id: PALETTE_RUN_ID.into(),
+                path: "/api/commands/run".into(),
+                body: Some(json!({
+                    "id": format!("process:rename:{process_id}"),
+                    "context": self.palette_context(),
+                    "input": { "name": name },
+                })),
+            });
+        }
+    }
+
     /// Keyboard for the palette and its global shortcut. Returns true when consumed.
     ///
     /// `Cmd+K` / `Ctrl+K` toggles; while open, `Up`/`Down` move, `Enter` runs (twice for a
-    /// confirmation) and `Escape` disarms, then closes.
+    /// confirmation) and `Escape` disarms, then leaves a page, then closes. `Backspace` in an
+    /// empty query leaves a page.
     pub fn palette_key(&mut self, ev: &KeyEvent) -> bool {
         let shortcut = ev.is_command('k')
             || ((ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
@@ -991,9 +1382,22 @@ impl AppState {
                 true
             }
             Key::Escape if plain => {
-                if self.nav.palette.armed.take().is_none() {
+                let disarmed = self.nav.palette.armed.take().is_some();
+                if disarmed {
+                    // Out of the confirmation only.
+                } else if self.nav.palette.page != PalettePage::Root {
+                    self.palette_pop();
+                } else {
                     self.close_palette();
                 }
+                true
+            }
+            Key::Backspace
+                if plain
+                    && self.nav.palette.page != PalettePage::Root
+                    && self.nav.palette.query.text.is_empty() =>
+            {
+                self.palette_pop();
                 true
             }
             _ => false,
