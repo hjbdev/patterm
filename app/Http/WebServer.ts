@@ -173,7 +173,9 @@ export class WebServer {
     server.on('connection', (socket: Socket) => {
       void this.checkLocalPeer(socket);
     });
-    server.requestTimeout = 30_000;
+    // Long enough for a 100 MiB video on a slow phone uplink, as the
+    // browser's own upload deadline allows; headers still have 10 s.
+    server.requestTimeout = 15 * 60_000;
     server.headersTimeout = 10_000;
     server.on('upgrade', (request, socket, head) => {
       const handling = (async () => {

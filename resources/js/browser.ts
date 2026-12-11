@@ -293,8 +293,8 @@ function createBrowserApi(): Window['patterm'] {
       // A minute, plus time for a large video on a slow phone uplink (about 1 Mbit/s).
       const timeout = 60_000 + Math.ceil(file.size / (128 * 1024)) * 1000;
       const response = await fetch(`/api/upload?name=${encodeURIComponent(file.name)}${processId ? `&process_id=${encodeURIComponent(processId)}` : ''}`, { method: 'POST', body: file, signal: AbortSignal.timeout(timeout) });
-      const result = await response.json() as { path: string; message?: string };
-      if (!response.ok) throw new Error(result.message ?? 'Upload failed');
+      const result = await response.json() as { path: string; message?: string; error?: string };
+      if (!response.ok) throw new Error(result.message ?? result.error ?? 'Upload failed');
       return result.path;
     },
     figureVideo: async (sha256) => {
