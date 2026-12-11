@@ -1984,16 +1984,14 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
                 .a11y_hidden(),
         );
 
-    let mut inner = col()
-        .key("conv-task-shelf-box")
+    let mut list_clip = col()
+        .key("conv-tasks-clip")
         .w_full()
         .min_w(0.0)
-        .corners([r::LG, r::LG, 0.0, 0.0])
         .clip_soft(0.0)
-        .border_sides([1.0, 1.0, 0.0, 1.0], c.border)
-        .fill(c.muted.alpha(0.25));
+        .motion(motion::SHELF_GLIDE);
     if open {
-        inner = inner.child(
+        list_clip = list_clip.child(
             col()
                 .key("conv-tasks-list")
                 .role("list")
@@ -2007,7 +2005,21 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
                 .transition_motion(motion::SHELF_GLIDE, motion::popover_exit())
                 .children(tasks.iter().map(|task| task_row(s, task))),
         );
+    } else {
+        list_clip = list_clip.h(0.0);
     }
+
+    let inner = col()
+        .key("conv-task-shelf-box")
+        .w_full()
+        .min_w(0.0)
+        .corners([r::LG, r::LG, 0.0, 0.0])
+        .clip_soft(0.0)
+        .border_sides([1.0, 1.0, 0.0, 1.0], c.border)
+        .fill(c.muted.alpha(0.25))
+        .motion(motion::SHELF_GLIDE)
+        .child(list_clip)
+        .child(trigger);
     Some(
         col()
             .key("conv-task-shelf")
@@ -2016,9 +2028,8 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
             .w_full()
             .min_w(0.0)
             .px(12.0)
-            .animated_changes()
-            .fold_glide(motion::SHELF_GLIDE)
-            .child(inner.child(trigger)),
+            .motion(motion::SHELF_GLIDE)
+            .child(inner),
     )
 }
 

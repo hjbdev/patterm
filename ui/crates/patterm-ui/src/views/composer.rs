@@ -22,6 +22,7 @@ use rune_theme_opencode::icons as glyphs;
 
 use crate::components;
 use crate::ds::{self, icons, r, sz, ty};
+use crate::motion;
 use crate::state::AppState;
 use crate::state::conversation::{
     AttachmentStatus, ComposerAttachment, MentionKind, mention_match,
@@ -50,7 +51,9 @@ pub fn region(
         .px(if mobile { 10.0 } else { 16.0 })
         .pb(if mobile { 10.0 } else { 16.0 })
         .pt(4.0)
-        .gap(8.0);
+        .gap(8.0)
+        .animated_changes()
+        .motion(motion::SHELF_GLIDE);
 
     if !cards.is_empty() {
         column = column.child(
@@ -60,6 +63,7 @@ pub fn region(
                 .min_w(0.0)
                 .max_h(cards_max_h)
                 .scroll(ScrollSpec::default())
+                .motion(motion::SHELF_GLIDE)
                 .child(
                     col()
                         .key("conv-cards-stack")
@@ -79,16 +83,15 @@ pub fn region(
     if conversation_cards::docked(s, mobile) {
         return column;
     }
-    // The shelf sits flush on the composer's top border, without a gap. Giving the dock its own
-    // `.animated_changes().growth(...)` lets `task_shelf` (`fold_glide`) glide smoothly upwards
-    // out of the composer while `composer_card` stays anchored at the bottom.
+    // The shelf sits flush on the composer's top border, without a gap. Letting the dock,
+    // shelf box, and cards above it share `motion::SHELF_GLIDE` keeps the shelf's bottom edge
+    // and header bar locked to the composer while its top edge glides smoothly upwards.
     column.child(
         col()
             .key("conv-composer-dock")
             .w_full()
             .min_w(0.0)
-            .animated_changes()
-            .growth(GrowthSpec::default())
+            .motion(motion::SHELF_GLIDE)
             .children(conversation_cards::task_shelf(s))
             .child(composer_card(s, k, mobile, compact_bar, layer).arrives_whole()),
     )
@@ -235,7 +238,9 @@ fn composer_card(
         toolbar = toolbar.child(spacer());
     } else {
         toolbar = match goal {
-            Some(chip) => toolbar.child(row().min_w(0.0).grow(1.0).center_y().child(chip)),
+            Some(chip) => {
+                toolbar.child(row().min_w(0.0).grow(1.0).shrink().clip_soft(0.0).center_y().child(chip))
+            }
             None => toolbar.child(spacer()),
         };
         // `IntegratedConversation.vue` `#status` slot: a muted `Working…`, then the meter.
@@ -481,6 +486,8 @@ fn goal_chip(
         .h(sz::BTN_SM)
         .min_w(0.0)
         .max_w(256.0)
+        .shrink()
+        .clip_soft(0.0)
         .px(8.0)
         .gap(6.0)
         .radius(r::MD)

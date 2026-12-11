@@ -2083,35 +2083,86 @@ mod verification {
         let mut state = AppState::demo();
         state.tab = Tab::Conversation;
         state.conversation = ConversationUiState::demo_interactive();
+        // Keep only the permission card + background tasks (like a real active turn) so
+        // `conv-transcript` has headroom above the composer and the composer stays anchored.
+        if let Some(snap) = state.conversation.snapshot.as_mut() {
+            snap.questions.clear();
+            snap.forms.clear();
+            snap.queue.clear();
+        }
         let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
 
         // 1. Background tasks shelf glides open upwards (multi-frame height progression) and
-        // glides closed, without disturbing the mode rail.
-        let closed_h = find_live(&rt, "conv-task-shelf")
-            .expect("task shelf mounted")
-            .target[3];
+        // glides closed, with its header bar staying anchored flush above the composer on every
+        // frame (never clipped behind the composer or jumping in 1 frame), and cards above it
+        // gliding smoothly in lockstep.
+        let box_closed = find_live(&rt, "conv-task-shelf-box")
+            .expect("task shelf box mounted")
+            .target;
+        let closed_h = box_closed[3];
+        let cards_closed_y = find_live(&rt, "conv-cards")
+            .expect("cards above shelf mounted")
+            .target[1];
+        let composer_top = find_live(&rt, "conv-composer-card")
+            .expect("composer card mounted")
+            .target[1];
         let hdr = find_live(&rt, "conv-tasks-hdr").expect("task shelf header");
         let [hx, hy, hw, hh] = hdr.target;
         rt.pointer_move(hx + hw * 0.5, hy + hh * 0.5);
         rt.pointer_down(hx + hw * 0.5, hy + hh * 0.5);
         rt.pointer_up(hx + hw * 0.5, hy + hh * 0.5);
-        let mut open_heights = Vec::new();
+        let mut open_frames = Vec::new();
+        let mut cards_open_ys = Vec::new();
         for _ in 0..8 {
             rt.frame(1.0 / 60.0);
-            let shelf = find_live(&rt, "conv-task-shelf").expect("shelf animating open");
-            open_heights.push((shelf.rect[3], shelf.target[3]));
+            let b = find_live(&rt, "conv-task-shelf-box").expect("shelf box animating open");
+            let clip = find_live(&rt, "conv-tasks-clip").expect("task list clip animating open");
+            let h = find_live(&rt, "conv-tasks-hdr").expect("shelf header visible while opening");
+            let comp = find_live(&rt, "conv-composer-card").expect("composer while opening");
+            let cards = find_live(&rt, "conv-cards").expect("cards while opening");
+            let bottom = b.rect[1] + b.rect[3];
+            assert!(
+                clip.rect[1] + clip.rect[3] <= h.rect[1] + 0.5,
+                "task list clip {:?} bled into header {:?}",
+                clip.rect,
+                h.rect
+            );
+            assert!(
+                (comp.rect[1] - composer_top).abs() <= 0.5,
+                "composer top {} moved from {composer_top} while opening",
+                comp.rect[1]
+            );
+            assert!(
+                (bottom - comp.rect[1]).abs() <= 0.5,
+                "shelf bottom {bottom} drifted from composer top {} while opening: box={:?}",
+                comp.rect[1],
+                b.rect
+            );
+            assert!(
+                (h.rect[1] - hy).abs() <= 0.5,
+                "shelf header y {} jumped from anchored y {hy} while opening",
+                h.rect[1]
+            );
+            open_frames.push((b.rect[1], b.rect[3], b.target[3]));
+            cards_open_ys.push((cards.rect[1], cards.target[1]));
         }
-        let open_target = open_heights.last().unwrap().1;
+        let open_target = open_frames.last().unwrap().2;
         assert!(
             open_target > closed_h + 20.0,
             "opened shelf target {open_target} must exceed closed {closed_h}"
         );
         assert!(
-            open_heights
+            open_frames
                 .iter()
-                .any(|&(cur, tgt)| cur > closed_h + 2.0 && cur < tgt - 2.0),
-            "task shelf must glide through intermediate heights when opening, got {open_heights:?}"
+                .any(|&(_, cur, tgt)| cur > closed_h + 2.0 && cur < tgt - 2.0),
+            "task shelf must glide through intermediate heights when opening, got {open_frames:?}"
+        );
+        assert!(
+            cards_open_ys
+                .iter()
+                .any(|&(cur, tgt)| cur < cards_closed_y - 2.0 && cur > tgt + 2.0),
+            "cards above shelf must glide smoothly upward (not 1-frame snap), got {cards_open_ys:?}"
         );
         settle(&mut rt);
 
@@ -2120,18 +2171,52 @@ mod verification {
         rt.pointer_move(hx + hw * 0.5, hy + hh * 0.5);
         rt.pointer_down(hx + hw * 0.5, hy + hh * 0.5);
         rt.pointer_up(hx + hw * 0.5, hy + hh * 0.5);
-        let mut close_heights = Vec::new();
+        let mut close_frames = Vec::new();
         for _ in 0..8 {
             rt.frame(1.0 / 60.0);
-            let shelf = find_live(&rt, "conv-task-shelf").expect("shelf animating closed");
-            close_heights.push((shelf.rect[3], shelf.target[3]));
+            let b = find_live(&rt, "conv-task-shelf-box").expect("shelf box animating closed");
+            let clip = find_live(&rt, "conv-tasks-clip").expect("task list clip animating closed");
+            let h = find_live(&rt, "conv-tasks-hdr").expect("shelf header visible while closing");
+            let comp = find_live(&rt, "conv-composer-card").expect("composer while closing");
+            let bottom = b.rect[1] + b.rect[3];
+            assert!(
+                clip.rect[1] + clip.rect[3] <= h.rect[1] + 0.5,
+                "task list clip {:?} bled into header {:?} while closing",
+                clip.rect,
+                h.rect
+            );
+            assert!(
+                (bottom - comp.rect[1]).abs() <= 0.5,
+                "shelf bottom {bottom} drifted from composer top {} while closing: box={:?}",
+                comp.rect[1],
+                b.rect
+            );
+            assert!(
+                (h.rect[1] - hy).abs() <= 0.5,
+                "shelf header y {} jumped from anchored y {hy} while closing",
+                h.rect[1]
+            );
+            close_frames.push((b.rect[1], b.rect[3]));
         }
         assert!(
-            close_heights
+            close_frames
                 .iter()
-                .any(|&(cur, _)| cur > closed_h + 2.0 && cur < open_target - 2.0),
-            "task shelf must glide through intermediate heights when closing, got {close_heights:?}"
+                .any(|&(_, cur)| cur > closed_h + 2.0 && cur < open_target - 2.0),
+            "task shelf must glide through intermediate heights when closing, got {close_frames:?}"
         );
+
+        // Goal chip must never overlap the working status label in the composer toolbar.
+        if let (Some(goal), Some(working)) = (
+            find_live(&rt, "conv-goal-chip"),
+            find_live(&rt, "conv-working-label"),
+        ) {
+            assert!(
+                goal.target[0] + goal.target[2] <= working.target[0] + 0.5,
+                "goal chip {:?} overlapped working label {:?}",
+                goal.target,
+                working.target
+            );
+        }
 
         // 2. Transcript tool group glides open & closed across frames (not a 1-frame snap).
         let mut state = AppState::demo();
