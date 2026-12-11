@@ -226,6 +226,16 @@ impl AppState {
         }
     }
 
+    /// Records where the diff pane sits, to size the file tree for the window (`xl:w-80`).
+    /// The pane ends 8pt before the window edge, or before the 304pt context sidebar.
+    pub fn diff_note_pane_rect(&mut self, [x, _, w, _]: [f32; 4]) {
+        let sidebar = if self.context.sidebar_open { 304.0 } else { 0.0 };
+        let viewport = x + w + 8.0 + sidebar;
+        if (viewport - self.diff_review.viewport_w).abs() > 0.5 {
+            self.diff_review.viewport_w = viewport;
+        }
+    }
+
     pub fn diff_toggle_dir(&mut self, dir: &str) {
         if !self.diff_review.collapsed_dirs.remove(dir) {
             self.diff_review.collapsed_dirs.insert(dir.to_owned());
@@ -245,6 +255,7 @@ impl AppState {
             exclude_docs: review.exclude_docs,
             exclude_tests: review.exclude_tests,
             tree_hidden: review.tree_hidden,
+            viewport_w: review.viewport_w,
             ..DiffReview::default()
         };
     }
@@ -264,6 +275,8 @@ pub struct DiffReview {
     pub tree_hidden: bool,
     /// The phone changed-files sheet is open.
     pub sheet_open: bool,
+    /// The window width the pane was last laid out in, for the tree's `xl:w-80`.
+    pub viewport_w: f32,
     pub collapsed_dirs: HashSet<String>,
     /// Why a file's contents are not shown (binary, too large).
     pub notes: HashMap<String, String>,

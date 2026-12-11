@@ -11,12 +11,15 @@ use patterm_protocol::context::{
     Page, Reference, Scratchpad, ScratchpadStatus, SessionContext, SessionWorktree, Todo,
     TodoBlocker, TodoLease, TodoPriority, TodoStatus,
 };
+use std::collections::HashSet;
+
+use patterm_protocol::conversation::{MessageKind, Role};
 use patterm_protocol::worktrees::{Worktree, WorktreeList};
 use rune::TextEdit;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::types::ConnState;
+use super::types::{ChatRow, ConnState};
 use super::{AppState, url_encode_component};
 use crate::net::NetCommand;
 
@@ -107,12 +110,112 @@ impl HistoryEntry {
     }
 
     pub fn when(&self) -> String {
-        short_time(
-            self.updated_at
-                .as_deref()
-                .or(self.started_at.as_deref())
-                .unwrap_or(""),
-        )
+        short_time(self.time())
+    }
+
+    /// When it was last active (`threadTime`).
+    pub fn time(&self) -> &str {
+        self.updated_at
+            .as_deref()
+            .or(self.started_at.as_deref())
+            .unwrap_or("")
+    }
+
+    /// The row's corner time against `today` (`shortTime` in `historyFamilies.ts`): the clock
+    /// today, the weekday this week, then the date.
+    pub fn corner_time(&self, today: i64) -> String {
+        let iso = self.time();
+        let Some(day) = iso_days(iso) else {
+            return String::new();
+        };
+        if day >= today {
+            return iso.get(11..16).unwrap_or("").to_owned();
+        }
+        if day >= today - 6 {
+            return weekday(day)[..3].to_owned();
+        }
+        let (_, m, d) = civil_from_days(day);
+        format!("{d} {}", MONTHS[(m - 1).clamp(0, 11) as usize])
+    }
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const MONTHS_LONG: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September",
+    "October", "November", "December",
+];
+
+/// Today in days since the Unix epoch, in the viewer's time zone.
+pub fn today_days() -> i64 {
+    let secs = super::routines::now_secs() + super::routines::local_offset_secs();
+    secs.div_euclid(86_400)
+}
+
+/// Days since the Unix epoch of an ISO-8601 timestamp's date.
+fn iso_days(iso: &str) -> Option<i64> {
+    let date = iso.get(..10)?;
+    let mut parts = date.split('-');
+    let y = parts.next()?.parse().ok()?;
+    let m = parts.next()?.parse().ok()?;
+    let d = parts.next()?.parse().ok()?;
+    Some(days_from_civil(y, m, d))
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+fn weekday(day: i64) -> &'static str {
+    // 1970-01-01 was a Thursday.
+    ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"]
+        [day.rem_euclid(7) as usize]
+}
+
+/// The heading a time falls under (`dayLabel`): Today, Yesterday, a weekday this week, Last
+/// week, then months, with the year once it isn't this one.
+pub fn day_label(iso: &str, today: i64) -> String {
+    let Some(day) = iso_days(iso) else {
+        return "Earlier".into();
+    };
+    if day >= today {
+        return "Today".into();
+    }
+    if day >= today - 1 {
+        return "Yesterday".into();
+    }
+    if day >= today - 6 {
+        return weekday(day).into();
+    }
+    if day >= today - 13 {
+        return "Last week".into();
+    }
+    let (y, m, _) = civil_from_days(day);
+    let (this_year, _, _) = civil_from_days(today);
+    let month = MONTHS_LONG[(m - 1).clamp(0, 11) as usize];
+    if y == this_year {
+        month.into()
+    } else {
+        format!("{month} {y}")
     }
 }
 
@@ -120,6 +223,98 @@ impl HistoryEntry {
 struct ConversationListResponse {
     #[serde(default)]
     conversations: Vec<HistoryEntry>,
+}
+
+/// One imported message, as `GET /api/history/conversations/{id}` returns it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryMessage {
+    pub id: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    #[serde(default)]
+    pub tool_status: Option<String>,
+    #[serde(default)]
+    pub tool_input_summary: Option<String>,
+    #[serde(default)]
+    pub tool_output_summary: Option<String>,
+    #[serde(default)]
+    pub provider_created_at: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+impl HistoryMessage {
+    /// A read-only transcript row (`archiveTranscript` without media or reasoning).
+    pub fn to_row(&self) -> Option<ChatRow> {
+        let role = if self.role == "user" { Role::User } else { Role::Assistant };
+        let kind = match self.kind.as_str() {
+            "tool" | "tool_call" | "tool_result" => MessageKind::Tool,
+            "reasoning" | "thinking" => return None,
+            "notice" | "system" => MessageKind::Notice,
+            _ => MessageKind::Text,
+        };
+        if kind != MessageKind::Tool && self.text.trim().is_empty() {
+            return None;
+        }
+        Some(ChatRow {
+            id: self.id.clone(),
+            role,
+            kind,
+            text: if kind == MessageKind::Tool {
+                self.tool_output_summary.clone().unwrap_or_else(|| self.text.clone())
+            } else {
+                self.text.clone()
+            },
+            tool_name: self.tool_name.clone(),
+            tool_target: self.tool_input_summary.clone(),
+            tool_failed: matches!(self.tool_status.as_deref(), Some("error" | "failed")),
+            created_at: self.provider_created_at.clone().or_else(|| self.created_at.clone()),
+            ..ChatRow::default()
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct HistoryConversationPage {
+    #[serde(default)]
+    messages: Vec<HistoryMessage>,
+}
+
+/// A day heading over imported conversations (`groupByDay` in `historyFamilies.ts`).
+pub struct HistoryGroup<'a> {
+    pub label: String,
+    pub items: Vec<&'a HistoryEntry>,
+}
+
+/// Which worktree dialog is open (`ProjectResourcesView.vue` `formMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorktreeForm {
+    Create,
+    Link,
+}
+
+/// One status group on the Todos page (`useTodoPage.ts` `groups`).
+pub struct TodoGroup<'a> {
+    pub status: TodoStatus,
+    pub label: &'static str,
+    pub items: Vec<&'a Todo>,
+}
+
+/// `TODO_STATUSES` labels.
+pub fn todo_status_label(status: TodoStatus) -> &'static str {
+    match status {
+        TodoStatus::Backlog => "Backlog",
+        TodoStatus::Open => "Open",
+        TodoStatus::InProgress => "In progress",
+        TodoStatus::Completed => "Completed",
+    }
 }
 
 /// Session context and project page state.
@@ -181,6 +376,18 @@ pub struct ContextState {
     pub worktree_draft: TextEdit,
     pub worktree_base: TextEdit,
     pub link_draft: TextEdit,
+
+    /// Todo status groups folded shut (`collapsed` in `useTodoPage.ts`; Completed starts shut).
+    pub todo_collapsed: HashSet<&'static str>,
+    /// The open Create / Link worktree dialog.
+    pub worktree_form: Option<WorktreeForm>,
+    pub worktree_path_draft: TextEdit,
+    /// The imported conversation open in the reader.
+    pub history_open: Option<String>,
+    pub history_rows: Vec<ChatRow>,
+    pub history_rows_loading: bool,
+    pub history_rows_error: Option<String>,
+    pub history_expanded: HashSet<String>,
 }
 
 impl ContextState {
@@ -229,6 +436,14 @@ impl ContextState {
             worktree_draft: TextEdit::new(""),
             worktree_base: TextEdit::new("HEAD"),
             link_draft: TextEdit::new(""),
+            todo_collapsed: HashSet::from(["completed"]),
+            worktree_form: None,
+            worktree_path_draft: TextEdit::new(""),
+            history_open: None,
+            history_rows: Vec::new(),
+            history_rows_loading: false,
+            history_rows_error: None,
+            history_expanded: HashSet::new(),
         }
     }
 
@@ -271,6 +486,79 @@ impl ContextState {
         self.scratch_edit_body = TextEdit::new("");
         self.worktree_draft = TextEdit::new("");
         self.link_draft = TextEdit::new("");
+        self.worktree_form = None;
+        self.worktree_path_draft = TextEdit::new("");
+        self.close_history();
+    }
+
+    /// Clears the history reader.
+    pub fn close_history(&mut self) {
+        self.history_open = None;
+        self.history_rows.clear();
+        self.history_rows_loading = false;
+        self.history_rows_error = None;
+        self.history_expanded.clear();
+    }
+
+    /// The visible todos under their status headings, in working order: In progress, Open,
+    /// Backlog, Completed. Within a group, todos that can start come before waiting ones.
+    pub fn todo_groups(&self) -> Vec<TodoGroup<'_>> {
+        let visible = self.visible_todos();
+        [
+            TodoStatus::InProgress,
+            TodoStatus::Open,
+            TodoStatus::Backlog,
+            TodoStatus::Completed,
+        ]
+        .into_iter()
+        .filter_map(|status| {
+            let of = |blocked: bool| {
+                visible
+                    .iter()
+                    .copied()
+                    .filter(move |t| t.status == status && t.blocked == blocked)
+            };
+            let items: Vec<&Todo> = of(false).chain(of(true)).collect();
+            (!items.is_empty()).then(|| TodoGroup {
+                status,
+                label: todo_status_label(status),
+                items,
+            })
+        })
+        .collect()
+    }
+
+    pub fn todo_group_open(&self, status: TodoStatus) -> bool {
+        !self.todo_collapsed.contains(status.as_str())
+    }
+
+    pub fn toggle_todo_group(&mut self, status: TodoStatus) {
+        let key = match status {
+            TodoStatus::Backlog => "backlog",
+            TodoStatus::Open => "open",
+            TodoStatus::InProgress => "in_progress",
+            TodoStatus::Completed => "completed",
+        };
+        if !self.todo_collapsed.remove(key) {
+            self.todo_collapsed.insert(key);
+        }
+    }
+
+    /// The visible conversations under day headings, newest first, against `today` (days
+    /// since the Unix epoch, local).
+    pub fn history_groups(&self, today: i64) -> Vec<HistoryGroup<'_>> {
+        let mut groups: Vec<HistoryGroup<'_>> = Vec::new();
+        for entry in self.visible_history() {
+            let label = day_label(entry.time(), today);
+            match groups.last_mut() {
+                Some(last) if last.label == label => last.items.push(entry),
+                _ => groups.push(HistoryGroup {
+                    label,
+                    items: vec![entry],
+                }),
+            }
+        }
+        groups
     }
 
     pub fn load_demo(&mut self, project_id: &str, session_id: &str) {
@@ -645,9 +933,8 @@ impl AppState {
             if for_session && !todo.assignments.is_empty() {
                 self.context.session_todos.insert(0, todo.clone());
             }
+            // Quick add keeps the list in view (`TodoQuickAdd.vue`); it doesn't open the todo.
             self.context.todos.insert(0, todo);
-            self.context.selected_todo = self.context.todos.first().map(|t| t.id.clone());
-            self.context.sync_selected_drafts();
         }
         self.context.todo_draft = TextEdit::new("");
         self.context.notice = Some("Todo created".into());
@@ -691,6 +978,42 @@ impl AppState {
             }
         }
         self.context.notice = Some(format!("Todo {}", status.as_str().replace('_', " ")));
+        self.context_bump();
+    }
+
+    /// Sets a todo's priority from its dialog (`todo_update`).
+    pub fn set_todo_priority(&mut self, id: &str, priority: TodoPriority) {
+        let Some(todo) = self.context.todos.iter().find(|t| t.id == id).cloned() else {
+            return;
+        };
+        if todo.priority == priority {
+            return;
+        }
+        let project_id = self.context_project_id().unwrap_or_default();
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else { return };
+            net.send(NetCommand::HttpPost {
+                id: format!("ctx:{}:mutate", self.context.seq),
+                path: format!(
+                    "/api/projects/{}/context/todo_update",
+                    url_encode_component(&project_id)
+                ),
+                body: Some(json!({
+                    "todo_id": id,
+                    "revision": todo.revision,
+                    "priority": priority.as_str(),
+                })),
+            });
+        } else {
+            for list in [&mut self.context.todos, &mut self.context.session_todos] {
+                if let Some(item) = list.iter_mut().find(|t| t.id == id) {
+                    item.priority = priority;
+                    item.revision += 1;
+                    item.updated_at = "2026-12-08T12:01:00Z".into();
+                }
+            }
+        }
+        self.context.notice = Some(format!("Priority set to {}", priority.as_str()));
         self.context_bump();
     }
 
@@ -1073,6 +1396,138 @@ impl AppState {
         self.context_bump();
     }
 
+    /// Closes the todo dialog.
+    pub fn close_todo(&mut self) {
+        self.context.selected_todo = None;
+    }
+
+    /// Opens the Create or Link worktree dialog with empty fields.
+    pub fn open_worktree_form(&mut self, form: WorktreeForm) {
+        self.context.worktree_form = Some(form);
+        self.context.worktree_draft = TextEdit::new("");
+        self.context.worktree_path_draft = TextEdit::new("");
+        self.context.error = None;
+    }
+
+    pub fn close_worktree_form(&mut self) {
+        self.context.worktree_form = None;
+    }
+
+    /// Submits the open worktree dialog.
+    pub fn submit_worktree_form(&mut self) {
+        match self.context.worktree_form {
+            Some(WorktreeForm::Create) => {
+                if self.context.worktree_draft.text.trim().is_empty() {
+                    self.context.error = Some("A worktree needs a name.".into());
+                    return;
+                }
+                self.create_worktree();
+            }
+            Some(WorktreeForm::Link) => {
+                if !self.link_worktree() {
+                    return;
+                }
+            }
+            None => return,
+        }
+        self.context.worktree_form = None;
+    }
+
+    /// Links an existing worktree directory (`POST /api/projects/{id}/worktrees/link`).
+    pub fn link_worktree(&mut self) -> bool {
+        let path = self.context.worktree_path_draft.text.trim().to_owned();
+        if path.is_empty() {
+            self.context.error = Some("Linking needs the worktree's path.".into());
+            return false;
+        }
+        let project_id = self.context_project_id().unwrap_or_default();
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else {
+                return false;
+            };
+            net.send(NetCommand::HttpPost {
+                id: format!("ctxw:{}:link", self.context.seq),
+                path: format!(
+                    "/api/projects/{}/worktrees/link",
+                    url_encode_component(&project_id)
+                ),
+                body: Some(json!({ "worktree_path": path })),
+            });
+        } else {
+            let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or("worktree");
+            let repo_path = self
+                .active_project()
+                .map(|p| p.path.clone())
+                .unwrap_or_else(|| "~/Dev/patterm-desktop".into());
+            self.context.worktrees.push(Worktree {
+                id: format!("wt_{}", crate::state::uuid::new_v4()),
+                repo_path,
+                worktree_path: path.clone(),
+                branch: Some(name.to_owned()),
+                host: None,
+            });
+            self.context.notice = Some(format!("Worktree {name} linked"));
+        }
+        self.context.worktree_path_draft = TextEdit::new("");
+        self.context_bump();
+        true
+    }
+
+    /// Unlinks a worktree from the project (`DELETE /api/worktrees/{id}`). The directory and
+    /// branch stay where they are.
+    pub fn unlink_worktree(&mut self, id: &str) {
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else { return };
+            net.send(NetCommand::HttpDelete {
+                id: format!("ctxw:{}:abandon", self.context.seq),
+                path: format!("/api/worktrees/{}", url_encode_component(id)),
+            });
+        } else {
+            self.context.worktrees.retain(|w| w.id != id);
+            self.context.notice = Some("Worktree unlinked".into());
+        }
+        self.context_bump();
+    }
+
+    /// Opens an imported conversation in the reader, reading its newest page.
+    pub fn open_history(&mut self, id: &str) {
+        if self.context.history_open.as_deref() == Some(id) {
+            return;
+        }
+        self.context.close_history();
+        self.context.history_open = Some(id.to_owned());
+        if self.conn != ConnState::Live {
+            self.context.history_rows = demo_history_messages(id)
+                .iter()
+                .filter_map(HistoryMessage::to_row)
+                .collect();
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        let count = self
+            .context
+            .history
+            .iter()
+            .find(|h| h.id == id)
+            .map_or(0, |h| h.message_count);
+        const PAGE: i64 = 200;
+        let offset = (count - PAGE).max(0);
+        self.context.history_rows_loading = true;
+        net.send(NetCommand::HttpGet {
+            id: format!("ctxh:{id}"),
+            path: format!(
+                "/api/history/conversations/{}?limit={PAGE}&offset={offset}",
+                url_encode_component(id)
+            ),
+        });
+    }
+
+    pub fn toggle_history_row(&mut self, id: &str) {
+        if !self.context.history_expanded.remove(id) {
+            self.context.history_expanded.insert(id.to_owned());
+        }
+    }
+
     pub fn resume_history(&mut self, id: &str) {
         let project_id = self.context_project_id().unwrap_or_default();
         if self.conn == ConnState::Live {
@@ -1101,6 +1556,26 @@ impl AppState {
         result: Option<Value>,
         error: Option<String>,
     ) {
+        if let Some(conversation) = id.strip_prefix("ctxh:") {
+            if self.context.history_open.as_deref() != Some(conversation) {
+                return;
+            }
+            self.context.history_rows_loading = false;
+            if !ok {
+                self.context.history_rows_error =
+                    Some(error.unwrap_or_else(|| "This conversation could not be read.".into()));
+                return;
+            }
+            let page = result
+                .and_then(|v| serde_json::from_value::<HistoryConversationPage>(v).ok())
+                .unwrap_or_default();
+            self.context.history_rows = page
+                .messages
+                .iter()
+                .filter_map(HistoryMessage::to_row)
+                .collect();
+            return;
+        }
         if !ok {
             if id.starts_with("ctx") {
                 self.context.loading = false;
@@ -1651,6 +2126,44 @@ fn demo_history() -> Vec<HistoryEntry> {
     ]
 }
 
+fn demo_history_messages(id: &str) -> Vec<HistoryMessage> {
+    let title = demo_history()
+        .into_iter()
+        .find(|h| h.id == id)
+        .map(|h| h.display_title())
+        .unwrap_or_else(|| "this change".into());
+    let msg = |n: usize, role: &str, kind: &str, text: &str, tool: Option<(&str, &str)>| {
+        HistoryMessage {
+            id: format!("{id}_m{n}"),
+            role: role.into(),
+            kind: kind.into(),
+            text: text.into(),
+            tool_name: tool.map(|(name, _)| name.to_owned()),
+            tool_status: tool.map(|_| "completed".to_owned()),
+            tool_input_summary: tool.map(|(_, target)| target.to_owned()),
+            tool_output_summary: None,
+            provider_created_at: Some("2026-12-08T11:20:00Z".into()),
+            created_at: None,
+        }
+    };
+    vec![
+        msg(0, "user", "text", &format!("Pick up {title}. Match the Vue pages first."), None),
+        msg(1, "assistant", "reasoning", "Reading the Vue components.", None),
+        msg(2, "assistant", "tool", "", Some(("read", "resources/js/Pages/TodosPage.vue"))),
+        msg(3, "assistant", "tool", "", Some(("grep", "max-w-[960px]"))),
+        msg(
+            4,
+            "assistant",
+            "text",
+            "The Todos page is a centred **960px** column with status groups. I'll mirror that, \
+             then move the todo editor into a dialog.",
+            None,
+        ),
+        msg(5, "user", "text", "Sounds right. Keep the rows at 36px.", None),
+        msg(6, "assistant", "text", "Done. Rows are `h-9` with the status icon, title, assignee and priority.", None),
+    ]
+}
+
 fn demo_history_entry(
     id: &str,
     provider: &str,
@@ -1710,6 +2223,44 @@ mod tests {
     }
 
     #[test]
+    fn todo_groups_follow_working_order_and_fold() {
+        let mut ctx = ContextState::demo("proj_patterm", "sess_rune_spike");
+        let order: Vec<TodoStatus> = ctx.todo_groups().iter().map(|g| g.status).collect();
+        let rank = |s: &TodoStatus| match s {
+            TodoStatus::InProgress => 0,
+            TodoStatus::Open => 1,
+            TodoStatus::Backlog => 2,
+            TodoStatus::Completed => 3,
+        };
+        assert!(order.windows(2).all(|w| rank(&w[0]) < rank(&w[1])), "{order:?}");
+        assert!(!ctx.todo_group_open(TodoStatus::Completed), "Completed starts folded");
+        ctx.toggle_todo_group(TodoStatus::Completed);
+        assert!(ctx.todo_group_open(TodoStatus::Completed));
+        for group in ctx.todo_groups() {
+            let first_blocked = group.items.iter().position(|t| t.blocked);
+            if let Some(i) = first_blocked {
+                assert!(group.items[i..].iter().all(|t| t.blocked), "waiting todos come last");
+            }
+        }
+    }
+
+    #[test]
+    fn history_groups_under_day_headings() {
+        let ctx = ContextState::demo("proj_patterm", "sess_rune_spike");
+        let today = days_from_civil(2026, 12, 8);
+        let groups = ctx.history_groups(today);
+        let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(labels, ["Today", "Yesterday", "Sunday"]);
+        assert_eq!(groups[0].items.len(), 2);
+        assert_eq!(day_label("2026-11-20T10:00:00Z", today), "November");
+        assert_eq!(day_label("2026-12-01T10:00:00Z", today), "Last week");
+        assert_eq!(day_label("2025-03-01T10:00:00Z", today), "March 2025");
+        assert_eq!(ctx.history[0].corner_time(today), "11:48");
+        assert_eq!(ctx.history[2].corner_time(today), "Mon");
+        assert_eq!(ctx.history[0].corner_time(today + 30), "8 Dec");
+    }
+
+    #[test]
     fn short_time_formats_iso_timestamps() {
         assert_eq!(short_time("2026-12-08T11:48:00Z"), "08 Dec 11:48");
         assert_eq!(short_time(""), "");
@@ -1724,6 +2275,8 @@ mod tests {
         app.create_todo(false);
         assert_eq!(app.context.todos.len(), todos_before + 1);
         let id = app.context.todos[0].id.clone();
+        app.set_todo_priority(&id, TodoPriority::High);
+        assert_eq!(app.context.todos[0].priority, TodoPriority::High);
         app.toggle_todo_status(&id);
         assert_eq!(app.context.todos[0].status, TodoStatus::Completed);
 
@@ -1754,6 +2307,19 @@ mod tests {
                 .session_references
                 .iter()
                 .any(|r| r.url == "https://example.com/docs")
+        );
+
+        app.open_worktree_form(WorktreeForm::Link);
+        app.context.worktree_path_draft.replace_text("/srv/repo/.worktrees/linked");
+        app.submit_worktree_form();
+        assert!(app.context.worktree_form.is_none());
+        assert!(app.context.worktrees.iter().any(|w| w.worktree_path == "/srv/repo/.worktrees/linked"));
+
+        app.open_history("conv_ctx");
+        assert!(!app.context.history_rows.is_empty(), "demo transcript");
+        assert!(
+            app.context.history_rows.iter().all(|r| r.kind != MessageKind::Reasoning),
+            "reasoning stays hidden"
         );
 
         app.resume_history("conv_ctx");

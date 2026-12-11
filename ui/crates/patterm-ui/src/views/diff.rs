@@ -16,6 +16,19 @@ use crate::theme::{self, icons};
 
 /// `w-72` changed-file tree.
 pub const TREE_W: f32 = 288.0;
+/// `xl:w-80`: the tree widens on viewports at least [`TREE_XL_MIN`] wide.
+pub const TREE_W_XL: f32 = 320.0;
+/// Tailwind's `xl` breakpoint.
+pub const TREE_XL_MIN: f32 = 1280.0;
+/// `rune_kit::diff::DiffView` draws a 44pt header row above each file. Vue renders Pierre
+/// with `disableFileHeader: true`, so the diff body is shifted up by this much and clipped:
+/// the file bar above is the only file header.
+const KIT_FILE_HEADER_H: f32 = 44.0;
+
+/// The tree's width for a viewport `viewport_w` points wide (`w-72 xl:w-80`).
+pub fn tree_width(viewport_w: f32) -> f32 {
+    if viewport_w >= TREE_XL_MIN { TREE_W_XL } else { TREE_W }
+}
 
 pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     let c = theme::c();
@@ -98,8 +111,8 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .label("Split diff")
             .help("Split")
             .focusable(true)
+            .w(28.0)
             .h(24.0)
-            .px(8.0)
             .radius(r::SEG)
             .center()
             .fill(if s.diff_mode == DiffMode::Split {
@@ -124,8 +137,8 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .label("Unified diff")
             .help("Unified")
             .focusable(true)
+            .w(28.0)
             .h(24.0)
-            .px(8.0)
             .radius(r::SEG)
             .center()
             .fill(if s.diff_mode == DiffMode::Unified {
@@ -186,7 +199,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .w_full()
             .min_w(0.0)
             .h(sz::DIFF_HEADER_H)
-            .px(16.0)
+            .px(12.0)
             .gap(8.0)
             .center_y()
             .fill(c.surface)
@@ -220,7 +233,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .min_w(0.0)
         .min_h(0.0);
     if !mobile && !s.diff_review.tree_hidden {
-        body = body.child(tree_panel(s));
+        body = body.child(tree_panel(s, tree_width(s.diff_review.viewport_w)));
     }
     body = body.child(main);
 
@@ -236,6 +249,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .w_full()
         .h_full()
         .fill(c.surface)
+        .on_layout(|st: &mut AppState, rect: [f32; 4]| st.diff_note_pane_rect(rect))
         .child(toolbar)
         .child(body)
 }
@@ -316,12 +330,25 @@ fn diff_body(s: &AppState, k: &Kit) -> El {
         };
         return components::empty_state("diff-empty", message, None, false);
     }
-    DiffView::new(
-        |st: &AppState| &st.diff_state,
-        |st: &mut AppState| &mut st.diff_state,
-    )
-    .scroll_bar(true)
-    .build(s, k)
+    // One file header: ours. The kit's own header row (and its sticky copy) sits in the
+    // clipped band above the body.
+    col()
+        .key("diff-kit-clip")
+        .grow(1.0)
+        .w_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .clip_rounded(0.0)
+        .child(
+            DiffView::new(
+                |st: &AppState| &st.diff_state,
+                |st: &mut AppState| &mut st.diff_state,
+            )
+            .file_header(|_: &AppState, _, _| rune::el())
+            .scroll_bar(true)
+            .build(s, k)
+            .mt(-KIT_FILE_HEADER_H),
+        )
 }
 
 /// `WorktreeDiffDrawer.vue` file bar: `h-9 border-b border-border/60`, status chip + path
@@ -509,13 +536,13 @@ fn diff_stat(additions: u64, deletions: u64) -> El {
         )
 }
 
-/// The desktop `aside` (`w-72 border-r border-border/60`): `Files` + count, the tree, and
+/// The desktop `aside` (`w-72 xl:w-80 border-r border-border/60`): `Files` + count, the tree, and
 /// the filter footnote.
-fn tree_panel(s: &AppState) -> El {
+fn tree_panel(s: &AppState, width: f32) -> El {
     let c = theme::c();
     col()
         .key("diff-tree")
-        .w(TREE_W)
+        .w(width)
         .h_full()
         .min_h(0.0)
         .border_sides([0.0, 1.0, 0.0, 0.0], c.border_60)
@@ -559,7 +586,7 @@ fn tree_panel(s: &AppState) -> El {
 }
 
 /// `DiffFileTree.vue`: `h-7` rows, `text-[13px]`, indent `depth * 12 + 10`, selected
-/// `bg-primary/10`, deleted names struck through.
+/// `bg-primary/10`, deleted names struck through, folder chevrons turning `rotate-90` open.
 fn tree_rows(s: &AppState) -> El {
     let c = theme::c();
     let selected = s.diff_review.selected.as_deref();
@@ -588,15 +615,11 @@ fn tree_rows(s: &AppState) -> El {
                     .hover_fill(c.muted.alpha(0.40))
                     .on_press(move |st: &mut AppState| st.diff_toggle_dir(&toggle))
                     .child(
-                        icon(
-                            if open {
-                                &icons::CHEVRON_DOWN
-                            } else {
-                                &icons::CHEVRON_RIGHT
-                            },
-                            14.0,
-                        )
-                        .color(c.text_muted),
+                        icon(&icons::CHEVRON_RIGHT, 14.0)
+                            .key("chevron")
+                            .color(c.text_muted)
+                            .rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 })
+                            .rotate_motion(crate::motion::ACCORDION),
                     )
                     .child(
                         text(path)
@@ -726,7 +749,7 @@ mod tests {
     fn file_tree_selects_steps_and_collapses_folders() {
         let mut rt = open((1280.0, 800.0));
         let tree = live(&rt, "diff-tree").expect("the desktop tree is open");
-        assert!((tree.target[2] - 288.0).abs() < 1.0, "w-72 tree: {:?}", tree.target);
+        assert!((tree.target[2] - 320.0).abs() < 1.0, "xl:w-80 tree: {:?}", tree.target);
         assert_eq!(selected(&rt).as_deref(), Some(VUE));
         assert_eq!(rt.state.diff_review.visible().len(), 7);
         assert!(live(&rt, &format!("diff-file-{THEME}")).is_some(), "deleted files stay listed");
@@ -758,6 +781,40 @@ mod tests {
         settle(&mut rt);
         assert!(live(&rt, "diff-tree").is_none());
         assert!(live(&rt, "diff-file-bar").is_some());
+    }
+
+    #[test]
+    fn tree_is_w72_below_the_xl_breakpoint() {
+        let rt = open((1200.0, 800.0));
+        let tree = live(&rt, "diff-tree").expect("the desktop tree is open");
+        assert!((tree.target[2] - 288.0).abs() < 1.0, "w-72 tree: {:?}", tree.target);
+    }
+
+    #[test]
+    fn one_file_header_sits_above_the_diff() {
+        let mut rt = open((1280.0, 800.0));
+        let toolbar = live(&rt, "diff-toolbar").expect("toolbar");
+        assert!((toolbar.target[3] - 44.0).abs() < 0.5, "h-11 toolbar: {:?}", toolbar.target);
+        let bar = live(&rt, "diff-file-bar").expect("file bar");
+        assert!((bar.target[3] - 36.0).abs() < 0.5, "h-9 file bar: {:?}", bar.target);
+        let clip = live(&rt, "diff-kit-clip").expect("diff body");
+        let bar_bottom = bar.target[1] + bar.target[3];
+        assert!((clip.target[1] - bar_bottom).abs() < 0.5, "body starts under the bar");
+        // The kit's own 44pt header row is laid out in the clipped band above the body.
+        let kit = live(&rt, "diff").expect("kit diff view");
+        assert!((clip.target[1] - kit.target[1] - 44.0).abs() < 0.5, "{:?} {:?}", clip.target, kit.target);
+        assert!((kit.target[1] + kit.target[3] - clip.target[1] - clip.target[3]).abs() < 0.5);
+
+        let split = live(&rt, "diff-mode-split").expect("split segment");
+        assert!((split.target[2] - 28.0).abs() < 0.5, "w-7 segment: {:?}", split.target);
+
+        // No open file, no file bar.
+        rt.update(|s, _| {
+            s.diff_review.selected = None;
+            s.show_selected_diff();
+        });
+        settle(&mut rt);
+        assert!(live(&rt, "diff-file-bar").is_none());
     }
 
     #[test]
