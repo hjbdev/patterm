@@ -1,15 +1,18 @@
 //! Collapsible right-hand Session Context drawer and the mobile context sheet.
 //!
-//! Mirrors `resources/js/Components/session-context/SessionContextPanel.vue`:
-//! linked worktrees, todos, scratchpads and external links, each read lazily
-//! and keyed by the project's `context_revision`.
+//! Mirrors `resources/js/Components/session-context/SessionContextPanel.vue`: the agent's recap,
+//! then flat Worktrees, Todos, Scratchpads and Links sections with plain counts and rows whose
+//! unlink actions appear on hover. The rows here are shared with the header chips' popovers
+//! (`ContextList.vue`), which show them `dense`.
 
-use patterm_protocol::context::{ScratchpadStatus, TodoStatus};
-use rune::{Cx, El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
-use rune_kit::{Badge, BadgeVariant, Kit, TextInput};
+use patterm_protocol::context::{Reference, Scratchpad, ScratchpadStatus, SessionWorktree, Todo, TodoStatus};
+use rune::{Color, Cx, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, text};
+use rune_kit::Kit;
 
 use crate::components;
-use crate::state::{AppState, ConnState};
+use crate::ds::{r, ty};
+use crate::state::context::ProjectPageKind;
+use crate::state::{AppState, Tab};
 use crate::theme::{self, icons as kit_icons};
 
 pub(crate) mod icons {
@@ -33,17 +36,12 @@ pub(crate) mod icons {
         body: r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 7.5V12l3 2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
     };
 
-    pub static COPY: Icon = Icon {
-        name: "context-copy",
-        view: 24.0,
-        body: r#"<rect x="9" y="9" width="11" height="11" rx="2" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M15 9V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>"#,
-    };
 
-    pub static OPEN: Icon = Icon {
-        name: "context-open",
-        view: 24.0,
-        body: r#"<path d="M14 4h6v6M20 4l-8.5 8.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
-    };
+}
+
+/// `ROW` text: `text-[13px] leading-5`.
+fn row_text() -> TextStyle {
+    TextStyle::new(13.0, 400.0).lh(20.0)
 }
 
 /// Desktop drawer. Renders nothing (a zero-width column) unless open.
@@ -64,7 +62,7 @@ pub fn view(s: &AppState, k: &Kit, _cx: &mut Cx<AppState>) -> El {
         .clip_soft(0.0)
         .fill(c.surface)
         .border(1.0, c.border_shell)
-        .child(header(s, k))
+        .child(header())
         .child(
             col()
                 .key("context-sidebar-scroll")
@@ -72,9 +70,9 @@ pub fn view(s: &AppState, k: &Kit, _cx: &mut Cx<AppState>) -> El {
                 .min_w(0.0)
                 .min_h(0.0)
                 .w_full()
-                .gap(18.0)
-                .px(12.0)
-                .pb(16.0)
+                .gap(16.0)
+                .px(16.0)
+                .pb(24.0)
                 .scroll(ScrollSpec::default())
                 .children(sections(s, k, false)),
         );
@@ -99,552 +97,534 @@ pub fn mobile_sheet(s: &AppState, k: &Kit, bottom_pad: f32) -> El {
     )
 }
 
-fn header(s: &AppState, k: &Kit) -> El {
+/// `SessionContextPanel.vue` header (`h-11 pl-4 pr-2.5`): the title and Close, no rule below.
+fn header() -> El {
     let c = theme::c();
-    let mut title = row()
+    row()
         .key("context-header")
         .w_full()
-        .h(46.0)
-        .px(12.0)
-        .gap(7.0)
+        .h(44.0)
+        .pl(16.0)
+        .pr(10.0)
+        .gap(8.0)
         .center_y()
         .child(
             text("Session context")
-                .font(TextStyle::new(13.5, 520.0).lh(18.0))
+                .font(TextStyle::new(13.0, 500.0).lh(18.0))
                 .color(c.primary)
-                .single_line(),
-        );
-    if let Some(host) = s.active_project().and_then(|p| p.host.clone()) {
-        title = title.child(Badge::new(host).variant(BadgeVariant::Subtle).build(k));
-    }
-    title
-        .child(spacer())
-        .child(components::icon_button(
-            "context-refresh",
-            &kit_icons::REFRESH,
-            "Refresh session context",
-            26.0,
-            |st: &mut AppState| st.refresh_context(),
-        ))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
         .child(components::icon_button(
             "context-close",
             &kit_icons::CLOSE,
             "Close session context",
-            26.0,
+            28.0,
             |st: &mut AppState| st.context.sidebar_open = false,
         ))
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell)
 }
 
-fn sections(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
+fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
     let c = theme::c();
     let mut out = Vec::new();
 
-    if s.context.session_loading && s.context.session_worktrees.is_empty() {
+    // The recap: its whole text, as the header's goal line opens to.
+    if let Some(goal) = s.active_session().and_then(|x| x.goal.clone()) {
         out.push(
-            text("Loading session context...")
-                .px(8.0)
-                .font(TextStyle::new(12.5, 400.0).lh(18.0))
-                .color(c.text_muted),
-        );
-    }
-    if let Some(error) = &s.context.error {
-        out.push(
-            text(error.clone())
-                .px(8.0)
-                .font(TextStyle::new(12.5, 440.0).lh(18.0))
-                .color(c.danger)
-                .wrap(),
+            col().key("context-summary").w_full().pt(2.0).pb(8.0).child(
+                text(goal)
+                    .font(TextStyle::new(13.0, 400.0).lh(20.8))
+                    .color(c.primary.alpha(0.90))
+                    .w_full()
+                    .wrap(),
+            ),
         );
     }
 
-    // Worktrees
-    let mut worktrees = Vec::new();
-    for wt in &s.context.session_worktrees {
-        worktrees.push(worktree_row(s, wt, mobile));
-    }
-    out.push(section(
-        "Worktrees",
-        s.context.session_worktrees.len(),
-        None,
-        worktrees,
-        "No worktrees linked.",
-        k,
-    ));
+    let worktrees: Vec<El> = s
+        .context
+        .session_worktrees
+        .iter()
+        .map(|wt| worktree_row(s, wt, "ctx-wt", false, mobile))
+        .collect();
+    out.push(section("Worktrees", worktrees));
 
-    // Todos
-    let open_todos = s
+    let todos: Vec<El> = s
         .context
         .session_todos
         .iter()
-        .filter(|t| t.status != TodoStatus::Completed)
-        .count();
-    let mut todos = Vec::new();
-    for todo in &s.context.session_todos {
-        todos.push(todo_row(s, todo, mobile));
-    }
-    out.push(section(
-        "Todos",
-        open_todos,
-        Some(components::icon_button(
-            "context-add-todo",
-            &kit_icons::PLUS,
-            "Open the Todos page",
-            24.0,
-            |st: &mut AppState| {
-                st.context.page = crate::state::context::ProjectPageKind::Todos;
-                st.open_tab(crate::state::Tab::ProjectPages);
-                st.ensure_context_loaded();
-            },
-        )),
-        todos,
-        "No todos linked.",
-        k,
-    ));
+        .map(|todo| todo_row(todo, "ctx-todo", false, mobile))
+        .collect();
+    out.push(section("Todos", todos));
 
-    // Scratchpads
-    let mut pads = Vec::new();
-    for pad in &s.context.session_scratchpads {
-        pads.push(scratchpad_row(s, pad, mobile));
-    }
-    out.push(section(
-        "Scratchpads",
-        s.context.session_scratchpads.len(),
-        Some(components::icon_button(
-            "context-add-pad",
-            &kit_icons::PLUS,
-            "Open the Scratchpads page",
-            24.0,
-            |st: &mut AppState| {
-                st.context.page = crate::state::context::ProjectPageKind::Scratchpads;
-                st.open_tab(crate::state::Tab::ProjectPages);
-                st.ensure_context_loaded();
-            },
-        )),
-        pads,
-        "No scratchpads linked.",
-        k,
-    ));
+    let pads: Vec<El> = s
+        .context
+        .session_scratchpads
+        .iter()
+        .map(|pad| scratchpad_row(pad, "ctx-pad", false, mobile))
+        .collect();
+    out.push(section("Scratchpads", pads));
 
-    // Links / external references & previews
-    let mut links = Vec::new();
-    for reference in &s.context.session_references {
-        links.push(link_row(reference));
-    }
-    let mut link_extra = vec![components::icon_button(
-        "context-add-link",
-        &kit_icons::PLUS,
-        if s.context.link_form_open {
-            "Cancel link form"
-        } else {
-            "Attach a link"
-        },
-        24.0,
-        |st: &mut AppState| {
-            st.context.link_form_open = !st.context.link_form_open;
-            st.context.link_draft = rune::TextEdit::new("");
-        },
-    )];
-    if s.context.link_form_open {
-        if let Some(net_form) = link_form(s, k) {
-            link_extra.insert(0, net_form);
-        }
-    }
-    out.push(section(
-        "Links",
-        s.context.session_references.len(),
-        Some(row().gap(4.0).children(link_extra)),
-        links,
-        "No links attached.",
-        k,
-    ));
+    let links: Vec<El> = s
+        .context
+        .session_references
+        .iter()
+        .map(|reference| link_row(reference, "ctx-link", false, mobile))
+        .collect();
+    out.push(section("Links", links));
 
-    if s.conn != ConnState::Live {
+    if let Some(error) = &s.context.error {
         out.push(
-            text("Demo mode: context changes stay local and never touch the server.")
-                .px(8.0)
-                .pt(4.0)
-                .font(TextStyle::new(11.5, 400.0).lh(17.0))
-                .color(c.text_faint)
-                .wrap(),
-        );
-    }
-    if let Some(notice) = &s.context.notice {
-        out.push(
-            text(notice.clone())
-                .px(8.0)
-                .font(TextStyle::new(12.0, 440.0).lh(17.0))
-                .color(c.success)
+            text(error.clone())
+                .font(ty::caption())
+                .color(c.danger)
+                .w_full()
                 .wrap(),
         );
     }
     out
 }
 
-fn section(title: &str, count: usize, add: Option<El>, rows: Vec<El>, empty: &str, k: &Kit) -> El {
+/// A flat section: `h-7` heading (`text-xs font-medium`, muted, or `muted/60` when empty) with
+/// its plain `11px muted/50` count, then rows pulled out to the panel's edge (`-mx-2`).
+fn section(title: &str, rows: Vec<El>) -> El {
     let c = theme::c();
-    let mut header = row().w_full().h(26.0).gap(6.0).center_y().child(
-        text(title.to_owned())
-            .font(TextStyle::new(12.5, 540.0).lh(16.0))
-            .color(c.text_muted)
-            .single_line(),
-    );
-    if count > 0 {
-        header = header.child(
-            Badge::new(count.to_string())
-                .variant(BadgeVariant::Subtle)
-                .build(k),
-        );
-    }
-    header = header.child(spacer());
-    if let Some(add) = add {
-        header = header.child(add);
-    }
-
-    let body = if rows.is_empty() {
-        text(empty.to_owned())
-            .px(8.0)
-            .py(3.0)
-            .font(TextStyle::new(12.5, 400.0).lh(18.0))
-            .color(c.text_faint)
-            .wrap()
-    } else {
-        col().w_full().min_w(0.0).gap(1.0).children(rows)
-    };
+    let count = rows.len();
+    let header = row()
+        .w_full()
+        .h(28.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(title.to_owned())
+                .font(TextStyle::new(12.0, 500.0).lh(16.0))
+                .color(if count > 0 { c.text_muted } else { c.text_muted.alpha(0.60) })
+                .single_line(),
+        )
+        .children((count > 0).then(|| {
+            text(count.to_string())
+                .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                .color(c.text_muted.alpha(0.50))
+                .single_line()
+        }));
 
     col()
         .key(format!("context-section-{title}"))
         .w_full()
         .min_w(0.0)
-        .gap(1.0)
         .child(header)
-        .child(body)
+        .child(col().w_full().min_w(0.0).mx(-8.0).children(rows))
 }
 
-fn worktree_row(s: &AppState, wt: &patterm_protocol::context::SessionWorktree, mobile: bool) -> El {
+/// `ROW_ACTION`: a `h-6 w-6` ghost button, hidden until its `group/row` row is hovered.
+pub(crate) fn row_action(
+    key: String,
+    glyph: &'static Icon,
+    label: String,
+    help: &'static str,
+    always: bool,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
     let c = theme::c();
-    let id = wt.id.clone();
-    let name = wt
-        .branch
-        .clone()
-        .unwrap_or_else(|| wt.worktree_path.clone());
-    let active = s.selected_worktree_id.as_deref() == Some(&wt.id);
-    row()
-        .key(format!("ctx-wt-{}", wt.id))
+    let btn = row()
+        .key(key)
         .role("button")
-        .label(format!("Review changes in {name}"))
-        .w_full()
-        .min_w(0.0)
-        .min_h(if mobile { 40.0 } else { 34.0 })
-        .px(8.0)
-        .py(4.0)
-        .gap(8.0)
-        .radius(7.0)
-        .items_center()
-        .fill(if active { c.row_active } else { rune::Color::TRANSPARENT })
-        .hover_fill(if active { c.row_active } else { c.row_hover })
-        .press_fill(c.row_active)
-        .help(wt.worktree_path.clone())
-        .on_press(move |st: &mut AppState| st.open_session_worktree(&id))
-        .child(icon(&kit_icons::BRANCH, 14.0).color(if active { c.primary } else { c.text_muted }))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(name)
-                        .font(TextStyle::new(12.8, 460.0).lh(17.0))
-                        .color(c.primary)
-                        .truncate(),
-                )
-                .child(
-                    text(wt.worktree_path.clone())
-                        .font(TextStyle::new(11.0, 400.0).lh(15.0))
-                        .color(c.text_faint)
-                        .truncate(),
-                ),
-        )
-        .children(wt.own.then(|| {
-            Badge::new("own")
-                .variant(BadgeVariant::Subtle)
-                .build(theme::patterm_kit())
-        }))
+        .label(label)
+        .help(help)
+        .focusable(true)
+        .w(24.0)
+        .h(24.0)
+        .radius(r::BASE)
+        .center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.muted.alpha(0.60))
+        .press_fill(c.chip_active)
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            on_press(st);
+        })
+        .child(icon(glyph, 14.0).color(c.text_muted.alpha(0.80)));
+    if always { btn } else { btn.group_opacity(0.0, 1.0) }
 }
 
-fn todo_row(s: &AppState, todo: &patterm_protocol::context::Todo, mobile: bool) -> El {
+/// `DiffStat.vue`: `+adds −dels` in mono `text-[11px]`, or `WorktreeChanges` "No changes".
+pub(crate) fn worktree_changes(stats: Option<(u64, u64)>) -> Option<El> {
     let c = theme::c();
-    let id = todo.id.clone();
-    let toggle_id = todo.id.clone();
-    let title = todo.title.clone();
-    let completed = todo.status == TodoStatus::Completed;
-    let lease_note = todo
-        .lease
-        .as_ref()
-        .map(|_| "Leased by this agent".to_owned());
-    let blocker_note = todo
-        .blockers
-        .iter()
-        .find(|b| b.status != TodoStatus::Completed)
-        .map(|b| format!("Waiting for {}", b.title));
-    let sub = lease_note.or(blocker_note);
-
-    let mut title_col = col().grow(1.0).min_w(0.0).gap(1.0).child(
-        text(title)
-            .font(TextStyle::new(12.8, 460.0).lh(17.0))
-            .color(if completed { c.text_muted } else { c.primary })
-            .truncate(),
-    );
-    if let Some(sub) = sub {
-        title_col = title_col.child(
-            text(sub)
-                .font(TextStyle::new(11.0, 400.0).lh(15.0))
-                .color(c.text_faint)
-                .truncate(),
+    let (adds, dels) = stats?;
+    if adds == 0 && dels == 0 {
+        return Some(
+            text("No changes")
+                .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                .color(c.text_muted.alpha(0.80))
+                .single_line(),
         );
     }
-
-    row()
-        .key(format!("ctx-todo-{}", todo.id))
-        .w_full()
-        .min_w(0.0)
-        .min_h(if mobile { 42.0 } else { 34.0 })
-        .px(4.0)
-        .py(3.0)
-        .gap(7.0)
-        .radius(7.0)
-        .items_center()
-        .fill(rune::Color::TRANSPARENT)
-        .hover_fill(c.row_hover)
-        .child(status_toggle(&toggle_id, todo.status))
-        .child(
-            row()
-                .role("button")
-                .label(format!("Open {}", todo.title))
-                .grow(1.0)
-                .min_w(0.0)
-                .py(2.0)
-                .on_press(move |st: &mut AppState| st.open_session_todo(&id))
-                .child(title_col),
-        )
-        .child(
-            icon(
-                if todo.status == TodoStatus::Completed {
-                    &kit_icons::CHECK
-                } else {
-                    &kit_icons::CHEVRON_RIGHT
-                },
-                13.0,
-            )
-            .color(c.text_faint),
-        )
-        .children(
-            (todo.priority == patterm_protocol::context::TodoPriority::High).then(|| {
-                Badge::new("high")
-                    .variant(BadgeVariant::Warning)
-                    .build(theme::patterm_kit())
-            }),
-        )
-        .children(s.active_project().and_then(|p| p.host.clone()).map(|host| {
-            Badge::new(host)
-                .variant(BadgeVariant::Subtle)
-                .build(theme::patterm_kit())
-        }))
-}
-
-fn status_toggle(id: &str, status: TodoStatus) -> El {
-    let c = theme::c();
-    let id = id.to_owned();
-    let (fill, border) = match status {
-        TodoStatus::Completed => (c.success, c.success),
-        TodoStatus::InProgress => (c.warning, c.warning),
-        TodoStatus::Open => (rune::Color::TRANSPARENT, c.text_muted.alpha(0.7)),
-        TodoStatus::Backlog => (rune::Color::TRANSPARENT, c.text_faint.alpha(0.6)),
-    };
-    row()
-        .key(format!("ctx-todo-status-{id}"))
-        .role("button")
-        .label("Toggle todo completion")
-        .w(22.0)
-        .h(22.0)
-        .radius(6.0)
-        .center()
-        .hover_fill(c.row_hover)
-        .press_scale(0.92)
-        .on_press(move |st: &mut AppState| st.toggle_todo_status(&id))
-        .child(
-            el().w(13.0)
-                .h(13.0)
-                .radius(4.0)
-                .fill(fill)
-                .border(1.4, border),
-        )
-}
-
-fn scratchpad_row(s: &AppState, pad: &patterm_protocol::context::Scratchpad, mobile: bool) -> El {
-    let c = theme::c();
-    let id = pad.id.clone();
-    let archived = pad.status == ScratchpadStatus::Archived;
-    row()
-        .key(format!("ctx-pad-{}", pad.id))
-        .role("button")
-        .label(format!("Open {}", pad.title))
-        .w_full()
-        .min_w(0.0)
-        .min_h(if mobile { 40.0 } else { 34.0 })
-        .px(8.0)
-        .py(4.0)
-        .gap(8.0)
-        .radius(7.0)
-        .items_center()
-        .fill(
-            if s.context.selected_scratchpad.as_deref() == Some(pad.id.as_str()) {
-                c.row_active
-            } else {
-                rune::Color::TRANSPARENT
-            },
-        )
-        .hover_fill(
-            if s.context.selected_scratchpad.as_deref() == Some(pad.id.as_str()) {
-                c.row_active
-            } else {
-                c.row_hover
-            },
-        )
-        .press_fill(c.row_active)
-        .on_press(move |st: &mut AppState| st.select_scratchpad(&id))
-        .child(icon(&icons::NOTE, 14.0).color(c.text_muted))
-        .child(
-            text(pad.title.clone())
-                .font(TextStyle::new(12.8, 440.0).lh(17.0))
-                .color(if archived { c.text_muted } else { c.primary })
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .children(archived.then(|| {
-            Badge::new("archived")
-                .variant(BadgeVariant::Subtle)
-                .build(theme::patterm_kit())
-        }))
-}
-
-fn link_row(reference: &patterm_protocol::context::Reference) -> El {
-    let c = theme::c();
-    let url = reference.url.clone();
-    let copy_url = reference.url.clone();
-    let label = reference
-        .identifier
-        .clone()
-        .or_else(|| reference.title.clone())
-        .unwrap_or_else(|| host_of(&reference.url));
-    let detail = reference
-        .title
-        .clone()
-        .unwrap_or_else(|| reference.url.clone());
-    let (tag, tag_color) = provider_tag(reference);
-
-    row()
-        .key(format!("ctx-link-{}", reference.id))
-        .w_full()
-        .min_w(0.0)
-        .min_h(34.0)
-        .px(4.0)
-        .py(3.0)
-        .gap(7.0)
-        .radius(7.0)
-        .items_center()
-        .fill(rune::Color::TRANSPARENT)
-        .hover_fill(c.row_hover)
-        .child(
-            row()
-                .w(30.0)
-                .h(18.0)
-                .radius(5.0)
-                .center()
-                .fill(tag_color.alpha(0.16))
-                .child(
-                    text(tag)
-                        .font(TextStyle::new(9.5, 640.0).lh(12.0))
-                        .color(tag_color)
-                        .single_line(),
-                ),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(label)
-                        .font(TextStyle::new(12.8, 460.0).lh(17.0))
-                        .color(c.primary)
-                        .truncate(),
-                )
-                .child(
-                    text(detail)
-                        .font(TextStyle::new(11.0, 400.0).lh(15.0))
-                        .color(c.text_faint)
-                        .truncate(),
-                ),
-        )
-        .child(
-            row()
-                .role("button")
-                .label(format!("Copy {url}"))
-                .w(24.0)
-                .h(24.0)
-                .radius(6.0)
-                .center()
-                .hover_fill(c.row_hover)
-                .press_scale(0.94)
-                .on_press_tx(move |_: &mut AppState, tx: &mut rune::Tx| {
-                    tx.copy(copy_url.clone());
-                })
-                .child(icon(&icons::COPY, 12.0).color(c.text_faint)),
-        )
-        .child(
-            row()
-                .role("button")
-                .label(format!("Open {url}"))
-                .w(24.0)
-                .h(24.0)
-                .radius(6.0)
-                .center()
-                .hover_fill(c.row_hover)
-                .press_scale(0.94)
-                .on_press_tx(move |_: &mut AppState, tx: &mut rune::Tx| {
-                    let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
-                })
-                .child(icon(&icons::OPEN, 12.0).color(c.text_muted)),
-        )
-}
-
-fn link_form(s: &AppState, k: &Kit) -> Option<El> {
     Some(
-        col().key("context-link-form").w_full().gap(4.0).child(
-            TextInput::new(&s.context.link_draft)
-                .placeholder("https://...")
-                .label("Attach a link")
-                .leading_icon(&icons::LINK)
-                .width(None)
-                .on_edit(|st: &mut AppState| &mut st.context.link_draft)
-                .on_submit(|st: &mut AppState, _| st.attach_link())
-                .build(k),
-        ),
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(format!("+{adds}"))
+                    .font(ty::mono_xs())
+                    .color(c.success)
+                    .single_line(),
+            )
+            .child(
+                text(format!("−{dels}"))
+                    .font(ty::mono_xs())
+                    .color(c.diff_remove)
+                    .single_line(),
+            ),
     )
 }
 
-fn provider_tag(reference: &patterm_protocol::context::Reference) -> (&'static str, rune::Color) {
+/// A worktree's short name: its branch's last part, else its directory's.
+pub(crate) fn worktree_name(wt: &SessionWorktree) -> String {
+    match wt.branch.as_deref() {
+        Some(branch) => branch.rsplit('/').next().unwrap_or(branch).to_owned(),
+        None => wt
+            .worktree_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(&wt.worktree_path)
+            .to_owned(),
+    }
+}
+
+/// `ContextWorktreeRow.vue`: active `bg-muted/60`, else `hover:bg-muted/40`; branch icon,
+/// name and changes, then Unlink on hover (the agent's own worktree keeps a gap instead).
+pub(crate) fn worktree_row(
+    s: &AppState,
+    wt: &SessionWorktree,
+    prefix: &str,
+    dense: bool,
+    mobile: bool,
+) -> El {
     let c = theme::c();
-    if reference.resource_type == "preview" {
-        return ("LIVE", c.success);
+    let id = wt.id.clone();
+    let unlink_id = wt.id.clone();
+    let name = worktree_name(wt);
+    let active = s.selected_worktree_id.as_deref() == Some(wt.id.as_str());
+    let help = if wt.own {
+        format!("{} (this agent runs here)", wt.worktree_path)
+    } else {
+        wt.worktree_path.clone()
+    };
+    let trailing = if wt.own {
+        el().w(24.0).h(24.0).mr(4.0).a11y_hidden()
+    } else {
+        row_action(
+            format!("{prefix}-unlink-{}", wt.id),
+            &kit_icons::CLOSE,
+            format!("Unlink {name}"),
+            "Unlink",
+            mobile,
+            move |st: &mut AppState| st.unlink_session_worktree(&unlink_id),
+        )
+        .mr(4.0)
+    };
+    row()
+        .key(format!("{prefix}-{}", wt.id))
+        .hover_group()
+        .w_full()
+        .min_w(0.0)
+        .radius(r::MD)
+        .center_y()
+        .fill(if active { c.muted.alpha(0.60) } else { Color::TRANSPARENT })
+        .hover_fill(if active { c.muted.alpha(0.60) } else { c.muted.alpha(0.40) })
+        .child(
+            row()
+                .key(format!("{prefix}-open-{}", wt.id))
+                .role("button")
+                .label(format!("Review changes in {name}"))
+                .help(help)
+                .focusable(true)
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(if mobile { 44.0 } else { 0.0 })
+                .px(8.0)
+                .py(if dense { 4.0 } else { 6.0 })
+                .gap(10.0)
+                .center_y()
+                .on_press_tx(move |st: &mut AppState, tx| {
+                    tx.instant();
+                    st.close_context_popover();
+                    st.open_session_worktree(&id);
+                })
+                .child(icon(&kit_icons::GIT_BRANCH, 14.0).color(c.text_muted))
+                .child(
+                    text(name)
+                        .font(row_text())
+                        .color(c.primary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .children(worktree_changes(s.nav.worktree_stats.get(&wt.id).copied())),
+        )
+        .child(trailing)
+}
+
+/// `TodoStatusMenu.vue`'s 20px status button: the status glyph, cycling on press.
+fn todo_status_button(todo: &Todo) -> El {
+    let c = theme::c();
+    let id = todo.id.clone();
+    let (glyph, color): (&'static Icon, Color) = if todo.blocked {
+        (&kit_icons::CIRCLE_SLASH, c.warning)
+    } else {
+        match todo.status {
+            TodoStatus::InProgress => (&kit_icons::CIRCLE_DOT, c.primary),
+            TodoStatus::Completed => (&kit_icons::CIRCLE_CHECK, c.success),
+            TodoStatus::Backlog => (&kit_icons::CIRCLE_DASHED, c.text_muted),
+            TodoStatus::Open => (&kit_icons::CIRCLE, c.text_muted),
+        }
+    };
+    row()
+        .key(format!("ctx-todo-status-{}", todo.id))
+        .role("button")
+        .label(format!("Status of {}", todo.title))
+        .help("Change status")
+        .focusable(true)
+        .w(20.0)
+        .h(20.0)
+        .radius(r::BASE)
+        .center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.muted.alpha(0.60))
+        .press_scale(0.92)
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            st.toggle_todo_status(&id);
+        })
+        .child(icon(glyph, 16.0).color(color))
+}
+
+/// `HH:MM` (UTC) from Unix milliseconds, for a lease's expiry.
+fn clock_from_ms(ms: i64) -> String {
+    let minutes = ms.div_euclid(60_000);
+    let (h, m) = (minutes.div_euclid(60).rem_euclid(24), minutes.rem_euclid(60));
+    format!("{h:02}:{m:02}")
+}
+
+/// `ContextTodoRow.vue`: status button, the wrapping title, "Waiting for …" per open blocker
+/// and "Owned until …" while leased, then Unassign on hover.
+pub(crate) fn todo_row(todo: &Todo, prefix: &str, dense: bool, mobile: bool) -> El {
+    let c = theme::c();
+    let id = todo.id.clone();
+    let unassign_id = todo.id.clone();
+    let completed = todo.status == TodoStatus::Completed;
+    let meta = TextStyle::new(11.0, 400.0).lh(16.0);
+    let body = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .child(
+            row()
+                .key(format!("{prefix}-open-{}", todo.id))
+                .role("link")
+                .label(format!("Open {}", todo.title))
+                .focusable(true)
+                .w_full()
+                .min_w(0.0)
+                .on_press_tx(move |st: &mut AppState, tx| {
+                    tx.instant();
+                    st.close_context_popover();
+                    st.open_session_todo(&id);
+                    st.context.page = ProjectPageKind::Todos;
+                    st.open_tab(Tab::ProjectPages);
+                })
+                .child(
+                    text(todo.title.clone())
+                        .font(row_text())
+                        .color(if completed { c.text_muted } else { c.primary })
+                        .w_full()
+                        .wrap(),
+                ),
+        )
+        .children(
+            todo.blockers
+                .iter()
+                .filter(|b| b.status != TodoStatus::Completed)
+                .map(|b| {
+                    text(format!("Waiting for {}", b.title))
+                        .font(meta)
+                        .color(c.text_muted)
+                        .w_full()
+                        .truncate()
+                }),
+        )
+        .children(todo.lease.as_ref().map(|lease| {
+            text(format!("Owned until {}", clock_from_ms(lease.expires_at)))
+                .font(meta)
+                .color(c.text_muted)
+                .single_line()
+        }));
+
+    row()
+        .key(format!("{prefix}-{}", todo.id))
+        .hover_group()
+        .w_full()
+        .min_w(0.0)
+        .min_h(if mobile { 44.0 } else { 0.0 })
+        .pl(5.0)
+        .pr(4.0)
+        .py(if dense { 4.0 } else { 6.0 })
+        .gap(7.0)
+        .radius(r::MD)
+        .items_start()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.muted.alpha(0.40))
+        .child(todo_status_button(todo))
+        .child(body)
+        .child(row_action(
+            format!("{prefix}-unassign-{}", todo.id),
+            &kit_icons::CLOSE,
+            format!("Unassign {}", todo.title),
+            "Unassign",
+            mobile,
+            move |st: &mut AppState| st.unassign_session_todo(&unassign_id),
+        ))
+}
+
+/// `ContextScratchpadRow.vue`: note icon, title (muted with "Archived" once archived), Detach.
+pub(crate) fn scratchpad_row(pad: &Scratchpad, prefix: &str, dense: bool, mobile: bool) -> El {
+    let c = theme::c();
+    let id = pad.id.clone();
+    let detach_id = pad.id.clone();
+    let archived = pad.status == ScratchpadStatus::Archived;
+    row()
+        .key(format!("{prefix}-{}", pad.id))
+        .hover_group()
+        .w_full()
+        .min_w(0.0)
+        .pr(4.0)
+        .radius(r::MD)
+        .center_y()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.muted.alpha(0.40))
+        .child(
+            row()
+                .key(format!("{prefix}-open-{}", pad.id))
+                .role("link")
+                .label(format!("Open {}", pad.title))
+                .focusable(true)
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(if mobile { 44.0 } else { 0.0 })
+                .px(8.0)
+                .py(if dense { 4.0 } else { 6.0 })
+                .gap(10.0)
+                .center_y()
+                .on_press_tx(move |st: &mut AppState, tx| {
+                    tx.instant();
+                    st.close_context_popover();
+                    st.select_scratchpad(&id);
+                    st.context.page = ProjectPageKind::Scratchpads;
+                    st.open_tab(Tab::ProjectPages);
+                })
+                .child(icon(&icons::NOTE, 14.0).color(c.text_muted))
+                .child(
+                    text(pad.title.clone())
+                        .font(row_text())
+                        .color(if archived { c.text_muted } else { c.primary })
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .children(archived.then(|| {
+                    text("Archived")
+                        .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                        .color(c.text_muted.alpha(0.80))
+                        .single_line()
+                })),
+        )
+        .child(row_action(
+            format!("{prefix}-detach-{}", pad.id),
+            &kit_icons::CLOSE,
+            format!("Detach {}", pad.title),
+            "Detach",
+            mobile,
+            move |st: &mut AppState| st.detach_session_scratchpad(&detach_id),
+        ))
+}
+
+/// `linkLabel`: an issue or PR's identifier, else its title, else the URL's host.
+pub(crate) fn link_label(reference: &Reference) -> String {
+    reference
+        .identifier
+        .clone()
+        .or_else(|| reference.title.clone())
+        .unwrap_or_else(|| host_of(&reference.url))
+}
+
+/// `linkDetail`: the title beside an identifier, else the URL's host.
+fn link_detail(reference: &Reference) -> String {
+    match (&reference.identifier, &reference.title) {
+        (Some(_), Some(title)) => title.clone(),
+        _ => host_of(&reference.url),
     }
-    match reference.provider.as_str() {
-        "github" => ("GH", c.primary),
-        "linear" => ("LIN", rune::color::hex("#c084fc").unwrap_or(c.accent_blue)),
-        _ => ("WEB", c.accent_blue),
-    }
+}
+
+/// `ContextLinkRow.vue`: link icon, medium label and muted detail; Detach on hover.
+pub(crate) fn link_row(reference: &Reference, prefix: &str, dense: bool, mobile: bool) -> El {
+    let c = theme::c();
+    let url = reference.url.clone();
+    let detach_id = reference.id.clone();
+    let label = link_label(reference);
+    row()
+        .key(format!("{prefix}-{}", reference.id))
+        .hover_group()
+        .w_full()
+        .min_w(0.0)
+        .pr(4.0)
+        .radius(r::MD)
+        .center_y()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.muted.alpha(0.40))
+        .child(
+            row()
+                .key(format!("{prefix}-open-{}", reference.id))
+                .role("link")
+                .label(format!("Open {label}"))
+                .help(reference.url.clone())
+                .focusable(true)
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(if mobile { 44.0 } else { 0.0 })
+                .px(8.0)
+                .py(if dense { 4.0 } else { 6.0 })
+                .gap(10.0)
+                .center_y()
+                .on_press_tx(move |_: &mut AppState, tx| {
+                    let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
+                })
+                .child(icon(&icons::LINK, 14.0).color(c.text_muted))
+                .child(
+                    text(label.clone())
+                        .font(TextStyle::new(13.0, 500.0).lh(20.0))
+                        .color(c.primary)
+                        .shrink()
+                        .min_w(0.0)
+                        .max_w(176.0)
+                        .truncate(),
+                )
+                .child(
+                    text(link_detail(reference))
+                        .font(ty::caption())
+                        .color(c.text_muted)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        )
+        .child(row_action(
+            format!("{prefix}-detach-{}", reference.id),
+            &kit_icons::CLOSE,
+            format!("Detach {label}"),
+            "Detach",
+            mobile,
+            move |st: &mut AppState| st.detach_link(&detach_id),
+        ))
 }
 
 fn host_of(url: &str) -> String {

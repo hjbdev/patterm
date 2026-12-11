@@ -1,17 +1,22 @@
 //! Streaming agent conversation view styled after Patterm's Vue transcript & floating composer.
 
-use patterm_protocol::context::TodoStatus;
-use rune::{Color, Cx, El, GrowthSpec, Icon, ScrollSpec, col, el, icon, row, spacer, text};
-use rune_kit::{Kit, Placement, Popover};
+use patterm_protocol::context::{ScratchpadStatus, TodoStatus};
+use rune::{Color, Cx, El, GrowthSpec, Icon, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune_kit::{Kit, Placement, Popover, TextInput};
 
 use crate::components;
+use crate::components::chips::context_chip_state;
 use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 use crate::ds::{r, sz, ty};
-use crate::state::palette::ContextPopover;
-use crate::state::{AppState, Tab};
+use crate::state::palette::{AddStep, ContextPopover};
+use crate::state::{AppState, SessionEntry};
 use crate::theme::{self, icons};
 use crate::views::composer;
+use crate::views::context_sidebar::{self as ctx, icons as ctx_icons};
 use crate::views::conversation_cards;
+
+/// Key of the transcript's scroll viewport, for the jump-to-end button.
+const TRANSCRIPT_SCROLL: &str = "conv-transcript-scroll";
 
 pub fn view(
     s: &AppState,
@@ -21,150 +26,7 @@ pub fn view(
     layer: &mut Vec<El>,
 ) -> El {
     let c = theme::c();
-    let session = s.active_session();
-    let title = session
-        .map(|it| it.title.clone())
-        .unwrap_or_else(|| "Conversation".into());
-    let host = session.and_then(|it| it.host.clone());
-    let status_label = session.and_then(|it| it.status_label.clone());
-
-    let active_proj_id = s.selected_project_id.as_deref();
-    let proc_count = s
-        .processes
-        .iter()
-        .filter(|p| active_proj_id.is_none_or(|pid| p.project_id == pid))
-        .count();
-
-    let h_pad = if mobile { 12.0 } else { 24.0 };
-
-    // Vue `ContextHeader.vue:7-15`: borderless on `#151515`, title `15.5/500` (phone `16/500`)
-    // + optional HostBadge + full StatusLabelPill (no status dot beside title).
-    let mut title_row = row()
-        .key("conv-title-row")
-        .w_full()
-        .gap(8.0)
-        .center_y();
-    if mobile {
-        title_row = title_row.child(super::mobile_back_btn());
-    }
-    title_row = title_row
-        .child(
-            text(title)
-                .font(if mobile {
-                    ty::context_header_mobile()
-                } else {
-                    ty::context_header()
-                })
-                .color(c.primary)
-                .shrink()
-                .truncate(),
-        )
-        .children(host.as_ref().map(|h| components::host_badge(h)))
-        .children(
-            status_label
-                .as_ref()
-                .map(|label| components::status_label_pill(label, false)),
-        );
-
-    let mut chips = row()
-        .key("conv-context-chips")
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y();
-    // Wrapping keeps a 390px phone's strip inside the header instead of clipping its last
-    // chip; the agent's state shows in the composer and the docked card, not as a chip.
-    chips = chips.flex_wrap();
-    let wt_items = popover_worktrees(s);
-    if !wt_items.is_empty() {
-        let label = if wt_items.len() == 1 {
-            "1 worktree".to_owned()
-        } else {
-            format!("{} worktrees", wt_items.len())
-        };
-        let open = s.nav.popover == Some(ContextPopover::Worktrees);
-        let chip = theme::context_chip(&icons::FOLDER_GIT_2, label, open, |st: &mut AppState| {
-            st.toggle_context_popover(ContextPopover::Worktrees)
-        })
-        .key("conv-chip-worktrees");
-        chips = chips.child(context_popover(
-            ContextPopover::Worktrees,
-            open,
-            chip,
-            worktree_rows(&wt_items),
-            k,
-            mobile,
-            layer,
-        ));
-    }
-    if proc_count > 0 {
-        let label = if proc_count == 1 {
-            s.processes
-                .iter()
-                .find(|p| active_proj_id.is_none_or(|pid| p.project_id == pid))
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| "1 server".to_owned())
-        } else {
-            format!("{proc_count} servers")
-        };
-        chips = chips.child(theme::context_chip(
-            &icons::MONITOR_PLAY,
-            label,
-            false,
-            |st: &mut AppState| {
-                st.open_tab(Tab::Terminal);
-            },
-        ));
-    }
-    let todo_items = popover_todos(s);
-    if !todo_items.is_empty() {
-        let label = if todo_items.len() == 1 {
-            "1 todo".to_owned()
-        } else {
-            format!("{} todos", todo_items.len())
-        };
-        let open = s.nav.popover == Some(ContextPopover::Todos);
-        let chip = theme::context_chip(&icons::LIST_TODO, label, open, |st: &mut AppState| {
-            st.toggle_context_popover(ContextPopover::Todos)
-        })
-        .key("conv-chip-todos");
-        chips = chips.child(context_popover(
-            ContextPopover::Todos,
-            open,
-            chip,
-            todo_rows(&todo_items),
-            k,
-            mobile,
-            layer,
-        ));
-    }
-    chips = chips.child(theme::context_chip(
-        &icons::CUBE,
-        if s.inline_figure_open {
-            "Hide figure"
-        } else {
-            "Figure"
-        },
-        s.inline_figure_open,
-        |st: &mut AppState| {
-            st.inline_figure_open = !st.inline_figure_open;
-        },
-    ));
-    chips = chips.child(add_chip(s.context.sidebar_open));
-
-    let header = col()
-        .key("conv-header")
-        .w_full()
-        .max_w(sz::CONVERSATION_MAX_W)
-        .self_center()
-        .px(h_pad)
-        .pt(if mobile { 6.0 } else { 16.0 })
-        .pb(12.0)
-        .gap(if mobile { 8.0 } else { 6.0 })
-        .fill(c.surface)
-        .child(title_row)
-        .children(goal_line(s, mobile))
-        .child(chips);
+    let header = header(s, k, mobile, layer);
 
     let md_style = theme::patterm_markdown_style(k);
     let items: Vec<TranscriptItem<'_>> = s
@@ -195,68 +57,66 @@ pub fn view(
         },
     );
 
-    let empty_notice = s.messages.is_empty().then(|| {
-        let (msg, color) = if s.conversation_loading {
-            ("Loading conversation...".to_owned(), c.text_muted)
-        } else if let Some(err) = &s.conversation_error {
-            (err.clone(), c.danger)
-        } else {
-            ("No messages yet".to_owned(), c.text_muted)
-        };
-        col()
-            .key("conv-empty")
-            .w_full()
-            .py(36.0)
-            .center()
-            .child(
-                text(msg)
-                    .font(ty::body())
-                    .color(color)
-                    .wrap(),
-            )
-    });
+    // `ConversationTranscript.vue` shows no placeholder while loading or empty, only a failed
+    // read.
+    let error_notice = s
+        .messages
+        .is_empty()
+        .then_some(())
+        .and(s.conversation_error.as_ref())
+        .map(|err| {
+            col()
+                .key("conv-error")
+                .w_full()
+                .py(36.0)
+                .center()
+                .child(text(err.clone()).font(ty::body()).color(c.danger).wrap())
+        });
 
-    let transcript = col()
-        .key("conv-transcript-scroll")
+    let scroll = col()
+        .key(TRANSCRIPT_SCROLL)
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
         .w_full()
         .scroll(ScrollSpec::stick_bottom())
+        .on_scroll_tail_gap_if(120.0, |st: &mut AppState, far| {
+            let changed = st.nav.transcript_far != far;
+            st.nav.transcript_far = far;
+            changed
+        })
         .child(
             col()
                 .key("conv-transcript-col")
                 .w_full()
                 .max_w(sz::CONVERSATION_MAX_W)
                 .self_center()
-                .px(if mobile { 14.0 } else { 24.0 })
+                .px(16.0)
                 .pt(8.0)
                 .pb(20.0)
                 .gap(16.0)
                 .animated_changes()
                 .growth(GrowthSpec::default())
-                .children(empty_notice)
-                .children(grouped_rows)
-                .children(s.inline_figure_open.then(|| {
-                    col()
-                        .key("conv-inline-figure")
-                        .w_full()
-                        .min_w(0.0)
-                        .pt(4.0)
-                        .arrives_whole()
-                        .child(s.figure.view(cx))
-                })),
+                .children(error_notice)
+                .children(grouped_rows),
         );
+
+    let transcript = col()
+        .key("conv-transcript")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .w_full()
+        .child(scroll)
+        .children(s.nav.transcript_far.then(jump_to_end));
 
     let composer_region = {
         let (window_w, window_h) = cx.window_size();
-        let cards_max_h = if conversation_cards::docked(s, mobile) {
-            // A docked card stands in for the composer: `max-sm:max-h-[calc(75vh-1rem)]`.
-            (window_h * 0.75 - 16.0).max(340.0)
-        } else if mobile {
-            340.0
+        // The card stack: `max-h-[55vh]`, on a phone `max-h-[calc(75vh-1rem)]`.
+        let cards_max_h = if mobile || conversation_cards::docked(s, mobile) && window_w < 640.0 {
+            (window_h * 0.75 - 16.0).max(240.0)
         } else {
-            (window_h - 320.0).clamp(280.0, 900.0)
+            (window_h * 0.55).max(240.0)
         };
         composer::region(s, k, mobile, cards_max_h, window_w < 1080.0, layer)
     };
@@ -274,8 +134,234 @@ pub fn view(
         .child(composer_region)
 }
 
-/// `ContextHeader.vue` goal line: the recap's one line in `13.5px` muted with a 14px chevron at
-/// 50%; pressing it shows the whole line.
+/// `MessageScrollerButton direction="end"`: an outline round `ArrowDown` button centred
+/// `bottom-4` over the transcript once the reader scrolls up from the end.
+fn jump_to_end() -> El {
+    let c = theme::c();
+    row()
+        .key("conv-jump-row")
+        .pin(Some(0.0), None, Some(0.0), Some(16.0))
+        .h(32.0)
+        .center()
+        .child(
+            row()
+                .key("conv-jump-end")
+                .hover_group()
+                .role("button")
+                .label("Scroll to end")
+                .help("Scroll to end")
+                .focusable(true)
+                .w(32.0)
+                .h(32.0)
+                .radius(r::FULL)
+                .center()
+                .fill(c.surface)
+                .border(1.0, c.border)
+                .hover_fill(c.muted)
+                .press_scale(0.95)
+                .on_press_tx(|st: &mut AppState, tx| {
+                    st.nav.transcript_far = false;
+                    tx.scroll_to_bottom(TRANSCRIPT_SCROLL);
+                })
+                .child(icon(&icons::ARROW_DOWN, 16.0).color(c.primary)),
+        )
+}
+
+/// `ContextHeader.vue`: the agent's name, its goal line, then a chip per kind of thing attached
+/// to it in a fixed order (worktrees, links, servers, agents, todos, scratchpads) and `+`.
+fn header(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
+    let c = theme::c();
+    let session = s.active_session();
+    let title = session
+        .map(|it| it.title.clone())
+        .unwrap_or_else(|| "Conversation".into());
+    // A host the project already names stays off the title.
+    let project_host = s.active_project().and_then(|p| p.host.clone());
+    let host = session
+        .and_then(|it| it.host.clone())
+        .filter(|h| s.nav.sidebar.all_agents || mobile || Some(h) != project_host.as_ref());
+    let status_label = session.and_then(|it| it.status_label.clone());
+
+    let mut title_row = row()
+        .key("conv-title-row")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .center_y();
+    if mobile {
+        title_row = title_row.child(super::mobile_back_btn());
+    }
+    title_row = title_row.child(
+        row()
+            .key("conv-title")
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(title)
+                    .font(if mobile {
+                        ty::context_header_mobile()
+                    } else {
+                        ty::context_header()
+                    })
+                    .color(c.primary)
+                    .shrink()
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .children(host.as_deref().map(components::host_badge))
+            .children(
+                status_label
+                    .as_ref()
+                    .map(|label| components::status_label_pill(label, false).ml(2.0)),
+            ),
+    );
+
+    let chips = session.map(|sess| chips(s, sess, k, mobile, layer));
+
+    col()
+        .key("conv-header")
+        .w_full()
+        .max_w(sz::CONVERSATION_MAX_W)
+        .self_center()
+        .px(if mobile { 12.0 } else { 16.0 })
+        .pt(if mobile { 6.0 } else { 16.0 })
+        .pb(if mobile { 10.0 } else { 12.0 })
+        .fill(c.surface)
+        .child(title_row)
+        .children(goal_line(s, mobile))
+        .children(chips)
+}
+
+/// `counted(n, one, many)`.
+fn counted(n: usize, one: &str, many: &str) -> String {
+    if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
+}
+
+fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
+    let ctx_state = &s.context;
+    // Lists open in the Session context panel count as pinned beside the conversation.
+    let pinned = ctx_state.sidebar_open && !mobile;
+    let open = |which| s.nav.popover == Some(which);
+    let mut strip = row()
+        .key("conv-context-chips")
+        .w_full()
+        .min_w(0.0)
+        .mt(if mobile { 6.0 } else { 10.0 })
+        .gap(6.0)
+        .center_y()
+        // Wrapping keeps a 390px phone's strip inside the header instead of clipping it.
+        .flex_wrap();
+
+    let mut chip = |which: ContextPopover, glyph: &'static Icon, label: String, pin: bool, rows: Vec<El>| -> El {
+        let is_open = open(which);
+        let trigger = context_chip_state(glyph, label, is_open, pin, move |st: &mut AppState| {
+            st.toggle_context_popover(which)
+        })
+        .key(format!("conv-chip-{}", which.title().to_lowercase()));
+        context_popover(which, is_open, trigger, rows, k, mobile, layer)
+    };
+
+    if !ctx_state.session_worktrees.is_empty() {
+        let rows = worktree_rows(s, mobile);
+        strip = strip.child(chip(
+            ContextPopover::Worktrees,
+            &icons::FOLDER_GIT_2,
+            counted(ctx_state.session_worktrees.len(), "worktree", "worktrees"),
+            pinned,
+            rows,
+        ));
+    }
+
+    let pages: Vec<_> = ctx_state
+        .session_references
+        .iter()
+        .filter(|r| r.resource_type != "preview")
+        .collect();
+    if !pages.is_empty() {
+        let label = if pages.len() == 1 {
+            ctx::link_label(pages[0])
+        } else {
+            format!("{} links", pages.len())
+        };
+        let rows = link_rows(s, mobile);
+        strip = strip.child(chip(ContextPopover::Links, &icons::LINK_2, label, pinned, rows));
+    }
+
+    let servers = s.family_servers(&sess.id);
+    if !servers.is_empty() {
+        let label = if servers.len() == 1 {
+            servers[0].label.clone()
+        } else {
+            counted(servers.len(), "server", "servers")
+        };
+        let rows = server_rows(&servers, mobile);
+        strip = strip.child(chip(ContextPopover::Servers, &icons::MONITOR_PLAY, label, false, rows));
+    }
+
+    let agents = s.family_agents(&sess.id);
+    if !agents.is_empty() {
+        let is_root = s.family_root_id(&sess.id) == sess.id;
+        let label = if is_root {
+            counted(agents.len(), "subagent", "subagents")
+        } else {
+            counted(agents.len(), "agent", "agents")
+        };
+        let rows = agent_rows(sess, &agents, mobile);
+        strip = strip.child(chip(ContextPopover::Agents, &icons::WORKFLOW, label, false, rows));
+    }
+
+    let open_todos = ctx_state
+        .session_todos
+        .iter()
+        .filter(|t| t.status != TodoStatus::Completed)
+        .count();
+    if open_todos > 0 {
+        let rows = ctx_state
+            .session_todos
+            .iter()
+            .map(|t| ctx::todo_row(t, "ctx-pop-todo", true, mobile))
+            .collect();
+        strip = strip.child(chip(
+            ContextPopover::Todos,
+            &icons::LIST_TODO,
+            counted(open_todos, "todo", "todos"),
+            pinned,
+            rows,
+        ));
+    }
+
+    if !ctx_state.session_scratchpads.is_empty() {
+        let rows = ctx_state
+            .session_scratchpads
+            .iter()
+            .map(|p| ctx::scratchpad_row(p, "ctx-pop-pad", true, mobile))
+            .collect();
+        strip = strip.child(chip(
+            ContextPopover::Scratchpads,
+            &icons::NOTEBOOK_PEN,
+            counted(ctx_state.session_scratchpads.len(), "scratchpad", "scratchpads"),
+            pinned,
+            rows,
+        ));
+    }
+
+    let add_open = open(ContextPopover::Add);
+    let add_rows = add_rows(s, k, mobile);
+    strip.child(context_popover(
+        ContextPopover::Add,
+        add_open,
+        add_chip(add_open, mobile),
+        add_rows,
+        k,
+        mobile,
+        layer,
+    ))
+}
+
+/// `ContextHeader.vue:18-27` goal line: the recap's one line in `13.5px` muted with a 14px
+/// chevron at 50% that lifts to 100% on hover; pressing it shows the whole recap.
 fn goal_line(s: &AppState, mobile: bool) -> Option<El> {
     if mobile {
         return None;
@@ -286,280 +372,414 @@ fn goal_line(s: &AppState, mobile: bool) -> Option<El> {
     let label = text(goal)
         .font(ty::sub_135())
         .color(if open { c.text_soft } else { c.text_muted })
+        .group_color(c.text_soft)
         .shrink()
         .min_w(0.0);
     Some(
         row()
             .key("conv-goal")
+            .hover_group()
             .role("button")
             .label("Goal")
+            .checked(open)
             .focusable(true)
             .min_w(0.0)
+            .mt(4.0)
             .gap(4.0)
             .items_start()
             .radius(r::BASE)
-            .on_press(|st: &mut AppState| st.nav.goal_open = !st.nav.goal_open)
+            .on_press_tx(|st: &mut AppState, tx| {
+                tx.instant();
+                st.nav.goal_open = !st.nav.goal_open;
+            })
             .child(if open { label.wrap() } else { label.truncate() })
             .child(
-                col()
-                    .pt(3.0)
-                    .child(icon(&icons::CHEVRON_DOWN, 14.0).color(c.text_muted.alpha(0.50))),
+                col().pt(3.0).child(
+                    icon(
+                        if open {
+                            &icons::CHEVRON_UP
+                        } else {
+                            &icons::CHEVRON_DOWN
+                        },
+                        14.0,
+                    )
+                    .color(c.text_muted)
+                    .group_opacity(0.50, 1.0),
+                ),
             ),
     )
 }
 
-/// The `+` chip that adds context (`w-7 h-[30px] rounded-md`).
-fn add_chip(open: bool) -> El {
+/// The `+` chip (`ADD_CHIP`: `w-7 h-[30px]`, on a phone `w-8 h-8`) with a 16px `Plus` in
+/// `foreground/85`; it opens "Add to this agent".
+fn add_chip(open: bool, mobile: bool) -> El {
     let c = theme::c();
     row()
         .key("conv-chip-add")
         .role("button")
-        .label("Add context")
-        .help("Add a todo, scratchpad, link or worktree")
+        .label("Add a worktree, todo, scratchpad or link")
+        .help("Add a worktree, todo, scratchpad or link")
+        .checked(open)
         .focusable(true)
-        .w(28.0)
-        .h(sz::CONTEXT_CHIP_H)
+        .w(if mobile { 32.0 } else { 28.0 })
+        .h(if mobile { 32.0 } else { sz::CONTEXT_CHIP_H })
         .radius(r::MD)
         .center()
         .fill(if open { c.chip_active } else { c.chip_bg })
-        .hover_fill(c.chip_hover)
+        .hover_fill(if open { c.chip_active } else { c.chip_hover })
         .press_fill(c.chip_active)
         .press_scale(0.96)
-        .on_press(|st: &mut AppState| {
-            st.context.sidebar_open = !st.context.sidebar_open;
-            if st.context.sidebar_open {
-                st.ensure_session_context_loaded();
-                st.ensure_context_loaded();
-            }
+        .on_press_tx(|st: &mut AppState, tx| {
+            tx.instant();
+            st.toggle_context_popover(ContextPopover::Add);
         })
-        .child(icon(&icons::PLUS, 14.0).color(c.text_muted))
+        .child(icon(&icons::PLUS, 16.0).color(c.text_soft))
 }
 
-struct WorktreeItem {
-    id: String,
-    name: String,
-    stats: Option<(u64, u64)>,
-}
-
-/// The agent's worktrees from its session context, else the project's.
-fn popover_worktrees(s: &AppState) -> Vec<WorktreeItem> {
-    let short = |branch: &str| branch.rsplit('/').next().unwrap_or(branch).to_owned();
-    if !s.context.session_worktrees.is_empty() {
-        return s
-            .context
-            .session_worktrees
-            .iter()
-            .map(|w| WorktreeItem {
-                id: w.id.clone(),
-                name: w
-                    .branch
-                    .as_deref()
-                    .map(short)
-                    .unwrap_or_else(|| "Detached HEAD".into()),
-                stats: s.nav.worktree_stats.get(&w.id).copied(),
-            })
-            .collect();
-    }
-    let pid = s.selected_project_id.as_deref();
-    s.worktrees
-        .iter()
-        .filter(|w| pid.is_none_or(|p| w.project_id == p))
-        .map(|w| WorktreeItem {
-            id: w.id.clone(),
-            name: short(&w.branch),
-            stats: s.nav.worktree_stats.get(&w.id).copied(),
-        })
-        .collect()
-}
-
-struct TodoItem {
-    id: String,
-    title: String,
-    status: TodoStatus,
-    waiting_on: Option<String>,
-}
-
-/// The agent's open todos, else the project's open todos.
-fn popover_todos(s: &AppState) -> Vec<TodoItem> {
-    let source = if s.context.session_todos.is_empty() {
-        &s.context.todos
-    } else {
-        &s.context.session_todos
-    };
-    source
-        .iter()
-        .filter(|t| t.status != TodoStatus::Completed)
-        .map(|t| TodoItem {
-            id: t.id.clone(),
-            title: t.title.clone(),
-            status: t.status,
-            waiting_on: t
-                .blocked
-                .then(|| t.blockers.iter().find(|b| b.status != TodoStatus::Completed))
-                .flatten()
-                .map(|b| format!("Waiting on {}", b.title)),
-        })
-        .collect()
-}
-
-fn pop_row(key: String, glyph: El, label: String, sub: Option<String>, trailing: Option<El>) -> El {
+/// `ROW` in `ContextList.vue` / `ContextHeader.vue`: `min-h-8 px-2 py-1 gap-2.5 rounded-md
+/// text-[13px] hover:bg-muted/40`, on a phone `min-h-11`.
+fn list_row(key: String, label: String, mobile: bool) -> El {
     let c = theme::c();
     row()
         .key(key)
         .role("button")
-        .label(label.clone())
+        .label(label)
         .focusable(true)
         .w_full()
-        .min_h(sz::BTN_SM)
+        .min_w(0.0)
+        .min_h(if mobile { 44.0 } else { 32.0 })
         .px(8.0)
-        .py(5.0)
+        .py(4.0)
         .gap(10.0)
-        .radius(r::SM)
-        .items_start()
-        .hover_fill(c.muted.alpha(0.60))
-        .child(col().h(20.0).center().child(glyph))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .child(
-                    text(label)
-                        .font(ty::ui_row())
-                        .color(c.text_soft)
-                        .w_full()
-                        .truncate(),
-                )
-                .children(sub.map(|sub| {
-                    text(sub)
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .w_full()
-                        .truncate()
-                })),
-        )
-        .children(trailing)
+        .radius(r::MD)
+        .center_y()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.muted.alpha(0.40))
 }
 
-fn diff_stat(adds: u64, dels: u64) -> El {
-    let c = theme::c();
-    row()
-        .h(20.0)
-        .gap(6.0)
-        .center_y()
-        .child(
-            text(format!("+{adds}"))
-                .font(ty::mono_xs())
-                .color(c.success)
-                .single_line(),
-        )
-        .child(
-            text(format!("-{dels}"))
-                .font(ty::mono_xs())
-                .color(c.diff_remove)
-                .single_line(),
-        )
+fn row_label(label: String, color: Color) -> El {
+    text(label)
+        .font(TextStyle::new(13.0, 400.0).lh(20.0))
+        .color(color)
+        .shrink()
+        .min_w(0.0)
+        .truncate()
 }
 
-fn action_row(key: &str, label: &str, on_press: impl Fn(&mut AppState) + 'static) -> El {
+/// `SEPARATOR`: `mx-2 my-1 h-px bg-white/[0.07]`.
+fn separator(key: &str) -> El {
     let c = theme::c();
-    row()
-        .key(key.to_owned())
-        .role("button")
-        .label(label.to_owned())
-        .focusable(true)
-        .w_full()
-        .h(sz::BTN_SM)
-        .px(8.0)
-        .gap(10.0)
-        .radius(r::SM)
-        .center_y()
-        .hover_fill(c.muted.alpha(0.60))
-        .on_press(on_press)
+    el().key(key.to_owned())
+        .mx(8.0)
+        .my(4.0)
+        .h(1.0)
+        .fill(c.border_shell)
+        .a11y_hidden()
+}
+
+/// `ADD_ROW`: a muted `+` row at the foot of a list.
+fn add_row(key: &str, label: &str, mobile: bool, on_press: impl Fn(&mut AppState) + 'static) -> El {
+    let c = theme::c();
+    list_row(key.to_owned(), label.to_owned(), mobile)
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            on_press(st);
+        })
         .child(icon(&icons::PLUS, 14.0).color(c.text_muted))
-        .child(
-            text(label.to_owned())
-                .font(ty::ui_row())
-                .color(c.text_muted)
-                .single_line(),
-        )
+        .child(row_label(label.to_owned(), c.text_muted))
 }
 
-fn worktree_rows(items: &[WorktreeItem]) -> Vec<El> {
-    let c = theme::c();
-    let mut rows: Vec<El> = items
+fn worktree_rows(s: &AppState, mobile: bool) -> Vec<El> {
+    let mut rows: Vec<El> = s
+        .context
+        .session_worktrees
         .iter()
-        .map(|w| {
-            let id = w.id.clone();
-            pop_row(
-                format!("ctx-pop-wt-{}", w.id),
-                icon(&icons::GIT_BRANCH, 14.0).color(c.text_muted),
-                w.name.clone(),
-                None,
-                w.stats.map(|(a, d)| diff_stat(a, d)),
-            )
-            .on_press_tx(move |st: &mut AppState, tx| {
-                tx.instant();
-                st.close_context_popover();
-                st.open_session_worktree(&id);
-            })
-        })
+        .map(|wt| ctx::worktree_row(s, wt, "ctx-pop-wt", true, mobile))
         .collect();
-    rows.push(el().w_full().h(1.0).my(4.0).fill(c.border_shell).a11y_hidden());
-    rows.push(action_row("ctx-pop-wt-link", "Link a worktree", |st: &mut AppState| {
-        st.tab_context_popover(ContextPopover::Worktrees)
+    rows.push(separator("ctx-pop-wt-sep"));
+    rows.push(add_row("ctx-pop-wt-link", "Link a worktree", mobile, |st| {
+        st.nav.popover = Some(ContextPopover::Add);
+        st.choose_add_step(Some(AddStep::Worktree));
     }));
     rows
 }
 
-fn todo_glyph(status: TodoStatus, blocked: bool) -> El {
+fn link_rows(s: &AppState, mobile: bool) -> Vec<El> {
+    let mut rows: Vec<El> = s
+        .context
+        .session_references
+        .iter()
+        .filter(|r| r.resource_type != "preview")
+        .map(|r| ctx::link_row(r, "ctx-pop-link", true, mobile))
+        .collect();
+    rows.push(separator("ctx-pop-link-sep"));
+    rows.push(add_row("ctx-pop-link-add", "Add a link", mobile, |st| {
+        st.nav.popover = Some(ContextPopover::Add);
+        st.choose_add_step(Some(AddStep::Link));
+    }));
+    rows
+}
+
+/// `ContextList.vue` servers: status, name and `:port`; Terminal logs and Open in browser.
+fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) -> Vec<El> {
     let c = theme::c();
-    let (glyph, color): (&'static Icon, Color) = if blocked {
-        (&icons::CIRCLE_SLASH, c.warning)
-    } else {
-        match status {
-            TodoStatus::InProgress => (&icons::CIRCLE_DOT, c.primary),
-            TodoStatus::Completed => (&icons::CIRCLE_CHECK, c.success),
-            TodoStatus::Backlog | TodoStatus::Open => (&icons::CIRCLE, c.text_muted),
-        }
+    servers
+        .iter()
+        .map(|server| {
+            let pty = server.pty_process_id.clone();
+            let url = server.url.clone();
+            let open_pty = pty.clone();
+            let open_url = url.clone();
+            let lead = match &server.activity {
+                Some(activity) => theme::status_dot(activity),
+                None => icon(&icons::MONITOR_PLAY, 14.0).color(c.text_muted),
+            };
+            let main = list_row(
+                format!("ctx-pop-srv-open-{}", server.key),
+                format!("Open {}", server.label),
+                mobile,
+            )
+            .grow(1.0)
+            .hover_fill(Color::TRANSPARENT)
+            .on_press_tx(move |st: &mut AppState, tx| {
+                tx.instant();
+                st.close_context_popover();
+                if let Some(url) = &open_url {
+                    let _ = tx.open_url_then(url, |_: &mut AppState, _res, _tx| {});
+                } else if let Some(pty) = &open_pty {
+                    st.select_pty(pty);
+                }
+            })
+            .child(lead)
+            .child(row_label(server.label.clone(), c.primary))
+            .children(server.port.as_ref().map(|port| {
+                text(format!(":{port}"))
+                    .font(ty::mono_sm())
+                    .color(c.text_muted)
+                    .single_line()
+            }));
+            let action = |key: String, glyph: &'static Icon, label: String, help: &'static str| {
+                row()
+                    .key(key)
+                    .role("button")
+                    .label(label)
+                    .help(help)
+                    .focusable(true)
+                    .w(24.0)
+                    .h(24.0)
+                    .radius(r::BASE)
+                    .center()
+                    .fill(Color::TRANSPARENT)
+                    .hover_fill(c.muted.alpha(0.60))
+                    .child(icon(glyph, 14.0).color(c.text_muted.alpha(0.80)))
+            };
+            row()
+                .key(format!("ctx-pop-srv-{}", server.key))
+                .w_full()
+                .min_w(0.0)
+                .pr(4.0)
+                .gap(2.0)
+                .radius(r::MD)
+                .center_y()
+                .fill(Color::TRANSPARENT)
+                .hover_fill(c.muted.alpha(0.40))
+                .child(main)
+                .children(pty.map(|pty| {
+                    action(
+                        format!("ctx-pop-srv-logs-{}", server.key),
+                        &icons::SQUARE_TERMINAL,
+                        format!("Open {} terminal logs", server.label),
+                        "Terminal logs",
+                    )
+                    .on_press_tx(move |st: &mut AppState, tx| {
+                        tx.instant();
+                        st.close_context_popover();
+                        st.select_pty(&pty);
+                    })
+                }))
+                .children(url.map(|url| {
+                    action(
+                        format!("ctx-pop-srv-browser-{}", server.key),
+                        &icons::ARROW_UP_RIGHT,
+                        format!("Open {} in the browser", server.label),
+                        "Open in browser",
+                    )
+                    .on_press_tx(move |_: &mut AppState, tx| {
+                        let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
+                    })
+                }))
+        })
+        .collect()
+}
+
+/// `ContextList.vue` agents: the rest of the family with their status and host.
+fn agent_rows(sess: &SessionEntry, agents: &[&SessionEntry], mobile: bool) -> Vec<El> {
+    let c = theme::c();
+    agents
+        .iter()
+        .map(|member| {
+            let id = member.id.clone();
+            list_row(format!("ctx-pop-agent-{}", member.id), member.title.clone(), mobile)
+                .on_press_tx(move |st: &mut AppState, tx| {
+                    tx.instant();
+                    st.close_context_popover();
+                    st.select_session(&id);
+                })
+                .child(theme::status_dot(&member.activity))
+                .child(row_label(member.title.clone(), c.primary).grow(1.0))
+                .children(
+                    member
+                        .host
+                        .as_deref()
+                        .filter(|h| sess.host.as_deref() != Some(*h))
+                        .map(components::host_badge),
+                )
+        })
+        .collect()
+}
+
+/// The `+` chip's list: Worktree, Todo, Scratchpad and Link, each opening its picker.
+fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
+    let c = theme::c();
+    let Some(step) = s.nav.add_step else {
+        let item = |step: AddStep, glyph: &'static Icon, label: &str| {
+            list_row(format!("ctx-add-{}", label.to_lowercase()), label.to_owned(), mobile)
+                .on_press_tx(move |st: &mut AppState, tx| {
+                    tx.instant();
+                    st.choose_add_step(Some(step));
+                })
+                .child(icon(glyph, 14.0).color(c.text_muted))
+                .child(row_label(label.to_owned(), c.primary))
+        };
+        return vec![
+            item(AddStep::Worktree, &icons::FOLDER_GIT_2, "Worktree"),
+            item(AddStep::Todo, &icons::LIST_TODO, "Todo"),
+            item(AddStep::Scratchpad, &icons::NOTEBOOK_PEN, "Scratchpad"),
+            item(AddStep::Link, &icons::LINK_2, "Link"),
+        ];
     };
-    icon(glyph, 16.0).color(color)
-}
 
-fn todo_rows(items: &[TodoItem]) -> Vec<El> {
-    let c = theme::c();
-    let mut rows: Vec<El> = items
-        .iter()
-        .map(|t| {
-            let id = t.id.clone();
-            pop_row(
-                format!("ctx-pop-todo-{}", t.id),
-                todo_glyph(t.status, t.waiting_on.is_some()),
-                t.title.clone(),
-                t.waiting_on.clone(),
-                None,
-            )
-            .on_press_tx(move |st: &mut AppState, tx| {
+    let (title, empty) = match step {
+        AddStep::Worktree => ("Link a worktree", "This project has no worktrees."),
+        AddStep::Todo => ("Assign a todo", "No todos found."),
+        AddStep::Scratchpad => ("Attach a scratchpad", "No scratchpads found."),
+        AddStep::Link => ("Add a link", ""),
+    };
+    let mut rows = vec![
+        list_row("ctx-add-back".into(), "Back".into(), mobile)
+            .on_press_tx(|st: &mut AppState, tx| {
                 tx.instant();
-                st.close_context_popover();
-                st.open_session_todo(&id);
-                st.open_tab(Tab::ProjectPages);
+                st.choose_add_step(None);
             })
-        })
-        .collect();
-    rows.push(el().w_full().h(1.0).my(4.0).fill(c.border_shell).a11y_hidden());
-    rows.push(action_row("ctx-pop-todo-add", "Add a todo", |st: &mut AppState| {
-        st.tab_context_popover(ContextPopover::Todos)
-    }));
+            .child(icon(&icons::CHEVRON_LEFT, 14.0).color(c.text_muted))
+            .child(row_label(title.to_owned(), c.text_muted)),
+    ];
+
+    let pick = |key: String, label: String, detail: Option<String>, chosen: bool| {
+        list_row(key, label.clone(), mobile)
+            .child(row_label(label, c.primary))
+            .children(detail.map(|d| {
+                text(d)
+                    .font(ty::caption())
+                    .color(c.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate()
+            }))
+            .child(spacer())
+            .children(chosen.then(|| icon(&icons::CHECK, 14.0).color(c.text_muted)))
+    };
+    let before = rows.len();
+    match step {
+        AddStep::Worktree => {
+            rows.extend(s.context.worktrees.iter().map(|w| {
+                let id = w.id.clone();
+                let name = w
+                    .branch
+                    .as_deref()
+                    .map(|b| b.rsplit('/').next().unwrap_or(b).to_owned())
+                    .unwrap_or_else(|| "Detached HEAD".into());
+                let chosen = s.context.session_worktrees.iter().any(|x| x.id == w.id);
+                pick(format!("ctx-add-wt-{}", w.id), name, Some(w.worktree_path.clone()), chosen)
+                    .on_press_tx(move |st: &mut AppState, tx| {
+                        tx.instant();
+                        st.link_session_worktree(&id);
+                    })
+            }));
+        }
+        AddStep::Todo => {
+            rows.extend(
+                s.context
+                    .todos
+                    .iter()
+                    .filter(|t| t.status != TodoStatus::Completed)
+                    .map(|t| {
+                        let id = t.id.clone();
+                        let chosen = s.context.session_todos.iter().any(|x| x.id == t.id);
+                        pick(format!("ctx-add-todo-{}", t.id), t.title.clone(), None, chosen)
+                            .on_press_tx(move |st: &mut AppState, tx| {
+                                tx.instant();
+                                st.assign_session_todo(&id);
+                            })
+                    }),
+            );
+        }
+        AddStep::Scratchpad => {
+            rows.extend(
+                s.context
+                    .scratchpads
+                    .iter()
+                    .filter(|p| p.status == ScratchpadStatus::Active)
+                    .map(|p| {
+                        let id = p.id.clone();
+                        let chosen = s.context.session_scratchpads.iter().any(|x| x.id == p.id);
+                        pick(format!("ctx-add-pad-{}", p.id), p.title.clone(), None, chosen)
+                            .on_press_tx(move |st: &mut AppState, tx| {
+                                tx.instant();
+                                st.attach_session_scratchpad(&id);
+                            })
+                    }),
+            );
+        }
+        AddStep::Link => {
+            rows.push(
+                col().key("ctx-add-link-form").w_full().px(4.0).py(4.0).child(
+                    TextInput::new(&s.context.link_draft)
+                        .placeholder("https://…")
+                        .label("Link URL")
+                        .leading_icon(&ctx_icons::LINK)
+                        .width(None)
+                        .on_edit(|st: &mut AppState| &mut st.context.link_draft)
+                        .on_submit(|st: &mut AppState, _| {
+                            st.attach_link();
+                            if st.context.error.is_none() {
+                                st.close_context_popover();
+                            }
+                        })
+                        .build(k),
+                ),
+            );
+        }
+    }
+    if rows.len() == before && step != AddStep::Link {
+        rows.push(
+            text(empty.to_owned())
+                .font(TextStyle::new(13.0, 400.0).lh(20.0))
+                .color(c.text_muted)
+                .px(8.0)
+                .py(6.0)
+                .w_full()
+                .wrap(),
+        );
+    }
     rows
 }
 
-/// `ContextPinBar.vue`: the list's name, then Pin and Tab (`h-9`, `border-b white/6%`).
+/// `ContextPinBar.vue`: the list's name, then Pin and (for lists with a page) Tab
+/// (`h-9`, `border-b white/6%`).
 fn pin_bar(which: ContextPopover) -> El {
     let c = theme::c();
-    let title = match which {
-        ContextPopover::Worktrees => "Worktrees",
-        ContextPopover::Todos => "Todos",
-    };
+    let title = which.title();
     let action = |key: &str, glyph: &'static Icon, label: &str| {
         row()
             .key(key.to_owned())
@@ -571,6 +791,7 @@ fn pin_bar(which: ContextPopover) -> El {
             .gap(6.0)
             .radius(r::MD)
             .center_y()
+            .fill(Color::TRANSPARENT)
             .hover_fill(c.chip_hover)
             .child(icon(glyph, 14.0).color(c.text_muted))
             .child(
@@ -598,19 +819,18 @@ fn pin_bar(which: ContextPopover) -> El {
                 .min_w(0.0)
                 .truncate(),
         )
-        .child(spacer())
         .child(
             action("ctx-pin", &icons::PIN, "Pin")
                 .on_press(|st: &mut AppState| st.pin_context_popover()),
         )
-        .child(
+        .children(which.page().map(|_| {
             action("ctx-tab", &icons::PANEL_TOP, "Tab")
-                .on_press(move |st: &mut AppState| st.tab_context_popover(which)),
-        )
+                .on_press(move |st: &mut AppState| st.tab_context_popover(which))
+        }))
 }
 
-/// A chip's `w-[22rem]` popover (`bg-popover`, `1px border`, `shadow-md`), or a bottom sheet
-/// on a phone (`ResponsivePopover.vue`).
+/// A chip's popover (`bg-popover`, `1px border`, `shadow-md`; `w-[22rem]` for worktrees and
+/// todos, `w-56` for `+`, else `w-72`), or a bottom sheet on a phone (`ResponsivePopover.vue`).
 fn context_popover(
     which: ContextPopover,
     is_open: bool,
@@ -621,14 +841,8 @@ fn context_popover(
     layer: &mut Vec<El>,
 ) -> El {
     let c = theme::c();
-    let key = match which {
-        ContextPopover::Worktrees => "ctx-pop-worktrees",
-        ContextPopover::Todos => "ctx-pop-todos",
-    };
-    let title = match which {
-        ContextPopover::Worktrees => "Worktrees",
-        ContextPopover::Todos => "Todos",
-    };
+    let key = which.key();
+    let title = which.title();
     if mobile {
         if is_open {
             layer.push(components::bottom_sheet(
@@ -641,12 +855,17 @@ fn context_popover(
         }
         return chip;
     }
+    let width = match which {
+        ContextPopover::Worktrees | ContextPopover::Todos => sz::CONTEXT_POPOVER_W,
+        ContextPopover::Add => 224.0,
+        _ => 288.0,
+    };
     Popover::new(key)
         .trigger(chip)
         .open(is_open)
         .placement(Placement::BottomStart)
         .gutter(6.0)
-        .width(sz::CONTEXT_POPOVER_W)
+        .width(width)
         .padding(6.0)
         .surface_fill(c.popover)
         .backdrop_blur(0.0)
@@ -657,7 +876,7 @@ fn context_popover(
                 .w_full()
                 .min_h(0.0)
                 .shrink()
-                .child(pin_bar(which))
+                .children((which != ContextPopover::Add).then(|| pin_bar(which)))
                 .child(
                     col()
                         .w_full()

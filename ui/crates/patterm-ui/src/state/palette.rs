@@ -8,7 +8,9 @@
 
 use std::collections::{HashMap, HashSet};
 
+use patterm_protocol::context::SessionWorktree;
 use patterm_protocol::harnesses::HarnessId;
+use patterm_protocol::notifications::NotificationUrgency;
 use rune::{Key, KeyEvent, TextEdit};
 use rune_kit::ComboboxState;
 use serde::Deserialize;
@@ -194,11 +196,97 @@ pub struct LauncherState {
     pub preset_combo: ComboboxState,
 }
 
-/// The `ContextHeader` chip whose `w-[22rem]` popover is open.
+/// The `ContextHeader` chip whose popover is open, in the header's fixed chip order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextPopover {
     Worktrees,
+    Links,
+    Servers,
+    Agents,
     Todos,
+    Scratchpads,
+    /// The `+` chip's `w-56` "Add to this agent" list.
+    Add,
+}
+
+impl ContextPopover {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Worktrees => "Worktrees",
+            Self::Links => "Links",
+            Self::Servers => "Servers",
+            Self::Agents => "Agents",
+            Self::Todos => "Todos",
+            Self::Scratchpads => "Scratchpads",
+            Self::Add => "Add to this agent",
+        }
+    }
+
+    /// The element key of the chip's popover (`ctx-pop-worktrees`, …).
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Worktrees => "ctx-pop-worktrees",
+            Self::Links => "ctx-pop-links",
+            Self::Servers => "ctx-pop-servers",
+            Self::Agents => "ctx-pop-agents",
+            Self::Todos => "ctx-pop-todos",
+            Self::Scratchpads => "ctx-pop-scratchpads",
+            Self::Add => "ctx-pop-add",
+        }
+    }
+
+    /// The project page a list opens as with `ContextPinBar` Tab.
+    pub fn page(self) -> Option<ProjectPageKind> {
+        match self {
+            Self::Worktrees => Some(ProjectPageKind::Worktrees),
+            Self::Todos => Some(ProjectPageKind::Todos),
+            Self::Scratchpads => Some(ProjectPageKind::Scratchpads),
+            Self::Links | Self::Servers | Self::Agents | Self::Add => None,
+        }
+    }
+}
+
+/// The picker the `+` chip's list has stepped into (`ContextPicker` / `LinkAttachPopover`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddStep {
+    Worktree,
+    Todo,
+    Scratchpad,
+    Link,
+}
+
+/// One server in the agent family's Servers chip (`familyServers`): an owned process, or a
+/// preview link.
+#[derive(Clone, Debug)]
+pub struct FamilyServer {
+    pub key: String,
+    pub label: String,
+    pub port: Option<String>,
+    /// The process's terminal, for its Logs button.
+    pub pty_process_id: Option<String>,
+    pub activity: Option<String>,
+    pub url: Option<String>,
+}
+
+/// A port from a command such as `pnpm dev --port 5173` or `serve :8080` (`processPort`).
+pub fn command_port(command: &str) -> Option<&str> {
+    let mut words = command.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        if matches!(word, "--port" | "-p" | "--listen") {
+            if let Some(next) = words.peek().filter(|w| w.chars().all(|ch| ch.is_ascii_digit())) {
+                return Some(next);
+            }
+        }
+        if let Some(port) = word.strip_prefix("--port=") {
+            return Some(port);
+        }
+        if let Some(port) = word.rsplit(':').next().filter(|p| {
+            word.contains(':') && !p.is_empty() && p.len() <= 5 && p.chars().all(|ch| ch.is_ascii_digit())
+        }) {
+            return Some(port);
+        }
+    }
+    None
 }
 
 /// Sidebar list view options (`SidebarList.vue`).
@@ -219,6 +307,10 @@ pub struct NavUiState {
     pub launcher: LauncherState,
     pub sidebar: SidebarViewState,
     pub popover: Option<ContextPopover>,
+    /// The `+` chip's list has stepped into one of its pickers.
+    pub add_step: Option<AddStep>,
+    /// The transcript is scrolled up from its end, so the jump-to-end button shows.
+    pub transcript_far: bool,
     /// The ContextHeader goal line shows the whole recap.
     pub goal_open: bool,
     /// `+additions -deletions` per worktree, learnt from diff summaries.
@@ -235,6 +327,8 @@ impl NavUiState {
             launcher: LauncherState::default(),
             sidebar: SidebarViewState::default(),
             popover: None,
+            add_step: None,
+            transcript_far: false,
             goal_open: false,
             worktree_stats: HashMap::new(),
             today_override: None,
@@ -982,14 +1076,56 @@ impl AppState {
 
     // ── Sidebar view ───────────────────────────────────────────────────────
 
-    /// Waiting agents in the sidebar's scope (`waitingCount`).
-    pub fn sidebar_waiting_count(&self) -> usize {
+    /// The sessions the sidebar lists: the selected project's, or every project's in All agents.
+    pub fn sidebar_scope(&self) -> Vec<&SessionEntry> {
         let pid = self.selected_project_id.as_deref();
         self.sessions
             .iter()
             .filter(|s| self.nav.sidebar.all_agents || pid.is_none_or(|p| s.project_id == p))
-            .filter(|s| session_waiting(s))
+            .collect()
+    }
+
+    /// The family roots in `scope`: agents whose parent isn't listed beside them.
+    pub fn family_roots<'a>(scope: &[&'a SessionEntry]) -> Vec<&'a SessionEntry> {
+        scope
+            .iter()
+            .copied()
+            .filter(|sess| {
+                sess.parent_id
+                    .as_deref()
+                    .is_none_or(|pid| !scope.iter().any(|x| x.id == pid))
+            })
+            .collect()
+    }
+
+    /// Whether anyone in the family rooted at `root` waits on the user (`familyAttention`).
+    pub fn family_waiting(scope: &[&SessionEntry], root: &SessionEntry) -> bool {
+        fn any_below(scope: &[&SessionEntry], id: &str) -> bool {
+            scope.iter().any(|x| {
+                x.parent_id.as_deref() == Some(id) && (session_waiting(x) || any_below(scope, &x.id))
+            })
+        }
+        session_waiting(root) || any_below(scope, &root.id)
+    }
+
+    /// Families in the sidebar's scope that need the user, leaving out snoozed families
+    /// (`waitingCount` in `SidebarList.vue`).
+    pub fn sidebar_waiting_count(&self) -> usize {
+        let scope = self.sidebar_scope();
+        Self::family_roots(&scope)
+            .into_iter()
+            .filter(|root| !root.is_snoozed() && Self::family_waiting(&scope, root))
             .count()
+    }
+
+    /// The most urgent unread notification on a process (`unreadUrgency`).
+    pub fn unread_urgency(&self, process_id: &str) -> Option<NotificationUrgency> {
+        self.shell
+            .notifications
+            .iter()
+            .filter(|n| !n.read && n.process_id.as_deref() == Some(process_id))
+            .map(|n| n.urgency)
+            .max()
     }
 
     pub fn toggle_only_waiting(&mut self) {
@@ -1041,6 +1177,8 @@ impl AppState {
     // ── ContextHeader popovers ────────────────────────────────────────────
 
     pub fn toggle_context_popover(&mut self, which: ContextPopover) {
+        self.nav.add_step = None;
+        self.context.link_form_open = false;
         if self.nav.popover == Some(which) {
             self.nav.popover = None;
         } else {
@@ -1052,11 +1190,216 @@ impl AppState {
 
     pub fn close_context_popover(&mut self) {
         self.nav.popover = None;
+        self.nav.add_step = None;
+        self.context.link_form_open = false;
+    }
+
+    /// Step the `+` list into one of its pickers, or back out with `None`.
+    pub fn choose_add_step(&mut self, step: Option<AddStep>) {
+        self.nav.add_step = step;
+        self.context.link_form_open = step == Some(AddStep::Link);
+        if step == Some(AddStep::Link) {
+            self.context.link_draft = TextEdit::new("");
+        }
+        self.ensure_context_loaded();
+    }
+
+    /// The root of the agent's family, following parents while they're listed.
+    pub fn family_root_id(&self, session_id: &str) -> String {
+        let mut id = session_id.to_owned();
+        let mut guard = 0;
+        while let Some(parent) = self
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.parent_id.clone())
+            .filter(|p| self.sessions.iter().any(|s| &s.id == p))
+        {
+            id = parent;
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+        }
+        id
+    }
+
+    /// Every session in the family rooted at `root_id`, root first.
+    pub fn family_sessions(&self, root_id: &str) -> Vec<&SessionEntry> {
+        let mut out: Vec<&SessionEntry> = self.sessions.iter().filter(|s| s.id == root_id).collect();
+        let mut i = 0;
+        while i < out.len() {
+            let id = out[i].id.clone();
+            out.extend(self.sessions.iter().filter(|s| s.parent_id.as_deref() == Some(id.as_str())));
+            i += 1;
+        }
+        out
+    }
+
+    /// The rest of the agent's family (`useAgentFamily` `agents`).
+    pub fn family_agents(&self, session_id: &str) -> Vec<&SessionEntry> {
+        let root = self.family_root_id(session_id);
+        self.family_sessions(&root)
+            .into_iter()
+            .filter(|s| s.id != session_id)
+            .collect()
+    }
+
+    /// Servers the agent's family started, then preview links (`familyServers`).
+    pub fn family_servers(&self, session_id: &str) -> Vec<FamilyServer> {
+        let root = self.family_root_id(session_id);
+        let mut out: Vec<FamilyServer> = self
+            .family_sessions(&root)
+            .into_iter()
+            .flat_map(|member| self.owned_processes(&member.process_id))
+            .map(|p| FamilyServer {
+                key: p.id.clone(),
+                label: p.name.clone(),
+                port: command_port(&p.command).map(str::to_owned),
+                pty_process_id: Some(p.pty_process_id.clone()),
+                activity: Some(p.activity.clone()),
+                url: None,
+            })
+            .collect();
+        out.extend(
+            self.context
+                .session_references
+                .iter()
+                .filter(|r| r.resource_type == "preview")
+                .map(|r| FamilyServer {
+                    key: r.id.clone(),
+                    label: r
+                        .title
+                        .clone()
+                        .or_else(|| r.identifier.clone())
+                        .unwrap_or_else(|| r.url.clone()),
+                    port: None,
+                    pty_process_id: None,
+                    activity: None,
+                    url: Some(r.url.clone()),
+                }),
+        );
+        out
+    }
+
+    /// Post a session context write through the project's context API. Replies on the
+    /// `ctx:…:mutate` channel, which refreshes the lists.
+    fn session_context_mutate(&mut self, op: &str, body: Value) {
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        let project_id = self.context_project_id().unwrap_or_default();
+        net.send(NetCommand::HttpPost {
+            id: format!("ctx:{}:mutate", self.context.seq),
+            path: format!(
+                "/api/projects/{}/context/{op}",
+                url_encode_component(&project_id)
+            ),
+            body: Some(body),
+        });
+    }
+
+    /// Link a project worktree to the agent (`worktree_attach`).
+    pub fn link_session_worktree(&mut self, worktree_id: &str) {
+        let Some(session_id) = self.selected_session_id.clone() else { return };
+        if !self.context.session_worktrees.iter().any(|w| w.id == worktree_id) {
+            if let Some(w) = self.context.worktrees.iter().find(|w| w.id == worktree_id) {
+                self.context.session_worktrees.push(SessionWorktree {
+                    id: w.id.clone(),
+                    branch: w.branch.clone(),
+                    worktree_path: w.worktree_path.clone(),
+                    repo_path: w.repo_path.clone(),
+                    linked_at: None,
+                    own: false,
+                });
+            }
+        }
+        self.session_context_mutate(
+            "worktree_attach",
+            json!({ "worktree_id": worktree_id, "session_id": session_id }),
+        );
+        self.close_context_popover();
+        self.context_bump();
+    }
+
+    /// `ContextWorktreeRow` Unlink (`worktree_detach`). The agent's own worktree stays.
+    pub fn unlink_session_worktree(&mut self, worktree_id: &str) {
+        let Some(session_id) = self.selected_session_id.clone() else { return };
+        self.context
+            .session_worktrees
+            .retain(|w| w.own || w.id != worktree_id);
+        self.session_context_mutate(
+            "worktree_detach",
+            json!({ "worktree_id": worktree_id, "session_id": session_id }),
+        );
+        self.context_bump();
+    }
+
+    /// Assign a project todo to the agent (`todo_assign`).
+    pub fn assign_session_todo(&mut self, todo_id: &str) {
+        let Some(session_id) = self.selected_session_id.clone() else { return };
+        if !self.context.session_todos.iter().any(|t| t.id == todo_id) {
+            if let Some(t) = self.context.todos.iter().find(|t| t.id == todo_id) {
+                let mut t = t.clone();
+                t.assignments.push(session_id.clone());
+                self.context.session_todos.push(t);
+            }
+        }
+        self.session_context_mutate(
+            "todo_assign",
+            json!({ "todo_id": todo_id, "assignee_id": session_id }),
+        );
+        self.close_context_popover();
+        self.context_bump();
+    }
+
+    /// `ContextTodoRow` Unassign (`todo_unassign`).
+    pub fn unassign_session_todo(&mut self, todo_id: &str) {
+        let Some(session_id) = self.selected_session_id.clone() else { return };
+        self.context.session_todos.retain(|t| t.id != todo_id);
+        if let Some(t) = self.context.todos.iter_mut().find(|t| t.id == todo_id) {
+            t.assignments.retain(|a| a != &session_id);
+        }
+        self.session_context_mutate(
+            "todo_unassign",
+            json!({ "todo_id": todo_id, "assignee_id": session_id }),
+        );
+        self.context_bump();
+    }
+
+    /// Attach a project scratchpad to the agent (`scratchpad_attach`).
+    pub fn attach_session_scratchpad(&mut self, scratchpad_id: &str) {
+        let Some(session_id) = self.selected_session_id.clone() else { return };
+        if !self.context.session_scratchpads.iter().any(|p| p.id == scratchpad_id) {
+            if let Some(p) = self.context.scratchpads.iter().find(|p| p.id == scratchpad_id) {
+                self.context.session_scratchpads.push(p.clone());
+            }
+        }
+        self.session_context_mutate(
+            "scratchpad_attach",
+            json!({ "scratchpad_id": scratchpad_id, "session_id": session_id }),
+        );
+        self.close_context_popover();
+        self.context_bump();
+    }
+
+    /// `ContextScratchpadRow` Detach (`scratchpad_detach`).
+    pub fn detach_session_scratchpad(&mut self, scratchpad_id: &str) {
+        let Some(session_id) = self.selected_session_id.clone() else { return };
+        self.context
+            .session_scratchpads
+            .retain(|p| p.id != scratchpad_id);
+        self.session_context_mutate(
+            "scratchpad_detach",
+            json!({ "scratchpad_id": scratchpad_id, "session_id": session_id }),
+        );
+        self.context_bump();
     }
 
     /// `ContextPinBar` Pin: keep the list beside the conversation.
     pub fn pin_context_popover(&mut self) {
-        self.nav.popover = None;
+        self.close_context_popover();
         self.context.sidebar_open = true;
         self.ensure_session_context_loaded();
         self.ensure_context_loaded();
@@ -1064,11 +1407,12 @@ impl AppState {
 
     /// `ContextPinBar` Tab: open the list as its project page.
     pub fn tab_context_popover(&mut self, which: ContextPopover) {
-        self.nav.popover = None;
-        self.context.page = match which {
-            ContextPopover::Worktrees => ProjectPageKind::Worktrees,
-            ContextPopover::Todos => ProjectPageKind::Todos,
+        let Some(page) = which.page() else {
+            self.pin_context_popover();
+            return;
         };
+        self.close_context_popover();
+        self.context.page = page;
         self.open_tab(Tab::ProjectPages);
     }
 

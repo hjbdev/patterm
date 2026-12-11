@@ -278,23 +278,52 @@ fn build_kit() -> Kit {
     k
 }
 
-/// Patterm markdown styling tuned to `Markdown.vue` & Penpot Page 04.
+/// Patterm markdown styling tuned to `Markdown.vue` (`.markdown` scoped styles, 407-539):
+/// prose at line-height 1.7, flat bordered code blocks with no language badge, open
+/// tables with a muted medium header and hairline rules, and a 1px quote rule.
 pub fn patterm_markdown_style(k: &Kit) -> MarkdownStyle {
     let p = c();
+    // 14px conversation size; `em` values below are relative to it.
+    let em = 14.0;
     MarkdownStyle::from_kit(k)
         .text(p.primary)
         .muted(p.text_muted)
-        .body_font(ty::body())
-        .heading_font(1, ty::dialog_title())
-        .heading_font(2, TextStyle::new(16.0, 600.0).lh(24.0))
-        .heading_font(3, TextStyle::new(14.5, 600.0).lh(22.0))
+        .body_font(TextStyle::new(14.0, 400.0).lh(14.0 * 1.7))
+        .paragraph_margin(0.85 * em, 0.85 * em)
+        .list(32.0, 0.35 * em)
+        // h1 1.2857em, h2 1.1429em, h3+ 1em; weight 600 at line-height 1.45.
+        .heading_font(1, TextStyle::new(18.0, 600.0).lh(18.0 * 1.45))
+        .heading_font(2, TextStyle::new(16.0, 600.0).lh(16.0 * 1.45))
+        .heading_font(3, TextStyle::new(14.0, 600.0).lh(14.0 * 1.45))
+        .heading_font(4, TextStyle::new(14.0, 600.0).lh(14.0 * 1.45))
+        .heading_margin(1, 1.75 * 18.0, 0.75 * 18.0)
+        .heading_margin(2, 1.75 * 16.0, 0.75 * 16.0)
+        .heading_margin(3, 1.75 * em, 0.75 * em)
+        .heading_margin(4, 1.75 * em, 0.75 * em)
         .inline_code_bg(p.muted.alpha(0.50))
         .inline_code_text(c_hex("#f4f4f5"))
-        .code_block(p.tool_block_bg, p.tool_border)
-        .code_block_radius(10.0)
-        .code_block_padding(14.0, 12.0)
-        .quote(Color::WHITE.alpha(0.18), 2.5, 12.0, p.text_muted)
-        .rule(p.border_shell)
+        // `pre`: 0.9286em (13px) at line-height 1.6, padded 0.85em by 1em, on the card
+        // surface inside a 1px border.
+        .code_block(p.surface, p.border)
+        .code_block_radius(r::BASE)
+        .code_block_padding(13.0, 0.85 * 13.0)
+        .code_block_font(TextStyle::new(13.0, 400.0).mono().lh(20.8))
+        .code_margin(1.25 * em, 1.25 * em)
+        .quote(p.border, 1.0, 0.9 * em, p.text_muted)
+        .rule(p.border)
+        // Open tables: no outline or header fill, a muted medium header, row hairlines.
+        .table_outline(None)
+        .table_header_fill(Color::TRANSPARENT)
+        .table_rules(p.border)
+        .table_header_text(p.text_muted)
+        .table_header_weight(500.0)
+        .table_font(TextStyle::new(13.0, 400.0).lh(13.0 * 1.58))
+        .table_cell_padding(0.625 * 13.0, 0.95 * 13.0)
+        .table_header_pad(0.625 * 13.0, 0.75 * 13.0)
+        .table_flush_left(true)
+        .table_full_width(true)
+        .table_min_column(112.0)
+        .table_margin(1.5 * em, 1.5 * em)
 }
 
 #[cfg(test)]

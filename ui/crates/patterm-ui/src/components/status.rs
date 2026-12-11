@@ -1,6 +1,7 @@
 //! Status/attention primitives: OKLCH `StatusLabelPill`, `UnreadBadge`, `UnreadDot`,
 //! unboxed `HostBadge`, snooze indicator, avatars, and the "Next waiting" pill.
 
+use patterm_protocol::notifications::NotificationUrgency;
 use patterm_protocol::projects::ProjectKind;
 use rune::color::srgb_decode;
 use rune::{Color, El, el, icon, row, text};
@@ -69,12 +70,66 @@ pub fn unread_badge(count: u32, high: bool) -> El {
 
 /// Plain unread dot (`UnreadDot.vue`: `amber-400` high, `primary` normal).
 pub fn unread_dot(high: bool) -> El {
+    urgency_dot(Some(if high {
+        NotificationUrgency::High
+    } else {
+        NotificationUrgency::Normal
+    }))
+    .unwrap_or_else(el)
+}
+
+/// `UnreadDot.vue`: a 6px (`h-1.5 w-1.5`) dot, `amber-400` for high urgency, `primary` for a
+/// normal unread and `muted-foreground/70` for a low one; nothing without an unread.
+pub fn urgency_dot(urgency: Option<NotificationUrgency>) -> Option<El> {
     let c = ds::c();
-    el().w(7.0)
-        .h(7.0)
-        .radius(3.5)
-        .fill(if high { c.amber_badge } else { c.primary })
-        .help("Unread")
+    let urgency = urgency?;
+    let (fill, label) = match urgency {
+        NotificationUrgency::High => (c.amber_badge, "Needs your attention"),
+        NotificationUrgency::Normal => (c.primary, "Unread notification"),
+        NotificationUrgency::Low => (c.text_muted.alpha(0.70), "Unread notification"),
+    };
+    Some(
+        el().w(6.0)
+            .h(6.0)
+            .radius(3.0)
+            .fill(fill)
+            .role("status")
+            .label(label)
+            .help(label),
+    )
+}
+
+/// Which way a [`tab_wash`] runs: from the leading icon for the agent itself, or from the far
+/// end for a subagent waiting below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WashSide {
+    Start,
+    End,
+}
+
+/// `TabWash.vue`: the amber (permission/question) or red (error) gradient wash a row needing
+/// the user carries under its content: `warning/20 → transparent 70%` from the start, or
+/// `warning/18 → transparent 60%` from the end. Pin it behind the row's children.
+pub fn tab_wash(activity: &str, side: WashSide) -> Option<El> {
+    let c = ds::c();
+    let tone = match activity {
+        "permission" | "question" => c.warning,
+        "error" => c.danger,
+        _ => return None,
+    };
+    let (angle, strength, reach) = match side {
+        WashSide::Start => (std::f32::consts::FRAC_PI_2, 0.20, 0.70),
+        WashSide::End => (-std::f32::consts::FRAC_PI_2, 0.18, 0.60),
+    };
+    Some(
+        el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .radius(r::TAB)
+            .linear_gradient(
+                angle,
+                [(0.0, tone.alpha(strength)), (reach, tone.alpha(0.0)), (1.0, tone.alpha(0.0))],
+            )
+            .a11y_hidden(),
+    )
 }
 
 /// Paired host's name as bare `11.5px` muted text (`text-muted-foreground/80`), NEVER boxed.

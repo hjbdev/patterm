@@ -1,9 +1,10 @@
 //! Core UI state enums and projected workbench records.
 
-use patterm_protocol::conversation::{MessageKind, Role};
+use patterm_protocol::conversation::{MessageKind, NoticeLevel, Role};
 use patterm_protocol::projects::ProjectKind;
 use patterm_protocol::snooze::AgentSnooze;
 use patterm_protocol::status_labels::StatusLabelColor;
+use patterm_protocol::tool_family::ToolFamily;
 use patterm_protocol::workbench::CloseRequestDto;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,9 +116,7 @@ pub struct SessionEntry {
 
 impl SessionEntry {
     pub fn is_snoozed(&self) -> bool {
-        self.snooze
-            .as_ref()
-            .is_some_and(|s| s.snoozed_at.is_some())
+        self.snooze.as_ref().is_some_and(|s| s.snoozed_at.is_some())
     }
 }
 
@@ -216,6 +215,64 @@ pub struct BotSessionEntry {
     pub exited: bool,
 }
 
+/// Which glyph a Patterm-typed turn shows (`ConversationAgentMessage.vue` `PATTERM_ICONS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PattermIcon {
+    /// Notifications and anything unrecognised.
+    #[default]
+    Bell,
+    Timer,
+    /// Focus digests.
+    Focus,
+}
+
+/// Who wrote a user turn (`TranscriptProjection.ts` `TranscriptOrigin`): the user, Patterm
+/// itself (timers, notifications, focus digests), or another agent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RowSender {
+    #[default]
+    User,
+    Patterm {
+        icon_kind: PattermIcon,
+        /// `Timer`, `Notifications` or `Focus digest`.
+        label: String,
+        /// The header detail, or else the body's first line.
+        summary: String,
+        /// The text without Patterm's header.
+        body: String,
+    },
+    Agent {
+        /// The sender's name when the header carries one, else its process ID.
+        name: String,
+        process_id: String,
+        /// The sender's harness, when known, for its avatar glyph.
+        harness: Option<String>,
+        /// A report's status, such as `completed` or `failure`.
+        status: Option<String>,
+        /// A child's `request_close` routed to its parent.
+        close_requested: bool,
+        /// The text without the header or reply hint.
+        body: String,
+    },
+}
+
+/// What an attachment chip on a user bubble represents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttachmentKind {
+    #[default]
+    File,
+    Image,
+    Mention,
+}
+
+/// One attachment on a user turn (`normaliseTranscriptAttachments`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatAttachment {
+    pub name: String,
+    pub detail: Option<String>,
+    pub kind: AttachmentKind,
+}
+
 #[derive(Clone, Debug)]
 pub struct ChatRow {
     pub id: String,
@@ -228,6 +285,46 @@ pub struct ChatRow {
     pub tool_command: Option<String>,
     pub tool_failed: bool,
     pub streaming: bool,
+    /// A notice's level.
+    pub level: Option<NoticeLevel>,
+    /// When the row began and finished, as ISO times.
+    pub created_at: Option<String>,
+    pub completed_at: Option<String>,
+    /// The tool row whose subagent produced this row.
+    pub parent_id: Option<String>,
+    /// The tool's family, when classified from a native call.
+    pub tool_family: Option<ToolFamily>,
+    pub tool_running: bool,
+    pub tool_exit_code: Option<i64>,
+    pub tool_diff_add: Option<usize>,
+    pub tool_diff_del: Option<usize>,
+    /// A unified diff of the call's changes.
+    pub tool_patch: Option<String>,
+    /// The full path behind a basename `tool_target`, shown as its tooltip.
+    pub tool_full_path: Option<String>,
+    /// Pretty-printed arguments, shown when nothing else was captured.
+    pub tool_args_json: Option<String>,
+    /// A call's error when it differs from its output.
+    pub tool_error: Option<String>,
+    /// A plan-mode handoff's plan.
+    pub tool_plan: Option<String>,
+    /// A native duration in milliseconds, which wins over the row's times.
+    pub tool_duration_ms: Option<i64>,
+    /// Extra arguments for the meta strip, such as `lines 1-40`.
+    pub tool_args: Vec<String>,
+    pub tool_server: Option<String>,
+    /// Nested subagent steps, when known up front.
+    pub tool_steps: usize,
+    pub is_notify_user: bool,
+    pub notify_urgent: bool,
+    pub notify_routed: bool,
+    /// A `notify_user` request's message.
+    pub notify_message: String,
+    pub is_subagent: bool,
+    pub is_quiet_memory: bool,
+    /// Who wrote a user turn.
+    pub sender: RowSender,
+    pub attachments: Vec<ChatAttachment>,
 }
 
 impl Default for ChatRow {
@@ -243,6 +340,32 @@ impl Default for ChatRow {
             tool_command: None,
             tool_failed: false,
             streaming: false,
+            level: None,
+            created_at: None,
+            completed_at: None,
+            parent_id: None,
+            tool_family: None,
+            tool_running: false,
+            tool_exit_code: None,
+            tool_diff_add: None,
+            tool_diff_del: None,
+            tool_patch: None,
+            tool_full_path: None,
+            tool_args_json: None,
+            tool_error: None,
+            tool_plan: None,
+            tool_duration_ms: None,
+            tool_args: Vec::new(),
+            tool_server: None,
+            tool_steps: 0,
+            is_notify_user: false,
+            notify_urgent: false,
+            notify_routed: false,
+            notify_message: String::new(),
+            is_subagent: false,
+            is_quiet_memory: false,
+            sender: RowSender::User,
+            attachments: Vec::new(),
         }
     }
 }
