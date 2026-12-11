@@ -5,7 +5,7 @@
 //! Built on `rune_kit::headless::Dialog` (modal focus trap, Escape and outside-click dismissal)
 //! with a top-anchored layer box, `rune_kit::TextInput::plain()` for the query, and `ds` tokens.
 
-use rune::{Color, El, Icon, KeyEvent, ScrollSpec, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, El, Icon, KeyEvent, ScrollSpec, Shadow, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Kit, TextInput, headless};
 
 use crate::ds::{self, icons, r, sz, ty};
@@ -14,6 +14,8 @@ use crate::state::palette::{PaletteGlyph, PaletteGroup, PaletteRow};
 
 /// `max-h-[26rem]` result list.
 pub const PALETTE_LIST_MAX_H: f32 = 416.0;
+/// `max-w-[45%]` right-hand hint.
+pub const PALETTE_HINT_MAX_W: f32 = 288.0;
 /// `h-[62px]` search row.
 const SEARCH_ROW_H: f32 = 62.0;
 
@@ -56,11 +58,16 @@ fn palette_row(row_data: &PaletteRow, index: usize, highlighted: bool, armed: bo
     let icon_color = if armed { c.danger } else { c.text_muted };
 
     let mut body = col().grow(1.0).min_w(0.0).child(
-        text(row_data.label.trim_end_matches('…').to_owned())
-            .font(ty::ui_control())
-            .color(label_color)
-            .w_full()
-            .truncate(),
+        // `rowLabel`: only rows that drill into a page drop their trailing ellipsis.
+        text(if row_data.drills {
+            row_data.label.trim_end_matches('…').to_owned()
+        } else {
+            row_data.label.clone()
+        })
+        .font(ty::ui_control())
+        .color(label_color)
+        .w_full()
+        .truncate(),
     );
     if armed {
         body = body.child(
@@ -108,7 +115,11 @@ fn palette_row(row_data: &PaletteRow, index: usize, highlighted: bool, armed: bo
         } else {
             Color::TRANSPARENT
         })
-        .hover_fill(if highlighted { c.muted } else { c.muted.alpha(0.5) })
+        .hover_fill(if highlighted {
+            c.muted
+        } else {
+            c.muted.alpha(0.5)
+        })
         .on_hover(move |st: &mut AppState| st.palette_hover(index))
         .on_press_tx(move |st: &mut AppState, tx| {
             tx.instant();
@@ -123,7 +134,8 @@ fn palette_row(row_data: &PaletteRow, index: usize, highlighted: bool, armed: bo
                 text(hint.clone())
                     .font(ty::caption())
                     .color(c.text_muted)
-                    .max_w(240.0)
+                    // `max-w-[45%]` of the 640px row.
+                    .max_w(PALETTE_HINT_MAX_W)
                     .truncate(),
             );
         }
@@ -155,6 +167,18 @@ fn group_el(group: PaletteGroup, highlighted: usize, armed: Option<&str>, gi: us
     }))
 }
 
+/// One layer of Tailwind's `shadow-lg` (`0 10px 15px -3px`, `0 4px 6px -4px`, black at 10%).
+fn shadow_lg(y: f32, blur: f32, spread: f32) -> Shadow {
+    Shadow {
+        x: 0.0,
+        y,
+        blur,
+        spread,
+        color: Color::BLACK.alpha(0.10),
+        inset: false,
+    }
+}
+
 /// Mounts the palette dialog into `layer` while open.
 pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) {
     if !s.nav.palette.open {
@@ -175,7 +199,12 @@ pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) 
         .gap(12.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border.alpha(0.70))
-        .child(icon(&icons::SEARCH, 16.0).color(c.text_muted.alpha(0.50)))
+        // The row is `text-muted-foreground`, so the search glyph is full muted, not dimmed.
+        .child(
+            icon(&icons::SEARCH, 16.0)
+                .key("palette-search-icon")
+                .color(c.text_muted),
+        )
         .child(
             TextInput::new(&p.query)
                 .plain()
@@ -255,7 +284,12 @@ pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) 
         .child(hint(format!("↵ {enter_label}")))
         .child(spacer())
         .child(hint(
-            if armed.is_some() { "Esc Cancel" } else { "Esc Close" }.into(),
+            if armed.is_some() {
+                "Esc Cancel"
+            } else {
+                "Esc Close"
+            }
+            .into(),
         ));
 
     let error = p.error.clone().map(|err| {
@@ -268,25 +302,27 @@ pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) 
     });
 
     let max_h = (vh * 0.85 - 24.0).max(200.0);
-    let panel = k.elevate(
-        col()
-                .key("palette-panel")
-                .w_full()
-                .max_w(sz::COMMAND_PALETTE_W)
-                .max_h(max_h)
-                .min_h(0.0)
-                .shrink()
-                .radius(r::XL)
-                .clip_soft(0.0)
-                .fill(c.popover)
-                .on_key_preview(handle_key)
-            .child(search)
-            .child(list)
-            .children(error)
-            .child(footer)
-            .token_motion(k.motion.overlay),
-        &k.elevation.overlay,
-    );
+    // `DialogContent`: `border bg-background shadow-lg`, so the `bg-muted` highlight stands
+    // out against the darker `#151515` surface.
+    let panel = col()
+        .key("palette-panel")
+        .w_full()
+        .max_w(sz::COMMAND_PALETTE_W)
+        .max_h(max_h)
+        .min_h(0.0)
+        .shrink()
+        .radius(r::XL)
+        .clip_soft(0.0)
+        .fill(c.surface)
+        .border(1.0, c.border)
+        .box_shadow(shadow_lg(10.0, 15.0, -3.0))
+        .box_shadow(shadow_lg(4.0, 6.0, -4.0))
+        .on_key_preview(handle_key)
+        .child(search)
+        .child(list)
+        .children(error)
+        .child(footer)
+        .token_motion(k.motion.overlay);
 
     let top = if mobile { 12.0 } else { (vh * 0.15).round() };
     headless::Dialog::new("palette")
@@ -300,4 +336,59 @@ pub fn mount(s: &AppState, k: &Kit, vh: f32, mobile: bool, layer: &mut Vec<El>) 
         .content(panel)
         .on_close(|st: &mut AppState| st.close_palette())
         .build(layer);
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use super::*;
+    use crate::state::MobileScreen;
+
+    fn settle(rt: &mut Runtime<AppState>) {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn find(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    }
+
+    #[test]
+    fn panel_uses_background_surface_full_muted_search_and_vue_hints() {
+        let mut state = AppState::demo();
+        state.mobile_screen = MobileScreen::Detail;
+        state.open_palette();
+        let mut rt = Runtime::new(
+            state,
+            crate::views::view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        let c = ds::c();
+        let panel = find(&rt, "palette-dialog").expect("palette panel");
+        assert_eq!(panel.fill, c.surface, "bg-background, not popover");
+        let glyph = find(&rt, "palette-search-icon").expect("search glyph");
+        assert_eq!(glyph.text_color.unwrap_or(glyph.fill), c.text_muted);
+
+        let rows = rt.state.palette_rows();
+        let context = rows
+            .iter()
+            .find(|r| r.label == "Open session context")
+            .expect("session context row");
+        assert_eq!(
+            context.hint.as_deref(),
+            Some("Worktrees, todos, scratchpads, and links")
+        );
+        let hint = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.text.as_deref() == context.hint.as_deref())
+            .expect("hint shown");
+        assert!(hint.target[2] <= PALETTE_HINT_MAX_W + 0.5);
+    }
 }

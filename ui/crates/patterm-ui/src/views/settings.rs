@@ -31,10 +31,15 @@ use crate::state::settings::{
 };
 use crate::state::{AppState, ConnState, StatusLabelEntry};
 
-/// Desktop section rail width.
-const NAV_W: f32 = 208.0;
-/// The panel's widest measure (`max-w-3xl`-ish, Penpot 760).
-const PANEL_MAX_W: f32 = 760.0;
+/// Desktop section rail width (`sm:w-56`, including its `pr-5` and right border).
+const NAV_W: f32 = 224.0;
+/// The panel's widest measure (`max-w-3xl`).
+const PANEL_MAX_W: f32 = 768.0;
+/// The centred page container (`max-w-5xl`), its `sm:px-6` and the `sm:gap-10` between the
+/// rail and the panel (`SettingsPage.vue:13`).
+const PAGE_MAX_W: f32 = 1024.0;
+const PAGE_PX: f32 = 24.0;
+const PAGE_GAP: f32 = 40.0;
 /// `SettingsSection` heading column at `@container(min-width:40rem)`.
 const HEADING_W: f32 = 168.0;
 
@@ -55,9 +60,10 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
     let panel_w = if mobile {
         w - 12.0 - 32.0
     } else {
-        // Standalone full-screen card (`mx-2 mb-2` = 16px horizontal inset).
-        let card = w - 16.0;
-        (card - NAV_W - 1.0 - 56.0).min(PANEL_MAX_W)
+        // Standalone full-screen card (`mx-2 mb-2` = 16px horizontal inset), then the
+        // centred container less its padding, the rail and the gap.
+        let page = (w - 16.0).min(PAGE_MAX_W);
+        (page - 2.0 * PAGE_PX - NAV_W - PAGE_GAP).min(PANEL_MAX_W)
     };
     let fit = Fit {
         mobile,
@@ -84,23 +90,31 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                 )))
         }
     } else {
-        row()
+        // One scroller for the page, as Vue's: the rail sticks to its top while the
+        // panel scrolls, both inside a centred `max-w-5xl px-6 pt-6 pb-10` row.
+        col()
+            .key("settings-scroll")
             .grow(1.0)
             .min_h(0.0)
             .w_full()
-            .child(nav_rail(s, k))
+            .scroll(ScrollSpec::default())
             .child(
-                col()
-                    .key("settings-scroll")
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .min_h(0.0)
-                    .h_full()
-                    .scroll(ScrollSpec::default())
-                    .child(
-                        col().w_full().px(28.0).pt(24.0).pb(40.0).child(
+                col().w_full().min_w(0.0).items_center().child(
+                    row()
+                        .key("settings-page")
+                        .w_full()
+                        .max_w(PAGE_MAX_W)
+                        .px(PAGE_PX)
+                        .pt(24.0)
+                        .pb(40.0)
+                        .gap(PAGE_GAP)
+                        .items_start()
+                        .child(nav_rail(s, k))
+                        .child(
                             col()
-                                .w_full()
+                                .key("settings-content")
+                                .grow(1.0)
+                                .min_w(0.0)
                                 .max_w(PANEL_MAX_W)
                                 .child(if s.settings.searching() {
                                     search_results(s, k, fit, layer)
@@ -108,7 +122,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                                     panel(s, s.settings.section, k, fit, layer)
                                 }),
                         ),
-                    ),
+                ),
             )
     };
 
@@ -195,12 +209,13 @@ fn search_field(s: &AppState, k: &Kit) -> El {
         });
     if s.settings.search.text.is_empty() {
         field = field.trailing(
+            // `rounded border border-white/10 px-1.5 font-mono text-[10px]`.
             text("/")
                 .key("settings-search-keycap")
                 .px(6.0)
-                .radius(r::SM)
-                .border(1.0, c.border)
-                .font(ty::mono_xs())
+                .radius(r::BASE)
+                .border(1.0, Color::WHITE.alpha(0.10))
+                .font(rune::TextStyle::new(10.0, 400.0).mono().lh(14.0))
                 .color(c.text_muted)
                 .single_line(),
         );
@@ -288,7 +303,8 @@ fn conn_hint(s: &AppState) -> Option<&'static str> {
 
 fn nav_rail(s: &AppState, k: &Kit) -> El {
     let c = ds::c();
-    let mut list = col().w_full().gap(2.0);
+    // `sm:gap-0`: items sit flush; group headings carry the spacing.
+    let mut list = col().w_full().gap(0.0);
     let mut last_group = "";
     for section in visible_sections(&s.settings.search.text) {
         if section.group() != last_group {
@@ -299,30 +315,27 @@ fn nav_rail(s: &AppState, k: &Kit) -> El {
                     .px(12.0)
                     .pt(if first { 0.0 } else { 12.0 })
                     .pb(4.0)
-                    .font(ty::phone_tab(true))
-                    .color(c.text_muted_80)
+                    .font(ty::label_11())
+                    .color(c.text_muted.alpha(0.7))
                     .single_line(),
             );
         }
         list = list.child(nav_item(s, section, false));
     }
-    row()
+    // `sm:sticky sm:top-0 sm:w-56 sm:self-start sm:border-r sm:border-white/5 sm:pr-5`.
+    col()
         .key("settings-nav")
+        .role("navigation")
+        .label("Settings")
         .w(NAV_W)
-        .h_full()
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .h_full()
-                .px(10.0)
-                .pt(16.0)
-                .gap(12.0)
-                .scroll(ScrollSpec::default())
-                .child(search_field(s, k))
-                .child(list),
-        )
-        .child(el().w(1.0).h_full().fill(c.border_shell))
+        .shrink_by(0.0)
+        .pr(20.0)
+        .gap(12.0)
+        .fill(c.surface)
+        .border_sides([0.0, 1.0, 0.0, 0.0], Color::WHITE.alpha(0.05))
+        .sticky_top(0.0)
+        .child(search_field(s, k))
+        .child(list)
 }
 
 fn section_icon(section: SettingsSection) -> &'static rune::Icon {
@@ -347,24 +360,39 @@ fn nav_item(s: &AppState, section: SettingsSection, mobile: bool) -> El {
     let c = ds::c();
     let active = !mobile && s.settings.section == section;
     let hint = nav_hint(s, section);
+    // `aria-[current=page]:bg-white/[0.07]`, `hover:bg-white/[0.04]`.
+    let active_fill = Color::WHITE.alpha(0.07);
     row()
         .key(format!("settings-nav-{}", section.slug()))
         .role(if mobile { "button" } else { "tab" })
         .label(section.label())
         .focusable(true)
         .w_full()
-        .h(if mobile { sz::PHONE_ROW_H } else { sz::BTN_SM })
+        .h(if mobile { sz::PHONE_ROW_H } else { 32.0 })
         .px(12.0)
         .gap(10.0)
         .radius(r::MD)
         .center_y()
         .fill(if active {
-            c.row_active
+            active_fill
         } else {
             Color::TRANSPARENT
         })
-        .hover_fill(if active { c.row_active } else { c.row_hover })
-        .press_fill(c.row_active)
+        .hover_fill(if active {
+            active_fill
+        } else {
+            Color::WHITE.alpha(0.04)
+        })
+        .press_fill(active_fill)
+        // The current page's `2×16` bar, pinned to the item's left edge.
+        .children(active.then(|| {
+            el().key("settings-active-bar")
+                .pin(Some(0.0), Some(8.0), None, None)
+                .w(2.0)
+                .h(16.0)
+                .radius(r::FULL)
+                .fill(Color::WHITE.alpha(0.75))
+        }))
         .press_scale(0.98)
         .on_press(move |st: &mut AppState| st.settings_select(section))
         .child(icon(section_icon(section), 16.0).color(if active {
@@ -969,9 +997,10 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
         k,
         layer,
     );
+    // `SettingsSection` content is `space-y-5`.
     let mut ui_col = col()
         .w_full()
-        .gap(12.0)
+        .gap(20.0)
         .child(settings_row("Font", None, ui_select, false, fit));
     if a.ui_font.preset == UiFontPreset::Custom {
         ui_col = ui_col.child(
@@ -1028,27 +1057,78 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
         settings_row(
             "Layout",
             Some(diff_desc.into()),
-            forms::segmented(
+            choice_segmented(
+                "settings-diff-layout",
                 &["File tree", "Review deck"],
-                None,
-                Some(diff_idx),
+                diff_idx,
                 "Diff review layout",
-                |st: &mut AppState, i, _| {
+                |st: &mut AppState, i| {
                     st.settings_set_diff_viewer(if i == 0 {
                         DiffViewer::Drawer
                     } else {
                         DiffViewer::Deck
                     })
                 },
-                k,
-            )
-            .key("settings-diff-layout"),
+            ),
             false,
             fit,
         ),
         fit,
     );
     vec![projects, interface, diff]
+}
+
+/// `SettingsChoice segmented` (`SettingsChoice.vue:4-21`): an `h-8` fit-width radio group
+/// in a `bg-white/[0.02]` groove with a `border-input` edge, whose checked option is
+/// filled `bg-white/[0.1]`.
+fn choice_segmented(
+    key: &str,
+    labels: &[&str],
+    selected: usize,
+    accessible_label: &str,
+    on_pick: impl Fn(&mut AppState, usize) + Clone + 'static,
+) -> El {
+    let c = ds::c();
+    row()
+        .key(key.to_owned())
+        .role("radiogroup")
+        .label(accessible_label.to_owned())
+        .h(32.0)
+        .padding(2.0)
+        .gap(2.0)
+        .radius(r::MD)
+        .fill(Color::WHITE.alpha(0.02))
+        .border(1.0, c.border)
+        .shrink_by(0.0)
+        .children(labels.iter().enumerate().map(|(i, label)| {
+            let on = selected == i;
+            let pick = on_pick.clone();
+            row()
+                .key(format!("{key}-{i}"))
+                .role("radio")
+                .label((*label).to_owned())
+                .checked(on)
+                .focusable(true)
+                .h_full()
+                .px(10.0)
+                .radius(r::SEG)
+                .center()
+                .fill(if on {
+                    Color::WHITE.alpha(0.10)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press_tx(move |st: &mut AppState, tx| {
+                    tx.instant();
+                    pick(st, i);
+                })
+                .child(
+                    text((*label).to_owned())
+                        .font(ty::caption())
+                        .color(if on { c.primary } else { c.text_muted })
+                        .single_line(),
+                )
+        }))
 }
 
 // ── Terminal ──────────────────────────────────────────────────────────────
@@ -1085,7 +1165,7 @@ fn terminal_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Ve
     let mut term_col =
         col()
             .w_full()
-            .gap(12.0)
+            .gap(20.0)
             .child(settings_row("Font", None, term_select, false, fit));
     if a.terminal_font.preset == TerminalFontPreset::Custom {
         term_col = term_col.child(
@@ -2906,7 +2986,8 @@ fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
 
 #[cfg(test)]
 mod verification {
-    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+    use patterm_protocol::settings::DiffViewer;
+    use rune::{Color, Env, Key, KeyEvent, Mods, Runtime};
 
     use crate::state::settings::SettingsSection;
     use crate::state::{AppState, MobileScreen, Tab};
@@ -2961,7 +3042,7 @@ mod verification {
                     let nav = find(&rt, "settings-nav").unwrap();
                     assert!(
                         (nav.target[2] - super::NAV_W).abs() < 0.5,
-                        "nav is 208px wide"
+                        "nav is 224px wide"
                     );
                 }
             }
@@ -3038,6 +3119,49 @@ mod verification {
             .filter_map(|e| e.key)
             .filter(|k| k.starts_with("settings-nav-"))
             .collect()
+    }
+
+    #[test]
+    fn desktop_layout_centres_the_page_and_marks_the_current_item() {
+        let s = settings_state(SettingsSection::LookAndFeel);
+        let mut rt = Runtime::new(s, crate::views::view, (1440.0, 900.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        // `max-w-5xl px-6`, centred in the 1424px card.
+        let page = find(&rt, "settings-page").expect("page container");
+        assert!((page.target[2] - super::PAGE_MAX_W).abs() < 0.5, "{:?}", page.target);
+        let card = find(&rt, "workspace-card").unwrap();
+        let left = page.target[0] - card.target[0];
+        let right = card.target[0] + card.target[2] - (page.target[0] + page.target[2]);
+        assert!((left - right).abs() < 1.5, "centred: {left} vs {right}");
+        let nav = find(&rt, "settings-nav").unwrap();
+        assert!((nav.target[0] - (page.target[0] + super::PAGE_PX)).abs() < 0.5);
+        let content = find(&rt, "settings-content").unwrap();
+        assert!((content.target[0] - (nav.target[0] + super::NAV_W + super::PAGE_GAP)).abs() < 0.5);
+
+        // Items are 32px and flush; the current one is 7% white with a 2×16 bar.
+        let item = find(&rt, "settings-nav-look").unwrap();
+        let next = find(&rt, "settings-nav-conversations").unwrap();
+        assert!((item.target[3] - 32.0).abs() < 0.5);
+        assert!((next.target[1] - (item.target[1] + 32.0)).abs() < 0.5, "items sit flush");
+        assert_eq!(item.fill, Color::WHITE.alpha(0.07));
+        let bar = find(&rt, "settings-active-bar").expect("active bar");
+        assert!((bar.target[2] - 2.0).abs() < 0.1 && (bar.target[3] - 16.0).abs() < 0.1);
+        assert!((bar.target[0] - item.target[0]).abs() < 0.5);
+        assert!(
+            (bar.target[1] + 8.0 - (item.target[1] + 16.0)).abs() < 0.5,
+            "bar is centred on the item"
+        );
+
+        // The diff layout control fits its labels and fills the checked option.
+        let seg = find(&rt, "settings-diff-layout").expect("diff layout control");
+        assert!(seg.target[2] < 190.0, "fit width: {:?}", seg.target);
+        assert!((seg.target[3] - 32.0).abs() < 0.5);
+        assert_eq!(seg.fill, Color::WHITE.alpha(0.02));
+        let on = find(&rt, "settings-diff-layout-0").unwrap();
+        assert_eq!(on.fill, Color::WHITE.alpha(0.10));
+        rt.update(|st, _| st.settings_set_diff_viewer(DiffViewer::Deck));
+        settle(&mut rt);
+        assert_eq!(find(&rt, "settings-diff-layout-1").unwrap().fill, Color::WHITE.alpha(0.10));
     }
 
     #[test]

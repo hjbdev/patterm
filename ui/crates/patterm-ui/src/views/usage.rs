@@ -3,28 +3,31 @@
 //! layout primitives, then the model, project and skill lists, in one centred column.
 
 use patterm_protocol::usage::{UsageLimit, UsagePlanValue, UsageSkill, UsageSummary, UsageTokens};
-use rune::{Color, El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune::{Color, El, ScrollSpec, TextStyle, col, el, row, spacer, text};
 use rune_kit::Kit;
 
 use crate::components;
-use crate::ds::{self, icons, r, ty};
+use crate::ds::{self, r, ty};
 use crate::state::routines::harness_label;
 use crate::state::usage::{
-    QuotaGroup, QuotaTone, SKILL_LIMIT, UsageMetric, UsagePeriod, ago_label, compact_tokens,
-    daily_totals, day_label, format_metric, format_usd, nice_ticks, pace_label, processed_tokens,
-    quota_groups, quota_tone, remaining_percent, until_label,
+    QuotaGroup, QuotaTone, SKILL_LIMIT, UsageMetric, UsagePeriod, ago_label, chart_series,
+    chart_ticks, compact_tokens, daily_columns, day_label, format_metric, format_tick, format_usd,
+    pace_label, processed_tokens, quota_groups, quota_tone, remaining_percent, series_color,
+    until_label,
 };
 use crate::state::{AppState, ConnState};
 
-/// `max-w-[44rem]` less the column's padding.
-const CONTENT_MAX_W: f32 = 680.0;
-const PLOT_H: f32 = 148.0;
-const AXIS_W: f32 = 44.0;
+/// `max-w-[44rem]`: 704px including the column's `px-4`, so 672px of content.
+const CONTENT_MAX_W: f32 = 704.0;
+/// `HEIGHT` and `PLOT` in `UsageDailyChart.vue`: 18px under the plot hold the day labels.
+const CHART_H: f32 = 180.0;
+const PLOT_H: f32 = CHART_H - 18.0;
+const AXIS_W: f32 = 40.0;
 const SUBTITLE: &str = "Tokens from agent conversations and auto-summaries, plus remaining quota.";
 
 /// Optional subtitle shown in the 44px standalone header (`UsagePage.vue:5-9`).
 pub fn header_subtitle(_s: &AppState) -> Option<&'static str> {
-    None
+    Some(SUBTITLE)
 }
 
 /// `text-xl font-semibold` figures in the token strip.
@@ -49,20 +52,8 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .px(if mobile { 12.0 } else { 16.0 })
         .pt(16.0)
         .pb(40.0);
-    // The standalone shell already titles the page "Usage" on desktop, so its header here
-    // is only the subtitle.
-    if !mobile {
-        content = content.child(
-            row().key("usage-header").w_full().min_w(0.0).child(
-                text(SUBTITLE)
-                    .key("usage-subtitle")
-                    .font(ty::meta_11())
-                    .color(c.text_muted)
-                    .min_w(0.0)
-                    .wrap(),
-            ),
-        );
-    }
+    // The standalone shell's 44px header carries the desktop title and subtitle
+    // (`header_subtitle`); phones keep their own back-button header.
     if let Some(err) = &s.usage.error {
         content = content.child(
             row()
@@ -122,7 +113,18 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
                 .min_h(0.0)
                 .w_full()
                 .scroll(ScrollSpec::default())
-                .child(col().w_full().min_w(0.0).items_center().child(content)),
+                .child(
+                    col()
+                        .key(if mobile {
+                            "usage-column"
+                        } else {
+                            "usage-header"
+                        })
+                        .w_full()
+                        .min_w(0.0)
+                        .items_center()
+                        .child(content),
+                ),
         )
 }
 
@@ -318,7 +320,6 @@ fn quota_card(s: &AppState, g: &QuotaGroup<'_>, mobile: bool) -> El {
                 .min_w(0.0)
                 .gap(8.0)
                 .center_y()
-                .child(icon(icons::harness_icon(g.harness), 14.0).color(c.text_muted))
                 .child(
                     text(harness_label(g.harness))
                         .font(ty::ui_control())
@@ -500,13 +501,6 @@ fn range_pills(s: &AppState) -> El {
 
 fn tokens_section(s: &AppState, summary: &UsageSummary, mobile: bool) -> El {
     let c = ds::c();
-    let refresh = components::icon_button(
-        "usage-refresh",
-        &icons::REFRESH,
-        "Refresh usage",
-        28.0,
-        |st: &mut AppState| st.refresh_usage(),
-    );
     let mut section = col()
         .key("usage-tokens")
         .label("Token usage")
@@ -522,8 +516,7 @@ fn tokens_section(s: &AppState, summary: &UsageSummary, mobile: bool) -> El {
                 .center_y()
                 .child(caption("Tokens"))
                 .child(spacer())
-                .child(range_pills(s))
-                .child(refresh),
+                .child(range_pills(s)),
         );
     if !summary.history_available {
         section = section.child(
@@ -593,7 +586,7 @@ fn tokens_section(s: &AppState, summary: &UsageSummary, mobile: bool) -> El {
             )),
     );
     if summary.days > 1 {
-        section = section.child(chart(s, summary, mobile));
+        section = section.child(chart(s, summary));
     }
     section
 }
@@ -621,15 +614,17 @@ fn group_thousands(value: i64) -> String {
     if value < 0 { format!("-{out}") } else { out }
 }
 
-/// `UsageDailyChart.vue`: bars per day with a hover readout.
-fn chart(s: &AppState, summary: &UsageSummary, mobile: bool) -> El {
+/// `UsageDailyChart.vue`: processed tokens or API cost per day, stacked by harness, with a
+/// legend above and a hover card listing the day's figures.
+fn chart(s: &AppState, summary: &UsageSummary) -> El {
     let c = ds::c();
     let metric = s.usage.metric;
-    let totals = daily_totals(summary, metric);
-    let max = totals.iter().map(|(_, v)| *v).fold(0.0, f64::max).max(1e-6);
-    let ticks = nice_ticks(max);
-    let scale = ticks[2];
-    let hovered = s.usage.hovered_day.filter(|i| *i < totals.len());
+    let columns = daily_columns(summary, metric);
+    let series = chart_series(summary, metric);
+    let max = columns.iter().map(|d| d.total).fold(0.0, f64::max);
+    let ticks = chart_ticks(max, metric);
+    let scale = ticks.last().copied().unwrap_or(1.0).max(1e-9);
+    let hovered = s.usage.hovered_day.filter(|i| *i < columns.len());
 
     let metric_ctrl = row()
         .key("usage-metric")
@@ -653,41 +648,58 @@ fn chart(s: &AppState, summary: &UsageSummary, mobile: bool) -> El {
             |st| st.usage.metric = UsageMetric::Cost,
         ));
 
-    let readout = match hovered.and_then(|i| totals.get(i)) {
-        Some((day, v)) => format!("{} · {}", day_label(day, true), format_metric(*v, metric)),
-        None => format!(
-            "{} over {} days",
-            format_metric(totals.iter().map(|(_, v)| v).sum(), metric),
-            totals.len()
-        ),
-    };
+    // `flex flex-wrap gap-x-4 gap-y-1 text-xs`, only when more than one harness shows.
+    let legend = (series.len() > 1).then(|| {
+        row()
+            .key("usage-legend")
+            .w_full()
+            .min_w(0.0)
+            .flex_wrap()
+            .gaps(4.0, 16.0)
+            .children(series.iter().map(|h| {
+                row()
+                    .key(format!("usage-legend-{h}"))
+                    .gap(6.0)
+                    .center_y()
+                    .child(swatch(h))
+                    .child(caption(harness_label(h)))
+            }))
+    });
 
-    let n = totals.len().max(1);
-    let gap = if n > 45 {
-        1.0
-    } else if n > 14 {
-        2.0
-    } else {
-        6.0
-    };
-    let bars = totals.iter().enumerate().map(|(i, (day, v))| {
-        let h = ((v / scale) as f32 * PLOT_H).clamp(if *v > 0.0 { 2.0 } else { 0.0 }, PLOT_H);
-        let fill = match hovered {
-            Some(h) if h == i => c.primary,
-            Some(_) => c.text_muted.alpha(0.35),
-            None if i + 1 == n => c.primary.alpha(0.75),
-            None => c.text_muted.alpha(0.55),
-        };
+    let n = columns.len().max(1);
+    let gap = if n > 45 { 1.0 } else { 2.0 };
+    let bars = columns.iter().enumerate().map(|(i, day)| {
+        let count = day.segments.len();
+        // Top segment first; a 2px surface gap separates stacked segments.
+        let segments = day.segments.iter().enumerate().rev().map(|(j, (h, v))| {
+            let full = (*v / scale) as f32 * PLOT_H;
+            let height = (full - if j > 0 { 2.0 } else { 0.0 }).max(1.0);
+            let top = j + 1 == count;
+            let round = 4.0_f32.min(height / 2.0);
+            el().key(format!("usage-seg-{i}-{h}"))
+                .w_full()
+                .max_w(28.0)
+                .h(height)
+                .mb(if j > 0 { 2.0 } else { 0.0 })
+                .corners(if top {
+                    [round, round, 0.0, 0.0]
+                } else {
+                    [0.0; 4]
+                })
+                .fill(series_color(h))
+        });
+        let dim = hovered.is_some_and(|h| h != i);
         col()
             .key(format!("usage-bar-{i}"))
             .grow(1.0)
             .min_w(0.0)
             .h_full()
             .items_center()
-            .help(format!(
+            .opacity(if dim { 0.45 } else { 1.0 })
+            .label(format!(
                 "{} · {}",
-                day_label(day, true),
-                format_metric(*v, metric)
+                day_label(&day.day, true),
+                format_metric(day.total, metric)
             ))
             .on_hover_change(move |st: &mut AppState, inside, _| {
                 if inside {
@@ -697,59 +709,46 @@ fn chart(s: &AppState, summary: &UsageSummary, mobile: bool) -> El {
                 }
             })
             .child(spacer())
-            .child(
-                el().w_full()
-                    .max_w(28.0)
-                    .h(h)
-                    .corners([2.0, 2.0, 0.0, 0.0])
-                    .fill(fill),
-            )
+            .children(segments)
     });
 
-    // Gridlines at the baseline and the three ticks, pinned behind the bars.
+    // Gridlines at every tick, pinned behind the bars.
     let mut plot = row()
         .key("usage-plot")
         .grow(1.0)
         .min_w(0.0)
         .h(PLOT_H)
-        .gap(gap)
-        .child(
-            el().pin(Some(0.0), None, Some(0.0), Some(0.0))
-                .h(1.0)
-                .fill(c.border_shell),
-        );
-    for t in ticks {
-        let y = PLOT_H - (t / scale) as f32 * PLOT_H;
+        .gap(gap);
+    for t in &ticks {
+        let y = PLOT_H - (*t / scale) as f32 * PLOT_H;
         plot = plot.child(
-            el().pin(Some(0.0), Some(y), Some(0.0), None)
+            el().pin(Some(0.0), Some(y.min(PLOT_H - 1.0)), Some(0.0), None)
                 .h(1.0)
                 .fill(c.border_shell),
         );
     }
     let plot = plot.children(bars);
 
-    let axis = col()
-        .w(AXIS_W)
-        .h(PLOT_H)
-        .children(ticks.into_iter().map(|t| {
-            let y = PLOT_H - (t / scale) as f32 * PLOT_H;
-            el().pin(None, Some(y - 7.0), Some(8.0), None).child(
-                text(format_metric(t, metric))
-                    .font(ty::micro())
-                    .color(c.text_faint)
-                    .single_line(),
-            )
-        }));
+    let axis = col().w(AXIS_W).h(PLOT_H).children(ticks.iter().map(|t| {
+        let y = PLOT_H - (*t / scale) as f32 * PLOT_H;
+        el().pin(None, Some(y - 6.5), Some(6.0), None).child(
+            text(format_tick(*t, metric))
+                .font(ty::micro())
+                .color(c.text_muted)
+                .font_features([(*b"tnum", 1)])
+                .single_line(),
+        )
+    }));
 
     let day_text = |i: usize| {
-        text(day_label(&totals[i].0, false))
+        text(day_label(&columns[i].day, false))
             .font(ty::micro())
-            .color(c.text_faint)
+            .color(c.text_muted)
             .single_line()
     };
     let x_labels = if n <= 7 {
         row().w_full().min_w(0.0).gap(gap).children(
-            (0..totals.len()).map(|i| row().grow(1.0).min_w(0.0).center().child(day_text(i))),
+            (0..columns.len()).map(|i| row().grow(1.0).min_w(0.0).center().child(day_text(i))),
         )
     } else {
         row()
@@ -757,17 +756,73 @@ fn chart(s: &AppState, summary: &UsageSummary, mobile: bool) -> El {
             .min_w(0.0)
             .child(day_text(0))
             .child(spacer())
-            .child(day_text(n / 2))
+            .child(day_text((n - 1) / 2))
             .child(spacer())
             .child(day_text(n - 1))
     };
+
+    // The hover card sits on the side of the plot away from the hovered day.
+    let tooltip = hovered.and_then(|i| columns.get(i)).map(|day| {
+        let flip = hovered.is_some_and(|i| i * 2 >= n);
+        let figure = |label: El, value: String| {
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(16.0)
+                .center_y()
+                .child(label)
+                .child(spacer())
+                .child(
+                    text(value)
+                        .font(ty::caption())
+                        .color(c.primary)
+                        .font_features([(*b"tnum", 1)])
+                        .single_line(),
+                )
+        };
+        col()
+            .key("usage-tooltip")
+            .pin(
+                (!flip).then_some(AXIS_W + 10.0),
+                Some(24.0),
+                flip.then_some(10.0),
+                None,
+            )
+            .min_w(160.0)
+            .px(10.0)
+            .py(8.0)
+            .gap(2.0)
+            .radius(r::MD)
+            .fill(c.popover)
+            .border(1.0, Color::WHITE.alpha(0.10))
+            .shadow(10.0, 15.0, Color::BLACK.alpha(0.25))
+            .hover_passes_below()
+            .child(
+                text(day_label(&day.day, true))
+                    .font(ty::compact())
+                    .color(c.primary)
+                    .single_line()
+                    .pb(2.0),
+            )
+            .children(day.segments.iter().rev().map(|(h, v)| {
+                figure(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(swatch(h))
+                        .child(caption(harness_label(h))),
+                    format_metric(*v, metric),
+                )
+            }))
+            .child(figure(caption("Total"), format_metric(day.total, metric)))
+    });
 
     col()
         .key("usage-chart")
         .w_full()
         .min_w(0.0)
         .pt(24.0)
-        .gap(if mobile { 8.0 } else { 10.0 })
+        .gap(8.0)
         .child(
             row()
                 .w_full()
@@ -788,19 +843,30 @@ fn chart(s: &AppState, summary: &UsageSummary, mobile: bool) -> El {
                 .child(metric_ctrl),
         )
         .child(
-            text(readout)
-                .key("usage-readout")
-                .font(ty::compact())
-                .color(if hovered.is_some() {
-                    c.primary
-                } else {
-                    c.text_soft
-                })
-                .font_features([(*b"tnum", 1)])
-                .single_line(),
+            col()
+                .key("usage-plot-wrap")
+                .w_full()
+                .min_w(0.0)
+                .h(CHART_H)
+                .gap(0.0)
+                .children(legend.map(|l| l.pb(4.0)))
+                .child(row().w_full().min_w(0.0).child(axis).child(plot))
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .h(CHART_H - PLOT_H)
+                        .pl(AXIS_W)
+                        .items_end()
+                        .child(x_labels),
+                )
+                .children(tooltip),
         )
-        .child(row().w_full().min_w(0.0).pt(8.0).child(axis).child(plot))
-        .child(row().w_full().min_w(0.0).pl(AXIS_W).child(x_labels))
+}
+
+/// `h-2 w-2 rounded-[2px]` in the harness's series colour.
+fn swatch(harness: &str) -> El {
+    el().w(8.0).h(8.0).radius(2.0).fill(series_color(harness))
 }
 
 // ---------------------------------------------------------------------------
@@ -815,7 +881,14 @@ fn list_section(key: &str, title: &str, rows: impl IntoIterator<Item = El>) -> E
         .min_w(0.0)
         .gap(8.0)
         .child(caption(title))
-        .child(col().w_full().min_w(0.0).children(rows))
+        // `ul.-mx-2`: rows bleed 8px either side so their text aligns with the caption.
+        .child(
+            col()
+                .key(format!("{key}-list"))
+                .min_w(0.0)
+                .mx(-8.0)
+                .children(rows),
+        )
 }
 
 fn share_bar(frac: f64) -> El {
@@ -834,10 +907,10 @@ fn share_bar(frac: f64) -> El {
         )
 }
 
-fn num(value: String, width: f32, color: Color) -> El {
+fn num(value: String, width: f32, color: Color, font: TextStyle) -> El {
     row().w(width).justify_end().child(
         text(value)
-            .font(ty::ui_row())
+            .font(font)
             .color(color)
             .font_features([(*b"tnum", 1)])
             .single_line(),
@@ -850,7 +923,7 @@ fn list_row(
     name: El,
     frac: f64,
     first: (String, f32),
-    second: (String, f32),
+    second: (String, f32, TextStyle),
     mobile: bool,
 ) -> El {
     let c = ds::c();
@@ -867,8 +940,8 @@ fn list_row(
         .hover_fill(c.row_hover)
         .child(name)
         .children((!mobile).then(|| share_bar(frac)))
-        .child(num(first.0, first.1, c.text_muted))
-        .child(num(second.0, second.1, c.text_muted_80))
+        .child(num(first.0, first.1, c.text_muted, ty::ui_row()))
+        .child(num(second.0, second.1, c.text_muted_80, second.2))
 }
 
 fn named(primary: String, detail: Option<String>, muted: bool) -> El {
@@ -922,7 +995,7 @@ fn model_section(summary: &UsageSummary, mobile: bool) -> Option<El> {
             ),
             processed_tokens(&m.tokens) as f64 / largest as f64,
             (compact_tokens(processed_tokens(&m.tokens)), 56.0),
-            (cost_cell(&m.tokens), 64.0),
+            (cost_cell(&m.tokens), 64.0, ty::ui_row()),
             mobile,
         )
     });
@@ -952,7 +1025,7 @@ fn project_section(summary: &UsageSummary, mobile: bool) -> Option<El> {
             ),
             processed_tokens(&p.tokens) as f64 / largest as f64,
             (compact_tokens(processed_tokens(&p.tokens)), 56.0),
-            (cost_cell(&p.tokens), 64.0),
+            (cost_cell(&p.tokens), 64.0, ty::ui_row()),
             mobile,
         )
     });
@@ -1016,6 +1089,8 @@ fn skills_section(s: &AppState, summary: &UsageSummary, mobile: bool) -> Option<
                         .map(|at| ago_label(at, now))
                         .unwrap_or_default(),
                     if mobile { 64.0 } else { 96.0 },
+                    // `text-[11px] text-muted-foreground/80`
+                    ty::meta_11(),
                 ),
                 mobile,
             )
@@ -1146,7 +1221,6 @@ mod tests {
                 "usage-content",
                 "usage-tokens-head",
                 "usage-period",
-                "usage-refresh",
                 "usage-summary",
                 "usage-footnotes",
                 "usage-auto-summaries",
@@ -1163,21 +1237,81 @@ mod tests {
                     "{key} overflows {vw}: x={x} w={w}"
                 );
             }
-            // Desktop leaves the title to the standalone shell and keeps only the subtitle;
+            // Desktop puts the title and subtitle in the standalone shell's 44px header;
             // phones keep their own back-button header.
-            let header = find(&rt, "usage-header").expect("usage header");
-            assert_eq!(find(&rt, "usage-subtitle").is_some(), vw >= 600.0);
+            assert!(find(&rt, "usage-header").is_some(), "usage header at {vw}");
+            assert!(
+                find(&rt, "usage-refresh").is_none(),
+                "no invented refresh button"
+            );
             if vw >= 600.0 {
-                assert!(
+                let sub = find(&rt, "standalone-subtitle").expect("subtitle in the shell header");
+                assert_eq!(sub.text.as_deref(), Some(SUBTITLE));
+                let shell = find(&rt, "standalone-header").unwrap();
+                assert!(sub.target[1] + sub.target[3] <= shell.target[1] + shell.target[3] + 0.5);
+                assert_eq!(
                     live_keys(&rt)
                         .iter()
-                        .all(|e| e.text.as_deref() != Some("Usage")
-                            || e.target[1] < header.target[1]),
-                    "no duplicate \"Usage\" title inside the desktop card"
+                        .filter(|e| e.text.as_deref() == Some(SUBTITLE))
+                        .count(),
+                    1,
+                    "subtitle shows once"
                 );
             }
             assert!(find(&rt, "usage-content").unwrap().target[2] <= CONTENT_MAX_W + 0.5);
         }
+    }
+
+    #[test]
+    fn desktop_column_matches_vue_and_chart_stacks_per_harness() {
+        let mut rt = usage_rt(1280.0, 800.0, AppState::demo());
+        // `max-w-[44rem] px-4`: 672px of content.
+        let content = find(&rt, "usage-content").unwrap();
+        assert!((content.target[2] - CONTENT_MAX_W).abs() < 0.5);
+        let summary = find(&rt, "usage-summary").unwrap();
+        assert!(
+            (summary.target[2] - 672.0).abs() < 0.5,
+            "{:?}",
+            summary.target
+        );
+
+        // The chart is 180px with a legend for each harness and no invented readout.
+        let plot = find(&rt, "usage-plot-wrap").unwrap();
+        assert!((plot.target[3] - CHART_H).abs() < 0.5);
+        for h in ["claude", "codex", "opencode"] {
+            assert!(
+                find(&rt, &format!("usage-legend-{h}")).is_some(),
+                "{h} legend"
+            );
+        }
+        assert!(find(&rt, "usage-readout").is_none());
+        assert!(
+            live_keys(&rt)
+                .iter()
+                .all(|e| e.text.as_deref().is_none_or(|t| !t.contains(" over "))),
+            "no \"over N days\" line"
+        );
+        // Day 0 of the demo stacks Claude under Codex, each in its series colour.
+        let claude = find(&rt, "usage-seg-0-claude").expect("claude segment");
+        let codex = find(&rt, "usage-seg-0-codex").expect("codex segment");
+        assert!(codex.target[1] + codex.target[3] <= claude.target[1] + 0.5);
+        assert_eq!(claude.fill, series_color("claude"));
+        assert_eq!(codex.fill, series_color("codex"));
+
+        // Hovering a day shows its card with per-harness figures and a total.
+        rt.update(|s, _| s.usage.hovered_day = Some(3));
+        settle(&mut rt);
+        assert!(find(&rt, "usage-tooltip").is_some());
+
+        // Quota card headers are text only, and list rows bleed 8px like `-mx-2`.
+        let card = find(&rt, "quota-card-claude").unwrap();
+        let row = find(&rt, "usage-model-0").unwrap();
+        assert!(
+            (row.target[0] - (content.target[0] + 8.0)).abs() < 0.5,
+            "{:?}",
+            row.target
+        );
+        assert!(card.target[2] > 0.0);
     }
 
     #[test]

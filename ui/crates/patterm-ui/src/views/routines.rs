@@ -5,8 +5,10 @@
 //! opens on Vue's toolbar: the subtitle, the Reports toggle and `+ New`.
 
 use patterm_protocol::routines::{RoutineCreatorType, RoutineDelivery, RoutineHarness};
-use rune::{Color, El, ScrollSpec, col, el, icon, row, spacer, text};
-use rune_kit::{ComboboxOption, Kit, Placement, TextArea, TextInput};
+use rune::{Color, El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune_kit::{
+    Button, ButtonVariant, ComboboxOption, ControlSize, Kit, Placement, TextArea, TextInput,
+};
 
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, ty};
@@ -25,51 +27,32 @@ const SUBTITLE: &str = "Psychoscript checks & scheduled prompts.";
 const EMPTY_BODY: &str = "Create a Psychoscript check that runs for zero tokens until it has \
                           something to report, or schedule a prompt.";
 
-/// Title, subtitle and trailing actions shown in the 44px standalone header (`RoutinesPage.vue`).
+const REPORTS_SUBTITLE: &str = "What automation runs reported.";
+
+/// The 44px standalone header's title (`RoutinesPage.vue` / `RoutineLogPage.vue`).
 pub fn header_title(s: &AppState) -> &'static str {
-    let _ = s;
-    "Automations"
+    match s.routines.page {
+        RoutinesPage::Log => "Reports",
+        RoutinesPage::List => "Automations",
+    }
 }
 
-pub fn header_subtitle(_s: &AppState) -> Option<&'static str> {
-    None
+pub fn header_subtitle(s: &AppState) -> Option<&'static str> {
+    Some(match s.routines.page {
+        RoutinesPage::Log => REPORTS_SUBTITLE,
+        RoutinesPage::List => SUBTITLE,
+    })
 }
 
-pub fn header_actions(_s: &AppState, _k: &Kit) -> Vec<El> {
-    Vec::new()
+/// `Reports` (ghost, `h-7`) and `+ New` (primary, `h-7`) at the header's right edge.
+pub fn header_actions(s: &AppState, k: &Kit) -> Vec<El> {
+    vec![reports_button(s, k, false), new_button(k)]
 }
 
-pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
-    let c = ds::c();
-    let body = match s.routines.page {
-        RoutinesPage::List => list_page(s, k, mobile),
-        RoutinesPage::Log => log_page(s, mobile),
-    };
-    col()
-        .key("routines-page")
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .w_full()
-        .h_full()
-        .fill(c.surface)
-        .child(toolbar(s, k, mobile))
-        .child(body)
-}
-
-// ---------------------------------------------------------------------------
-// Toolbar
-// ---------------------------------------------------------------------------
-
-fn toolbar(s: &AppState, k: &Kit, mobile: bool) -> El {
+fn reports_button(s: &AppState, k: &Kit, mobile: bool) -> El {
     let c = ds::c();
     let reports = s.routines.page == RoutinesPage::Log;
-    let subtitle = if reports {
-        "What automation runs reported."
-    } else {
-        SUBTITLE
-    };
-    let reports_btn = if mobile {
+    let btn = if mobile {
         components::icon_button(
             "routines-reports",
             &icons::SCROLL_TEXT,
@@ -91,71 +74,90 @@ fn toolbar(s: &AppState, k: &Kit, mobile: bool) -> El {
         .key("routines-reports")
     };
     // The toggle reads as pressed while Reports is showing.
-    let reports_btn = row()
+    row()
         .radius(r::MD)
         .fill(if reports {
             c.row_active
         } else {
             Color::TRANSPARENT
         })
-        .child(reports_btn);
-    let new_btn = forms::compact_primary_icon_button(
-        "New",
-        &icons::PLUS,
-        false,
-        |st: &mut AppState| st.open_new_routine(),
-        k,
-    )
-    .key("routines-new");
+        .child(btn)
+}
 
-    let lead = if mobile {
-        row()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(6.0)
-            .center_y()
-            .child(super::mobile_back_btn())
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(1.0)
-                    .child(
-                        text(if reports { "Reports" } else { "Automations" })
-                            .font(ty::sidebar_title())
-                            .color(c.primary)
-                            .single_line(),
-                    )
-                    .child(
-                        text(subtitle)
-                            .font(ty::caption())
-                            .color(c.text_muted)
-                            .min_w(0.0)
-                            .truncate(),
-                    ),
-            )
-    } else {
-        row().grow(1.0).min_w(0.0).child(
-            text(subtitle)
-                .font(ty::caption())
-                .color(c.text_muted)
-                .min_w(0.0)
-                .truncate(),
-        )
+/// `Button size="sm" class="h-7 gap-1 px-2.5 text-xs"` with a leading plus.
+fn new_button(k: &Kit) -> El {
+    Button::new("New")
+        .variant(ButtonVariant::Contrast)
+        .control_size(ControlSize::Small)
+        .icon(&icons::PLUS)
+        .on_press(|st: &mut AppState| st.open_new_routine())
+        .build(k)
+        .key("routines-new")
+}
+
+pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
+    let c = ds::c();
+    let body = match s.routines.page {
+        RoutinesPage::List => list_page(s, k, mobile),
+        RoutinesPage::Log => log_page(s, mobile),
     };
+    // Desktop puts the title, subtitle and actions in the standalone shell's header.
+    col()
+        .key("routines-page")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .w_full()
+        .h_full()
+        .fill(c.surface)
+        .children(mobile.then(|| mobile_toolbar(s, k)))
+        .child(body)
+}
 
+// ---------------------------------------------------------------------------
+// Phone toolbar
+// ---------------------------------------------------------------------------
+
+fn mobile_toolbar(s: &AppState, k: &Kit) -> El {
+    let c = ds::c();
+    let reports = s.routines.page == RoutinesPage::Log;
+    let lead = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(super::mobile_back_btn())
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(header_title(s))
+                        .font(ty::sidebar_title())
+                        .color(c.primary)
+                        .single_line(),
+                )
+                .child(
+                    text(if reports { REPORTS_SUBTITLE } else { SUBTITLE })
+                        .font(ty::caption())
+                        .color(c.text_muted)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        );
     row()
         .key("routines-toolbar")
         .w_full()
         .min_w(0.0)
-        .px(if mobile { 8.0 } else { 16.0 })
+        .px(8.0)
         .py(8.0)
         .gap(8.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell)
         .child(lead)
-        .child(reports_btn)
-        .child(new_btn)
+        .child(reports_button(s, k, true))
+        .child(new_button(k))
 }
 
 // ---------------------------------------------------------------------------
@@ -186,23 +188,32 @@ pub fn status_badge(label: &str, tone: RunTone) -> El {
         RunTone::Quiet => (Color::TRANSPARENT, c.border, c.text_faint),
         RunTone::Neutral => (c.chip_bg, c.border, c.text_muted),
     };
+    // `Badge.vue`: `rounded-full border px-2.5 py-0.5 text-[10px] font-semibold`.
     let mut pill = row()
         .h(20.0)
-        .px(7.0)
+        .px(10.0)
         .gap(5.0)
-        .radius(r::SM)
+        .radius(r::FULL)
         .center_y()
         .fill(fill)
         .border(1.0, border);
     if tone == RunTone::Active {
         pill = pill.child(el().w(6.0).h(6.0).radius(3.0).fill(c.primary));
     }
-    pill.child(
-        text(label.to_owned())
-            .font(ty::compact())
-            .color(fg)
-            .single_line(),
-    )
+    pill.child(text(label.to_owned()).font(badge_font()).color(fg).single_line())
+}
+
+/// `text-[10px] font-semibold`.
+fn badge_font() -> TextStyle {
+    TextStyle::new(10.0, 600.0).lh(14.0)
+}
+
+/// `text-xs font-medium uppercase tracking-wider text-muted-foreground`.
+fn section_heading(label: &str) -> El {
+    text(label.to_uppercase())
+        .font(TextStyle::new(12.0, 500.0).lh(16.0).tracking(0.6))
+        .color(ds::c().text_muted)
+        .single_line()
 }
 
 fn kind_badge(a: &AutomationRecord) -> El {
@@ -255,9 +266,10 @@ fn section(label: &str, key: &str, rows: Vec<El>) -> El {
         .key(key.to_owned())
         .w_full()
         .min_w(0.0)
-        .gap(4.0)
-        .child(components::section_label(label))
-        .child(col().w_full().min_w(0.0).gap(2.0).children(rows))
+        .gap(8.0)
+        .child(section_heading(label))
+        // `ul.-mx-2 space-y-0.5`: rows bleed 8px so their text aligns with the heading.
+        .child(col().min_w(0.0).mx(-8.0).gap(2.0).children(rows))
 }
 
 fn chip(label: &str) -> El {
@@ -381,8 +393,9 @@ fn empty_card(k: &Kit) -> El {
         .py(48.0)
         .gap(6.0)
         .items_center()
-        .radius(r::XL)
-        .border(1.0, c.border_shell)
+        .radius(r::LG)
+        .border(1.0, Color::WHITE.alpha(0.08))
+        .border_dash(4.0, 3.0)
         .child(
             text("No automations yet")
                 .font(ty::ui_control())
@@ -494,8 +507,13 @@ fn routine_row(s: &AppState, a: &AutomationRecord, k: &Kit, mobile: bool) -> El 
     let local = host.is_none();
     let active = a.status == AutomationStatus::Active;
 
+    // `text-[13px]`, `font-medium` only while active.
     let name = text(a.name.clone())
-        .font(ty::tool_row_medium())
+        .font(if active {
+            ty::tool_row_medium()
+        } else {
+            ty::tool_row()
+        })
         .color(if active { c.primary } else { c.text_muted })
         .min_w(0.0)
         .truncate();
@@ -532,43 +550,20 @@ fn routine_row(s: &AppState, a: &AutomationRecord, k: &Kit, mobile: bool) -> El 
             .children(a.approved_capabilities.iter().map(|cap| chip(cap)))
     });
 
-    let actions = {
-        let (edit_id, del_id, run_id, log_id) = (id.clone(), id.clone(), id.clone(), id.clone());
-        row()
-            .gap(2.0)
-            .center_y()
-            .justify_end()
-            .children(local.then(|| {
-                components::icon_button(
-                    format!("routine-run-{id}"),
-                    &icons::PLAY,
-                    format!("Run {} now", a.name),
-                    28.0,
-                    move |st: &mut AppState| st.run_routine_now(&run_id),
-                )
-            }))
-            .child(components::icon_button(
-                format!("routine-log-{id}"),
-                &icons::SCROLL_TEXT,
-                format!("{} reports", a.name),
-                28.0,
-                move |st: &mut AppState| st.open_routine_log(Some(&log_id)),
-            ))
-            .child(components::icon_button(
-                format!("routine-edit-{id}"),
-                &icons::PENCIL,
-                format!("Edit {}", a.name),
-                28.0,
-                move |st: &mut AppState| st.open_edit_routine(&edit_id),
-            ))
-            .child(components::icon_button(
-                format!("routine-delete-{id}"),
-                &icons::TRASH_2,
-                format!("Delete {}", a.name),
-                28.0,
-                move |st: &mut AppState| st.ask_delete_routine(&del_id),
-            ))
-    };
+    // Vue's row is a button that opens Edit, with only the switch at the right; Edit, Delete
+    // and Reports live in the dialog and the header. A local automation keeps a quiet Run now
+    // that shows only while the row is hovered or focused, so the row at rest matches Vue.
+    let run_now = local.then(|| {
+        let run_id = id.clone();
+        components::icon_button(
+            format!("routine-run-{id}"),
+            &icons::PLAY,
+            format!("Run {} now", a.name),
+            28.0,
+            move |st: &mut AppState| st.run_routine_now(&run_id),
+        )
+        .group_opacity(0.0, 1.0)
+    });
     let switch = (a.status != AutomationStatus::Done).then(|| {
         let toggle_id = id.clone();
         forms::row_switch(
@@ -588,10 +583,11 @@ fn routine_row(s: &AppState, a: &AutomationRecord, k: &Kit, mobile: bool) -> El 
         .focusable(true)
         .w_full()
         .min_w(0.0)
-        .px(if mobile { 8.0 } else { 10.0 })
+        .px(8.0)
         .py(8.0)
         .gap(12.0)
         .radius(r::MD)
+        .hover_group()
         .fill(Color::TRANSPARENT)
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
@@ -643,7 +639,7 @@ fn routine_row(s: &AppState, a: &AutomationRecord, k: &Kit, mobile: bool) -> El 
                                 .truncate(),
                         )
                         .child(spacer())
-                        .child(actions),
+                        .children(run_now),
                 ),
         );
     }
@@ -669,7 +665,7 @@ fn routine_row(s: &AppState, a: &AutomationRecord, k: &Kit, mobile: bool) -> El 
                 .child(subline)
                 .children(caps),
         )
-        .child(actions)
+        .children(run_now)
         .children(switch)
 }
 
@@ -2052,6 +2048,57 @@ mod tests {
                 "create offers Script or Prompt"
             );
         }
+    }
+
+    fn find(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    }
+
+    #[test]
+    fn desktop_header_carries_actions_and_rows_stay_clean() {
+        let mut state = AppState::demo();
+        state.open_tab(Tab::Routines);
+        let mut rt = Runtime::new(
+            state,
+            crate::views::view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        // Title, subtitle, Reports and `+ New` live in the 44px shell header.
+        let header = find(&rt, "standalone-header").expect("shell header");
+        assert!((header.target[3] - 44.0).abs() < 0.5);
+        let bottom = header.target[1] + header.target[3];
+        for key in ["routines-reports", "routines-new", "standalone-subtitle"] {
+            let el = find(&rt, key).unwrap_or_else(|| panic!("{key} missing"));
+            assert!(el.target[1] >= header.target[1] - 0.5 && el.target[1] + el.target[3] <= bottom + 0.5,
+                "{key} sits in the header: {:?}", el.target);
+        }
+        let new = find(&rt, "routines-new").unwrap();
+        assert!((new.target[3] - 28.0).abs() < 0.5, "New is h-7: {:?}", new.target);
+        assert_eq!(super::header_title(&rt.state), "Automations");
+        assert!(!has_key(&rt, "routines-toolbar"), "no duplicate desktop toolbar");
+
+        // Rows: no Edit / Delete / Reports icons; Run now waits for hover.
+        for id in ["routine_roundup", "routine_audit"] {
+            for action in ["edit", "delete", "log"] {
+                assert!(!has_key(&rt, &format!("routine-{action}-{id}")), "{action} icon on {id}");
+            }
+        }
+        let run = find(&rt, "routine-run-routine_roundup").expect("local run now");
+        assert!(run.opacity < 0.01, "run now hidden at rest: {}", run.opacity);
+        assert!(shows(&rt, "SCHEDULED"));
+        assert!(shows(&rt, "ONE-TIME"));
+
+        rt.update(|s, _| s.toggle_routine_reports());
+        settle(&mut rt);
+        assert_eq!(super::header_title(&rt.state), "Reports");
+        assert_eq!(
+            find(&rt, "standalone-subtitle").and_then(|e| e.text).as_deref(),
+            Some(super::REPORTS_SUBTITLE)
+        );
     }
 
     #[test]
