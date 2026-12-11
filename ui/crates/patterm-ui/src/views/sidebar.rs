@@ -778,11 +778,10 @@ fn member_toggle(
             st.toggle_family(&toggle_id);
         })
         .child(
-            col()
+            row()
                 .h(16.0)
-                .min_w(7.0)
-                .items_center()
-                .justify_center()
+                .gap(3.0)
+                .center_y()
                 .children((!bare).then(|| {
                     text(members.to_string())
                         .font(TextStyle::new(10.0, 500.0).lh(10.0))
