@@ -48,7 +48,8 @@ pub fn region(
         .w_full()
         .max_w(sz::CONVERSATION_MAX_W)
         .self_center()
-        .px(if mobile { 10.0 } else { 16.0 })
+        // `IntegratedComposer.vue`: `px-4` on every width.
+        .px(16.0)
         .pb(if mobile { 10.0 } else { 16.0 })
         .pt(4.0)
         .gap(8.0)
@@ -156,7 +157,8 @@ fn composer_card(
         .label("Message composer")
         .width(None)
         .auto_grow(2, 8)
-        .max_height(160.0)
+        // `max-h-44`.
+        .max_height(176.0)
         .read_only(ended || !controlling)
         .pill_style(move |_| {
             PillStyle::new()
@@ -1095,7 +1097,10 @@ fn usage_meter(s: &AppState) -> Option<El> {
             .center_y()
             .fill(Color::TRANSPARENT)
             .hover_fill(c.muted.alpha(0.50))
-            .children(percent.map(|pct| usage_ring(pct, tone, tone.alpha(0.20))))
+            .children(percent.map(|pct| {
+                let (arc, track) = ring_strokes(pct, tone);
+                usage_ring(pct, arc, track)
+            }))
             .child(
                 text(value)
                     .key("conv-usage-value")
@@ -1104,6 +1109,17 @@ fn usage_meter(s: &AppState) -> Option<El> {
                     .single_line(),
             ),
     )
+}
+
+/// `usageToneClass`: a calm ring draws in `text-foreground/70`, its track at 20% of that;
+/// warning and destructive rings keep their full tone over a 20% track.
+fn ring_strokes(percent: u32, tone: Color) -> (Color, Color) {
+    if percent >= 75 {
+        (tone, tone.alpha(0.20))
+    } else {
+        let calm = ds::c().primary;
+        (calm.alpha(0.70), calm.alpha(0.70 * 0.20))
+    }
 }
 
 /// `IntegratedUsageMeter.vue`'s 16px ring: a 2px track at 20% and the filled arc from twelve

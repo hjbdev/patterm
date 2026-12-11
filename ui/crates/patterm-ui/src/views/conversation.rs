@@ -9,6 +9,7 @@ use crate::components::chips::context_chip_state;
 use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 use crate::ds::{r, sz, ty};
 use crate::state::palette::{AddStep, ContextPopover};
+use crate::state::shell::MobileSection;
 use crate::state::{AppState, SessionEntry};
 use crate::theme::{self, icons};
 use crate::views::composer;
@@ -230,6 +231,14 @@ fn header(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             ),
     );
 
+    // `PhoneAgentHeader.vue:8-17`: a trailing 44×44 `⋯` opens the agent's context and actions.
+    if mobile && let Some(sess) = session {
+        title_row = title_row.child(more_button(agent_menu_open(s)));
+        if agent_menu_open(s) {
+            layer.push(agent_menu_sheet(s, sess));
+        }
+    }
+
     let chips = session.map(|sess| chips(s, sess, k, mobile, layer));
 
     col()
@@ -244,6 +253,133 @@ fn header(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .child(title_row)
         .children(goal_line(s, mobile))
         .children(chips)
+}
+
+/// Whether the phone header's `⋯` sheet is open.
+///
+/// Stopgap: `AppState` has no flag for this menu yet and this wave may not touch `state/`, so
+/// the open state rides an unpersisted sentinel in `nav.sidebar.folded_days`, which only ever
+/// matches real day ids (`today`, `yesterday`, `earlier`). Replace it with a
+/// `nav.agent_menu_open` field when `state/` is next open for edits.
+const AGENT_MENU: &str = "\u{0}phone-agent-menu";
+
+fn agent_menu_open(s: &AppState) -> bool {
+    s.nav.sidebar.folded_days.contains(AGENT_MENU)
+}
+
+fn set_agent_menu(st: &mut AppState, open: bool) {
+    if open {
+        st.nav.sidebar.folded_days.insert(AGENT_MENU.to_owned());
+    } else {
+        st.nav.sidebar.folded_days.remove(AGENT_MENU);
+    }
+}
+
+fn close_agent_menu(st: &mut AppState) {
+    set_agent_menu(st, false);
+}
+
+/// `PhoneAgentHeader.vue` `ACTION`: a 44×44 `rounded-lg` ghost holding a 20px `Ellipsis`,
+/// muted at rest and foreground while its menu is open.
+fn more_button(open: bool) -> El {
+    let c = theme::c();
+    row()
+        .key("conv-more")
+        .role("button")
+        .label("Context and agent actions")
+        .help("Context and agent actions")
+        .checked(open)
+        .focusable(true)
+        .w(sz::TOUCH_MIN_H)
+        .h(sz::TOUCH_MIN_H)
+        .radius(r::LG)
+        .center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.row_hover)
+        .press_fill(c.row_active)
+        .press_scale(0.95)
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            set_agent_menu(st, !open);
+        })
+        .child(icon(&icons::MORE, 20.0).color(if open { c.primary } else { c.text_muted }))
+}
+
+/// One row of the `⋯` sheet (`SidebarItemMenu` items as a phone sheet: `min-h-12 gap-3
+/// rounded-lg px-3 text-[15px]`, an 18px muted icon).
+fn agent_menu_row(
+    key: &'static str,
+    glyph: &'static Icon,
+    label: &str,
+    danger: bool,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let c = theme::c();
+    let tone = if danger { c.danger } else { c.primary };
+    row()
+        .key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .w_full()
+        .min_h(sz::PHONE_ROW_H)
+        .px(12.0)
+        .gap(12.0)
+        .radius(r::LG)
+        .center_y()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.row_hover)
+        .press_fill(c.row_active)
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            close_agent_menu(st);
+            on_press(st);
+        })
+        .child(icon(glyph, 18.0).color(if danger { c.danger } else { c.text_muted }))
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(15.0, 400.0).lh(20.0))
+                .color(tone)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+}
+
+/// The `⋯` sheet: `PhoneAgentHeader.vue`'s Context entry first, then the agent's actions that
+/// Rune can carry out (diff review, its terminal, wake), and Close set apart in destructive red.
+fn agent_menu_sheet(s: &AppState, sess: &SessionEntry) -> El {
+    let session_id = sess.id.clone();
+    let mut rows = vec![
+        agent_menu_row("conv-more-context", &icons::PANEL_RIGHT, "Context", false, |st| {
+            st.context.mobile_sheet_open = true;
+            st.ensure_session_context_loaded();
+            st.ensure_context_loaded();
+        }),
+        agent_menu_row("conv-more-diff", &icons::GIT_COMPARE, "Diff review", false, |st| {
+            st.open_mobile_section(MobileSection::Diff)
+        }),
+    ];
+    if let Some(process) = s.owned_processes(&sess.process_id).first() {
+        let pty = process.pty_process_id.clone();
+        rows.push(agent_menu_row(
+            "conv-more-terminal",
+            &icons::SQUARE_TERMINAL,
+            &format!("Open {}", process.name),
+            false,
+            move |st| st.select_pty(&pty),
+        ));
+    }
+    if sess.is_snoozed() {
+        rows.push(agent_menu_row("conv-more-wake", &icons::ROTATE_CW, "Wake", false, |st| {
+            st.wake_agent()
+        }));
+    }
+    rows.push(separator("conv-more-sep"));
+    rows.push(agent_menu_row("conv-more-close", &icons::CLOSE, "Close agent", true, move |st| {
+        st.ask_close_session(&session_id)
+    }));
+    components::bottom_sheet("conv-more", &sess.title, 0.0, close_agent_menu, rows)
 }
 
 /// `counted(n, one, many)`.
@@ -268,10 +404,14 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
 
     let mut chip = |which: ContextPopover, glyph: &'static Icon, label: String, pin: bool, rows: Vec<El>| -> El {
         let is_open = open(which);
-        let trigger = context_chip_state(glyph, label, is_open, pin, move |st: &mut AppState| {
+        let mut trigger = context_chip_state(glyph, label, is_open, pin, move |st: &mut AppState| {
             st.toggle_context_popover(which)
         })
         .key(format!("conv-chip-{}", which.title().to_lowercase()));
+        if mobile {
+            // `CHIP` `max-sm:h-8 max-sm:rounded-lg max-sm:px-3`.
+            trigger = trigger.h(32.0).radius(r::LG).px(12.0);
+        }
         context_popover(which, is_open, trigger, rows, k, mobile, layer)
     };
 
@@ -431,7 +571,7 @@ fn add_chip(open: bool, mobile: bool) -> El {
         .focusable(true)
         .w(if mobile { 32.0 } else { 28.0 })
         .h(if mobile { 32.0 } else { sz::CONTEXT_CHIP_H })
-        .radius(r::MD)
+        .radius(if mobile { r::LG } else { r::MD })
         .center()
         .fill(if open { c.chip_active } else { c.chip_bg })
         .hover_fill(if open { c.chip_active } else { c.chip_hover })
@@ -905,4 +1045,50 @@ fn context_popover(
         )
         .on_close(|st: &mut AppState| st.close_context_popover())
         .build(k, layer)
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Runtime};
+
+    use crate::state::{AppState, MobileScreen, Tab};
+
+    fn settle(rt: &mut Runtime<AppState>) {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn find(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    }
+
+    fn tap(rt: &mut Runtime<AppState>, key: &str) {
+        let [x, y, w, h] = find(rt, key).unwrap_or_else(|| panic!("{key}")).target;
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+        settle(rt);
+    }
+
+    #[test]
+    fn phone_header_more_opens_agent_actions() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.mobile_screen = MobileScreen::Detail;
+        let mut rt = Runtime::new(state, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        let [_, _, w, h] = find(&rt, "conv-more").expect("⋯ button").target;
+        assert_eq!((w, h), (44.0, 44.0));
+        let [_, _, _, chip_h] = find(&rt, "conv-chip-worktrees").expect("worktrees chip").target;
+        assert_eq!(chip_h, 32.0, "phone chips are h-8");
+
+        tap(&mut rt, "conv-more");
+        assert!(find(&rt, "conv-more-context").is_some());
+        tap(&mut rt, "conv-more-close");
+        assert!(find(&rt, "conv-more-context").is_none(), "choosing an action closes the sheet");
+        assert!(rt.state.shell.confirm.is_some(), "Close agent asks first");
+    }
 }
