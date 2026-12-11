@@ -832,7 +832,7 @@ mod verification {
 
         let content = find_live(&rt, "sb-proj-picker-content")
             .expect("sidebar project combobox should be mounted");
-        assert_in_viewport(&content, 1280.0, 800.0, 380.0, "sidebar project combobox");
+        assert_in_viewport(&content, 1280.0, 800.0, 440.0, "sidebar project combobox");
 
         // Search and choose via keyboard.
         send_key(&mut rt, Key::Text("project-27".into()));
