@@ -1,7 +1,7 @@
 //! StatusRing indicators, context chips, DiffViewOptions segments, and icon buttons
 //! matching Penpot Pages 02 & 04.
 
-use rune::{Color, El, Icon, col, el, icon, row, text};
+use rune::{Color, El, Icon, LoopSpec, col, el, icon, row, text};
 
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
@@ -10,15 +10,19 @@ use crate::state::AppState;
 /// - Working/thinking: monochrome 16px rotating comet ring (`#FAFAFA` over `#D4D4D8 @ 22%`)
 /// - Permission/question: warning `?` glyph (`#F6A823`)
 /// - Error: destructive `×` glyph (`#F87171`)
+/// - Closing: primary `✓` glyph (`#FAFAFA`)
 /// - Idle: monochrome 16px hollow ring (`#D4D4D8 @ 22%`)
 ///
 /// Never uses filled green dots.
 pub fn status_dot(activity: &str) -> El {
     let p = ds::c();
     let glyph = match activity {
-        "working" | "thinking" => icon(&icons::STATUS_RING_WORKING, 16.0).color(p.primary),
+        "working" | "thinking" => icon(&icons::STATUS_RING_WORKING, 16.0)
+            .color(p.primary)
+            .looping(LoopSpec::rotation(1.1)),
         "permission" | "question" => icon(&icons::QUESTION_MARK, 16.0).color(p.warning),
         "error" => icon(&icons::CLOSE, 16.0).color(p.danger),
+        "closing" => icon(&icons::CHECK, 14.0).color(p.primary),
         _ => el()
             .w(12.0)
             .h(12.0)

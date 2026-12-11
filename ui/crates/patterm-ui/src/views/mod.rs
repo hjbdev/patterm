@@ -1879,4 +1879,40 @@ mod verification {
             "open bell must stay at 12% white both hovered ({hovered_open}) and unhovered ({unhovered_open})"
         );
     }
+
+    #[test]
+    fn threads_sidebar_replaces_idle_ring_with_project_logo_like_vue() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        // Projects mode: leading status ring/mark, no project logo on rows.
+        assert!(find_live(&rt, "sess-lead-status-sess_protocol").is_some());
+        assert!(find_live(&rt, "sess-lead-logo-sess_protocol").is_none());
+        assert!(find_live(&rt, "sess-proj-sess_protocol").is_none());
+
+        // Switch to Threads (All agents) mode.
+        click(&mut rt, "rail-mode-btn-threads");
+
+        // Working root thread: project logo replaces the status ring with the orbiting comet,
+        // and NO duplicate logo beside the title.
+        assert!(find_live(&rt, "sess-lead-logo-sess_protocol").is_some());
+        assert!(find_live(&rt, "sess-lead-comet-sess_protocol").is_some());
+        assert!(find_live(&rt, "sess-lead-status-sess_protocol").is_none());
+        assert!(find_live(&rt, "sess-proj-sess_protocol").is_none());
+
+        // Idle root thread: project logo replaces the idle circle, no comet, no duplicate logo.
+        assert!(find_live(&rt, "sess-lead-logo-sess_mobile").is_some());
+        assert!(find_live(&rt, "sess-lead-comet-sess_mobile").is_none());
+        assert!(find_live(&rt, "sess-lead-status-sess_mobile").is_none());
+        assert!(find_live(&rt, "sess-proj-sess_mobile").is_none());
+
+        // Waiting root thread (`?` holds the status column): status mark in the leading column,
+        // project logo moves beside the title.
+        assert!(find_live(&rt, "sess-lead-status-sess_rune_spike").is_some());
+        assert!(find_live(&rt, "sess-lead-logo-sess_rune_spike").is_none());
+        assert!(find_live(&rt, "sess-proj-sess_rune_spike").is_some());
+
+        // Subagent rows never show a project logo (they keep their own status ring).
+        assert!(find_live(&rt, "sess-lead-status-sess_review").is_some());
+        assert!(find_live(&rt, "sess-lead-logo-sess_review").is_none());
+        assert!(find_live(&rt, "sess-proj-sess_review").is_none());
+    }
 }

@@ -1,7 +1,7 @@
 //! Desktop sidebar matching Patterm's borderless dark-zinc panel beside the floating card.
 
 use patterm_protocol::notifications::NotificationUrgency;
-use rune::{Color, El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune::{Color, El, LoopSpec, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{ComboboxOption, Kit, Placement};
 
 use crate::components;
@@ -89,7 +89,7 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .fill(if proj_open { c.chip_bg } else { Color::TRANSPARENT })
         .hover_fill(c.chip_bg)
         .press_fill(c.row_active)
-        .children(active_project.map(|p| components::avatar_tile(&p.name, 24.0)))
+        .children(active_project.map(|p| components::project_logo(&p.id, &p.name, p.kind, 24.0)))
         .child(
             text(proj_name)
                 .font(ty::sidebar_title())
@@ -504,16 +504,28 @@ fn descendant_count(scope: &[&SessionEntry], parent: &str) -> usize {
         .sum()
 }
 
+fn descendant_working(scope: &[&SessionEntry], parent: &str) -> bool {
+    children_of(scope, parent).into_iter().any(|child| {
+        matches!(child.activity.as_str(), "working" | "thinking")
+            || descendant_working(scope, &child.id)
+    })
+}
+
 /// `SidebarFamily.vue` + `styles.css` `.sidebar-tree`: members hang off a 1px `white/8%` line,
 /// each with a 9px stub into its status glyph; the last member's line stops at its stub.
 fn family(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry) -> El {
+    family_node(s, scope, sess, true)
+}
+
+fn family_node(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, is_root: bool) -> El {
     let c = theme::c();
     let members = descendant_count(scope, &sess.id);
+    let working_member = descendant_working(scope, &sess.id);
     let folded = s.nav.sidebar.folded_families.contains(&sess.id);
     let mut block = col()
         .key(format!("sb-family-{}", sess.id))
         .w_full()
-        .child(session_row(s, sess, members, folded));
+        .child(session_row(s, sess, members, folded, is_root, working_member));
     let kids = children_of(scope, &sess.id);
     if !kids.is_empty() && !folded {
         let last = kids.len() - 1;
@@ -540,7 +552,7 @@ fn family(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry) -> El {
                                 .fill(c.tree_line)
                                 .a11y_hidden(),
                         )
-                        .child(family(s, scope, kid))
+                        .child(family_node(s, scope, kid, false))
                 })),
         );
     }
@@ -614,7 +626,18 @@ fn server_badge(s: &AppState, sess: &SessionEntry) -> Option<El> {
 
 /// `SidebarFamily.vue:16-53`: a compact single-line `34px` row; a second line shows only what
 /// a waiting agent asks or a snooze reminder, and rows at a prompt carry the amber wash.
-fn session_row(s: &AppState, sess: &SessionEntry, members: usize, folded: bool) -> El {
+///
+/// One leading icon column: the status ring, or in Threads ("All agents") on root rows the
+/// project's logo (with a working comet circling it while busy). `?`, `✕` and `✓` take the
+/// leading column instead, moving the project logo beside the title.
+fn session_row(
+    s: &AppState,
+    sess: &SessionEntry,
+    members: usize,
+    folded: bool,
+    is_root: bool,
+    working_member: bool,
+) -> El {
     let c = theme::c();
     let high = s.shell.highest_urgency() == Some(NotificationUrgency::High);
     let selected =
@@ -624,17 +647,26 @@ fn session_row(s: &AppState, sess: &SessionEntry, members: usize, folded: bool) 
     let unread = s.shell.unread_for(&sess.process_id);
     let waiting = session_waiting(sess);
     let row_activity = if waiting {
-        "question"
+        if sess.activity == "permission" {
+            "permission"
+        } else {
+            "question"
+        }
+    } else if sess.close_request.is_some() {
+        "closing"
     } else {
         sess.activity.as_str()
     };
     let wash = matches!(row_activity, "question" | "permission");
-    let project = s
-        .nav
-        .sidebar
-        .all_agents
+    let working = matches!(row_activity, "working" | "thinking") || working_member;
+    // Matches `countInRing` in `lib/rowActivity.ts` + `logoSlot` in `SidebarFamily.vue:157`:
+    // in All agents, root rows place the project logo in the status column unless `?`, `✕` or
+    // `✓` holds that column.
+    let count_in_ring = !matches!(row_activity, "permission" | "question" | "error" | "closing" | "dead");
+    let project = (is_root && s.nav.sidebar.all_agents)
         .then(|| s.projects.iter().find(|p| p.id == sess.project_id))
         .flatten();
+    let logo_slot = project.is_some() && count_in_ring;
     let second_line = sess.asking.clone().or_else(|| {
         sess.snooze
             .as_ref()
@@ -706,6 +738,31 @@ fn session_row(s: &AppState, sess: &SessionEntry, members: usize, folded: bool) 
         }))
         .child(close_btn);
 
+    let leading = if let (true, Some(p)) = (logo_slot, project) {
+        row()
+            .key(format!("sess-lead-logo-{}", sess.id))
+            .w(14.0)
+            .h(14.0)
+            .center()
+            .child(components::project_logo(&p.id, &p.name, p.kind, 14.0))
+            .children(working.then(|| {
+                // `SidebarFamily.vue:29,214-222`: 16px StatusRing scaled 1.375× (22px)
+                // orbiting the 14px project logo (`(14 - 22) / 2 = -4px`).
+                icon(&icons::STATUS_RING_WORKING, 22.0)
+                    .key(format!("sess-lead-comet-{}", sess.id))
+                    .color(c.primary)
+                    .pin(Some(-4.0), Some(-4.0), None, None)
+                    .looping(LoopSpec::rotation(1.1))
+            }))
+    } else {
+        let dot_activity = if count_in_ring && working {
+            "working"
+        } else {
+            row_activity
+        };
+        theme::status_dot(dot_activity).key(format!("sess-lead-status-{}", sess.id))
+    };
+
     let first_line = row()
         .key(format!("sess-line-{}", sess.id))
         .w_full()
@@ -713,10 +770,10 @@ fn session_row(s: &AppState, sess: &SessionEntry, members: usize, folded: bool) 
         .h(20.0)
         .gap(6.0)
         .center_y()
-        .children(project.map(|p| {
-            components::avatar_tile(&p.name, 15.0)
+        // While `?`, `✕` or `✓` holds the leading column, keep the project logo beside the title.
+        .children(project.filter(|_| !logo_slot).map(|p| {
+            components::project_logo(&p.id, &p.name, p.kind, 15.0)
                 .key(format!("sess-proj-{}", sess.id))
-                .help(p.name.clone())
         }))
         .child(
             text(sess.title.clone())
@@ -780,7 +837,14 @@ fn session_row(s: &AppState, sess: &SessionEntry, members: usize, folded: bool) 
             tx.instant();
             st.select_session(&id);
         })
-        .child(row().w(16.0).h(20.0).center().child(theme::status_dot(row_activity)))
+        .child(
+            row()
+                .key(format!("sess-lead-{}", sess.id))
+                .w(16.0)
+                .h(20.0)
+                .center()
+                .child(leading),
+        )
         .child(body)
 }
 
@@ -906,7 +970,11 @@ fn agents_list(s: &AppState) -> El {
                     .wrap(),
             );
         }
-        return list.children(waiting.into_iter().map(|sess| session_row(s, sess, 0, true)));
+        return list.children(
+            waiting
+                .into_iter()
+                .map(|sess| session_row(s, sess, 0, true, true, false)),
+        );
     }
 
     if scope.is_empty() {

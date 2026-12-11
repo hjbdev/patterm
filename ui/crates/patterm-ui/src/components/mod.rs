@@ -23,6 +23,6 @@ pub use select::{
     SEARCH_SELECT_MAX_H, inline_select, inline_trigger, mention_popup, searchable_select,
 };
 pub use status::{
-    avatar_tile, host_badge, initials, next_waiting_pill, snooze_indicator, status_label_pill,
-    unread_badge, unread_dot, waiting_chip,
+    avatar_tile, host_badge, initials, next_waiting_pill, project_logo, snooze_indicator,
+    status_label_pill, unread_badge, unread_dot, waiting_chip,
 };

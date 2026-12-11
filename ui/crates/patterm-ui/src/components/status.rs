@@ -1,7 +1,9 @@
 //! Status/attention primitives: OKLCH `StatusLabelPill`, `UnreadBadge`, `UnreadDot`,
 //! unboxed `HostBadge`, snooze indicator, avatars, and the "Next waiting" pill.
 
-use rune::{El, el, icon, row, text};
+use patterm_protocol::projects::ProjectKind;
+use rune::color::srgb_decode;
+use rune::{Color, El, el, icon, row, text};
 
 use crate::ds::{self, icons, r, status_label_palette, ty};
 use crate::state::{AppState, StatusLabelEntry};
@@ -126,7 +128,7 @@ pub fn initials(name: &str) -> String {
     if out.is_empty() { "?".to_owned() } else { out }
 }
 
-/// Circular/rounded initial avatar tile (`BotAvatar` / project tile).
+/// Circular/rounded initial avatar tile (`BotAvatar` / fallback avatar).
 pub fn avatar_tile(name: &str, size: f32) -> El {
     let c = ds::c();
     row()
@@ -141,6 +143,79 @@ pub fn avatar_tile(name: &str, size: f32) -> El {
             text(initials(name))
                 .font(rune::TextStyle::new((size * 0.42).max(10.0), 600.0).lh(size * 0.55))
                 .color(c.primary)
+                .single_line(),
+        )
+}
+
+fn hsl_color(hue_deg: u32, sat: f32, light: f32) -> Color {
+    let h = (hue_deg % 360) as f32 / 60.0;
+    let c = (1.0 - (2.0 * light - 1.0).abs()) * sat;
+    let x = c * (1.0 - ((h % 2.0) - 1.0).abs());
+    let (r1, g1, b1) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = light - c * 0.5;
+    Color {
+        r: srgb_decode((r1 + m).clamp(0.0, 1.0)),
+        g: srgb_decode((g1 + m).clamp(0.0, 1.0)),
+        b: srgb_decode((b1 + m).clamp(0.0, 1.0)),
+        a: 1.0,
+    }
+}
+
+/// Deterministic project monogram hue matching `monogramHue` in `lib/projectLogo.ts`.
+fn monogram_hue(seed: &str) -> u32 {
+    let mut hash: u32 = 0;
+    for ch in seed.chars() {
+        hash = hash.wrapping_mul(31).wrapping_add(ch as u32);
+    }
+    hash % 360
+}
+
+/// Single-character project monogram matching `monogram` in `lib/projectLogo.ts`.
+fn monogram(name: &str) -> String {
+    name.trim()
+        .chars()
+        .find(|ch| ch.is_alphanumeric())
+        .map(|ch| ch.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_owned())
+}
+
+/// Project monogram tile matching `ProjectLogo.vue`: `rounded-[22%]`, `UserRound` for the
+/// Personal project, or a single-letter muted HSL monogram (`hsl(h 18% 24%)` / `hsl(h 28% 76%)`).
+pub fn project_logo(id: &str, name: &str, kind: ProjectKind, size: f32) -> El {
+    let c = ds::c();
+    let radius = size * 0.22;
+    if kind == ProjectKind::Personal {
+        return row()
+            .w(size)
+            .h(size)
+            .radius(radius)
+            .center()
+            .fill(c.muted)
+            .help(name.to_owned())
+            .child(icon(&icons::USER_ROUND, (size * 0.7).round().max(9.0)).color(c.text_muted));
+    }
+    let hue = monogram_hue(id);
+    let bg = hsl_color(hue, 0.18, 0.24);
+    let fg = hsl_color(hue, 0.28, 0.76);
+    let font_sz = (size * 0.6).round().max(8.0);
+    row()
+        .w(size)
+        .h(size)
+        .radius(radius)
+        .center()
+        .fill(bg)
+        .help(name.to_owned())
+        .child(
+            text(monogram(name))
+                .font(rune::TextStyle::new(font_sz, 600.0).lh(font_sz))
+                .color(fg)
                 .single_line(),
         )
 }
