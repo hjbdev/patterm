@@ -24,10 +24,10 @@ use rune::{Key, KeyEvent, Tx};
 
 use crate::state::settings::{
     BotScope, CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, IDLE_COMPACTION_HARNESSES, LICENCE_TEXT,
-    McpKind, NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm, SettingsSection,
-    TERMINAL_FONTS, UI_FONTS, bounded_value, harness_label, idle_compaction_on, idle_minutes_for,
-    patterm_version, purview_label, remote_mode_label, source_level, tailscale_url,
-    visible_sections, wire_name,
+    McpKind, McpTestState, NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm,
+    SettingsSection, TERMINAL_FONTS, UI_FONTS, bounded_value, harness_label, idle_compaction_on,
+    idle_minutes_for, patterm_version, purview_label, remote_mode_label, source_level,
+    tailscale_url, visible_sections, wire_name,
 };
 use crate::state::{AppState, ConnState, StatusLabelEntry};
 
@@ -1755,19 +1755,45 @@ fn mcp_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                     )
                 }));
             let (toggle_id, rm_id, rm_name) = (srv.id.clone(), srv.id.clone(), srv.name.clone());
+            let test_id = srv.id.clone();
+            let test = s.settings.mcp_tests.get(&srv.id);
+            let testing = matches!(test, Some(McpTestState::Running));
+            // `McpServerSettings.vue`: `N tools` muted, or the error in red, tools on hover.
+            let result = test.and_then(|t| t.summary()).map(|(ok, line)| {
+                let mut el = text(line)
+                    .key(format!("settings-mcp-test-result-{}", srv.id))
+                    .font(ty::caption())
+                    .color(if ok {
+                        ds::c().text_muted
+                    } else {
+                        ds::c().danger
+                    })
+                    .min_w(0.0)
+                    .truncate();
+                if let Some(hover) = test.and_then(McpTestState::title).filter(|t| !t.is_empty()) {
+                    el = el.help(hover);
+                }
+                el
+            });
+            let title = col().min_w(0.0).gap(2.0).child(title).children(result);
             settings_item(
                 format!("settings-mcp-{}", srv.id),
                 title,
                 Some(target),
-                vec![forms::xs_ghost_danger_button(
-                    "Remove",
-                    move |st: &mut AppState| {
+                vec![
+                    forms::xs_ghost_button(
+                        if testing { "Testing…" } else { "Test" },
+                        move |st: &mut AppState| st.settings_test_mcp(&test_id),
+                        k,
+                    )
+                    .key(format!("settings-mcp-test-{}", srv.id)),
+                    forms::xs_ghost_danger_button("Remove", move |st: &mut AppState| {
                         st.settings_ask(SettingsConfirm::RemoveMcp {
                             id: rm_id.clone(),
                             name: rm_name.clone(),
                         })
-                    },
-                )],
+                    }),
+                ],
                 Some(forms::switch_only(
                     srv.enabled,
                     format!("Enable {}", srv.name),

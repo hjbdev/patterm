@@ -1511,6 +1511,7 @@ impl AppState {
             .collect();
         // Prompts the harness hasn't echoed yet stay visible, still pending or failed.
         self.messages.extend(pending_rows);
+        self.hide_agy_timer_tails();
 
         self.conversation.snapshot = Some(conv.snapshot);
     }
@@ -1572,6 +1573,7 @@ impl AppState {
                 _ => {}
             }
         }
+        self.hide_agy_timer_tails();
 
         // Pending requests, the queue, the goal and tasks changed: read a fresh snapshot.
         if needs_snapshot {
@@ -1590,6 +1592,17 @@ impl AppState {
                 }
             }
         }
+    }
+}
+
+impl AppState {
+    /// Hides stray Antigravity timer prompt tails (`groupTranscriptMessages` with a provider).
+    fn hide_agy_timer_tails(&mut self) {
+        let provider = self.active_session().map(|s| s.harness.clone());
+        let optimistic = &self.conversation.optimistic;
+        super::chat_row::hide_agy_timer_tails(&mut self.messages, provider.as_deref(), |row| {
+            !optimistic.contains_key(&row.id)
+        });
     }
 }
 
@@ -1968,7 +1981,7 @@ impl ConversationUiState {
                 "att_demo_3",
                 "trace.zip",
                 Some(26_214_400),
-                AttachmentStatus::Error("File is larger than 10 MiB".into()),
+                AttachmentStatus::Error(ATTACHMENT_TOO_LARGE.into()),
             ),
             ComposerAttachment {
                 route: Some("workstation:process_9".into()),
@@ -2283,8 +2296,40 @@ impl AppState {
 // Attachments (`POST /api/upload?name=&process_id=`)
 // ---------------------------------------------------------------------------
 
-/// The server's upload cap (`patterm-server` `MAX_UPLOAD_BYTES`).
-pub const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+/// Whether a file is over the client's cap; the server checks the 10 MiB cap for
+/// anything but a video.
+pub fn attachment_too_large(size: Option<u64>) -> bool {
+    size.is_some_and(|bytes| bytes > MAX_ATTACHMENT_BYTES)
+}
+
+/// The largest file the client will try: the server applies 10 MiB to anything but an
+/// MP4, QuickTime or WebM video (`patterm-server` `MAX_UPLOAD_BYTES`/`MAX_VIDEO_BYTES`).
+pub const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
+
+/// Shown on a chip whose file is over `MAX_ATTACHMENT_BYTES` (`browser.ts` `uploadFile`).
+pub const ATTACHMENT_TOO_LARGE: &str =
+    "Files must be at most 10 MiB, or 100 MiB for an MP4, QuickTime or WebM video";
+
+/// How long an upload of `size` bytes may take: a minute, plus time for a large video on
+/// a slow phone uplink (about 1 Mbit/s).
+pub fn upload_timeout_ms(size: u64) -> u64 {
+    60_000 + size.div_ceil(128 * 1024) * 1000
+}
+
+/// The reason in a refused request's JSON body: the Rust server's `message` or the
+/// TypeScript server's `error`.
+pub fn http_error_message(body: &str) -> Option<String> {
+    let value = serde_json::from_str::<Value>(body).ok()?;
+    ["message", "error"]
+        .iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::to_owned)
+}
+
+/// The videos the server takes, which go to agents as their path.
+pub fn is_video_mime(mime: &str) -> bool {
+    matches!(mime, "video/mp4" | "video/quicktime" | "video/webm")
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttachmentStatus {
@@ -2329,7 +2374,17 @@ impl ComposerAttachment {
         match &self.status {
             AttachmentStatus::Uploading => "Uploading…".into(),
             AttachmentStatus::Error(error) => error.clone(),
-            AttachmentStatus::Ready => self.size.map(format_bytes).unwrap_or_else(|| "Ready".into()),
+            AttachmentStatus::Ready => {
+                let size = self
+                    .size
+                    .map(format_bytes)
+                    .unwrap_or_else(|| "Ready".into());
+                if is_video_mime(&self.mime) {
+                    format!("{size} · agent gets its file path")
+                } else {
+                    size
+                }
+            }
         }
     }
 }
@@ -2344,24 +2399,33 @@ pub fn format_bytes(bytes: u64) -> String {
     }
 }
 
-/// A MIME type from the file name, for the send payload.
+/// A MIME type from the file name, for the send payload (`MIME_BY_EXTENSION`). Any file
+/// can be attached: the server reads its content and refuses, with a reason, anything that
+/// isn't text, a supported image, a PDF, a document or an MP4, QuickTime or WebM video.
 pub fn attachment_mime(name: &str) -> String {
-    let ext = name
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default();
+    // `fileExtension`: a leading dot (`.env`) is not an extension.
+    let ext = match name.rfind('.') {
+        Some(index) if index > 0 => name[index + 1..].to_ascii_lowercase(),
+        _ => String::new(),
+    };
     match ext.as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
+        "jpeg" | "jpg" => "image/jpeg",
+        "png" => "image/png",
         "webp" => "image/webp",
-        "svg" => "image/svg+xml",
-        "pdf" => "application/pdf",
         "json" => "application/json",
-        "md" | "markdown" => "text/markdown",
-        "txt" | "log" | "csv" | "rs" | "ts" | "js" | "vue" | "toml" | "yaml" | "yml" => {
-            "text/plain"
-        }
+        "markdown" | "md" => "text/markdown",
+        "pdf" => "application/pdf",
+        "toml" => "application/toml",
+        // Sent to agents as their text; the server checks each really is one.
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "rtf" => "application/rtf",
+        // Sent to agents as their path, as no harness takes video inline.
+        "m4v" | "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "yaml" | "yml" => "application/yaml",
         _ => "application/octet-stream",
     }
     .to_owned()
@@ -2372,6 +2436,8 @@ impl AppState {
     pub fn pick_attachments(&mut self, tx: &mut Tx) {
         let options = FileDialogOptions {
             title: "Attach files".into(),
+            // Any file: the server checks its content and says why it refuses one.
+            filters: Vec::new(),
             ..FileDialogOptions::default()
         };
         tx.pick_files(options, |st: &mut AppState, result, _tx| {
@@ -2389,16 +2455,17 @@ impl AppState {
         let size = file.size();
         let mime = file
             .mime()
+            .filter(|mime| !mime.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| attachment_mime(&name));
-        let too_large = size.is_some_and(|bytes| bytes > MAX_ATTACHMENT_BYTES);
+        let too_large = attachment_too_large(size);
         self.conversation.attachments.push(ComposerAttachment {
             id: id.clone(),
             name,
             mime,
             size,
             status: if too_large {
-                AttachmentStatus::Error("File is larger than 10 MiB".into())
+                AttachmentStatus::Error(ATTACHMENT_TOO_LARGE.into())
             } else {
                 AttachmentStatus::Uploading
             },
@@ -2860,5 +2927,104 @@ impl ConversationUiState {
 
     pub fn dismiss_notify(&mut self, id: &str) {
         self.notify_dismissed.insert(id.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+
+    fn chip(name: &str, size: Option<u64>) -> ComposerAttachment {
+        ComposerAttachment {
+            id: "a".into(),
+            name: name.into(),
+            mime: attachment_mime(name),
+            size,
+            status: AttachmentStatus::Ready,
+            path: None,
+            route: None,
+            file: None,
+        }
+    }
+
+    #[test]
+    fn mime_follows_the_extension_like_integrated_composer() {
+        let cases = [
+            (
+                "brief.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ),
+            ("notes.ODT", "application/vnd.oasis.opendocument.text"),
+            ("letter.rtf", "application/rtf"),
+            ("clip.mp4", "video/mp4"),
+            ("clip.m4v", "video/mp4"),
+            ("clip.MOV", "video/quicktime"),
+            ("clip.webm", "video/webm"),
+            ("readme.markdown", "text/markdown"),
+            ("readme.md", "text/markdown"),
+            ("shot.jpg", "image/jpeg"),
+            ("config.yml", "application/yaml"),
+            ("Makefile", "application/octet-stream"),
+            (".env", "application/octet-stream"),
+            ("main.rs", "application/octet-stream"),
+        ];
+        for (name, mime) in cases {
+            assert_eq!(attachment_mime(name), mime, "{name}");
+        }
+        assert!(is_video_mime("video/mp4"));
+        assert!(is_video_mime("video/quicktime"));
+        assert!(is_video_mime("video/webm"));
+        assert!(!is_video_mime("video/x-matroska"));
+        assert!(!is_video_mime("image/png"));
+    }
+
+    #[test]
+    fn videos_up_to_100_mib_are_tried() {
+        assert!(!attachment_too_large(None));
+        assert!(!attachment_too_large(Some(11 * 1024 * 1024)));
+        assert!(!attachment_too_large(Some(100 * 1024 * 1024)));
+        assert!(attachment_too_large(Some(100 * 1024 * 1024 + 1)));
+        assert_eq!(
+            ATTACHMENT_TOO_LARGE,
+            "Files must be at most 10 MiB, or 100 MiB for an MP4, QuickTime or WebM video"
+        );
+        assert_eq!(upload_timeout_ms(0), 60_000);
+        assert_eq!(upload_timeout_ms(1), 61_000);
+        assert_eq!(upload_timeout_ms(128 * 1024), 61_000);
+        assert_eq!(upload_timeout_ms(100 * 1024 * 1024), 60_000 + 800_000);
+    }
+
+    #[test]
+    fn refusals_read_message_or_error() {
+        assert_eq!(
+            http_error_message(r#"{"message":"Legacy .doc files are not supported"}"#).as_deref(),
+            Some("Legacy .doc files are not supported")
+        );
+        assert_eq!(
+            http_error_message(r#"{"error":"Video is larger than 100 MiB"}"#).as_deref(),
+            Some("Video is larger than 100 MiB")
+        );
+        assert_eq!(
+            http_error_message(r#"{"message":"first","error":"second"}"#).as_deref(),
+            Some("first")
+        );
+        assert_eq!(http_error_message("<html>"), None);
+        assert_eq!(http_error_message(r#"{"ok":false}"#), None);
+    }
+
+    #[test]
+    fn video_chips_say_the_agent_gets_the_path() {
+        assert_eq!(
+            chip("clip.mp4", Some(2 * 1024 * 1024)).subtitle(false),
+            "2.0 MiB · agent gets its file path"
+        );
+        assert_eq!(
+            chip("clip.webm", None).subtitle(false),
+            "Ready · agent gets its file path"
+        );
+        assert_eq!(chip("brief.docx", Some(2048)).subtitle(false), "2 KiB");
+        let mut failed = chip("clip.mov", Some(1));
+        failed.status = AttachmentStatus::Error(ATTACHMENT_TOO_LARGE.into());
+        assert_eq!(failed.subtitle(false), ATTACHMENT_TOO_LARGE);
     }
 }

@@ -14,6 +14,8 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
+use crate::state::conversation::{http_error_message, upload_timeout_ms};
+
 use super::{
     EventSink, NetCommand, NetEvent, build_ws_payload, origin_of, parse_ws_text, ws_url_of,
 };
@@ -344,10 +346,7 @@ async fn perform_sign_in(shared: &SharedHttp, password: &str) -> Option<String> 
         Ok(r) => {
             let status = r.status();
             let text = r.text().await.unwrap_or_default();
-            let msg = serde_json::from_str::<Value>(&text)
-                .ok()
-                .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
-                .unwrap_or_else(|| format!("HTTP {status}"));
+            let msg = http_error_message(&text).unwrap_or_else(|| format!("HTTP {status}"));
             (shared.sink)(NetEvent::RpcReply {
                 id: "__sign_in".to_owned(),
                 ok: false,
@@ -427,9 +426,11 @@ fn spawn_http_upload(
             }
         };
         let url = absolute_url(&shared, path);
+        let timeout = upload_timeout_ms(bytes.len() as u64);
         let req = shared
             .http
             .post(&url)
+            .timeout(Duration::from_millis(timeout))
             .header(ORIGIN, &shared.origin)
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .body(bytes);
@@ -479,10 +480,7 @@ async fn report_post(shared: &SharedHttp, id: String, req: reqwest::RequestBuild
                     }),
                 }
             } else {
-                let msg = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
-                    .unwrap_or_else(|| format!("HTTP {status}"));
+                let msg = http_error_message(&text).unwrap_or_else(|| format!("HTTP {status}"));
                 (shared.sink)(NetEvent::RpcReply {
                     id,
                     ok: false,
@@ -534,10 +532,7 @@ fn spawn_http_get(shared: std::sync::Arc<SharedHttp>, id: String, path: String) 
                         }),
                     }
                 } else {
-                    let msg = serde_json::from_str::<Value>(&text)
-                        .ok()
-                        .and_then(|v| v.get("message").and_then(Value::as_str).map(str::to_owned))
-                        .unwrap_or_else(|| format!("HTTP {status}"));
+                    let msg = http_error_message(&text).unwrap_or_else(|| format!("HTTP {status}"));
                     (shared.sink)(NetEvent::RpcReply {
                         id,
                         ok: false,

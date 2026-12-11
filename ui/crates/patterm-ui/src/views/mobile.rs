@@ -40,7 +40,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
             .child(workspace_card(s, k, cx, true, layer))
     } else {
         match s.shell.mobile_section {
-            MobileSection::Threads => threads_section(s, k),
+            MobileSection::Threads => threads_section(s, k, layer),
             MobileSection::Bots => bots_section(s, k, cx),
             MobileSection::Projects => projects_section(s),
             MobileSection::Terminals => terminals_section(s),
@@ -195,9 +195,29 @@ fn phone_bell(s: &AppState) -> El {
 /// The phone list's controls (`SidebarList.vue:43-58`, `ProjectsPage.vue:31-39`): one `px-1`
 /// row that scrolls with the list. An optional Back, the list's `15px` semibold title, then
 /// Search, Bell and the section's `+`, all 44×44.
-fn phone_list_header(s: &AppState, title: &str, back: Option<El>, new: El) -> El {
+/// With `options`, the title is the list's view options menu (`SidebarViewOptions.vue`).
+fn phone_list_header(
+    s: &AppState,
+    title: &str,
+    back: Option<El>,
+    new: El,
+    options: Option<El>,
+) -> El {
     let c = theme::c();
     let has_back = back.is_some();
+    let heading = match options {
+        Some(menu) => menu
+            .ml(if has_back { 4.0 } else { 2.0 })
+            .shrink()
+            .min_w(0.0),
+        None => text(title.to_owned())
+            .font(ty::sidebar_title())
+            .color(c.primary)
+            .pl(if has_back { 8.0 } else { 10.0 })
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
+    };
     row()
         .key("mobile-section-header")
         .w_full()
@@ -205,15 +225,7 @@ fn phone_list_header(s: &AppState, title: &str, back: Option<El>, new: El) -> El
         .px(4.0)
         .center_y()
         .children(back)
-        .child(
-            text(title.to_owned())
-                .font(ty::sidebar_title())
-                .color(c.primary)
-                .pl(if has_back { 8.0 } else { 10.0 })
-                .shrink()
-                .min_w(0.0)
-                .truncate(),
-        )
+        .child(heading)
         .child(spacer())
         .child(phone_action("mobile-search", &icons::SEARCH, "Search or jump to", false, |st| {
             st.open_palette()
@@ -829,7 +841,7 @@ fn day_row(
 
 /// `PhoneHome.vue` → `SidebarList.vue` (`placement="phone"`): Threads (every project's agents,
 /// by day) or one project's list opened from Projects, as families with their subagent trees.
-fn threads_section(s: &AppState, _k: &Kit) -> El {
+fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = theme::c();
     // Threads lists every project's agents; a project opened from Projects lists its own.
     let all = s.nav.sidebar.all_agents || s.active_project().is_none();
@@ -840,14 +852,12 @@ fn threads_section(s: &AppState, _k: &Kit) -> El {
         .iter()
         .filter(|sess| all || pid.as_deref() == Some(sess.project_id.as_str()))
         .collect();
-    let mut roots = AppState::family_roots(&scope);
-    let waiting = roots
-        .iter()
+    let waiting = AppState::family_roots(&scope)
+        .into_iter()
         .filter(|root| !root.is_snoozed() && AppState::family_waiting(&scope, root))
         .count();
-    if only {
-        roots.retain(|root| !root.is_snoozed() && AppState::family_waiting(&scope, root));
-    }
+    // Needs you, Hide working, sorting and day/project grouping, as on the desktop.
+    let sections = s.sidebar_sections(&scope, all);
 
     let title = if all {
         "Threads".to_owned()
@@ -884,25 +894,27 @@ fn threads_section(s: &AppState, _k: &Kit) -> El {
         .grow(1.0)
         .pb(8.0)
         .scroll(ScrollSpec::default())
-        .child(phone_list_header(s, &title, back, new));
+        .child({
+            let options = super::sidebar::view_options(s, k, layer, &title, "m");
+            phone_list_header(s, &title, back, new, Some(options))
+        });
 
     let mut rows = col().key("m-thread-rows").w_full().px(2.0).gap(2.0);
-    // All threads groups by day; the first day's line holds Needs you.
-    let days: Vec<(DayGroup, Vec<&SessionEntry>)> = if all {
-        DayGroup::ALL
-            .into_iter()
-            .map(|day| (day, roots.iter().copied().filter(|x| s.session_day(x) == day).collect::<Vec<_>>()))
-            .filter(|(_, in_day)| !in_day.is_empty())
-            .collect()
-    } else {
-        Vec::new()
-    };
-    if days.is_empty() {
+    // Grouped by day, the first day's line holds Needs you.
+    let by_day = sections.iter().any(|x| x.day.is_some());
+    if !by_day {
         list = list.child(triage_row(only, all, waiting));
     }
-    if roots.is_empty() {
+    if sections.iter().all(|x| x.is_empty()) {
+        let empty = if only {
+            "Nothing needs you right now"
+        } else if scope.is_empty() {
+            "No agents running"
+        } else {
+            "No agents to show"
+        };
         rows = rows.child(
-            text(if only { "Nothing needs you right now" } else { "No agents running" })
+            text(empty)
                 .key("mobile-threads-empty")
                 .font(TextStyle::new(14.0, 400.0).lh(20.0))
                 .color(c.text_muted)
@@ -910,19 +922,66 @@ fn threads_section(s: &AppState, _k: &Kit) -> El {
                 .py(8.0)
                 .wrap(),
         );
-    } else if !all {
-        rows = rows.children(roots.iter().map(|root| family_row(s, &scope, root, false)));
     } else {
-        for (i, (day, in_day)) in days.into_iter().enumerate() {
+        for (i, section) in sections.iter().enumerate() {
+            let Some(day) = section.day else {
+                rows = rows.children(section.roots().map(|root| family_row(s, &scope, root, all)));
+                continue;
+            };
+            let in_day: Vec<&SessionEntry> = section.roots().collect();
             let needs = (i == 0).then(|| needs_you_button(only, waiting));
             rows = rows.child(day_row(s, &scope, day, &in_day, i == 0, needs));
-            if !s.nav.sidebar.folded_days.contains(day.id()) {
-                rows = rows.children(in_day.iter().map(|root| family_row(s, &scope, root, true)));
+            if s.nav.sidebar.folded_days.contains(day.id()) {
+                continue;
+            }
+            for group in &section.groups {
+                if let Some(pid) = group.project_id.as_deref() {
+                    rows = rows.child(project_subheading(s, day, pid, group.roots.len()));
+                }
+                rows = rows.children(
+                    group
+                        .roots
+                        .iter()
+                        .map(|root| family_row(s, &scope, root, true)),
+                );
             }
         }
     }
 
     phone_card("mobile-threads", list.child(rows))
+}
+
+/// A project sub-heading inside a day (Then by project): compact logo and name.
+fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usize) -> El {
+    let c = theme::c();
+    let project = s.projects.iter().find(|p| p.id == project_id);
+    let name = project.map_or_else(|| project_id.to_owned(), |p| p.name.clone());
+    row()
+        .key(format!("m-day-{}-project-{project_id}", day.id()))
+        .label(format!("{name}, {count} agents"))
+        .w_full()
+        .h(32.0)
+        .mt(4.0)
+        .pl(12.0)
+        .pr(8.0)
+        .gap(6.0)
+        .center_y()
+        .children(project.map(|p| components::project_logo(s, p, 14.0)))
+        .child(
+            text(name)
+                .font(ty::caption())
+                .color(c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(count.to_string())
+                .font(ty::caption())
+                .color(c.text_muted)
+                .font_features([(*b"tnum", 1)])
+                .single_line(),
+        )
 }
 
 /// `projectOverview.ts` `agentState` folded over a project's agents for its logo's bar: any
@@ -1063,6 +1122,7 @@ fn projects_section(s: &AppState) -> El {
             phone_action("mobile-new-project", &icons::PLUS, "New project", true, |st| {
                 st.open_new_project()
             }),
+            None,
         ));
     let mut rows = col().w_full().px(8.0).pt(4.0).gap(2.0);
     if s.projects.is_empty() {
@@ -1809,5 +1869,34 @@ mod tests {
         }
         let [_, _, _, tab_h] = find(&rt, "mobile-nav-Projects").expect("projects tab").target;
         assert_eq!(tab_h, crate::ds::sz::PHONE_TAB_BAR_H, "tabs press across the whole bar");
+    }
+
+    #[test]
+    fn threads_title_opens_view_options_on_a_phone() {
+        let mut rt = threads();
+        tap(&mut rt, "m-view-options");
+        assert!(rt.state.nav.sidebar.view_options_open);
+        for key in ["m-vo-day", "m-vo-project", "m-vo-sort", "m-vo-hide-working"] {
+            let r = find(&rt, key)
+                .unwrap_or_else(|| panic!("{key} listed"))
+                .target;
+            assert!(
+                r[0] >= 0.0 && r[0] + r[2] <= 390.5 && r[1] >= 0.0 && r[1] + r[3] <= 844.5,
+                "{key} inside the phone: {r:?}"
+            );
+        }
+        tap(&mut rt, "m-vo-project");
+        assert!(
+            rt.elements().iter().any(|e| e
+                .key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("m-day-today-project-"))),
+            "today splits by project"
+        );
+        tap(&mut rt, "m-vo-day");
+        assert!(
+            find(&rt, "m-day-today").is_none(),
+            "Group by day off flattens the list"
+        );
     }
 }
