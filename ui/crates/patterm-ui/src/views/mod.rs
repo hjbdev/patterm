@@ -98,48 +98,75 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
         Tab::Usage => usage::view(s, k, false),
         _ => routines::view(s, k, false),
     };
+    let (title, subtitle, header_actions) = match s.tab {
+        Tab::Settings => (s.tab.standalone_title(), None, Vec::new()),
+        Tab::Usage => (s.tab.standalone_title(), usage::header_subtitle(s), Vec::new()),
+        _ => (
+            routines::header_title(s),
+            routines::header_subtitle(s),
+            routines::header_actions(s, k),
+        ),
+    };
+    let mut title_block = col().min_w(0.0).child(
+        text(title)
+            .font(rune::TextStyle::new(14.0, 600.0).lh(18.0))
+            .color(c.primary)
+            .single_line(),
+    );
+    if let Some(sub) = subtitle {
+        title_block = title_block.child(
+            text(sub)
+                .key("standalone-subtitle")
+                .font(ty::meta_11())
+                .color(c.text_muted)
+                .single_line(),
+        );
+    }
+    let mut header = row()
+        .key("standalone-header")
+        .w_full()
+        .h(44.0)
+        .px(12.0)
+        .gap(12.0)
+        .center_y()
+        .child(
+            row()
+                .key("standalone-back")
+                .role("button")
+                .label("Back to workbench")
+                .help("Back  Esc")
+                .focusable(true)
+                .w(32.0)
+                .h(32.0)
+                .radius(r::TAB)
+                .center()
+                .fill(Color::TRANSPARENT)
+                .hover_fill(c.chip_bg)
+                .press_fill(c.chip_hover)
+                .press_scale(0.94)
+                .on_press_tx(|st: &mut AppState, tx| {
+                    tx.instant();
+                    st.leave_standalone_page();
+                })
+                .child(icon(&icons::ARROW_LEFT, 16.0).color(c.text_muted)),
+        )
+        .child(title_block);
+    if !header_actions.is_empty() {
+        header = header.child(spacer()).child(
+            row()
+                .key("standalone-actions")
+                .gap(8.0)
+                .center_y()
+                .children(header_actions),
+        );
+    }
     let mut root = col()
         .key("standalone-page")
         .w_full()
         .h_full()
         .fill(c.frame)
         .hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)
-        .child(
-            row()
-                .key("standalone-header")
-                .w_full()
-                .h(44.0)
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .child(
-                    row()
-                        .key("standalone-back")
-                        .role("button")
-                        .label("Back to workbench")
-                        .help("Back  Esc")
-                        .focusable(true)
-                        .w(32.0)
-                        .h(32.0)
-                        .radius(r::LG)
-                        .center()
-                        .fill(Color::TRANSPARENT)
-                        .hover_fill(c.chip_bg)
-                        .press_fill(c.chip_hover)
-                        .press_scale(0.94)
-                        .on_press_tx(|st: &mut AppState, tx| {
-                            tx.instant();
-                            st.leave_standalone_page();
-                        })
-                        .child(icon(&icons::ARROW_LEFT, 16.0).color(c.text_muted)),
-                )
-                .child(
-                    text(s.tab.standalone_title())
-                        .font(ty::section_title())
-                        .color(c.primary)
-                        .single_line(),
-                ),
-        )
+        .child(header)
         .child(
             col()
                 .key("workspace-card")

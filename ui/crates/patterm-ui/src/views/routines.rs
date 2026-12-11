@@ -25,6 +25,20 @@ const SUBTITLE: &str = "Psychoscript checks & scheduled prompts.";
 const EMPTY_BODY: &str = "Create a Psychoscript check that runs for zero tokens until it has \
                           something to report, or schedule a prompt.";
 
+/// Title, subtitle and trailing actions shown in the 44px standalone header (`RoutinesPage.vue`).
+pub fn header_title(s: &AppState) -> &'static str {
+    let _ = s;
+    "Automations"
+}
+
+pub fn header_subtitle(_s: &AppState) -> Option<&'static str> {
+    None
+}
+
+pub fn header_actions(_s: &AppState, _k: &Kit) -> Vec<El> {
+    Vec::new()
+}
+
 pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
     let c = ds::c();
     let body = match s.routines.page {

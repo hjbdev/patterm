@@ -22,6 +22,11 @@ const PLOT_H: f32 = 148.0;
 const AXIS_W: f32 = 44.0;
 const SUBTITLE: &str = "Tokens from agent conversations and auto-summaries, plus remaining quota.";
 
+/// Optional subtitle shown in the 44px standalone header (`UsagePage.vue:5-9`).
+pub fn header_subtitle(_s: &AppState) -> Option<&'static str> {
+    None
+}
+
 /// `text-xl font-semibold` figures in the token strip.
 fn stat_value_font() -> TextStyle {
     TextStyle::new(20.0, 600.0).lh(28.0)
