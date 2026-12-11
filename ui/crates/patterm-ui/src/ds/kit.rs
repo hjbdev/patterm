@@ -8,6 +8,7 @@
 use std::sync::OnceLock;
 
 use rune::{Color, TextStyle};
+use rune_kit::syntax::{Syntax, SyntaxTheme};
 use rune_kit::{
     ButtonMetrics, BySize, CheckboxColors, DialogMetrics, Elevation, FieldMetrics,
     IconButtonMetrics, Kit, MarkdownStyle, MenuMetrics, PopoverMetrics, PopupBackdrop,
@@ -22,6 +23,24 @@ pub fn patterm_kit() -> &'static Kit {
     static KITS: [OnceLock<Kit>; 2] = [const { OnceLock::new() }; 2];
     let srgb = rune::theme::blends_srgb();
     KITS[srgb as usize].get_or_init(|| rune::theme::with_blend(srgb, build_kit))
+}
+
+/// Token colours for highlighted tool code and inline diffs (`ToolCode.vue`, Pierre's dark
+/// theme): `rune_kit`'s muted syntax hues at the Dark Zinc text lightness, with comments and
+/// punctuation in Patterm's quieter greys and plain text in the `.tool-code` ink.
+pub fn patterm_syntax_theme() -> &'static SyntaxTheme {
+    static THEMES: [OnceLock<SyntaxTheme>; 2] = [const { OnceLock::new() }; 2];
+    let srgb = rune::theme::blends_srgb();
+    THEMES[srgb as usize].get_or_init(|| {
+        rune::theme::with_blend(srgb, || {
+            let p = c();
+            SyntaxTheme::from_kit(patterm_kit())
+                .with(Syntax::Comment, p.text_faint)
+                .with(Syntax::Punctuation, p.text_muted)
+                .with(Syntax::Parameter, p.tool_code)
+                .with(Syntax::Variable, p.tool_code)
+        })
+    })
 }
 
 /// Borderless zero-padding `TextArea` kit (`14/20`, `padding: 0`) for inline composers whose

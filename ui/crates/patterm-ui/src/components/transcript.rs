@@ -11,8 +11,11 @@ use std::collections::{HashMap, HashSet};
 use patterm_protocol::conversation::{MessageKind, NoticeLevel, Role};
 use patterm_protocol::tool_family::ToolFamily;
 use rune::{
-    Color, El, GrowthSpec, LoopSpec, ScrollSpec, Span, TextStyle, col, icon, row, spacer, text,
+    Align, Color, El, GrowthSpec, LoopSpec, ScrollSpec, Span, TextHighlight, TextStyle, col, icon,
+    rich, row, spacer, text,
 };
+use rune_kit::diff as kdiff;
+use rune_kit::syntax::{self, Paint};
 use rune_kit::{Markdown, MarkdownStyle};
 
 use crate::ds::{self, r};
@@ -485,7 +488,11 @@ fn render_thought(m: &ChatRow, ctx: &Ctx<'_>) -> El {
             let chevron = icon(&icons::CHEVRON_RIGHT, 14.0)
                 .key(format!("{p}chev-{}", m.id))
                 .color(c.text_muted)
-                .rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 })
+                .rotate(if open {
+                    std::f32::consts::FRAC_PI_2
+                } else {
+                    0.0
+                })
                 .rotate_motion(motion::ACCORDION);
             if open || ctx.mobile {
                 chevron
@@ -861,15 +868,24 @@ fn render_tool_detail(m: &ChatRow, children: &[&ChatRow], ctx: &Ctx<'_>) -> El {
                         .single_line(),
                 )
                 .child(
-                    text(cmd.clone())
-                        .px(8.0)
-                        .py(8.0)
-                        .font(tool_mono())
-                        .color(c.tool_code)
+                    // `<ToolCode lang="shellscript">`: the command in shell colours, capped at
+                    // `max-height: 12rem`.
+                    col()
                         .grow(1.0)
                         .min_w(0.0)
-                        .wrap_anywhere()
-                        .selectable(true),
+                        .max_h(192.0)
+                        .scroll(ScrollSpec::default())
+                        .child(
+                            rich(cmd.clone(), shell_spans(cmd))
+                                .px(8.0)
+                                .py(8.0)
+                                .w_full()
+                                .min_w(0.0)
+                                .font(tool_mono())
+                                .color(c.tool_code)
+                                .wrap_anywhere()
+                                .selectable(true),
+                        ),
                 )
                 .child(copy_action(
                     format!("{p}copy-cmd-{}", m.id),
@@ -919,32 +935,42 @@ fn render_tool_detail(m: &ChatRow, children: &[&ChatRow], ctx: &Ctx<'_>) -> El {
         );
     }
     if let Some(patch) = &m.tool_patch {
+        // `ConversationToolRow.vue:89-95`: the diff, with Split/Unified and Copy floating
+        // over it. Phones keep the unified view; two halves don't fit 390px.
+        let split_key = format!("{p}split-{}", m.id);
+        let split = !ctx.mobile && ctx.expanded.contains(&split_key);
+        let path = m.tool_full_path.as_deref().or(m.tool_target.as_deref());
+        let mut actions = row().gap(2.0).center_y();
+        if !ctx.mobile {
+            let btn_key = format!("{p}split-btn-{}", m.id);
+            actions = actions.child(toggle_press(
+                text_action(btn_key.clone(), if split { "Unified" } else { "Split" }),
+                ctx,
+                split_key,
+                btn_key,
+            ));
+        }
+        actions = actions.child(copy_button(
+            format!("{p}copy-patch-{}", m.id),
+            patch.clone(),
+            "Copy diff",
+        ));
         sections.push(
             section(format!("{p}tool-patch-{}", m.id))
                 .items_start()
+                .child(patch_view(format!("{p}patch-{}", m.id), patch, path, split))
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .max_h(320.0)
-                        .scroll(ScrollSpec::default())
-                        .px(12.0)
-                        .py(8.0)
-                        .children(patch.lines().enumerate().map(|(i, line)| {
-                            text(line.to_owned())
-                                .key(format!("{p}patch-{}-{i}", m.id))
-                                .font(tool_mono())
-                                .color(diff_line_color(line))
-                                .wrap_anywhere()
-                                .selectable(true)
-                        })),
-                )
-                .child(copy_action(
-                    format!("{p}copy-patch-{}", m.id),
-                    patch.clone(),
-                    "Copy diff",
-                    ctx,
-                )),
+                    // Floats over the diff (`.tool-section-actions`) so its rows run full width.
+                    section_actions(
+                        actions
+                            .padding(2.0)
+                            .radius(r::SM)
+                            .fill(c.popover.alpha(0.92))
+                            .border(1.0, c.border_shell),
+                        ctx,
+                    )
+                    .pin(None, Some(0.8), Some(0.8), None),
+                ),
         );
     }
     if has_output {
@@ -957,7 +983,8 @@ fn render_tool_detail(m: &ChatRow, children: &[&ChatRow], ctx: &Ctx<'_>) -> El {
             .then(|| parse_numbered(&m.text))
             .flatten();
         let body = if let Some(lines) = numbered {
-            numbered_view(format!("{p}tool-lines-{}", m.id), &lines)
+            let lang = code_lang(m.tool_full_path.as_deref().or(m.tool_target.as_deref()));
+            numbered_view(format!("{p}tool-lines-{}", m.id), &lines, lang)
         } else {
             let shell = m.tool_family == Some(ToolFamily::Shell) || m.tool_command.is_some();
             let full_key = format!("{p}full-{}", m.id);
@@ -1025,7 +1052,8 @@ fn render_tool_detail(m: &ChatRow, children: &[&ChatRow], ctx: &Ctx<'_>) -> El {
                         .max_h(320.0)
                         .scroll(ScrollSpec::default())
                         .child(
-                            text(args.clone())
+                            // Structured input is JSON (`lang="json"`); a raw string is plain.
+                            rich(args.clone(), json_spans(&args))
                                 .px(12.0)
                                 .py(8.0)
                                 .font(tool_mono())
@@ -1090,14 +1118,24 @@ fn diff_line_color(line: &str) -> Color {
     }
 }
 
-/// Read output with a line-number gutter.
-fn numbered_view(key: String, lines: &[(Option<u64>, String)]) -> El {
+/// Read output with a line-number gutter (`<ToolCode numbered :lang-file>`): a right-aligned
+/// `4.5ch` number column, a `0.75rem` gap, then the file's lines in its language's colours.
+fn numbered_view(key: String, lines: &[(Option<u64>, String)], lang: Option<&str>) -> El {
     let c = theme::c();
-    let width = lines
+    let shown = &lines[..lines.len().min(NUMBERED_MAX_LINES)];
+    let digits = shown
         .iter()
         .filter_map(|(n, _)| *n)
         .max()
-        .map_or(1, |n| n.to_string().len()) as f32;
+        .map_or(1, |n| n.to_string().len());
+    let gutter = (digits as f32).max(4.5) * MONO_CH;
+    // Notices (`(truncated)`) are not code; only numbered lines are highlighted together.
+    let code: Vec<&str> = shown
+        .iter()
+        .filter(|(n, _)| n.is_some())
+        .map(|(_, l)| l.as_str())
+        .collect();
+    let mut spans = line_spans(&code, lang).into_iter();
     col()
         .key(key.clone())
         .grow(1.0)
@@ -1105,28 +1143,34 @@ fn numbered_view(key: String, lines: &[(Option<u64>, String)]) -> El {
         .max_h(320.0)
         .scroll(ScrollSpec::default())
         .py(8.0)
-        .children(lines.iter().take(800).enumerate().map(|(i, (n, line))| {
+        .children(shown.iter().enumerate().map(|(i, (n, line))| {
+            let line_spans = if n.is_some() {
+                spans.next().unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             row()
                 .key(format!("{key}-{i}"))
                 .w_full()
                 .min_w(0.0)
+                .px(12.0)
+                .gap(12.0)
                 .items_start()
                 .child(
                     text(n.map(|n| n.to_string()).unwrap_or_default())
-                        .w(width * 7.6 + 12.0)
-                        .pl(12.0)
+                        .w(gutter)
+                        .align(Align::End)
                         .font(tool_mono())
                         .color(c.line_num)
                         .single_line(),
                 )
                 .child(
-                    text(line.clone())
-                        .px(12.0)
+                    rich(line.clone(), line_spans)
                         .grow(1.0)
                         .min_w(0.0)
                         .font(tool_mono())
                         .color(if n.is_some() {
-                            c.tool_target
+                            c.tool_code
                         } else {
                             c.text_muted
                         })
@@ -1134,6 +1178,644 @@ fn numbered_view(key: String, lines: &[(Option<u64>, String)]) -> El {
                         .selectable(true),
                 )
         }))
+}
+
+// ── Highlighted code & inline diffs (`ToolCode.vue`, `DiffPatchView.vue`) ──────────────
+
+/// One `ch` of [`tool_mono`] (12.5px mono).
+const MONO_CH: f32 = 7.5;
+/// Read output shows at most this many lines.
+const NUMBERED_MAX_LINES: usize = 800;
+/// Lines longer than this draw plain (minified bundles, base64 blobs).
+const HIGHLIGHT_MAX_LINE: usize = 4_000;
+/// An inline diff draws at most this many lines; the rest are counted below it.
+const PATCH_MAX_ROWS: usize = 1_500;
+
+/// The language a file's code is coloured as, from its name, as Desktop's file views pick it.
+fn code_lang(path: Option<&str>) -> Option<&'static str> {
+    let path = path?.trim();
+    syntax::lang_for_path(path).filter(|l| syntax::known(l))
+}
+
+/// Shell colours for a command line (`lang="shellscript"`).
+fn shell_spans(cmd: &str) -> Vec<Span> {
+    if cmd.len() > HIGHLIGHT_MAX_LINE * 4 {
+        return Vec::new();
+    }
+    ds::kit::patterm_syntax_theme().spans(&syntax::highlight(Some("bash"), cmd), 0)
+}
+
+/// JSON colours for pretty-printed tool arguments.
+fn json_spans(args: &str) -> Vec<Span> {
+    if !args.trim_start().starts_with(['{', '[']) {
+        return Vec::new();
+    }
+    ds::kit::patterm_syntax_theme().spans(&syntax::highlight(Some("json"), args), 0)
+}
+
+/// Syntax spans for each of `lines`, relative to its own start. The lines are highlighted as
+/// one text so strings and comments spanning lines colour as they do in the file. Lines with
+/// no known language, or too long to colour, get none.
+fn line_spans<S: AsRef<str>>(lines: &[S], lang: Option<&str>) -> Vec<Vec<Span>> {
+    let mut out = vec![Vec::new(); lines.len()];
+    let Some(lang) = lang.filter(|l| syntax::known(l)) else {
+        return out;
+    };
+    let mut code = String::new();
+    let mut starts = Vec::with_capacity(lines.len());
+    for l in lines {
+        starts.push(code.len());
+        code.push_str(l.as_ref());
+        code.push('\n');
+    }
+    let theme = ds::kit::patterm_syntax_theme();
+    let found = syntax::highlight(Some(lang), &code);
+    let mut li = 0;
+    for (range, paint) in found.iter() {
+        while li + 1 < starts.len() && starts[li + 1] <= range.start {
+            li += 1;
+        }
+        let mut j = li;
+        let mut from = range.start;
+        while j < lines.len() && from < range.end {
+            let len = lines[j].as_ref().len();
+            let (ls, le) = (starts[j], starts[j] + len);
+            let to = range.end.min(le);
+            if to > from && len <= HIGHLIGHT_MAX_LINE {
+                let mut sp = Span::new(from - ls, to - ls);
+                sp.color = Some(theme.paint(*paint));
+                if let Paint::Kind(k) = paint {
+                    sp.weight = theme.weight(*k);
+                }
+                out[j].push(sp);
+            }
+            j += 1;
+            match starts.get(j) {
+                Some(&s) => from = from.max(s),
+                None => break,
+            }
+        }
+    }
+    out
+}
+
+/// A hunk of an inline diff: `numbered` when its `@@` header gave line numbers (Codex's
+/// `apply_patch` bodies and bare `+`/`-` lines don't, so their numbers are hidden).
+struct PatchHunk {
+    hunk: kdiff::Hunk,
+    numbered: bool,
+    /// Syntax spans per line of `hunk.lines`.
+    spans: Vec<Vec<Span>>,
+}
+
+struct PatchFile {
+    path: Option<String>,
+    additions: usize,
+    deletions: usize,
+    hunks: Vec<PatchHunk>,
+}
+
+/// The files of a tool's patch, hunk by hunk, with word changes and syntax colours.
+fn parse_patch(patch: &str, fallback_path: Option<&str>) -> Vec<PatchFile> {
+    if patch.trim().is_empty() {
+        return Vec::new();
+    }
+    let (normal, numbered) = normalise_patch(patch, fallback_path.unwrap_or("file"));
+    let mut flags = numbered.into_iter();
+    kdiff::parse(&normal)
+        .into_iter()
+        .filter(|f| !f.hunks.is_empty())
+        .map(|f| {
+            let path = f
+                .new_path
+                .clone()
+                .or_else(|| f.old_path.clone())
+                .or_else(|| fallback_path.map(str::to_owned));
+            let lang = code_lang(path.as_deref());
+            let (additions, deletions) = (f.additions(), f.deletions());
+            let hunks = f
+                .hunks
+                .into_iter()
+                .map(|hunk| PatchHunk {
+                    numbered: flags.next().unwrap_or(true),
+                    spans: Vec::new(),
+                    hunk,
+                })
+                .collect();
+            let mut file = PatchFile {
+                path,
+                additions,
+                deletions,
+                hunks,
+            };
+            highlight_file(&mut file, lang);
+            file
+        })
+        .collect()
+}
+
+/// Colours a file's lines: the old side (context and removed lines) and the new side (context
+/// and added lines) are each highlighted as one text, as Pierre highlights a diff.
+fn highlight_file(file: &mut PatchFile, lang: Option<&str>) {
+    let mut old: Vec<&str> = Vec::new();
+    let mut new: Vec<&str> = Vec::new();
+    let mut at: Vec<Vec<(Option<usize>, Option<usize>)>> = Vec::new();
+    for h in &file.hunks {
+        at.push(
+            h.hunk
+                .lines
+                .iter()
+                .map(|l| {
+                    let o = (l.kind != kdiff::LineKind::Added).then(|| {
+                        old.push(&l.text);
+                        old.len() - 1
+                    });
+                    let n = (l.kind != kdiff::LineKind::Removed).then(|| {
+                        new.push(&l.text);
+                        new.len() - 1
+                    });
+                    (o, n)
+                })
+                .collect(),
+        );
+    }
+    let mut old_spans = line_spans(&old, lang);
+    let mut new_spans = line_spans(&new, lang);
+    for (h, at) in file.hunks.iter_mut().zip(at) {
+        h.spans = at
+            .into_iter()
+            .map(|(o, n)| match (n, o) {
+                (Some(n), _) => std::mem::take(&mut new_spans[n]),
+                (None, Some(o)) => std::mem::take(&mut old_spans[o]),
+                (None, None) => Vec::new(),
+            })
+            .collect();
+    }
+}
+
+/// Whether `l` is a hunk body line: context, removed, added, or `\ No newline at end of file`.
+fn is_body_line(l: &str) -> bool {
+    l.is_empty() || l.starts_with([' ', '+', '-', '\\'])
+}
+
+/// The old and new start lines of a numbered `@@ -a,b +c,d @@` header, and its section text.
+fn hunk_starts(l: &str) -> (Option<(u32, u32)>, &str) {
+    let section = l
+        .strip_prefix("@@")
+        .and_then(|r| r.split_once("@@"))
+        .map_or("", |(_, s)| s.trim());
+    let starts = (|| {
+        let rest = l.strip_prefix("@@ -")?;
+        let (ranges, _) = rest.split_once(" @@")?;
+        let (old, new) = ranges.split_once(" +")?;
+        let start = |r: &str| r.split(',').next()?.parse::<u32>().ok();
+        Some((start(old)?, start(new)?))
+    })();
+    (starts, section)
+}
+
+/// Rewrites a tool's patch into one `rune_kit::diff::parse` reads whole: every hunk gets a
+/// header whose counts match its body (agents' counts are often off, and Codex's `@@` has
+/// none), bare change lines get a hunk of their own, and hunks with no file header get one
+/// naming `fallback`. Returns whether each hunk, in order, was numbered.
+fn normalise_patch(patch: &str, fallback: &str) -> (String, Vec<bool>) {
+    let lines: Vec<&str> = patch
+        .trim_end_matches(['\n', '\r'])
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    let file_header = |i: usize| {
+        lines[i].starts_with("--- ") && lines.get(i + 1).is_some_and(|n| n.starts_with("+++ "))
+    };
+    let mut out = String::new();
+    let mut numbered = Vec::new();
+    let mut have_file = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let l = lines[i];
+        if l.starts_with("diff --git ") {
+            have_file = true;
+            out.push_str(l);
+            out.push('\n');
+            i += 1;
+            continue;
+        }
+        if file_header(i) {
+            have_file = true;
+            out.push_str(&format!("{}\n{}\n", lines[i], lines[i + 1]));
+            i += 2;
+            continue;
+        }
+        // Codex `apply_patch`: `*** Update File: path` starts a file.
+        if let Some(path) = ["*** Update File: ", "*** Add File: ", "*** Delete File: "]
+            .iter()
+            .find_map(|p| l.strip_prefix(p))
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            out.push_str(&format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n"
+            ));
+            have_file = true;
+            i += 1;
+            continue;
+        }
+        let head = l.starts_with("@@");
+        if !head && (l.is_empty() || !is_body_line(l)) {
+            // A git header line (`index`, `new file mode`) or text around the diff.
+            if !l.starts_with("***") {
+                out.push_str(l);
+                out.push('\n');
+            }
+            i += 1;
+            continue;
+        }
+        let (starts, section) = if head { hunk_starts(l) } else { (None, "") };
+        if head {
+            i += 1;
+        }
+        let mut body: Vec<&str> = Vec::new();
+        let (mut old, mut new) = (0u32, 0u32);
+        while i < lines.len() {
+            let b = lines[i];
+            if b.starts_with("@@")
+                || b.starts_with("diff --git ")
+                || b.starts_with("*** ")
+                || (file_header(i) && lines.get(i + 2).is_some_and(|n| n.starts_with("@@")))
+            {
+                break;
+            }
+            match b.as_bytes().first() {
+                Some(b'+') => new += 1,
+                Some(b'-') => old += 1,
+                Some(b'\\') => {}
+                Some(b' ') | None => {
+                    old += 1;
+                    new += 1;
+                }
+                _ => break,
+            }
+            body.push(if b.is_empty() { " " } else { b });
+            i += 1;
+        }
+        if old == 0 && new == 0 {
+            continue;
+        }
+        if !have_file {
+            out.push_str(&format!(
+                "diff --git a/{fallback} b/{fallback}\n--- a/{fallback}\n+++ b/{fallback}\n"
+            ));
+            have_file = true;
+        }
+        let (os, ns) = starts.unwrap_or((u32::from(old > 0), u32::from(new > 0)));
+        numbered.push(starts.is_some());
+        out.push_str(&format!("@@ -{os},{old} +{ns},{new} @@"));
+        if !section.is_empty() {
+            out.push(' ');
+            out.push_str(section);
+        }
+        out.push('\n');
+        for b in body {
+            out.push_str(b);
+            out.push('\n');
+        }
+    }
+    (out, numbered)
+}
+
+/// A tool's patch drawn as Pierre draws it in a tool row (`DiffPatchView` with `bare`):
+/// a file bar per file when there are several, a muted bar per hunk, tinted added and removed
+/// rows with their old and new numbers, a `+`/`-` sign, syntax colours and word changes.
+fn patch_view(key: String, patch: &str, path: Option<&str>, split: bool) -> El {
+    let c = theme::c();
+    let files = parse_patch(patch, path);
+    let body = col()
+        .key(key.clone())
+        .grow(1.0)
+        .min_w(0.0)
+        .max_h(320.0)
+        .scroll(ScrollSpec::default())
+        .py(4.0);
+    if files.is_empty() {
+        if patch.trim().is_empty() {
+            return body
+                .child(output_text("No tracked patch to render.".into()).color(c.text_muted));
+        }
+        // Nothing placeable: the raw lines, coloured by their sign.
+        return body
+            .px(12.0)
+            .py(8.0)
+            .children(
+                patch
+                    .lines()
+                    .take(PATCH_MAX_ROWS)
+                    .enumerate()
+                    .map(|(i, line)| {
+                        text(line.to_owned())
+                            .key(format!("{key}-raw-{i}"))
+                            .font(tool_mono())
+                            .color(diff_line_color(line))
+                            .wrap_anywhere()
+                            .selectable(true)
+                    }),
+            );
+    }
+    let many = files.len() > 1;
+    let gutter = files
+        .iter()
+        .flat_map(|f| &f.hunks)
+        .flat_map(|h| &h.hunk.lines)
+        .flat_map(|l| [l.old, l.new])
+        .flatten()
+        .max()
+        .map_or(1, |n| n.to_string().len())
+        .max(2) as f32
+        * MONO_CH
+        + 16.0;
+    let mut rows: Vec<El> = Vec::new();
+    let mut drawn = 0usize;
+    let total: usize = files
+        .iter()
+        .flat_map(|f| &f.hunks)
+        .map(|h| h.hunk.lines.len())
+        .sum();
+    'files: for (fi, file) in files.iter().enumerate() {
+        if many {
+            rows.push(patch_file_bar(format!("{key}-file-{fi}"), file));
+        }
+        for (hi, h) in file.hunks.iter().enumerate() {
+            if h.numbered || hi > 0 || !h.hunk.section.is_empty() {
+                rows.push(hunk_bar(format!("{key}-hunk-{fi}-{hi}"), h));
+            }
+            let lk = |li: usize| format!("{key}-l-{fi}-{hi}-{li}");
+            if split {
+                for r in h.hunk.split_rows() {
+                    if drawn >= PATCH_MAX_ROWS {
+                        break 'files;
+                    }
+                    let (left, right, k) = match r {
+                        kdiff::SplitRow::Line(i) => match h.hunk.lines[i].kind {
+                            kdiff::LineKind::Context => (Some(i), Some(i), i),
+                            kdiff::LineKind::Removed => (Some(i), None, i),
+                            kdiff::LineKind::Added => (None, Some(i), i),
+                        },
+                        kdiff::SplitRow::Pair { del, add } => (Some(del), Some(add), del),
+                    };
+                    drawn +=
+                        usize::from(left.is_some()) + usize::from(right.is_some() && left != right);
+                    rows.push(
+                        row()
+                            .key(lk(k))
+                            .w_full()
+                            .min_w(0.0)
+                            .items_stretch()
+                            .child(split_half(h, left, kdiff::Side::Old, gutter))
+                            .child(
+                                split_half(h, right, kdiff::Side::New, gutter)
+                                    .border_sides([0.0, 0.0, 0.0, 1.0], c.tool_section),
+                            ),
+                    );
+                }
+            } else {
+                for (li, line) in h.hunk.lines.iter().enumerate() {
+                    if drawn >= PATCH_MAX_ROWS {
+                        break 'files;
+                    }
+                    drawn += 1;
+                    rows.push(diff_line_row(
+                        lk(li),
+                        line,
+                        &h.spans[li],
+                        h.numbered,
+                        gutter,
+                    ));
+                }
+            }
+        }
+    }
+    if drawn < total {
+        let more = total - drawn;
+        rows.push(
+            text(format!(
+                "{more} more {}",
+                if more == 1 { "line" } else { "lines" }
+            ))
+            .key(format!("{key}-more"))
+            .px(12.0)
+            .py(4.0)
+            .font(TextStyle::new(11.0, 400.0).mono().lh(16.0))
+            .color(c.text_muted)
+            .single_line(),
+        );
+    }
+    body.children(rows)
+}
+
+/// `.tool-code-file`: the folder muted, the file name, then its `+N −N`.
+fn patch_file_bar(key: String, file: &PatchFile) -> El {
+    let c = theme::c();
+    let path = file.path.clone().unwrap_or_else(|| "file".into());
+    let (folder, base) = match path.rfind('/') {
+        Some(i) => (path[..=i].to_owned(), path[i + 1..].to_owned()),
+        None => (String::new(), path.clone()),
+    };
+    let mut bar = row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .pt(6.0)
+        .pb(2.0)
+        .gap(8.0)
+        .center_y()
+        .label(path.clone())
+        .child(
+            rich(
+                format!("{folder}{base}"),
+                vec![Span::new(0, folder.len()).color(c.text_muted)],
+            )
+            .font(tool_text())
+            .color(c.tool_target)
+            .shrink()
+            .min_w(0.0)
+            .truncate(),
+        );
+    if file.additions > 0 {
+        bar = bar.child(
+            text(format!("+{}", file.additions))
+                .font(tool_meta())
+                .color(c.success)
+                .single_line(),
+        );
+    }
+    if file.deletions > 0 {
+        bar = bar.child(
+            text(format!("−{}", file.deletions))
+                .font(tool_meta())
+                .color(c.diff_remove)
+                .single_line(),
+        );
+    }
+    bar
+}
+
+/// A hunk's `@@ -a,b +c,d @@ section` on a muted bar.
+fn hunk_bar(key: String, h: &PatchHunk) -> El {
+    let c = theme::c();
+    let label = if h.numbered {
+        h.hunk.header()
+    } else {
+        format!("@@ {}", h.hunk.section).trim_end().to_owned()
+    };
+    text(label)
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(2.0)
+        .my(2.0)
+        .fill(c.muted.alpha(0.35))
+        .font(TextStyle::new(11.0, 400.0).mono().lh(16.0))
+        .color(c.text_muted)
+        .truncate()
+}
+
+/// Row tint, word-change tint and sign colour for a kind of line.
+fn line_paint(kind: kdiff::LineKind) -> (Color, Color, Color, &'static str) {
+    let d = ds::diff_c();
+    match kind {
+        kdiff::LineKind::Added => (d.add_bg, d.add_word, d.add_bar, "+"),
+        kdiff::LineKind::Removed => (d.del_bg, d.del_word, d.del_bar, "-"),
+        kdiff::LineKind::Context => (
+            Color::TRANSPARENT,
+            Color::TRANSPARENT,
+            theme::c().line_num,
+            " ",
+        ),
+    }
+}
+
+fn gutter_num(n: Option<u32>, numbered: bool, gutter: f32) -> El {
+    text(if numbered {
+        n.map(|n| n.to_string()).unwrap_or_default()
+    } else {
+        String::new()
+    })
+    .w(gutter)
+    .pr(8.0)
+    .align(Align::End)
+    .font(tool_mono())
+    .color(theme::c().line_num)
+    .single_line()
+}
+
+/// A line's code: syntax colours with its word changes marked.
+fn diff_code(line: &kdiff::Line, spans: &[Span], word: Color) -> El {
+    let c = theme::c();
+    let mut code = rich(line.text.clone(), spans.to_vec())
+        .grow(1.0)
+        .min_w(0.0)
+        .pr(12.0)
+        .font(tool_mono())
+        .color(if line.kind == kdiff::LineKind::Context {
+            c.tool_code.alpha(0.75)
+        } else {
+            c.tool_code
+        })
+        .wrap_anywhere()
+        .selectable(true);
+    for r in &line.changes {
+        code = code.text_highlight(
+            TextHighlight::new(r.clone(), word)
+                .radius(3.0)
+                .pad(1.0)
+                .vpad(0.0),
+        );
+    }
+    code
+}
+
+/// One unified row: old and new numbers, the sign, the code.
+fn diff_line_row(
+    key: String,
+    line: &kdiff::Line,
+    spans: &[Span],
+    numbered: bool,
+    gutter: f32,
+) -> El {
+    let (bg, word, sign_color, sign) = line_paint(line.kind);
+    row()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .items_start()
+        .fill(bg)
+        .child(gutter_num(line.old, numbered, gutter))
+        .child(gutter_num(line.new, numbered, gutter))
+        .child(
+            text(sign)
+                .w(MONO_CH * 2.0)
+                .font(tool_mono())
+                .color(sign_color)
+                .single_line(),
+        )
+        .child(diff_code(line, spans, word))
+}
+
+/// One half of a split row: its side's number, the sign, the code; empty beside an unpaired
+/// change.
+fn split_half(h: &PatchHunk, line: Option<usize>, side: kdiff::Side, gutter: f32) -> El {
+    let half = row().grow(1.0).min_w(0.0).items_start();
+    let Some(i) = line else {
+        return half.fill(theme::c().muted.alpha(0.12));
+    };
+    let l = &h.hunk.lines[i];
+    let (bg, word, sign_color, sign) = line_paint(l.kind);
+    half.fill(bg)
+        .child(gutter_num(l.number(side), h.numbered, gutter))
+        .child(
+            text(sign)
+                .w(MONO_CH * 2.0)
+                .font(tool_mono())
+                .color(sign_color)
+                .single_line(),
+        )
+        .child(diff_code(l, &h.spans[i], word))
+}
+
+/// A section's floating actions (`.tool-section-actions`), shown on hover (always on phones).
+fn section_actions(actions: El, ctx: &Ctx<'_>) -> El {
+    let a = actions.mt(4.0).mr(4.0).hover_alone();
+    if ctx.mobile {
+        a
+    } else {
+        a.group_opacity(0.0, 1.0)
+    }
+}
+
+/// `.tool-action-text`: a small text button, transparent until hovered.
+fn text_action(key: String, label: &str) -> El {
+    let c = theme::c();
+    row()
+        .key(key)
+        .role("button")
+        .label(label.to_owned())
+        .focusable(true)
+        .h(24.0)
+        .px(8.0)
+        .radius(r::MD)
+        .center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.muted)
+        .press_fill(c.chip_active)
+        .hover_group()
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(11.2, 400.0).lh(16.0))
+                .color(c.text_muted)
+                .group_color(c.primary)
+                .single_line(),
+        )
 }
 
 /// Copy action that shows on its section's hover (always on touch screens).
@@ -2074,6 +2756,14 @@ mod tests {
     fn noop(_: &mut AppState, _: &str) {}
 
     fn test_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+        view_with(s, false)
+    }
+
+    fn phone_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+        view_with(s, true)
+    }
+
+    fn view_with(s: &AppState, mobile: bool) -> El {
         let items: Vec<TranscriptItem<'_>> = s
             .messages
             .iter()
@@ -2087,7 +2777,7 @@ mod tests {
             &items,
             &s.expanded_rows,
             &style,
-            false,
+            mobile,
             TranscriptHooks {
                 key_prefix: "",
                 show_working_dot: true,
@@ -2370,5 +3060,270 @@ mod tests {
         assert!(has_footer(&items[0]));
         assert!(has_footer(&items[1]));
         assert!(!has_footer(&items[2]));
+    }
+
+    // ── Highlighted code & inline diffs ──────────────────────────────────────
+
+    #[test]
+    fn languages_come_from_file_names() {
+        let cases = [
+            ("/repo/src/main.rs", Some("rust")),
+            ("app.ts", Some("typescript")),
+            ("lib/a.js", Some("javascript")),
+            ("Comp.vue", Some("vue")),
+            ("package.json", Some("json")),
+            ("Cargo.toml", Some("toml")),
+            ("ci.yaml", Some("yaml")),
+            ("README.md", Some("markdown")),
+            ("a.css", Some("css")),
+            ("index.html", Some("html")),
+            ("x.py", Some("python")),
+            ("q.sql", Some("sql")),
+            ("main.go", Some("go")),
+            ("a.c", Some("c")),
+            ("a.cpp", Some("cpp")),
+        ];
+        for (path, lang) in cases {
+            assert_eq!(code_lang(Some(path)), lang, "{path}");
+        }
+        assert!(code_lang(Some("run.sh")).is_some());
+        assert_eq!(code_lang(Some("notes.txt")), None);
+        assert_eq!(code_lang(Some("LICENSE")), None);
+        assert_eq!(code_lang(None), None);
+    }
+
+    #[test]
+    fn line_spans_colour_each_line_and_carry_comments_across_lines() {
+        let theme = ds::kit::patterm_syntax_theme();
+        let lines = [
+            "fn main() {",
+            "    /* one",
+            "    two */ let x = \"s\";",
+            "}",
+        ];
+        let spans = line_spans(&lines, Some("rust"));
+        assert_eq!(spans.len(), 4);
+        let kw = spans[0]
+            .iter()
+            .find(|s| s.start == 0 && s.end >= 2)
+            .unwrap_or_else(|| panic!("fn keyword: {spans:?}"));
+        assert_eq!(kw.color, Some(theme.color(syntax::Syntax::Keyword)));
+        // The comment opened on line 2 still colours line 3's first word.
+        let comment = theme.color(syntax::Syntax::Comment);
+        assert!(spans[1].iter().any(|s| s.color == Some(comment)));
+        assert!(
+            spans[2]
+                .iter()
+                .any(|s| s.start <= 4 && s.end >= 7 && s.color == Some(comment))
+        );
+        assert!(
+            spans[2]
+                .iter()
+                .any(|s| s.color == Some(theme.color(syntax::Syntax::String)))
+        );
+        // Every span stays inside its own line.
+        for (line, s) in lines.iter().zip(&spans) {
+            assert!(
+                s.iter()
+                    .all(|sp| (sp.end as usize) <= line.len() && sp.start < sp.end)
+            );
+        }
+        // Plain text, unknown languages and very long lines stay uncoloured.
+        assert!(line_spans(&lines, None).iter().all(Vec::is_empty));
+        assert!(
+            line_spans(&lines, Some("no-such-lang"))
+                .iter()
+                .all(Vec::is_empty)
+        );
+        let long = format!("let s = \"{}\";", "a".repeat(HIGHLIGHT_MAX_LINE));
+        assert!(line_spans(&[long.as_str(), "let y = 1;"], Some("rust"))[0].is_empty());
+        assert!(!shell_spans("cargo test --release | grep -c ok").is_empty());
+        assert!(!json_spans("{\n  \"a\": 1\n}").is_empty());
+        assert!(json_spans("plain words").is_empty());
+    }
+
+    #[test]
+    fn unified_hunks_parse_with_recounted_headers() {
+        // Counts are wrong (`,9`); the body decides them.
+        let patch = "@@ -10,9 +10,9 @@ fn run()\n ctx\n-let n = 1;\n+let n = 2;\n+extra\n\\ No newline at end of file";
+        let files = parse_patch(patch, Some("/repo/src/a.rs"));
+        assert_eq!(files.len(), 1);
+        let f = &files[0];
+        assert_eq!(f.path.as_deref(), Some("/repo/src/a.rs"));
+        assert_eq!((f.additions, f.deletions), (2, 1));
+        let h = &f.hunks[0];
+        assert!(h.numbered);
+        assert_eq!(h.hunk.section, "fn run()");
+        assert_eq!(
+            (
+                h.hunk.old_start,
+                h.hunk.old_count,
+                h.hunk.new_start,
+                h.hunk.new_count
+            ),
+            (10, 2, 10, 3)
+        );
+        let kinds: Vec<_> = h.hunk.lines.iter().map(|l| l.kind).collect();
+        use kdiff::LineKind::*;
+        assert_eq!(kinds, [Context, Removed, Added, Added]);
+        assert_eq!(
+            (h.hunk.lines[0].old, h.hunk.lines[0].new),
+            (Some(10), Some(10))
+        );
+        assert_eq!((h.hunk.lines[1].old, h.hunk.lines[1].new), (Some(11), None));
+        assert_eq!((h.hunk.lines[3].old, h.hunk.lines[3].new), (None, Some(12)));
+        assert!(h.hunk.lines[3].no_newline);
+        // Rust colours reach the hunk's lines.
+        assert!(!h.spans[1].is_empty());
+
+        assert!(parse_patch("", None).is_empty());
+        assert!(parse_patch("\n\n", Some("a.rs")).is_empty());
+    }
+
+    #[test]
+    fn unnumbered_and_bare_patches_still_parse() {
+        // Codex `apply_patch`: a file line and `@@` with no numbers.
+        let codex =
+            "*** Begin Patch\n*** Update File: src/lib.rs\n@@\n-old()\n+new()\n*** End Patch";
+        let files = parse_patch(codex, None);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path.as_deref(), Some("src/lib.rs"));
+        assert!(!files[0].hunks[0].numbered);
+        assert_eq!(files[0].hunks[0].hunk.lines.len(), 2);
+
+        // Bare change lines with no header at all.
+        let bare = "-a\n+b\n c";
+        let files = parse_patch(bare, Some("x.txt"));
+        assert_eq!(files.len(), 1);
+        assert_eq!((files[0].additions, files[0].deletions), (1, 1));
+        assert!(!files[0].hunks[0].numbered);
+
+        // Several files, each named by its git header.
+        let multi = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-x\n+y\ndiff --git a/b.ts b/b.ts\n--- a/b.ts\n+++ b/b.ts\n@@ -3,2 +3,1 @@\n-p\n-q\n+r";
+        let files = parse_patch(multi, Some("ignored.md"));
+        let names: Vec<_> = files.iter().map(|f| f.path.clone().unwrap()).collect();
+        assert_eq!(names, ["a.rs", "b.ts"]);
+        assert_eq!((files[1].additions, files[1].deletions), (1, 2));
+    }
+
+    #[test]
+    fn paired_lines_mark_their_changed_words() {
+        let files = parse_patch(
+            "@@ -1 +1 @@\n-const MAX_RETRIES = 3;\n+const MAX_ATTEMPTS = 5;",
+            Some("a.ts"),
+        );
+        let lines = &files[0].hunks[0].hunk.lines;
+        let (old, new) = (&lines[0], &lines[1]);
+        assert_eq!(old.pair, Some(1));
+        assert_eq!(new.pair, Some(0));
+        let changed = |l: &kdiff::Line| -> Vec<String> {
+            l.changes
+                .iter()
+                .map(|r| l.text[r.clone()].to_owned())
+                .collect()
+        };
+        assert_eq!(changed(old), ["MAX_RETRIES = 3"]);
+        assert_eq!(changed(new), ["MAX_ATTEMPTS = 5"]);
+        // An unpaired added line marks nothing.
+        let files = parse_patch("@@ -1,0 +1 @@\n+fresh", None);
+        assert!(files[0].hunks[0].hunk.lines[0].changes.is_empty());
+    }
+
+    fn edit_row(id: &str) -> ChatRow {
+        ChatRow {
+            tool_family: Some(ToolFamily::Edit),
+            tool_target: Some("lib.rs".into()),
+            tool_full_path: Some("/repo/src/lib.rs".into()),
+            tool_patch: Some(
+                "@@ -1,3 +1,3 @@\n fn main() {\n-    let n = 1;\n+    let n = 2;\n }".into(),
+            ),
+            tool_diff_add: Some(1),
+            tool_diff_del: Some(1),
+            text: String::new(),
+            ..tool(id, "Edit")
+        }
+    }
+
+    fn open_rows(rt: &mut Runtime<AppState>, id: &str) {
+        let (grp, id) = (format!("grp-{id}"), id.to_owned());
+        rt.update(move |s, _| {
+            s.toggle_row_expanded(&grp);
+            s.toggle_row_expanded(&id);
+        });
+        settle(rt);
+    }
+
+    #[test]
+    fn edit_rows_draw_a_unified_diff_that_splits_on_desktop() {
+        let mut rt = runtime(vec![edit_row("e1")]);
+        open_rows(&mut rt, "e1");
+        assert!(top(&rt, "tool-patch-e1").is_some());
+        assert!(top(&rt, "patch-e1-hunk-0-0").is_some());
+        let rows: Vec<f32> = (0..4)
+            .map(|i| top(&rt, &format!("patch-e1-l-0-0-{i}")).unwrap_or_else(|| panic!("line {i}")))
+            .collect();
+        assert!(rows.windows(2).all(|w| w[0] < w[1]), "{rows:?}");
+        // A lone file has no file bar; the row header names it.
+        assert!(top(&rt, "patch-e1-file-0").is_none());
+        assert!(top(&rt, "split-btn-e1").is_some());
+
+        rt.update(|s, _| s.toggle_row_expanded("split-e1"));
+        settle(&mut rt);
+        // The removed and added lines now share one row, keyed by the removed line.
+        let pair = top(&rt, "patch-e1-l-0-0-1").expect("paired row");
+        assert!(top(&rt, "patch-e1-l-0-0-2").is_none());
+        assert!(pair > top(&rt, "patch-e1-l-0-0-0").unwrap());
+    }
+
+    fn phone_runtime(rows: Vec<ChatRow>) -> Runtime<AppState> {
+        let mut state = AppState::demo();
+        state.messages = rows;
+        let mut rt = Runtime::new(state, phone_view, (390.0, 4000.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        rt
+    }
+
+    #[test]
+    fn phone_diffs_stay_unified_and_inside_the_viewport() {
+        let mut multi = edit_row("e2");
+        multi.tool_patch = Some(
+            "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-x\n+y\ndiff --git a/b.ts b/b.ts\n--- a/b.ts\n+++ b/b.ts\n@@ -3 +3 @@\n-const a = 1;\n+const a = 2;".into(),
+        );
+        let mut rt = phone_runtime(vec![multi]);
+        open_rows(&mut rt, "e2");
+        rt.update(|s, _| s.toggle_row_expanded("split-e2"));
+        settle(&mut rt);
+        assert!(top(&rt, "split-btn-e2").is_none());
+        // Two files: each gets its bar, and the rows stay unified despite the split flag.
+        assert!(top(&rt, "patch-e2-file-0").is_some());
+        assert!(top(&rt, "patch-e2-file-1").is_some());
+        assert!(top(&rt, "patch-e2-l-1-0-1").is_some());
+        for key in ["tool-patch-e2", "patch-e2-l-0-0-0", "patch-e2-l-1-0-1"] {
+            let [x, _, w, _] = rect(&rt, key);
+            assert!(x >= 0.0 && x + w <= 390.5, "{key} at {x}+{w}");
+        }
+    }
+
+    #[test]
+    fn read_output_and_commands_render_highlighted() {
+        let mut read = tool("r1", "Read");
+        read.tool_family = Some(ToolFamily::Read);
+        read.tool_target = Some("main.rs".into());
+        read.text = "1\tfn main() {\n2\t    println!(\"hi\");\n3\t}\n".into();
+        let mut shell = tool("s1", "Bash");
+        shell.tool_family = Some(ToolFamily::Shell);
+        shell.tool_command = Some("cargo test -p patterm-ui 2>&1 | tail".into());
+        for (mut rt, width) in [
+            (runtime(vec![read.clone(), shell.clone()]), 1024.0),
+            (phone_runtime(vec![read, shell]), 390.0),
+        ] {
+            open_rows(&mut rt, "r1");
+            rt.update(|s, _| s.toggle_row_expanded("s1"));
+            settle(&mut rt);
+            assert!(top(&rt, "tool-lines-r1-2").is_some());
+            assert!(top(&rt, "tool-cmd-s1").is_some());
+            let [x, _, w, _] = rect(&rt, "tool-lines-r1-1");
+            assert!(x + w <= width + 0.5);
+        }
     }
 }

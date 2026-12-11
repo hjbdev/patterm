@@ -788,11 +788,12 @@ fn change_set(
         .filter(|c| !c.is_empty())
     {
         for change in changes {
-            named |= first_str(&[change.get("path"), change.get("file")]).is_some();
+            let path = first_str(&[change.get("path"), change.get("file")]);
+            named |= path.is_some();
             if let Some(p) =
                 first_str(&[change.get("diff"), change.get("patch")]).and_then(extract_unified_diff)
             {
-                patches.push(p);
+                patches.push(with_file_header(p, path));
             }
         }
     } else {
@@ -861,6 +862,21 @@ fn extract_unified_diff(value: &str) -> Option<String> {
     )
 }
 
+/// Bare hunks for one file of a multi-file change get git headers naming it, so the inline
+/// diff can title each file and colour it by its language (`filesPatch` in `toolDetail.ts`).
+fn with_file_header(patch: String, path: Option<&str>) -> String {
+    let Some(path) = path
+        .map(|p| p.trim_start_matches('/'))
+        .filter(|p| !p.is_empty())
+    else {
+        return patch;
+    };
+    if patch.starts_with("diff --git ") {
+        return patch;
+    }
+    format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{patch}")
+}
+
 fn synthesize_patch(hunks: &[Value]) -> Option<String> {
     let mut lines = Vec::new();
     for hunk in hunks {
@@ -892,8 +908,32 @@ fn synthesize_patch(hunks: &[Value]) -> Option<String> {
 
 pub fn diff_change_counts(patch: &str) -> (usize, usize) {
     let (mut add, mut del) = (0, 0);
-    for line in patch.lines() {
-        if line.starts_with("+++") || line.starts_with("---") {
+    // `---`/`+++` name files outside a hunk, or as a `---`, `+++`, `@@` run starting the next
+    // file; otherwise they are a removed `-- …` or an added `++ …` line (an SQL comment).
+    let lines: Vec<&str> = patch.lines().collect();
+    let mut in_hunk = false;
+    let mut skip = 0;
+    for (i, line) in lines.iter().enumerate() {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            continue;
+        }
+        if line.starts_with("@@") {
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk && (line.starts_with("+++") || line.starts_with("---")) {
+            continue;
+        }
+        if line.starts_with("--- ")
+            && lines.get(i + 1).is_some_and(|n| n.starts_with("+++ "))
+            && lines.get(i + 2).is_some_and(|n| n.starts_with("@@"))
+        {
+            skip = 1;
             continue;
         }
         if line.starts_with('+') {
@@ -1121,6 +1161,39 @@ mod tests {
         assert_eq!(row.tool_diff_add, Some(2));
         assert_eq!(row.tool_diff_del, Some(1));
         assert!(row.tool_patch.as_deref().unwrap().starts_with("@@"));
+    }
+
+    #[test]
+    fn multi_file_changes_keep_each_files_name_and_counts() {
+        let row = from_message(
+            tool_msg(
+                "apply_patch",
+                json!({"changes": [
+                    {"path": "/repo/a.rs", "diff": "@@ -1 +1 @@\n-x\n+y\n"},
+                    {"path": "b.sql", "diff": "--- a/b.sql\n+++ b/b.sql\n@@ -1,2 +1,2 @@\n--- old note\n+++ counter\n keep\n"},
+                ]}),
+                json!({"status": "completed"}),
+                "ok",
+            ),
+            false,
+        );
+        let patch = row.tool_patch.as_deref().expect("patch");
+        assert!(patch.starts_with(
+            "diff --git a/repo/a.rs b/repo/a.rs\n--- a/repo/a.rs\n+++ b/repo/a.rs\n@@"
+        ));
+        assert!(patch.contains("diff --git a/b.sql b/b.sql\n"));
+        // `--- old note` and `+++ counter` inside the hunk are changes, not file headers.
+        assert_eq!((row.tool_diff_add, row.tool_diff_del), (Some(2), Some(2)));
+    }
+
+    #[test]
+    fn change_counts_skip_only_file_headers() {
+        let patch = "@@ -1 +1 @@\n-a\n+b\n--- a/next\n+++ b/next\n@@ -1 +1 @@\n--- sql comment\n+c";
+        assert_eq!(diff_change_counts(patch), (2, 2));
+        assert_eq!(
+            diff_change_counts("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b"),
+            (1, 1)
+        );
     }
 
     #[test]
