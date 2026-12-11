@@ -15,7 +15,7 @@ import { callIntegrated, readIntegrated, relayingRegistrar } from '../../routes/
 import { registerCommandRoutes } from '../../routes/commands';
 import { BrowserTerminalSessions, type BrowserTerminalClient } from './BrowserTerminalSessions';
 import { beginConversationSubscription, ClientConversationSubscriptions } from './ClientConversationSubscriptions';
-import { UploadService, MAX_UPLOAD_BYTES } from './UploadService';
+import { UploadService, MAX_VIDEO_BYTES } from './UploadService';
 import { MCP_OAUTH_CALLBACK_PATH } from '../Services/McpOAuthService';
 import { PEER_PAIR_PATH } from '../Actions/HostActions';
 import { BROWSER_TOOLS, CONTROL_OPERATIONS, INTEGRATED_CONTROL_TOOLS } from './BrowserTools';
@@ -381,7 +381,8 @@ export class WebServer {
     }
     if (url.pathname === '/api/upload' && request.method === 'POST') {
       const name = url.searchParams.get('name') ?? 'attachment';
-      const bytes = await readBody(request, MAX_UPLOAD_BYTES);
+      // The store applies the 10 MiB limit to anything but a video.
+      const bytes = await readBody(request, MAX_VIDEO_BYTES);
       // An attachment for a paired host's agent is stored on that host.
       const host = this.application.remote.target({ process_id: url.searchParams.get('process_id') ?? '' });
       const filename = host ? await this.application.remote.upload(host, name, bytes) : await this.uploads.save(name, bytes);

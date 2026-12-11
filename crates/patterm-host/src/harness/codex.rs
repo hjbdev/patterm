@@ -14,7 +14,9 @@ use patterm_protocol::harness_host::{self, Command, GoalAction, PromptOutcome};
 use serde_json::{Map, Value, json};
 
 use super::StartRefusal;
-use super::common::{Held, contains_plain_path, quoted_path, replace_reference_token};
+use super::common::{
+    Held, contains_plain_path, is_video, quoted_path, replace_reference_token, video_note,
+};
 use super::sessions::{Boxed, Context, Live, Pumped, Sink, lock, pump};
 
 /// An HTTP MCP server's `http_headers_helper` override. Codex runs it
@@ -662,7 +664,8 @@ impl Live for Codex {
 
 /// Codex's TUI inserts file paths as plain text, quoted when they hold
 /// whitespace, so references and non-image attachments ride in the text
-/// while images go as `localImage` items.
+/// while images go as `localImage` items. A video's path goes with a note
+/// saying what it is.
 fn prompt_text(prompt: &harness_host::Prompt) -> String {
     let mut text = prompt.text.clone();
     let mut append = Vec::new();
@@ -675,6 +678,11 @@ fn prompt_text(prompt: &harness_host::Prompt) -> String {
     }
     for attachment in &prompt.attachments {
         if attachment.mime.starts_with("image/") {
+            continue;
+        }
+        // Codex takes no video, so it's told where the file is.
+        if is_video(attachment) {
+            append.push(video_note(attachment, false));
             continue;
         }
         let path = attachment.path.to_string_lossy();

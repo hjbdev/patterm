@@ -9,12 +9,12 @@ use patterm_protocol::uploads::{UploadQuery, Uploaded};
 use super::{ApiQuery, ApiRouter};
 use crate::app::App;
 use crate::error::{AppError, AppResult};
-use crate::uploads::{MAX_UPLOAD_BYTES, UploadError};
+use crate::uploads::{MAX_VIDEO_BYTES, UploadError};
 
 pub fn routes() -> ApiRouter {
     ApiRouter::new()
         .post("/api/upload", upload)
-        .map_router(|router| router.layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES)))
+        .map_router(|router| router.layer(DefaultBodyLimit::max(MAX_VIDEO_BYTES)))
 }
 
 async fn upload(
@@ -22,8 +22,9 @@ async fn upload(
     ApiQuery(query): ApiQuery<UploadQuery>,
     body: Body,
 ) -> AppResult<Json<Uploaded>> {
-    // Over 10 MiB is refused here, before anything goes to a paired host.
-    let bytes = axum::body::to_bytes(body, MAX_UPLOAD_BYTES)
+    // Over the video limit is refused here, before anything goes to a
+    // paired host; the store applies the 10 MiB limit to anything else.
+    let bytes = axum::body::to_bytes(body, MAX_VIDEO_BYTES)
         .await
         .map_err(|_| AppError::http(StatusCode::PAYLOAD_TOO_LARGE, "Request body is too large"))?;
     let name = query.name.as_deref().unwrap_or("attachment");

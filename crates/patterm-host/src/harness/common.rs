@@ -150,3 +150,38 @@ pub(super) async fn attachment_data(
         .map_err(|error| format!("could not read {}: {error}", attachment.name))?;
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
+
+/// Whether an upload is a video, which no harness takes inline: it goes as
+/// its path, with [`video_note`].
+pub(super) fn is_video(attachment: &patterm_protocol::harness_host::PromptAttachment) -> bool {
+    attachment.mime.starts_with("video/")
+}
+
+/// Shown under a video in the user's row, so the owner knows the agent got
+/// the file's path rather than the video itself.
+pub(super) const VIDEO_DETAIL: &str = "Video · sent to the agent as a file path";
+
+/// What an agent reads about a video: where the original is, and that it
+/// has to open the file with its own tools. `linked` when the file also
+/// went as a link the harness may read itself.
+pub(super) fn video_note(
+    attachment: &patterm_protocol::harness_host::PromptAttachment,
+    linked: bool,
+) -> String {
+    let size = if attachment.size < 1024 * 1024 {
+        format!("{} KiB", attachment.size.div_ceil(1024))
+    } else {
+        format!("{:.1} MiB", attachment.size as f64 / (1024.0 * 1024.0))
+    };
+    let how = if linked {
+        "If you can't watch it directly, open that file with your own tools"
+    } else {
+        "Patterm can't pass video to you directly, so open that file with your own tools"
+    };
+    format!(
+        "[Attached video \"{}\" ({}, {size}) is saved at {}. {how}, such as ffprobe for its details or ffmpeg to extract frames to look at.]",
+        attachment.name,
+        attachment.mime,
+        attachment.path.display(),
+    )
+}

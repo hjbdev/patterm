@@ -10,6 +10,7 @@ import type { TimerRecord } from './TimerService';
 import type { KeyedPatch, ProjectPatch, WorkbenchChanges, WorkbenchPatch } from './WorkbenchPatch';
 import type { WorkbenchRead, WorkbenchSince, WorkbenchSyncService } from './WorkbenchSyncService';
 import { CONTROL_OPERATIONS, INTEGRATED_CONTROL_TOOLS } from '../Http/BrowserTools';
+import { MAX_UPLOAD_BYTES } from '../Http/UploadService';
 import { notificationListInput, notificationReadInput, notificationResolveInput } from '../Actions/NotificationActions';
 import type { IntegratedConversationEvent } from './IntegratedConversation';
 import type { NotificationChange, NotificationRecord, NotificationUnread } from './NotificationService';
@@ -675,6 +676,9 @@ export class RemoteClientService {
   // Saves an attachment on the host that runs the agent it is for, so the
   // path the agent receives is on its own machine.
   async upload(host: PeerHost, name: string, bytes: Buffer): Promise<string> {
+    // The peer link carries at most 10 MiB, so a larger video stays here
+    // with a reason rather than failing on the way.
+    if (bytes.length > MAX_UPLOAD_BYTES) throw new Error(`Files sent to an agent on ${host.name} must be at most 10 MiB, videos included`);
     return z.string().parse(await this.peers.request(host.host_id, 'client.upload', { name, data: bytes.toString('base64') }, 60_000));
   }
 

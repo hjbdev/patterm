@@ -288,8 +288,11 @@ function createBrowserApi(): Window['patterm'] {
       : { text: await navigator.clipboard.readText(), hasImage: false, formats: ['text/plain'] },
     writeClipboardText: async (text) => window.pattermShell ? window.pattermShell.writeClipboard(text) : navigator.clipboard.writeText(text),
     uploadFile: async (file, processId) => {
-      if (file.size > 10 * 1024 * 1024) throw new Error('Files must be at most 10 MiB');
-      const response = await fetch(`/api/upload?name=${encodeURIComponent(file.name)}${processId ? `&process_id=${encodeURIComponent(processId)}` : ''}`, { method: 'POST', body: file, signal: AbortSignal.timeout(60_000) });
+      // The server applies 10 MiB to anything but an MP4, QuickTime or WebM video.
+      if (file.size > 100 * 1024 * 1024) throw new Error('Files must be at most 10 MiB, or 100 MiB for an MP4, QuickTime or WebM video');
+      // A minute, plus time for a large video on a slow phone uplink (about 1 Mbit/s).
+      const timeout = 60_000 + Math.ceil(file.size / (128 * 1024)) * 1000;
+      const response = await fetch(`/api/upload?name=${encodeURIComponent(file.name)}${processId ? `&process_id=${encodeURIComponent(processId)}` : ''}`, { method: 'POST', body: file, signal: AbortSignal.timeout(timeout) });
       const result = await response.json() as { path: string; message?: string };
       if (!response.ok) throw new Error(result.message ?? 'Upload failed');
       return result.path;

@@ -269,6 +269,29 @@ async function main(): Promise<void> {
     const pdf = await files.resolve('process_test', { text: 'x', attachments: [{ path: extensionlessPdf, name: 'file', mime: 'application/octet-stream' }] });
     assert.equal(pdf.attachments[0]?.mime, 'application/pdf', 'content decides a supported PDF');
 
+    // A video goes as the upload itself, by its path with no inline bytes,
+    // whatever its name or client type says, and may exceed 10 MiB.
+    const video = (header: Buffer, size: number) => Buffer.concat([header, Buffer.alloc(size - header.length)]);
+    for (const [name, body, mime] of [
+      ['screen.mov', video(Buffer.from('\0\0\0\x14ftypqt  \0\0\x02\0qt  ', 'latin1'), 12 * 1024 * 1024), 'video/quicktime'],
+      ['notes.txt', video(Buffer.from('\0\0\0\x20ftypisom\0\0\x02\0isomiso2avc1mp41', 'latin1'), 4096), 'video/mp4'],
+      ['recording', video(Buffer.from('\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\x82\x84webm', 'latin1'), 4096), 'video/webm']
+    ] as const) {
+      const stored = path.join(uploads, name);
+      fs.writeFileSync(stored, body);
+      const resolved = await files.resolve('process_test', { text: 'x', attachments: [{ path: stored, name: `My ${name}`, mime: 'text/plain' }] });
+      assert.deepEqual(resolved.attachments[0], { path: stored, name: `My ${name}`, mime, size: body.length }, `${name} goes by its path`);
+    }
+    const tooBig = path.join(uploads, 'too-big.mp4');
+    fs.writeFileSync(tooBig, video(Buffer.from('\0\0\0\x20ftypisom', 'latin1'), 100 * 1024 * 1024 + 1));
+    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: tooBig, name: 'too-big.mp4', mime: 'video/mp4' }] }), /or 100 MiB for an MP4/);
+    fs.unlinkSync(tooBig);
+    for (const [name, header] of [['song.m4a', '\0\0\0\x1cftypM4A \0\0\x02\0'], ['clip.mkv', '\x1a\x45\xdf\xa3\xa3\x42\x82\x88matroska']] as const) {
+      const stored = path.join(uploads, name);
+      fs.writeFileSync(stored, video(Buffer.from(header, 'latin1'), 64));
+      await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: stored, name, mime: 'video/mp4' }] }), /or an MP4, QuickTime or WebM video/, `${name} is not a video here`);
+    }
+
     // A Word document reaches its agent as its text, under its own name,
     // beside the kept original; other Word-ish files are refused by name.
     const word = path.join(uploads, 'contract.docx');
@@ -288,7 +311,7 @@ async function main(): Promise<void> {
     await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: macros, name: 'macros.docm', mime: '' }] }), /Macro-enabled Word documents/);
     const notWord = path.join(uploads, 'archive.docx');
     fs.writeFileSync(notWord, wordPackage('application/zip', ''));
-    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: notWord, name: 'archive.docx', mime: '' }] }), /not text, a supported image, a PDF or a document \(\.docx, \.odt or \.rtf\)/);
+    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: notWord, name: 'archive.docx', mime: '' }] }), /not text, a supported image, a PDF, a document \(\.docx, \.odt or \.rtf\) or an MP4, QuickTime or WebM video/);
     // OpenDocument text and Rich Text take the same path as Word.
     const odt = path.join(uploads, 'contract.odt');
     fs.writeFileSync(odt, odfPackage('application/vnd.oasis.opendocument.text', '<text:list text:style-name="L1"><text:list-item><text:p>The fee is   &#163;4,750</text:p></text:list-item></text:list>'));

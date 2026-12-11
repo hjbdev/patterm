@@ -7931,7 +7931,7 @@ async fn agent_files_search_and_resolve_prompt_files() {
         ),
         (
             binary.as_str(),
-            "Attachment content is not text, a supported image, a PDF or a document (.docx, .odt or .rtf)",
+            "Attachment content is not text, a supported image, a PDF, a document (.docx, .odt or .rtf) or an MP4, QuickTime or WebM video",
         ),
     ] {
         let error = refused(Vec::new(), vec![attachment(path)]).await;
@@ -8050,6 +8050,83 @@ async fn agent_files_search_and_resolve_prompt_files() {
         japanese.to_vec()
     );
 
+    // A video goes to its agent as the upload itself, bytes untouched, up to
+    // 100 MiB, whatever its name says. Its stored path ends in its type.
+    let video = |header: &[u8], size: usize| {
+        let mut bytes = header.to_vec();
+        bytes.resize(size, 0);
+        bytes
+    };
+    let quicktime: &[u8] = b"\0\0\0\x14ftypqt  \0\0\x02\0qt  ";
+    let mp4: &[u8] = b"\0\0\0\x20ftypisom\0\0\x02\0isomiso2avc1mp41";
+    let webm: &[u8] = b"\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\xf7\x81\x01\x42\xf2\x81\x04\x42\xf3\x81\x08\x42\x82\x84webm";
+    for (name, body, mime, suffix) in [
+        (
+            "Screen%20Recording.mov",
+            video(quicktime, 12 * 1024 * 1024),
+            "video/quicktime",
+            "-Screen_Recording.mov",
+        ),
+        ("notes.txt", video(mp4, 4096), "video/mp4", "-notes.txt.mp4"),
+        (
+            "recording",
+            video(webm, 4096),
+            "video/webm",
+            "-recording.webm",
+        ),
+    ] {
+        let path = upload(name, body.clone()).await;
+        assert!(path.ends_with(suffix), "{path}");
+        let (_, attachments) = resolve(
+            app,
+            "process_files",
+            &[],
+            &[AgentAttachment {
+                path: path.clone(),
+                name: Some("My clip".into()),
+                mime: Some("text/plain".into()),
+            }],
+        )
+        .await
+        .expect("video resolved");
+        assert_eq!(attachments[0].mime, mime);
+        assert_eq!(attachments[0].name, "My clip");
+        assert_eq!(attachments[0].size, body.len() as u64);
+        assert_eq!(
+            attachments[0].path,
+            std::fs::canonicalize(&path)
+                .expect("real")
+                .display()
+                .to_string()
+        );
+        assert_eq!(std::fs::read(&path).expect("original"), body);
+    }
+    for body in [
+        video(mp4, 100 * 1024 * 1024 + 1),
+        vec![b'a'; 10 * 1024 * 1024 + 1],
+    ] {
+        app.post("/api/upload?name=big.mp4")
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .body(body)
+            .await
+            .assert_status(413);
+    }
+    // Other ISO media and Matroska files are not videos here.
+    let audio = upload("song.m4a", video(b"\0\0\0\x1cftypM4A \0\0\x02\0", 64)).await;
+    let matroska = upload(
+        "clip.mkv",
+        video(b"\x1a\x45\xdf\xa3\xa3\x42\x82\x88matroska", 64),
+    )
+    .await;
+    for path in [audio, matroska] {
+        let error = refused(Vec::new(), vec![attachment(&path)]).await;
+        assert!(
+            error.contains("or an MP4, QuickTime or WebM video"),
+            "{path}: {error}"
+        );
+    }
+
     let archive = upload("Contract.docx", word_package("application/zip", "x")).await;
     let macros = upload(
         "Contract.docm",
@@ -8068,7 +8145,7 @@ async fn agent_files_search_and_resolve_prompt_files() {
         (
             archive,
             "Contract.docx",
-            "Attachment content is not text, a supported image, a PDF or a document",
+            "Attachment content is not text, a supported image, a PDF, a document",
         ),
         (
             macros,

@@ -139,7 +139,7 @@
           <div class="min-w-0">
             <p class="truncate">{{ attachment.name }}</p>
             <p class="truncate text-[10px] text-muted-foreground">
-              {{ elsewhere(attachment) ? 'On another machine: choose its project or attach again' : attachment.status === 'uploading' ? 'Uploading…' : attachment.status === 'error' ? attachment.error : attachment.size ? formatBytes(attachment.size) : 'Ready' }}
+              {{ elsewhere(attachment) ? 'On another machine: choose its project or attach again' : attachment.status === 'uploading' ? 'Uploading…' : attachment.status === 'error' ? attachment.error : `${attachment.size ? formatBytes(attachment.size) : 'Ready'}${isVideoMime(attachment.mime) ? ' · agent gets its file path' : ''}` }}
             </p>
           </div>
           <button v-if="attachment.status === 'error'" type="button" class="shrink-0 text-muted-foreground hover:text-foreground" :aria-label="`Retry ${attachment.name}`" title="Retry upload" @click="retryUpload(processId, attachment.id)">↻</button>
@@ -248,6 +248,7 @@ import {
   addFiles,
   draftFor,
   formatBytes,
+  isVideoMime,
   highlightRuns,
   mentionPreview,
   mentionQuery,
