@@ -202,14 +202,14 @@ pub fn namespace_identifier(name: &str, used: &mut HashSet<String>) -> String {
 
 /// An external server as code mode shows it.
 #[derive(Clone)]
-struct ExternalServer {
-    id: String,
-    name: String,
-    namespace: String,
+pub(crate) struct ExternalServer {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) namespace: String,
 }
 
 /// The servers code mode offers, with their namespaces, in name order.
-async fn external_servers(app: &App) -> AppResult<Vec<ExternalServer>> {
+pub(crate) async fn external_servers(app: &App) -> AppResult<Vec<ExternalServer>> {
     let mut used = HashSet::from([PATTERM_SERVER.to_owned()]);
     Ok(servers::for_code_mode(app)
         .await?
@@ -268,14 +268,6 @@ fn reachable<'a>(tools: &'a Tools, caller: &'a Caller) -> impl Iterator<Item = &
         .filter(|tool| tool.name != "execute")
 }
 
-/// A listed tool by name, for `help`.
-fn listed_tool<'a>(tools: &'a Tools, name: &str) -> AppResult<&'a Tool> {
-    tools
-        .get(name)
-        .filter(|tool| !tool.hidden)
-        .ok_or_else(|| AppError::refused(format!("unknown MCP tool {name}")))
-}
-
 /// The text up to the end of its first sentence.
 pub fn first_sentence(text: &str) -> &str {
     let text = text.trim();
@@ -302,7 +294,10 @@ pub fn help_direct(
         ));
     }
     if let Some(name) = tool {
-        let descriptor = listed_tool(&call.tools, name)?.descriptor(Some(&call.caller));
+        let descriptor = call
+            .tools
+            .public(name, &call.caller)?
+            .descriptor(Some(&call.caller));
         return Ok(serde_json::to_value(descriptor)?);
     }
     let words = words(query);
@@ -344,7 +339,7 @@ pub async fn help_code_mode(
             _ => raw,
         };
         if target_server.is_empty() || target_server.eq_ignore_ascii_case(PATTERM_SERVER) {
-            let found = listed_tool(&call.tools, target_tool);
+            let found = call.tools.public(target_tool, &call.caller);
             let tool = match found {
                 Ok(tool) => tool,
                 // Without a server, the tool may be an external one.
@@ -509,7 +504,7 @@ fn client_refused(error: patterm_mcp_client::Error) -> AppError {
 }
 
 /// An external tool's policy: the owner's rule, else its default.
-async fn external_policy(
+pub(crate) async fn external_policy(
     db: &Database,
     server_id: &str,
     tool: &ExternalTool,
@@ -865,7 +860,7 @@ fn patterm_namespace(
 }
 
 /// Up to five tool names that contain `target` or that it contains.
-fn suggestions<S: AsRef<str> + Clone>(target: &str, names: &[S]) -> Vec<S> {
+pub(crate) fn suggestions<S: AsRef<str> + Clone>(target: &str, names: &[S]) -> Vec<S> {
     let target = target.to_lowercase();
     if target.is_empty() {
         return names.iter().take(5).cloned().collect();
@@ -882,7 +877,7 @@ fn suggestions<S: AsRef<str> + Clone>(target: &str, names: &[S]) -> Vec<S> {
 }
 
 /// A call's single arguments object, `{}` when it passed none.
-fn arguments(args: &[HostValue], label: &str) -> Result<Map<String, Value>, HostValue> {
+pub(crate) fn arguments(args: &[HostValue], label: &str) -> Result<Map<String, Value>, HostValue> {
     match args {
         [] | [HostValue::Undefined, ..] => Ok(Map::new()),
         [object @ HostValue::Object(_)] => Ok(match object.to_json() {
@@ -1214,7 +1209,7 @@ fn take_images(reply: &mut Value, images: &Images) {
 
 /// What a program sees of a failed call: the message of one it caused, or
 /// "Server Error" for a fault, which is reported.
-fn shown(error: AppError) -> String {
+pub(crate) fn shown(error: AppError) -> String {
     if error.status_code().is_client_error() {
         error.client_message()
     } else {

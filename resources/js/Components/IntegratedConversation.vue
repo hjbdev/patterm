@@ -8,7 +8,7 @@
         <!-- Runs on under the composer's top padding when nothing sits
              between them, so text fades out at the card's edge. -->
         <div v-show="!blank" class="min-h-0 flex-1" :class="composerAdjoins && '-mb-4'">
-          <ConversationTranscript ref="transcriptRef" :messages="transcriptMessages" :truncated="historyTruncated" :history-unavailable="historyUnavailable" :has-older="Boolean(historyCursor)" :loading-older="loadingOlder" :history-error="historyError" :process-id="processId" :project-id="projectId" :live="streaming" :working="streamStatus === 'working' && !ended" :settling="loadingTranscript" :can-retry="canReply && !submission" :can-cancel="canReply" auto-load-older @load-older="loadOlder" @retry-message="retryMessage" @resend-message="resendMessage" @edit-message="editQueued" @cancel-message="cancelQueued" />
+          <ConversationTranscript ref="transcriptRef" :messages="transcriptMessages" :provider="provider ?? harness ?? null" :truncated="historyTruncated" :history-unavailable="historyUnavailable" :has-older="Boolean(historyCursor)" :loading-older="loadingOlder" :history-error="historyError" :process-id="processId" :project-id="projectId" :live="streaming" :working="streamStatus === 'working' && !ended" :settling="loadingTranscript" :can-retry="canReply && !submission" :can-cancel="canReply" auto-load-older @load-older="loadOlder" @retry-message="retryMessage" @resend-message="resendMessage" @edit-message="editQueued" @cancel-message="cancelQueued" />
         </div>
       </div>
       <section v-if="recoveryError || ended || restartNeedsServer" class="mx-auto mb-3 w-full max-w-[var(--patterm-conversation-max-width,50rem)] shrink-0 px-4" aria-label="Agent recovery">
@@ -47,15 +47,31 @@
             <p v-if="phoneLayout" class="mb-0.5 text-xs text-muted-foreground">Permission<template v-if="permissions.length > 1"> · 1 of {{ permissions.length }}</template></p>
             <p v-else-if="permissions.length > 1" class="mb-0.5 text-xs text-muted-foreground">1 of {{ permissions.length }} requests</p>
             <p class="font-medium text-foreground max-sm:text-[15px] max-sm:leading-snug">{{ phoneLayout ? permissionAsk(permission) : permission.action }}</p>
-            <p v-if="permission.detail" class="mt-0.5 whitespace-pre-wrap break-words text-xs text-muted-foreground">{{ permission.detail }}</p>
-            <pre v-if="permission.command" class="mt-3 max-h-40 min-h-12 !shrink overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted/40 px-3 py-2 font-mono text-xs leading-5">{{ permission.command }}</pre>
-            <p v-if="permission.cwd" class="mt-1 break-all font-mono text-xs text-muted-foreground">in {{ permission.cwd }}</p>
-            <!-- A long plan, command, or change scrolls inside the card, so its
-                 buttons stay in view. Plan headings keep the card's text size. -->
-            <div v-if="permission.plan" class="mt-3 min-h-24 !shrink overflow-y-auto overscroll-contain rounded-lg bg-muted/40 px-3 py-2 [&_h1]:!text-sm [&_h2]:!text-sm [&_h3]:!text-sm" aria-label="Proposed plan"><Markdown :source="permission.plan" /></div>
-            <pre v-if="permission.patch" class="mt-3 max-h-56 min-h-12 !shrink overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted/40 px-3 py-2 font-mono text-xs leading-5" aria-label="Proposed change"><span v-for="(line, index) in permission.patch.split('\n')" :key="index" :class="patchLineClass(line)">{{ line }}
+            <template v-if="permission.toolKind === 'automation_create'">
+              <p v-if="permission.detail" class="mt-0.5 whitespace-pre-wrap break-words text-xs text-muted-foreground">{{ permission.detail }}</p>
+              <div v-if="shownResources(permission.resources).length" class="mt-2.5 flex flex-wrap gap-1.5">
+                <span
+                  v-for="cap in shownResources(permission.resources)"
+                  :key="cap"
+                  class="rounded-md border border-border/70 bg-muted/40 px-2 py-0.5 font-mono text-[11px] text-foreground/90"
+                >{{ cap }}</span>
+              </div>
+              <details v-if="permission.command" class="mt-2.5">
+                <summary class="cursor-pointer text-xs text-muted-foreground hover:text-foreground">View script</summary>
+                <pre class="mt-1.5 max-h-48 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted/40 px-3 py-2 font-mono text-xs leading-5">{{ permission.command }}</pre>
+              </details>
+            </template>
+            <template v-else>
+              <p v-if="permission.detail" class="mt-0.5 whitespace-pre-wrap break-words text-xs text-muted-foreground">{{ permission.detail }}</p>
+              <pre v-if="permission.command" class="mt-3 max-h-40 min-h-12 !shrink overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted/40 px-3 py-2 font-mono text-xs leading-5">{{ permission.command }}</pre>
+              <p v-if="permission.cwd" class="mt-1 break-all font-mono text-xs text-muted-foreground">in {{ permission.cwd }}</p>
+              <!-- A long plan, command, or change scrolls inside the card, so its
+                   buttons stay in view. Plan headings keep the card's text size. -->
+              <div v-if="permission.plan" class="mt-3 min-h-24 !shrink overflow-y-auto overscroll-contain rounded-lg bg-muted/40 px-3 py-2 [&_h1]:!text-sm [&_h2]:!text-sm [&_h3]:!text-sm" aria-label="Proposed plan"><Markdown :source="permission.plan" /></div>
+              <pre v-if="permission.patch" class="mt-3 max-h-56 min-h-12 !shrink overflow-auto whitespace-pre-wrap break-words rounded-lg bg-muted/40 px-3 py-2 font-mono text-xs leading-5" aria-label="Proposed change"><span v-for="(line, index) in permission.patch.split('\n')" :key="index" :class="patchLineClass(line)">{{ line }}
   </span></pre>
-            <p v-if="shownResources(permission.resources).length && !permission.command && !permission.patch && !permission.plan" class="mt-3 break-all rounded-lg bg-muted/40 px-3 py-2 font-mono text-xs leading-5 text-muted-foreground">{{ shownResources(permission.resources).join(', ') }}</p>
+              <p v-if="shownResources(permission.resources).length && !permission.command && !permission.patch && !permission.plan" class="mt-3 break-all rounded-lg bg-muted/40 px-3 py-2 font-mono text-xs leading-5 text-muted-foreground">{{ shownResources(permission.resources).join(', ') }}</p>
+            </template>
             <input
               v-if="permission.feedback"
               v-model="denyFeedback[permission.id]"
@@ -372,7 +388,7 @@ import { harnessApi, type AgentOperation, type AgentOperations } from '../api/cl
 // hideBackground: a bot's conversation, where its helpers' reports and
 // Patterm's messages stay out of view; the bot relays what matters.
 // compactComposer and addressee: a bot's one-row composer, named for the bot.
-const props = defineProps<{ processId: string; hideBackground?: boolean; compactComposer?: boolean; addressee?: string; projectId?: string | null; projectPath?: string | null; exited?: boolean; restartable?: boolean; mentionAgents?: MentionAgent[]; mentionBots?: MentionBot[]; mentionProcesses?: MentionProcess[]; mentionLaunchers?: MentionLauncher[]; embedded?: boolean; closeRequest?: CloseRequestRecord | null | undefined; snooze?: SnoozeRecord | null | undefined; closeSubagents?: number | undefined; onLaunched?: (sessionId: string) => void; onNewSession?: (processId: string) => Promise<void>; onRestartSession?: (processId: string) => Promise<void>; harness?: string | null; firstPromptPending?: boolean }>();
+const props = defineProps<{ processId: string; hideBackground?: boolean; compactComposer?: boolean; addressee?: string; projectId?: string | null; projectPath?: string | null; exited?: boolean; restartable?: boolean; mentionAgents?: MentionAgent[]; mentionBots?: MentionBot[]; mentionProcesses?: MentionProcess[]; mentionLaunchers?: MentionLauncher[]; embedded?: boolean; preserveSubscription?: boolean; closeRequest?: CloseRequestRecord | null | undefined; snooze?: SnoozeRecord | null | undefined; closeSubagents?: number | undefined; onLaunched?: (sessionId: string) => void; onNewSession?: (processId: string) => Promise<void>; onRestartSession?: (processId: string) => Promise<void>; harness?: string | null; firstPromptPending?: boolean }>();
 provide(CONVERSATION_HOST, computed(() => hostOfProcessId(props.processId)));
 const emit = defineEmits<{ transcript: [messages: TranscriptMessage[], status: string, loaded: boolean] }>();
 // Conversation state is replaced, never mutated in place (stream events and
@@ -584,8 +600,10 @@ onBeforeUnmount(() => {
   stopControlListener = undefined;
   stopConnectionListener?.();
   stopConnectionListener = undefined;
-  void stopConversationStream();
-  void setSubscription(subscribedProcessId, false);
+  if (!props.preserveSubscription) {
+    void stopConversationStream();
+    void setSubscription(subscribedProcessId, false);
+  }
 });
 watch(() => props.processId, (processId, previousId) => {
   openedTask.value = null;

@@ -131,6 +131,7 @@
                     </div>
                   </ToolCollapse>
                 </div>
+                <NotifyUserCard v-else-if="item.row.message.kind === 'tool' && isNotifyUserTool(item.row.message.tool)" :message="item.row.message" />
                 <ConversationToolRow v-else-if="item.row.message.kind === 'tool'" :message="item.row.message" :process-id="processId" :project-id="projectId" :active="activeMessageId === item.row.message.id" breakout />
                 <div
                   v-else-if="item.row.message.kind === 'notice'"
@@ -189,6 +190,7 @@ import {
   MessageScrollerViewport
 } from './ui/message-scroller';
 import ConversationToolRow from './ConversationToolRow.vue';
+import NotifyUserCard from './NotifyUserCard.vue';
 import ToolCollapse from './ToolCollapse.vue';
 import { figureAnsweredKey, figuresKey, type TranscriptFigureEntry } from '../lib/htmlFigure';
 import ConversationThoughtRow from './ConversationThoughtRow.vue';
@@ -204,6 +206,7 @@ import { splitProcessMentions } from '../lib/agentMentions';
 import { touchScreen } from '../lib/touch';
 import {
   groupTranscriptMessages,
+  isNotifyUserTool,
   isSavedFigure,
   executeFigures,
   figureId,
@@ -222,7 +225,7 @@ import {
   type TranscriptRow
 } from '../lib/integratedConversation';
 
-const props = withDefaults(defineProps<{ messages: TranscriptMessage[]; truncated?: boolean; historyUnavailable?: boolean; hasOlder?: boolean; loadingOlder?: boolean; historyError?: string; processId: string; projectId?: string | null | undefined; live?: boolean; working?: boolean; autoLoadOlder?: boolean; activeMessageId?: string | null; settling?: boolean; canRetry?: boolean; canCancel?: boolean }>(), { truncated: false, historyUnavailable: false, hasOlder: false, loadingOlder: false, historyError: '', projectId: null, live: false, working: false, autoLoadOlder: false, activeMessageId: null, settling: false, canRetry: false, canCancel: false });
+const props = withDefaults(defineProps<{ messages: TranscriptMessage[]; provider?: string | null; truncated?: boolean; historyUnavailable?: boolean; hasOlder?: boolean; loadingOlder?: boolean; historyError?: string; processId: string; projectId?: string | null | undefined; live?: boolean; working?: boolean; autoLoadOlder?: boolean; activeMessageId?: string | null; settling?: boolean; canRetry?: boolean; canCancel?: boolean }>(), { truncated: false, historyUnavailable: false, hasOlder: false, loadingOlder: false, historyError: '', projectId: null, live: false, working: false, autoLoadOlder: false, activeMessageId: null, settling: false, canRetry: false, canCancel: false });
 const emit = defineEmits<{ 'load-older': []; 'retry-message': [messageId: string]; 'resend-message': [messageId: string]; 'edit-message': [messageId: string]; 'cancel-message': [messageId: string] }>();
 
 // Pages by id, drawn where a reply places [patterm_figure:<id>].
@@ -241,7 +244,7 @@ const figures = computed(() => {
   }
   return byId;
 });
-const rows = computed(() => groupTranscriptMessages(props.messages));
+const rows = computed(() => groupTranscriptMessages(props.messages, props.provider));
 provide(figuresKey, figures);
 // A question the user already answered stays answered when the page redraws.
 provide(figureAnsweredKey, computed(() => figureAnswers(props.messages)));

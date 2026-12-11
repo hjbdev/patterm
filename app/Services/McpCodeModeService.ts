@@ -122,7 +122,7 @@ export class McpCodeModeService {
 
       if (!targetServer || targetServer.toLowerCase() === PATTERM_SERVER_KEY) {
         try {
-          const descriptor = this.toolRegistry.helpPublic(targetTool);
+          const descriptor = this.toolRegistry.helpPublic(targetTool, context);
           const policy = this.permissions.effectivePolicy(PATTERM_SERVER_KEY, descriptor.name, descriptor.annotations);
           return {
             ...descriptor,

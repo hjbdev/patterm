@@ -204,6 +204,9 @@ pub struct Bot {
     pub requests: bool,
     #[serde(default)]
     pub discord: BotDiscord,
+    /// Keep a direct shortcut to this bot on the desktop left rail.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 fn codex() -> HarnessId {
@@ -320,6 +323,11 @@ pub struct BotFocusState {
 #[ts(export_to = "bots.ts")]
 pub struct BotStates {
     pub bots: Vec<BotRelayState>,
+    /// Each listed bot's live typing presence as the server holds it now,
+    /// so a client that missed presence events (a dropped or backgrounded
+    /// socket) can put its chat right after reconnecting.
+    #[serde(default)]
+    pub presences: Vec<BotPresence>,
 }
 
 /// Starts a bot that isn't running: on its latest conversation, or a new
@@ -400,8 +408,8 @@ pub struct BotFocusUpdate {
 }
 
 /// A change to a bot that clients show live.
-#[derive(Clone, Debug, Serialize, TS)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
 #[ts(export_to = "bots.ts")]
 pub enum BotEvent {
     State {
@@ -413,4 +421,126 @@ pub enum BotEvent {
         #[ts(type = "Record<string, unknown>")]
         params: serde_json::Map<String, serde_json::Value>,
     },
+    Message {
+        message: BotMessage,
+    },
+    MessageUpdated {
+        message: BotMessage,
+    },
+    Presence {
+        presence: BotPresence,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export_to = "bots.ts")]
+pub enum BotMessageRole {
+    User,
+    Bot,
+    Event,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export_to = "bots.ts")]
+pub enum BotMessageChannel {
+    Patterm,
+    Discord,
+    Voice,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "bots.ts")]
+pub struct BotMessage {
+    pub id: String,
+    pub bot_id: String,
+    pub role: BotMessageRole,
+    pub channel: BotMessageChannel,
+    pub text: String,
+    #[ts(type = "Record<string, unknown>")]
+    pub metadata: serde_json::Map<String, serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub turn_started_at: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, TS)]
+#[ts(export_to = "bots.ts")]
+pub struct BotMessagesQuery {
+    #[serde(default)]
+    #[ts(optional)]
+    pub before: Option<String>,
+    #[serde(default)]
+    #[ts(optional, type = "number")]
+    pub limit: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "bots.ts")]
+pub struct BotMessagesPage {
+    pub messages: Vec<BotMessage>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub next_before: Option<String>,
+}
+
+/// Sends a message to a bot from the user's chat composer (`patterm:bot:send`).
+#[derive(Clone, Debug, Deserialize, TS)]
+#[ts(export_to = "bots.ts")]
+pub struct BotSendRequest {
+    pub bot_id: String,
+    pub text: String,
+    #[serde(default)]
+    #[ts(optional, as = "Option<Vec<crate::agents::AgentAttachment>>")]
+    pub attachments: Vec<crate::agents::AgentAttachment>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub process_id: Option<String>,
+    /// The client's own ID for this message, a UUID, kept in its metadata as
+    /// `clientMessageId` and used as the prompt's message ID. Sending again
+    /// with the same ID returns the stored message instead of delivering it
+    /// twice, so a send whose reply was lost can be retried safely.
+    #[serde(default)]
+    #[ts(optional)]
+    pub client_message_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export_to = "bots.ts")]
+pub enum BotPresenceCategory {
+    Thinking,
+    Memory,
+    Lookup,
+    Helpers,
+    Browser,
+    Tools,
+    Visual,
+    Replying,
+}
+
+/// Ephemeral WhatsApp-style typing & activity state for direct user turns.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "bots.ts")]
+pub struct BotPresence {
+    pub bot_id: String,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub category: Option<BotPresenceCategory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub emoji: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub label: Option<String>,
 }

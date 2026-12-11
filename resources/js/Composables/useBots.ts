@@ -1,6 +1,7 @@
 import { computed, ref, shallowRef, watch, type ComputedRef } from 'vue';
-import { botHidden, botRows, readBots, type Bot, type BotRow, type BotSettings } from '../lib/bots';
+import { botHidden, botRows, plainBot, readBots, saveBots, type Bot, type BotRow, type BotSettings } from '../lib/bots';
 import type { SessionRecord } from '../types';
+import { botPresences, startBotEvents } from '../lib/botRelay';
 import { topicGeneration } from '../lib/serverQuery';
 import { useWorkbench } from './useWorkbench';
 
@@ -15,6 +16,49 @@ const loaded = ref(false);
 
 let loadInFlight: Promise<void> | null = null;
 let loadPending = false;
+let pinQueue: Promise<unknown> = Promise.resolve();
+
+function enqueuePin<T>(task: () => Promise<T>): Promise<T> {
+  const next = pinQueue.then(task, task);
+  pinQueue = next.catch(() => undefined);
+  return next;
+}
+
+function isRevisionConflict(error: unknown): boolean {
+  const record = error as { status?: unknown; statusCode?: unknown; message?: unknown } | null;
+  if (record?.status === 409 || record?.statusCode === 409) return true;
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /revision conflict/i.test(message);
+}
+
+export async function setBotPinned(botId: string, pinned: boolean): Promise<void> {
+  return enqueuePin(async () => {
+    if (!settings.value.revision) await load();
+    const attempt = async (): Promise<void> => {
+      const currentBots = settings.value.bots;
+      const target = currentBots.find((bot) => bot.id === botId);
+      if (!target) throw new Error('That bot no longer exists.');
+      if (Boolean(target.pinned) === pinned) return;
+      const saved = await saveBots({
+        bots: currentBots.map((bot) => plainBot(bot.id === botId ? { ...bot, pinned } : bot)),
+        userName: settings.value.userName,
+        revision: settings.value.revision
+      });
+      settings.value = {
+        bots: saved.bots ?? [],
+        userName: saved.userName ?? null,
+        ...(saved.revision ? { revision: saved.revision } : {})
+      };
+    };
+    try {
+      await attempt();
+    } catch (caught) {
+      if (!isRevisionConflict(caught)) throw caught;
+      await load();
+      await attempt();
+    }
+  });
+}
 
 async function load(): Promise<void> {
   loadPending = true;
@@ -71,7 +115,7 @@ export function ownerBotOf(session: SessionRecord): Bot | null {
 }
 
 // Module-level shared reactive graph so all callers (WorkbenchLayout,
-// WorkbenchTopBar, TerminalPage, BotPage, ProjectsPage) share one scan and one
+// PhoneTabBar, TerminalPage, BotPage, ProjectsPage) share one scan and one
 // settings topic subscription.
 let shared: {
   rows: ComputedRef<BotRow[]>;
@@ -93,7 +137,7 @@ function ensureShared() {
     // Every bot, the assistant first while it is on, then paired hosts'.
     rows: computed(() => botRows({ ...settings.value, bots: allBots.value }, projects.value, [
       ...(assistantProject.value ? [assistantProject.value] : []), ...botProjects.value, ...remoteAssistantProjects.value
-    ])),
+    ], botPresences)),
     // What agent lists leave out: bot sessions, and their helpers too while
     // you hide agents started by bots. The assistant's agents list with
     // everyone else's.
@@ -103,6 +147,8 @@ function ensureShared() {
     uncounted: computed(() => botHidden(projects.value, botProjects.value, { helpers: false }))
   };
   void load();
+  // Rows turn each bot's ring from its chat presence, wherever they show.
+  startBotEvents();
   return shared;
 }
 
@@ -118,6 +164,7 @@ export function useBots() {
     rows,
     hidden,
     uncounted,
-    reload: load
+    reload: load,
+    setBotPinned
   };
 }

@@ -184,8 +184,13 @@ export class McpToolRegistry {
     return { ...descriptor, annotations: effectiveToolAnnotations(descriptor) };
   }
 
-  helpPublic(toolName: string): McpToolDescriptor {
-    const { unavailable: _unavailable, describe: _describe, ...descriptor } = this.publicTool(toolName).descriptor;
+  // A tool unavailable to the caller is refused, as its calls are. Without
+  // a caller, as for publicTools, every public tool is described.
+  helpPublic(toolName: string, context?: McpCallContext): McpToolDescriptor {
+    const tool = this.publicTool(toolName);
+    const reason = context && tool.descriptor.unavailable?.(context);
+    if (reason) throw new Error(reason);
+    const { unavailable: _unavailable, describe: _describe, ...descriptor } = tool.descriptor;
     return { ...descriptor, annotations: effectiveToolAnnotations(descriptor) };
   }
 

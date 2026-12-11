@@ -5,7 +5,8 @@ import { buildAgentTabFamilies } from './agentTabs';
 import { activityLookup, type RowActivity } from './rowActivity';
 import { topicChanged, topicRead } from './serverQuery';
 import { botsApi, typedApi } from '../api/client';
-import type { BotSettings as WireBotSettings } from '../api/generated/bots';
+import type { AgentAttachment, AgentSent } from '../api/generated/agents';
+import type { BotMessage, BotPresence, BotSettings as WireBotSettings } from '../api/generated/bots';
 import type { ProjectWorkbench, SessionRecord } from '../types';
 
 // Bots: persistent, single-instance agents with a face, set up in Settings ›
@@ -66,6 +67,8 @@ export interface Bot {
   requests: boolean;
   // Missing from paired hosts on an older version.
   discord?: BotDiscord;
+  // Keep a direct shortcut to this bot on the desktop left rail.
+  pinned?: boolean;
   // A paired host's bot: its ID is qualified with the host's name, such as
   // `workstation:assistant`, and it is set up on that host.
   host?: string;
@@ -91,6 +94,7 @@ export function plainBot(bot: Bot): Bot {
     ...bot,
     avatar: { ...bot.avatar, look: { ...bot.avatar.look } },
     voice: { ...bot.voice },
+    pinned: Boolean(bot.pinned),
     ...(bot.discord ? { discord: { enabled: bot.discord.enabled, allowedUserIds: [...bot.discord.allowedUserIds] } } : {}),
     purview: bot.purview.kind === 'projects' ? { kind: 'projects', projectIds: [...bot.purview.projectIds] } : { kind: bot.purview.kind }
   };
@@ -168,6 +172,27 @@ export async function restartBot(processId: string, fresh = false): Promise<void
     : window.patterm.integratedCall ? window.patterm.integratedCall('bot_restart', args) : window.patterm.call('bot_restart', args));
 }
 
+export async function sendBotMessage(args: {
+  bot_id: string;
+  process_id: string;
+  text: string;
+  attachments?: AgentAttachment[];
+  // The client's own ID for the message: a repeat send returns the stored
+  // message instead of delivering it again.
+  client_message_id?: string;
+}): Promise<{ message: BotMessage; delivery: AgentSent | null }> {
+  if (!window.patterm.socketCall) {
+    throw new Error('Bot messaging requires an active socket connection');
+  }
+  return await window.patterm.socketCall('patterm:bot:send', {
+    bot_id: args.bot_id,
+    process_id: args.process_id,
+    text: args.text,
+    ...(args.attachments?.length ? { attachments: args.attachments } : {}),
+    ...(args.client_message_id ? { client_message_id: args.client_message_id } : {}),
+  }) as { message: BotMessage; delivery: AgentSent | null };
+}
+
 // Restarts a running bot from a page that isn't showing its conversation,
 // such as Settings › Bots. A browser (or desktop acting on a paired host's
 // bot) takes control of the session first, as the user asked for the restart,
@@ -234,6 +259,9 @@ export interface BotRow {
   // The bot's live session, or its latest while it starts again.
   session: SessionRecord | null;
   activity: RowActivity | null;
+  // Whether its chat shows it typing a reply, which alone turns the face's
+  // ring; background turns and helpers' work leave it still.
+  responding: boolean;
   // A helper waiting on the user, which surfaces here too in case you hide
   // helpers or are looking at another project, and the project it runs in.
   waitingHelper: SessionRecord | null;
@@ -245,13 +273,14 @@ export interface BotRow {
 // Turned-off bots don't list. `botProjects` holds the bots' own projects,
 // the assistant's included; a bot's session is found there by its bot ID, so
 // the routine runs that share the assistant's project never count as it.
-export function botRows(settings: BotSettings, projects: readonly ProjectWorkbench[], botProjects: readonly ProjectWorkbench[]): BotRow[] {
+export function botRows(settings: BotSettings, projects: readonly ProjectWorkbench[], botProjects: readonly ProjectWorkbench[], presences: Readonly<Record<string, BotPresence | undefined>> = {}): BotRow[] {
   const own = botProjects.flatMap((project) => project.projectSessions);
   const all = [...own, ...projects.flatMap((project) => project.projectSessions)];
   return settings.bots.filter((bot) => bot.enabled).map((bot) => {
     const sessions = own.filter((session) => session.botId === bot.id);
     const session = sessions.find((candidate) => !candidate.exitedAt) ?? latest(sessions);
-    if (!session) return { bot, session: null, activity: null, waitingHelper: null, waitingHelperProjectId: null, line: null };
+    if (!session) return { bot, session: null, activity: null, responding: false, waitingHelper: null, waitingHelperProjectId: null, line: null };
+    const responding = !session.exitedAt && presences[bot.id]?.active === true;
     const helpers = helpersOf(session, all);
     // Helpers whose parents sit in other projects come back as roots; give
     // them the bot as their parent so one tree covers the bot's work.
@@ -260,7 +289,7 @@ export function botRows(settings: BotSettings, projects: readonly ProjectWorkben
     const waitingHelper = helpers.find((helper) => !helper.exitedAt && (helper.activity === 'permission' || helper.activity === 'question')) ?? null;
     const line = session.asking ?? (waitingHelper ? `A helper is waiting: ${waitingHelper.asking ?? 'it needs you'}` : null) ?? session.summary?.status ?? null;
     const waitingHelperProjectId = waitingHelper ? projects.find((project) => project.projectSessions.some((candidate) => candidate.id === waitingHelper.id))?.project.id ?? null : null;
-    return { bot, session, activity, waitingHelper, waitingHelperProjectId, line };
+    return { bot, session, activity, responding, waitingHelper, waitingHelperProjectId, line };
   });
 }
 

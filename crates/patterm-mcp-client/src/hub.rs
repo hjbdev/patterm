@@ -104,6 +104,8 @@ pub struct Connection {
     active: AtomicUsize,
     last_used: Mutex<Instant>,
     closed: AtomicBool,
+    /// Replaced by [`Hub::retire`]: closed when its last call finishes.
+    retiring: AtomicBool,
 }
 
 impl Connection {
@@ -117,6 +119,14 @@ impl Connection {
 
     fn touch(&self) {
         *lock(&self.last_used) = Instant::now();
+    }
+
+    fn shut(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        *lock(&self.tools) = None;
+        if let Some(cancel) = lock(&self.cancel).take() {
+            cancel.cancel();
+        }
     }
 
     fn tools(&self) -> Option<Arc<Vec<ExternalTool>>> {
@@ -202,8 +212,11 @@ struct ActiveCall<'a>(&'a Connection);
 
 impl Drop for ActiveCall<'_> {
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::SeqCst);
+        let last = self.0.active.fetch_sub(1, Ordering::SeqCst) == 1;
         self.0.touch();
+        if last && self.0.retiring.load(Ordering::SeqCst) {
+            self.0.shut();
+        }
     }
 }
 
@@ -342,6 +355,19 @@ impl Hub {
         }
     }
 
+    /// Sends new calls to a fresh connection and lets calls in flight finish
+    /// on the old one, for a server whose open connection is out of date.
+    pub fn retire(&self, server_id: &str) {
+        lock(&self.inner.catalogues).remove(server_id);
+        let Some(entry) = lock(&self.inner.clients).remove(server_id) else {
+            return;
+        };
+        entry.retiring.store(true, Ordering::SeqCst);
+        if entry.active_calls() == 0 {
+            entry.shut();
+        }
+    }
+
     /// Closes every connection and stops the reaper.
     pub fn dispose(&self) {
         if let Some(reaper) = lock(&self.inner.reaper).take() {
@@ -401,6 +427,7 @@ impl Hub {
             active: AtomicUsize::new(0),
             last_used: Mutex::new(Instant::now()),
             closed: AtomicBool::new(false),
+            retiring: AtomicBool::new(false),
         });
         lock(&self.inner.clients).insert(server_id.to_owned(), entry.clone());
         let transport = match entry.server.transport {

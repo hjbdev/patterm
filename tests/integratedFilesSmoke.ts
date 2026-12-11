@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { DatabaseService } from '../app/Services/DatabaseService';
 import { UploadService } from '../app/Http/UploadService';
 import { IntegratedAgentService, type IntegratedProviderService } from '../app/Services/IntegratedAgentService';
@@ -10,6 +11,55 @@ import { WorktreeFileService } from '../app/Services/WorktreeFileService';
 import { trySymlink } from './fixtures/SymlinkFixture';
 
 import { removeTree } from './fixtures/TempTree';
+
+const WORD_MAIN = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml';
+
+// A minimal Word package: content types naming `main` as the main part, a
+// numbering part, and `body` as the document body.
+function wordPackage(main: string, body: string): Buffer {
+  const w = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"';
+  return zipPackage([
+    ['[Content_Types].xml', `<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/word/document.xml" ContentType="${main}"/><Override PartName="/word/numbering.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml"/></Types>`],
+    ['word/document.xml', `<w:document ${w}><w:body>${body}</w:body></w:document>`],
+    ['word/numbering.xml', `<w:numbering ${w}><w:abstractNum w:abstractNumId="0"><w:lvl w:ilvl="0"><w:start w:val="1"/><w:numFmt w:val="decimal"/><w:lvlText w:val="%1."/></w:lvl></w:abstractNum><w:num w:numId="1"><w:abstractNumId w:val="0"/></w:num></w:numbering>`]
+  ]);
+}
+
+// A minimal OpenDocument package of `mimetype` with `body` as its text.
+function odfPackage(mimetype: string, body: string): Buffer {
+  const ns = 'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0"';
+  return zipPackage([
+    ['mimetype', mimetype],
+    ['styles.xml', `<office:document-styles ${ns}><office:styles><text:list-style style:name="L1"><text:list-level-style-number text:level="1" style:num-format="1" style:num-suffix="."/></text:list-style></office:styles></office:document-styles>`],
+    ['content.xml', `<office:document-content ${ns}><office:body><office:text>${body}</office:text></office:body></office:document-content>`]
+  ]);
+}
+
+// A ZIP of `parts`, stored without compression.
+function zipPackage(parts: Array<[string, string]>): Buffer {
+  const locals: Buffer[] = [];
+  const centrals: Buffer[] = [];
+  let offset = 0;
+  for (const [name, text] of parts) {
+    const data = Buffer.from(text);
+    const fileName = Buffer.from(name);
+    const crc = zlib.crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(data.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(fileName.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0); central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6); central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(data.length, 20); central.writeUInt32LE(data.length, 24); central.writeUInt16LE(fileName.length, 28); central.writeUInt32LE(offset, 42);
+    locals.push(local, fileName, data);
+    centrals.push(central, fileName);
+    offset += local.length + fileName.length + data.length;
+  }
+  const directory = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(parts.length, 8); end.writeUInt16LE(parts.length, 10);
+  end.writeUInt32LE(directory.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, directory, end]);
+}
 async function main(): Promise<void> {
   // The service resolves real paths natively, which expands a Windows 8.3
   // temp path such as C:\Users\RUNNER~1; compare against the same long form.
@@ -185,7 +235,7 @@ async function main(): Promise<void> {
     await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: outsideUpload, name: 'x.png', mime: 'image/png' }] }), /not a managed upload/);
     const zipUpload = path.join(uploads, 'archive.zip');
     fs.writeFileSync(zipUpload, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00]));
-    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: zipUpload, name: 'archive.zip', mime: 'image/png' }] }), /not text or a supported image/);
+    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: zipUpload, name: 'archive.zip', mime: 'image/png' }] }), /not text, a supported image/);
     fs.mkdirSync(path.join(directory, 'uploads-other'), { recursive: true });
     const siblingUpload = path.join(directory, 'uploads-other', 'sibling.png');
     fs.writeFileSync(siblingUpload, imageBytes);
@@ -198,7 +248,7 @@ async function main(): Promise<void> {
     assert.equal(svgResolved.attachments[0]?.data, Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>').toString('base64'));
     const disguisedZip = path.join(uploads, 'disguised-zip.png');
     fs.writeFileSync(disguisedZip, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00]));
-    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: disguisedZip, name: 'disguised-zip.png', mime: 'image/png' }] }), /not text or a supported image/);
+    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: disguisedZip, name: 'disguised-zip.png', mime: 'image/png' }] }), /not text, a supported image/);
     fs.writeFileSync(path.join(outside, 'upload-link.png'), 'x');
     if (trySymlink(path.join(outside, 'upload-link.png'), path.join(uploads, 'escape.png'), 'file')) {
       await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: path.join(uploads, 'escape.png'), name: 'escape.png', mime: 'image/png' }] }), /not a managed upload/, 'symlinked uploads resolve outside the store');
@@ -209,7 +259,7 @@ async function main(): Promise<void> {
     // PDF is accepted by content even without an extension.
     const lateNul = path.join(uploads, 'late-nul.md');
     fs.writeFileSync(lateNul, Buffer.concat([Buffer.alloc(9000, 0x61), Buffer.from([0]), Buffer.from('tail')]));
-    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: lateNul, name: 'late-nul.md', mime: 'text/markdown' }] }), /not text or a supported image/);
+    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: lateNul, name: 'late-nul.md', mime: 'text/markdown' }] }), /not text, a supported image/);
     const splitUtf8 = path.join(uploads, 'split-utf8.txt');
     fs.writeFileSync(splitUtf8, Buffer.concat([Buffer.alloc(8191, 0x61), Buffer.from('é', 'utf8'), Buffer.from(' end')]));
     const split = await files.resolve('process_test', { text: 'x', attachments: [{ path: splitUtf8, name: 'split-utf8.txt', mime: 'text/plain' }] });
@@ -218,6 +268,74 @@ async function main(): Promise<void> {
     fs.writeFileSync(extensionlessPdf, '%PDF-1.7\ncontent');
     const pdf = await files.resolve('process_test', { text: 'x', attachments: [{ path: extensionlessPdf, name: 'file', mime: 'application/octet-stream' }] });
     assert.equal(pdf.attachments[0]?.mime, 'application/pdf', 'content decides a supported PDF');
+
+    // A video goes as the upload itself, by its path with no inline bytes,
+    // whatever its name or client type says, and may exceed 10 MiB.
+    const video = (header: Buffer, size: number) => Buffer.concat([header, Buffer.alloc(size - header.length)]);
+    for (const [name, body, mime] of [
+      ['screen.mov', video(Buffer.from('\0\0\0\x14ftypqt  \0\0\x02\0qt  ', 'latin1'), 12 * 1024 * 1024), 'video/quicktime'],
+      ['notes.txt', video(Buffer.from('\0\0\0\x20ftypisom\0\0\x02\0isomiso2avc1mp41', 'latin1'), 4096), 'video/mp4'],
+      ['recording', video(Buffer.from('\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\x82\x84webm', 'latin1'), 4096), 'video/webm']
+    ] as const) {
+      const stored = path.join(uploads, name);
+      fs.writeFileSync(stored, body);
+      const resolved = await files.resolve('process_test', { text: 'x', attachments: [{ path: stored, name: `My ${name}`, mime: 'text/plain' }] });
+      assert.deepEqual(resolved.attachments[0], { path: stored, name: `My ${name}`, mime, size: body.length }, `${name} goes by its path`);
+    }
+    const tooBig = path.join(uploads, 'too-big.mp4');
+    fs.writeFileSync(tooBig, video(Buffer.from('\0\0\0\x20ftypisom', 'latin1'), 100 * 1024 * 1024 + 1));
+    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: tooBig, name: 'too-big.mp4', mime: 'video/mp4' }] }), /or 100 MiB for an MP4/);
+    fs.unlinkSync(tooBig);
+    for (const [name, header] of [['song.m4a', '\0\0\0\x1cftypM4A \0\0\x02\0'], ['clip.mkv', '\x1a\x45\xdf\xa3\xa3\x42\x82\x88matroska']] as const) {
+      const stored = path.join(uploads, name);
+      fs.writeFileSync(stored, video(Buffer.from(header, 'latin1'), 64));
+      await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: stored, name, mime: 'video/mp4' }] }), /or an MP4, QuickTime or WebM video/, `${name} is not a video here`);
+    }
+
+    // A Word document reaches its agent as its text, under its own name,
+    // beside the kept original; other Word-ish files are refused by name.
+    const word = path.join(uploads, 'contract.docx');
+    fs.writeFileSync(word, wordPackage(WORD_MAIN, '<w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>The fee is &#163;1,200</w:t></w:r></w:p>'));
+    const wordResolved = await files.resolve('process_test', { text: 'x', attachments: [{ path: word, name: 'Contract A.docx', mime: 'application/octet-stream' }] });
+    const wordAttachment = wordResolved.attachments[0]!;
+    assert.equal(wordAttachment.name, 'Contract A.docx');
+    assert.equal(wordAttachment.mime, 'text/plain');
+    assert.equal(wordAttachment.path, `${word}.txt`);
+    const wordText = Buffer.from(wordAttachment.data!, 'base64').toString('utf8');
+    assert.equal(fs.readFileSync(wordAttachment.path, 'utf8'), wordText, 'inline data matches the text written beside the original');
+    assert.match(wordText, /Word document "Contract A\.docx"/);
+    assert.match(wordText, /^1\. The fee is £1,200$/m, 'clause numbers survive');
+    assert.ok(fs.statSync(word).isFile(), 'the original is kept');
+    const macros = path.join(uploads, 'macros.docm');
+    fs.writeFileSync(macros, wordPackage('application/vnd.ms-word.document.macroEnabled.main+xml', ''));
+    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: macros, name: 'macros.docm', mime: '' }] }), /Macro-enabled Word documents/);
+    const notWord = path.join(uploads, 'archive.docx');
+    fs.writeFileSync(notWord, wordPackage('application/zip', ''));
+    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: notWord, name: 'archive.docx', mime: '' }] }), /not text, a supported image, a PDF, a document \(\.docx, \.odt or \.rtf\) or an MP4, QuickTime or WebM video/);
+    // OpenDocument text and Rich Text take the same path as Word.
+    const odt = path.join(uploads, 'contract.odt');
+    fs.writeFileSync(odt, odfPackage('application/vnd.oasis.opendocument.text', '<text:list text:style-name="L1"><text:list-item><text:p>The fee is   &#163;4,750</text:p></text:list-item></text:list>'));
+    const rtf = path.join(uploads, 'contract.rtf');
+    fs.writeFileSync(rtf, Buffer.from(String.raw`{\rtf1\ansi{\fonttbl{\f0 Arial;}}\pard{\listtext 2.\tab}The fee is \'a3900 {\deleted net}\u8364?gross\par}`, 'latin1'));
+    for (const [file, name, noun, line] of [
+      [odt, 'Contract B.odt', 'OpenDocument text document', /^1\. The fee is £4,750$/m],
+      [rtf, 'Contract C.rtf', 'Rich Text document', /^2\. The fee is £900 €gross$/m]
+    ] as const) {
+      const resolved = (await files.resolve('process_test', { text: 'x', attachments: [{ path: file, name, mime: '' }] })).attachments[0]!;
+      assert.equal(resolved.mime, 'text/plain');
+      assert.equal(resolved.path, `${file}.txt`);
+      const text = Buffer.from(resolved.data!, 'base64').toString('utf8');
+      assert.ok(text.includes(`${noun} "${name}"`), text);
+      assert.match(text, line);
+      assert.ok(!text.includes('Arial'), 'RTF font tables are left out');
+      assert.ok(fs.statSync(file).isFile(), 'the original is kept');
+    }
+    const ods = path.join(uploads, 'sheet.ods');
+    fs.writeFileSync(ods, odfPackage('application/vnd.oasis.opendocument.spreadsheet', ''));
+    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: ods, name: 'sheet.ods', mime: '' }] }), /OpenDocument spreadsheets and presentations aren't supported yet/);
+    const legacy = path.join(uploads, 'old.doc');
+    fs.writeFileSync(legacy, Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, 0, 0]));
+    await assert.rejects(files.resolve('process_test', { text: 'x', attachments: [{ path: legacy, name: 'old.doc', mime: '' }] }), /older \.doc files/);
 
     const seen: ResolvedIntegratedPrompt[] = [];
     const provider: IntegratedProviderService = {

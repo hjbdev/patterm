@@ -6,6 +6,11 @@ use ts_rs::TS;
 
 /// The agent CLIs a routine can start.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[cfg_attr(
+    feature = "schemars",
+    derive(schemars::JsonSchema),
+    schemars(description = "")
+)]
 #[serde(rename_all = "lowercase")]
 #[ts(export_to = "routines.ts")]
 pub enum RoutineHarness {
@@ -36,7 +41,7 @@ impl RoutineHarness {
 
 /// Where a run's report goes: a notification, the assistant or a bot to
 /// filter for the user, or nowhere.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[cfg_attr(
     feature = "schemars",
     derive(schemars::JsonSchema),
@@ -45,6 +50,7 @@ impl RoutineHarness {
 #[serde(rename_all = "lowercase")]
 #[ts(export_to = "routines.ts")]
 pub enum RoutineDelivery {
+    #[default]
     Notification,
     Assistant,
     Bot,

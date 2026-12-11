@@ -21,13 +21,6 @@ const REPORT_QUIET: &str = "LLM-heavy reviews and investigations can be quiet fo
 
 pub fn register(registry: &mut Registry) {
     registry
-        .tool("timer_set", "cli.timer", "Schedule a one-shot timer.")
-        .usage(&[
-            "If you set body, include what to inspect next when the timer fires.",
-            "Use only when elapsed time is the condition; for delegated-agent completion use timer_fire_when_reported_any/all, and for quietness/readiness checks use timer_fire_when_idle_any/all.",
-        ])
-        .handle(set);
-    registry
         .tool(
             "timer_fire_when_idle_any",
             "cli.timer",
@@ -127,16 +120,6 @@ pub fn register(registry: &mut Registry) {
         ])
         .reads()
         .handle(wait_for_pattern);
-}
-
-#[derive(Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-struct Set {
-    #[schemars(range(min = 0))]
-    seconds: f64,
-    body: Option<String>,
-    label: Option<String>,
-    owner_process_id: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -259,22 +242,6 @@ async fn watched(call: &Call, watched: &[String], report: bool) -> AppResult<Vec
         scoped.push(format!("{}:{}", remote.host_id, remote.process_id));
     }
     Ok(scoped)
-}
-
-async fn set(call: Call, args: Set) -> AppResult<Value> {
-    let owner = owner(&call, args.owner_process_id.as_deref()).await?;
-    let timer = call
-        .app
-        .timers
-        .set_delay(
-            &call.app,
-            args.seconds,
-            owner,
-            args.body.unwrap_or_default(),
-            args.label,
-        )
-        .await?;
-    Ok(json!({ "timer_id": timer.id }))
 }
 
 async fn idle(call: Call, args: Watch, kind: TimerKind) -> AppResult<Value> {

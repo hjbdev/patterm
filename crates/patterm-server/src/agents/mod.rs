@@ -270,6 +270,7 @@ impl Agents {
         let mut reread = false;
         for event in events {
             crate::notifications::triage::observe(process_id, &event.change);
+            app.bots.observe_change(app, process_id, &event.change);
             match &event.change {
                 Change::Status { status, .. } => {
                     if let Some(followed) = lock(&self.sessions).get_mut(session_id) {
@@ -594,6 +595,7 @@ impl Agents {
         failure: Option<&str>,
     ) -> AppResult<()> {
         self.forget(session_id);
+        app.bots.forget_process(app, process_id);
         app.memory_push.forget(process_id);
         // An ended CLI can't work its todos; reconciliation would drop
         // these leases at the next start anyway.
@@ -831,6 +833,9 @@ impl Agents {
     /// a delivery, a task's output), which find nothing until it wakes.
     pub async fn command(&self, app: &App, process_id: &str, command: Command) -> AppResult<Value> {
         let session_id = self.live(process_id)?;
+        if matches!(command, Command::Interrupt) {
+            app.bots.mark_interrupted(process_id);
+        }
         if matches!(
             command,
             Command::Interrupt

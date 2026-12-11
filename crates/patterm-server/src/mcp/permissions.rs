@@ -271,6 +271,75 @@ impl Approvals {
         self.wait(app, process_id, ask, args).await
     }
 
+    /// Asks the user to approve creating a Psychoscript automation that uses
+    /// `shell`, `fetch`, or an `ask`-policy MCP/Patterm tool, binding the
+    /// approval view to the script source, input `args`, and working directory.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ask_automation(
+        &self,
+        app: &App,
+        process_id: &str,
+        name: &str,
+        trigger_summary: &str,
+        capabilities: &[String],
+        script: &str,
+        args: Option<&Value>,
+        cwd: Option<&str>,
+    ) -> Result<(), String> {
+        let id = format!("{APPROVAL_ID_PREFIX}{}", uuid::Uuid::new_v4());
+        let (decide, decision) = oneshot::channel();
+        let command = match args.filter(|value| !value.is_null()) {
+            Some(args) => {
+                let pretty = serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string());
+                format!("// args:\n{pretty}\n\n{script}")
+            }
+            None => script.to_owned(),
+        };
+        let permission = Permission {
+            id: id.clone(),
+            action: format!("Approve automation: {name}"),
+            tool_kind: Some("automation_create".to_owned()),
+            resources: capabilities.to_vec(),
+            once: Some(true),
+            always: Some(false),
+            always_label: None,
+            once_label: Some("Approve automation".to_owned()),
+            reject_label: Some("Deny".to_owned()),
+            detail: Some(trigger_summary.to_owned()),
+            command: Some(command),
+            cwd: cwd.map(str::to_owned),
+            patch: None,
+            plan: None,
+            feedback: Some(true),
+        };
+        lock(&self.pending).insert(
+            id.clone(),
+            Pending {
+                process_id: process_id.to_owned(),
+                server_key: "automation".to_owned(),
+                tool_name: "automation_create".to_owned(),
+                permission,
+                decide,
+            },
+        );
+        let _waiting = Waiting {
+            app,
+            approvals: self,
+            id,
+        };
+        changed(app.clone(), process_id.to_owned());
+        match decision.await {
+            Ok(Decision::Allow) => Ok(()),
+            Ok(Decision::Deny(Some(reason))) => {
+                Err(format!("User denied automation \"{name}\": {reason}"))
+            }
+            Ok(Decision::Deny(None)) => Err(format!("User denied automation \"{name}\".")),
+            Ok(Decision::Cancelled) | Err(_) => {
+                Err(format!("Approval for automation \"{name}\" was cancelled."))
+            }
+        }
+    }
+
     async fn wait(
         &self,
         app: &App,
@@ -347,13 +416,15 @@ impl Approvals {
                     .map(str::to_owned),
             ),
             PermissionReply::Always => {
-                set_tool_policy(
-                    &app.db,
-                    &pending.server_key,
-                    &pending.tool_name,
-                    Some(McpToolPolicy::Allow),
-                )
-                .await?;
+                if pending.permission.always != Some(false) {
+                    set_tool_policy(
+                        &app.db,
+                        &pending.server_key,
+                        &pending.tool_name,
+                        Some(McpToolPolicy::Allow),
+                    )
+                    .await?;
+                }
                 Decision::Allow
             }
             PermissionReply::Once => Decision::Allow,

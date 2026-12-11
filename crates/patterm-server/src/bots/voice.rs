@@ -52,6 +52,7 @@ static BACKGROUND_MESSAGE: LazyLock<Regex> = LazyLock::new(|| {
 pub struct Voice {
     phase: std::sync::Arc<Mutex<Phase>>,
     phase_changed: std::sync::Arc<tokio::sync::Notify>,
+    call_messages: Mutex<std::collections::HashMap<String, (String, std::time::Instant)>>,
 }
 
 impl Default for Voice {
@@ -59,6 +60,7 @@ impl Default for Voice {
         Self {
             phase: std::sync::Arc::default(),
             phase_changed: std::sync::Arc::new(tokio::sync::Notify::new()),
+            call_messages: Mutex::default(),
         }
     }
 }
@@ -373,6 +375,10 @@ impl Bots {
                         return;
                     }
                     task_app.bots.voice.phase_changed.notify_waiters();
+                    task_app
+                        .bots
+                        .start_voice_message(&task_app, &bot_id, &session.session_id, &call_id)
+                        .await;
                     tokio::spawn(voice_guard(
                         task_app.clone(),
                         guard_cancel,
@@ -545,9 +551,69 @@ impl Bots {
         let _ = call.cancel.send(());
         let _ = call.pump.await;
         self.command_realtime_stop(app, &session_id).await;
+        self.finish_voice_message(app, &call_id, "ended", None)
+            .await;
         self.settle_stopping(&process_id, &call_id);
         self.notify_closed(app, &bot_id, &call_id, client).await;
         emit(app, &bot_id).await;
+    }
+
+    async fn start_voice_message(
+        &self,
+        app: &App,
+        bot_id: &str,
+        session_id: &str,
+        call_id: &str,
+    ) {
+        let mut metadata = Map::new();
+        metadata.insert("callId".to_owned(), Value::from(call_id.to_owned()));
+        metadata.insert("status".to_owned(), Value::from("active"));
+        match crate::bots::messages::append(
+            app,
+            crate::bots::messages::NewMessage {
+                bot_id,
+                role: patterm_protocol::bots::BotMessageRole::Event,
+                channel: patterm_protocol::bots::BotMessageChannel::Voice,
+                text: "Voice call in progress",
+                metadata,
+                session_id: Some(session_id),
+                turn_started_at: None,
+            },
+        )
+        .await
+        {
+            Ok(msg) => {
+                super::lock(&self.voice.call_messages)
+                    .insert(call_id.to_owned(), (msg.id, std::time::Instant::now()));
+            }
+            Err(error) => {
+                tracing::warn!(bot = bot_id, %error, "failed to record voice call start");
+            }
+        }
+    }
+
+    async fn finish_voice_message(
+        &self,
+        app: &App,
+        call_id: &str,
+        status: &str,
+        reason: Option<&str>,
+    ) {
+        let entry = super::lock(&self.voice.call_messages).remove(call_id);
+        let Some((msg_id, started)) = entry else {
+            return;
+        };
+        let duration_secs = started.elapsed().as_secs();
+        let text = format_voice_call_label(status, duration_secs);
+        let mut patch = Map::new();
+        patch.insert("status".to_owned(), Value::from(status.to_owned()));
+        patch.insert("durationSecs".to_owned(), Value::from(duration_secs));
+        if let Some(reason) = reason {
+            patch.insert("reason".to_owned(), Value::from(reason.to_owned()));
+        }
+        if let Err(error) = crate::bots::messages::update(app, &msg_id, Some(&text), patch).await {
+            tracing::warn!(call = call_id, %error, "failed to update voice call end marker");
+        }
     }
 
     /// Releases `Phase::Stopping` once the native close and its pump have
@@ -640,6 +706,28 @@ impl Bots {
         let memory = memory::snapshot(&app.db, &caller, Some(VOICE_MEMORY_BYTES))
             .await
             .unwrap_or_default();
+        let recent = crate::bots::messages::recent_text(&app.db, &bot.id, 16)
+            .await
+            .unwrap_or_default();
+        if !recent.is_empty() {
+            let messages: Vec<patterm_protocol::conversation::Message> = recent
+                .into_iter()
+                .map(|msg| {
+                    let role = if msg.role == patterm_protocol::bots::BotMessageRole::User {
+                        patterm_protocol::conversation::Role::User
+                    } else {
+                        patterm_protocol::conversation::Role::Assistant
+                    };
+                    patterm_protocol::conversation::Message::new(
+                        msg.id,
+                        role,
+                        patterm_protocol::conversation::MessageKind::Text,
+                        msg.text,
+                    )
+                })
+                .collect();
+            return voice_brief(&messages, &agents, &memory);
+        }
         voice_brief(&conversation.snapshot.messages, &agents, &memory)
     }
 
@@ -724,6 +812,12 @@ impl Bots {
                     let call_id = call.call_id.clone();
                     let _ = call.cancel.send(());
                     let _ = call.pump.await;
+                    let reason = params
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    self.finish_voice_message(app, &call_id, "ended", reason.as_deref())
+                        .await;
                     self.settle_stopping(&call.process_id, &call.call_id);
                     emit(app, &bot_id).await;
                     Some(call_id)
@@ -866,6 +960,22 @@ pub(super) struct VoiceBriefAgent {
     pub name: String,
     pub project: Option<String>,
     pub activity: Option<String>,
+}
+
+pub(super) fn format_voice_call_label(status: &str, duration_secs: u64) -> String {
+    if status == "failed" {
+        return "Voice call failed".to_owned();
+    }
+    if duration_secs == 0 {
+        return "Voice call ended".to_owned();
+    }
+    let mins = duration_secs / 60;
+    let secs = duration_secs % 60;
+    if mins > 0 {
+        format!("Voice call · {mins}m {secs}s")
+    } else {
+        format!("Voice call · {secs}s")
+    }
 }
 
 pub(super) fn voice_brief(

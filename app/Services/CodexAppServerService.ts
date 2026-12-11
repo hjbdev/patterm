@@ -51,6 +51,7 @@ import type { RealtimeVoiceOptions } from './AssistantVoiceProfile';
 import { CODEX_MCP_PROXY_ENV, codexMcpOverrides as globalCodexMcpOverrides, readCodexNativeMcpConfig } from '../Harness/McpDelivery';
 import type { HarnessModel } from '../Harness/ModelCatalog';
 import { ipcPath } from '../Platform/Ipc';
+import { isVideoAttachment, videoNote } from './VideoAttachments';
 
 type JsonRecord = Record<string, unknown>;
 type RequestId = string | number;
@@ -2059,7 +2060,9 @@ function promptText(input: ResolvedIntegratedPrompt): string {
   }
   for (const attachment of input.attachments) {
     if (attachment.mime.startsWith('image/')) continue;
-    if (!containsPlainPath(text, attachment.path)) append.push(quotedPath(attachment.path));
+    // Codex takes no video, so it's told where the file is.
+    if (isVideoAttachment(attachment)) append.push(videoNote(attachment));
+    else if (!containsPlainPath(text, attachment.path)) append.push(quotedPath(attachment.path));
   }
   return [text.trim(), ...append].filter(Boolean).join(' ');
 }

@@ -90,7 +90,8 @@ export const botInput = z.object({
   // waiting for the user, in its purview, within the limits a parent agent
   // has. The user is still notified and can answer first.
   requests: z.boolean().default(false),
-  discord: botDiscordInput.default({})
+  discord: botDiscordInput.default({}),
+  pinned: z.boolean().default(false)
 }).superRefine((value, context) => {
   if (value.model === null && value.reasoning !== null) context.addIssue({ code: z.ZodIssueCode.custom, path: ['reasoning'], message: 'reasoning requires a model' });
   if (!harnessSupportsServiceTier(value.harness) && value.serviceTier !== null) context.addIssue({ code: z.ZodIssueCode.custom, path: ['serviceTier'], message: 'only Codex bots select a service tier' });

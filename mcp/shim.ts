@@ -289,6 +289,7 @@ const CORE_TOOLS = new Set([
   // Role-gated orchestration tools; only present in catalogues for callers
   // whose role exposes them (bots, assistant, parent agents).
   'stay_quiet',
+  'send_chat_message',
   'parent_request_reply',
   'agent_request_reply',
   'discord_reply',

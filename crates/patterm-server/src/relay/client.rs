@@ -549,6 +549,16 @@ pub async fn upload(
     let Some((host_name, host_id)) = target(&names, &[host.to_owned()], None)? else {
         return Ok(None);
     };
+    // The peer link carries at most 10 MiB, so a larger video stays here
+    // with a reason rather than failing on the way.
+    if bytes.len() > crate::uploads::MAX_UPLOAD_BYTES {
+        return Err(AppError::http(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "Files sent to an agent on {host_name} must be at most 10 MiB, videos included"
+            ),
+        ));
+    }
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
     let reply = app
         .peers

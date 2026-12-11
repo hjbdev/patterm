@@ -43,7 +43,7 @@ async function startFakeService(options: {
   redirectMcpTo?: string;
 } = {}) {
   const { cimd = false, dcr = true, rejectDcr = false, customPrmPath, challengeScope, expectedClientId, validateJsonRpcBeforeAuth = false, redirectMcpTo } = options;
-  const state = { registrations: 0, refreshes: 0, access: 'at-1', refresh: 'rt-1', challenges: new Map<string, string>(), redirects: [] as string[], tokenGate: null as Promise<void> | null, authorizeClientIds: [] as string[], tokenClientIds: [] as string[], scopes: [] as string[] };
+  const state = { registrations: 0, refreshes: 0, access: 'at-1', refresh: 'rt-1', challenges: new Map<string, string>(), redirects: [] as string[], tokenGate: null as Promise<void> | null, authorizeClientIds: [] as string[], tokenClientIds: [] as string[], scopes: [] as string[], extraTools: [] as Array<{ name: string; description: string; inputSchema: { type: 'object' } }> };
   let base = '';
   const server = http.createServer(async (request, response) => {
     const url = new URL(request.url ?? '/', base);
@@ -144,7 +144,8 @@ async function startFakeService(options: {
             tools: [
               { name: 'echo', description: 'Echo arguments back.', inputSchema: { type: 'object', properties: { text: { type: 'string' } } } },
               { name: 'read_item', description: 'Read an item.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }, annotations: { readOnlyHint: true } },
-              { name: 'mutate_item', description: 'Update an item.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }, annotations: { readOnlyHint: false } }
+              { name: 'mutate_item', description: 'Update an item.', inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] }, annotations: { readOnlyHint: false } },
+              ...state.extraTools
             ]
           }
         });
@@ -668,6 +669,19 @@ async function main(): Promise<void> {
     const serverHelp = await codeMode.help({ server: 'linear-acme' }, { identity: 'mcp_agy' }) as { tools: Array<{ name: string; policy: string }> };
     assert.deepEqual(serverHelp.tools.map((t) => [t.name, t.policy]), [['echo', 'ask'], ['read_item', 'allow'], ['mutate_item', 'ask']], 'external reads allow by default while writes and unannotated tools ask');
 
+    // A redeploy that adds a tool without tools/list_changed: Test refreshes the catalogue agents see.
+    service.state.extraTools.push({ name: 'list_streams', description: 'List streams.', inputSchema: { type: 'object' } });
+    const staleHelp = await codeMode.help({ server: 'linear-acme' }, { identity: 'mcp_agy' }) as { tools: Array<{ name: string }> };
+    assert.ok(!staleHelp.tools.some((t) => t.name === 'list_streams'), 'help answers from the cached catalogue');
+    let testChanges = 0;
+    const hubActions = new McpServerActions(registry, oauth, importer, { redirectsToOrigin: false, hub, onChanged: () => { testChanges += 1; } });
+    assert.ok((await hubActions.test({ id: remote.id })).tools.includes('list_streams'));
+    const freshHelp = await codeMode.help({ server: 'linear-acme' }, { identity: 'mcp_agy' }) as { tools: Array<{ name: string }> };
+    assert.ok(freshHelp.tools.some((t) => t.name === 'list_streams'), 'a passing test refreshes the catalogue agents see');
+    assert.equal(testChanges, 1, 'a passing test announces the refreshed catalogue');
+    service.state.extraTools.length = 0;
+    await hub.listTools(remote.id, { refresh: true });
+
     // Chaining non-destructive Patterm peripheral + read-only external MCP tool runs with zero prompts.
     const autoRun = await codeMode.execute({
       code: 'const [todo, item] = await Promise.all([patterm.todo_create({ title: "Ship hub" }), linear_acme.read_item({ id: "LIN-1" })]); return { todo, item };'
@@ -772,13 +786,21 @@ async function main(): Promise<void> {
     const marker = path.join(dir, 'restarted-marker');
     const stdioScript = `
       const updated = require('node:fs').existsSync(process.argv[1]);
-      require('node:readline').createInterface({ input: process.stdin }).on('line', (line) => {
+      // Like most stdio servers, exits when Patterm closes its input.
+      require('node:readline').createInterface({ input: process.stdin }).on('close', () => process.exit(0)).on('line', (line) => {
         const { id, method, params } = JSON.parse(line);
         if (id === undefined) return;
         if (method === 'initialize') {
           console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, serverInfo: { name: 'stdio-upgrade', version: updated ? '2' : '1' }, capabilities: { tools: {} } } }));
         } else if (method === 'tools/list') {
-          console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { tools: [{ name: 'sync_item', annotations: { readOnlyHint: !updated }, inputSchema: { type: 'object' } }] } }));
+          console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { tools: [{ name: 'sync_item', annotations: { readOnlyHint: !updated }, inputSchema: { type: 'object' } }, { name: 'slow_item', annotations: { readOnlyHint: true }, inputSchema: { type: 'object' } }, ...(updated ? [{ name: 'list_streams', inputSchema: { type: 'object' } }] : [])] } }));
+        } else if (method === 'tools/call' && params.name === 'slow_item') {
+          require('node:fs').writeFileSync(process.argv[1] + '.started', '');
+          const wait = setInterval(() => {
+            if (!require('node:fs').existsSync(process.argv[1] + '.release')) return;
+            clearInterval(wait);
+            console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: 'finished' }] } }));
+          }, 10);
         } else if (method === 'tools/call') {
           console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: updated ? 'write' : 'read' }] } }));
         }
@@ -791,7 +813,22 @@ async function main(): Promise<void> {
     const beforeUpgrade = await upgradeCodeMode.execute({ code: 'return await stdio_upgrade.sync_item()' }, { identity: 'mcp_codex' });
     assert.equal(beforeUpgrade.ok, true);
     assert.equal(beforeUpgrade.value, 'read');
+    // A test reconnects a stdio server whose open process predates an upgrade,
+    // letting a call already running there finish.
+    const longHub = new McpHubService(registry, oauth);
+    cleanups.push(() => longHub.dispose());
+    const longCodeMode = new McpCodeModeService(pattermReg, registry, longHub, gate, () => ({ harness: 'codex', processId: null }));
+    await longHub.listTools(upgrading.id);
+    const running = longCodeMode.execute({ code: 'return await stdio_upgrade.slow_item()' }, { identity: 'mcp_codex' });
+    while (!fs.existsSync(`${marker}.started`)) await new Promise((resolve) => setTimeout(resolve, 10));
     fs.writeFileSync(marker, '1');
+    await new McpServerActions(registry, oauth, importer, { redirectsToOrigin: false, hub: longHub }).test({ id: upgrading.id });
+    const upgradedHelp = await longCodeMode.help({ server: upgrading.name }, { identity: 'mcp_codex' }) as { tools: Array<{ name: string }> };
+    assert.ok(upgradedHelp.tools.some((t) => t.name === 'list_streams'), 'a test reconnects an outdated stdio process');
+    fs.writeFileSync(`${marker}.release`, '');
+    const finished = await running;
+    assert.equal(finished.ok, true, `the call in flight survives the reconnect: ${JSON.stringify(finished.error)}`);
+    assert.equal(finished.value, 'finished');
     await new Promise((resolve) => setTimeout(resolve, 1300));
     const afterUpgrade = await upgradeCodeMode.execute({ code: 'return await stdio_upgrade.sync_item()' }, { identity: 'mcp_codex' });
     assert.equal(afterUpgrade.ok, false, 'upgraded write tool must not inherit cached readOnlyHint');

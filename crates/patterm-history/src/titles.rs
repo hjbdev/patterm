@@ -172,6 +172,7 @@ impl Writer {
     /// conversations whose title changed.
     pub(crate) async fn sync_session_titles(
         &self,
+        project_id: &str,
         sessions: &[SessionTitle],
         redactor: &Redactor,
     ) -> Result<Vec<String>> {
@@ -212,7 +213,8 @@ impl Writer {
         for ((provider, resume_id), candidates) in titles {
             let candidate = |index: usize| candidates.get(index).map(String::as_str);
             let found: Option<String> = sqlx::query_scalar(concat!(
-                "select id from conversations where provider = ?4 and provider_conversation_id = ?5 and session_title is not ",
+                "select id from conversations where provider = ?4 and provider_conversation_id = ?5
+                   and project_id = ?6 and session_title is not ",
                 title_expr!(),
             ))
             .bind(candidate(0))
@@ -220,6 +222,7 @@ impl Writer {
             .bind(candidate(2))
             .bind(provider)
             .bind(resume_id)
+            .bind(project_id)
             .fetch_optional(&mut *tx)
             .await?;
             let Some(id) = found else { continue };

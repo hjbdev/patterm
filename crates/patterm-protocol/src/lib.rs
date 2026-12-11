@@ -4,6 +4,7 @@
 
 pub mod agents;
 pub mod auto_summaries;
+pub mod automations;
 #[cfg(test)]
 mod bindings;
 pub mod bots;

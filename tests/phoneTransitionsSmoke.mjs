@@ -91,13 +91,13 @@ test('a phone slides deeper pages in and shallower ones out, unless the browser 
   await router.push('/projects/p1/todos');
   await router.push('/projects/p1/todos/t1');
   await settled();
-  assert.deepEqual(directions(), ['push', 'pop', 'push', 'push', 'push'], 'each Library page opens deeper, and a record deeper still');
+  assert.deepEqual(directions(), ['push', 'pop', 'push', 'push'], 'switching tabs swaps in place, each Library page opens deeper, and a record deeper still');
 
   // The browser animates its own back, such as Safari's edge swipe, before
   // the popstate the router hears.
   popstate({ hasUAVisualTransition: true });
   await back(router);
-  assert.equal(transitions.length, 5, 'a back the browser animated is left alone');
+  assert.equal(transitions.length, 4, 'a back the browser animated is left alone');
   popstate({ hasUAVisualTransition: false });
   await back(router);
   await settled();
@@ -105,12 +105,12 @@ test('a phone slides deeper pages in and shallower ones out, unless the browser 
 
   media.reducedMotion = true;
   await router.push('/projects/p1');
-  assert.equal(transitions.length, 6, 'reduced motion switches pages at once');
+  assert.equal(transitions.length, 5, 'reduced motion switches pages at once');
   media.reducedMotion = false;
 
   layoutChanged({ matches: false });
   await router.push('/projects/p1/agents/a1');
-  assert.equal(transitions.length, 6, 'wider layouts keep the list beside the page');
+  assert.equal(transitions.length, 5, 'wider layouts keep the list beside the page');
   layoutChanged({ matches: true });
 });
 
@@ -149,10 +149,10 @@ test('a navigation that overtakes a running transition skips it quietly', async 
   const toAgent = router.push('/projects/p1/agents/a1');
   for (let step = 0; step < 200 && !transitions.length; step += 1) await Promise.resolve();
   assert.equal(transitions.length, 1, 'the agent transition is waiting for its update');
-  await router.push('/projects/p1/library');
+  await router.push('/projects/p1/todos');
   await toAgent;
   await settled();
-  assert.equal(router.currentRoute.value.name, 'library');
+  assert.equal(router.currentRoute.value.name, 'todos');
   assert.deepEqual(directions(), ['push', 'push']);
   assert.equal(document.documentElement.dataset.phoneNavigation, undefined);
   assert.deepEqual(unhandled, [], 'the skipped transition rejects nothing unhandled');

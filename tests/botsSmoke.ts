@@ -26,6 +26,7 @@ import type { TerminalService } from '../app/Services/TerminalService';
 import { TimelineService } from '../app/Services/TimelineService';
 import { botHidden, botHomeProjectId, botLine, botLinkTarget, botRows, botShownIn, hiddenFromBot, isGlobalBot } from '../resources/js/lib/bots';
 import { randomLook } from '../resources/js/lib/faces';
+import { chatRows, confirmLocal, localMessage, rowKey, upsertMessage, withLocalRows } from '../resources/js/lib/botChat';
 import type { ProjectWorkbench, SessionRecord } from '../resources/js/types';
 import { createTestMcpRegistry } from './fixtures/McpRegistryFixture';
 import { removeTree } from './fixtures/TempTree';
@@ -36,6 +37,39 @@ const bot = (id: string, name: string, extra: Partial<Bot> = {}): Bot => botInpu
 });
 
 async function main(): Promise<void> {
+  // Bot chat: a sent message keeps one row from the optimistic bubble to the
+  // server's copy, whichever of the reply and the live event lands first.
+  {
+    const at = (minute: number) => `2026-12-08T10:${String(minute).padStart(2, '0')}:00.000Z`;
+    const stored = (id: string, minute: number, role: 'user' | 'bot', clientMessageId?: string) => ({
+      id, botId: 'assistant', role, channel: 'patterm' as const, text: id, metadata: clientMessageId ? { clientMessageId } : {}, createdAt: at(minute)
+    });
+    const local = localMessage('assistant', 'c1', ' hi ', [{ path: '/tmp/a.png', name: 'a.png' }], at(3));
+    assert.equal(local.text, 'hi');
+    assert.equal(rowKey(local), 'c1');
+    let list = [stored('m1', 1, 'bot'), local];
+    const confirmed = stored('msg_9', 3, 'user', 'c1');
+    list = upsertMessage(list, confirmed);
+    assert.deepEqual(list.map((m) => m.id), ['m1', 'msg_9']);
+    // The second copy finds the row already there.
+    list = upsertMessage(list, confirmed);
+    assert.deepEqual(list.map((m) => m.id), ['m1', 'msg_9']);
+    assert.equal(rowKey(list[1]!), 'c1');
+    // A reload keeps sends still on their way and drops ones the server has.
+    const pendingRow = localMessage('assistant', 'c2', 'later', [], at(4));
+    assert.deepEqual(withLocalRows([stored('m1', 1, 'bot'), confirmed], [stored('m1', 1, 'bot'), local, pendingRow]).map((m) => m.id), ['m1', 'msg_9', 'local:c2']);
+    // A peer host that doesn't keep client IDs: its reply still replaces the
+    // row sent, and if its live event got there first the local row goes.
+    const legacy = stored('msg_old', 4, 'user');
+    assert.deepEqual(confirmLocal([pendingRow], 'c2', legacy).map((m) => [m.id, rowKey(m)]), [['msg_old', 'c2']]);
+    assert.deepEqual(confirmLocal([pendingRow, legacy], 'c2', legacy).map((m) => m.id), ['msg_old']);
+    // Runs: same sender within five minutes joins; a quarter hour apart stamps.
+    const rows = chatRows([stored('a', 0, 'user'), stored('b', 2, 'user'), stored('c', 3, 'bot'), stored('d', 30, 'bot')], (iso) => iso.slice(0, 10), () => 'Today');
+    assert.deepEqual(rows.map((r) => [r.stamp, r.joinsAbove, r.endsRun]), [[true, false, false], [false, true, true], [false, false, true], [true, false, true]]);
+    assert.equal(rows[0]!.dayLabel, 'Today');
+    assert.equal(rows[3]!.dayLabel, '');
+  }
+
   // Avatars: one emoji, a small picture, and the kind's own field.
   assert.equal(isSingleEmoji('🦊'), true);
   assert.equal(isSingleEmoji('👩‍💻'), true, 'a joined emoji is one character');
@@ -61,6 +95,7 @@ async function main(): Promise<void> {
   assert.equal(seeded.voice.enabled, true);
   assert.equal(seeded.digests, true);
   assert.equal(seeded.focus, true);
+  assert.equal(seeded.pinned, false);
   // Its settings from before it was a bot carry over.
   const legacySettings = { enabled: false, voice: 'cove', presetId: 'preset_codex_fast', forwardNotifications: false, voiceProfile: 'patterm', voiceAcknowledgements: 'off', userName: 'Sam', memoryEnabled: true, memoryBudgetTokens: 8000 };
   const legacy = readBotSettings({}, legacySettings);
@@ -95,6 +130,8 @@ async function main(): Promise<void> {
   assert.equal(restartNeed(fable, { ...fable, model: 'opus' }), 'settings');
   assert.equal(restartNeed(fable, { ...fable, instructions: 'Be terse.' }), 'settings');
   assert.equal(restartNeed(fable, { ...fable, avatar: { ...fable.avatar, look: randomLook(2) } }), null);
+  assert.equal(restartNeed(fable, { ...fable, pinned: true }), null);
+  assert.equal(parseBotSettings({ bots: [{ ...fable, pinned: true }] }, seeded, presets).bots[1]?.pinned, true);
   // From Settings, a browser takes control of the bot's session before it
   // restarts it, and lets go afterwards; the desktop restarts directly.
   const calls: string[] = [];
@@ -151,7 +188,7 @@ async function main(): Promise<void> {
   delete globals.window;
   // Bots saved before these options read with them off.
   const older = readBotSettings({ bots: [{ id: 'b1', name: 'Fable', presetId: 'preset_default_claude', avatar: { kind: 'face', look, emoji: null, picture: null }, purview: { kind: 'none' }, instructions: '', memory: true }] }).bots[1]!;
-  assert.deepEqual([older.enabled, older.voice.enabled, older.digests, older.focus, older.memoryBudgetTokens], [true, false, false, false, 4000]);
+  assert.deepEqual([older.enabled, older.voice.enabled, older.digests, older.focus, older.memoryBudgetTokens, older.pinned], [true, false, false, false, 4000, false]);
 
   // Purview: none, chosen projects, or all.
   assert.equal(purviewAllows({ kind: 'none' }, 'p'), false);
@@ -638,6 +675,10 @@ async function main(): Promise<void> {
   const [row] = botRows({ bots: [bot('fable', 'Fable')], userName: null }, projects, [botsProject]);
   assert.equal(row!.session?.id, 'bot');
   assert.equal(row!.activity?.subagents.working, 1);
+  // Only the chat's typing presence turns the ring, not a working helper.
+  assert.equal(row!.responding, false);
+  assert.equal(botRows({ bots: [bot('fable', 'Fable')], userName: null }, projects, [botsProject], { fable: { botId: 'fable', active: true } })[0]!.responding, true);
+  assert.equal(botRows({ bots: [bot('fable', 'Fable')], userName: null }, projects, [botsProject], { fable: { botId: 'fable', active: false } })[0]!.responding, false);
   assert.equal(row!.waitingHelper?.id, 'deep');
   assert.equal(row!.waitingHelperProjectId, 'p');
   assert.equal(row!.line, 'A helper is waiting: Deploy to production?');

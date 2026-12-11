@@ -2,7 +2,7 @@ import { clipboard, dialog, shell, type IpcMain, type IpcMainInvokeEvent } from 
 import { z } from 'zod';
 import type { PattermApplication } from '../app/App';
 import { ClientConversationSubscriptions, updateConversationSubscription } from '../app/Http/ClientConversationSubscriptions';
-import { MAX_UPLOAD_BYTES, UploadService } from '../app/Http/UploadService';
+import { MAX_VIDEO_BYTES, UploadService } from '../app/Http/UploadService';
 import { browserToolsOnly, registerApplicationRoutes } from './application';
 import { readIntegrated, relayingRegistrar } from './remote';
 
@@ -15,7 +15,7 @@ const uploadPayload = z.object({
   bytes: z.custom<ArrayBuffer | Uint8Array>(
     (value) => value instanceof ArrayBuffer || value instanceof Uint8Array,
     { message: 'Expected file bytes' }
-  ).refine((value) => value.byteLength <= MAX_UPLOAD_BYTES, { message: 'Files must be at most 10 MiB' })
+  ).refine((value) => value.byteLength <= MAX_VIDEO_BYTES, { message: 'Files must be at most 10 MiB, or 100 MiB for an MP4, QuickTime or WebM video' })
 });
 
 export function registerIpcRoutes(ipcMain: IpcMain, application: PattermApplication, uploadsDirectory: string): void {

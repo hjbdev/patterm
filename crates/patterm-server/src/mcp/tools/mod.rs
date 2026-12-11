@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod assistant;
 pub mod attention;
+pub mod automations;
 pub mod browser;
 pub mod conversation;
 pub mod coordination;

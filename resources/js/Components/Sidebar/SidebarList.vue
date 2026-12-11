@@ -36,30 +36,31 @@
       </Button>
     </div>
 
-    <div ref="list" class="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-0.5 pb-2 [scrollbar-width:thin]" @keydown="onKeydown">
-      <!-- Mobile triage controls scroll with the list so nothing crowds the list. -->
-      <div v-if="placement === 'phone'" class="flex items-center gap-1.5 px-1.5 pb-2 pt-1">
-        <button
-          type="button"
-          class="flex h-8 items-center rounded-lg px-2.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          :class="!onlyWaiting ? 'bg-white/[0.1] text-foreground' : 'text-muted-foreground hover:bg-white/[0.06] hover:text-foreground'"
-          :aria-pressed="!onlyWaiting"
-          @click="onlyWaiting = false"
-        >
-          All
+    <div ref="list" class="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-0.5 pb-2 [scrollbar-width:thin]" :data-phone-scroll="placement === 'phone' ? '' : undefined" @keydown="onKeydown">
+      <!-- A phone's controls: one row that scrolls with the list. The list's
+           title opens its view options, as on desktop; a project opened from
+           Projects goes back to them. Needs you sits on the list's first line. -->
+      <div v-if="placement === 'phone'" class="flex items-center px-1">
+        <button v-if="!sidebar.allAgents.value" type="button" :class="PHONE_ACTION" aria-label="Back to Projects" @click="router.push({ name: 'projects' })">
+          <ChevronLeft class="h-6 w-6" />
         </button>
-        <button
-          type="button"
-          class="flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-          :class="onlyWaiting ? 'bg-amber-400/15 text-amber-300' : 'text-muted-foreground hover:bg-white/[0.06] hover:text-foreground'"
-          :aria-pressed="onlyWaiting"
-          @click="onlyWaiting = true"
-        >
-          <span>Needs you</span>
-          <span v-if="waitingCount > 0" class="tabular-nums text-[12px]" :class="onlyWaiting ? 'text-amber-200' : 'text-amber-400'">{{ waitingCount }}</span>
+        <div class="min-w-0">
+          <SidebarViewOptions :label="sidebar.allAgents.value ? 'Threads' : sidebar.projectName.value" trigger-class="h-11 max-w-full px-2 text-[15px] font-semibold text-foreground" />
+        </div>
+        <span class="min-w-1 flex-1" />
+        <button type="button" :class="PHONE_ACTION" aria-label="Search or jump to" @click="openCommandPalette?.()">
+          <Search class="h-[19px] w-[19px]" />
         </button>
-        <span class="flex-1" />
-        <SidebarViewOptions trigger-class="h-8 w-8 rounded-lg" />
+        <NotificationTray trigger-class="h-11 w-11 rounded-lg [&_svg]:h-[19px] [&_svg]:w-[19px]" />
+        <button type="button" :class="[PHONE_ACTION, 'text-foreground', launchPointed && 'launch-pulse']" aria-label="New conversation" @click="openNewConversation()">
+          <SquarePen class="h-[19px] w-[19px]" />
+        </button>
+      </div>
+      <div v-if="placement === 'phone' && entries[0]?.kind !== 'day'" class="flex items-center pl-3">
+        <span class="flex-1 text-[13px] text-muted-foreground">{{ onlyWaiting ? 'Needs you' : sidebar.allAgents.value ? 'All threads' : 'Agents' }}</span>
+        <button type="button" :class="PHONE_NEEDS" :aria-pressed="onlyWaiting" :aria-label="`Needs you, ${waitingCount}`" @click="onlyWaiting = !onlyWaiting">
+          <StatusIcon :spec="activityIcon('question')" class="h-3.5 w-3.5" />{{ onlyWaiting ? 'Show all' : 'Needs you' }}<span v-if="waitingCount > 0 && !onlyWaiting" class="tabular-nums text-amber-400">{{ waitingCount }}</span>
+        </button>
       </div>
 
       <!-- Bots come first and scroll naturally with the list. -->
@@ -76,20 +77,20 @@
       <TransitionGroup tag="div" :css="false" @enter="expandIn" @leave="collapseOut">
         <template v-for="entry in entries" :key="entry.key">
           <div v-if="entry.kind === 'divider'" data-sidebar-slide class="mx-2 my-2 border-t border-white/[0.06]" />
-          <!-- Grouped by project, All agents first splits by day of last activity.
-               A day folds to its count, its projects' logos, and who needs you. -->
+          <!-- Grouped by day, All agents splits by day of last activity.
+               A day folds to its count, its projects' logos, and who needs you.
+               On a phone, the first day's line also holds Needs you. -->
+          <div v-else-if="entry.kind === 'day'" data-sidebar-slide class="flex items-center" :class="entry.first ? '' : 'mt-2'">
           <button
-            v-else-if="entry.kind === 'day'"
             type="button"
-            data-sidebar-slide
             data-sidebar-row
             data-day
             :data-row-key="entry.key"
             :data-node="entry.key"
             data-expandable="true"
             :data-expanded="String(entry.open)"
-            class="group/day flex h-8 w-full items-center gap-1.5 rounded-tab px-2 text-left text-[13.5px] font-semibold transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            :class="entry.first ? '' : 'mt-2'"
+            class="group/day flex min-w-0 flex-1 items-center gap-1.5 rounded-tab px-2 text-left text-[13.5px] font-semibold transition-colors hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            :class="placement === 'phone' ? 'h-11' : 'h-8'"
             :aria-expanded="entry.open"
             @click="setDayOpen(entry.day.id, !entry.open)"
           >
@@ -102,6 +103,10 @@
             </span>
             <span class="text-[12px] font-normal tabular-nums text-muted-foreground transition-opacity" :class="!entry.open && FOLDED_DAY">{{ entry.count }}</span>
           </button>
+          <button v-if="placement === 'phone' && entry.first" type="button" :class="PHONE_NEEDS" :aria-pressed="onlyWaiting" :aria-label="`Needs you, ${waitingCount}`" @click="onlyWaiting = !onlyWaiting">
+            <StatusIcon :spec="activityIcon('question')" class="h-3.5 w-3.5" />{{ onlyWaiting ? 'Show all' : 'Needs you' }}<span v-if="waitingCount > 0 && !onlyWaiting" class="tabular-nums text-amber-400">{{ waitingCount }}</span>
+          </button>
+          </div>
           <div v-else-if="entry.kind === 'heading'" data-sidebar-slide class="flex h-7 items-center gap-2 px-2 text-[12.5px] font-medium text-muted-foreground" :class="entry.first ? '' : 'mt-3'">
             <span class="flex-1">{{ entry.label }}</span>
             <span class="tabular-nums">{{ entry.count }}</span>
@@ -181,10 +186,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, provide, ref, watch } from 'vue';
+import { computed, inject, nextTick, onBeforeUnmount, provide, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useHarnessLaunchesFor } from '../../Composables/useHarnessLaunch';
-import { ChevronRight, Plus, TerminalSquare } from 'lucide-vue-next';
+import { ChevronLeft, ChevronRight, Plus, Search, SquarePen, TerminalSquare } from 'lucide-vue-next';
+import NotificationTray from '../NotificationTray.vue';
+import StatusIcon from '../StatusIcon.vue';
+import { activityIcon } from '../../lib/statusIcons';
+import { openCommandPaletteKey } from '../../lib/commandPalette';
 import { isFolderKey, layoutEntries, type LayoutEntry, type StripTab, type TabFolder } from '../../lib/tabStrip';
 import { launchPointed } from '../../lib/launchPointer';
 import { newConversationShortcut } from '../../lib/newConversation';
@@ -244,6 +253,9 @@ function openNewConversation(projectId = sidebar.projectId.value): void {
 }
 
 const toggleTerminals = useSidebarTerminals();
+const openCommandPalette = inject(openCommandPaletteKey, null);
+const PHONE_ACTION = 'relative flex h-11 w-11 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
+const PHONE_NEEDS = 'flex h-11 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-muted-foreground transition-colors aria-pressed:text-amber-300 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring';
 
 // `bots: false` leaves bots to their own list; `title` names the list instead
 // of the project or All agents.
@@ -276,9 +288,10 @@ const snoozedProjects = computed(() => sidebar.allAgents.value
   ? sidebar.projects.value.filter((project) => projectSnoozed(project) && projectShown(allAgentsState, project.id))
   : []);
 
-// All agents groups by day of last activity, then project, unless you'd
-// rather sort them yourself.
-const byDay = computed(() => sidebar.allAgents.value && expansion.view.value.groupByProject);
+// All agents groups by day of last activity, and optionally project within
+// each day, unless you'd rather sort them yourself.
+const byDay = computed(() => sidebar.allAgents.value && expansion.view.value.groupByDay);
+const byProject = computed(() => byDay.value && expansion.view.value.groupByProject);
 const sorted = computed(() => expansion.view.value.sortByActivity);
 // Checked each minute, so the days roll over at midnight and after sleep.
 const today = ref(startOfDay(Date.now()));
@@ -328,21 +341,24 @@ const groups = computed<Group[]>(() => {
   const open = sorted.value ? sortEntriesByActivity(placed) : placed;
   const item = (entry: LayoutEntry): Item => entry.kind === 'tab' ? entry.tab : entry;
   const rest: Group[] = byDay.value
-    ? groupsByDay(open).map(({ day, project, items }) => ({ id: `project:${project.id}@${day.id}`, label: null, project, day, items: items.map(item), sortable: !sorted.value }))
+    ? groupsByDay(open).map(({ day, project, items }) => ({ id: project ? `project:${project.id}@${day.id}` : `day@${day.id}`, label: null, ...(project ? { project } : {}), day, items: items.map(item), sortable: !sorted.value }))
     : expansion.view.value.groupByStatus
     ? SIDEBAR_STATUSES.map(({ id, label }) => ({ id, label, items: open.filter((entry) => entryStatus(entry) === id).map(item), sortable: !sorted.value }))
     : [{ id: 'open', label: null, items: open.map(item), sortable: !sorted.value }];
   const snoozed = { id: 'snoozed', label: 'Snoozed', items: onlyWaiting.value ? [] : sidebar.tabs.value.filter((tab) => tab.kind === 'agent' && tabSnoozed(tab) && (!hideWorking || !isWorkingTab(tab))), sortable: false };
   return [...rest, snoozed].filter((group) => group.items.length);
 });
-// Newest day first; within each day, projects in their order, and each
-// project's rows in the order given.
-function groupsByDay(entries: LayoutEntry[]): Array<{ day: ActivityDay; project: ProjectSummary; items: LayoutEntry[] }> {
+// Newest day first; within each day, the rows in the order given, or split
+// into projects in their order.
+function groupsByDay(entries: LayoutEntry[]): Array<{ day: ActivityDay; project?: ProjectSummary; items: LayoutEntry[] }> {
   const owner = emptyFolderOwner(sidebar.layout.value, sidebar.tabs.value, sidebar.projects.value, sidebar.projectOf);
   const dayOf = new Map(entries.map((entry) => [entry.key, activityDay(entryActivityAt(entry), today.value)]));
   const days = [...new Map([...dayOf.values()].sort((a, b) => a.rank - b.rank).map((day) => [day.id, day])).values()];
-  return days.flatMap((day) => groupEntriesByProject(entries.filter((entry) => dayOf.get(entry.key)?.id === day.id), sidebar.projects.value, sidebar.projectOf, owner)
-    .map(({ project, items }) => ({ day, project, items })));
+  return days.flatMap((day) => {
+    const items = entries.filter((entry) => dayOf.get(entry.key)?.id === day.id);
+    if (!byProject.value) return [{ day, items }];
+    return groupEntriesByProject(items, sidebar.projects.value, sidebar.projectOf, owner).map(({ project, items }) => ({ day, project, items }));
+  });
 }
 
 type Entry =
@@ -368,7 +384,11 @@ function dayEntry(day: ActivityDay, first: boolean, open: boolean): Entry {
     waiting: tabs.filter((tab) => tab.kind === 'agent' && Boolean(sidebar.familyAttention(tab.family))).length,
     first,
     open,
-    projects: sameDay.flatMap((group) => group.project ? [group.project] : [])
+    // A folded day shows its projects' logos, in list order.
+    projects: [...new Map(tabs.flatMap((tab) => {
+      const project = sidebar.projectOf(tab);
+      return project ? [[project.id, project] as const] : [];
+    })).values()]
   };
 }
 // The newest day holding agents, which starts open; an empty folder's day

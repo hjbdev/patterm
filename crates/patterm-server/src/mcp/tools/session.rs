@@ -2,7 +2,6 @@
 //! pins on itself (`status_set`, `status_label_list`,
 //! `status_label_create`).
 
-use axum::http::StatusCode;
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::status_labels::{StatusLabel, StatusLabelColor};
 use schemars::JsonSchema;
@@ -11,6 +10,7 @@ use serde_json::{Value, json};
 
 use crate::error::{AppError, AppResult};
 use crate::mcp::{Call, Registry};
+use crate::processes::{self, RenameSource};
 use crate::status_labels::{self, Source};
 
 pub fn register(registry: &mut Registry) {
@@ -21,6 +21,7 @@ pub fn register(registry: &mut Registry) {
             "Rename your own agent session to describe your current work. Discards renames after a user sets the title.",
         )
         .usage(&["Requires authenticated agent identity. Returns {renamed:false,reason:\"user_override\"} when the user has renamed this session. The override persists across application restarts."])
+        .changes(&[])
         .handle(rename);
     registry
         .tool(
@@ -79,49 +80,19 @@ struct Rename {
     name: String,
 }
 
-/// An agent's rename gives way to the user's: once the user has named the
-/// session (`display_name`), the agent's title is kept aside.
 async fn rename(call: Call, args: Rename) -> AppResult<Value> {
-    let trimmed = args.name.trim();
-    if trimmed.is_empty() || trimmed.chars().count() > 500 {
-        return Err(AppError::http(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "A name needs 1 to 500 characters",
-        ));
+    if processes::rename(
+        &call.app,
+        &call.caller.session_id,
+        &args.name,
+        RenameSource::Agent,
+    )
+    .await?
+    {
+        Ok(json!({ "renamed": true }))
+    } else {
+        Ok(json!({ "renamed": false, "reason": "user_override" }))
     }
-    let caller = &call.caller;
-    let mut tx = call.app.db.begin().await?;
-    let display_name: Option<String> =
-        sqlx::query_scalar::<_, Option<String>>("select display_name from sessions where id = ?")
-            .bind(&caller.session_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .flatten();
-    if display_name.is_some() {
-        return Ok(json!({ "renamed": false, "reason": "user_override" }));
-    }
-    sqlx::query("update sessions set auto_title = ? where id = ?")
-        .bind(trimmed)
-        .bind(&caller.session_id)
-        .execute(&mut *tx)
-        .await?;
-    if let Some(process_id) = &caller.process_id {
-        let renamed = sqlx::query("update processes set name = ?, updated_at = ? where id = ?")
-            .bind(trimmed)
-            .bind(crate::time::now_iso())
-            .bind(process_id)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-        if renamed == 0 {
-            return Err(AppError::http(
-                StatusCode::NOT_FOUND,
-                format!("unknown process: {process_id}"),
-            ));
-        }
-    }
-    tx.commit().await?;
-    Ok(json!({ "renamed": true }))
 }
 
 #[derive(Deserialize, JsonSchema)]

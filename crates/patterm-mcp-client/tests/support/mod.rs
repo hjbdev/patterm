@@ -62,6 +62,8 @@ pub struct Config {
     pub expire_sessions: bool,
     /// `tools/call` returns more than the response cap.
     pub oversized: bool,
+    /// How long `tools/call` takes to answer.
+    pub call_delay: Duration,
 }
 
 impl Default for Config {
@@ -79,6 +81,7 @@ impl Default for Config {
             bare_401: false,
             expire_sessions: false,
             oversized: false,
+            call_delay: Duration::ZERO,
         }
     }
 }
@@ -93,6 +96,8 @@ pub struct Evidence {
     pub exchanges: usize,
     pub initialises: usize,
     pub calls: usize,
+    /// `tools/call` requests received, before [`Config::call_delay`].
+    pub calls_started: usize,
     pub lists: usize,
     pub rejected_bearers: usize,
     pub unauthenticated: usize,
@@ -384,6 +389,14 @@ async fn token(mock: &Mock, headers: &HeaderMap, body: &[u8]) -> Response {
 }
 
 async fn mcp(mock: &Mock, method: &Method, headers: &HeaderMap, body: &[u8]) -> Response {
+    if body.windows(12).any(|window| window == b"\"tools/call\"") {
+        let delay = {
+            let mut state = mock.state.lock().unwrap();
+            state.evidence.calls_started += 1;
+            state.config.call_delay
+        };
+        tokio::time::sleep(delay).await;
+    }
     let base = mock.base.clone();
     let bearer = headers
         .get(header::AUTHORIZATION)

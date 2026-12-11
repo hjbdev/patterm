@@ -52,11 +52,16 @@ curl -fsSL https://github.com/hjbdev/patterm/releases/latest/download/install.sh
 patterm
 ```
 
-Upgrading an existing TypeScript Patterm install on Linux:
+To upgrade a Linux install from 0.6.0 or earlier, finish active work and quit
+Patterm before running the one-time TypeScript-to-Rust migration:
 
 ```sh
 curl -fsSL https://github.com/hjbdev/patterm/releases/latest/download/install.sh | bash -s -- --migrate
 ```
+
+Keep the `.ts-backup-*` directory beside your Patterm data until you have
+verified the migrated install. See the [migration notes](https://github.com/hjbdev/patterm/blob/v0.7.0/scripts/release/notes.md#upgrading-on-linux)
+for disk space, wrapped secrets and paired hosts.
 
 Install and sign in to the agent CLIs you want to use separately. Add a project
 folder, then use **+** to open a new conversation (or Ctrl+N in the desktop
@@ -129,6 +134,9 @@ versions in Settings › Figures. Local agents can use `stay_quiet` to finish a
 turn without a turn-finished notification.
 
 ### Rolling back an update
+
+For the one-time TypeScript-to-Rust migration, follow the
+[migration rollback notes](https://github.com/hjbdev/patterm/blob/v0.7.0/scripts/release/notes.md#upgrading-on-linux).
 
 `install.sh` unpacks each release into `~/.local/share/patterm/versions/<version>`
 and points `~/.local/share/patterm/current` at the one in use. It keeps the

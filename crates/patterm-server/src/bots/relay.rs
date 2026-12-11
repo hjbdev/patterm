@@ -22,7 +22,7 @@ use patterm_protocol::notifications::{
 };
 use serde_json::json;
 
-use super::emit;
+use super::{emit, settings};
 use super::inbox::{self, FocusAuthority, Input, Kind};
 use crate::agent_messages::{Typed, type_into};
 use crate::agents;
@@ -300,6 +300,71 @@ impl Relay {
     /// Gives a routine's report to a bot. A Focus hold carries the immutable
     /// source scope and dedupe key; a definite refusal is returned so the
     /// caller can fall back to the user.
+    /// Delivers a fired automation prompt to `bot_id`, holding in Focus inbox
+    /// if Focus mode is enabled, otherwise sending with `TurnOrigin::Background`.
+    pub async fn deliver_automation_prompt(
+        &self,
+        app: &App,
+        bot_id: &str,
+        automation_id: &str,
+        automation_name: &str,
+        project_id: Option<&str>,
+        prompt: &str,
+    ) -> AppResult<patterm_protocol::agents::AgentSent> {
+        let Some(bot) = settings::bot(&app.db, bot_id).await? else {
+            return Err(AppError::refused(format!("unknown bot: {bot_id}")));
+        };
+        if !bot.enabled {
+            return Err(AppError::refused(format!("bot {} is disabled", bot.name)));
+        }
+        let scope = match project_id {
+            Some(pid) => format!("project:{pid}"),
+            None => "workspace".to_owned(),
+        };
+        if !notification_allowed(&bot, Some(&scope)) {
+            return Err(AppError::refused(format!(
+                "bot {} is not permitted to access scope {scope}",
+                bot.name
+            )));
+        }
+        let dedupe_key = format!("automation:{automation_id}:{}", uuid::Uuid::new_v4());
+        let held = inbox::hold_for(
+            &app.db,
+            bot_id,
+            Input {
+                kind: Kind::Timer,
+                source_process_id: None,
+                source_scope: scope.clone(),
+                source_scopes: Vec::new(),
+                title: format!("Automation: {automation_name}"),
+                body: prompt.to_owned(),
+                dedupe_key: Some(dedupe_key),
+            },
+        )
+        .await?;
+        if held {
+            self.launched(app, bot_id);
+            return Ok(patterm_protocol::agents::AgentSent {
+                delivery: patterm_protocol::agents::DeliveryOutcome::Held,
+                message_id: None,
+                error: None,
+            });
+        }
+        let process_id = match app.bots.current_process(&app.db, bot_id).await? {
+            Some(pid) => pid,
+            None => app
+                .bots
+                .ensure(app, bot_id, false)
+                .await?
+                .process_id
+                .ok_or_else(|| AppError::refused(format!("bot {} could not start", bot.name)))?,
+        };
+        let text = format!("[Patterm automation \"{automation_name}\"]\n{prompt}");
+        app.agents
+            .send_scoped(app, &process_id, &text, vec![scope], None)
+            .await
+    }
+
     pub async fn deliver_routine_report(
         &self,
         app: &App,

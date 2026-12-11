@@ -52,7 +52,7 @@
               :aria-current="activeBotId === botRow.bot.id ? 'page' : undefined"
               @click="openBot(botRow.bot.id)"
             >
-              <BotAvatar :avatar="botRow.bot.avatar" :size="20" :activity="botRow.activity" />
+              <BotAvatar :avatar="botRow.bot.avatar" :size="20" :activity="botRow.activity" :responding="botRow.responding" />
               <UnreadDot v-if="botUnread(botRow)" class="absolute right-0.5 top-0.5" :urgency="botUnread(botRow)" />
               <span v-if="botRow.waitingHelper" class="absolute bottom-0.5 right-0.5 h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden="true" />
             </button>
@@ -259,9 +259,10 @@ const waitingCount = computed(() => sidebar.tabs.value.filter((tab) => !tabSnooz
 
 const activeBotId = computed(() => route.name === 'bot' ? String(route.params.botId) : null);
 const shownBots = computed(() => {
-  if (sidebar.allAgents.value) return botRows.value;
+  const unpinned = botRows.value.filter((row) => !row.bot.pinned);
+  if (sidebar.allAgents.value) return unpinned;
   const projectId = sidebar.projectId.value;
-  return projectId ? botRows.value.filter((row) => botShownIn(row.bot, projectId)) : [];
+  return projectId ? unpinned.filter((row) => botShownIn(row.bot, projectId)) : [];
 });
 function botUnread(row: BotRow): NotificationUrgency | null {
   return activeBotId.value === row.bot.id ? null : unreadUrgency(row.session?.processId);
@@ -292,7 +293,7 @@ const tabs = computed(() => sidebar.tabs.value.filter((tab) => tab.kind === 'age
 type RailItem =
   | { kind: 'tab'; key: string; tab: StripTab; member: string | null; project: ProjectSummary | null }
   | { kind: 'folder'; key: string; folder: TabFolder; tabs: StripTab[]; open: boolean; project: ProjectSummary | null };
-const grouped = computed(() => sidebar.allAgents.value && expansion.view.value.groupByProject);
+const grouped = computed(() => sidebar.allAgents.value && expansion.view.value.groupByDay && expansion.view.value.groupByProject);
 const items = computed<RailItem[]>(() => {
   const shown = tabs.value.filter((tab) => !tabSnoozed(tab));
   const hiddenFolders = new Set(sidebar.tabs.value

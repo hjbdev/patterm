@@ -27,6 +27,7 @@ pub fn routes() -> ApiRouter {
         .put("/api/settings/bots", update)
         .get("/api/bots/state", states)
         .get("/api/bots/{bot}/state", state)
+        .get("/api/bots/{bot}/messages", messages)
         .post("/api/bots/{bot}/start", start)
         .put("/api/bots/{bot}/focus", set_focus)
         .get("/api/bots/{bot}/discord", discord_status)
@@ -80,9 +81,12 @@ async fn update(
 }
 
 async fn states(State(app): State<App>) -> AppResult<Json<BotStates>> {
-    Ok(Json(BotStates {
-        bots: app.bots.relay_states(&app.db).await?,
-    }))
+    let bots = app.bots.relay_states(&app.db).await?;
+    let presences = bots
+        .iter()
+        .map(|state| app.bots.current_presence(&state.bot_id))
+        .collect();
+    Ok(Json(BotStates { bots, presences }))
 }
 
 async fn state(
@@ -90,6 +94,22 @@ async fn state(
     Path(bot_id): Path<String>,
 ) -> AppResult<Json<BotRelayState>> {
     Ok(Json(app.bots.relay_state(&app.db, &bot_id).await?))
+}
+
+async fn messages(
+    State(app): State<App>,
+    Path(bot_id): Path<String>,
+    super::ApiQuery(query): super::ApiQuery<patterm_protocol::bots::BotMessagesQuery>,
+) -> AppResult<Json<patterm_protocol::bots::BotMessagesPage>> {
+    if settings::bot(&app.db, &bot_id).await?.is_none() {
+        return Err(crate::error::AppError::http(
+            axum::http::StatusCode::NOT_FOUND,
+            "Unknown bot",
+        ));
+    }
+    Ok(Json(
+        crate::bots::messages::page(&app.db, &bot_id, &query).await?,
+    ))
 }
 
 async fn start(
