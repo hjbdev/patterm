@@ -477,7 +477,7 @@ pub(crate) fn workspace_card(
         Tab::Terminal => terminal::view(s, k, mobile),
         Tab::Diff => diff::view(s, k, mobile, layer),
         Tab::Figure => figure::view(s, k, cx, mobile),
-        Tab::ProjectPages => project_pages::view(s, k, mobile),
+        Tab::ProjectPages => project_pages::view_layered(s, k, mobile, layer),
         Tab::NewConversation => new_conversation::view(s, k, mobile, layer),
         Tab::Settings => settings::view(s, k, cx, mobile, layer),
         Tab::Routines => routines::view(s, k, mobile),

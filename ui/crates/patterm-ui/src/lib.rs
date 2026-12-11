@@ -442,6 +442,10 @@ pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.project_menu_open = false;
             return true;
         }
+        if s.nav.agent_menu_open {
+            s.nav.agent_menu_open = false;
+            return true;
+        }
         if s.nav.popover.is_some() {
             s.close_context_popover();
             return true;

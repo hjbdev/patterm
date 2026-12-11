@@ -257,22 +257,12 @@ fn header(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
 
 /// Whether the phone header's `⋯` sheet is open.
 ///
-/// Stopgap: `AppState` has no flag for this menu yet and this wave may not touch `state/`, so
-/// the open state rides an unpersisted sentinel in `nav.sidebar.folded_days`, which only ever
-/// matches real day ids (`today`, `yesterday`, `earlier`). Replace it with a
-/// `nav.agent_menu_open` field when `state/` is next open for edits.
-const AGENT_MENU: &str = "\u{0}phone-agent-menu";
-
 fn agent_menu_open(s: &AppState) -> bool {
-    s.nav.sidebar.folded_days.contains(AGENT_MENU)
+    s.nav.agent_menu_open
 }
 
 fn set_agent_menu(st: &mut AppState, open: bool) {
-    if open {
-        st.nav.sidebar.folded_days.insert(AGENT_MENU.to_owned());
-    } else {
-        st.nav.sidebar.folded_days.remove(AGENT_MENU);
-    }
+    st.nav.agent_menu_open = open;
 }
 
 fn close_agent_menu(st: &mut AppState) {

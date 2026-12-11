@@ -320,6 +320,8 @@ pub struct NavUiState {
     /// The notification list's Unread tab (`lastView` in `NotificationHistory.vue`); it
     /// outlives the tray closing.
     pub notifications_unread_only: bool,
+    /// Mobile conversation header `⋯` actions sheet is open.
+    pub agent_menu_open: bool,
 }
 
 impl NavUiState {
@@ -336,6 +338,7 @@ impl NavUiState {
             worktree_stats: HashMap::new(),
             today_override: None,
             notifications_unread_only: false,
+            agent_menu_open: false,
         }
     }
 
