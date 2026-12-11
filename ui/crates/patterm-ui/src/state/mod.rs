@@ -475,6 +475,7 @@ impl AppState {
 
     pub fn poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
         let mut changed = self.figure.poll(now, tx);
+        changed |= self.bots_poll(now, tx);
         if let Some(delay) = self.pending_reconnect_after_s.take() {
             let deadline = now + delay;
             self.pending_reconnect_at = Some(deadline);
@@ -829,6 +830,7 @@ impl AppState {
                 }
                 self.context_invalidate();
                 self.settings_on_connected();
+                self.bots_on_connected();
                 self.routines.loaded = false;
                 self.usage.loaded_days = None;
                 match self.tab {

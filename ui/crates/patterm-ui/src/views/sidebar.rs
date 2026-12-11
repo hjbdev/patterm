@@ -632,7 +632,7 @@ fn bots_list(s: &AppState) -> El {
                 s,
                 bot,
                 24.0,
-                s.bots.is_working(bot) && !selected,
+                s.bot_responding(&bot.id) && !selected,
             )))
             .child(
                 col()

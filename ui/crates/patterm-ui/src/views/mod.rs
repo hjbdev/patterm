@@ -406,7 +406,7 @@ fn pinned_bots(s: &AppState) -> Option<El> {
                         st.open_tab(Tab::Bots);
                         st.select_bot(&id);
                     })
-                    .child(bots::bot_avatar(s, bot, 24.0, s.bots.is_working(bot)))
+                    .child(bots::bot_avatar(s, bot, 24.0, s.bot_responding(&bot.id)))
                     .children(
                         (!selected)
                             .then(|| bot.process_id.as_deref().and_then(|pid| s.unread_urgency(pid)))

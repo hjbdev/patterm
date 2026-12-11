@@ -455,6 +455,9 @@ pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             s.context.mobile_sheet_open = false;
             return true;
         }
+        if s.close_bot_work_log() {
+            return true;
+        }
         // Escape leaves a desktop standalone page (Settings, Usage, Routines) for the
         // workbench it opened from.
         if !s.has_blocking_modal() && s.leave_standalone_page() {
