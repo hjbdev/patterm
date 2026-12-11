@@ -86,6 +86,33 @@ async fn lists_and_calls_tools_with_ts_shapes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_retired_connection_finishes_its_calls_then_closes() {
+    let h = harness(Config {
+        call_delay: Duration::from_millis(300),
+        ..Config::default()
+    })
+    .await;
+    let old = h
+        .hub
+        .prepare_call(SERVER_ID, "echo")
+        .await
+        .unwrap()
+        .connection;
+    let call = tokio::spawn({
+        let (hub, old) = (h.hub.clone(), old.clone());
+        async move { hub.dispatch_call(&old, "echo", Map::new()).await }
+    });
+    while h.mock.with(|state| state.evidence.calls_started) == 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.hub.retire(SERVER_ID);
+    h.hub.list_tools(SERVER_ID, false).await.unwrap();
+    assert_eq!(h.mock.with(|state| state.evidence.initialises), 2);
+    call.await.unwrap().unwrap();
+    assert!(h.hub.dispatch_call(&old, "echo", Map::new()).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn concurrent_first_uses_share_one_connection() {
     let h = harness(Config::default()).await;
     let mut calls = Vec::new();

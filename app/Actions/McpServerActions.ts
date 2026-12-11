@@ -238,6 +238,19 @@ export class McpServerActions {
         })(),
         new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error('The server did not answer within 20 seconds')), TEST_TIMEOUT_MS); })
       ]);
+      // A server redeployed without tools/list_changed would otherwise keep
+      // serving agents its old catalogue until the connection closes.
+      const hub = this.options.hub;
+      if (server.enabled && hub) {
+        const listed = await hub.listTools(server.id, { refresh: true }).catch(() => null);
+        // A connection to an older process, such as a stdio server upgraded
+        // on disk, still lists the old tools: reconnect.
+        if (listed?.map((tool) => tool.name).join('\n') !== tools.join('\n')) {
+          hub.retire(server.id);
+          await hub.listTools(server.id).catch(() => undefined);
+        }
+        this.options.onChanged?.();
+      }
       return { ok: true, tools, error: null };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

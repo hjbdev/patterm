@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Conversations and bot chat accept MP4, QuickTime (.mov) and WebM videos, such as a short screen recording, from the picker, drag and drop, and paste, up to 100 MiB each; other files keep their 10 MiB limit. The server checks the file's content rather than its name or type, keeps the original untouched, and gives a stored video the extension its content says. No agent CLI Patterm hosts takes video inline, so Claude, Codex, OpenCode and Antigravity get the video's path with a note saying what it is and to open it with their own tools (Antigravity also gets it as a file link); the composer and the sent message say the agent gets the file path. Other ISO media such as M4A audio, and other Matroska files, are refused with the reason. An MP4 or WebM holding only audio still counts as a video. The upload store now holds up to 1 GiB, and a file over 10 MiB can't yet go to an agent on a paired host.
 
+### Fixed
+
+- Testing an enabled MCP server in Settings now also refreshes the tools agents see, reconnecting when the open connection still lists older tools, such as a stdio server upgraded while running. Calls already running on the old connection finish before it closes. A server redeployed without announcing a tool change used to keep its old tools in `help` and `execute`, for running and new agents alike, until its connection closed, so a new tool failed as unknown.
+
 ## [0.7.0] - 2026-12-11
 
 ### Added

@@ -46,6 +46,8 @@ export class McpHubService {
   private readonly connecting = new Map<string, Promise<PooledClient>>();
   private readonly catalogues = new Map<string, ExternalMcpTool[]>();
   private readonly listing = new Map<string, Promise<ExternalMcpTool[]>>();
+  // Replaced connections, closed once their last call finishes.
+  private readonly retired = new Set<PooledClient>();
   private readonly reaper: NodeJS.Timeout;
 
   constructor(
@@ -65,6 +67,12 @@ export class McpHubService {
       for (const [id, entry] of [...this.clients.entries()]) {
         if (entry.server.transport === 'stdio' && entry.activeCalls === 0 && entry.lastUsedAt < cutoff) {
           void this.closeClient(id, entry);
+        }
+      }
+      for (const entry of this.retired) {
+        if (entry.activeCalls === 0) {
+          this.retired.delete(entry);
+          void this.closeClient(entry.server.id, entry);
         }
       }
     }, Math.min(REAP_INTERVAL_MS, Math.max(1000, Math.floor(idleMs / 2))));
@@ -139,10 +147,24 @@ export class McpHubService {
     if (existing) void this.closeClient(serverId, existing);
   }
 
+  // Sends new calls to a fresh connection and lets calls in flight finish on
+  // the old one, for a server whose open connection is out of date.
+  retire(serverId: string): void {
+    this.catalogues.delete(serverId);
+    this.listing.delete(serverId);
+    const existing = this.clients.get(serverId);
+    if (!existing) return;
+    this.clients.delete(serverId);
+    if (existing.activeCalls === 0) void this.closeClient(serverId, existing);
+    else this.retired.add(existing);
+  }
+
   async dispose(): Promise<void> {
     clearInterval(this.reaper);
-    const closing = [...this.clients.entries()].map(([id, entry]) => this.closeClient(id, entry));
+    const closing = [...this.clients.entries(), ...[...this.retired].map((entry) => [entry.server.id, entry] as const)]
+      .map(([id, entry]) => this.closeClient(id, entry));
     this.clients.clear();
+    this.retired.clear();
     this.connecting.clear();
     this.catalogues.clear();
     this.listing.clear();
