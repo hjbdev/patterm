@@ -466,7 +466,12 @@ fn permission_card(
         }
     } else {
         if let Some(command) = &permission.command {
-            body.push(mono_block("perm-command", command.clone(), c.text_soft, 160.0).mt(12.0));
+            // Vue `:66`: `min-h-12 max-h-40`, foreground ink.
+            body.push(
+                mono_block("perm-command", command.clone(), c.primary, 160.0)
+                    .min_h(PERM_COMMAND_MIN_H)
+                    .mt(12.0),
+            );
         }
         if let Some(cwd) = &permission.cwd {
             // Vue `:67`: the full path in muted mono, wrapped (`break-all`).
@@ -491,7 +496,8 @@ fn permission_card(
                     .w_full()
                     .min_w(0.0)
                     .mt(12.0)
-                    .min_h(48.0)
+                    // Vue `:70`: `min-h-24`.
+                    .min_h(PERM_PLAN_MIN_H)
                     .max_h(280.0)
                     .radius(r::LG)
                     .fill(c.muted.alpha(0.40))
@@ -671,8 +677,26 @@ fn permission_card(
         .child(card)
 }
 
+/// `min-h-12` on the permission command block.
+const PERM_COMMAND_MIN_H: f32 = 48.0;
+/// `min-h-24` on the permission plan box.
+const PERM_PLAN_MIN_H: f32 = 96.0;
+/// `max-sm:h-12` on phone permission and question answers.
+const PHONE_BUTTON_H: f32 = 48.0;
+
 /// A phone permission answer (`max-sm:h-12 max-sm:rounded-xl max-sm:text-[15px]`), full width.
 fn phone_button(
+    key: String,
+    label: String,
+    tone: Tone,
+    disabled: bool,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    phone_button_sized(key, label, tone, disabled, on_press).w_full()
+}
+
+/// A phone answer that sizes with its row (`max-sm:flex-1` in `IntegratedQuestionCard.vue`).
+fn phone_button_sized(
     key: String,
     label: String,
     tone: Tone,
@@ -691,8 +715,7 @@ fn phone_button(
         .role("button")
         .focusable(!disabled)
         .label(label.clone())
-        .w_full()
-        .h(48.0)
+        .h(PHONE_BUTTON_H)
         .px(12.0)
         .radius(r::XL)
         .center()
@@ -851,38 +874,32 @@ fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool)
     if step > 0 {
         let id = request.id.clone();
         let back = move |st: &mut AppState| st.question_go(&id, step - 1);
-        footer = footer.child(grow(
-            if mobile {
-                forms::secondary_button("Back", false, back, k)
-            } else {
-                forms::xs_ghost_button("Back", back, k)
-            }
-            .key(format!("question-back-{}", request.id)),
-        ));
+        let key = format!("question-back-{}", request.id);
+        footer = footer.child(if mobile {
+            grow(phone_button_sized(key, "Back".into(), Tone::Secondary, false, back))
+        } else {
+            forms::xs_ghost_button("Back", back, k).key(key)
+        });
     }
     if !last {
         let id = request.id.clone();
         let next = move |st: &mut AppState| st.question_go(&id, step + 1);
-        footer = footer.child(grow(
-            if mobile {
-                forms::primary_button("Next", false, next, k)
-            } else {
-                forms::xs_primary_button("Next", false, next, k)
-            }
-            .key(format!("question-next-{}", request.id)),
-        ));
+        let key = format!("question-next-{}", request.id);
+        footer = footer.child(if mobile {
+            grow(phone_button_sized(key, "Next".into(), Tone::Primary, false, next))
+        } else {
+            forms::xs_primary_button("Next", false, next, k).key(key)
+        });
     } else {
         let copy = request.clone();
         let label = if total > 1 { "Send answers" } else { "Send answer" };
         let send = move |st: &mut AppState| st.question_send(&copy);
-        footer = footer.child(grow(
-            if mobile {
-                forms::primary_button(label, false, send, k)
-            } else {
-                forms::xs_primary_button(label, false, send, k)
-            }
-            .key(format!("question-send-{}", request.id)),
-        ));
+        let key = format!("question-send-{}", request.id);
+        footer = footer.child(if mobile {
+            grow(phone_button_sized(key, label.into(), Tone::Primary, false, send))
+        } else {
+            forms::xs_primary_button(label, false, send, k).key(key)
+        });
     }
     body.push(footer);
 
@@ -2033,6 +2050,9 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
     )
 }
 
+/// The task shelf's uniform row pitch (`IntegratedTaskShelf.vue` `<li>`).
+const TASK_ROW_H: f32 = 28.0;
+
 fn task_row(s: &AppState, task: &Task) -> El {
     let c = theme::c();
     let finished = matches!(task.status, TaskStatus::Completed | TaskStatus::Stopped);
@@ -2044,8 +2064,9 @@ fn task_row(s: &AppState, task: &Task) -> El {
         .label(format!("Open {}", task.label))
         .w_full()
         .min_w(0.0)
+        // `py-1.5` label beside an `h-6` Stop: every row, running or finished, is 28px.
+        .h(TASK_ROW_H)
         .px(12.0)
-        .py(6.0)
         .gap(8.0)
         .center_y()
         .fill(Color::TRANSPARENT)
@@ -2644,5 +2665,39 @@ mod tests {
         assert_eq!(super::permission_ask(&permission), "Allow Edit ui/Cargo.toml?");
         permission.action = "Subagent: Apply these changes?".into();
         assert_eq!(super::permission_ask(&permission), "Subagent: Apply these changes?");
+    }
+
+    #[test]
+    fn task_shelf_rows_share_a_28px_pitch() {
+        let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 1800.0));
+        rt.click("conv-tasks-hdr");
+        settle(&mut rt);
+        assert!(live(&rt, "task-stop-task_demo_1"), "a running row carries Stop");
+        for id in ["task_demo_1", "task_demo_2", "task_demo_3"] {
+            let row = rect(&rt, &format!("task-{id}"));
+            assert!((row[3] - super::TASK_ROW_H).abs() < 0.5, "{id}: {row:?}");
+        }
+    }
+
+    #[test]
+    fn permission_command_block_keeps_min_h_12() {
+        let rt = open(ConversationUiState::demo_interactive(), (1280.0, 1800.0));
+        let block = rect(&rt, "perm-command");
+        assert!(block[3] >= super::PERM_COMMAND_MIN_H - 0.5, "{block:?}");
+    }
+
+    #[test]
+    fn phone_question_buttons_are_h_12_and_fill_the_row() {
+        let mut rt = open(fresh_questions(), (390.0, 1800.0));
+        let next = rect(&rt, &format!("question-next-{Q}"));
+        assert!((next[3] - super::PHONE_BUTTON_H).abs() < 0.5, "{next:?}");
+        assert!(next[2] > 200.0, "flex-1 on a phone: {next:?}");
+        rt.click(&format!("question-next-{Q}"));
+        settle(&mut rt);
+        let back = rect(&rt, &format!("question-back-{Q}"));
+        let send = rect(&rt, &format!("question-send-{Q}"));
+        assert!((back[3] - super::PHONE_BUTTON_H).abs() < 0.5);
+        assert!((send[3] - super::PHONE_BUTTON_H).abs() < 0.5);
+        assert!((back[2] - send[2]).abs() < 0.5, "Back and Send split the row");
     }
 }

@@ -317,6 +317,9 @@ pub struct NavUiState {
     pub worktree_stats: HashMap<String, (u64, u64)>,
     /// A fixed `YYYY-MM-DD` "today" for deterministic demo snapshots.
     pub today_override: Option<String>,
+    /// The notification list's Unread tab (`lastView` in `NotificationHistory.vue`); it
+    /// outlives the tray closing.
+    pub notifications_unread_only: bool,
 }
 
 impl NavUiState {
@@ -332,6 +335,7 @@ impl NavUiState {
             goal_open: false,
             worktree_stats: HashMap::new(),
             today_override: None,
+            notifications_unread_only: false,
         }
     }
 
@@ -651,7 +655,7 @@ impl AppState {
             rows.push(PaletteRow {
                 id: format!("renderer:session-context:{}", sess.id),
                 label: "Open session context".into(),
-                hint: None,
+                hint: Some("Worktrees, todos, scratchpads, and links".into()),
                 hint_below: false,
                 section: PaletteSection::Current,
                 glyph: PaletteGlyph::SessionContext,

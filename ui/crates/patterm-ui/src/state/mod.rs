@@ -619,6 +619,9 @@ impl AppState {
             self.reset_diff();
         }
         self.context_on_project_changed();
+        if self.tab == Tab::Conversation && self.selected_session_id.is_some() {
+            self.ensure_session_context_loaded();
+        }
         if self.tab == Tab::ProjectPages {
             self.ensure_context_loaded();
         }
@@ -630,9 +633,9 @@ impl AppState {
         self.tab = Tab::Conversation;
         self.bind_session(session_id);
         self.context.session_key = None;
-        if self.context.sidebar_open {
-            self.ensure_session_context_loaded();
-        }
+        // The conversation header shows worktree/link/todo/scratchpad chips at rest, so load
+        // the session context whether or not the sidebar is open (`ContextHeader.vue:161-171`).
+        self.ensure_session_context_loaded();
         self.enter_mobile_detail();
     }
 
@@ -1180,6 +1183,11 @@ impl AppState {
                 self.bots_ensure_conversation();
             }
         }
+        // Hydrate the header's session chips for the active conversation; keyed, so repeat
+        // workbench syncs do not refetch.
+        if self.tab == Tab::Conversation && self.selected_session_id.is_some() {
+            self.ensure_session_context_loaded();
+        }
     }
 }
 
@@ -1252,3 +1260,29 @@ fn build_demo_messages() -> Vec<ChatRow> {
     ]
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_session_loads_context_with_sidebar_closed() {
+        let mut app = AppState::demo();
+        app.context.sidebar_open = false;
+        app.context.session_key = None;
+        app.context.session_worktrees.clear();
+        let sess = app.sessions[0].id.clone();
+        app.select_session(&sess);
+        assert!(app.context.session_key.is_some());
+        assert!(!app.context.session_worktrees.is_empty());
+    }
+
+    #[test]
+    fn live_state_starts_without_session_context() {
+        let app = AppState::live();
+        assert!(app.context.session_key.is_none());
+        assert!(app.context.session_worktrees.is_empty());
+        assert!(app.context.session_references.is_empty());
+        assert!(app.messages.is_empty());
+    }
+}

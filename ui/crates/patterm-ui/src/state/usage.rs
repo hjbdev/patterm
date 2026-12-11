@@ -137,7 +137,9 @@ pub fn quota_tone(used_percent: f64) -> QuotaTone {
 /// The line under a quota bar (`pace` in `QuotaCard.vue`), and whether it warns.
 pub fn pace_label(limit: &UsageLimit, now: i64) -> (String, bool) {
     if let Some(ex) = limit.exhausts_at.as_deref() {
-        if let Some(until) = until_label(ex, now) {
+        if parse_iso(ex).is_some_and(|at| at > now)
+            && let Some(until) = until_label(ex, now)
+        {
             return (format!("Runs out in {until} at this pace"), true);
         }
     } else if let Some(p) = limit.projected_percent {
@@ -233,22 +235,99 @@ pub fn format_usd(value: f64) -> String {
     }
 }
 
-/// `"2h 14m"`, `"3d 4h"`, `"12m"` until `iso`, or `None` once passed.
+/// `"2h 14m"`, `"3d 4h"`, `"12m"` until `iso` (`untilLabel` in `lib/usage.ts`). A time
+/// already passed clamps to `"0m"`; `None` only when `iso` does not parse.
 pub fn until_label(iso: &str, now: i64) -> Option<String> {
     let secs = parse_iso(iso)? - now;
-    if secs <= 0 {
-        return None;
+    // `Math.round(ms / 60_000)`, never negative.
+    let minutes = ((secs as f64) / 60.0).round().max(0.0) as i64;
+    if minutes < 60 {
+        return Some(format!("{minutes}m"));
     }
-    let (d, h, m) = (secs / 86_400, (secs / 3600) % 24, (secs / 60) % 60);
-    Some(if d > 0 {
-        format!("{d}d {h}h")
-    } else if h > 0 && m == 0 {
-        format!("{h}h")
-    } else if h > 0 {
-        format!("{h}h {m}m")
+    let hours = minutes / 60;
+    Some(if hours < 24 {
+        format!("{hours}h {}m", minutes % 60)
     } else {
-        format!("{}m", m.max(1))
+        format!("{}d {}h", hours / 24, hours % 24)
     })
+}
+
+/// The harnesses in chart order (`HARNESSES` in `lib/usage.ts`); colour follows the
+/// harness, so a filtered range never repaints the survivors.
+pub const HARNESSES: [&str; 4] = ["claude", "codex", "opencode", "agy"];
+
+/// `--series-*` in `UsageDailyChart.vue`: categorical slots 1–4 of the dark palette.
+pub const SERIES_CLAUDE: &str = "#3987e5";
+pub const SERIES_CODEX: &str = "#d95926";
+pub const SERIES_OPENCODE: &str = "#199e70";
+pub const SERIES_AGY: &str = "#4285f4";
+
+/// The chart colour of a harness's series.
+pub fn series_color(harness: &str) -> rune::Color {
+    crate::ds::tokens::c_hex(match harness {
+        "codex" => SERIES_CODEX,
+        "opencode" => SERIES_OPENCODE,
+        "agy" => SERIES_AGY,
+        _ => SERIES_CLAUDE,
+    })
+}
+
+fn metric_value(t: &UsageTokens, metric: UsageMetric) -> f64 {
+    match metric {
+        UsageMetric::Tokens => processed_tokens(t) as f64,
+        UsageMetric::Cost => t.cost_usd,
+    }
+}
+
+/// The harnesses with any usage of `metric` in the range, in [`HARNESSES`] order
+/// (`series` in `UsageDailyChart.vue`).
+pub fn chart_series(summary: &UsageSummary, metric: UsageMetric) -> Vec<&'static str> {
+    HARNESSES
+        .into_iter()
+        .filter(|h| {
+            summary
+                .daily
+                .iter()
+                .any(|row| row.provider == *h && metric_value(&row.tokens, metric) > 0.0)
+        })
+        .collect()
+}
+
+/// One day's stacked column: `(harness, value)` per series with usage, bottom first.
+pub struct DayColumn {
+    pub day: String,
+    pub segments: Vec<(&'static str, f64)>,
+    pub total: f64,
+}
+
+/// Per-day, per-harness values for the stacked chart (`columns` in `UsageDailyChart.vue`).
+pub fn daily_columns(summary: &UsageSummary, metric: UsageMetric) -> Vec<DayColumn> {
+    let series = chart_series(summary, metric);
+    summary
+        .day_keys
+        .iter()
+        .map(|day| {
+            let segments: Vec<(&'static str, f64)> = series
+                .iter()
+                .map(|h| {
+                    let v = summary
+                        .daily
+                        .iter()
+                        .filter(|row| &row.day == day && row.provider == *h)
+                        .map(|row| metric_value(&row.tokens, metric))
+                        .sum::<f64>();
+                    (*h, v)
+                })
+                .filter(|(_, v)| *v > 0.0)
+                .collect();
+            let total = segments.iter().map(|(_, v)| v).sum();
+            DayColumn {
+                day: day.clone(),
+                segments,
+                total,
+            }
+        })
+        .collect()
 }
 
 /// The chart's per-day totals for the chosen metric.
@@ -281,6 +360,43 @@ pub fn nice_ticks(max: f64) -> [f64; 3] {
         .find(|c| *c >= rough)
         .unwrap_or(rough);
     [step, step * 2.0, step * 3.0]
+}
+
+/// The stacked chart's ticks from zero (`niceTicks` in `UsageDailyChart.vue`): a third tick
+/// step only when the second falls short of `max`. Token steps are whole numbers.
+pub fn chart_ticks(max: f64, metric: UsageMetric) -> Vec<f64> {
+    let max = max.max(1.0);
+    let [mut step, ..] = nice_ticks(max);
+    if metric == UsageMetric::Tokens && step < 1.0 {
+        step = (max / 3.0).ceil().max(1.0);
+    }
+    let mut ticks = vec![0.0, step, step * 2.0];
+    if step * 2.0 < max {
+        ticks.push(step * 3.0);
+    }
+    ticks
+}
+
+/// Axis tick text: the metric's figure without cents (`formatTick`).
+pub fn format_tick(value: f64, metric: UsageMetric) -> String {
+    match metric {
+        UsageMetric::Tokens => compact_tokens(value.round() as i64),
+        UsageMetric::Cost if value >= 1_000.0 => format!("${}", compact_tokens(value as i64)),
+        UsageMetric::Cost => {
+            // `Number(value.toPrecision(3))`
+            if value == 0.0 {
+                return "$0".into();
+            }
+            let digits = (2 - value.abs().log10().floor() as i32).max(0) as usize;
+            let s = format!("{value:.digits$}");
+            let s = if s.contains('.') {
+                s.trim_end_matches('0').trim_end_matches('.').to_owned()
+            } else {
+                s
+            };
+            format!("${s}")
+        }
+    }
 }
 
 pub fn format_metric(value: f64, metric: UsageMetric) -> String {
@@ -580,7 +696,7 @@ mod tests {
         limit.exhausts_at = Some(format_iso(DEMO_NOW + 3 * 3600));
         assert_eq!(
             pace_label(&limit, DEMO_NOW),
-            ("Runs out in 3h at this pace".to_owned(), true)
+            ("Runs out in 3h 0m at this pace".to_owned(), true)
         );
         // A run-out time already passed falls back to when the window was seen.
         limit.exhausts_at = Some(format_iso(DEMO_NOW - 60));
@@ -588,6 +704,62 @@ mod tests {
         assert_eq!(quota_tone(48.0), QuotaTone::Calm);
         assert_eq!(quota_tone(78.0), QuotaTone::Low);
         assert_eq!(quota_tone(93.0), QuotaTone::Critical);
+    }
+
+    #[test]
+    fn until_label_matches_vue_and_clamps_past_times() {
+        let at = |offset: i64| format_iso(DEMO_NOW + offset);
+        assert_eq!(until_label(&at(-600), DEMO_NOW).as_deref(), Some("0m"));
+        assert_eq!(until_label(&at(0), DEMO_NOW).as_deref(), Some("0m"));
+        assert_eq!(until_label(&at(12 * 60), DEMO_NOW).as_deref(), Some("12m"));
+        assert_eq!(
+            until_label(&at(2 * 3600 + 14 * 60), DEMO_NOW).as_deref(),
+            Some("2h 14m")
+        );
+        assert_eq!(
+            until_label(&at(3 * 86_400 + 5 * 3600), DEMO_NOW).as_deref(),
+            Some("3d 5h")
+        );
+        assert_eq!(until_label("not a date", DEMO_NOW), None);
+    }
+
+    #[test]
+    fn daily_columns_stack_per_harness_in_fixed_order() {
+        let s = demo_summary(30);
+        assert_eq!(
+            chart_series(&s, UsageMetric::Tokens),
+            ["claude", "codex", "opencode"]
+        );
+        let cols = daily_columns(&s, UsageMetric::Tokens);
+        let totals = daily_totals(&s, UsageMetric::Tokens);
+        assert_eq!(cols.len(), 30);
+        for (col, (day, total)) in cols.iter().zip(totals) {
+            assert_eq!(&col.day, &day);
+            assert!((col.total - total).abs() < 1e-6);
+            let order: Vec<usize> = col
+                .segments
+                .iter()
+                .map(|(h, _)| HARNESSES.iter().position(|x| x == h).unwrap())
+                .collect();
+            assert!(
+                order.windows(2).all(|w| w[0] < w[1]),
+                "segments keep harness order"
+            );
+        }
+        assert_ne!(series_color("claude"), series_color("codex"));
+        // `niceTicks`: a fourth tick only when the third falls short of the maximum.
+        assert_eq!(
+            chart_ticks(2_900.0, UsageMetric::Tokens),
+            [0.0, 1_000.0, 2_000.0, 3_000.0]
+        );
+        assert_eq!(
+            chart_ticks(1_800.0, UsageMetric::Tokens),
+            [0.0, 1_000.0, 2_000.0]
+        );
+        assert_eq!(format_tick(2_500_000.0, UsageMetric::Tokens), "2.5M");
+        assert_eq!(format_tick(12.5, UsageMetric::Cost), "$12.5");
+        assert_eq!(format_tick(0.0, UsageMetric::Cost), "$0");
+        assert_eq!(format_tick(2_000.0, UsageMetric::Cost), "$2k");
     }
 
     #[test]

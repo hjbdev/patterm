@@ -331,6 +331,8 @@ pub fn patterm_markdown_style(k: &Kit) -> MarkdownStyle {
         .heading_margin(4, 1.75 * em, 0.75 * em)
         .inline_code_bg(p.muted.alpha(0.50))
         .inline_code_text(c_hex("#f4f4f5"))
+        // `prose-code:text-[0.85em] prose-code:font-normal` (11.9px at 14px body).
+        .inline_code_font(0.85, 400.0)
         // `pre`: 0.9286em (13px) at line-height 1.6, padded 0.85em by 1em, on the card
         // surface inside a 1px border.
         .code_block(p.surface, p.border)
