@@ -121,15 +121,24 @@ pub fn render_grouped(
         last_id: items.last().map(|i| i.row.id.clone()),
     };
 
+    // `ConversationTranscript.vue:28`: rows with a footer end `pb-[0.85em]`, the rest
+    // `pb-[1.45em]`. Bot bubbles keep their own column gap.
+    let rhythm = |el: El, footed: bool| -> El {
+        if ctx.hooks.bot_bubbles {
+            el
+        } else {
+            el.pb(if footed { ROW_PB_FOOTED } else { ROW_PB_BARE })
+        }
+    };
     let mut out = Vec::new();
     let mut group: Vec<&Node<'_, '_>> = Vec::new();
     let flush = |group: &mut Vec<&Node<'_, '_>>, out: &mut Vec<El>| {
         match group.as_slice() {
             [] => {}
             [only] if only.item.row.kind != MessageKind::Tool => {
-                out.push(render_thought(only.item.row, &ctx));
+                out.push(rhythm(render_thought(only.item.row, &ctx), false));
             }
-            _ => out.push(render_tool_group(group, &ctx)),
+            _ => out.push(rhythm(render_tool_group(group, &ctx), false)),
         }
         group.clear();
     };
@@ -148,10 +157,30 @@ pub fn render_grouped(
             continue;
         }
         flush(&mut group, &mut out);
-        out.push(render_top_row(node, &ctx));
+        out.push(rhythm(render_top_row(node, &ctx), has_footer(node.item)));
     }
     flush(&mut group, &mut out);
     out
+}
+
+/// Bottom padding after a row that ends in a time/copy footer (`0.85em` of 14px).
+const ROW_PB_FOOTED: f32 = 12.0;
+/// Bottom padding after any other row (`1.45em` of 14px).
+const ROW_PB_BARE: f32 = 20.0;
+
+/// `hasFooter`: prompts and replies with text get a hover footer; Patterm messages, tools,
+/// thoughts, notices and unsent prompts do not.
+fn has_footer(item: &TranscriptItem<'_>) -> bool {
+    let m = item.row;
+    if m.kind != MessageKind::Text || m.text.trim().is_empty() {
+        return false;
+    }
+    match m.role {
+        Role::User => {
+            !matches!(m.sender, RowSender::Patterm { .. }) && item.send == SendDelivery::Sent
+        }
+        _ => true,
+    }
 }
 
 /// Reasoning, and tool calls that are not a subagent, a handoff or a request to the user.
@@ -503,6 +532,9 @@ fn render_thought(m: &ChatRow, ctx: &Ctx<'_>) -> El {
 
 // ── Tool row (`ConversationToolRow.vue`, `styles.css:303-473`) ─────────────
 
+/// `.tool-row`'s `margin-inline: -0.5rem` / `padding-inline: 0.5rem`.
+const TOOL_ROW_BLEED: f32 = 8.0;
+
 fn render_tool_row(m: &ChatRow, children: &[&ChatRow], breakout: bool, ctx: &Ctx<'_>) -> El {
     let c = theme::c();
     let p = ctx.hooks.key_prefix;
@@ -532,10 +564,14 @@ fn render_tool_row(m: &ChatRow, children: &[&ChatRow], breakout: bool, ctx: &Ctx
         .role("button")
         .label(format!("{title} {target}"))
         .focusable(expandable)
-        .w_full()
+        // `.tool-row`: `width: calc(100% + 1rem); margin-inline: -0.5rem; padding-inline: 0.5rem`.
+        // Stretching with negative margins keeps the title on the column's own left edge
+        // (shared with thought headers and `.tool-block`) while hover and open fills bleed
+        // 8px past it on both sides.
+        .mx(-TOOL_ROW_BLEED)
         .min_w(0.0)
         .min_h(28.0)
-        .px(8.0)
+        .px(TOOL_ROW_BLEED)
         .py(2.0)
         .gap(8.0)
         .radius(8.0)
@@ -1717,13 +1753,17 @@ fn render_agent_message(
         .items_start()
         .child(meta)
         .child(bubble)
-        .child(footer(
-            format!("{p}footer-{}", m.id),
-            body,
-            m.created_at.as_deref(),
-            None,
-            false,
-        ));
+        // `-mt-1` cancels the column's `gap-1`, so the footer sits flush under the bubble.
+        .child(
+            footer(
+                format!("{p}footer-{}", m.id),
+                body,
+                m.created_at.as_deref(),
+                None,
+                false,
+            )
+            .mt(-4.0),
+        );
 
     row()
         .key(format!("{p}row-{}", m.id))
@@ -1798,7 +1838,7 @@ fn copy_button(key: String, content: String, label: &str) -> El {
         .focusable(true)
         .w(24.0)
         .h(24.0)
-        .radius(r::TAB)
+        .radius(r::MD)
         .center()
         .hover_fill(c.muted)
         .press_fill(c.chip_active)
@@ -2262,5 +2302,73 @@ mod tests {
         };
         let rt = runtime(vec![blank]);
         assert!(top(&rt, "row-b").is_none());
+    }
+
+    fn rect(rt: &Runtime<AppState>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .map(|e| e.target)
+            .unwrap_or_else(|| panic!("{key} missing"))
+    }
+
+    #[test]
+    fn tool_titles_share_the_tool_block_and_thought_edge() {
+        let mut shell = tool("s1", "Bash");
+        shell.tool_family = Some(ToolFamily::Shell);
+        shell.tool_command = Some("cargo test".into());
+        shell.text = "ok".into();
+        let thought = ChatRow {
+            id: "r1".into(),
+            kind: MessageKind::Reasoning,
+            text: "hmm".into(),
+            ..ChatRow::default()
+        };
+        let mut rt = runtime(vec![thought, shell]);
+        rt.update(|s, _| {
+            s.toggle_row_expanded("grp-r1");
+            s.toggle_row_expanded("s1");
+        });
+        settle(&mut rt);
+        let hdr = rect(&rt, "tool-hdr-s1");
+        let block = rect(&rt, "tool-block-s1");
+        let thought_hdr = rect(&rt, "reason-hdr-r1");
+        // The title starts after the row's 8px inline padding, on the block's left edge.
+        let drift = hdr[0] + TOOL_ROW_BLEED - block[0];
+        assert!(drift.abs() < 0.5, "{hdr:?} vs {block:?}");
+        assert!(
+            (thought_hdr[0] - block[0]).abs() < 0.5,
+            "{thought_hdr:?} vs {block:?}"
+        );
+        // Hover/open fills bleed 8px past the block on both sides.
+        assert!((hdr[2] - (block[2] + 2.0 * TOOL_ROW_BLEED)).abs() < 0.5);
+    }
+
+    #[test]
+    fn has_footer_matches_vue() {
+        let prompt = ChatRow {
+            id: "u".into(),
+            role: Role::User,
+            text: "go".into(),
+            ..ChatRow::default()
+        };
+        let reply = ChatRow {
+            id: "a".into(),
+            text: "done".into(),
+            ..ChatRow::default()
+        };
+        let notice = ChatRow {
+            id: "n".into(),
+            kind: MessageKind::Notice,
+            text: "note".into(),
+            ..ChatRow::default()
+        };
+        let items = [&prompt, &reply, &notice].map(|row| TranscriptItem {
+            row,
+            send: SendDelivery::Sent,
+        });
+        assert!(has_footer(&items[0]));
+        assert!(has_footer(&items[1]));
+        assert!(!has_footer(&items[2]));
     }
 }

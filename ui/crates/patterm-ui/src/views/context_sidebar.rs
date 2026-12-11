@@ -116,13 +116,40 @@ fn header() -> El {
                 .min_w(0.0)
                 .truncate(),
         )
-        .child(components::icon_button(
-            "context-close",
-            &kit_icons::CLOSE,
-            "Close session context",
-            28.0,
-            |st: &mut AppState| st.context.sidebar_open = false,
-        ))
+        .child(close_button())
+}
+
+/// Close: a ghost `h-7 w-7` button holding a 16px `X` (`SessionContextPanel.vue:7`).
+fn close_button() -> El {
+    let c = theme::c();
+    row()
+        .key("context-close")
+        .hover_group()
+        .role("button")
+        .focusable(true)
+        .label("Close session context")
+        .help("Close session context")
+        .w(28.0)
+        .h(28.0)
+        .radius(r::MD)
+        .center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.muted)
+        .press_fill(c.chip_active)
+        .press_scale(0.95)
+        .on_press(|st: &mut AppState| st.context.sidebar_open = false)
+        .child(
+            icon(&kit_icons::CLOSE, CLOSE_ICON_SIZE)
+                .color(c.text_muted)
+                .group_color(c.primary),
+        )
+}
+
+const CLOSE_ICON_SIZE: f32 = 16.0;
+
+/// `DiffStat.vue` at `text-[11px]`: mono, tabular.
+fn diff_stat_font() -> TextStyle {
+    TextStyle::new(11.0, 400.0).mono().lh(16.0)
 }
 
 fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
@@ -266,13 +293,13 @@ pub(crate) fn worktree_changes(stats: Option<(u64, u64)>) -> Option<El> {
             .center_y()
             .child(
                 text(format!("+{adds}"))
-                    .font(ty::mono_xs())
+                    .font(diff_stat_font())
                     .color(c.success)
                     .single_line(),
             )
             .child(
                 text(format!("−{dels}"))
-                    .font(ty::mono_xs())
+                    .font(diff_stat_font())
                     .color(c.diff_remove)
                     .single_line(),
             ),
@@ -433,13 +460,20 @@ pub(crate) fn todo_row(todo: &Todo, prefix: &str, dense: bool, mobile: bool) -> 
                     st.context.page = ProjectPageKind::Todos;
                     st.open_tab(Tab::ProjectPages);
                 })
-                .child(
-                    text(todo.title.clone())
+                .child({
+                    // `ContextTodoRow.vue:5`: completed titles are muted and struck through
+                    // with a `muted-foreground/40` line.
+                    let title = text(todo.title.clone())
                         .font(row_text())
                         .color(if completed { c.text_muted } else { c.primary })
                         .w_full()
-                        .wrap(),
-                ),
+                        .wrap();
+                    if completed {
+                        title.strike(0, todo.title.len(), Some(c.text_muted.alpha(0.40)))
+                    } else {
+                        title
+                    }
+                }),
         )
         .children(
             todo.blockers

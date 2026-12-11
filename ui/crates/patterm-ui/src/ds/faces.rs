@@ -3,9 +3,9 @@
 //! (matching Penpot Page 02 & Page 05's 15-swatch picker).
 
 use patterm_protocol::status_labels::StatusLabelColor;
-use rune::Color;
+use rune::{Color, oklcha};
 
-use super::tokens::{c, c_hex};
+use super::tokens::c;
 
 /// All 15 status label colours in picker order (`STATUS_LABEL_COLORS` in `statusLabels.ts`):
 /// red, orange, amber, yellow, lime, green, teal, cyan, sky, blue, indigo, violet, purple,
@@ -19,48 +19,79 @@ pub struct StatusLabelPalette {
     pub dot: Color,
     /// Pill label text colour (`acc2`, or `muted-foreground` for graphite).
     pub text: Color,
-    /// Soft pill wash fill (`faceWash.background` — ~16% alpha).
+    /// Muted pill wash fill (`faceWash.background` — `oklch(.6 .08 H / .16)`).
     pub bg: Color,
-    /// Subtle pill border (`faceWash.border` — ~26% alpha).
+    /// Muted pill border (`faceWash.border` — `oklch(.7 .09 H / .26)`).
     pub border: Color,
 }
 
-/// Exact OKLCH-resolved `facePalette` + `faceWash` values matching Vue's `faces.ts`.
+/// `facePalette` + `faceWash` from Vue's `faces.ts`, authored in OKLCH as Vue does.
 pub fn status_label_palette(color: StatusLabelColor) -> StatusLabelPalette {
     let p = c();
     if matches!(color, StatusLabelColor::Graphite) {
-        let wash = c_hex("#8e8e98");
         return StatusLabelPalette {
-            dot: c_hex("#8e8e98"),
+            // `facePalette('graphite').top`.
+            dot: oklcha(0.6, 0.0, 0.0, 1.0),
             text: p.text_muted,
-            bg: wash.alpha(0.16),
-            border: wash.alpha(0.26),
+            bg: oklcha(0.5, 0.0, 0.0, 0.18),
+            border: oklcha(0.6, 0.0, 0.0, 0.24),
         };
     }
 
-    let (dot_hex, text_hex, wash_hex) = match color {
-        StatusLabelColor::Red => ("#ff8079", "#ffd7d0", "#ff8079"),
-        StatusLabelColor::Orange => ("#f7944d", "#ffdfc2", "#f7944d"),
-        StatusLabelColor::Amber => ("#eba000", "#ffe3b4", "#eba000"),
-        StatusLabelColor::Yellow => ("#d8b82e", "#f9edc0", "#d8b82e"),
-        StatusLabelColor::Lime => ("#89c944", "#dff4c4", "#89c944"),
-        StatusLabelColor::Green => ("#4fce74", "#c8f6d0", "#4fce74"),
-        StatusLabelColor::Teal => ("#3bc9ab", "#c6f4ea", "#3bc9ab"),
-        StatusLabelColor::Cyan => ("#3ec2d9", "#c8f1f9", "#3ec2d9"),
-        StatusLabelColor::Sky => ("#5eb3f4", "#d0e9fd", "#5eb3f4"),
-        StatusLabelColor::Blue => ("#759df9", "#d8e4fe", "#759df9"),
-        StatusLabelColor::Indigo => ("#948ef9", "#e0dffe", "#948ef9"),
-        StatusLabelColor::Violet => ("#b485f7", "#eadcfe", "#b485f7"),
-        StatusLabelColor::Purple => ("#cf7ef0", "#f2d9fc", "#cf7ef0"),
-        StatusLabelColor::Pink => ("#f079b8", "#fcd8eb", "#f079b8"),
-        StatusLabelColor::Graphite => unreachable!(),
-    };
-
-    let wash = c_hex(wash_hex);
+    // `faceWash` deliberately uses a low-chroma tint of the hue, not the vibrant dot colour,
+    // so the pill sits quietly beside other text (`faces.ts:37-42`).
+    let h = hue_angle(color);
     StatusLabelPalette {
-        dot: c_hex(dot_hex),
-        text: c_hex(text_hex),
-        bg: wash.alpha(0.16),
-        border: wash.alpha(0.26),
+        // `statusLabelDot` is `facePalette(color).acc`; the text is `acc2`.
+        dot: oklcha(0.76, 0.17, h, 1.0),
+        text: oklcha(0.93, 0.07, h, 1.0),
+        bg: oklcha(0.6, 0.08, h, 0.16),
+        border: oklcha(0.7, 0.09, h, 0.26),
+    }
+}
+
+/// `HUE_ANGLES` from `faces.ts:26`.
+fn hue_angle(color: StatusLabelColor) -> f32 {
+    match color {
+        StatusLabelColor::Red => 25.0,
+        StatusLabelColor::Orange => 50.0,
+        StatusLabelColor::Amber => 78.0,
+        StatusLabelColor::Yellow => 102.0,
+        StatusLabelColor::Lime => 128.0,
+        StatusLabelColor::Green => 150.0,
+        StatusLabelColor::Teal => 180.0,
+        StatusLabelColor::Cyan => 205.0,
+        StatusLabelColor::Sky => 232.0,
+        StatusLabelColor::Blue => 258.0,
+        StatusLabelColor::Indigo => 280.0,
+        StatusLabelColor::Violet => 300.0,
+        StatusLabelColor::Purple => 318.0,
+        StatusLabelColor::Pink => 345.0,
+        StatusLabelColor::Graphite => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chroma(col: Color) -> f32 {
+        let max = col.r.max(col.g).max(col.b);
+        let min = col.r.min(col.g).min(col.b);
+        max - min
+    }
+
+    #[test]
+    fn wash_is_muted_not_dot_accent() {
+        for color in STATUS_COLORS {
+            let pal = status_label_palette(color);
+            assert!((pal.bg.a - 0.16).abs() < 1e-3 || color == StatusLabelColor::Graphite);
+            if color != StatusLabelColor::Graphite {
+                assert!(
+                    chroma(pal.bg) < chroma(pal.dot),
+                    "{color:?} wash should be calmer than its dot"
+                );
+            }
+        }
     }
 }

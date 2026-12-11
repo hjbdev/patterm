@@ -92,9 +92,10 @@ pub fn view(
                 .max_w(sz::CONVERSATION_MAX_W)
                 .self_center()
                 .px(16.0)
-                .pt(8.0)
-                .pb(20.0)
-                .gap(16.0)
+                // `ConversationTranscript.vue:271-272`: `pt-6 pb-6`; rows carry their own
+                // `pb-3`/`pb-5` rhythm instead of a uniform gap.
+                .pt(24.0)
+                .pb(24.0)
                 .animated_changes()
                 .growth(GrowthSpec::default())
                 .children(error_notice)
@@ -134,14 +135,17 @@ pub fn view(
         .child(composer_region)
 }
 
-/// `MessageScrollerButton direction="end"`: an outline round `ArrowDown` button centred
+/// `MessageScrollerButton.vue:63`: `size="icon"` is `h-9 w-9`.
+const JUMP_TO_END_SIZE: f32 = 36.0;
+
+/// `MessageScrollerButton direction="end"`: a `ArrowDown` button centred
 /// `bottom-4` over the transcript once the reader scrolls up from the end.
 fn jump_to_end() -> El {
     let c = theme::c();
     row()
         .key("conv-jump-row")
         .pin(Some(0.0), None, Some(0.0), Some(16.0))
-        .h(32.0)
+        .h(36.0)
         .center()
         .animated_changes()
         .transition(
@@ -156,12 +160,13 @@ fn jump_to_end() -> El {
                 .label("Scroll to end")
                 .help("Scroll to end")
                 .focusable(true)
-                .w(32.0)
-                .h(32.0)
-                .radius(r::FULL)
+                // `size="icon"` (`h-9 w-9`), `rounded-md`, `bg-background shadow-sm`.
+                .w(JUMP_TO_END_SIZE)
+                .h(JUMP_TO_END_SIZE)
+                .radius(r::MD)
                 .center()
                 .fill(c.surface)
-                .border(1.0, c.border)
+                .shadow(1.0, 2.0, Color::BLACK.alpha(0.05))
                 .hover_fill(c.muted)
                 .press_scale(0.95)
                 .on_press_tx(|st: &mut AppState, tx| {
@@ -208,7 +213,9 @@ fn header(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                     .font(if mobile {
                         ty::context_header_mobile()
                     } else {
-                        ty::context_header()
+                        // `text-[15.5px]` at the default 1.5 leading (23.25px), no tracking, so
+                        // the chip strip lands on Vue's vertical rhythm.
+                        TextStyle::new(15.5, 500.0).lh(23.0)
                     })
                     .color(c.primary)
                     .shrink()
@@ -777,7 +784,8 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
 }
 
 /// `ContextPinBar.vue`: the list's name, then Pin and (for lists with a page) Tab
-/// (`h-9`, `border-b white/6%`).
+/// (`h-9`, `border-b white/6%`). Full-bleed: the popover has no body padding, so the bar's
+/// hairline runs edge to edge (`-mx-1.5 -mt-1.5` in `ContextPinBar.vue:4`).
 fn pin_bar(which: ContextPopover) -> El {
     let c = theme::c();
     let title = which.title();
@@ -806,9 +814,9 @@ fn pin_bar(which: ContextPopover) -> El {
         .key(format!("ctx-pin-bar-{}", title.to_lowercase()))
         .w_full()
         .h(36.0)
-        .pl(10.0)
-        .pr(0.0)
-        .mb(4.0)
+        .pl(14.0)
+        .pr(4.0)
+        .mb(6.0)
         .gap(4.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell)
@@ -831,7 +839,7 @@ fn pin_bar(which: ContextPopover) -> El {
 }
 
 /// A chip's popover (`bg-popover`, `1px border`, `shadow-md`; `w-[22rem]` for worktrees and
-/// todos, `w-56` for `+`, else `w-72`), or a bottom sheet on a phone (`ResponsivePopover.vue`).
+/// todos, `w-56` for `+`, else `w-80`), or a bottom sheet on a phone (`ResponsivePopover.vue`).
 fn context_popover(
     which: ContextPopover,
     is_open: bool,
@@ -856,10 +864,12 @@ fn context_popover(
         }
         return chip;
     }
+    let pinned_list = which != ContextPopover::Add;
     let width = match which {
         ContextPopover::Worktrees | ContextPopover::Todos => sz::CONTEXT_POPOVER_W,
         ContextPopover::Add => 224.0,
-        _ => 288.0,
+        // `ResponsivePopover.vue:20`: `w-80`.
+        _ => 320.0,
     };
     Popover::new(key)
         .trigger(chip)
@@ -867,7 +877,8 @@ fn context_popover(
         .placement(Placement::BottomStart)
         .gutter(6.0)
         .width(width)
-        .padding(6.0)
+        // The 6px `p-1.5` lives on the list below so the pin bar stays full-bleed.
+        .padding(0.0)
         .surface_fill(c.popover)
         .backdrop_blur(0.0)
         .label(title)
@@ -877,13 +888,16 @@ fn context_popover(
                 .w_full()
                 .min_h(0.0)
                 .shrink()
-                .children((which != ContextPopover::Add).then(|| pin_bar(which)))
+                .children(pinned_list.then(|| pin_bar(which)))
                 .child(
                     col()
                         .w_full()
                         .min_h(0.0)
                         .shrink()
                         .max_h(360.0)
+                        .px(6.0)
+                        .pb(6.0)
+                        .pt(if pinned_list { 0.0 } else { 6.0 })
                         .gap(1.0)
                         .scroll(ScrollSpec::default())
                         .children(rows),
