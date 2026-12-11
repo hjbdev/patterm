@@ -78,8 +78,6 @@ pub fn region(
         );
     }
 
-    conversation_cards::task_drawer(s, k, layer);
-
     // On a phone a pending permission, question or form docks in the composer's place.
     if conversation_cards::docked(s, mobile) {
         return column;
@@ -106,6 +104,9 @@ fn placeholder(s: &AppState, ended: bool) -> String {
         } else {
             "This session has ended".into()
         };
+    }
+    if s.goal_mode() {
+        return "Describe when the work is done…".into();
     }
     let mut parts = vec!["Message agent"];
     if s.mentionable() {
@@ -134,15 +135,16 @@ fn composer_card(
         && (matches!(s.conversation_status.as_str(), "working" | "thinking")
             || matches!(state, "working" | "permission" | "question"));
     let working = state == "working" && !ended;
+    let goal_mode = s.goal_mode() && !ended;
     let has_draft = !s.composer.text.trim().is_empty() || !s.conversation.attachments.is_empty();
     // `stoppable`: Stop replaces Send while the draft is empty or a send is still in flight.
-    let stoppable = busy && controlling && (sending || !has_draft);
-    // `canSend`.
-    let can_send = controlling
-        && !ended
-        && !sending
-        && has_draft
-        && s.attachments_block_send().is_none();
+    let stoppable = !goal_mode && busy && controlling && (sending || !has_draft);
+    // `canSend`: a goal needs only text.
+    let can_send = if goal_mode {
+        controlling && !s.composer.text.trim().is_empty()
+    } else {
+        controlling && !ended && !sending && has_draft && s.attachments_block_send().is_none()
+    };
     let selectors_disabled = !controlling || sending || ended;
 
     let mention_bg = c.mention_bg;
@@ -154,7 +156,11 @@ fn composer_card(
     let editor = TextArea::new(&s.composer)
         .plain()
         .placeholder(placeholder(s, ended))
-        .label("Message composer")
+        .label(if goal_mode {
+            "Goal: describe when the work is done"
+        } else {
+            "Message composer"
+        })
         .width(None)
         .auto_grow(2, 8)
         // `max-h-44`.
@@ -172,7 +178,9 @@ fn composer_card(
         .on_change(|st: &mut AppState, _| st.on_composer_changed())
         .on_input_selection(|st: &mut AppState, _| st.on_composer_changed())
         .on_key_preview(|st: &mut AppState, ev, _| {
-            st.handle_composer_slash_key(ev) || st.handle_composer_mention_key(ev)
+            st.handle_composer_slash_key(ev)
+                || st.handle_composer_mention_key(ev)
+                || st.handle_composer_goal_key(ev)
         })
         .on_submit(|st: &mut AppState, _| st.send_chat_message())
         .build(ds::kit::composer_kit())
@@ -233,10 +241,21 @@ fn composer_card(
         }
     }
 
-    // The goal chip takes the free space (`flex-1`); without one a spacer does.
-    let goal = (!ended)
+    // The goal toggle and chip take the free space (`flex-1`); without them a spacer does.
+    let toggle = (!ended && s.can_start_goal()).then(|| goal_toggle(goal_mode, controlling));
+    let chip = (!ended && !goal_mode)
         .then(|| goal_chip(s, k, mobile, controlling, layer))
         .flatten();
+    let goal = (toggle.is_some() || chip.is_some()).then(|| {
+        row()
+            .key("conv-goal-slot")
+            .min_w(0.0)
+            .shrink()
+            .gap(4.0)
+            .center_y()
+            .children(toggle)
+            .children(chip)
+    });
     if mobile {
         // `max-sm:order-first`: the goal and the status lead a phone's row.
         toolbar = toolbar.children(goal);
@@ -284,7 +303,7 @@ fn composer_card(
         );
     }
 
-    let attach_disabled = !controlling || ended;
+    let attach_disabled = !controlling || ended || goal_mode;
     let mut attach = row()
         .key("conv-attach-btn")
         .role("button")
@@ -373,7 +392,9 @@ fn composer_card(
                 .child(icon(&glyphs::STOP, 14.0).color(c.primary_fg)),
         );
     } else {
-        let title = if sending {
+        let title = if goal_mode {
+            "Set goal"
+        } else if sending {
             "Sending"
         } else if let Some(blocked) = s.attachments_block_send() {
             blocked
@@ -386,7 +407,9 @@ fn composer_card(
             .key("conv-send-btn")
             .role("button")
             .focusable(can_send)
-            .label(if sending {
+            .label(if goal_mode {
+                "Set goal"
+            } else if sending {
                 "Sending"
             } else if busy {
                 "Queue prompt"
@@ -432,7 +455,7 @@ fn composer_card(
                 .px(8.0)
                 .a11y_hidden(),
         );
-    if !s.conversation.attachments.is_empty() {
+    if !s.conversation.attachments.is_empty() && !goal_mode {
         card = card.child(attachment_strip(s));
     }
     card = card
@@ -448,6 +471,55 @@ fn composer_card(
         card = card.child(working_border());
     }
     card
+}
+
+/// `IntegratedComposer.vue:186-200`: the `h-8` ghost `Target` toggle. At rest it is the icon
+/// alone in muted; in goal mode it reads `Goal` on `bg-muted` in the foreground tone.
+fn goal_toggle(on: bool, controlling: bool) -> El {
+    let c = ds::c();
+    let tone = if on { c.primary } else { c.text_muted };
+    let mut toggle = row()
+        .key("conv-goal-toggle")
+        .role("button")
+        .focusable(controlling)
+        .checked(on)
+        .label(if on {
+            "Goal mode: describe when the work is done. Turn off"
+        } else {
+            "Set a goal"
+        })
+        .help(if on {
+            "Back to messages (Esc)"
+        } else {
+            "Set a goal the agent works toward until it is met"
+        })
+        .h(sz::BTN_SM)
+        .gap(6.0)
+        .radius(r::MD)
+        .center()
+        .fill(if on { c.muted } else { Color::TRANSPARENT })
+        .child(icon(&icons::TARGET, 14.0).color(tone).a11y_hidden());
+    toggle = if on {
+        toggle.px(8.0).child(
+            text("Goal")
+                .font(TextStyle::new(12.0, 440.0).lh(16.0))
+                .color(tone)
+                .single_line(),
+        )
+    } else {
+        toggle.w(sz::BTN_SM)
+    };
+    if !controlling {
+        return toggle.disabled(true).opacity(0.5);
+    }
+    toggle
+        .hover_fill(if on { c.muted } else { c.row_hover })
+        .press_fill(c.row_active)
+        .press_scale(0.97)
+        .on_press_tx(|st: &mut AppState, tx| {
+            tx.instant();
+            st.toggle_goal_mode();
+        })
 }
 
 /// `IntegratedGoalChip.vue`: a ghost `h-8 max-w-64` chip with a tinted `Target`, the
@@ -1349,6 +1421,74 @@ mod tests {
         settle(&mut rt);
         assert!(rt.state.conversation_controlling());
         assert!(live(&rt, "conv-send-btn"));
+    }
+
+    #[test]
+    fn goal_toggle_enters_goal_mode_and_sets_a_goal_offline() {
+        let mut rt = desk();
+        assert!(!live(&rt, "conv-goal-toggle"), "an open goal shows its chip, not the toggle");
+        rt.update(|s, _| s.goal_action("clear"));
+        settle(&mut rt);
+        assert!(live(&rt, "conv-goal-toggle"), "an agent without a goal offers one");
+        let [_, _, w, h] = rect(&rt, "conv-goal-toggle");
+        assert_eq!((w, h), (32.0, 32.0), "an h-8 icon-only ghost at rest");
+
+        draft(&mut rt, "a message draft");
+        rt.click("conv-goal-toggle");
+        settle(&mut rt);
+        assert!(rt.state.goal_mode());
+        assert_eq!(rt.state.composer.text, "", "goal mode borrows an empty editor");
+        assert_eq!(super::placeholder(&rt.state, false), "Describe when the work is done…");
+        assert!(rect(&rt, "conv-goal-toggle")[2] > 32.0, "the active toggle reads Goal");
+
+        // A goal is plain text: neither `@` nor `/` opens a menu.
+        rt.update(|s, _| {
+            s.composer = rune::TextEdit::new("@co");
+            s.composer.focus = 3;
+            s.composer.anchor = 3;
+        });
+        assert!(rt.state.active_mention_query().is_none());
+        rt.update(|s, _| {
+            s.composer = rune::TextEdit::new("/co");
+            s.composer.focus = 3;
+            s.composer.anchor = 3;
+        });
+        assert!(rt.state.active_slash_query().is_none());
+
+        // Escape goes back to messages with the draft restored; the toggle returns to goal mode.
+        rt.update(|s, _| {
+            s.handle_composer_goal_key(&KeyEvent { key: Key::Escape, mods: Mods::default() });
+        });
+        settle(&mut rt);
+        assert!(!rt.state.goal_mode());
+        assert_eq!(rt.state.composer.text, "a message draft");
+        rt.click("conv-goal-toggle");
+        settle(&mut rt);
+        rt.update(|s, _| s.composer = rune::TextEdit::new("All workspace checks pass"));
+        settle(&mut rt);
+        assert!(!live(&rt, "conv-stop-btn"));
+        rt.click("conv-send-btn");
+        settle(&mut rt);
+
+        assert!(!rt.state.goal_mode(), "submitting leaves goal mode");
+        assert_eq!(
+            rt.state.conversation.goal().map(|g| g.objective.as_str()),
+            Some("All workspace checks pass")
+        );
+        assert_eq!(rt.state.composer.text, "a message draft", "the message draft comes back");
+        assert!(live(&rt, "conv-goal-chip") && !live(&rt, "conv-goal-toggle"));
+    }
+
+    #[test]
+    fn goal_mode_ends_when_the_agent_changes() {
+        let mut rt = desk();
+        rt.update(|s, _| {
+            s.goal_action("clear");
+            s.enter_goal_mode();
+        });
+        assert!(rt.state.goal_mode());
+        rt.update(|s, _| s.selected_session_id = Some("another".into()));
+        assert!(!rt.state.goal_mode());
     }
 
     #[test]

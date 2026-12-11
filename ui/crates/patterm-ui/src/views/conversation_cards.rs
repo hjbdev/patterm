@@ -14,15 +14,15 @@ use patterm_protocol::conversation::{
 };
 use patterm_protocol::notifications::CloseRequestDecision;
 use rune::{Color, El, LoopSpec, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
-use rune_kit::{Dialog, Kit, TextInput};
+use rune_kit::{Kit, TextInput};
 
 use crate::components::forms;
-use crate::ds::{r, ty};
+use crate::ds::{r, sz, ty};
 use crate::motion;
 use crate::state::AppState;
 use crate::state::conversation::{
     NotifyRequest, answer_key, field_key, queue_label, session_ended, task_active,
-    task_count_parts, task_inline_detail, task_kind_label, task_latest, task_status_label,
+    task_count_parts, task_inline_detail, task_kind_label, task_latest,
 };
 use crate::state::types::ConnState;
 use crate::theme::{self, icons};
@@ -2127,85 +2127,161 @@ fn task_row(s: &AppState, task: &Task) -> El {
     }
 }
 
-/// `IntegratedTaskDrawer.vue`: the task's label, status and kind, its latest output, and Stop.
-pub fn task_drawer(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+/// `IntegratedTaskDrawer.vue`: an `absolute inset-0` panel over the conversation (below its
+/// context header) with an `h-11` bordered header — `← Conversation`, `/`, the status icon,
+/// the `14/440` label, the muted kind and Stop — over the task's full-height output.
+pub fn task_drawer(s: &AppState) -> Option<El> {
     let c = theme::c();
     let task = s
         .conversation
         .task_open
         .as_deref()
-        .and_then(|id| s.conversation.tasks().iter().find(|t| t.id == id));
-    let open = task.is_some();
-    let Some(task) = task.cloned().or_else(|| s.conversation.tasks().first().cloned()) else {
-        return;
-    };
+        .and_then(|id| s.conversation.tasks().iter().find(|t| t.id == id))?;
     let active = task_active(task.status);
-    let header = row()
-        .key("task-drawer-head")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
+    let stopping = s.conversation.is_responding(&format!("task:{}", task.id));
+
+    // `variant="ghost" size="sm"` `-ml-2 h-7 gap-1 px-2 text-xs text-muted-foreground`.
+    let back = row()
+        .key("task-drawer-back")
+        .role("button")
+        .focusable(true)
+        .label("Back to conversation")
+        .help("Back to conversation (Esc)")
+        .h(28.0)
+        .ml(-8.0)
+        .px(8.0)
+        .gap(4.0)
+        .radius(r::MD)
         .center_y()
-        .child(task_status_icon(task.status))
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.row_hover)
+        .press_fill(c.row_active)
+        .on_press_tx(|st: &mut AppState, tx| {
+            tx.instant();
+            st.close_task();
+        })
+        .child(icon(&icons::ARROW_LEFT, 14.0).color(c.text_muted).a11y_hidden())
         .child(
-            text(task_status_label(task.status))
-                .key("task-drawer-status")
+            text("Conversation")
                 .font(ty::caption())
                 .color(c.text_muted)
                 .single_line(),
-        )
-        .child(text("·").font(ty::caption()).color(c.text_muted.alpha(0.60)))
+        );
+
+    let mut bar = row()
+        .key("task-drawer-head")
+        .w_full()
+        .min_w(0.0)
+        .max_w(sz::CONVERSATION_MAX_W)
+        .self_center()
+        .h(44.0)
+        .px(16.0)
+        .gap(8.0)
+        .center_y()
+        .child(back)
+        .child(text("/").font(ty::caption()).color(c.text_muted.alpha(0.60)).a11y_hidden())
+        .child(task_status_icon(task.status))
         .child(
-            text(task_kind_label(&task))
+            text(task.label.clone())
+                .key("task-drawer-title")
+                .role("heading")
+                .font(TextStyle::new(14.0, 440.0).lh(20.0))
+                .color(c.primary)
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(
+            text(task_kind_label(task))
                 .key("task-drawer-kind")
                 .font(ty::caption())
                 .color(c.text_muted)
                 .single_line(),
         )
-        .child(spacer())
-        .children(task.stoppable.then(|| {
-            let id = task.id.clone();
-            button(
-                "task-drawer-stop",
-                if task.stops_all { "Stop all" } else { "Stop" },
-                Tone::Ghost,
-                28.0,
-                s.conversation.observing,
-                move |st: &mut AppState| st.stop_task(&id),
-            )
-            .help(if task.stops_all { "Stops every background command" } else { "Stop this task" })
-        }));
-    let output = match task.detail.as_ref().filter(|d| !d.is_empty()) {
-        Some(detail) => mono_block("task-drawer-output", detail.clone(), c.primary, 360.0),
-        None => text(if active {
-            "Waiting for the task to write output…"
-        } else {
-            "No output was kept for this task."
-        })
-        .key("task-drawer-empty")
-        .role("status")
+        .child(spacer());
+    if task.stoppable {
+        let id = task.id.clone();
+        let mut stop = button(
+            "task-drawer-stop",
+            if task.stops_all { "Stop all" } else { "Stop" },
+            Tone::Ghost,
+            28.0,
+            stopping || s.conversation.observing,
+            move |st: &mut AppState| st.stop_task(&id),
+        );
+        if task.stops_all {
+            stop = stop.help("Stops every background command");
+        }
+        bar = bar.child(stop);
+    }
+    let header = col()
+        .key("task-drawer-header")
         .w_full()
-        .font(TextStyle::new(14.0, 400.0).lh(20.0))
-        .color(c.text_muted)
-        .wrap(),
-    };
-    Dialog::new("task-drawer", task.label.clone())
-        .open(open)
-        .fit()
-        .width(560.0)
-        .on_close(|st: &mut AppState| st.close_task())
-        .child(
-            col()
-                .key("task-drawer-body")
+        .min_w(0.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_60)
+        .child(bar);
+
+    // `format === 'text'`: the output in `font-mono text-xs leading-5`, full height; without
+    // any, the muted `missing` line.
+    let output = task.detail.as_ref().filter(|d| !d.is_empty());
+    let body_inner = col()
+        .w_full()
+        .min_w(0.0)
+        .max_w(sz::CONVERSATION_MAX_W)
+        .self_center()
+        .px(16.0)
+        .py(if output.is_some() { 16.0 } else { 24.0 });
+    let body_inner = match output {
+        Some(detail) => body_inner.child(
+            text(detail.clone())
+                .key("task-drawer-output")
                 .w_full()
                 .min_w(0.0)
-                .px(24.0)
-                .pb(24.0)
-                .gap(12.0)
-                .child(header)
-                .child(output),
-        )
-        .build(k, layer);
+                .font(ty::mono_xs().lh(20.0))
+                .color(c.primary)
+                .wrap()
+                .selectable(true),
+        ),
+        None => body_inner.child(
+            text(if active {
+                "Waiting for the task to write output…"
+            } else {
+                "No output was kept for this task."
+            })
+            .key("task-drawer-empty")
+            .role("status")
+            .w_full()
+            .font(TextStyle::new(14.0, 400.0).lh(20.0))
+            .color(c.text_muted)
+            .wrap(),
+        ),
+    };
+    let body = col()
+        .key("task-drawer-body")
+        .w_full()
+        .min_w(0.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .child(body_inner);
+
+    Some(
+        col()
+            .key("task-drawer")
+            .role("dialog")
+            .label(format!("Background task: {}", task.label))
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .min_h(0.0)
+            .fill(c.surface)
+            .transition(rune::Transition::offset(24.0, 0.0).combined(rune::Transition::opacity()))
+            .transition_motion(motion::POPOVER_ENTER, motion::popover_exit())
+            .on_escape(|st: &mut AppState, tx| {
+                tx.instant();
+                st.close_task();
+            })
+            .child(header)
+            .child(body),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2665,6 +2741,62 @@ mod tests {
         assert_eq!(super::permission_ask(&permission), "Allow Edit ui/Cargo.toml?");
         permission.action = "Subagent: Apply these changes?".into();
         assert_eq!(super::permission_ask(&permission), "Subagent: Apply these changes?");
+    }
+
+    #[test]
+    fn task_drawer_fills_the_conversation_pane_and_back_closes_it() {
+        for size in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut rt = open(ConversationUiState::demo_shell(), size);
+            rt.click("conv-tasks-hdr");
+            settle(&mut rt);
+            rt.click("task-task_demo_2");
+            settle(&mut rt);
+            assert_eq!(rt.state.conversation.task_open.as_deref(), Some("task_demo_2"));
+
+            // In the pane, not a centred 560px modal: it covers the transcript and composer
+            // below the context header.
+            let drawer = rect(&rt, "task-drawer");
+            let body = rect(&rt, "conv-body");
+            for i in 0..4 {
+                assert!((drawer[i] - body[i]).abs() < 0.5, "{size:?}: {drawer:?} covers {body:?}");
+            }
+            assert!(drawer[2] > 560.0 || size.0 < 560.0, "full width: {drawer:?}");
+            assert!(rect(&rt, "conv-header")[1] < drawer[1], "the context header stays above");
+            let header = rect(&rt, "task-drawer-header");
+            assert!((header[3] - 44.0).abs() < 1.5, "h-11 header: {header:?}");
+            let output = rect(&rt, "task-drawer-body");
+            assert!(output[3] > drawer[3] - 50.0, "the output fills the rest: {output:?}");
+            assert!(live(&rt, "task-drawer-output") && live(&rt, "task-drawer-stop"));
+            let title = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("task-drawer-title") && !e.exiting)
+                .and_then(|e| e.text);
+            assert_eq!(title.as_deref(), Some("mbx check --target wasm32"));
+
+            // The drawer takes the pane's pointer: the shelf header under it does not toggle.
+            let [x, y, w, h] = rect(&rt, "conv-tasks-hdr");
+            rt.pointer_down(x + w / 2.0, y + h / 2.0);
+            rt.pointer_up(x + w / 2.0, y + h / 2.0);
+            settle(&mut rt);
+            assert!(rt.state.conversation.task_shelf_open, "{size:?}: covered controls stay put");
+
+            rt.click("task-drawer-back");
+            settle(&mut rt);
+            assert!(rt.state.conversation.task_open.is_none());
+            assert!(!live(&rt, "task-drawer"));
+        }
+    }
+
+    #[test]
+    fn task_drawer_waits_for_output_when_there_is_none() {
+        let mut conversation = ConversationUiState::demo_shell();
+        if let Some(snapshot) = &mut conversation.snapshot {
+            snapshot.tasks[0].detail = None;
+        }
+        conversation.task_open = Some("task_demo_1".into());
+        let rt = open(conversation, (1280.0, 800.0));
+        assert!(live(&rt, "task-drawer-empty") && !live(&rt, "task-drawer-output"));
     }
 
     #[test]

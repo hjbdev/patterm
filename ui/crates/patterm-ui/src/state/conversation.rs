@@ -45,6 +45,12 @@ pub struct ConversationUiState {
     pub observing: bool,
     /// The composer goal chip's popover (`IntegratedGoalChip.vue`).
     pub goal_open: bool,
+    /// Goal mode (`IntegratedComposer.vue` `goalMode`): the next submission sets the agent's
+    /// goal. It holds only for `goal_mode_session`, so switching agents leaves it.
+    pub goal_mode: bool,
+    pub goal_mode_session: Option<String>,
+    /// The message draft goal mode borrowed the editor from (Vue `stashedDraft`).
+    pub goal_stash: Option<TextEdit>,
     /// A resume or restart is in flight (Vue `restarting`).
     pub restarting: bool,
     /// Why the last resume failed (Vue `recoveryError`).
@@ -620,6 +626,9 @@ impl AppState {
     /// The active `@` mention query when the popup should be shown (returns `None` when the
     /// user explicitly dismissed the popup for the current query via Escape or outside press).
     pub fn active_mention_query(&self) -> Option<String> {
+        if self.goal_mode() {
+            return None;
+        }
         let query = self.composer_mention_query()?;
         if self.conversation.mention_dismissed_query.as_deref() == Some(query.as_str()) {
             None
@@ -795,6 +804,10 @@ impl AppState {
     }
 
     pub fn send_chat_message(&mut self) {
+        if self.goal_mode() {
+            self.submit_goal();
+            return;
+        }
         let raw = self.composer.text.trim().to_owned();
         if raw.is_empty() && self.conversation.attachments.is_empty() {
             return;
@@ -1173,6 +1186,108 @@ impl AppState {
                 session.status = "running".into();
             }
         }
+    }
+
+    /// Whether the composer is in goal mode for the agent on screen.
+    pub fn goal_mode(&self) -> bool {
+        self.conversation.goal_mode
+            && self.conversation.goal_mode_session.is_some()
+            && self.conversation.goal_mode_session == self.selected_session_id
+    }
+
+    /// Whether the agent takes native goals (Vue `goalSupport`). Offline, the demo agent does.
+    pub fn goals_supported(&self) -> bool {
+        self.conn != ConnState::Live
+            || self
+                .conversation
+                .snapshot
+                .as_ref()
+                .is_some_and(|snap| snap.controls.goals.is_some())
+    }
+
+    /// Whether the composer offers the goal toggle: the agent takes goals and has none open.
+    pub fn can_start_goal(&self) -> bool {
+        self.goals_supported()
+            && (self.goal_mode()
+                || self
+                    .conversation
+                    .goal()
+                    .is_none_or(|goal| goal.status == GoalStatus::Complete))
+    }
+
+    /// `toggleGoalMode`.
+    pub fn toggle_goal_mode(&mut self) {
+        if self.goal_mode() {
+            self.leave_goal_mode();
+        } else {
+            self.enter_goal_mode();
+        }
+    }
+
+    /// `enterGoalMode`: the message draft waits while the editor holds the goal.
+    pub fn enter_goal_mode(&mut self) {
+        if self.goal_mode() {
+            return;
+        }
+        self.conversation.goal_stash =
+            Some(std::mem::replace(&mut self.composer, TextEdit::new("")));
+        self.conversation.goal_mode = true;
+        self.conversation.goal_mode_session = self.selected_session_id.clone();
+        self.conversation.goal_open = false;
+        self.conversation.mention_active = 0;
+        self.conversation.slash_active = 0;
+    }
+
+    /// `leaveGoalMode`: the stashed message draft comes back.
+    pub fn leave_goal_mode(&mut self) {
+        if !self.goal_mode() {
+            return;
+        }
+        self.conversation.goal_mode = false;
+        self.conversation.goal_mode_session = None;
+        self.composer = self
+            .conversation
+            .goal_stash
+            .take()
+            .unwrap_or_else(|| TextEdit::new(""));
+    }
+
+    /// Escape leaves goal mode once no menu wants it (`IntegratedComposer.vue:556`).
+    pub fn handle_composer_goal_key(&mut self, ev: &KeyEvent) -> bool {
+        let plain = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
+        if ev.key == Key::Escape && plain && self.goal_mode() {
+            self.leave_goal_mode();
+            return true;
+        }
+        false
+    }
+
+    /// `submitGoal`: the editor's plain text becomes the agent's goal. Offline it is set
+    /// locally, as the demo agent would answer.
+    pub fn submit_goal(&mut self) {
+        let objective = self.composer.text.trim().to_owned();
+        if objective.is_empty() || !self.conversation_controlling() || self.conversation_ended() {
+            return;
+        }
+        let sent = self.agent_rpc(
+            "agent_goal:set".into(),
+            "patterm:agent:goal",
+            serde_json::json!({ "action": "set", "objective": objective }),
+        );
+        if !sent && let Some(snapshot) = &mut self.conversation.snapshot {
+            snapshot.goal = Some(Goal {
+                objective,
+                status: GoalStatus::Active,
+                rounds: None,
+                max_rounds: None,
+                reason: None,
+                tokens_used: None,
+                token_budget: None,
+                time_used_seconds: None,
+                updated_at: None,
+            });
+        }
+        self.leave_goal_mode();
     }
 
     /// Pause, resume or clear the agent's goal (`IntegratedGoalChip` actions).
@@ -2085,7 +2200,8 @@ impl AppState {
     /// The slash query while the command menu should show: the harness has commands and
     /// the owner has not dismissed this query with Escape.
     pub fn active_slash_query(&self) -> Option<String> {
-        if self.conversation.commands().is_empty() {
+        // A goal is plain text, without mentions or commands.
+        if self.conversation.commands().is_empty() || self.goal_mode() {
             return None;
         }
         let query = self.composer_slash_query()?;
