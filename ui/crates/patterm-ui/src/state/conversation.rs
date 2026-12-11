@@ -39,7 +39,26 @@ pub struct ConversationUiState {
     /// Send outcomes by message id: `None` while in flight, `Some(error)` once it failed.
     pub optimistic: HashMap<String, Option<String>>,
     pub task_shelf_open: bool,
-    pub usage_open: bool,
+    /// The background task whose drawer is open (`IntegratedTaskDrawer.vue`).
+    pub task_open: Option<String>,
+    /// Another client controls this agent: the composer offers Take control (Vue `!controlling`).
+    pub observing: bool,
+    /// The composer goal chip's popover (`IntegratedGoalChip.vue`).
+    pub goal_open: bool,
+    /// A resume or restart is in flight (Vue `restarting`).
+    pub restarting: bool,
+    /// Why the last resume failed (Vue `recoveryError`).
+    pub recovery_error: Option<String>,
+    /// The recovery block's Details disclosure.
+    pub recovery_details_open: bool,
+    /// A prompt whose delivery the host could not confirm (Vue `submission.state === 'uncertain'`).
+    pub uncertain: Option<UncertainSend>,
+    /// Requests with a reply in flight (Vue `isResponding`), such as `perm_1` or `queue:q_1`.
+    pub responding: HashSet<String>,
+    /// A form's validation message, by form id (Vue `formErrors`).
+    pub form_errors: HashMap<String, String>,
+    /// The form select field (`form:field`) whose options are showing.
+    pub form_select_open: Option<String>,
     /// Per-selector state for searchable composer comboboxes (e.g. Model).
     pub selector_combos: HashMap<String, ComboboxState>,
     /// Per-selector state for compact composer selects (e.g. Reasoning, Agent).
@@ -73,12 +92,35 @@ pub struct ConversationUiState {
     pub notify_dismissed: HashSet<String>,
 }
 
-/// Kind of entity offered in the inline `@` mention popup.
+/// A prompt the host could not confirm it delivered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UncertainSend {
+    pub message_id: String,
+    pub text: String,
+    pub message: String,
+}
+
+/// Kind of entity offered in the inline `@` mention popup, in the menu's group order
+/// (`IntegratedComposer.vue:24-107`): Agents, Bots, Processes, New agents.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MentionKind {
-    Worktree,
-    Process,
     Agent(String),
+    Bot(String),
+    Process,
+    /// A harness the agent can be asked to launch.
+    Launcher(String),
+}
+
+impl MentionKind {
+    /// The menu group this kind belongs to (0 Agents … 3 New agents).
+    pub fn group(&self) -> u8 {
+        match self {
+            MentionKind::Agent(_) => 0,
+            MentionKind::Bot(_) => 1,
+            MentionKind::Process => 2,
+            MentionKind::Launcher(_) => 3,
+        }
+    }
 }
 
 /// One candidate row in the inline `@` mention popup.
@@ -87,8 +129,172 @@ pub struct MentionCandidate {
     pub id: String,
     /// The label inserted into the pill, including its leading `@`.
     pub label: String,
+    /// The name the row shows and matches against.
+    pub name: String,
+    /// The right-aligned muted note: parent agent, owner, `Bot` or `New agent`.
     pub detail: Option<String>,
     pub kind: MentionKind,
+}
+
+/// The indices of `name` that match `query` (case-insensitive, first occurrence), for the
+/// menu's `font-semibold text-primary` runs (`highlightRuns`).
+pub fn mention_match(name: &str, query: &str) -> Option<std::ops::Range<usize>> {
+    if query.is_empty() {
+        return None;
+    }
+    let lower = name.to_lowercase();
+    // Lowercasing can change byte lengths; only highlight when it does not.
+    if lower.len() != name.len() {
+        return None;
+    }
+    let start = lower.find(&query.to_lowercase())?;
+    Some(start..start + query.len())
+}
+
+/// `rankCommands` for mention rows: exact, prefix, word boundary, then any substring; shorter
+/// names win ties, and an empty query keeps the original order.
+fn rank_mentions(entries: Vec<MentionCandidate>, query: &str) -> Vec<MentionCandidate> {
+    if query.is_empty() {
+        return entries;
+    }
+    let rank = |name: &str| -> Option<u8> {
+        let name = name.to_lowercase();
+        if name == query {
+            return Some(0);
+        }
+        if name.starts_with(query) {
+            return Some(1);
+        }
+        let index = name.find(query)?;
+        let boundary = name[..index]
+            .chars()
+            .last()
+            .is_some_and(|ch| !ch.is_ascii_alphanumeric());
+        Some(if boundary { 2 } else { 3 })
+    };
+    let mut ranked: Vec<(u8, usize, usize, MentionCandidate)> = entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(order, entry)| {
+            rank(&entry.name).map(|r| (r, entry.name.len(), order, entry))
+        })
+        .collect();
+    ranked.sort_by_key(|(r, len, order, _)| (*r, *len, *order));
+    ranked.into_iter().map(|(_, _, _, entry)| entry).collect()
+}
+
+fn harness_label(harness: patterm_protocol::harnesses::HarnessId) -> &'static str {
+    use patterm_protocol::harnesses::HarnessId;
+    match harness {
+        HarnessId::Claude => "Claude",
+        HarnessId::Codex => "Codex",
+        HarnessId::OpenCode => "OpenCode",
+        HarnessId::Agy => "Antigravity",
+    }
+}
+
+/// Session statuses that mean the agent's process is gone.
+pub fn session_ended(status: &str) -> bool {
+    matches!(status, "exited" | "stopped" | "failed" | "dead" | "closed" | "crashed")
+}
+
+/// `taskIsActive`: running, queued or paused.
+pub fn task_active(status: TaskStatus) -> bool {
+    matches!(status, TaskStatus::Running | TaskStatus::Pending | TaskStatus::Paused)
+}
+
+/// `taskInlineDetail`: an active or failed task's detail.
+pub fn task_inline_detail(task: &Task) -> Option<&str> {
+    (task_active(task.status) || task.status == TaskStatus::Failed)
+        .then_some(task.detail.as_deref())
+        .flatten()
+        .filter(|d| !d.is_empty())
+}
+
+/// `taskKindLabel`: the native task type as a word.
+pub fn task_kind_label(task: &Task) -> String {
+    let Some(kind) = task.kind.as_deref() else {
+        return "Task".into();
+    };
+    let known = match kind {
+        "local_agent" | "subagent" | "agent" => Some("Agent"),
+        "remote_agent" => Some("Remote agent"),
+        "in_process_teammate" => Some("Teammate"),
+        "local_bash" | "shell" | "bash" => Some("Shell"),
+        "local_workflow" | "workflow" => Some("Workflow"),
+        "swarm" => Some("Swarm"),
+        "team" => Some("Team"),
+        "monitor_mcp" | "monitor" => Some("Monitor"),
+        _ => None,
+    };
+    if let Some(known) = known {
+        return known.into();
+    }
+    let words = kind.replace(['_', '-'], " ");
+    let words = words.trim();
+    let mut chars = words.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => "Task".into(),
+    }
+}
+
+/// `taskStatusLabel`.
+pub fn task_status_label(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Running => "Running",
+        TaskStatus::Pending => "Queued",
+        TaskStatus::Paused => "Paused",
+        TaskStatus::Completed => "Done",
+        TaskStatus::Failed => "Failed",
+        TaskStatus::Stopped => "Stopped",
+    }
+}
+
+/// `taskCountParts(countTasks(tasks))`: `2 running · 1 failed · 3 done`, empty groups left out.
+pub fn task_count_parts(tasks: &[Task]) -> Vec<String> {
+    let active = tasks.iter().filter(|t| task_active(t.status)).count();
+    let failed = tasks.iter().filter(|t| t.status == TaskStatus::Failed).count();
+    let finished = tasks.len() - active - failed;
+    let mut parts = Vec::new();
+    if active > 0 {
+        parts.push(format!("{active} running"));
+    }
+    if failed > 0 {
+        parts.push(format!("{failed} failed"));
+    }
+    if finished > 0 {
+        parts.push(format!("{finished} done"));
+    }
+    parts
+}
+
+/// The collapsed shelf's preview: the newest live task with progress, else the newest live one.
+pub fn task_latest(tasks: &[Task]) -> Option<String> {
+    let live: Vec<&Task> = tasks.iter().rev().filter(|t| task_active(t.status)).collect();
+    let task = live
+        .iter()
+        .find(|t| task_inline_detail(t).is_some())
+        .or_else(|| live.first())?;
+    Some(match task_inline_detail(task) {
+        Some(detail) => format!("{} · {detail}", task.label),
+        None => task.label.clone(),
+    })
+}
+
+/// Vue `queueLabel`: what a held or unconfirmed prompt is waiting on.
+pub fn queue_label(item: &QueuedMessage) -> &'static str {
+    if item.delivery == QueueDelivery::Unconfirmed {
+        return "Not confirmed";
+    }
+    if item.error.is_some() {
+        return "Not sent";
+    }
+    match item.reason.as_deref() {
+        Some("compact") => "After compaction",
+        Some("review") => "After review",
+        _ => "Waiting",
+    }
 }
 
 impl ConversationUiState {
@@ -146,6 +352,24 @@ impl ConversationUiState {
             .as_ref()
             .map(|s| s.queue.as_slice())
             .unwrap_or_default()
+    }
+
+    /// Vue `shownQueue`: only held or unconfirmed prompts show above the composer; queued and
+    /// steering ones live in the transcript.
+    pub fn held_queue(&self) -> Vec<&QueuedMessage> {
+        self.queue()
+            .iter()
+            .filter(|q| matches!(q.delivery, QueueDelivery::Held | QueueDelivery::Unconfirmed))
+            .collect()
+    }
+
+    /// A prompt send is in flight (Vue `sending`).
+    pub fn sending(&self) -> bool {
+        self.optimistic.values().any(Option::is_none)
+    }
+
+    pub fn is_responding(&self, key: &str) -> bool {
+        self.responding.contains(key)
     }
 
     pub fn tasks(&self) -> &[Task] {
@@ -275,9 +499,14 @@ impl ConversationUiState {
             }
             let key = field_key(&form.id, &field.key);
             let value = match field.kind {
-                FormFieldType::String | FormFieldType::External => {
-                    Value::String(self.custom_text(&key).to_owned())
-                }
+                FormFieldType::String | FormFieldType::External => Value::String(
+                    // A select field keeps its choice in `answers`.
+                    self.answers
+                        .get(&key)
+                        .and_then(|chosen| chosen.first())
+                        .cloned()
+                        .unwrap_or_else(|| self.custom_text(&key).to_owned()),
+                ),
                 FormFieldType::Number => self
                     .custom_text(&key)
                     .parse::<f64>()
@@ -426,50 +655,96 @@ impl AppState {
             return Vec::new();
         };
         let project = self.selected_project_id.as_deref();
-        let matches = |haystack: &str| query.is_empty() || haystack.to_lowercase().contains(&query);
+        let own = self.active_agent_process_id();
+        let title_of = |session_id: &str| {
+            self.sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .map(|s| s.title.clone())
+        };
 
-        let mut entries = Vec::new();
-        for worktree in self
-            .worktrees
-            .iter()
-            .filter(|w| project.is_none_or(|id| w.project_id == id))
-            .filter(|w| matches(&w.branch))
-        {
-            entries.push(MentionCandidate {
-                id: format!("wt:{}", worktree.id),
-                label: format!("@{}", worktree.branch),
-                detail: Some(worktree.path.clone()),
-                kind: MentionKind::Worktree,
-            });
-        }
-        for process in self
-            .processes
-            .iter()
-            .filter(|p| project.is_none_or(|id| p.project_id == id))
-            .filter(|p| matches(&p.name) || matches(&p.command))
-        {
-            entries.push(MentionCandidate {
-                id: format!("proc:{}", process.id),
-                label: format!("@{}", process.name),
-                detail: (!process.command.is_empty()).then(|| process.command.clone()),
-                kind: MentionKind::Process,
-            });
-        }
-        for session in self
+        // Agents: live ones in this project, without the agent being messaged.
+        let agents: Vec<MentionCandidate> = self
             .sessions
             .iter()
             .filter(|sess| project.is_none_or(|id| sess.project_id == id))
-            .filter(|sess| matches(&sess.title))
-        {
-            entries.push(MentionCandidate {
-                id: format!("agent:{}", session.id),
-                label: format!("@{}", mention_slug(&session.title)),
-                detail: Some(session.harness.clone()),
-                kind: MentionKind::Agent(session.harness.clone()),
-            });
-        }
-        entries.truncate(12);
+            .filter(|sess| Some(sess.process_id.as_str()) != own && !session_ended(&sess.status))
+            .map(|session| {
+                let slug = mention_slug(&session.title);
+                MentionCandidate {
+                    id: format!("agent:{}", session.id),
+                    label: format!("@{slug}"),
+                    name: session.title.clone(),
+                    detail: session.parent_id.as_deref().and_then(title_of),
+                    kind: MentionKind::Agent(session.harness.clone()),
+                }
+            })
+            .collect();
+        // Bots that are running, which the agent messages with send_message.
+        let bots: Vec<MentionCandidate> = self
+            .bots
+            .bots
+            .iter()
+            .filter(|bot| bot.enabled && bot.process_id.is_some() && !bot.remote)
+            .map(|bot| MentionCandidate {
+                id: format!("bot:{}", bot.id),
+                label: format!("@{}", mention_slug(&bot.name)),
+                name: bot.name.clone(),
+                detail: Some("Bot".into()),
+                kind: MentionKind::Bot(bot.harness.clone()),
+            })
+            .collect();
+        let processes: Vec<MentionCandidate> = self
+            .processes
+            .iter()
+            .filter(|p| project.is_none_or(|id| p.project_id == id))
+            .map(|process| MentionCandidate {
+                id: format!("proc:{}", process.id),
+                label: format!("@{}", process.name),
+                name: process.name.clone(),
+                detail: process.owner_process_id.as_deref().and_then(|owner| {
+                    self.sessions
+                        .iter()
+                        .find(|s| s.process_id == owner)
+                        .map(|s| s.title.clone())
+                }),
+                kind: MentionKind::Process,
+            })
+            .collect();
+        let launchers: Vec<MentionCandidate> = self
+            .launch_harnesses()
+            .into_iter()
+            .map(|harness| MentionCandidate {
+                id: format!("launch:{}", harness.as_str()),
+                label: format!("@{}", harness_label(harness)),
+                name: harness_label(harness).into(),
+                detail: Some("New agent".into()),
+                kind: MentionKind::Launcher(harness.as_str().into()),
+            })
+            .collect();
+
+        let mut entries = rank_mentions(agents, &query);
+        entries.extend(rank_mentions(bots, &query));
+        entries.extend(rank_mentions(processes, &query));
+        entries.extend(rank_mentions(launchers, &query));
         entries
+    }
+
+    /// Whether `@` offers anything at all (Vue `mentionable`); without it `@` is plain text and
+    /// the placeholder leaves it out.
+    pub fn mentionable(&self) -> bool {
+        let project = self.selected_project_id.as_deref();
+        let own = self.active_agent_process_id();
+        self.sessions.iter().any(|sess| {
+            project.is_none_or(|id| sess.project_id == id)
+                && Some(sess.process_id.as_str()) != own
+                && !session_ended(&sess.status)
+        }) || self
+            .processes
+            .iter()
+            .any(|p| project.is_none_or(|id| p.project_id == id))
+            || self.bots.bots.iter().any(|b| b.enabled && b.process_id.is_some() && !b.remote)
+            || !self.launch_harnesses().is_empty()
     }
 
     /// Keyboard handler attached to the composer `TextArea::on_key_preview`: drives Up/Down,
@@ -561,6 +836,7 @@ impl AppState {
         self.conversation
             .sent_attachments
             .insert(message_id.clone(), attachments.clone());
+        self.conversation.optimistic.insert(message_id.clone(), None);
         if !self.send_prompt(&message_id, &raw, attachments) {
             // Demo mode: there is no harness to answer, so accept it locally.
             self.conversation.optimistic.remove(&message_id);
@@ -658,6 +934,17 @@ impl AppState {
                 self.conversation
                     .optimistic
                     .insert(message_id.to_owned(), Some("Delivery uncertain".into()));
+                let text = self
+                    .messages
+                    .iter()
+                    .find(|row| row.id == message_id)
+                    .map(|row| row.text.clone())
+                    .unwrap_or_default();
+                self.conversation.uncertain = Some(UncertainSend {
+                    message_id: message_id.to_owned(),
+                    text,
+                    message: "The agent did not confirm it received this prompt.".into(),
+                });
             }
         }
     }
@@ -683,7 +970,12 @@ impl AppState {
     }
 
     pub fn reply_permission(&mut self, request_id: &str, choice: PermissionChoice) {
+        // One reply per request: the buttons disable while it is in flight.
+        if !self.conversation.responding.insert(request_id.to_owned()) {
+            return;
+        }
         let message = self.conversation.reject_note.text.trim().to_owned();
+        self.conversation.reject_note = TextEdit::new("");
         let mut arguments = serde_json::json!({ "request_id": request_id, "reply": choice });
         if choice == PermissionChoice::Reject && !message.is_empty() {
             arguments["message"] = Value::String(message);
@@ -696,6 +988,7 @@ impl AppState {
         if let Some(snapshot) = &mut self.conversation.snapshot {
             snapshot.permissions.retain(|p| p.id != request_id);
         }
+        self.conversation.responding.remove(request_id);
     }
 
     pub fn reply_question(&mut self, request: &QuestionRequest) {
@@ -735,6 +1028,41 @@ impl AppState {
         }
     }
 
+    /// Submit a form, or say which required field is still empty.
+    pub fn submit_form(&mut self, form: &FormRequest) {
+        let missing = form.fields.iter().find(|field| {
+            if !field.required || !self.conversation.field_visible(form, field) {
+                return false;
+            }
+            let key = field_key(&form.id, &field.key);
+            match field.kind {
+                FormFieldType::Boolean => false,
+                FormFieldType::Multiselect => self
+                    .conversation
+                    .answers
+                    .get(&key)
+                    .is_none_or(|chosen| chosen.is_empty()),
+                _ => {
+                    self.conversation.custom_text(&key).is_empty()
+                        && self
+                            .conversation
+                            .answers
+                            .get(&key)
+                            .is_none_or(|chosen| chosen.is_empty())
+                }
+            }
+        });
+        if let Some(field) = missing {
+            let name = field.title.clone().unwrap_or_else(|| field.key.clone());
+            self.conversation
+                .form_errors
+                .insert(form.id.clone(), format!("{name} is required."));
+            return;
+        }
+        self.conversation.form_errors.remove(&form.id);
+        self.reply_form(form, FormChoice::Accept);
+    }
+
     pub fn answer_close_request(&mut self, decision: CloseRequestDecision) {
         let feedback = self.conversation.close_feedback.text.trim().to_owned();
         let mut arguments = serde_json::json!({ "decision": decision });
@@ -754,16 +1082,184 @@ impl AppState {
         self.conversation.close_feedback = TextEdit::new("");
     }
 
-    /// Wake a snoozed agent, or dismiss the reminder it woke with.
-    ///
-    /// Waking is an HTTP `DELETE /api/processes/{id}/snooze`; the browser transport has no
-    /// write-verb path yet, so this clears the marker locally until that lands.
+    /// `DELETE` an agent process route, when live.
+    fn process_delete(&self, id: String, suffix: &str) -> bool {
+        if self.conn != ConnState::Live {
+            return false;
+        }
+        let (Some(net), Some(proc_id)) = (&self.net, self.active_agent_process_id()) else {
+            return false;
+        };
+        net.send(NetCommand::HttpDelete {
+            id,
+            path: format!("/api/processes/{}{suffix}", url_encode_component(proc_id)),
+        });
+        true
+    }
+
+    /// Wake a snoozed agent (`useSnooze.unsnooze`: `DELETE /api/processes/{id}/snooze`).
     pub fn wake_agent(&mut self) {
+        self.process_delete("agent_unsnooze".into(), "/snooze");
         if let Some(session_id) = self.selected_session_id.clone() {
             if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
                 session.snooze = None;
             }
         }
+    }
+
+    /// Dismiss the reminder a woken agent came back with (`useSnooze.dismissReminder`:
+    /// `DELETE /api/processes/{id}/snooze/reminder`). The agent stays awake.
+    pub fn dismiss_snooze_reminder(&mut self) {
+        self.process_delete("agent_dismiss_reminder".into(), "/snooze/reminder");
+        if let Some(session_id) = self.selected_session_id.clone() {
+            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+                if let Some(snooze) = &mut session.snooze {
+                    snooze.reminder = None;
+                    if snooze.snoozed_at.is_none() {
+                        session.snooze = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The agent's process has stopped (Vue `ended`).
+    pub fn conversation_ended(&self) -> bool {
+        self.active_session().is_some_and(|s| session_ended(&s.status))
+    }
+
+    /// This client may write to the agent (Vue `controlling`).
+    pub fn conversation_controlling(&self) -> bool {
+        !self.conversation.observing
+    }
+
+    /// Take control of the agent from another client.
+    pub fn take_control(&mut self) {
+        if let (Some(net), Some(proc_id), true) = (
+            self.net.clone(),
+            self.active_agent_process_id().map(str::to_owned),
+            self.conn == ConnState::Live,
+        ) {
+            net.send(NetCommand::Rpc {
+                id: format!("agent_sub:{proc_id}"),
+                tool: "patterm:agent:subscribe".into(),
+                arguments: serde_json::json!({
+                    "process_id": proc_id,
+                    "subscribed": true,
+                    "snapshot": false,
+                }),
+            });
+        }
+        self.conversation.observing = false;
+    }
+
+    /// Resume a stopped agent's conversation in a new process (`agentWrite('restart')`).
+    pub fn restart_agent(&mut self) {
+        if self.conversation.restarting {
+            return;
+        }
+        self.conversation.recovery_error = None;
+        let project_id = self.active_session().map(|s| s.project_id.clone());
+        let sent = self.agent_rpc(
+            "agent_restart".into(),
+            "patterm:agent:restart",
+            serde_json::json!({ "project_id": project_id }),
+        );
+        if sent {
+            self.conversation.restarting = true;
+        } else if let Some(session_id) = self.selected_session_id.clone() {
+            // Offline: there is no host to restart, so the agent comes back locally.
+            if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+                session.status = "running".into();
+            }
+        }
+    }
+
+    /// Pause, resume or clear the agent's goal (`IntegratedGoalChip` actions).
+    pub fn goal_action(&mut self, action: &str) {
+        self.conversation.goal_open = false;
+        self.agent_rpc(
+            "agent_goal".into(),
+            "patterm:agent:goal",
+            serde_json::json!({ "action": action }),
+        );
+        if let Some(snapshot) = &mut self.conversation.snapshot {
+            match action {
+                "clear" => snapshot.goal = None,
+                "pause" => {
+                    if let Some(goal) = &mut snapshot.goal {
+                        goal.status = GoalStatus::Paused;
+                    }
+                }
+                "resume" => {
+                    if let Some(goal) = &mut snapshot.goal {
+                        goal.status = GoalStatus::Active;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Read a fresh snapshot, so a prompt whose delivery is in doubt shows where it landed.
+    pub fn refresh_conversation(&mut self) {
+        if let (Some(net), Some(proc_id), true) = (
+            self.net.clone(),
+            self.active_agent_process_id().map(str::to_owned),
+            self.conn == ConnState::Live,
+        ) {
+            net.send(NetCommand::HttpGet {
+                id: format!("conv:{proc_id}"),
+                path: format!("/api/agents/{}/conversation", url_encode_component(&proc_id)),
+            });
+        }
+    }
+
+    /// Delivery uncertain → Check delivery: reread the transcript and drop the warning.
+    pub fn reconcile_delivery(&mut self) {
+        self.refresh_conversation();
+        if let Some(uncertain) = self.conversation.uncertain.take() {
+            self.conversation.optimistic.remove(&uncertain.message_id);
+        }
+    }
+
+    /// Delivery uncertain → Send again: a new message, which can run the prompt twice.
+    pub fn send_uncertain_again(&mut self) {
+        let Some(uncertain) = self.conversation.uncertain.take() else {
+            return;
+        };
+        self.conversation.optimistic.remove(&uncertain.message_id);
+        let message_id = uuid::new_v4();
+        self.messages.push(ChatRow {
+            id: message_id.clone(),
+            role: Role::User,
+            kind: MessageKind::Text,
+            text: uncertain.text.clone(),
+            ..ChatRow::default()
+        });
+        self.conversation.optimistic.insert(message_id.clone(), None);
+        if !self.send_prompt(&message_id, &uncertain.text, Value::Array(Vec::new())) {
+            self.conversation.optimistic.remove(&message_id);
+        }
+    }
+
+    /// A held prompt whose delivery is unconfirmed: reread the snapshot to see where it is.
+    pub fn check_queue_delivery(&mut self, message_id: &str) {
+        self.conversation
+            .responding
+            .insert(format!("queue:{message_id}"));
+        self.refresh_conversation();
+        if self.conn != ConnState::Live {
+            self.conversation.responding.remove(&format!("queue:{message_id}"));
+        }
+    }
+
+    pub fn open_task(&mut self, task_id: &str) {
+        self.conversation.task_open = Some(task_id.to_owned());
+    }
+
+    pub fn close_task(&mut self) {
+        self.conversation.task_open = None;
     }
 
     pub fn update_queue(&mut self, message_id: &str, action: QueueAction) {
@@ -858,6 +1354,8 @@ impl AppState {
         }
         self.conversation_loading = false;
         self.conversation_error = None;
+        self.conversation.responding.clear();
+        self.conversation.restarting = false;
         self.conversation_status = status_key(conv.snapshot.status);
         let streaming = matches!(conv.snapshot.status, DeliveryStatus::Working);
 
@@ -1215,9 +1713,18 @@ impl ConversationUiState {
                     id: "queued_demo_2".into(),
                     text: "Run the full workspace checks once the cards land.".into(),
                     delivery: QueueDelivery::Held,
-                    reason: Some("Waits behind the running turn".into()),
+                    reason: Some("compact".into()),
                     error: None,
                     created_at: Some("2026-12-08T17:03:41Z".into()),
+                    files: 0,
+                },
+                QueuedMessage {
+                    id: "queued_demo_3".into(),
+                    text: "Then post the parity screenshots to the PR.".into(),
+                    delivery: QueueDelivery::Unconfirmed,
+                    reason: None,
+                    error: Some("The socket closed before the agent answered.".into()),
+                    created_at: Some("2026-12-08T17:04:02Z".into()),
                     files: 0,
                 },
             ],

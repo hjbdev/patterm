@@ -12,14 +12,19 @@ use rune_kit::{
 
 use crate::ds::{self, icons, r, sz, ty};
 
-/// Default max height for searchable combobox result lists (matches Vue's `max-h-72` minus search bar).
-pub const SEARCH_SELECT_MAX_H: f32 = 256.0;
+/// Searchable combobox result lists stop at Vue's `CommandList max-h-72` (288px); the search
+/// field sits above them.
+pub const SEARCH_SELECT_MAX_H: f32 = 288.0;
+/// `IntegratedControlPicker.vue` trigger cap (`max-w-56`).
+pub const TRIGGER_MAX_W: f32 = 224.0;
+/// The `@` and `/` composer menus' list: `max-h-80` (320px) less the surface's `p-1`.
+pub const MENTION_MAX_H: f32 = 320.0 - 2.0 * 4.0;
 
 /// Borderless ghost trigger used by all composer `ControlPicker`s (`IntegratedControlPicker.vue`).
 ///
-/// Exact Vue/Penpot spec: `h-8` (32px), `px-2` (8px), `gap-1` (4px), `rounded-md` (10.8px),
-/// `12px` medium muted text, `ChevronsUpDown` 12px @ 60%, unfilled at rest and while open
-/// (only fills on hover/press).
+/// Exact Vue/Penpot spec: `h-8` (32px) capped at `max-w-56` (224px), `px-2` (8px), `gap-1`
+/// (4px), `rounded-md` (10.8px), `12px` medium muted text, `ChevronsUpDown` 12px @ 60%,
+/// unfilled at rest and while open (only fills on hover/press).
 pub fn inline_trigger(label: impl Into<String>, open: bool, tooltip: impl Into<String>) -> El {
     let c = ds::c();
     let label = label.into();
@@ -30,6 +35,7 @@ pub fn inline_trigger(label: impl Into<String>, open: bool, tooltip: impl Into<S
         .help(tooltip.into())
         .h(sz::BTN_SM)
         .min_w(0.0)
+        .max_w(TRIGGER_MAX_W)
         .px(8.0)
         .gap(4.0)
         .radius(r::MD)
@@ -75,7 +81,7 @@ pub fn searchable_select<S: 'static>(
     let mut combo = Combobox::new(key, state, options, access)
         .label(label.clone())
         .search_placeholder(search_placeholder)
-        .empty_message(format!("No matching {}", label.to_lowercase()))
+        .empty_message(format!("No matching {}.", label.to_lowercase()))
         .current(current)
         .menu_width(menu_width)
         .max_height(SEARCH_SELECT_MAX_H)
@@ -121,12 +127,15 @@ pub fn inline_select<S: 'static>(
         .build(k, layer)
 }
 
-/// Anchored keyboard-navigable inline `@` mention popup (`IntegratedComposer.vue:22-128`).
-/// Focus stays in the text field while open; rows are 28px (`r=10.8`).
+/// The composer's `@` mention and `/` command menu (`IntegratedComposer.vue:16-129`):
+/// `absolute inset-x-2 bottom-full mb-2 max-h-80 rounded-xl border bg-popover p-1`, as wide
+/// as the composer card less its `inset-x-2`. Focus stays in the text field while open; rows
+/// are `rounded-md`.
 #[allow(clippy::too_many_arguments)]
 pub fn mention_popup<S: 'static>(
     key: impl Into<String>,
     anchor: impl Into<String>,
+    width: f32,
     open: bool,
     items: Vec<PopupItem>,
     active: Option<usize>,
@@ -142,8 +151,9 @@ pub fn mention_popup<S: 'static>(
         .placement(Placement::TopStart)
         .gutter(8.0)
         .open(open)
-        .width(380.0)
-        .max_height(280.0)
+        .width(width)
+        .max_height(MENTION_MAX_H)
+        .padding(4.0)
         .row_radius(r::MD)
         .surface_fill(c.popover)
         .backdrop_blur(0.0)

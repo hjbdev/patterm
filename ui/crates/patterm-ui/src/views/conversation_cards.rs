@@ -1,5 +1,7 @@
-//! Interactive agent prompt cards: approvals, questions, forms, close requests, snooze,
-//! the queued-prompt shelf, background tasks, and usage detail.
+//! Interactive agent prompt cards above the composer (`IntegratedConversation.vue:14-237`):
+//! the stopped-agent recovery block, approvals, questions, forms, snooze, close requests, the
+//! held-prompt list, the reconnecting strip and the uncertain-delivery box, plus the docked
+//! background-task shelf (`IntegratedTaskShelf.vue`) and its task drawer.
 //!
 //! Each card reads the conversation snapshot the harness projected and writes back through
 //! the same socket tools the Vue app uses (`patterm:agent:permission`, `:question`, `:form`,
@@ -7,56 +9,66 @@
 
 use patterm_protocol::agents::{FormChoice, PermissionChoice, QueueAction};
 use patterm_protocol::conversation::{
-    FormFieldType, FormRequest, Permission, Question, QuestionRequest, QueueDelivery,
-    QueuedMessage, TaskStatus,
+    FormField, FormFieldType, FormRequest, Permission, Question, QuestionRequest, QueueDelivery,
+    QueuedMessage, Task, TaskStatus,
 };
 use patterm_protocol::notifications::CloseRequestDecision;
-use rune::{El, GrowthSpec, TextStyle, col, el, icon, row, spacer, text};
-use rune_kit::{Kit, TextInput};
-use rune_theme_opencode::icons as glyphs;
+use rune::{Color, El, LoopSpec, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune_kit::{Dialog, Kit, TextInput};
 
 use crate::components::forms;
 use crate::ds::{r, ty};
-use crate::motion;
-use crate::state::conversation::{NotifyRequest, answer_key, field_key};
 use crate::state::AppState;
+use crate::state::conversation::{
+    NotifyRequest, answer_key, field_key, queue_label, session_ended, task_active,
+    task_count_parts, task_inline_detail, task_kind_label, task_latest, task_status_label,
+};
+use crate::state::types::ConnState;
 use crate::theme::{self, icons};
 
-/// Every interactive card, in reading order above the composer.
+/// Every card above the composer, in Vue's order (`IntegratedConversation.vue:14-228`):
+/// recovery → permission → questions → forms → snooze → close → held queue → reconnecting →
+/// delivery uncertain. The task shelf docks onto the composer itself ([`task_shelf`]).
 pub fn cards(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
+    let ended = s.conversation_ended();
     let mut out = Vec::new();
-    if let Some(card) = goal_card(s) {
-        out.push(card);
-    }
-    if let Some(card) = snooze_card(s, k) {
-        out.push(card);
-    }
-    if let Some(card) = close_card(s, k) {
-        out.push(card);
+    if let Some(block) = recovery_block(s, k) {
+        out.push(block);
     }
     let perms = s.conversation.permissions();
     if let Some(first_perm) = perms.first() {
         out.push(permission_card(s, k, first_perm, perms.len(), mobile));
     }
-    for request in s.conversation.visible_notifies() {
-        out.push(notify_card(request, k));
-    }
     for request in s.conversation.questions() {
         out.push(question_card(s, k, request, mobile));
     }
     for form in s.conversation.forms() {
-        out.push(form_card(s, k, form, mobile));
+        out.push(form_card(s, k, form));
     }
-    if let Some(shelf) = queue_shelf(s) {
-        out.push(shelf);
-    }
-    if let Some(shelf) = task_shelf(s) {
-        out.push(shelf);
-    }
-    if s.conversation.usage_open {
-        if let Some(details) = usage_details(s, mobile) {
-            out.push(details);
+    if !ended {
+        if let Some(card) = snooze_card(s) {
+            out.push(card);
         }
+        if let Some(card) = close_card(s, k) {
+            out.push(card);
+        }
+        if let Some(list) = queue_list(s) {
+            out.push(list);
+        }
+    }
+    if s.conn == ConnState::Connecting && s.conversation.snapshot.is_some() {
+        out.push(
+            text("Reconnecting to the native agent…")
+                .key("conv-reconnecting")
+                .role("status")
+                .w_full()
+                .font(ty::caption())
+                .color(theme::c().text_muted)
+                .single_line(),
+        );
+    }
+    if let Some(box_) = uncertain_box(s) {
+        out.push(box_);
     }
     out
 }
@@ -65,10 +77,12 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
 // Shared card chrome (Vue `rounded-xl border-border bg-background p-4 shadow-sm`)
 // ---------------------------------------------------------------------------
 
+/// shadcn `Button` variants as the cards use them.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tone {
     Primary,
-    Neutral,
+    Secondary,
+    Outline,
     Ghost,
 }
 
@@ -78,98 +92,292 @@ fn shell(key: impl Into<String>) -> El {
         .key(key.into())
         .w_full()
         .min_w(0.0)
-        .gap(10.0)
         .padding(16.0)
         .radius(r::XL)
         .fill(c.surface)
         .border(1.0, c.border)
-        .shadow(0.0, 2.0, rune::Color::BLACK.alpha(0.28))
+        .shadow(0.0, 2.0, Color::BLACK.alpha(0.28))
 }
 
-fn header(glyph: &'static rune::Icon, tint: rune::Color, title: &str, tag: Option<String>) -> El {
-    let c = theme::c();
-    row()
-        .w_full()
-        .min_w(0.0)
-        .gap(7.0)
-        .center_y()
-        .child(icon(glyph, 14.0).color(tint))
-        .child(
-            text(title.to_owned())
-                .font(ty::ui_control())
-                .color(c.primary)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .children(tag.map(|tag| {
-            row()
-                .h(20.0)
-                .max_w(190.0)
-                .px(7.0)
-                .radius(r::FULL)
-                .center()
-                .fill(c.chip_bg)
-                .child(
-                    text(tag)
-                        .font(ty::host_badge())
-                        .color(c.text_muted)
-                        .truncate(),
-                )
-        }))
-}
-
-fn card_button(
+/// A `Button size="sm"` with Vue's height override (`h-6`, `h-7` or `h-8`), 12px/500 text.
+/// Ghost and outline stay transparent at rest so their translucent hover never stacks.
+fn button(
     key: impl Into<String>,
     label: impl Into<String>,
     tone: Tone,
+    h: f32,
     disabled: bool,
     on_press: impl Fn(&mut AppState) + 'static,
-    k: &Kit,
 ) -> El {
-    let btn = match tone {
-        Tone::Primary => forms::xs_primary_button(label, disabled, on_press, k),
-        Tone::Neutral => forms::xs_secondary_button(label, disabled, on_press, k),
-        Tone::Ghost => {
-            let _ = disabled;
-            forms::xs_ghost_button(label, on_press, k)
-        }
-    };
-    btn.key(key.into())
-}
-
-fn note(kind: &str, body: &str, danger: bool) -> El {
     let c = theme::c();
-    text(body.to_owned())
-        .key(format!("note-{kind}"))
-        .w_full()
-        .min_w(0.0)
-        .font(ty::caption())
-        .color(if danger { c.danger } else { c.text_muted })
-        .wrap()
-        .selectable(true)
+    let label = label.into();
+    let (fill, fg) = match tone {
+        Tone::Primary => (c.primary, c.primary_fg),
+        Tone::Secondary => (c.muted, c.primary),
+        Tone::Outline | Tone::Ghost => (Color::TRANSPARENT, c.primary),
+    };
+    let mut b = row()
+        .key(key.into())
+        .role("button")
+        .focusable(!disabled)
+        .label(label.clone())
+        .h(h)
+        .px(if h <= 24.0 { 8.0 } else { 10.0 })
+        .radius(r::MD)
+        .center()
+        .fill(fill)
+        .child(
+            text(label)
+                .font(TextStyle::new(12.0, 500.0).lh(16.0))
+                .color(fg)
+                .single_line(),
+        );
+    if tone == Tone::Outline {
+        b = b.border(1.0, c.border);
+    }
+    if disabled {
+        return b.disabled(true).opacity(0.5);
+    }
+    b = match tone {
+        Tone::Primary => b.hover_brightness(0.92),
+        Tone::Secondary => b.hover_fill(c.muted_hover),
+        Tone::Outline | Tone::Ghost => b.hover_fill(c.muted.alpha(0.60)),
+    };
+    b.press_scale(0.97).on_press(on_press)
 }
 
-/// Vue `IntegratedConversation.vue:65`: `pre rounded-lg bg-muted/40 px-3 py-2 font-mono text-xs leading-5`.
-fn mono_block(key: impl Into<String>, body: impl Into<String>, danger: bool) -> El {
+fn caption(key: impl Into<String>, body: impl Into<String>) -> El {
     let c = theme::c();
     text(body.into())
         .key(key.into())
         .w_full()
         .min_w(0.0)
-        .px(12.0)
-        .py(8.0)
-        .radius(r::LG)
-        .fill(c.muted.alpha(0.40))
-        .font(ty::mono_xs())
-        .color(if danger { c.danger } else { c.text_soft })
+        .font(ty::caption())
+        .color(c.text_muted)
         .wrap()
         .selectable(true)
 }
 
+/// Vue `IntegratedConversation.vue:66`: `pre rounded-lg bg-muted/40 px-3 py-2 font-mono
+/// text-xs leading-5`, scrolling inside `max_h`.
+fn mono_block(key: impl Into<String>, body: impl Into<String>, color: Color, max_h: f32) -> El {
+    let c = theme::c();
+    let key = key.into();
+    col()
+        .key(key.clone())
+        .w_full()
+        .min_w(0.0)
+        .max_h(max_h)
+        .radius(r::LG)
+        .fill(c.muted.alpha(0.40))
+        .scroll(ScrollSpec::default())
+        .child(
+            text(body.into())
+                .key(format!("{key}-text"))
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(8.0)
+                .font(ty::mono_xs())
+                .color(color)
+                .wrap()
+                .selectable(true),
+        )
+}
+
+/// `INLINE_INPUT_CLASS`: a borderless input that tints `bg-muted/40` on hover and focus,
+/// pulled `-mx-2` so its text lines up with the card's.
+fn inline_input(
+    draft: &rune::TextEdit,
+    placeholder: &str,
+    label: &str,
+    k: &Kit,
+    on_edit: impl for<'a> Fn(&'a mut AppState) -> &'a mut rune::TextEdit + 'static,
+    on_submit: Option<fn(&mut AppState)>,
+) -> El {
+    let c = theme::c();
+    let mut input = TextInput::new(draft)
+        .plain()
+        .placeholder(placeholder.to_owned())
+        .label(label.to_owned())
+        .width(None)
+        .height(20.0)
+        .text_style(ty::caption())
+        .on_edit(on_edit);
+    if let Some(submit) = on_submit {
+        input = input.on_submit(move |st: &mut AppState, _| submit(st));
+    }
+    row()
+        .w_full()
+        .min_w(0.0)
+        .mx(-8.0)
+        .px(8.0)
+        .py(6.0)
+        .radius(r::LG)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.muted.alpha(0.40))
+        .child(input.build(k).grow(1.0))
+}
+
 // ---------------------------------------------------------------------------
-// Approval (Vue `IntegratedConversation.vue:38-87` & Penpot Page 03)
+// Stopped agent (`IntegratedConversation.vue:14-31`)
 // ---------------------------------------------------------------------------
+
+fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
+    let c = theme::c();
+    let ended = s.conversation_ended();
+    let error = s.conversation.recovery_error.clone();
+    if !ended && error.is_none() {
+        return None;
+    }
+    let restartable = s.active_session().is_some();
+    let restarting = s.conversation.restarting;
+    let title = if error.is_some() {
+        "The agent could not resume"
+    } else {
+        "This agent has stopped"
+    };
+    let detail = if error.is_some() {
+        "Try again, or open Details to see what the harness reported."
+    } else if restartable {
+        "Resume this conversation here. Your saved history will be kept."
+    } else {
+        "The transcript is read-only."
+    };
+    let mut block = col()
+        .key("conv-recovery")
+        .role("region")
+        .label("Agent recovery")
+        .w_full()
+        .min_w(0.0)
+        .padding(16.0)
+        .radius(r::XL)
+        .fill(c.muted.alpha(0.20))
+        .border(1.0, c.border)
+        .child(
+            text(title)
+                .key("conv-recovery-title")
+                .role(if error.is_some() { "alert" } else { "status" })
+                .w_full()
+                .font(TextStyle::new(14.0, 500.0).lh(20.0))
+                .color(c.primary)
+                .wrap(),
+        )
+        .child(caption("conv-recovery-detail", detail).mt(4.0));
+    if restartable {
+        let label = if restarting {
+            "Resuming…"
+        } else if error.is_some() {
+            "Try again"
+        } else if ended {
+            "Resume conversation"
+        } else {
+            "Restart agent"
+        };
+        block = block.child(
+            row().mt(12.0).gap(8.0).flex_wrap().child(button(
+                "conv-recovery-resume",
+                label,
+                Tone::Outline,
+                32.0,
+                restarting,
+                |st: &mut AppState| st.restart_agent(),
+            )),
+        );
+    }
+    if let Some(error) = error {
+        let open = s.conversation.recovery_details_open;
+        block = block.child(
+            row()
+                .key("conv-recovery-details")
+                .role("button")
+                .focusable(true)
+                .label("Details")
+                .mt(12.0)
+                .gap(4.0)
+                .center_y()
+                .on_press_tx(|st: &mut AppState, tx| {
+                    tx.instant();
+                    st.conversation.recovery_details_open = !st.conversation.recovery_details_open;
+                })
+                .child(
+                    icon(if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_RIGHT }, 12.0)
+                        .color(c.text_muted),
+                )
+                .child(text("Details").font(ty::caption()).color(c.text_muted).single_line()),
+        );
+        if open {
+            block = block.child(
+                col()
+                    .key("conv-recovery-error")
+                    .w_full()
+                    .mt(8.0)
+                    .max_h(144.0)
+                    .scroll(ScrollSpec::default())
+                    .child(caption("conv-recovery-error-text", error)),
+            );
+        }
+    }
+    Some(block)
+}
+
+// ---------------------------------------------------------------------------
+// Approval (Vue `IntegratedConversation.vue:37-90` & Penpot Page 03)
+// ---------------------------------------------------------------------------
+
+/// `patchLineClass`: headers muted, hunks primary, additions green, removals red.
+fn patch_line_color(line: &str) -> Color {
+    let c = theme::c();
+    if line.starts_with("+++") || line.starts_with("---") {
+        c.text_muted
+    } else if line.starts_with("@@") {
+        c.primary
+    } else if line.starts_with('+') {
+        c.success
+    } else if line.starts_with('-') {
+        c.diff_remove
+    } else {
+        c.text_soft
+    }
+}
+
+/// The full patch, one coloured line per row, in a `max-h-56` scroller.
+fn patch_block(id: &str, patch: &str) -> El {
+    let c = theme::c();
+    col()
+        .key(format!("perm-patch-{id}"))
+        .label("Proposed change")
+        .w_full()
+        .min_w(0.0)
+        .mt(12.0)
+        .max_h(224.0)
+        .radius(r::LG)
+        .fill(c.muted.alpha(0.40))
+        .scroll(ScrollSpec::default())
+        .child(
+            col().w_full().min_w(0.0).px(12.0).py(8.0).children(
+                patch.split('\n').enumerate().map(|(index, line)| {
+                    text(if line.is_empty() { " ".to_owned() } else { line.to_owned() })
+                        .key(format!("perm-patch-line-{index}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .font(ty::mono_xs())
+                        .color(patch_line_color(line))
+                        .wrap()
+                        .selectable(true)
+                }),
+            ),
+        )
+}
+
+/// A tool called without input has nothing worth showing.
+fn shown_resources(resources: &[String]) -> Vec<&str> {
+    resources
+        .iter()
+        .map(String::as_str)
+        .filter(|resource| *resource != "{}")
+        .collect()
+}
 
 fn permission_card(
     s: &AppState,
@@ -180,11 +388,11 @@ fn permission_card(
 ) -> El {
     let c = theme::c();
     let request_id = permission.id.clone();
+    let busy = s.conversation.is_responding(&permission.id) || s.conversation.observing;
 
     let mut body: Vec<El> = Vec::new();
-    // Vue `IntegratedConversation.vue:47-49`: a phone heads the card with a muted `Permission`
-    // eyebrow and asks the question (`permissionAsk`) in 15px; a desktop shows muted
-    // "1 of N requests" (when several) above the 14/500 action.
+    // Vue `:47-49`: a phone heads the card with a muted `Permission` eyebrow and asks the
+    // question (`permissionAsk`) in 15px; a desktop shows muted "1 of N requests".
     let eyebrow = if mobile {
         Some(if total_count > 1 {
             format!("Permission · 1 of {total_count}")
@@ -200,7 +408,7 @@ fn permission_card(
                 .key("perm-eyebrow")
                 .font(ty::caption())
                 .color(c.text_muted)
-                .mb(-8.0)
+                .mb(2.0)
                 .single_line(),
         );
     }
@@ -216,61 +424,133 @@ fn permission_card(
         .font(if mobile {
             ty::question_mobile()
         } else {
-            ty::ui_control()
+            TextStyle::new(14.0, 500.0).lh(20.0)
         })
         .color(c.primary)
         .wrap()
         .selectable(true),
     );
-    if let Some(command) = &permission.command {
-        body.push(mono_block("perm-command", command.clone(), false));
+    // The detail sits right under the action (`mt-0.5`).
+    if let Some(detail) = permission.detail.as_ref().filter(|d| !d.is_empty()) {
+        body.push(caption("perm-detail", detail.clone()).mt(2.0));
     }
-    if let Some(patch) = &permission.patch {
-        body.push(mono_block("perm-patch", cap_lines(patch, 14), false));
-    }
-    if let Some(plan) = &permission.plan {
-        body.push(mono_block("perm-plan", plan.clone(), false));
-    }
-    if permission.command.is_none() && permission.patch.is_none() && !permission.resources.is_empty()
-    {
-        let listed: Vec<String> = permission
-            .resources
-            .iter()
-            .take(3)
-            .map(|resource| shorten_path(resource))
-            .collect();
-        body.push(mono_block("perm-resources", listed.join("\n"), false));
-    }
-    if let Some(detail) = &permission.detail {
-        body.push(note("perm-detail", detail, false));
-    }
-    if let Some(cwd) = &permission.cwd {
-        // Vue `:67`: the full path in muted mono, wrapped (`break-all`).
-        let line = text(format!("in {cwd}"))
-            .key("perm-cwd")
-            .w_full()
-            .min_w(0.0)
-            .font(ty::mono_xs())
-            .color(c.text_muted)
-            .mt(-6.0);
-        body.push(line.wrap());
+    let resources = shown_resources(&permission.resources);
+    if permission.tool_kind.as_deref() == Some("automation_create") {
+        // Vue `:50-63`: capability chips, then the script.
+        if !resources.is_empty() {
+            body.push(
+                row()
+                    .key("perm-caps")
+                    .w_full()
+                    .min_w(0.0)
+                    .mt(10.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .children(resources.iter().map(|cap| {
+                        text((*cap).to_owned())
+                            .key(format!("perm-cap-{cap}"))
+                            .px(8.0)
+                            .py(2.0)
+                            .radius(r::MD)
+                            .fill(c.muted.alpha(0.40))
+                            .border(1.0, c.border.alpha(0.70))
+                            .font(TextStyle::new(11.0, 400.0).lh(16.0).mono())
+                            .color(c.text_soft)
+                            .single_line()
+                    })),
+            );
+        }
+        if let Some(command) = &permission.command {
+            body.push(mono_block("perm-command", command.clone(), c.text_soft, 192.0).mt(10.0));
+        }
+    } else {
+        if let Some(command) = &permission.command {
+            body.push(mono_block("perm-command", command.clone(), c.text_soft, 160.0).mt(12.0));
+        }
+        if let Some(cwd) = &permission.cwd {
+            // Vue `:67`: the full path in muted mono, wrapped (`break-all`).
+            body.push(
+                text(format!("in {cwd}"))
+                    .key("perm-cwd")
+                    .w_full()
+                    .min_w(0.0)
+                    .mt(4.0)
+                    .font(ty::mono_xs())
+                    .color(c.text_muted)
+                    .wrap(),
+            );
+        }
+        if let Some(plan) = &permission.plan {
+            // Vue `:70`: the plan as rendered Markdown, headings at the card's text size.
+            let md_style = theme::patterm_markdown_style(k);
+            body.push(
+                col()
+                    .key("perm-plan")
+                    .label("Proposed plan")
+                    .w_full()
+                    .min_w(0.0)
+                    .mt(12.0)
+                    .min_h(48.0)
+                    .max_h(280.0)
+                    .radius(r::LG)
+                    .fill(c.muted.alpha(0.40))
+                    .scroll(ScrollSpec::default())
+                    .child(
+                        col().w_full().min_w(0.0).px(12.0).py(8.0).child(
+                            rune_kit::Markdown::new(plan)
+                                .selectable(true)
+                                .wrap_anywhere(true)
+                                .render(&md_style),
+                        ),
+                    ),
+            );
+        }
+        if let Some(patch) = &permission.patch {
+            body.push(patch_block(&permission.id, patch));
+        }
+        if !resources.is_empty()
+            && permission.command.is_none()
+            && permission.patch.is_none()
+            && permission.plan.is_none()
+        {
+            body.push(
+                text(resources.join(", "))
+                    .key("perm-resources")
+                    .w_full()
+                    .min_w(0.0)
+                    .mt(12.0)
+                    .px(12.0)
+                    .py(8.0)
+                    .radius(r::LG)
+                    .fill(c.muted.alpha(0.40))
+                    .font(ty::mono_xs())
+                    .color(c.text_muted)
+                    .wrap()
+                    .selectable(true),
+            );
+        }
     }
 
     if permission.feedback == Some(true) {
-        let draft = s.conversation.reject_note.clone();
+        let placeholder = if permission.plan.is_some() {
+            "What should change in the plan? (optional)"
+        } else {
+            "Tell the agent what to do instead (optional)"
+        };
         body.push(
-            TextInput::new(&draft)
-                .placeholder("Optional note for the agent if you deny")
-                .label("Rejection note")
-                .width(None)
-                .height(32.0)
-                .text_style(ty::compact())
-                .on_edit(|st: &mut AppState| &mut st.conversation.reject_note)
-                .build(k),
+            inline_input(
+                &s.conversation.reject_note,
+                placeholder,
+                &format!("Feedback if you deny {}", permission.action),
+                k,
+                |st: &mut AppState| &mut st.conversation.reject_note,
+                None,
+            )
+            .key("perm-feedback")
+            .mt(8.0),
         );
     }
 
-    let once_allowed = permission.once != Some(false);
     let always_allowed = permission.always != Some(false);
     let once_label = permission
         .once_label
@@ -285,33 +565,32 @@ fn permission_card(
         .clone()
         .unwrap_or_else(|| "Deny".into());
 
-    // Vue `IntegratedConversation.vue:83-87`: `justify-end gap-2`, so a desktop groups ghost
-    // `Deny` · secondary `Always allow` · primary `Allow once` on the right (`h-7`). A phone
-    // (`max-sm:flex-col-reverse items-stretch`) stacks them full width, `h-12 rounded-xl
-    // text-[15px]`, Allow once on top and Deny at the bottom.
+    // Vue `:83-87`: `justify-end gap-2`, so a desktop groups ghost `Deny` · secondary
+    // `Always allow` · primary `Allow once` on the right (`h-7`). A phone stacks them full
+    // width (`h-12 rounded-xl text-[15px]`), Allow once on top and Deny at the bottom.
     let reply = |choice: PermissionChoice| {
         let id = request_id.clone();
         move |st: &mut AppState| st.reply_permission(&id, choice)
     };
     let mut buttons = if mobile {
-        col().key("perm-actions").w_full().min_w(0.0).mt(2.0).gap(8.0)
+        col().key("perm-actions").w_full().min_w(0.0).mt(12.0).gap(8.0)
     } else {
-        row().key("perm-actions").w_full().min_w(0.0).gap(8.0).center_y()
+        row().key("perm-actions").w_full().min_w(0.0).mt(12.0).gap(8.0).center_y()
     };
     if mobile {
-        if once_allowed {
-            buttons = buttons.child(phone_button(
-                format!("perm-once-{}", permission.id),
-                once_label,
-                Tone::Primary,
-                reply(PermissionChoice::Once),
-            ));
-        }
+        buttons = buttons.child(phone_button(
+            format!("perm-once-{}", permission.id),
+            once_label,
+            Tone::Primary,
+            busy,
+            reply(PermissionChoice::Once),
+        ));
         if always_allowed {
             buttons = buttons.child(phone_button(
                 format!("perm-always-{}", permission.id),
                 always_label,
-                Tone::Neutral,
+                Tone::Secondary,
+                busy,
                 reply(PermissionChoice::Always),
             ));
         }
@@ -319,67 +598,76 @@ fn permission_card(
             format!("perm-reject-{}", permission.id),
             reject_label,
             Tone::Ghost,
+            busy,
             reply(PermissionChoice::Reject),
         ));
     } else {
-        buttons = buttons.child(spacer()).child(card_button(
+        if permission.always == Some(false) && permission.plan.is_none() {
+            buttons = buttons.child(
+                text("Only this request can be allowed.")
+                    .key("perm-once-only")
+                    .font(ty::caption())
+                    .color(c.text_muted)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate(),
+            );
+        }
+        buttons = buttons.child(spacer()).child(button(
             format!("perm-reject-{}", permission.id),
             reject_label,
             Tone::Ghost,
-            false,
+            28.0,
+            busy,
             reply(PermissionChoice::Reject),
-            k,
         ));
         if always_allowed {
-            buttons = buttons.child(card_button(
+            buttons = buttons.child(button(
                 format!("perm-always-{}", permission.id),
                 always_label,
-                Tone::Neutral,
-                false,
+                Tone::Secondary,
+                28.0,
+                busy,
                 reply(PermissionChoice::Always),
-                k,
             ));
         }
-        if once_allowed {
-            buttons = buttons.child(card_button(
-                format!("perm-once-{}", permission.id),
-                once_label,
-                Tone::Primary,
-                false,
-                reply(PermissionChoice::Once),
-                k,
-            ));
-        }
+        buttons = buttons.child(button(
+            format!("perm-once-{}", permission.id),
+            once_label,
+            Tone::Primary,
+            28.0,
+            busy,
+            reply(PermissionChoice::Once),
+        ));
     }
     body.push(buttons);
 
-    let mut card = shell(format!("perm-card-{}", permission.id)).children(body);
+    let mut card = shell(format!("perm-card-{}", permission.id))
+        .role("region")
+        .label(format!("Permission: {}", permission.action))
+        .children(body);
     if mobile {
         // `max-sm:rounded-[18px]`.
         card = card.radius(r::BOT_BUBBLE);
     }
-    if total_count > 1 {
-        // Vue `IntegratedConversation.vue:38-39`: stacked depth card peeking 4px below (`inset-x-1.5`).
-        col()
-            .key(format!("perm-stack-{}", permission.id))
-            .w_full()
-            .min_w(0.0)
-            .child(card)
-            .child(
-                row()
-                    .w_full()
-                    .px(6.0)
-                    .child(
-                        el().w_full()
-                            .h(4.0)
-                            .corners([0.0, 0.0, r::XL, r::XL])
-                            .fill(c.surface)
-                            .border_sides([0.0, 1.0, 1.0, 1.0], c.border),
-                    ),
-            )
-    } else {
-        card
-    }
+    // Vue `:37-39`: full `rounded-xl` cards peek out behind when more requests wait,
+    // `inset-x-1.5` for the second and `inset-x-3` for the third.
+    let peek = |key: &str, inset: f32, top: f32, bottom: f32| {
+        el().key(key.to_owned())
+            .pin(Some(inset), Some(top), Some(inset), Some(bottom))
+            .radius(r::XL)
+            .fill(c.surface)
+            .border(1.0, c.border)
+            .a11y_hidden()
+    };
+    col()
+        .key(format!("perm-stack-{}", permission.id))
+        .w_full()
+        .min_w(0.0)
+        .pb(8.0)
+        .children((total_count > 2).then(|| peek("perm-peek-2", 12.0, 12.0, 0.0)))
+        .children((total_count > 1).then(|| peek("perm-peek-1", 6.0, 6.0, 4.0)))
+        .child(card)
 }
 
 /// A phone permission answer (`max-sm:h-12 max-sm:rounded-xl max-sm:text-[15px]`), full width.
@@ -387,19 +675,20 @@ fn phone_button(
     key: String,
     label: String,
     tone: Tone,
+    disabled: bool,
     on_press: impl Fn(&mut AppState) + 'static,
 ) -> El {
     let c = theme::c();
     let (fill, hover, fg) = match tone {
         Tone::Primary => (c.primary, None, c.primary_fg),
-        Tone::Neutral => (c.muted, None, c.primary),
+        Tone::Secondary => (c.muted, Some(c.muted_hover), c.primary),
         // Ghost: transparent at rest, so the translucent hover never mixes with a fill.
-        Tone::Ghost => (rune::Color::TRANSPARENT, Some(c.row_hover), c.primary),
+        Tone::Outline | Tone::Ghost => (Color::TRANSPARENT, Some(c.row_hover), c.primary),
     };
-    let mut button = row()
+    let button = row()
         .key(key)
         .role("button")
-        .focusable(true)
+        .focusable(!disabled)
         .label(label.clone())
         .w_full()
         .h(48.0)
@@ -407,8 +696,6 @@ fn phone_button(
         .radius(r::XL)
         .center()
         .fill(fill)
-        .press_scale(0.98)
-        .on_press(on_press)
         .child(
             text(label)
                 .font(TextStyle::new(15.0, 500.0).lh(20.0))
@@ -417,11 +704,14 @@ fn phone_button(
                 .shrink()
                 .truncate(),
         );
-    button = match hover {
+    if disabled {
+        return button.disabled(true).opacity(0.5);
+    }
+    let button = match hover {
         Some(hover) => button.hover_fill(hover),
         None => button.hover_brightness(0.92),
     };
-    button
+    button.press_scale(0.98).on_press(on_press)
 }
 
 /// `IntegratedAsking.ts` `permissionAsk`: the permission as the question it asks. A command
@@ -823,7 +1113,7 @@ fn choice_mark(multiple: bool, chosen: bool) -> El {
 }
 
 // ---------------------------------------------------------------------------
-// NotifyUser (`NotifyUserCard.vue`, Penpot Page 05)
+// NotifyUser (`NotifyUserCard.vue`, Penpot Page 05): shown in the transcript (Slice B)
 // ---------------------------------------------------------------------------
 
 /// An agent's `notify_user` request, laid out like a figure: the title row (with an
@@ -931,660 +1221,955 @@ pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
 }
 
 // ---------------------------------------------------------------------------
-// Forms
+// Forms (`IntegratedConversation.vue:103-202`)
 // ---------------------------------------------------------------------------
 
-fn form_card(s: &AppState, k: &Kit, form: &FormRequest, mobile: bool) -> El {
+fn form_card(s: &AppState, k: &Kit, form: &FormRequest) -> El {
     let c = theme::c();
-    let mut body: Vec<El> = Vec::new();
-    body.push(header(
-        &glyphs::SQUARE_ARROW_TOP_RIGHT,
-        c.accent_blue,
-        &form.title,
-        form.detail.clone(),
-    ));
+    let busy = s.conversation.is_responding(&form.id) || s.conversation.observing;
+    let mut body: Vec<El> = vec![
+        text(form.title.clone())
+            .key(format!("form-title-{}", form.id))
+            .w_full()
+            .min_w(0.0)
+            .font(TextStyle::new(14.0, 500.0).lh(20.0))
+            .color(c.primary)
+            .wrap(),
+    ];
+    if let Some(detail) = form.detail.as_ref().filter(|d| !d.is_empty()) {
+        body.push(caption(format!("form-detail-{}", form.id), detail.clone()).mt(2.0));
+    }
 
     for field in &form.fields {
         if !s.conversation.field_visible(form, field) {
             continue;
         }
-        let key = field_key(&form.id, &field.key);
-        if let Some(title) = &field.title {
-            body.push(
-                text(title.clone())
-                    .w_full()
-                    .min_w(0.0)
-                    .font(TextStyle::new(12.0, 500.0).lh(16.0))
-                    .color(c.primary)
-                    .wrap(),
-            );
-        }
-        if let Some(description) = &field.description {
-            body.push(note(&format!("field-{key}"), description, false));
-        }
-        match field.kind {
-            FormFieldType::Boolean => {
-                let chosen = s.conversation.chosen(&key, "true");
-                let toggle_key = key.clone();
-                body.push(
-                    forms::switch(
-                        chosen,
-                        if chosen { "Enabled" } else { "Disabled" },
-                        None,
-                        move |st: &mut AppState| {
-                            st.conversation.toggle_choice(&toggle_key, "true", false);
-                        },
-                        k,
-                    )
-                    .key(format!("fopt-{key}")),
-                );
-            }
-            FormFieldType::Multiselect => {
-                for option in &field.options {
-                    let chosen = s.conversation.chosen(&key, &option.value);
-                    let value = option.value.clone();
-                    let toggle_key = key.clone();
-                    body.push(
-                        forms::checkbox(
-                            chosen,
-                            option.label.clone(),
-                            None,
-                            move |st: &mut AppState| {
-                                st.conversation.toggle_choice(&toggle_key, &value, true);
-                            },
-                            k,
-                        )
-                        .key(format!("fopt-{key}-{}", option.value)),
-                    );
-                }
-            }
-            _ => {
-                let draft = s.conversation.drafts.get(&key).cloned().unwrap_or_default();
-                let edit_key = key.clone();
-                body.push(
-                    TextInput::new(&draft)
-                        .placeholder(field.placeholder.clone().unwrap_or_default())
-                        .label(field.title.clone().unwrap_or_else(|| field.key.clone()))
-                        .width(None)
-                        .height(30.0)
-                        .text_style(TextStyle::new(12.5, 400.0).lh(17.0))
-                        .on_edit(move |st: &mut AppState| {
-                            st.conversation.drafts.entry(edit_key.clone()).or_default()
-                        })
-                        .build(k),
-                );
-            }
-        }
+        body.push(form_field(s, k, form, field));
     }
 
-    let _ = mobile;
-    let declinable = form.declinable != Some(false);
+    if let Some(error) = s.conversation.form_errors.get(&form.id) {
+        body.push(
+            text(error.clone())
+                .key(format!("form-error-{}", form.id))
+                .role("alert")
+                .w_full()
+                .mt(8.0)
+                .font(ty::caption())
+                .color(c.danger)
+                .wrap(),
+        );
+    }
+
     let decline = form.clone();
     let accept = form.clone();
     body.push(
         row()
+            .key(format!("form-actions-{}", form.id))
             .w_full()
             .min_w(0.0)
+            .mt(12.0)
             .gap(8.0)
             .center_y()
             .child(spacer())
-            .children(declinable.then(|| {
-                card_button(
+            .children((form.declinable == Some(true)).then(|| {
+                button(
                     format!("form-decline-{}", form.id),
                     "Decline",
-                    Tone::Neutral,
-                    false,
-                    move |st: &mut AppState| {
-                        st.reply_form(&decline, FormChoice::Decline);
-                    },
-                    k,
+                    Tone::Ghost,
+                    28.0,
+                    busy,
+                    move |st: &mut AppState| st.reply_form(&decline, FormChoice::Decline),
                 )
             }))
-            .child(card_button(
+            .child(button(
                 format!("form-send-{}", form.id),
-                "Send",
+                "Submit",
                 Tone::Primary,
-                false,
-                move |st: &mut AppState| {
-                    st.reply_form(&accept, FormChoice::Accept);
-                },
-                k,
+                28.0,
+                busy,
+                move |st: &mut AppState| st.submit_form(&accept),
             )),
     );
 
-    shell(format!("form-card-{}", form.id)).children(body)
+    shell(format!("form-card-{}", form.id))
+        .role("region")
+        .label(form.title.clone())
+        .children(body)
+}
+
+/// One field: `text-xs font-medium` label with a red `*` when required, a muted description,
+/// then its control (`h-8 rounded-md border border-input px-2.5 text-sm`).
+fn form_field(s: &AppState, k: &Kit, form: &FormRequest, field: &FormField) -> El {
+    let c = theme::c();
+    let key = field_key(&form.id, &field.key);
+    let title = field.title.clone().unwrap_or_else(|| field.key.clone());
+    let mut out = col()
+        .key(format!("form-field-{key}"))
+        .w_full()
+        .min_w(0.0)
+        .mt(12.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .child(
+                    text(title.clone())
+                        .font(TextStyle::new(12.0, 500.0).lh(16.0))
+                        .color(c.primary)
+                        .min_w(0.0)
+                        .shrink()
+                        .wrap(),
+                )
+                .children(field.required.then(|| {
+                    text(" *")
+                        .key(format!("form-required-{key}"))
+                        .font(TextStyle::new(12.0, 500.0).lh(16.0))
+                        .color(c.danger)
+                        .a11y_hidden()
+                        .single_line()
+                })),
+        );
+    if let Some(description) = field.description.as_ref().filter(|d| !d.is_empty()) {
+        out = out.child(caption(format!("form-desc-{key}"), description.clone()).mt(2.0));
+    }
+    let control = match field.kind {
+        FormFieldType::Boolean => {
+            let chosen = s.conversation.chosen(&key, "true");
+            let toggle_key = key.clone();
+            row()
+                .key(format!("fopt-{key}"))
+                .role("checkbox")
+                .focusable(true)
+                .checked(chosen)
+                .label(field.title.clone().unwrap_or_else(|| "Yes".into()))
+                .mt(4.0)
+                .gap(8.0)
+                .center_y()
+                .on_press(move |st: &mut AppState| {
+                    st.conversation.toggle_choice(&toggle_key, "true", false);
+                })
+                .child(small_check(chosen))
+                .child(
+                    text(field.title.clone().unwrap_or_else(|| "Yes".into()))
+                        .font(ty::caption())
+                        .color(c.primary)
+                        .single_line(),
+                )
+        }
+        FormFieldType::Multiselect => {
+            let mut chips = row()
+                .key(format!("fchips-{key}"))
+                .w_full()
+                .min_w(0.0)
+                .mt(4.0)
+                .gap(8.0)
+                .flex_wrap();
+            for option in &field.options {
+                let chosen = s.conversation.chosen(&key, &option.value);
+                let value = option.value.clone();
+                let toggle_key = key.clone();
+                chips = chips.child(
+                    row()
+                        .key(format!("fopt-{key}-{}", option.value))
+                        .role("checkbox")
+                        .focusable(true)
+                        .checked(chosen)
+                        .label(option.label.clone())
+                        .px(8.0)
+                        .py(4.0)
+                        .gap(6.0)
+                        .radius(r::MD)
+                        .center_y()
+                        .border(1.0, c.border)
+                        .fill(Color::TRANSPARENT)
+                        .hover_fill(c.muted.alpha(0.40))
+                        .on_press(move |st: &mut AppState| {
+                            st.conversation.toggle_choice(&toggle_key, &value, true);
+                        })
+                        .child(small_check(chosen))
+                        .child(
+                            text(option.label.clone())
+                                .font(ty::caption())
+                                .color(c.primary)
+                                .single_line(),
+                        ),
+                );
+            }
+            chips
+        }
+        FormFieldType::External => text(field.url.clone().unwrap_or_default())
+            .key(format!("flink-{key}"))
+            .w_full()
+            .mt(4.0)
+            .font(ty::caption())
+            .color(c.primary)
+            .wrap()
+            .selectable(true),
+        _ if !field.options.is_empty() && !field.custom => form_select(s, field, &key),
+        _ => {
+            let draft = s.conversation.drafts.get(&key).cloned().unwrap_or_default();
+            let edit_key = key.clone();
+            row()
+                .key(format!("finput-{key}"))
+                .w_full()
+                .min_w(0.0)
+                .h(32.0)
+                .mt(4.0)
+                .px(10.0)
+                .radius(r::MD)
+                .border(1.0, c.border)
+                .center_y()
+                .child(
+                    TextInput::new(&draft)
+                        .plain()
+                        .placeholder(field.placeholder.clone().unwrap_or_default())
+                        .label(title)
+                        .width(None)
+                        .text_style(TextStyle::new(14.0, 400.0).lh(20.0))
+                        .on_edit(move |st: &mut AppState| {
+                            st.conversation.drafts.entry(edit_key.clone()).or_default()
+                        })
+                        .build(k)
+                        .grow(1.0),
+                )
+        }
+    };
+    out.child(control)
+}
+
+/// A 14px checkbox square (`Checkbox.vue` at the form's `text-xs` size).
+fn small_check(chosen: bool) -> El {
+    let c = theme::c();
+    let mark = col()
+        .w(14.0)
+        .h(14.0)
+        .radius(r::BASE)
+        .center()
+        .a11y_hidden();
+    if chosen {
+        mark.fill(c.primary)
+            .child(icon(&icons::CHECK, 10.0).color(c.primary_fg))
+    } else {
+        mark.border(1.0, c.checkbox_border)
+    }
+}
+
+/// The native `<select>`: an `h-8` field reading `Select an answer` until chosen; its options
+/// open beneath it.
+fn form_select(s: &AppState, field: &FormField, key: &str) -> El {
+    let c = theme::c();
+    let chosen = s
+        .conversation
+        .answers
+        .get(key)
+        .and_then(|values| values.first())
+        .and_then(|value| field.options.iter().find(|o| &o.value == value));
+    let open = s.conversation.form_select_open.as_deref() == Some(key);
+    let toggle = key.to_owned();
+    let mut out = col().key(format!("fselect-{key}")).w_full().min_w(0.0).mt(4.0).child(
+        row()
+            .key(format!("fselect-trigger-{key}"))
+            .role("button")
+            .focusable(true)
+            .label(field.title.clone().unwrap_or_else(|| field.key.clone()))
+            .w_full()
+            .min_w(0.0)
+            .h(32.0)
+            .px(10.0)
+            .gap(6.0)
+            .radius(r::MD)
+            .border(1.0, c.border)
+            .center_y()
+            .fill(Color::TRANSPARENT)
+            .hover_fill(c.muted.alpha(0.40))
+            .on_press_tx(move |st: &mut AppState, tx| {
+                tx.instant();
+                let open = st.conversation.form_select_open.as_deref() == Some(toggle.as_str());
+                st.conversation.form_select_open = (!open).then(|| toggle.clone());
+            })
+            .child(
+                text(
+                    chosen
+                        .map(|o| o.label.clone())
+                        .unwrap_or_else(|| "Select an answer".into()),
+                )
+                .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                .color(if chosen.is_some() { c.primary } else { c.text_muted })
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+            )
+            .child(icon(&icons::CHEVRONS_UP_DOWN, 12.0).color(c.text_muted.alpha(0.60))),
+    );
+    if open {
+        out = out.child(
+            col()
+                .key(format!("fselect-list-{key}"))
+                .role("listbox")
+                .w_full()
+                .min_w(0.0)
+                .mt(4.0)
+                .padding(4.0)
+                .radius(r::MD)
+                .fill(c.popover)
+                .border(1.0, c.border)
+                .children(field.options.iter().map(|option| {
+                    let selected = chosen.is_some_and(|o| o.value == option.value);
+                    let choose_key = key.to_owned();
+                    let value = option.value.clone();
+                    row()
+                        .key(format!("fselect-opt-{key}-{}", option.value))
+                        .role("option")
+                        .focusable(true)
+                        .label(option.label.clone())
+                        .w_full()
+                        .min_w(0.0)
+                        .h(28.0)
+                        .px(8.0)
+                        .gap(8.0)
+                        .radius(r::SM)
+                        .center_y()
+                        .fill(Color::TRANSPARENT)
+                        .hover_fill(c.muted.alpha(0.60))
+                        .on_press_tx(move |st: &mut AppState, tx| {
+                            tx.instant();
+                            st.conversation.choose_only(&choose_key, &value);
+                            st.conversation.form_select_open = None;
+                        })
+                        .child(
+                            text(option.label.clone())
+                                .font(ty::ui_row())
+                                .color(c.primary)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .children(selected.then(|| icon(&icons::CHECK, 14.0).color(c.primary)))
+                })),
+        );
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
-// Close request & snooze
+// Close request (`CloseRequestCard.vue`) & snooze (`SnoozeCard.vue`)
 // ---------------------------------------------------------------------------
 
 fn close_card(s: &AppState, k: &Kit) -> Option<El> {
     let c = theme::c();
-    let request = s.active_session()?.close_request.clone()?;
-    let draft = s.conversation.close_feedback.clone();
-    Some(
-        shell("close-request-card")
-            .child(header(&icons::CHECK, c.success, "Ready to close", None))
-            .child(note("close-summary", &request.summary, false))
-            .child(
-                TextInput::new(&draft)
-                    .placeholder("Tell the agent why it should stay open (optional)")
-                    .label("Reason to keep the agent open")
-                    .width(None)
-                    .height(30.0)
-                    .text_style(TextStyle::new(12.5, 400.0).lh(17.0))
-                    .on_edit(|st: &mut AppState| &mut st.conversation.close_feedback)
-                    .on_submit(|st: &mut AppState, _| {
-                        st.answer_close_request(CloseRequestDecision::KeepOpen)
-                    })
-                    .build(k),
-            )
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(spacer())
-                    .child(card_button(
-                        "close-keep-open",
-                        "Keep open",
-                        Tone::Neutral,
-                        false,
-                        |st: &mut AppState| {
-                            st.answer_close_request(CloseRequestDecision::KeepOpen)
-                        },
-                        k,
-                    ))
-                    .child(card_button(
-                        "close-accept",
-                        "Close",
-                        Tone::Primary,
-                        false,
-                        |st: &mut AppState| {
-                            st.answer_close_request(CloseRequestDecision::Close)
-                        },
-                        k,
-                    )),
-            ),
-    )
-}
-
-/// The agent's open native goal: an objective it keeps working toward across turns.
-fn goal_card(s: &AppState) -> Option<El> {
-    let c = theme::c();
-    let goal = s.conversation.goal()?;
-    let (status, tint) = match goal.status {
-        patterm_protocol::conversation::GoalStatus::Active => ("active", c.accent_blue),
-        patterm_protocol::conversation::GoalStatus::Paused => ("paused", c.warning),
-        patterm_protocol::conversation::GoalStatus::Blocked => ("blocked", c.warning),
-        patterm_protocol::conversation::GoalStatus::Limited => ("limited", c.warning),
-        patterm_protocol::conversation::GoalStatus::Complete => ("complete", c.success),
-        patterm_protocol::conversation::GoalStatus::Failed => ("failed", c.danger),
-    };
-    let mut row = row()
-        .key("conv-goal-card")
-        .w_full()
-        .min_w(0.0)
-        .padding(10.0)
-        .gap(9.0)
-        .radius(12.0)
-        .items_start()
-        .fill(c.popover)
-        .border(1.0, c.border_subtle)
+    let session = s.active_session()?;
+    let request = session.close_request.clone()?;
+    let busy = s.conversation.is_responding("close");
+    // Running subagents close with it.
+    let subagents = s
+        .sessions
+        .iter()
+        .filter(|child| {
+            child.parent_id.as_deref() == Some(session.id.as_str()) && !session_ended(&child.status)
+        })
+        .count();
+    let mut card = shell("close-request-card")
+        .role("region")
+        .label("Close request")
         .child(
-            col()
-                .pt(1.0)
-                .child(icon(&glyphs::OUTLINE_STEER, 14.0).color(tint)),
-        )
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            text("Goal")
-                                .font(TextStyle::new(11.0, 540.0).lh(14.0))
-                                .color(c.text_faint)
-                                .single_line(),
-                        )
-                        .child(
-                            text(status.to_owned())
-                                .font(TextStyle::new(11.0, 500.0).lh(14.0))
-                                .color(tint)
-                                .single_line(),
-                        )
-                        .child(spacer())
-                        .children(goal.rounds.zip(goal.max_rounds).map(|(rounds, max)| {
-                            text(format!("{rounds}/{max}"))
-                                .font(TextStyle::new(11.0, 440.0).lh(14.0))
-                                .color(c.text_faint)
-                                .single_line()
-                        })),
-                )
-                .child(
-                    text(goal.objective.clone())
-                        .font(TextStyle::new(12.5, 460.0).lh(17.0))
-                        .color(c.primary)
-                        .wrap(),
-                ),
+            text("Ready to close")
+                .key("close-title")
+                .w_full()
+                .font(TextStyle::new(14.0, 500.0).lh(20.0))
+                .color(c.primary)
+                .single_line(),
         );
-    if let Some(reason) = &goal.reason {
-        row = row.child(
-            text(reason.clone())
-                .font(TextStyle::new(11.5, 400.0).lh(15.0))
-                .color(c.text_muted)
-                .max_w(200.0)
-                .truncate(),
+    if !request.summary.trim().is_empty() {
+        card = card.child(
+            col()
+                .key("close-summary")
+                .w_full()
+                .min_w(0.0)
+                .mt(2.0)
+                .max_h(160.0)
+                .scroll(ScrollSpec::default())
+                .child(caption("close-summary-text", request.summary.clone())),
         );
     }
-    Some(row)
+    card = card.child(
+        inline_input(
+            &s.conversation.close_feedback,
+            "Tell the agent why it should stay open (optional)",
+            "Reason to keep the agent open",
+            k,
+            |st: &mut AppState| &mut st.conversation.close_feedback,
+            Some(|st: &mut AppState| st.answer_close_request(CloseRequestDecision::KeepOpen)),
+        )
+        .key("close-feedback")
+        .mt(8.0),
+    );
+    let mut actions = row()
+        .key("close-actions")
+        .w_full()
+        .min_w(0.0)
+        .mt(12.0)
+        .gap(8.0)
+        .center_y()
+        .flex_wrap();
+    if subagents > 0 {
+        actions = actions.child(
+            text(if subagents == 1 {
+                "Also closes 1 running subagent.".to_owned()
+            } else {
+                format!("Also closes {subagents} running subagents.")
+            })
+            .key("close-subagents")
+            .font(ty::caption())
+            .color(c.text_muted)
+            .min_w(0.0)
+            .shrink()
+            .truncate(),
+        );
+    }
+    actions = actions
+        .child(spacer())
+        .child(button(
+            "close-keep-open",
+            "Keep open",
+            Tone::Ghost,
+            28.0,
+            busy,
+            |st: &mut AppState| st.answer_close_request(CloseRequestDecision::KeepOpen),
+        ))
+        .child(button(
+            "close-accept",
+            "Close",
+            Tone::Primary,
+            28.0,
+            busy,
+            |st: &mut AppState| st.answer_close_request(CloseRequestDecision::Close),
+        ));
+    Some(card.child(actions))
 }
 
-fn snooze_card(s: &AppState, k: &Kit) -> Option<El> {
+/// `SnoozeCard.vue`: `Moon` 16px, the caption and reminder, then ghost `Wake` (snoozed) or
+/// `Dismiss` (woken with a reminder still showing).
+fn snooze_card(s: &AppState) -> Option<El> {
     let c = theme::c();
     let snooze = s.active_session()?.snooze.clone()?;
     let snoozed = snooze.snoozed_at.is_some();
-    let mut body = Vec::new();
-    body.push(
+    let reminder = snooze.reminder.filter(|r| !r.trim().is_empty());
+    if !snoozed && reminder.is_none() {
+        return None;
+    }
+    Some(
         row()
+            .key("snooze-card")
+            .role("region")
+            .label(if snoozed { "Snoozed" } else { "Snooze reminder" })
             .w_full()
             .min_w(0.0)
-            .gap(9.0)
+            .px(16.0)
+            .py(12.0)
+            .gap(12.0)
             .items_start()
-            .child(
-                col().pt(1.0).child(
-                    icon(&glyphs::OUTLINE_ROTATE_CLOCKWISE, 14.0).color(c.text_muted),
-                ),
-            )
+            .radius(r::XL)
+            .fill(c.surface)
+            .border(1.0, c.border)
+            .shadow(0.0, 2.0, Color::BLACK.alpha(0.28))
+            .child(col().pt(2.0).child(icon(&icons::MOON, 16.0).color(c.text_muted)))
             .child(
                 col()
                     .grow(1.0)
                     .min_w(0.0)
-                    .gap(2.0)
                     .child(
                         text(if snoozed {
                             "Snoozed until its next message"
                         } else {
                             "Reminder from when you snoozed it"
                         })
-                        .font(TextStyle::new(11.5, 460.0).lh(15.0))
+                        .key("snooze-caption")
+                        .w_full()
+                        .font(ty::caption())
                         .color(c.text_muted)
                         .single_line(),
                     )
-                    .children(snooze.reminder.as_ref().map(|reminder| {
-                        text(reminder.clone())
-                            .font(TextStyle::new(13.0, 400.0).lh(18.0))
-                            .color(c.primary)
-                            .wrap()
-                            .selectable(true)
+                    .children(reminder.map(|reminder| {
+                        col()
+                            .key("snooze-reminder")
+                            .w_full()
+                            .min_w(0.0)
+                            .mt(2.0)
+                            .max_h(160.0)
+                            .scroll(ScrollSpec::default())
+                            .child(
+                                text(reminder)
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                                    .color(c.primary)
+                                    .wrap()
+                                    .selectable(true),
+                            )
                     })),
             )
-            .child(card_button(
-                "snooze-wake",
-                if snoozed { "Wake" } else { "Dismiss" },
-                Tone::Neutral,
-                false,
-                |st: &mut AppState| st.wake_agent(),
-                k,
-            )),
-    );
-    Some(shell("snooze-card").children(body))
-}
-
-// ---------------------------------------------------------------------------
-// Queued prompts
-// ---------------------------------------------------------------------------
-
-fn queue_shelf(s: &AppState) -> Option<El> {
-    let c = theme::c();
-    let queue = s.conversation.queue();
-    if queue.is_empty() {
-        return None;
-    }
-    let mut body: Vec<El> = Vec::new();
-    body.push(header(
-        &glyphs::LAYOUT_BOTTOM,
-        c.text_muted,
-        "Queued prompts",
-        Some(format!("{}", queue.len())),
-    ));
-    for entry in queue {
-        body.push(queue_row(entry, c));
-    }
-    Some(shell("conv-queue-shelf").children(body))
-}
-
-fn queue_row(entry: &QueuedMessage, c: &theme::Colors) -> El {
-    let id = entry.id.clone();
-    let steer_id = entry.id.clone();
-    let (delivery, tint) = match entry.delivery {
-        QueueDelivery::Queue => ("Queued", c.text_muted),
-        QueueDelivery::Steer => ("Steering", c.accent_blue),
-        QueueDelivery::Held => ("Held", c.warning),
-        QueueDelivery::Unconfirmed => ("Unconfirmed", c.warning),
-        QueueDelivery::Undelivered => ("Undelivered", c.danger),
-    };
-    row()
-        .key(format!("queue-row-{}", entry.id))
-        .w_full()
-        .min_w(0.0)
-        .px(7.0)
-        .py(6.0)
-        .gap(9.0)
-        .center_y()
-        .radius(8.0)
-        .fill(c.tool_block_bg)
-        .child(
-            text(delivery.to_owned())
-                .font(TextStyle::new(11.0, 520.0).lh(14.0))
-                .color(tint)
-                .single_line(),
-        )
-        .child(
-            text(entry.text.clone())
-                .font(TextStyle::new(12.5, 400.0).lh(17.0))
-                .color(c.text_soft)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .children(entry.files.gt(&0).then(|| {
-            text(format!("{} file{}", entry.files, if entry.files == 1 { "" } else { "s" }))
-                .font(TextStyle::new(11.0, 440.0).lh(14.0))
-                .color(c.text_faint)
-                .single_line()
-        }))
-        .child(
-            row()
-                .key(format!("queue-steer-{}", entry.id))
-                .role("button")
-                .label("Promote queued prompt")
-                .h(22.0)
-                .px(7.0)
-                .radius(6.0)
-                .center()
-                .hover_fill(c.chip_hover)
-                .press_scale(0.96)
-                .on_press(move |st: &mut AppState| {
-                    st.update_queue(&steer_id, QueueAction::Steer);
+            .child(if snoozed {
+                button("snooze-wake", "Wake", Tone::Ghost, 28.0, false, |st: &mut AppState| {
+                    st.wake_agent()
                 })
-                .child(
-                    text("Steer")
-                        .font(TextStyle::new(11.5, 480.0).lh(14.0))
-                        .color(c.text_muted)
-                        .single_line(),
-                ),
-        )
-        .child(
-            row()
-                .key(format!("queue-remove-{}", entry.id))
-                .role("button")
-                .label("Remove queued prompt")
-                .w(22.0)
-                .h(22.0)
-                .radius(6.0)
-                .center()
-                .hover_fill(c.chip_hover)
-                .press_scale(0.96)
-                .on_press(move |st: &mut AppState| {
-                    st.update_queue(&id, QueueAction::Cancel);
-                })
-                .child(icon(&icons::CLOSE, 11.0).color(c.text_faint)),
-        )
-}
-
-// ---------------------------------------------------------------------------
-// Background tasks
-// ---------------------------------------------------------------------------
-
-fn task_shelf(s: &AppState) -> Option<El> {
-    let c = theme::c();
-    let tasks = s.conversation.tasks();
-    if tasks.is_empty() {
-        return None;
-    }
-    let running = tasks
-        .iter()
-        .filter(|t| matches!(t.status, TaskStatus::Running | TaskStatus::Pending))
-        .count();
-    let failed = tasks.iter().filter(|t| t.status == TaskStatus::Failed).count();
-    let open = s.conversation.task_shelf_open;
-    let hdr_key = "conv-tasks-hdr";
-    let keep_hdr = hdr_key.to_owned();
-
-    let summary = if running > 0 {
-        format!("{running} running")
-    } else if failed > 0 {
-        format!("{failed} failed")
-    } else {
-        "all done".into()
-    };
-    let latest = tasks
-        .iter()
-        .rev()
-        .find(|t| t.detail.is_some())
-        .and_then(|t| t.detail.clone())
-        .unwrap_or_default();
-
-    let hdr = row()
-        .key(hdr_key)
-        .role("button")
-        .label("Background tasks")
-        .w_full()
-        .min_w(0.0)
-        .px(2.0)
-        .py(5.0)
-        .gap(8.0)
-        .radius(6.0)
-        .center_y()
-        .hover_fill(c.row_hover)
-        .on_press_tx(move |st: &mut AppState, tx| {
-            st.conversation.task_shelf_open = !st.conversation.task_shelf_open;
-            tx.keep_on_screen(&keep_hdr);
-        })
-        .child(task_dot(if running > 0 {
-            TaskStatus::Running
-        } else if failed > 0 {
-            TaskStatus::Failed
-        } else {
-            TaskStatus::Completed
-        }))
-        .child(
-            text("Background tasks")
-                .font(TextStyle::new(13.0, 460.0).lh(18.0))
-                .color(c.primary)
-                .single_line(),
-        )
-        .child(
-            text(latest)
-                .font(TextStyle::new(12.0, 400.0).lh(16.0))
-                .color(c.text_muted)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        )
-        .child(
-            text(summary)
-                .font(TextStyle::new(11.5, 460.0).lh(16.0))
-                .color(c.text_faint)
-                .single_line(),
-        )
-        .child(
-            icon(
-                if open {
-                    &icons::CHEVRON_DOWN
-                } else {
-                    &icons::CHEVRON_RIGHT
-                },
-                13.0,
-            )
-            .color(c.text_faint),
-        );
-
-    let mut container = motion::apply_accordion(
-        shell("conv-task-shelf")
-            .gap(4.0)
-            .padding(8.0)
-            .child(hdr),
-    );
-    if open {
-        container = container.child(
-            col()
-                .key("conv-tasks-list")
-                .w_full()
-                .min_w(0.0)
-                .gap(2.0)
-                .animated_changes()
-                .growth(GrowthSpec::default())
-                .children(tasks.iter().map(task_row)),
-        );
-    }
-    Some(container)
-}
-
-fn task_row(task: &patterm_protocol::conversation::Task) -> El {
-    let c = theme::c();
-    let id = task.id.clone();
-    row()
-        .key(format!("task-{}", task.id))
-        .w_full()
-        .min_w(0.0)
-        .px(6.0)
-        .py(4.0)
-        .gap(8.0)
-        .center_y()
-        .radius(6.0)
-        .hover_fill(c.row_hover)
-        .child(task_dot(task.status))
-        .child(
-            text(task.label.clone())
-                .font(TextStyle::new(12.5, if task.status == TaskStatus::Running {
-                    500.0
-                } else {
-                    430.0
-                })
-                .lh(17.0))
-                .color(if matches!(
-                    task.status,
-                    TaskStatus::Completed | TaskStatus::Stopped
-                ) {
-                    c.text_muted
-                } else {
-                    c.primary
-                })
-                .single_line(),
-        )
-        .children(task.detail.as_ref().map(|detail| {
-            text(detail.clone())
-                .font(TextStyle::new(11.5, 400.0).lh(16.0))
-                .color(if task.status == TaskStatus::Failed {
-                    c.danger
-                } else {
-                    c.text_muted
-                })
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-        }))
-        .children((task.detail.is_none()).then(|| spacer()))
-        .children(task.stoppable.then(|| {
-            row()
-                .key(format!("task-stop-{}", task.id))
-                .role("button")
-                .label(if task.stops_all {
-                    "Stop all background commands"
-                } else {
-                    "Stop task"
-                })
-                .h(22.0)
-                .px(7.0)
-                .radius(6.0)
-                .center()
-                .hover_fill(c.chip_hover)
-                .press_scale(0.96)
-                .on_press(move |st: &mut AppState| st.stop_task(&id))
-                .child(
-                    text(if task.stops_all { "Stop all" } else { "Stop" })
-                        .font(TextStyle::new(11.5, 480.0).lh(14.0))
-                        .color(c.text_muted)
-                        .single_line(),
-                )
-        }))
-}
-
-fn task_dot(status: TaskStatus) -> El {
-    let c = theme::c();
-    let color = match status {
-        TaskStatus::Running | TaskStatus::Pending => c.accent_blue,
-        TaskStatus::Paused => c.warning,
-        TaskStatus::Completed => c.success,
-        TaskStatus::Failed => c.danger,
-        TaskStatus::Stopped => c.text_faint,
-    };
-    col().w(8.0).h(18.0).center().child(
-        el().w(7.0)
-            .h(7.0)
-            .radius(3.5)
-            .fill(if status == TaskStatus::Completed {
-                rune::Color::TRANSPARENT
             } else {
-                color
-            })
-            .border(1.5, color),
+                button(
+                    "snooze-dismiss",
+                    "Dismiss",
+                    Tone::Ghost,
+                    28.0,
+                    false,
+                    |st: &mut AppState| st.dismiss_snooze_reminder(),
+                )
+            }),
     )
 }
 
 // ---------------------------------------------------------------------------
-// Usage detail
+// Held prompts (`IntegratedConversation.vue:208-218`)
 // ---------------------------------------------------------------------------
 
-fn usage_details(s: &AppState, mobile: bool) -> Option<El> {
+fn queue_list(s: &AppState) -> Option<El> {
     let c = theme::c();
-    let usage = s.conversation.usage()?;
-    let rows = usage_rows(usage);
-    if rows.is_empty() {
+    let held = s.conversation.held_queue();
+    if held.is_empty() {
         return None;
     }
-    let mut body: Vec<El> = vec![header(
-        &glyphs::WAVEFORM,
-        c.text_muted,
-        "Session usage",
-        None,
-    )];
-    let mut grid = col().w_full().min_w(0.0).gap(4.0);
-    for (label, value) in rows {
-        grid = grid.child(
-            row()
+    Some(
+        col()
+            .key("conv-queue")
+            .role("list")
+            .label("Queued messages")
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(6.0)
+            .gap(4.0)
+            .radius(r::LG)
+            .border(1.0, c.border_60)
+            .children(held.into_iter().map(|entry| queue_row(s, entry))),
+    )
+}
+
+fn queue_row(s: &AppState, entry: &QueuedMessage) -> El {
+    let c = theme::c();
+    let busy = s.conversation.is_responding(&format!("queue:{}", entry.id));
+    let cannot_reply = s.conversation.observing || s.conversation_ended();
+    let unconfirmed = entry.delivery == QueueDelivery::Unconfirmed;
+    let mut line = row()
+        .key(format!("queue-row-{}", entry.id))
+        .role("listitem")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(queue_label(entry))
+                .key(format!("queue-label-{}", entry.id))
+                .font(ty::caption())
+                .color(if entry.error.is_some() { c.danger } else { c.text_muted })
+                .single_line(),
+        )
+        .child(
+            text(entry.text.clone())
+                .font(ty::caption())
+                .color(c.primary)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    if let Some(error) = &entry.error {
+        line = line.help(if unconfirmed {
+            format!("{error} It may already have reached the agent; check before sending it again.")
+        } else {
+            error.clone()
+        });
+    }
+    if unconfirmed {
+        let id = entry.id.clone();
+        line = line.child(button(
+            format!("queue-check-{}", entry.id),
+            "Check delivery",
+            Tone::Ghost,
+            24.0,
+            busy,
+            move |st: &mut AppState| st.check_queue_delivery(&id),
+        ));
+    } else if entry.error.is_some() {
+        let id = entry.id.clone();
+        line = line.child(button(
+            format!("queue-steer-{}", entry.id),
+            "Send now",
+            Tone::Ghost,
+            24.0,
+            busy || cannot_reply,
+            move |st: &mut AppState| st.update_queue(&id, QueueAction::Steer),
+        ));
+    }
+    let id = entry.id.clone();
+    line.child(button(
+        format!("queue-remove-{}", entry.id),
+        if unconfirmed { "Dismiss" } else { "Cancel" },
+        Tone::Ghost,
+        24.0,
+        busy || cannot_reply,
+        move |st: &mut AppState| st.update_queue(&id, QueueAction::Cancel),
+    ))
+}
+
+/// `Delivery uncertain` (`IntegratedConversation.vue:220-228`).
+fn uncertain_box(s: &AppState) -> Option<El> {
+    let c = theme::c();
+    let uncertain = s.conversation.uncertain.as_ref()?;
+    Some(
+        col()
+            .key("conv-uncertain")
+            .role("status")
+            .w_full()
+            .min_w(0.0)
+            .padding(12.0)
+            .radius(r::LG)
+            .fill(c.muted.alpha(0.20))
+            .border(1.0, c.border)
+            .child(
+                text("Delivery uncertain")
+                    .w_full()
+                    .font(TextStyle::new(14.0, 500.0).lh(20.0))
+                    .color(c.primary)
+                    .single_line(),
+            )
+            .child(
+                caption(
+                    "conv-uncertain-detail",
+                    format!(
+                        "{} The prompt may already be running; check the transcript before sending again.",
+                        uncertain.message
+                    ),
+                )
+                .mt(4.0),
+            )
+            .child(
+                row()
+                    .mt(8.0)
+                    .gap(8.0)
+                    .child(button(
+                        "conv-uncertain-check",
+                        "Check delivery",
+                        Tone::Outline,
+                        32.0,
+                        false,
+                        |st: &mut AppState| st.reconcile_delivery(),
+                    ))
+                    .child(button(
+                        "conv-uncertain-resend",
+                        "Send again",
+                        Tone::Secondary,
+                        32.0,
+                        false,
+                        |st: &mut AppState| st.send_uncertain_again(),
+                    )),
+            )
+            .child(
+                text("Sending again submits a new message and can run the prompt twice.")
+                    .w_full()
+                    .mt(4.0)
+                    .font(TextStyle::new(10.0, 400.0).lh(14.0))
+                    .color(c.text_muted)
+                    .wrap(),
+            ),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Background tasks (`IntegratedTaskShelf.vue`, `IntegratedTaskStatusIcon.vue`)
+// ---------------------------------------------------------------------------
+
+/// `IntegratedTaskStatusIcon`: a spinning loader while it runs, `X` when it failed, a check
+/// when done, `Pause`, or a square once stopped.
+fn task_status_icon(status: TaskStatus) -> El {
+    let c = theme::c();
+    match status {
+        TaskStatus::Running | TaskStatus::Pending => icon(&icons::LOADER_CIRCLE, 14.0)
+            .color(c.primary)
+            .looping(LoopSpec::rotation(1.1)),
+        TaskStatus::Failed => icon(&icons::CLOSE, 14.0).color(c.danger),
+        TaskStatus::Completed => icon(&icons::CHECK, 14.0).color(c.text_muted),
+        TaskStatus::Paused => icon(&icons::PAUSE, 14.0).color(c.text_muted),
+        TaskStatus::Stopped => icon(&icons::SQUARE, 14.0).color(c.text_muted),
+    }
+    .a11y_hidden()
+}
+
+fn task_kind_icon(task: &Task) -> &'static rune::Icon {
+    match task_kind_label(task).as_str() {
+        "Agent" | "Remote agent" | "Teammate" => &icons::BOT,
+        "Shell" => &icons::SQUARE_TERMINAL,
+        "Workflow" => &icons::WORKFLOW,
+        "Swarm" | "Team" => &icons::USERS,
+        "Monitor" => &icons::ACTIVITY,
+        _ => &icons::CIRCLE_DASHED,
+    }
+}
+
+/// The shelf docked flush on the composer's top edge (`mx-3 rounded-t-lg border border-b-0
+/// bg-muted/25`). Its list opens upwards, above the `h-8` trigger.
+pub fn task_shelf(s: &AppState) -> Option<El> {
+    let c = theme::c();
+    let tasks = s.conversation.tasks();
+    if tasks.is_empty() || s.conversation_ended() {
+        return None;
+    }
+    let open = s.conversation.task_shelf_open;
+    let summary = if tasks.iter().any(|t| task_active(t.status)) {
+        TaskStatus::Running
+    } else if tasks.iter().any(|t| t.status == TaskStatus::Failed) {
+        TaskStatus::Failed
+    } else {
+        TaskStatus::Completed
+    };
+    let latest = task_latest(tasks);
+
+    let mut trigger = row()
+        .key("conv-tasks-hdr")
+        .role("button")
+        .focusable(true)
+        .label("Background tasks")
+        .expanded(open)
+        .w_full()
+        .min_w(0.0)
+        .h(32.0)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.muted.alpha(0.40))
+        .on_press_tx(|st: &mut AppState, tx| {
+            tx.instant();
+            st.conversation.task_shelf_open = !st.conversation.task_shelf_open;
+        })
+        .child(task_status_icon(summary))
+        .child(
+            text("Background tasks")
+                .font(TextStyle::new(12.0, 440.0).lh(16.0))
+                .color(c.primary)
+                .single_line(),
+        );
+    trigger = match latest.filter(|_| !open) {
+        Some(latest) => trigger.child(
+            text(latest)
+                .key("conv-tasks-latest")
+                .font(ty::caption())
+                .color(c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        ),
+        None => trigger.child(spacer()),
+    };
+    trigger = trigger
+        .child(
+            text(task_count_parts(tasks).join(" · "))
+                .key("conv-tasks-count")
+                .font(ty::caption())
+                .color(c.text_muted)
+                .single_line(),
+        )
+        .child(
+            icon(if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_UP }, 14.0)
+                .color(c.text_muted)
+                .a11y_hidden(),
+        );
+
+    let mut inner = col()
+        .key("conv-task-shelf-box")
+        .w_full()
+        .min_w(0.0)
+        .corners([r::LG, r::LG, 0.0, 0.0])
+        .border_sides([1.0, 1.0, 0.0, 1.0], c.border)
+        .fill(c.muted.alpha(0.25));
+    if open {
+        inner = inner.child(
+            col()
+                .key("conv-tasks-list")
+                .role("list")
                 .w_full()
                 .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(
-                    text(label)
-                        .font(TextStyle::new(12.0, 440.0).lh(16.0))
-                        .color(c.text_muted)
-                        .w(if mobile { 78.0 } else { 92.0 })
-                        .single_line(),
-                )
-                .child(
-                    text(value)
-                        .font(TextStyle::new(12.0, 460.0).lh(16.0))
-                        .color(c.text_soft)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                ),
+                .max_h(192.0)
+                .py(4.0)
+                .border_sides([0.0, 0.0, 1.0, 0.0], c.border_60)
+                .scroll(ScrollSpec::default())
+                .children(tasks.iter().map(|task| task_row(s, task))),
         );
     }
-    body.push(grid);
-    Some(shell("conv-usage-details").children(body))
+    Some(
+        col()
+            .key("conv-task-shelf")
+            .role("region")
+            .label("Background tasks")
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .child(inner.child(trigger)),
+    )
 }
+
+fn task_row(s: &AppState, task: &Task) -> El {
+    let c = theme::c();
+    let finished = matches!(task.status, TaskStatus::Completed | TaskStatus::Stopped);
+    let open_id = task.id.clone();
+    let mut line = row()
+        .key(format!("task-{}", task.id))
+        .role("button")
+        .focusable(true)
+        .label(format!("Open {}", task.label))
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.muted.alpha(0.40))
+        .hover_group()
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            st.open_task(&open_id);
+        })
+        .child(task_status_icon(task.status))
+        .child(icon(task_kind_icon(task), 14.0).color(c.text_muted).a11y_hidden())
+        .child(
+            text(task.label.clone())
+                .font(TextStyle::new(12.0, 440.0).lh(16.0))
+                .color(if finished { c.text_muted } else { c.primary })
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
+        );
+    line = match task_inline_detail(task) {
+        Some(detail) => line.child(
+            text(detail.to_owned())
+                .key(format!("task-detail-{}", task.id))
+                .font(ty::caption())
+                .color(if task.status == TaskStatus::Failed {
+                    c.danger.alpha(0.90)
+                } else {
+                    c.text_muted
+                })
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        ),
+        None => line.child(spacer()),
+    };
+    if task.stoppable {
+        let id = task.id.clone();
+        let busy = s.conversation.is_responding(&format!("task:{}", task.id))
+            || s.conversation.observing;
+        line.child(
+            button(
+                format!("task-stop-{}", task.id),
+                if task.stops_all { "Stop all" } else { "Stop" },
+                Tone::Ghost,
+                24.0,
+                busy,
+                move |st: &mut AppState| st.stop_task(&id),
+            )
+            .group_opacity(0.0, 1.0),
+        )
+    } else {
+        line.child(
+            icon(&icons::CHEVRON_RIGHT, 14.0)
+                .color(c.text_muted)
+                .group_opacity(0.0, 1.0)
+                .a11y_hidden(),
+        )
+    }
+}
+
+/// `IntegratedTaskDrawer.vue`: the task's label, status and kind, its latest output, and Stop.
+pub fn task_drawer(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    let c = theme::c();
+    let task = s
+        .conversation
+        .task_open
+        .as_deref()
+        .and_then(|id| s.conversation.tasks().iter().find(|t| t.id == id));
+    let open = task.is_some();
+    let Some(task) = task.cloned().or_else(|| s.conversation.tasks().first().cloned()) else {
+        return;
+    };
+    let active = task_active(task.status);
+    let header = row()
+        .key("task-drawer-head")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(task_status_icon(task.status))
+        .child(
+            text(task_status_label(task.status))
+                .key("task-drawer-status")
+                .font(ty::caption())
+                .color(c.text_muted)
+                .single_line(),
+        )
+        .child(text("·").font(ty::caption()).color(c.text_muted.alpha(0.60)))
+        .child(
+            text(task_kind_label(&task))
+                .key("task-drawer-kind")
+                .font(ty::caption())
+                .color(c.text_muted)
+                .single_line(),
+        )
+        .child(spacer())
+        .children(task.stoppable.then(|| {
+            let id = task.id.clone();
+            button(
+                "task-drawer-stop",
+                if task.stops_all { "Stop all" } else { "Stop" },
+                Tone::Ghost,
+                28.0,
+                s.conversation.observing,
+                move |st: &mut AppState| st.stop_task(&id),
+            )
+            .help(if task.stops_all { "Stops every background command" } else { "Stop this task" })
+        }));
+    let output = match task.detail.as_ref().filter(|d| !d.is_empty()) {
+        Some(detail) => mono_block("task-drawer-output", detail.clone(), c.primary, 360.0),
+        None => text(if active {
+            "Waiting for the task to write output…"
+        } else {
+            "No output was kept for this task."
+        })
+        .key("task-drawer-empty")
+        .role("status")
+        .w_full()
+        .font(TextStyle::new(14.0, 400.0).lh(20.0))
+        .color(c.text_muted)
+        .wrap(),
+    };
+    Dialog::new("task-drawer", task.label.clone())
+        .open(open)
+        .fit()
+        .width(560.0)
+        .on_close(|st: &mut AppState| st.close_task())
+        .child(
+            col()
+                .key("task-drawer-body")
+                .w_full()
+                .min_w(0.0)
+                .px(24.0)
+                .pb(24.0)
+                .gap(12.0)
+                .child(header)
+                .child(output),
+        )
+        .build(k, layer);
+}
+
+// ---------------------------------------------------------------------------
+// Usage & helpers
+// ---------------------------------------------------------------------------
 
 /// The usage tooltip's rows, as label/value pairs.
 pub fn usage_rows(usage: &patterm_protocol::conversation::Usage) -> Vec<(String, String)> {
@@ -1611,14 +2196,7 @@ pub fn usage_rows(usage: &patterm_protocol::conversation::Usage) -> Vec<(String,
         ));
     }
     if let Some(cost) = usage.cost_usd {
-        rows.push((
-            "Cost".into(),
-            if cost < 10.0 {
-                format!("${cost:.2}")
-            } else {
-                format!("${cost:.0}")
-            },
-        ));
+        rows.push(("Cost".into(), format_cost(cost)));
     }
     for limit in &usage.limits {
         rows.push((
@@ -1627,6 +2205,15 @@ pub fn usage_rows(usage: &patterm_protocol::conversation::Usage) -> Vec<(String,
         ));
     }
     rows
+}
+
+/// `formatCost`: dollars to the cent under $10, whole dollars above.
+pub fn format_cost(cost: f64) -> String {
+    if cost < 10.0 {
+        format!("${cost:.2}")
+    } else {
+        format!("${cost:.0}")
+    }
 }
 
 pub fn context_percent(usage: &patterm_protocol::conversation::Usage) -> Option<u32> {
@@ -1644,30 +2231,6 @@ pub fn compact_tokens(value: u64) -> String {
         format!("{}k", (value as f64 / 1_000.0).round() as u64)
     } else {
         value.to_string()
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-fn cap_lines(text: &str, max: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    if lines.len() <= max {
-        text.to_owned()
-    } else {
-        let hidden = lines.len() - max;
-        let tail = lines[lines.len() - max..].join("\n");
-        format!("… ({hidden} earlier lines)\n{tail}")
-    }
-}
-
-fn shorten_path(path: &str) -> String {
-    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if parts.len() <= 3 {
-        path.to_owned()
-    } else {
-        parts[parts.len() - 3..].join("/")
     }
 }
 
@@ -1691,6 +2254,8 @@ pub fn effective_status(s: &AppState) -> &'static str {
 /// within a thumb's reach; the composer returns once it is answered.
 pub fn docked(s: &AppState, mobile: bool) -> bool {
     mobile
+        && !s.conversation_ended()
+        && s.conversation_controlling()
         && (!s.conversation.permissions().is_empty()
             || !s.conversation.questions().is_empty()
             || !s.conversation.forms().is_empty())
@@ -1705,6 +2270,7 @@ pub fn usage_tone(percent: Option<u32>) -> rune::Color {
         _ => c.text_soft,
     }
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -1817,21 +2383,6 @@ mod tests {
         assert!(!live(&rt, &format!("question-step-{Q}-0")));
     }
 
-    #[test]
-    fn notify_cards_mark_urgency_and_routing_and_dismiss() {
-        let mut rt = open(ConversationUiState::demo_notify(), (1280.0, 1800.0));
-        assert!(live(&rt, "notify-card-notify_demo_1"));
-        assert!(!live(&rt, "notify-urgent-notify_demo_1"));
-        assert!(!live(&rt, "notify-routed-notify_demo_1"));
-        assert!(live(&rt, "notify-urgent-notify_demo_2"));
-        assert!(live(&rt, "notify-routed-notify_demo_2"));
-
-        rt.click("notify-dismiss-notify_demo_1");
-        settle(&mut rt);
-        assert!(!live(&rt, "notify-card-notify_demo_1"));
-        assert!(live(&rt, "notify-card-notify_demo_2"));
-    }
-
     fn rect(rt: &Runtime<AppState>, key: &str) -> [f32; 4] {
         rt.elements()
             .into_iter()
@@ -1894,6 +2445,160 @@ mod tests {
         });
         settle(&mut rt);
         assert!(live(&rt, "conv-composer-card"));
+    }
+
+    fn active_session_mut(state: &mut AppState) -> &mut crate::state::types::SessionEntry {
+        let id = state.selected_session_id.clone().expect("a selected session");
+        state.sessions.iter_mut().find(|s| s.id == id).expect("the session")
+    }
+
+    #[test]
+    fn task_shelf_docks_flush_on_the_composer_and_opens_upwards() {
+        let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 1800.0));
+        let shelf = rect(&rt, "conv-task-shelf");
+        let card = rect(&rt, "conv-composer-card");
+        assert!((shelf[1] + shelf[3] - card[1]).abs() < 0.5, "no gap: {shelf:?} over {card:?}");
+        let inner = rect(&rt, "conv-task-shelf-box");
+        assert!((inner[0] - card[0] - 12.0).abs() < 0.5, "mx-3 inset: {inner:?} in {card:?}");
+        assert!(!live(&rt, "conv-tasks-list"));
+        assert!(live(&rt, "conv-tasks-latest"), "the collapsed shelf previews live work");
+        let count = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("conv-tasks-count") && !e.exiting)
+            .and_then(|e| e.text)
+            .expect("count");
+        assert_eq!(count, "2 running · 1 done");
+
+        rt.click("conv-tasks-hdr");
+        settle(&mut rt);
+        assert!(rt.state.conversation.task_shelf_open);
+        let list = rect(&rt, "conv-tasks-list");
+        let trigger = rect(&rt, "conv-tasks-hdr");
+        assert!(list[1] + list[3] <= trigger[1] + 0.5, "the list sits above the trigger");
+        assert!((trigger[3] - 32.0).abs() < 0.5, "h-8 trigger");
+        assert!(!live(&rt, "conv-tasks-latest"), "the preview hides while open");
+
+        // A row opens the task drawer; Escape-equivalent close drops it.
+        rt.click("task-task_demo_3");
+        settle(&mut rt);
+        assert_eq!(rt.state.conversation.task_open.as_deref(), Some("task_demo_3"));
+        assert!(live(&rt, "task-drawer-body"));
+        rt.update(|s, _| s.close_task());
+        settle(&mut rt);
+        assert!(!live(&rt, "task-drawer-body"));
+
+        rt.update(|s, _| s.stop_task("task_demo_1"));
+        settle(&mut rt);
+        assert!(!live(&rt, "task-stop-task_demo_1"), "a stopped task loses its Stop");
+    }
+
+    #[test]
+    fn cards_follow_prod_order_without_goal_notify_or_usage_cards() {
+        let mut conversation = ConversationUiState::demo_interactive();
+        conversation.notifies = ConversationUiState::demo_notifies();
+        let rt = open(conversation, (1280.0, 2600.0));
+        for gone in ["conv-goal-card", "conv-usage-details", "notify-card-notify_demo_1"] {
+            assert!(!live(&rt, gone), "{gone} no longer sits above the composer");
+        }
+        let y = |key: &str| rect(&rt, key)[1];
+        let perm = y(&format!("perm-stack-{P}"));
+        let question = y(&format!("question-card-{Q}"));
+        let form = y("form-card-form_demo_1");
+        let queue = y("conv-queue");
+        assert!(perm < question && question < form && form < queue, "permission → question → form → queue");
+        assert!(queue < y("conv-composer-card"));
+    }
+
+    #[test]
+    fn queue_lists_only_held_and_unconfirmed_prompts() {
+        let rt = open(ConversationUiState::demo_shell(), (1280.0, 1800.0));
+        assert!(!live(&rt, "queue-row-queued_demo_1"), "a plain queued prompt stays out");
+        assert!(live(&rt, "queue-row-queued_demo_2") && live(&rt, "queue-row-queued_demo_3"));
+        let label = |key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .and_then(|e| e.text)
+                .unwrap_or_default()
+        };
+        assert_eq!(label("queue-label-queued_demo_2"), "After compaction");
+        assert_eq!(label("queue-label-queued_demo_3"), "Not confirmed");
+        assert!(live(&rt, "queue-check-queued_demo_3") && live(&rt, "queue-remove-queued_demo_3"));
+        assert!(live(&rt, "queue-remove-queued_demo_2"));
+    }
+
+    #[test]
+    fn snooze_dismiss_clears_the_reminder_without_waking() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.mobile_screen = MobileScreen::Detail;
+        state.conversation = ConversationUiState::demo_shell();
+        active_session_mut(&mut state).snooze = Some(patterm_protocol::snooze::AgentSnooze {
+            snoozed_at: None,
+            reminder: Some("Check the deploy".into()),
+        });
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 1800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        assert!(live(&rt, "snooze-dismiss") && !live(&rt, "snooze-wake"));
+        rt.click("snooze-dismiss");
+        settle(&mut rt);
+        assert!(rt.state.active_session().is_some_and(|s| s.snooze.is_none()));
+        assert!(!live(&rt, "snooze-card"));
+    }
+
+    #[test]
+    fn stopped_agent_shows_recovery_and_resumes() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.mobile_screen = MobileScreen::Detail;
+        state.conversation = ConversationUiState::demo_shell();
+        active_session_mut(&mut state).status = "exited".into();
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 1800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        assert!(live(&rt, "conv-recovery"));
+        assert!(!live(&rt, "conv-queue") && !live(&rt, "conv-task-shelf"), "ended hides live work");
+        assert!(!live(&rt, "conv-send-btn") || rt.state.conversation_ended());
+        rt.click("conv-recovery-resume");
+        settle(&mut rt);
+        assert!(!live(&rt, "conv-recovery"), "offline resume brings the agent back");
+    }
+
+    #[test]
+    fn form_submit_requires_its_required_fields() {
+        let mut conversation = ConversationUiState::demo_form();
+        conversation.drafts.remove("form_demo_1:endpoint");
+        let mut rt = open(conversation, (1280.0, 1800.0));
+        assert!(live(&rt, "form-required-form_demo_1:endpoint"));
+        rt.click("form-send-form_demo_1");
+        settle(&mut rt);
+        assert!(live(&rt, "form-error-form_demo_1"), "the missing field is named");
+        assert!(live(&rt, "form-card-form_demo_1"));
+        rt.update(|s, _| {
+            s.conversation
+                .drafts
+                .insert("form_demo_1:endpoint".into(), rune::TextEdit::new("http://x"));
+        });
+        rt.click("form-send-form_demo_1");
+        settle(&mut rt);
+        assert!(!live(&rt, "form-card-form_demo_1"));
+    }
+
+    #[test]
+    fn several_permissions_peek_behind_the_first() {
+        let mut conversation = ConversationUiState::demo_interactive();
+        if let Some(snapshot) = &mut conversation.snapshot {
+            let mut second = snapshot.permissions[0].clone();
+            second.id = "perm_demo_2".into();
+            let mut third = second.clone();
+            third.id = "perm_demo_3".into();
+            snapshot.permissions.push(second);
+            snapshot.permissions.push(third);
+        }
+        let rt = open(conversation, (1280.0, 2600.0));
+        assert!(live(&rt, "perm-peek-1") && live(&rt, "perm-peek-2"));
+        assert!(live(&rt, "perm-eyebrow"));
+        assert!(!live(&rt, "perm-card-perm_demo_2"), "one card at a time");
     }
 
     #[test]

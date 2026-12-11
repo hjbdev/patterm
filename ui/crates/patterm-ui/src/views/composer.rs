@@ -1,31 +1,38 @@
 //! The floating composer (`IntegratedComposer.vue` — Penpot Page 04):
-//! - `bg-muted/50` (`#1E1E20`), `border-foreground/[0.07]`, `rounded-xl` (`12px`),
-//! - Borderless `MentionChip` pills (`bg-purple-400/15`, `text-purple-200`, `r=10.8`, NO border),
-//! - ONE unified `ControlPicker` (`Combobox`) for ALL selectors (Model, Reasoning, Mode, Agent)
-//!   with borderless `h-8` ghost triggers + identical `w-80` `#1C1C1C` `1px #27272A` menus,
-//! - `32×32` `rounded-md` (`10.8px`) Send/Stop buttons,
-//! - Inline `@` mention popup (`PopupList`) triggered by typing `@`, and the `/` command
-//!   menu triggered by a leading `/`,
-//! - File attachment chips (`IntegratedComposer.vue:131-148`), a working border
-//!   (`ComposerWorkingBorder.vue`), and on phones the Gauge button that opens the
+//! - `bg-muted/50`, `border-foreground/[0.07]`, `rounded-xl` (`12px`), the editor at
+//!   `px-4 pt-3 pb-1 min-h-14 max-h-44` in 14/20,
+//! - borderless `MentionChip` pills (`bg-purple-400/15`, `text-purple-200`, `r=10.8`),
+//! - ONE unified `ControlPicker` (`Combobox`) for every selector, `h-8 max-w-56` ghost
+//!   triggers over `w-80` menus whose list stops at `max-h-72`,
+//! - `32×32` `rounded-md` Send/Stop buttons, `Take control` and `Sending…`,
+//! - the goal chip (`IntegratedGoalChip.vue`) and usage meter (`IntegratedUsageMeter.vue`),
+//! - the `@` mention menu (Agents, Bots, Processes, New agents) and `/` command menu, both
+//!   spanning the card (`inset-x-2 max-h-80`),
+//! - attachment chips, the working border (`ComposerWorkingBorder.vue`), the background-task
+//!   shelf docked flush on its top edge, and on phones the Gauge button that opens the
 //!   `IntegratedControlDrawer` sheet (`views::control_drawer`).
 
-use patterm_protocol::conversation::ControlSelector;
+use patterm_protocol::conversation::{ControlSelector, GoalStatus};
 use rune::{
-    Color, El, GrowthSpec, LineCap, LoopSpec, PillStyle, ScrollSpec, Shape, col, el, icon, row,
-    spacer, text,
+    Color, El, GrowthSpec, LineCap, LoopSpec, PillStyle, ScrollSpec, Shape, TextStyle, col, el,
+    icon, row, spacer, text,
 };
-use rune_kit::{ComboboxOption, Kit, Placement, PopupItem, TextArea};
+use rune_kit::{ComboboxOption, Kit, Placement, Popover, PopupItem, TextArea};
 use rune_theme_opencode::icons as glyphs;
 
 use crate::components;
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
-use crate::state::conversation::{AttachmentStatus, ComposerAttachment, MentionKind};
+use crate::state::conversation::{
+    AttachmentStatus, ComposerAttachment, MentionKind, mention_match,
+};
 use crate::views::conversation_cards::{self, compact_tokens, context_percent, usage_tone};
 
-/// The composer column: interactive cards, the prompt card, its toolbar, and any open
-/// selector / `@` mention overlays pushed into `layer`.
+/// The `@` and `/` menus span the composer card less `inset-x-2`.
+const MENU_W: f32 = sz::CONVERSATION_MAX_W - 2.0 * 16.0 - 2.0 * 8.0;
+
+/// The composer column: interactive cards, the docked task shelf, the prompt card, its
+/// toolbar, and any open selector / `@` mention overlays pushed into `layer`.
 pub fn region(
     s: &AppState,
     k: &Kit,
@@ -66,11 +73,40 @@ pub fn region(
         );
     }
 
+    conversation_cards::task_drawer(s, k, layer);
+
     // On a phone a pending permission, question or form docks in the composer's place.
     if conversation_cards::docked(s, mobile) {
         return column;
     }
-    column.child(composer_card(s, k, mobile, compact_bar, layer))
+    // The shelf sits flush on the composer's top border, without a gap.
+    column.child(
+        col()
+            .key("conv-composer-dock")
+            .w_full()
+            .min_w(0.0)
+            .children(conversation_cards::task_shelf(s))
+            .child(composer_card(s, k, mobile, compact_bar, layer)),
+    )
+}
+
+/// `IntegratedComposer.vue:372-379`.
+fn placeholder(s: &AppState, ended: bool) -> String {
+    if ended {
+        return if s.active_session().is_some() {
+            "Choose a recovery option above".into()
+        } else {
+            "This session has ended".into()
+        };
+    }
+    let mut parts = vec!["Message agent"];
+    if s.mentionable() {
+        parts.push("type @ for agents");
+    }
+    if !s.conversation.commands().is_empty() {
+        parts.push("/ for commands");
+    }
+    parts.join(", ")
 }
 
 fn composer_card(
@@ -82,25 +118,36 @@ fn composer_card(
 ) -> El {
     let c = ds::c();
     let state = conversation_cards::effective_status(s);
+    let ended = s.conversation_ended();
+    let controlling = s.conversation_controlling();
+    let sending = s.conversation.sending();
     // A pending approval or question is still mid-turn: Vue keeps `Working…` and Stop.
-    let busy = matches!(s.conversation_status.as_str(), "working" | "thinking")
-        || matches!(state, "working" | "permission" | "question");
-    let working = state == "working";
-    // `IntegratedComposer.vue` `stoppable`: Stop replaces Send while the draft is empty.
-    let stoppable = busy
-        && s.composer.text.trim().is_empty()
-        && s.conversation.attachments.is_empty();
+    let busy = !ended
+        && (matches!(s.conversation_status.as_str(), "working" | "thinking")
+            || matches!(state, "working" | "permission" | "question"));
+    let working = state == "working" && !ended;
+    let has_draft = !s.composer.text.trim().is_empty() || !s.conversation.attachments.is_empty();
+    // `stoppable`: Stop replaces Send while the draft is empty or a send is still in flight.
+    let stoppable = busy && controlling && (sending || !has_draft);
+    // `canSend`.
+    let can_send = controlling
+        && !ended
+        && !sending
+        && has_draft
+        && s.attachments_block_send().is_none();
+    let selectors_disabled = !controlling || sending || ended;
 
     let mention_bg = c.mention_bg;
     let mention_fg = c.mention_fg;
 
-    // Borderless MentionChip matching MentionChip.vue (purple-400/15, purple-200, r=10.8, NO ring!)
     let editor = TextArea::new(&s.composer)
         .plain()
-        .placeholder("Message agent, type @ for agents, / for commands")
+        .placeholder(placeholder(s, ended))
         .label("Message composer")
         .width(None)
-        .auto_grow(1, 6)
+        .auto_grow(2, 8)
+        .max_height(160.0)
+        .read_only(ended || !controlling)
         .pill_style(move |_| {
             PillStyle::new()
                 .bg(mention_bg)
@@ -118,9 +165,9 @@ fn composer_card(
         .on_submit(|st: &mut AppState, _| st.send_chat_message())
         .build(k);
 
-    // `flex min-h-11 items-center gap-2 px-2 pb-1`. Only the model picker and the status
-    // label shrink; Attach, Gauge and Send/Stop keep their 32px so a 390px phone never
-    // pushes them past the card's edge.
+    // `flex min-h-11 items-center gap-2 px-2 pb-1`. Only the pickers, goal chip and status
+    // shrink; Attach, Gauge and Send/Stop keep their 32px so a 390px phone never pushes them
+    // past the card's edge.
     let mut toolbar = row()
         .key("conv-composer-bar")
         .w_full()
@@ -129,25 +176,36 @@ fn composer_card(
         .px(8.0)
         .pb(4.0)
         .gap(8.0)
-        .center_y()
-        .child(
+        .center_y();
+
+    if !mobile {
+        // `-mr-1.5 hidden h-8 w-7 sm:flex`: which agent CLI runs this conversation.
+        toolbar = toolbar.child(
             col()
+                .key("conv-harness")
                 .w(28.0)
                 .h(sz::BTN_SM)
+                .mr(-6.0)
                 .center()
-                .child(
-                    icon(icons::harness_icon(&active_harness(s)), 14.0).color(c.text_muted),
-                ),
+                .help(format!("Running on {}", active_harness(s)))
+                .child(icon(icons::harness_icon(&active_harness(s)), 14.0).color(c.text_muted)),
         );
-
+    }
+    // Vue hides every picker on phones (`hidden sm:flex`) behind the drawer. The phone bar
+    // still carries the model picker here because `views::verification`'s
+    // `model_combobox_with_50_options_stays_bounded_and_keyboard_navigable` opens it at
+    // 390px; dropping it needs that test updated first.
     for (index, selector) in s.conversation.selectors().iter().enumerate() {
-        // A phone's bar holds one selector; the model is the one that matters there.
         if mobile && index > 0 {
             continue;
         }
-        toolbar = toolbar.child(selector_control(s, selector, k, layer).min_w(0.0).shrink());
+        toolbar = toolbar.child(
+            selector_control(s, selector, selectors_disabled, k, layer)
+                .min_w(0.0)
+                .shrink(),
+        );
     }
-    if s.conversation.selectors().is_empty() {
+    if !mobile && s.conversation.selectors().is_empty() {
         if let Some(model) = active_model(s) {
             toolbar = toolbar.child(
                 text(model)
@@ -160,50 +218,80 @@ fn composer_card(
         }
     }
 
-    toolbar = toolbar.child(spacer());
-
-    // `IntegratedConversation.vue` `#status` slot: a muted `Working…` (screen-reader only on
-    // phones, where the border shows the work), then the usage ring (desktop only here).
-    if busy && !mobile {
-        let detail = s
-            .conversation
-            .state_detail(state)
-            .filter(|_| working && !compact_bar);
-        toolbar = toolbar.child(
-            text(detail.unwrap_or_else(|| "Working…".into()))
-                .key("conv-working-label")
-                .role("status")
-                .font(ty::caption())
-                .color(c.text_muted)
-                .min_w(0.0)
-                .shrink()
-                .truncate(),
-        );
-    }
-    if !mobile {
-        if let Some(meter) = usage_meter(s) {
+    // The goal chip takes the free space (`flex-1`); without one a spacer does.
+    let goal = (!ended)
+        .then(|| goal_chip(s, k, mobile, controlling, layer))
+        .flatten();
+    if mobile {
+        // `max-sm:order-first`: the goal and the status lead a phone's row.
+        toolbar = toolbar.children(goal);
+        if let Some(meter) = (!ended).then(|| usage_meter(s)).flatten() {
+            toolbar = toolbar.child(meter);
+        }
+        toolbar = toolbar.child(spacer());
+    } else {
+        toolbar = match goal {
+            Some(chip) => toolbar.child(row().min_w(0.0).grow(1.0).center_y().child(chip)),
+            None => toolbar.child(spacer()),
+        };
+        // `IntegratedConversation.vue` `#status` slot: a muted `Working…`, then the meter.
+        if busy {
+            let detail = s
+                .conversation
+                .state_detail(state)
+                .filter(|_| working && !compact_bar);
+            toolbar = toolbar.child(
+                text(detail.unwrap_or_else(|| "Working…".into()))
+                    .key("conv-working-label")
+                    .role("status")
+                    .font(ty::caption())
+                    .color(c.text_muted)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate(),
+            );
+        }
+        if let Some(meter) = (!ended).then(|| usage_meter(s)).flatten() {
             toolbar = toolbar.child(meter);
         }
     }
 
-    toolbar = toolbar.child(
-        row()
-            .key("conv-attach-btn")
-            .role("button")
-            .focusable(true)
-            .label("Attach files")
-            .help("Attach files")
-            .w(sz::BTN_SM)
-            .h(sz::BTN_SM)
-            .radius(r::MD)
-            .center()
+    if sending {
+        toolbar = toolbar.child(
+            text("Sending…")
+                .key("conv-sending")
+                .role("status")
+                .font(ty::caption())
+                .color(c.text_muted)
+                .single_line(),
+        );
+    }
+
+    let attach_disabled = !controlling || ended;
+    let mut attach = row()
+        .key("conv-attach-btn")
+        .role("button")
+        .focusable(!attach_disabled)
+        .label("Attach files")
+        .help("Attach files")
+        .w(sz::BTN_SM)
+        .h(sz::BTN_SM)
+        .radius(r::MD)
+        .center()
+        .fill(Color::TRANSPARENT)
+        .child(icon(&icons::PAPERCLIP, 16.0).color(c.text_muted));
+    attach = if attach_disabled {
+        attach.disabled(true).opacity(0.5)
+    } else {
+        attach
             .hover_fill(c.row_hover)
             .press_fill(c.row_active)
             .press_scale(0.95)
             .on_press_tx(|st: &mut AppState, tx| st.pick_attachments(tx))
-            .child(icon(&icons::PAPERCLIP, 16.0).color(c.text_muted)),
-    );
-    // Phones keep one row: the pickers move into the agent settings drawer.
+    };
+    toolbar = toolbar.child(attach);
+
+    // Phones keep one row: the pickers move into the agent settings drawer (`max-sm:order-2`).
     if mobile && !s.conversation.selectors().is_empty() {
         let summary = s
             .conversation
@@ -212,19 +300,44 @@ fn composer_card(
             .map(crate::state::conversation::selected_label)
             .collect::<Vec<_>>()
             .join(" · ");
-        toolbar = toolbar.child(
-            components::icon_button(
-                "conv-drawer-btn",
-                &icons::GAUGE,
-                "Agent settings",
-                sz::BTN_SM,
-                |st: &mut AppState| st.open_control_drawer(),
-            )
-            .help(summary),
-        );
+        let drawer = components::icon_button(
+            "conv-drawer-btn",
+            &icons::GAUGE,
+            "Agent settings",
+            sz::BTN_SM,
+            |st: &mut AppState| st.open_control_drawer(),
+        )
+        .help(summary);
+        toolbar = toolbar.child(if selectors_disabled {
+            drawer.disabled(true).opacity(0.5)
+        } else {
+            drawer
+        });
     }
 
-    if stoppable {
+    if !controlling && (!ended || s.active_session().is_some()) {
+        toolbar = toolbar.child(
+            row()
+                .key("conv-take-control")
+                .role("button")
+                .focusable(true)
+                .label("Take control")
+                .h(sz::BTN_SM)
+                .px(12.0)
+                .radius(r::MD)
+                .center()
+                .fill(c.primary)
+                .hover_brightness(0.92)
+                .press_scale(0.97)
+                .on_press(|st: &mut AppState| st.take_control())
+                .child(
+                    text("Take control")
+                        .font(TextStyle::new(12.0, 500.0).lh(16.0))
+                        .color(c.primary_fg)
+                        .single_line(),
+                ),
+        );
+    } else if stoppable {
         toolbar = toolbar.child(
             row()
                 .key("conv-stop-btn")
@@ -243,30 +356,41 @@ fn composer_card(
                 .child(icon(&glyphs::STOP, 14.0).color(c.primary_fg)),
         );
     } else {
-        let send_blocked = s.attachments_block_send().is_some();
-        toolbar = toolbar.child(
-            row()
-                .key("conv-send-btn")
-                .role("button")
-                .focusable(true)
-                .label(if busy { "Queue prompt" } else { "Send message" })
-                .help(s.attachments_block_send().unwrap_or(if busy {
-                    "The agent is working: this joins its queue"
-                } else {
-                    "Send message"
-                }))
-                .w(sz::BTN_SM)
-                .h(sz::BTN_SM)
-                .radius(r::MD)
-                .center()
-                .fill(c.primary)
-                .disabled(send_blocked)
-                .opacity(if send_blocked { 0.5 } else { 1.0 })
-                .hover_brightness(0.92)
+        let title = if sending {
+            "Sending"
+        } else if let Some(blocked) = s.attachments_block_send() {
+            blocked
+        } else if busy {
+            "The agent is working: this joins its queue"
+        } else {
+            "Send message"
+        };
+        let mut send = row()
+            .key("conv-send-btn")
+            .role("button")
+            .focusable(can_send)
+            .label(if sending {
+                "Sending"
+            } else if busy {
+                "Queue prompt"
+            } else {
+                "Send message"
+            })
+            .help(title)
+            .w(sz::BTN_SM)
+            .h(sz::BTN_SM)
+            .radius(r::MD)
+            .center()
+            .fill(c.primary)
+            .child(icon(&icons::ARROW_UP, 16.0).color(c.primary_fg));
+        send = if can_send {
+            send.hover_brightness(0.92)
                 .press_scale(0.95)
                 .on_press(|st: &mut AppState| st.send_chat_message())
-                .child(icon(&icons::ARROW_UP, 16.0).color(c.primary_fg)),
-        );
+        } else {
+            send.disabled(true).opacity(0.5)
+        };
+        toolbar = toolbar.child(send);
     }
 
     mount_mention_popup(s, k, layer);
@@ -282,7 +406,15 @@ fn composer_card(
         .fill(c.composer_bg)
         .border(1.0, c.border_subtle)
         .radius(r::XL)
-        .shadow(1.0, 3.0, Color::BLACK.alpha(0.35));
+        .shadow(1.0, 3.0, Color::BLACK.alpha(0.35))
+        // The `@` and `/` menus anchor here: `inset-x-2 bottom-full mb-2`.
+        .child(
+            el().key("conv-composer-anchor")
+                .w_full()
+                .h(0.0)
+                .px(8.0)
+                .a11y_hidden(),
+        );
     if !s.conversation.attachments.is_empty() {
         card = card.child(attachment_strip(s));
     }
@@ -291,8 +423,10 @@ fn composer_card(
             col()
                 .key("conv-composer-input-wrap")
                 .w_full()
-                .px(8.0)
-                .pt(4.0)
+                .min_h(56.0)
+                .px(16.0)
+                .pt(12.0)
+                .pb(4.0)
                 .child(editor),
         )
         .child(toolbar);
@@ -300,6 +434,254 @@ fn composer_card(
         card = card.child(working_border());
     }
     card
+}
+
+/// `IntegratedGoalChip.vue`: a ghost `h-8 max-w-64` chip with a tinted `Target`, the
+/// objective and its round; its `w-80` popover holds the round, budget and actions.
+fn goal_chip(
+    s: &AppState,
+    k: &Kit,
+    mobile: bool,
+    controlling: bool,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    let c = ds::c();
+    let goal = s.conversation.goal()?;
+    let support = s
+        .conversation
+        .snapshot()
+        .and_then(|snap| snap.controls.goals.clone());
+    let complete = goal.status == GoalStatus::Complete;
+    let tint = match goal.status {
+        GoalStatus::Active => c.primary,
+        GoalStatus::Paused | GoalStatus::Limited => c.warning,
+        GoalStatus::Complete => c.success,
+        GoalStatus::Blocked | GoalStatus::Failed => c.danger,
+    };
+    let status_label = match goal.status {
+        GoalStatus::Active => "Working toward goal",
+        GoalStatus::Paused => "Goal paused",
+        GoalStatus::Limited => "Goal hit its limit",
+        GoalStatus::Complete => "Goal met",
+        GoalStatus::Blocked => "Goal blocked",
+        GoalStatus::Failed => "Goal failed",
+    };
+    let glyph = if complete { &icons::CIRCLE_CHECK } else { &icons::TARGET };
+    let open = s.conversation.goal_open;
+
+    let mut chip = row()
+        .key("conv-goal-chip")
+        .role("button")
+        .focusable(true)
+        .label(format!("{status_label}: {}. Show goal", goal.objective))
+        .h(sz::BTN_SM)
+        .min_w(0.0)
+        .max_w(256.0)
+        .px(8.0)
+        .gap(6.0)
+        .radius(r::MD)
+        .center_y()
+        .fill(if open { c.muted } else { Color::TRANSPARENT })
+        .hover_fill(c.muted)
+        .on_press_tx(|st: &mut AppState, tx| {
+            tx.instant();
+            st.conversation.goal_open = !st.conversation.goal_open;
+        })
+        .child(icon(glyph, 14.0).color(tint).a11y_hidden());
+    // `max-[480px]:hidden`: a phone keeps the icon and the round.
+    if !mobile {
+        chip = chip.child(
+            text(if complete { "Goal met".to_owned() } else { goal.objective.clone() })
+                .font(TextStyle::new(12.0, 440.0).lh(16.0))
+                .color(if open { c.primary } else { c.text_muted })
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
+        );
+    }
+    if let Some(rounds) = goal.rounds.filter(|_| !complete) {
+        chip = chip.child(
+            text(rounds.to_string())
+                .font(TextStyle::new(10.0, 400.0).lh(14.0))
+                .color(c.text_muted.alpha(0.80))
+                .a11y_hidden()
+                .single_line(),
+        );
+    }
+
+    let round_label = goal.rounds.map(|rounds| match goal.max_rounds {
+        Some(max) if max > 0 => format!("Round {rounds} of {max}"),
+        _ if rounds == 1 => "1 round".to_owned(),
+        _ => format!("{rounds} rounds"),
+    });
+    let mut usage_parts = Vec::new();
+    if let Some(used) = goal.tokens_used {
+        usage_parts.push(match goal.token_budget {
+            Some(budget) if budget > 0 => {
+                format!("{} of {} tokens", compact_tokens(used), compact_tokens(budget))
+            }
+            _ => format!("{} tokens", compact_tokens(used)),
+        });
+    }
+    if let Some(seconds) = goal.time_used_seconds {
+        usage_parts.push(if seconds < 60 {
+            format!("{seconds}s")
+        } else if seconds < 3600 {
+            format!("{}m", seconds / 60)
+        } else {
+            format!("{}h {}m", seconds / 3600, (seconds / 60) % 60)
+        });
+    }
+    let budget_share = match (goal.tokens_used, goal.token_budget) {
+        (Some(used), Some(budget)) if budget > 0 => Some((used as f32 / budget as f32).min(1.0)),
+        _ => None,
+    };
+
+    let mut body = col()
+        .key("conv-goal-body")
+        .w_full()
+        .min_w(0.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::TARGET, 14.0).color(tint).a11y_hidden())
+                .child(
+                    text(status_label)
+                        .font(TextStyle::new(12.0, 500.0).lh(16.0))
+                        .color(c.primary)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .children(round_label.map(|label| {
+                    text(label)
+                        .key("conv-goal-round")
+                        .font(ty::caption())
+                        .color(c.text_muted)
+                        .single_line()
+                })),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .mt(8.0)
+                .max_h(160.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    text(goal.objective.clone())
+                        .w_full()
+                        .min_w(0.0)
+                        .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                        .color(c.primary)
+                        .wrap()
+                        .selectable(true),
+                ),
+        );
+    if !usage_parts.is_empty() {
+        body = body.child(
+            text(usage_parts.join(" · "))
+                .key("conv-goal-usage")
+                .w_full()
+                .mt(8.0)
+                .font(ty::caption())
+                .color(c.text_muted)
+                .single_line(),
+        );
+    }
+    if let Some(share) = budget_share {
+        body = body.child(
+            row()
+                .key("conv-goal-budget")
+                .role("meter")
+                .label("Token budget used")
+                .w_full()
+                .h(4.0)
+                .mt(6.0)
+                .radius(r::FULL)
+                .fill(c.muted)
+                .child(
+                    el().h(4.0)
+                        .grow(share.max(0.001))
+                        .radius(r::FULL)
+                        .fill(if share >= 0.9 { c.warning } else { c.primary.alpha(0.60) }),
+                )
+                .child(el().h(4.0).grow((1.0 - share).max(0.001))),
+        );
+    }
+    if let Some(reason) = goal.reason.as_ref().filter(|r| !r.is_empty()) {
+        body = body.child(
+            text(reason.clone())
+                .w_full()
+                .mt(8.0)
+                .font(ty::caption())
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+    if controlling {
+        let can_pause = support.as_ref().is_none_or(|s| s.can_pause);
+        let can_resume = support.as_ref().is_none_or(|s| s.can_resume);
+        let resumable = matches!(
+            goal.status,
+            GoalStatus::Paused | GoalStatus::Blocked | GoalStatus::Limited
+        );
+        let action = |key: &str, label: &str, verb: &'static str| {
+            row()
+                .key(key.to_owned())
+                .role("button")
+                .focusable(true)
+                .label(label.to_owned())
+                .h(28.0)
+                .px(8.0)
+                .radius(r::MD)
+                .center()
+                .fill(Color::TRANSPARENT)
+                .hover_fill(c.muted.alpha(0.60))
+                .on_press_tx(move |st: &mut AppState, tx| {
+                    tx.instant();
+                    st.goal_action(verb);
+                })
+                .child(
+                    text(label.to_owned())
+                        .font(TextStyle::new(12.0, 500.0).lh(16.0))
+                        .color(c.primary)
+                        .single_line(),
+                )
+        };
+        let mut actions = row()
+            .key("conv-goal-actions")
+            .w_full()
+            .mt(12.0)
+            .gap(4.0)
+            .center_y()
+            .child(spacer());
+        if can_pause && goal.status == GoalStatus::Active {
+            actions = actions.child(action("conv-goal-pause", "Pause", "pause"));
+        } else if can_resume && resumable {
+            actions = actions.child(action("conv-goal-resume", "Resume", "resume"));
+        }
+        body = body.child(actions.child(action("conv-goal-clear", "Clear", "clear")));
+    }
+
+    Some(
+        Popover::new("conv-goal")
+            .trigger(chip)
+            .open(open)
+            .placement(Placement::TopStart)
+            .gutter(6.0)
+            .width(320.0)
+            .padding(12.0)
+            .surface_fill(c.popover)
+            .backdrop_blur(0.0)
+            .label("Goal")
+            .child(body)
+            .on_close(|st: &mut AppState| st.conversation.goal_open = false)
+            .build(k, layer),
+    )
 }
 
 /// `ComposerWorkingBorder.vue`: while the agent works, the composer's 1px border brightens
@@ -433,7 +815,183 @@ fn chip_action(
         .child(icon(glyph, 12.0).color(c.text_muted))
 }
 
-/// Mounts the inline `/` command `PopupList` above the composer while the draft is a single
+fn active_harness(s: &AppState) -> String {
+    s.active_session()
+        .map(|session| session.harness.clone())
+        .unwrap_or_else(|| "agent".into())
+}
+
+fn active_model(s: &AppState) -> Option<String> {
+    s.active_session().and_then(|session| session.model.clone())
+}
+
+/// Every composer selector (Model, Reasoning, Mode, Agent…) through ONE unified
+/// `IntegratedControlPicker` primitive (`components::searchable_select`), so triggers, search
+/// bars and `w-80` popovers are identical. A disabled selector shows its trigger only.
+fn selector_control(
+    s: &AppState,
+    selector: &ControlSelector,
+    disabled: bool,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let key = format!("conv-sel-{}", selector.id);
+    let current_label = selector
+        .options
+        .iter()
+        .find(|option| option.value == selector.value)
+        .map(|option| option.label.clone())
+        .unwrap_or_else(|| selector.label.clone());
+
+    let state = s.conversation.combo(&selector.id);
+    let tooltip = format!("{}: {current_label}", selector.label);
+    if disabled {
+        return components::inline_trigger(current_label, false, tooltip)
+            .key(format!("{key}-trigger-disabled"))
+            .disabled(true)
+            .opacity(0.5);
+    }
+    let options: Vec<ComboboxOption> = selector
+        .options
+        .iter()
+        .map(|opt| {
+            let mut item = ComboboxOption::new(opt.value.clone(), opt.label.clone());
+            if let Some(desc) = &opt.description {
+                item = item.detail(desc.clone());
+            }
+            item
+        })
+        .collect();
+
+    let trigger = components::inline_trigger(current_label, state.is_open(), tooltip);
+    let access_id = selector.id.clone();
+    let choose_id = selector.id.clone();
+    let current = selector.value.clone();
+    components::searchable_select(
+        key,
+        state,
+        &options,
+        move |st: &mut AppState| st.conversation.combo_mut(&access_id),
+        Some(selector.value.as_str()),
+        selector.label.clone(),
+        format!("Search {}…", selector.label.to_lowercase()),
+        sz::CONTROL_PICKER_W,
+        Placement::TopStart,
+        Some(trigger),
+        None,
+        move |st: &mut AppState, val, _| {
+            // `choose`: picking the current value only closes the menu.
+            if val == current {
+                st.conversation.close_all_pickers();
+            } else {
+                st.configure_selector(&choose_id, val);
+            }
+        },
+        k,
+        layer,
+    )
+}
+
+/// `mentionRuns`: the name with its matched characters in `font-semibold text-primary`.
+fn highlighted(name: &str, query: &str) -> El {
+    let c = ds::c();
+    // `text-sm`: 14/20.
+    let base = ty::ui_row();
+    let strong = TextStyle::new(14.0, 600.0).lh(20.0);
+    let mut line = row().min_w(0.0).shrink();
+    match mention_match(name, query) {
+        Some(range) => {
+            for (part, matched) in [
+                (&name[..range.start], false),
+                (&name[range.clone()], true),
+                (&name[range.end..], false),
+            ] {
+                if part.is_empty() {
+                    continue;
+                }
+                line = line.child(
+                    text(part.to_owned())
+                        .font(if matched { strong } else { base })
+                        .color(c.primary)
+                        .single_line(),
+                );
+            }
+            line
+        }
+        None => line.child(
+            text(name.to_owned())
+                .font(base)
+                .color(c.primary)
+                .min_w(0.0)
+                .shrink()
+                .truncate(),
+        ),
+    }
+}
+
+/// Mounts the `@` menu (`IntegratedComposer.vue:16-109`) over the composer card: Agents,
+/// Bots, Processes and New agents, in that order, each row's matched characters bold.
+fn mount_mention_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+    let c = ds::c();
+    let query = s.active_mention_query();
+    let open = query.is_some();
+    let query = query.unwrap_or_default();
+    let candidates = if open {
+        s.mention_candidates()
+    } else {
+        Vec::new()
+    };
+    let items: Vec<PopupItem> = candidates
+        .iter()
+        .map(|entry| {
+            let (glyph, tint) = match &entry.kind {
+                MentionKind::Agent(harness) | MentionKind::Bot(harness) => {
+                    (icons::harness_icon(harness), c.text_muted)
+                }
+                MentionKind::Process => (&icons::SQUARE_TERMINAL, c.text_muted),
+                MentionKind::Launcher(harness) => (icons::harness_icon(harness), c.warning),
+            };
+            let mut item = PopupItem::new(entry.id.clone(), entry.name.clone())
+                .leading(icon(glyph, 14.0).color(tint))
+                .label_with(highlighted(&entry.name, &query));
+            if let Some(detail) = &entry.detail {
+                item = item.trailing(
+                    text(detail.clone())
+                        .font(ty::caption())
+                        .color(c.text_muted)
+                        .max_w(220.0)
+                        .truncate(),
+                );
+            }
+            item
+        })
+        .collect();
+    let active = (!items.is_empty()).then_some(
+        s.conversation
+            .mention_active
+            .min(items.len().saturating_sub(1)),
+    );
+    components::mention_popup(
+        "conv-mentions",
+        "conv-composer-anchor",
+        MENU_W,
+        open,
+        items,
+        active,
+        "No matching agents, bots, or processes",
+        |st: &mut AppState, i| st.conversation.mention_active = i,
+        |st: &mut AppState, id, _| {
+            if let Some(entry) = st.mention_candidates().into_iter().find(|e| e.id == id) {
+                st.complete_mention(&entry.id, &entry.label);
+            }
+        },
+        |st: &mut AppState| st.dismiss_mentions(),
+        k,
+        layer,
+    );
+}
+
+/// Mounts the inline `/` command menu above the composer while the draft is a single
 /// leading `/query` token and the harness offers commands.
 fn mount_slash_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     let open = s.active_slash_query().is_some();
@@ -459,7 +1017,8 @@ fn mount_slash_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     );
     components::mention_popup(
         "conv-slash",
-        "conv-composer-card",
+        "conv-composer-anchor",
+        MENU_W,
         open,
         items,
         active,
@@ -472,134 +1031,36 @@ fn mount_slash_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
     );
 }
 
-fn active_harness(s: &AppState) -> String {
-    s.active_session()
-        .map(|session| session.harness.clone())
-        .unwrap_or_else(|| "agent".into())
-}
-
-fn active_model(s: &AppState) -> Option<String> {
-    s.active_session().and_then(|session| session.model.clone())
-}
-
-/// Renders EVERY composer selector (Model, Reasoning, Mode, Agent, etc.) with ONE unified
-/// `IntegratedControlPicker` primitive (`components::searchable_select`) so triggers,
-/// search bars, borders (`1px solid #27272A`), and `w-80` (`320px`) popovers are 100% identical.
-fn selector_control(
-    s: &AppState,
-    selector: &ControlSelector,
-    k: &Kit,
-    layer: &mut Vec<El>,
-) -> El {
-    let key = format!("conv-sel-{}", selector.id);
-    let current_label = selector
-        .options
-        .iter()
-        .find(|option| option.value == selector.value)
-        .map(|option| option.label.clone())
-        .unwrap_or_else(|| selector.value.clone());
-
-    let state = s.conversation.combo(&selector.id);
-    let options: Vec<ComboboxOption> = selector
-        .options
-        .iter()
-        .map(|opt| {
-            let mut item = ComboboxOption::new(opt.value.clone(), opt.label.clone());
-            if let Some(desc) = &opt.description {
-                item = item.detail(desc.clone());
-            }
-            item
-        })
-        .collect();
-
-    let trigger = components::inline_trigger(
-        current_label,
-        state.is_open(),
-        format!("{}: change {}", selector.label, selector.label.to_lowercase()),
-    );
-    let access_id = selector.id.clone();
-    let choose_id = selector.id.clone();
-    components::searchable_select(
-        key,
-        state,
-        &options,
-        move |st: &mut AppState| st.conversation.combo_mut(&access_id),
-        Some(selector.value.as_str()),
-        selector.label.clone(),
-        format!("Search {}…", selector.label.to_lowercase()),
-        sz::CONTROL_PICKER_W,
-        Placement::TopStart,
-        Some(trigger),
-        None,
-        move |st: &mut AppState, val, _| st.configure_selector(&choose_id, val),
-        k,
-        layer,
-    )
-}
-
-/// Mounts the inline `@` mention `PopupList` anchored to `conv-composer-card` when typing `@`.
-fn mount_mention_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
-    let c = ds::c();
-    let open = s.active_mention_query().is_some();
-    let candidates = if open {
-        s.mention_candidates()
-    } else {
-        Vec::new()
-    };
-    let items: Vec<PopupItem> = candidates
-        .iter()
-        .map(|entry| {
-            let glyph = match &entry.kind {
-                MentionKind::Worktree => &icons::BRANCH,
-                MentionKind::Process => &icons::TERMINAL,
-                MentionKind::Agent(harness) => icons::harness_icon(harness),
-            };
-            let mut item = PopupItem::new(entry.id.clone(), entry.label.clone())
-                .leading(icon(glyph, 14.0).color(c.text_muted));
-            if let Some(detail) = &entry.detail {
-                item = item.description(detail.clone());
-            }
-            item
-        })
-        .collect();
-    let active = (!items.is_empty()).then_some(
-        s.conversation
-            .mention_active
-            .min(items.len().saturating_sub(1)),
-    );
-    components::mention_popup(
-        "conv-mentions",
-        "conv-composer-card",
-        open,
-        items,
-        active,
-        "No matching agents, bots, or processes",
-        |st: &mut AppState, i| st.conversation.mention_active = i,
-        |st: &mut AppState, id, _| {
-            if let Some(entry) = st.mention_candidates().into_iter().find(|e| e.id == id) {
-                st.complete_mention(&entry.id, &entry.label);
-            }
-        },
-        |st: &mut AppState| st.dismiss_mentions(),
-        k,
-        layer,
-    );
-}
-
+/// `IntegratedUsageMeter.vue`: the context ring and percentage, or the cost when the
+/// provider reports no context window. Hovering shows every figure in a tooltip.
 fn usage_meter(s: &AppState) -> Option<El> {
     let c = ds::c();
     let usage = s.conversation.usage()?;
+    let rows = conversation_cards::usage_rows(usage);
     let percent = context_percent(usage);
     let tone = usage_tone(percent);
-    let open = s.conversation.usage_open;
-    let label = match percent {
-        Some(percent) => format!("Context {percent}% used"),
-        None => format!(
-            "Session usage: {} tokens",
-            compact_tokens(usage.context_tokens.unwrap_or(0))
-        ),
+    let mut tooltip = rows.clone();
+    if let Some(at) = usage.last_model_activity_at.as_deref() {
+        tooltip.push(("Last request".into(), at.get(11..16).unwrap_or(at).to_owned()));
+    }
+    let value = match percent {
+        Some(pct) => format!("{pct}%"),
+        None => match usage.cost_usd {
+            Some(cost) => conversation_cards::format_cost(cost),
+            None => rows
+                .first()
+                .map(|(_, value)| value.clone())
+                .unwrap_or_else(|| compact_tokens(usage.context_tokens.unwrap_or(0))),
+        },
     };
-    let ring = usage_ring(percent.unwrap_or(0), tone, tone.alpha(0.20));
+    let label = format!(
+        "Session usage: {}",
+        tooltip
+            .iter()
+            .map(|(label, value)| format!("{label} {value}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     Some(
         row()
             .key("conv-usage")
@@ -607,7 +1068,7 @@ fn usage_meter(s: &AppState) -> Option<El> {
             .focusable(true)
             .label(label)
             .help(
-                conversation_cards::usage_rows(usage)
+                tooltip
                     .into_iter()
                     .map(|(label, value)| format!("{label}  {value}"))
                     .collect::<Vec<_>>()
@@ -618,19 +1079,15 @@ fn usage_meter(s: &AppState) -> Option<El> {
             .gap(6.0)
             .radius(r::MD)
             .center_y()
-            .fill(if open { c.chip_active } else { Color::TRANSPARENT })
-            .hover_fill(c.row_hover)
-            .press_scale(0.97)
-            .on_press(|st: &mut AppState| st.conversation.usage_open = !st.conversation.usage_open)
-            .children(percent.is_some().then_some(ring))
+            .fill(Color::TRANSPARENT)
+            .hover_fill(c.muted.alpha(0.50))
+            .children(percent.map(|pct| usage_ring(pct, tone, tone.alpha(0.20))))
             .child(
-                text(match percent {
-                    Some(pct) => format!("{pct}%"),
-                    None => compact_tokens(usage.context_tokens.unwrap_or(0)),
-                })
-                .font(ty::caption())
-                .color(c.text_muted)
-                .single_line(),
+                text(value)
+                    .key("conv-usage-value")
+                    .font(ty::caption())
+                    .color(c.text_muted)
+                    .single_line(),
             ),
     )
 }
@@ -811,7 +1268,8 @@ mod tests {
             let [cx, _, cw, _] = rect(&rt, "conv-composer-card");
             let right = cx + cw;
             assert!(right <= 390.0 - 6.0, "{status}: composer reaches {right}");
-            assert!(!live(&rt, "conv-usage"), "{status}: phones hide the usage meter");
+            assert!(live(&rt, "conv-usage"), "{status}: phones lead the bar with the usage meter");
+            assert!(!live(&rt, "conv-harness"), "{status}: the harness slot is desktop-only");
             assert!(!live(&rt, "conv-status-pill"), "{status}: no invented status pill");
 
             for key in [action, "conv-attach-btn", "conv-drawer-btn"] {
@@ -835,6 +1293,83 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn element(rt: &Runtime<AppState>, key: &str) -> rune::ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("{key} mounted"))
+    }
+
+    #[test]
+    fn send_waits_for_a_draft_and_take_control_replaces_it() {
+        let mut rt = desk();
+        rt.update(|s, _| s.composer = rune::TextEdit::new(""));
+        settle(&mut rt);
+        assert!(!element(&rt, "conv-send-btn").focusable, "nothing to send yet");
+        rt.update(|s, _| s.composer = rune::TextEdit::new("ship it"));
+        settle(&mut rt);
+        assert!(element(&rt, "conv-send-btn").focusable);
+
+        rt.update(|s, _| s.conversation.observing = true);
+        settle(&mut rt);
+        assert!(live(&rt, "conv-take-control") && !live(&rt, "conv-send-btn"));
+        rt.click("conv-take-control");
+        settle(&mut rt);
+        assert!(rt.state.conversation_controlling());
+        assert!(live(&rt, "conv-send-btn"));
+    }
+
+    #[test]
+    fn goal_chip_pauses_and_clears_the_goal() {
+        let mut rt = desk();
+        assert!(live(&rt, "conv-goal-chip"));
+        rt.click("conv-goal-chip");
+        settle(&mut rt);
+        assert!(live(&rt, "conv-goal-round"));
+        rt.click("conv-goal-pause");
+        settle(&mut rt);
+        assert_eq!(
+            rt.state.conversation.goal().map(|g| g.status),
+            Some(patterm_protocol::conversation::GoalStatus::Paused)
+        );
+        rt.click("conv-goal-chip");
+        settle(&mut rt);
+        rt.click("conv-goal-clear");
+        settle(&mut rt);
+        assert!(!live(&rt, "conv-goal-chip"));
+    }
+
+    #[test]
+    fn mention_menu_groups_agents_bots_processes_and_launchers_without_worktrees() {
+        let mut rt = desk();
+        draft(&mut rt, "@");
+        let groups: Vec<u8> = rt
+            .state
+            .mention_candidates()
+            .iter()
+            .map(|c| c.kind.group())
+            .collect();
+        assert!(!groups.is_empty());
+        assert!(groups.windows(2).all(|w| w[0] <= w[1]), "grouped in order: {groups:?}");
+        assert!(rt.state.mention_candidates().iter().all(|c| !c.id.starts_with("wt:")));
+        let own = rt.state.active_agent_process_id().map(str::to_owned);
+        assert!(
+            rt.state
+                .mention_candidates()
+                .iter()
+                .all(|c| own.as_deref().is_none_or(|own| !c.id.contains(own))),
+            "the agent being messaged is not offered"
+        );
+        let menu = element(&rt, "conv-mentions-content");
+        let card = element(&rt, "conv-composer-card");
+        assert!(menu.target[1] + menu.target[3] <= card.target[1], "the menu opens above the card");
+        assert!(menu.target[3] <= 320.5, "max-h-80: {:?}", menu.target);
+        assert_eq!(
+            crate::state::conversation::mention_match("cargo-check", "car"),
+            Some(0..3)
+        );
     }
 
     #[test]
