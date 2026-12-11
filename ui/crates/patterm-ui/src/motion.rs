@@ -12,7 +12,11 @@ use rune::{Anim, Curve, Easing, El, Spring, Transition};
 pub const INDICATOR: Spring = Spring::new(0.22, 0.08);
 
 /// Critically-damped glide for expanding/collapsing tool groups & accordions.
-pub const ACCORDION: Spring = Spring::new(0.18, 0.0);
+pub const ACCORDION: Spring = Spring::new(0.22, 0.0);
+
+/// Smooth critically-damped glide for the upward-opening Background tasks shelf
+/// (matching Vue's `IntegratedTaskShelf.vue` 300ms ease-out).
+pub const SHELF_GLIDE: Spring = Spring::new(0.26, 0.0);
 
 /// Bottom sheet entrance spring (snappy, slight settle, zero wobble).
 pub const SHEET_ENTER: Spring = Spring::new(0.28, 0.04);

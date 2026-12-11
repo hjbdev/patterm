@@ -79,14 +79,18 @@ pub fn region(
     if conversation_cards::docked(s, mobile) {
         return column;
     }
-    // The shelf sits flush on the composer's top border, without a gap.
+    // The shelf sits flush on the composer's top border, without a gap. Giving the dock its own
+    // `.animated_changes().growth(...)` lets `task_shelf` (`fold_glide`) glide smoothly upwards
+    // out of the composer while `composer_card` stays anchored at the bottom.
     column.child(
         col()
             .key("conv-composer-dock")
             .w_full()
             .min_w(0.0)
+            .animated_changes()
+            .growth(GrowthSpec::default())
             .children(conversation_cards::task_shelf(s))
-            .child(composer_card(s, k, mobile, compact_bar, layer)),
+            .child(composer_card(s, k, mobile, compact_bar, layer).arrives_whole()),
     )
 }
 

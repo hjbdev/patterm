@@ -229,7 +229,9 @@ fn toggle_press(el: El, ctx: &Ctx<'_>, toggle_key: String, keep_key: String) -> 
     let on_toggle = ctx.hooks.on_toggle_expand;
     el.on_press_tx(move |st: &mut AppState, tx| {
         on_toggle(st, &toggle_key);
-        tx.instant();
+        // Leave the commit animated so `motion::apply_accordion` (`fold_glide`) and rotating
+        // chevrons glide smoothly; the outer shell containers (`workspace-card`, `mode-rail`,
+        // `sidebar-panel`) carry `.instant_changes()` so nothing outside the transcript moves.
         tx.keep_on_screen(&keep_key);
     })
 }
@@ -333,15 +335,11 @@ fn render_tool_group(rows: &[&Node<'_, '_>], ctx: &Ctx<'_>) -> El {
         }
     }
     header = header.label(label).child(quiet(
-        icon(
-            if open {
-                &icons::CHEVRON_UP
-            } else {
-                &icons::CHEVRON_DOWN
-            },
-            14.0,
-        )
-        .color(c.text_muted),
+        icon(&icons::CHEVRON_DOWN, 14.0)
+            .key(format!("{p}chev-{group_key}"))
+            .color(c.text_muted)
+            .rotate(if open { std::f32::consts::PI } else { 0.0 })
+            .rotate_motion(motion::ACCORDION),
         !open,
     ));
     let header = toggle_press(header, ctx, group_key.clone(), hdr_key);
@@ -455,15 +453,11 @@ fn render_thought(m: &ChatRow, ctx: &Ctx<'_>) -> El {
             )
         }))
         .child({
-            let chevron = icon(
-                if open {
-                    &icons::CHEVRON_DOWN
-                } else {
-                    &icons::CHEVRON_RIGHT
-                },
-                14.0,
-            )
-            .color(c.text_muted);
+            let chevron = icon(&icons::CHEVRON_RIGHT, 14.0)
+                .key(format!("{p}chev-{}", m.id))
+                .color(c.text_muted)
+                .rotate(if open { std::f32::consts::FRAC_PI_2 } else { 0.0 })
+                .rotate_motion(motion::ACCORDION);
             if open || ctx.mobile {
                 chevron
             } else {
@@ -1565,15 +1559,11 @@ fn render_patterm_message(
     }
     if has_body {
         header = header.child(
-            icon(
-                if open {
-                    &icons::CHEVRON_UP
-                } else {
-                    &icons::CHEVRON_DOWN
-                },
-                14.0,
-            )
-            .color(c.text_muted),
+            icon(&icons::CHEVRON_DOWN, 14.0)
+                .key(format!("{p}chev-{}", m.id))
+                .color(c.text_muted)
+                .rotate(if open { std::f32::consts::PI } else { 0.0 })
+                .rotate_motion(motion::ACCORDION),
         );
         header = toggle_press(header, ctx, m.id.clone(), hdr_key);
     }

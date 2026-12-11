@@ -18,6 +18,7 @@ use rune_kit::{Dialog, Kit, TextInput};
 
 use crate::components::forms;
 use crate::ds::{r, ty};
+use crate::motion;
 use crate::state::AppState;
 use crate::state::conversation::{
     NotifyRequest, answer_key, field_key, queue_label, session_ended, task_active,
@@ -1943,8 +1944,7 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
         .center_y()
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.40))
-        .on_press_tx(|st: &mut AppState, tx| {
-            tx.instant();
+        .on_press(|st: &mut AppState| {
             st.conversation.task_shelf_open = !st.conversation.task_shelf_open;
         })
         .child(task_status_icon(summary))
@@ -1954,17 +1954,18 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
                 .color(c.primary)
                 .single_line(),
         );
-    trigger = match latest.filter(|_| !open) {
+    trigger = match latest {
         Some(latest) => trigger.child(
             text(latest)
                 .key("conv-tasks-latest")
                 .font(ty::caption())
                 .color(c.text_muted)
+                .opacity(if open { 0.0 } else { 1.0 })
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate(),
         ),
-        None => trigger.child(spacer()),
+        None => trigger.child(spacer().key("conv-tasks-spacer")),
     };
     trigger = trigger
         .child(
@@ -1975,8 +1976,11 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
                 .single_line(),
         )
         .child(
-            icon(if open { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_UP }, 14.0)
+            icon(&icons::CHEVRON_UP, 14.0)
+                .key("conv-tasks-chev")
                 .color(c.text_muted)
+                .rotate(if open { std::f32::consts::PI } else { 0.0 })
+                .rotate_motion(motion::SHELF_GLIDE)
                 .a11y_hidden(),
         );
 
@@ -1985,6 +1989,7 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
         .w_full()
         .min_w(0.0)
         .corners([r::LG, r::LG, 0.0, 0.0])
+        .clip_soft(0.0)
         .border_sides([1.0, 1.0, 0.0, 1.0], c.border)
         .fill(c.muted.alpha(0.25));
     if open {
@@ -1998,6 +2003,8 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
                 .py(4.0)
                 .border_sides([0.0, 0.0, 1.0, 0.0], c.border_60)
                 .scroll(ScrollSpec::default())
+                .transition(rune::Transition::opacity())
+                .transition_motion(motion::SHELF_GLIDE, motion::popover_exit())
                 .children(tasks.iter().map(|task| task_row(s, task))),
         );
     }
@@ -2009,6 +2016,8 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
             .w_full()
             .min_w(0.0)
             .px(12.0)
+            .animated_changes()
+            .fold_glide(motion::SHELF_GLIDE)
             .child(inner.child(trigger)),
     )
 }
@@ -2477,7 +2486,16 @@ mod tests {
         let trigger = rect(&rt, "conv-tasks-hdr");
         assert!(list[1] + list[3] <= trigger[1] + 0.5, "the list sits above the trigger");
         assert!((trigger[3] - 32.0).abs() < 0.5, "h-8 trigger");
-        assert!(!live(&rt, "conv-tasks-latest"), "the preview hides while open");
+        let latest_open = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("conv-tasks-latest") && !e.exiting)
+            .map(|e| e.opacity)
+            .unwrap_or(0.0);
+        assert!(
+            latest_open <= 0.01,
+            "the preview fades to transparent while open, got opacity {latest_open}"
+        );
 
         // A row opens the task drawer; Escape-equivalent close drops it.
         rt.click("task-task_demo_3");

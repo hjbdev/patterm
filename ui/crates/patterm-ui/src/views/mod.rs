@@ -2077,4 +2077,89 @@ mod verification {
         settle(&mut rt);
         assert!(find_live(&rt, "conv-jump-end").is_none(), "jumping to the end hides it");
     }
+
+    #[test]
+    fn task_shelf_and_transcript_tool_groups_animate_smoothly_across_frames() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.conversation = ConversationUiState::demo_interactive();
+        let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        // 1. Background tasks shelf glides open upwards (multi-frame height progression) and
+        // glides closed, without disturbing the mode rail.
+        let closed_h = find_live(&rt, "conv-task-shelf")
+            .expect("task shelf mounted")
+            .target[3];
+        let hdr = find_live(&rt, "conv-tasks-hdr").expect("task shelf header");
+        let [hx, hy, hw, hh] = hdr.target;
+        rt.pointer_move(hx + hw * 0.5, hy + hh * 0.5);
+        rt.pointer_down(hx + hw * 0.5, hy + hh * 0.5);
+        rt.pointer_up(hx + hw * 0.5, hy + hh * 0.5);
+        let mut open_heights = Vec::new();
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+            let shelf = find_live(&rt, "conv-task-shelf").expect("shelf animating open");
+            open_heights.push((shelf.rect[3], shelf.target[3]));
+        }
+        let open_target = open_heights.last().unwrap().1;
+        assert!(
+            open_target > closed_h + 20.0,
+            "opened shelf target {open_target} must exceed closed {closed_h}"
+        );
+        assert!(
+            open_heights
+                .iter()
+                .any(|&(cur, tgt)| cur > closed_h + 2.0 && cur < tgt - 2.0),
+            "task shelf must glide through intermediate heights when opening, got {open_heights:?}"
+        );
+        settle(&mut rt);
+
+        let hdr = find_live(&rt, "conv-tasks-hdr").expect("task shelf header open");
+        let [hx, hy, hw, hh] = hdr.target;
+        rt.pointer_move(hx + hw * 0.5, hy + hh * 0.5);
+        rt.pointer_down(hx + hw * 0.5, hy + hh * 0.5);
+        rt.pointer_up(hx + hw * 0.5, hy + hh * 0.5);
+        let mut close_heights = Vec::new();
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+            let shelf = find_live(&rt, "conv-task-shelf").expect("shelf animating closed");
+            close_heights.push((shelf.rect[3], shelf.target[3]));
+        }
+        assert!(
+            close_heights
+                .iter()
+                .any(|&(cur, _)| cur > closed_h + 2.0 && cur < open_target - 2.0),
+            "task shelf must glide through intermediate heights when closing, got {close_heights:?}"
+        );
+
+        // 2. Transcript tool group glides open & closed across frames (not a 1-frame snap).
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        let grp_closed = find_live(&rt, "grp-m2").expect("tool group mounted").target[3];
+        let gh = find_live(&rt, "hdr-grp-m2").expect("tool group header");
+        let [gx, gy, gw, gh_h] = gh.target;
+        rt.pointer_move(gx + gw * 0.5, gy + gh_h * 0.5);
+        rt.pointer_down(gx + gw * 0.5, gy + gh_h * 0.5);
+        rt.pointer_up(gx + gw * 0.5, gy + gh_h * 0.5);
+        let mut grp_heights = Vec::new();
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+            let g = find_live(&rt, "grp-m2").expect("tool group animating");
+            grp_heights.push((g.rect[3], g.target[3]));
+        }
+        let grp_open_target = grp_heights.last().unwrap().1;
+        assert!(
+            grp_open_target > grp_closed + 20.0,
+            "expanded tool group target {grp_open_target} must exceed closed {grp_closed}"
+        );
+        assert!(
+            grp_heights
+                .iter()
+                .any(|&(cur, tgt)| cur > grp_closed + 2.0 && cur < tgt - 2.0),
+            "transcript tool group must glide through intermediate heights when opening, got {grp_heights:?}"
+        );
+    }
 }

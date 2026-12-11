@@ -143,6 +143,11 @@ fn jump_to_end() -> El {
         .pin(Some(0.0), None, Some(0.0), Some(16.0))
         .h(32.0)
         .center()
+        .animated_changes()
+        .transition(
+            rune::Transition::offset(0.0, 10.0).combined(rune::Transition::opacity()),
+        )
+        .transition_motion(crate::motion::POPOVER_ENTER, crate::motion::popover_exit())
         .child(
             row()
                 .key("conv-jump-end")
@@ -388,23 +393,19 @@ fn goal_line(s: &AppState, mobile: bool) -> Option<El> {
             .gap(4.0)
             .items_start()
             .radius(r::BASE)
-            .on_press_tx(|st: &mut AppState, tx| {
-                tx.instant();
+            .animated_changes()
+            .on_press(|st: &mut AppState| {
                 st.nav.goal_open = !st.nav.goal_open;
             })
             .child(if open { label.wrap() } else { label.truncate() })
             .child(
                 col().pt(3.0).child(
-                    icon(
-                        if open {
-                            &icons::CHEVRON_UP
-                        } else {
-                            &icons::CHEVRON_DOWN
-                        },
-                        14.0,
-                    )
-                    .color(c.text_muted)
-                    .group_opacity(0.50, 1.0),
+                    icon(&icons::CHEVRON_DOWN, 14.0)
+                        .key("conv-goal-chev")
+                        .color(c.text_muted)
+                        .rotate(if open { std::f32::consts::PI } else { 0.0 })
+                        .rotate_motion(crate::motion::ACCORDION)
+                        .group_opacity(0.50, 1.0),
                 ),
             ),
     )
