@@ -14,6 +14,6 @@ pub mod icons;
 pub mod kit;
 pub mod tokens;
 
-pub use faces::{StatusLabelPalette, status_label_palette};
+pub use faces::{StatusLabelPalette, face_svg, status_label_palette};
 pub use kit::{patterm_kit, patterm_markdown_style};
 pub use tokens::{Colors, DiffColors, c, diff_c, r, shadows, sz, ty};

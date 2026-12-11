@@ -110,7 +110,10 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
                 .min_w(0.0)
                 .gap(8.0)
                 .center_y()
-                .child(components::avatar_tile(&project_name, 22.0))
+                .child(match project {
+                    Some(p) => components::project_logo(s, p, 22.0),
+                    None => components::avatar_tile(&project_name, 22.0),
+                })
                 .child(
                     text(project_name)
                         .font(ty::compact_125())

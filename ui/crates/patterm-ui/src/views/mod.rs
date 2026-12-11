@@ -872,6 +872,7 @@ mod verification {
                 path: format!("/srv/repos/project-{i:02}"),
                 kind: ProjectKind::Workspace,
                 host: (i % 5 == 0).then(|| "workstation".into()),
+                logo: None,
             })
             .collect();
         state.selected_project_id = Some("proj_00".into());
@@ -943,6 +944,131 @@ mod verification {
         assert!(s.context.todos.is_empty(), "demo todos leaked");
         assert!(s.context.scratchpads.is_empty(), "demo scratchpads leaked");
         assert!(s.context.history.is_empty(), "demo history leaked");
+    }
+
+    /// Connecting reads bot settings straight away, so the assistant's face shows in every
+    /// sidebar mode, and a project's saved logo replaces its monogram.
+    #[test]
+    fn live_connect_loads_bot_faces_and_draws_project_logos() {
+        use patterm_protocol::bots::BotAvatarKind;
+        use patterm_protocol::harnesses::{FaceColor, FaceHat};
+
+        let logo = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8'%3E%3Crect width='8' height='8' fill='red'/%3E%3C/svg%3E";
+        let mut state = AppState::live();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+
+        rt.update(|s, tx| {
+            s.on_net_event(NetEvent::Connected, tx);
+            let project = serde_json::json!({
+                "project": {
+                    "id": "proj_logo", "name": "acme", "path": "/srv/acme", "logo": logo,
+                    "kind": "workspace", "snoozedUntil": null, "contextRevision": 0
+                },
+                "projectSessions": [], "processes": [], "worktrees": [], "timers": []
+            });
+            let read = WorkbenchRead::Snapshot {
+                epoch: "e1".into(),
+                version: 1,
+                snapshot: WorkbenchSnapshot {
+                    projects: vec![serde_json::from_value(project).expect("project")],
+                    harnesses: Vec::new(),
+                    sidebar_state: Default::default(),
+                    terminal_available: false,
+                },
+            };
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: "workbench".into(),
+                    ok: true,
+                    result: Some(serde_json::to_value(read).unwrap()),
+                    error: None,
+                },
+                tx,
+            );
+        });
+        assert_eq!(rt.state.projects[0].logo.as_deref(), Some(logo));
+        assert!(
+            rt.state.bots.settings_in_flight,
+            "bot settings are read on connect, not only when the Bots tab opens"
+        );
+
+        // The server's snake_case states, a camelCase one, and a face missing `cheeks`.
+        let overview = serde_json::json!({
+            "bots": [
+                { "id": "assistant", "name": "Assistant", "avatar": { "kind": "face", "look": {
+                    "color": "violet", "shape": "circle", "finish": "soft", "marking": "none",
+                    "eyes": "sparkle", "mouth": "smile", "hat": "halo", "accent": "amber", "idle": "blink"
+                } } },
+                { "id": "catwalk", "name": "Catwalk", "avatar": { "kind": "mystery", "look": {} } },
+                { "name": "No id" }
+            ],
+            "states": [
+                { "bot_id": "assistant", "process_id": "proc_a", "session_id": "sess_a" },
+                { "botId": "catwalk", "processId": "proc_c", "sessionId": null },
+                { "nope": true }
+            ],
+            "remote": [], "voices": [], "revision": "r1"
+        });
+        rt.update(|s, tx| {
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: "bot_settings".into(),
+                    ok: true,
+                    result: Some(overview),
+                    error: None,
+                },
+                tx,
+            );
+        });
+        let s = &rt.state;
+        assert!(s.bots.error.is_none(), "{:?}", s.bots.error);
+        assert_eq!(
+            s.bots.bots.len(),
+            2,
+            "the entry without an id is dropped alone"
+        );
+        let assistant = s.bot_avatar("assistant").expect("assistant avatar");
+        assert_eq!(assistant.kind, BotAvatarKind::Face);
+        assert_eq!(assistant.look.color, FaceColor::Violet);
+        assert_eq!(assistant.look.hat, FaceHat::Halo);
+        assert!(!assistant.look.cheeks);
+        assert_eq!(
+            s.bot_avatar("catwalk").expect("catwalk").kind,
+            BotAvatarKind::Face
+        );
+        let process = |id: &str| {
+            s.bots
+                .bots
+                .iter()
+                .find(|b| b.id == id)
+                .and_then(|b| b.process_id.clone())
+        };
+        assert_eq!(process("assistant").as_deref(), Some("proc_a"));
+        assert_eq!(process("catwalk").as_deref(), Some("proc_c"));
+
+        // The switcher's logo draws the image: no monogram tile fill, no monogram letter.
+        settle(&mut rt);
+        let elements = rt.elements();
+        let (index, logo_el) = elements
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.help.as_deref() == Some("acme") && !e.exiting)
+            .expect("project logo mounted");
+        assert!(
+            logo_el.fill.a < 0.01,
+            "logo draws pixels, not a monogram tile"
+        );
+        assert!(
+            !elements
+                .iter()
+                .any(|e| e.parent == Some(index) && e.text.is_some()),
+            "no monogram letter over a logo"
+        );
     }
 
     #[test]

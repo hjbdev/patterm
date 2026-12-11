@@ -469,7 +469,7 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
                 .w(15.0)
                 .h(15.0)
                 .center()
-                .child(components::project_logo(&p.id, &p.name, p.kind, 15.0))
+                .child(components::project_logo(s, p, 15.0))
         }))
         .child(
             text(sess.title.clone())
@@ -807,7 +807,7 @@ fn day_row(
                     logos
                         .iter()
                         .take(3)
-                        .map(|p| components::project_logo(&p.id, &p.name, p.kind, 14.0)),
+                        .map(|p| components::project_logo(s, p, 14.0)),
                 ),
             )
         }))
@@ -1002,9 +1002,8 @@ fn project_row(s: &AppState, p: &ProjectEntry) -> El {
             st.mobile_screen = MobileScreen::Home;
         })
         .child(components::status::project_status_logo(
-            &p.id,
-            &p.name,
-            p.kind,
+            s,
+            p,
             32.0,
             project_agent_state(&sessions),
             &format!("m-proj-bar-{}", p.id),
@@ -1549,7 +1548,7 @@ fn project_sheet(s: &AppState, bottom_pad: f32) -> El {
                     st.select_project(&id);
                     st.open_mobile_home();
                 })
-                .child(components::avatar_tile(&p.name, 26.0))
+                .child(components::project_logo(s, p, 26.0))
                 .child(
                     text(p.name.clone())
                         .font(TextStyle::new(14.5, if selected { 540.0 } else { 440.0 }).lh(20.0))

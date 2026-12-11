@@ -399,6 +399,7 @@ fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
         fonts: rune_theme_opencode::FONTS,
         families: rune_theme_opencode::FAMILIES,
         setup: Some(|s: &mut AppState, waker: Waker| {
+            s.images = rune::ImageCache::new(waker.clone());
             s.figure.set_waker(waker);
         }),
         poll: Some(|s: &mut AppState, now: f64, tx: &mut Tx| s.poll(now, tx)),

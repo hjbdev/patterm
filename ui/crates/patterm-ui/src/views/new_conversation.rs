@@ -275,12 +275,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             Placement::Bottom,
             Some(picker_trigger(
                 project.name.clone(),
-                Some(components::project_logo(
-                    &project.id,
-                    &project.name,
-                    project.kind,
-                    13.0,
-                )),
+                Some(components::project_logo(s, project, 13.0)),
                 open,
             )),
             None,

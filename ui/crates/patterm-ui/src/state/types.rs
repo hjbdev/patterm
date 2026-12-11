@@ -84,6 +84,8 @@ pub struct ProjectEntry {
     pub path: String,
     pub kind: ProjectKind,
     pub host: Option<String>,
+    /// An image data URL (`Project.logo`), or none for the monogram.
+    pub logo: Option<String>,
 }
 
 #[derive(Clone, Debug)]

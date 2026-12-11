@@ -5,6 +5,7 @@ pub mod chat_row;
 pub mod conversation;
 pub mod context;
 pub mod diff;
+pub mod images;
 pub mod palette;
 pub mod routines;
 pub mod settings;
@@ -97,6 +98,8 @@ pub struct AppState {
     pub diff_review: diff::DiffReview,
 
     pub figure: FigureHost,
+    /// Decoded project logos, bot pictures and faces, shared by content.
+    pub images: rune::ImageCache,
     pub net: Option<NetClient>,
     pub next_msg_seq: u64,
     pub pending_reconnect_after_s: Option<f64>,
@@ -109,6 +112,9 @@ pub struct AppState {
     workbench_fetch_dirty: bool,
     live_hydrated: bool,
 }
+
+/// A small SVG data URL standing in for a project's uploaded logo in the offline demo.
+const DEMO_RUNE_LOGO: &str = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%237c3aed'/%3E%3Cpath d='M7 18V6h6a3.5 3.5 0 0 1 0 7H7m6 0 4 5' fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
 
 impl AppState {
     /// Clean empty state for live desktop/browser startup: zero demo messages, composer text,
@@ -163,6 +169,7 @@ impl AppState {
             diff_error: None,
             diff_review: diff::DiffReview::default(),
             figure: FigureHost::demo(),
+            images: rune::ImageCache::new(std::sync::Arc::new(|| {})),
             net: None,
             next_msg_seq: 1,
             pending_reconnect_after_s: None,
@@ -198,6 +205,7 @@ impl AppState {
                 path: "~/Dev/patterm-desktop".into(),
                 kind: ProjectKind::Workspace,
                 host: None,
+                logo: None,
             },
             ProjectEntry {
                 id: "proj_rune".into(),
@@ -205,6 +213,8 @@ impl AppState {
                 path: "~/Dev/rune".into(),
                 kind: ProjectKind::Workspace,
                 host: Some("mac-studio".into()),
+                // A saved logo, so the offline demo exercises `ProjectLogo.vue`'s image path.
+                logo: Some(DEMO_RUNE_LOGO.into()),
             },
         ];
 
@@ -423,6 +433,7 @@ impl AppState {
             diff_error: None,
             diff_review,
             figure: FigureHost::demo(),
+            images: rune::ImageCache::new(std::sync::Arc::new(|| {})),
             net: None,
             next_msg_seq: 1,
             pending_reconnect_after_s: None,
@@ -1032,6 +1043,7 @@ impl AppState {
                 "data-changed" => {
                     self.routines_on_data_changed(&payload);
                     self.settings_on_data_changed(&payload);
+                    self.bots_on_data_changed(&payload);
                 }
                 _ => {}
             },
@@ -1104,6 +1116,8 @@ impl AppState {
         self.worktrees = worktrees;
         self.bots_sync_sessions(bot_sessions);
         self.shell.sync_bots(shell_bots);
+        // Avatars and every bot's face come from bot settings, which every sidebar mode shows.
+        self.ensure_bots_loaded();
 
         if self
             .selected_project_id

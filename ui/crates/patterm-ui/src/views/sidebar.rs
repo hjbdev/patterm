@@ -98,9 +98,8 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .press_fill(c.row_active)
         .children(active_project.map(|p| {
             components::status::project_status_logo(
-                &p.id,
-                &p.name,
-                p.kind,
+                s,
+                p,
                 24.0,
                 project_agent_state(s, &p.id),
                 "sb-proj-status",
@@ -1147,7 +1146,7 @@ fn session_row(
             .w(14.0)
             .h(14.0)
             .center()
-            .child(components::project_logo(&p.id, &p.name, p.kind, 14.0))
+            .child(components::project_logo(s, p, 14.0))
             .children(working.then(|| {
                 // `SidebarFamily.vue:29,214-222`: 16px StatusRing scaled 1.375× (22px)
                 // orbiting the 14px project logo (`(14 - 22) / 2 = -4px`).
@@ -1176,10 +1175,11 @@ fn session_row(
         .gap(6.0)
         .center_y()
         // While `?`, `✕` or `✓` holds the leading column, keep the project logo beside the title.
-        .children(project.filter(|_| !logo_slot).map(|p| {
-            components::project_logo(&p.id, &p.name, p.kind, 15.0)
-                .key(format!("sess-proj-{}", sess.id))
-        }))
+        .children(
+            project.filter(|_| !logo_slot).map(|p| {
+                components::project_logo(s, p, 15.0).key(format!("sess-proj-{}", sess.id))
+            }),
+        )
         .child(
             text(sess.title.clone())
                 .key(format!("sess-title-{}", sess.id))

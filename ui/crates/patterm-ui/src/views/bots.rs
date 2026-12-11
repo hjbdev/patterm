@@ -5,11 +5,13 @@
 //! feed of grey bubbles grouped into runs with times between them, and a pill composer. A
 //! phone keeps a picker the Bots tab can open; [`bot_picker_list`] is shared with its sheet.
 
-use patterm_protocol::bots::BotAvatarKind;
+use patterm_protocol::bots::{BotAvatarKind, default_assistant_look};
 use patterm_protocol::conversation::{MessageKind, Role};
-use patterm_protocol::harnesses::{FaceColor, FaceEyes, FaceMouth, FaceShape, ProfileLook};
-use patterm_protocol::status_labels::StatusLabelColor;
-use rune::{Color, Cx, El, GrowthSpec, LoopSpec, ScrollSpec, TextStyle, col, el, icon, row, text};
+use patterm_protocol::harnesses::ProfileLook;
+use rune::{
+    Color, Cx, El, GrowthSpec, LoopSpec, ScrollSpec, SurfaceFit, TextStyle, col, el, icon, row,
+    text,
+};
 use rune_kit::{Kit, Loader, Markdown, MarkdownStyle, Placement, Popover, TextArea, glyphs};
 
 use crate::ds::{self, r, sz, ty};
@@ -232,9 +234,16 @@ pub fn bot_avatar(s: &AppState, bot: &BotItem, size: f32, responding: bool) -> E
         Some(a) if a.kind == BotAvatarKind::Emoji && a.emoji.is_some() => {
             emoji_avatar(a.emoji.as_deref().unwrap_or_default(), size)
         }
-        // A picture is a data URL the canvas can't draw yet; the face it keeps stands in.
-        Some(a) => face_avatar(&a.look, size),
-        None if bot.assistant => mark_avatar(size),
+        // `object-cover` in a circle; a picture that won't decode falls back to its face.
+        Some(a) if a.kind == BotAvatarKind::Picture => a
+            .picture
+            .as_deref()
+            .and_then(|url| s.decode_data_url(url, size.max(32.0)))
+            .map(|img| picture_avatar(&img, size))
+            .unwrap_or_else(|| face_avatar(s, &a.look, size)),
+        Some(a) => face_avatar(s, &a.look, size),
+        // Before bot settings arrive, the assistant is still its little character.
+        None if bot.assistant => face_avatar(s, &default_assistant_look(), size),
         None => monogram_avatar(bot, size),
     };
 
@@ -328,109 +337,24 @@ fn monogram_avatar(bot: &BotItem, size: f32) -> El {
         )
 }
 
-/// The face's body colour, eye colour and whether its features are light (`facePalette`),
-/// resolved through the design system's face palette.
-fn face_colors(color: FaceColor) -> (Color, Color) {
-    let c = ds::c();
-    let hue = match color {
-        FaceColor::White => return (c.primary, c.surface),
-        FaceColor::Graphite => {
-            return (
-                ds::status_label_palette(StatusLabelColor::Graphite).dot,
-                c.primary,
-            );
-        }
-        FaceColor::Red => StatusLabelColor::Red,
-        FaceColor::Orange => StatusLabelColor::Orange,
-        FaceColor::Amber => StatusLabelColor::Amber,
-        FaceColor::Yellow => StatusLabelColor::Yellow,
-        FaceColor::Lime => StatusLabelColor::Lime,
-        FaceColor::Green => StatusLabelColor::Green,
-        FaceColor::Teal => StatusLabelColor::Teal,
-        FaceColor::Cyan => StatusLabelColor::Cyan,
-        FaceColor::Sky => StatusLabelColor::Sky,
-        FaceColor::Blue => StatusLabelColor::Blue,
-        FaceColor::Indigo => StatusLabelColor::Indigo,
-        FaceColor::Violet => StatusLabelColor::Violet,
-        FaceColor::Purple => StatusLabelColor::Purple,
-        FaceColor::Pink => StatusLabelColor::Pink,
-    };
-    (ds::status_label_palette(hue).dot, c.surface)
+/// `BotAvatar.vue`'s picture: a decoded data URL covering the round avatar.
+fn picture_avatar(img: &rune::Image, size: f32) -> El {
+    el().w(size)
+        .h(size)
+        .radius(r::FULL)
+        .clip_rounded(size / 2.0)
+        .pixels_fit(img.pixels(), SurfaceFit::Fill)
+        .a11y_hidden()
 }
 
-/// `ProfileFace.vue` drawn from the look's parts in its 24-unit box: the head's shape and
-/// colour, two eyes at the shape's eye line and a small mouth.
-fn face_avatar(look: &ProfileLook, size: f32) -> El {
-    let u = size / 24.0;
-    let (fill, ink) = face_colors(look.color);
-    // (x, y, w, h, radius) of the head and the shape's eye line and eye spacing (`SHAPES`).
-    let (head, eye_y, dx) = match look.shape {
-        FaceShape::Circle | FaceShape::Egg | FaceShape::Blob => {
-            ((2.0, 2.0, 20.0, 20.0, 10.0), 11.6, 3.6)
-        }
-        FaceShape::Squircle => ((2.5, 2.5, 19.0, 19.0, 6.5), 11.6, 3.6),
-        FaceShape::Pill => ((1.5, 5.0, 21.0, 14.0, 7.0), 11.4, 4.4),
-        FaceShape::Tall => ((4.5, 2.0, 15.0, 20.0, 7.5), 10.4, 3.3),
-        FaceShape::Ghost => ((4.0, 3.0, 16.0, 18.0, 7.0), 10.8, 3.4),
-        FaceShape::Hex => ((3.4, 3.2, 17.2, 17.6, 4.0), 11.6, 3.5),
-        FaceShape::Drop => ((4.0, 5.0, 16.0, 17.0, 8.0), 13.8, 3.2),
-    };
-    let (hx, hy, hw, hh, hr) = head;
-
-    let mut face = col().w(size).h(size).child(
-        el().absolute(hx * u, hy * u)
-            .w(hw * u)
-            .h(hh * u)
-            .radius(hr * u)
-            .fill(fill),
-    );
-
-    let eye = |cx: f32, w: f32, h: f32| {
-        el().absolute((cx - w / 2.0) * u, (eye_y - h / 2.0) * u)
-            .w(w * u)
-            .h(h * u)
-            .radius(r::FULL)
-            .fill(ink)
-    };
-    face = match look.eyes {
-        FaceEyes::Cyclops => face.child(eye(12.0, 3.4, 3.4)),
-        FaceEyes::Visor | FaceEyes::Shades | FaceEyes::Glasses => {
-            face.child(eye(12.0, dx * 2.0 + 3.0, 2.4))
-        }
-        FaceEyes::Line | FaceEyes::Sleepy | FaceEyes::Happy => face
-            .child(eye(12.0 - dx, 2.6, 0.9))
-            .child(eye(12.0 + dx, 2.6, 0.9)),
-        FaceEyes::Wink => face
-            .child(eye(12.0 - dx, 2.6, 0.9))
-            .child(eye(12.0 + dx, 2.2, 2.2)),
-        FaceEyes::Wide => face
-            .child(eye(12.0 - dx, 2.8, 2.8))
-            .child(eye(12.0 + dx, 2.8, 2.8)),
-        _ => face
-            .child(eye(12.0 - dx, 2.2, 2.2))
-            .child(eye(12.0 + dx, 2.2, 2.2)),
-    };
-    let mouth_w = match look.mouth {
-        FaceMouth::None => 0.0,
-        FaceMouth::Flat | FaceMouth::Cat => 2.4,
-        FaceMouth::Open | FaceMouth::Grin => 3.6,
-        _ => 3.0,
-    };
-    if mouth_w > 0.0 {
-        let mouth_h = if matches!(look.mouth, FaceMouth::Open) {
-            1.8
-        } else {
-            0.9
-        };
-        face = face.child(
-            el().absolute((12.0 - mouth_w / 2.0) * u, (eye_y + 3.4) * u)
-                .w(mouth_w * u)
-                .h(mouth_h * u)
-                .radius(r::FULL)
-                .fill(ink),
-        );
-    }
-    face.a11y_hidden()
+/// `ProfileFace.vue`: the look as SVG (`faceMarkup`), rasterised once at 32 pt or more so
+/// every 22–28 pt avatar shares a crisp cache entry and mips down.
+fn face_avatar(s: &AppState, look: &ProfileLook, size: f32) -> El {
+    let img = s.svg_image(&ds::face_svg(look, size), size.max(32.0));
+    el().w(size)
+        .h(size)
+        .pixels_fit(img.pixels(), SurfaceFit::Fit)
+        .a11y_hidden()
 }
 
 // ---------------------------------------------------------------------------
@@ -1394,21 +1318,5 @@ mod tests {
         let older = parse_iso("2026-11-02T23:59:00Z").unwrap();
         assert_eq!(stamp_label(yesterday, 0, now, true), "Yesterday 08:05");
         assert_eq!(stamp_label(older, 0, now, true), "2 Nov 23:59");
-    }
-
-    #[test]
-    fn every_face_colour_resolves_through_the_palette() {
-        let colours = [
-            FaceColor::Red,
-            FaceColor::Teal,
-            FaceColor::Violet,
-            FaceColor::White,
-            FaceColor::Graphite,
-        ];
-        for colour in colours {
-            let (body, eyes) = face_colors(colour);
-            assert!(body.a > 0.99 && eyes.a > 0.99);
-            assert_ne!(body, eyes);
-        }
     }
 }

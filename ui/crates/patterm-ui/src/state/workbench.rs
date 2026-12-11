@@ -286,6 +286,7 @@ pub fn project_snapshot(
             path: pw.project.project.path.clone(),
             kind: pw.project.project.kind,
             host: pw.project.project.host.clone(),
+            logo: pw.project.project.logo.clone(),
         });
 
         for s in &pw.project_sessions {

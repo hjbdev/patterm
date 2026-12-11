@@ -586,6 +586,7 @@ impl AppState {
             path,
             kind: patterm_protocol::projects::ProjectKind::Workspace,
             host: None,
+            logo: None,
         });
         self.select_project(&id);
         self.shell.mobile_section = MobileSection::Threads;
@@ -976,6 +977,7 @@ impl AppState {
                                     path: project.path.clone(),
                                     kind: project.kind,
                                     host: project.host.clone(),
+                                    logo: project.logo.clone(),
                                 });
                             }
                             self.select_project(&project.id);

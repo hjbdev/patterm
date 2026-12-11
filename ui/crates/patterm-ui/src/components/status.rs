@@ -4,10 +4,10 @@
 use patterm_protocol::notifications::NotificationUrgency;
 use patterm_protocol::projects::ProjectKind;
 use rune::color::srgb_decode;
-use rune::{Color, El, el, icon, row, text};
+use rune::{Color, El, SurfaceFit, el, icon, row, text};
 
 use crate::ds::{self, icons, r, status_label_palette, ty};
-use crate::state::{AppState, StatusLabelEntry};
+use crate::state::{AppState, ProjectEntry, StatusLabelEntry};
 
 use super::chips::status_dot;
 
@@ -241,12 +241,27 @@ fn monogram(name: &str) -> String {
         .unwrap_or_else(|| "?".to_owned())
 }
 
-/// Project monogram tile matching `ProjectLogo.vue`: `rounded-[22%]`, `UserRound` for the
-/// Personal project, or a single-letter muted HSL monogram (`hsl(h 18% 24%)` / `hsl(h 28% 76%)`).
-pub fn project_logo(id: &str, name: &str, kind: ProjectKind, size: f32) -> El {
+/// `ProjectLogo.vue`: the project's own logo (`rounded-[22%] object-contain`), else
+/// `UserRound` for the Personal project or a single-letter muted HSL monogram
+/// (`hsl(h 18% 24%)` / `hsl(h 28% 76%)`).
+pub fn project_logo(s: &AppState, project: &ProjectEntry, size: f32) -> El {
     let c = ds::c();
     let radius = size * 0.22;
-    if kind == ProjectKind::Personal {
+    let name = project.name.as_str();
+    if let Some(img) = project
+        .logo
+        .as_deref()
+        .and_then(|url| s.decode_data_url(url, size.max(32.0)))
+    {
+        return el()
+            .w(size)
+            .h(size)
+            .radius(radius)
+            .clip_rounded(radius)
+            .pixels_fit(img.pixels(), SurfaceFit::Fit)
+            .help(name.to_owned());
+    }
+    if project.kind == ProjectKind::Personal {
         return row()
             .w(size)
             .h(size)
@@ -256,7 +271,7 @@ pub fn project_logo(id: &str, name: &str, kind: ProjectKind, size: f32) -> El {
             .help(name.to_owned())
             .child(icon(&icons::USER_ROUND, (size * 0.7).round().max(9.0)).color(c.text_muted));
     }
-    let hue = monogram_hue(id);
+    let hue = monogram_hue(&project.id);
     let bg = hsl_color(hue, 0.18, 0.24);
     let fg = hsl_color(hue, 0.28, 0.76);
     let font_sz = (size * 0.6).round().max(8.0);
@@ -287,15 +302,14 @@ pub enum ProjectAgentState {
 /// while an agent waits on you, or a faint track with a comet sweeping along it while agents
 /// work. `key` names the bar (`{key}-waiting` / `{key}-working`) so tests and motion can find it.
 pub fn project_status_logo(
-    id: &str,
-    name: &str,
-    kind: ProjectKind,
+    s: &AppState,
+    project: &ProjectEntry,
     size: f32,
     state: Option<ProjectAgentState>,
     key: &str,
 ) -> El {
     let c = ds::c();
-    let wrap = el().w(size).h(size).child(project_logo(id, name, kind, size));
+    let wrap = el().w(size).h(size).child(project_logo(s, project, size));
     let Some(state) = state else {
         return wrap;
     };

@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 use patterm_protocol::agents::{AgentConversation, ConversationEvents};
 use patterm_protocol::bots::{
     ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotPurview, BotRelayState, BotState,
+    default_assistant_look,
 };
 use patterm_protocol::conversation::{Change, DeliveryStatus, Message, MessageKind, Role};
 use patterm_protocol::harnesses::{
@@ -18,7 +19,6 @@ use patterm_protocol::harnesses::{
     ProfileLook,
 };
 use rune::TextEdit;
-use serde::Deserialize;
 use serde_json::Value;
 
 use super::types::{BotItem, BotSessionEntry, ChatRow, ConnState};
@@ -75,7 +75,7 @@ pub struct BotsState {
     pub busy: bool,
     pub(crate) subscribed_process: Option<String>,
     loaded: bool,
-    settings_in_flight: bool,
+    pub(crate) settings_in_flight: bool,
 }
 
 impl BotsState {
@@ -464,6 +464,18 @@ impl AppState {
         self.enter_mobile_detail();
     }
 
+    /// Bot settings changed elsewhere: read them again so faces and pictures stay current.
+    pub(crate) fn bots_on_data_changed(&mut self, payload: &Value) {
+        let settings = payload
+            .get("topics")
+            .and_then(Value::as_array)
+            .is_some_and(|topics| topics.iter().any(|t| t.as_str() == Some("settings")));
+        if settings && self.conn == ConnState::Live {
+            self.bots.loaded = false;
+            self.ensure_bots_loaded();
+        }
+    }
+
     /// The selected bot's avatar, when its settings carry one.
     pub fn bot_avatar(&self, bot_id: &str) -> Option<&BotAvatar> {
         self.bots.avatars.get(bot_id)
@@ -768,7 +780,7 @@ impl AppState {
             if ok {
                 if let Some(value) = result {
                     let pinned = pinned_flags(&value);
-                    if let Ok(wire) = serde_json::from_value::<BotsOverviewWire>(value) {
+                    if let Some(wire) = parse_overview(&value) {
                         self.bots.apply_overview(wire, &pinned);
                         self.bots.loaded = true;
                         self.bots_ensure_conversation();
@@ -821,7 +833,7 @@ impl AppState {
                 return;
             }
             let started = result
-                .and_then(|value| serde_json::from_value::<BotState>(value).ok())
+                .and_then(|value| parse_state(&value))
                 .filter(|state| state.process_id.is_some());
             if let Some(state) = started {
                 if let Some(item) = self.bots.bots.iter_mut().find(|b| b.id == bot_id) {
@@ -910,15 +922,95 @@ impl AppState {
 }
 
 /// The `GET /api/settings/bots` body, flattened the way `BotsOverview` is.
-#[allow(dead_code)]
-#[derive(Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[derive(Debug, Default)]
 struct BotsOverviewWire {
     bots: Vec<Bot>,
     states: Vec<BotState>,
     remote: Vec<Bot>,
-    user_name: Option<String>,
-    revision: String,
+}
+
+/// Read the overview entry by entry, so one odd bot or state never blanks the whole list.
+/// `None` only when the body is not an object at all.
+fn parse_overview(value: &Value) -> Option<BotsOverviewWire> {
+    let object = value.as_object()?;
+    let list = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    Some(BotsOverviewWire {
+        bots: list("bots").filter_map(parse_bot).collect(),
+        states: list("states").filter_map(parse_state).collect(),
+        remote: list("remote").filter_map(parse_bot).collect(),
+    })
+}
+
+/// A bot, retried with a forgiving avatar when its saved face misses a part.
+fn parse_bot(value: &Value) -> Option<Bot> {
+    if let Ok(bot) = serde_json::from_value::<Bot>(value.clone()) {
+        return Some(bot);
+    }
+    let mut value = value.clone();
+    let object = value.as_object_mut()?;
+    let avatar = parse_avatar(object.get("avatar"));
+    object.insert("avatar".into(), serde_json::to_value(avatar).ok()?);
+    serde_json::from_value::<Bot>(value).ok()
+}
+
+/// `BotAvatar`, with the assistant's face standing in for any missing or unknown part.
+fn parse_avatar(value: Option<&Value>) -> BotAvatar {
+    let field = |key: &str| value.and_then(|v| v.get(key)).cloned();
+    let text = |key: &str| field(key).and_then(|v| v.as_str().map(str::to_owned));
+    BotAvatar {
+        kind: field("kind")
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default(),
+        look: parse_look(value.and_then(|v| v.get("look"))),
+        emoji: text("emoji"),
+        picture: text("picture"),
+    }
+}
+
+/// `ProfileLook`, part by part over `default_assistant_look()`.
+fn parse_look(value: Option<&Value>) -> ProfileLook {
+    fn part<T: serde::de::DeserializeOwned>(value: Option<&Value>, key: &str, slot: &mut T) {
+        if let Some(parsed) = value
+            .and_then(|v| v.get(key))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+        {
+            *slot = parsed;
+        }
+    }
+    let mut look = default_assistant_look();
+    part(value, "color", &mut look.color);
+    part(value, "shape", &mut look.shape);
+    part(value, "finish", &mut look.finish);
+    part(value, "marking", &mut look.marking);
+    part(value, "eyes", &mut look.eyes);
+    part(value, "mouth", &mut look.mouth);
+    part(value, "cheeks", &mut look.cheeks);
+    part(value, "hat", &mut look.hat);
+    part(value, "accent", &mut look.accent);
+    part(value, "idle", &mut look.idle);
+    look
+}
+
+/// A bot's live session, in the server's snake_case or a camelCase client's shape.
+fn parse_state(value: &Value) -> Option<BotState> {
+    let text = |snake: &str, camel: &str| {
+        value
+            .get(snake)
+            .or_else(|| value.get(camel))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    Some(BotState {
+        bot_id: text("bot_id", "botId")?,
+        process_id: text("process_id", "processId"),
+        session_id: text("session_id", "sessionId"),
+    })
 }
 
 fn item_from_bot(bot: Bot, state: Option<&BotState>, is_remote: bool) -> BotItem {
@@ -1119,7 +1211,12 @@ impl BotsState {
         let mut avatars = HashMap::new();
         avatars.insert(
             "assistant".into(),
-            demo_avatar(BotAvatarKind::Mark, FaceColor::White),
+            BotAvatar {
+                kind: BotAvatarKind::Face,
+                look: default_assistant_look(),
+                emoji: None,
+                picture: None,
+            },
         );
         avatars.insert(
             "catwalk".into(),
