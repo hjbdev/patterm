@@ -947,16 +947,56 @@ fn parse_overview(value: &Value) -> Option<BotsOverviewWire> {
     })
 }
 
-/// A bot, retried with a forgiving avatar when its saved face misses a part.
+/// A bot, falling back to field-by-field parsing when any optional or newer enum field
+/// (such as `voice`, `discord`, `purview`, or a saved face part) doesn't match the strict wire type.
 fn parse_bot(value: &Value) -> Option<Bot> {
     if let Ok(bot) = serde_json::from_value::<Bot>(value.clone()) {
         return Some(bot);
     }
-    let mut value = value.clone();
-    let object = value.as_object_mut()?;
-    let avatar = parse_avatar(object.get("avatar"));
-    object.insert("avatar".into(), serde_json::to_value(avatar).ok()?);
-    serde_json::from_value::<Bot>(value).ok()
+    let object = value.as_object()?;
+    let id = object.get("id").and_then(Value::as_str)?.to_owned();
+    let name = object
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&id)
+        .to_owned();
+    fn field_or<T: serde::de::DeserializeOwned>(
+        object: &serde_json::Map<String, Value>,
+        key: &str,
+        fallback: T,
+    ) -> T {
+        object
+            .get(key)
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or(fallback)
+    }
+    let opt_str = |key: &str| object.get(key).and_then(Value::as_str).map(str::to_owned);
+    Some(Bot {
+        id,
+        name,
+        host: opt_str("host"),
+        harness: field_or(object, "harness", patterm_protocol::harnesses::HarnessId::Codex),
+        model: opt_str("model"),
+        reasoning: opt_str("reasoning"),
+        service_tier: opt_str("serviceTier"),
+        avatar: parse_avatar(object.get("avatar")),
+        purview: field_or(object, "purview", BotPurview::None),
+        instructions: opt_str("instructions").unwrap_or_default(),
+        enabled: object.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        memory: object.get("memory").and_then(Value::as_bool).unwrap_or(true),
+        memory_budget_tokens: object
+            .get("memoryBudgetTokens")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(4000),
+        voice: field_or(object, "voice", Default::default()),
+        digests: object.get("digests").and_then(Value::as_bool).unwrap_or(false),
+        focus: object.get("focus").and_then(Value::as_bool).unwrap_or(false),
+        requests: object.get("requests").and_then(Value::as_bool).unwrap_or(false),
+        discord: field_or(object, "discord", Default::default()),
+    })
 }
 
 /// `BotAvatar`, with the assistant's face standing in for any missing or unknown part.
