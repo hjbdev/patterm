@@ -1,9 +1,10 @@
 //! The upload store: files attached to prompts, kept a week in the data
-//! directory's `uploads`, at most 10 MiB each and 256 MiB or 1,000 files
-//! in all. Integrated agents read them back with their prompts:
-//! [`Uploads::describe`] checks one before it goes to an agent. A Word,
-//! OpenDocument or Rich Text document goes to an agent as its text, beside
-//! the original: see [`documents`].
+//! directory's `uploads`, at most 10 MiB each (100 MiB for a video) and
+//! 1 GiB or 1,000 files in all. Integrated agents read them back with their
+//! prompts: [`Uploads::describe`] checks one before it goes to an agent. A
+//! Word, OpenDocument or Rich Text document goes to an agent as its text,
+//! beside the original: see [`documents`]. A video goes as its path, since
+//! no harness takes video inline.
 
 pub mod documents;
 
@@ -14,7 +15,12 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
 pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
-const MAX_STORED_BYTES: u64 = 256 * 1024 * 1024;
+/// MP4, QuickTime and WebM videos, such as a short screen recording, may be
+/// this large.
+pub const MAX_VIDEO_BYTES: usize = 100 * 1024 * 1024;
+const MAX_STORED_BYTES: u64 = 1024 * 1024 * 1024;
+/// Enough of the start of a file to recognise a video container.
+const VIDEO_HEADER_BYTES: usize = 64;
 const MAX_STORED_FILES: usize = 1_000;
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -27,7 +33,7 @@ pub struct Uploads {
 
 #[derive(Debug, thiserror::Error)]
 pub enum UploadError {
-    #[error("Files must be at most 10 MiB")]
+    #[error("Files must be at most 10 MiB, or 100 MiB for an MP4, QuickTime or WebM video")]
     TooLarge,
     #[error("Upload storage is full. Remove unused files from the server uploads directory.")]
     Full,
@@ -46,7 +52,13 @@ impl Uploads {
     /// Stores `body` under a fresh name ending in a safe form of `name`,
     /// first dropping uploads past their week, and returns its path.
     pub async fn save(&self, name: &str, body: &[u8]) -> Result<PathBuf, UploadError> {
-        if body.len() > MAX_UPLOAD_BYTES {
+        let video = sniff_video(body);
+        let limit = if video.is_some() {
+            MAX_VIDEO_BYTES
+        } else {
+            MAX_UPLOAD_BYTES
+        };
+        if body.len() > limit {
             return Err(UploadError::TooLarge);
         }
         let _saving = self.saving.lock().await;
@@ -76,9 +88,20 @@ impl Uploads {
         if total + body.len() as u64 > MAX_STORED_BYTES || count >= MAX_STORED_FILES {
             return Err(UploadError::Full);
         }
+        let mut stored_name = safe_name(name);
+        // An agent finds a video by its path, so the path says what it is
+        // even when the name doesn't.
+        if let Some(extension) = video.map(video_extension)
+            && !stored_name
+                .to_ascii_lowercase()
+                .ends_with(&format!(".{extension}"))
+        {
+            stored_name.push('.');
+            stored_name.push_str(extension);
+        }
         let filename = self
             .directory
-            .join(format!("{}-{}", uuid::Uuid::new_v4(), safe_name(name)));
+            .join(format!("{}-{}", uuid::Uuid::new_v4(), stored_name));
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -112,10 +135,10 @@ pub enum DescribeError {
     NotManaged,
     #[error("Attachment is not a file")]
     NotFile,
-    #[error("Attachments must be at most 10 MiB")]
+    #[error("Attachments must be at most 10 MiB, or 100 MiB for an MP4, QuickTime or WebM video")]
     TooLarge,
     #[error(
-        "Attachment content is not text, a supported image, a PDF or a document (.docx, .odt or .rtf)"
+        "Attachment content is not text, a supported image, a PDF, a document (.docx, .odt or .rtf) or an MP4, QuickTime or WebM video"
     )]
     Unrecognised,
     #[error(
@@ -156,12 +179,9 @@ impl Uploads {
         if !metadata.is_file() {
             return Err(DescribeError::NotFile);
         }
-        if metadata.len() > MAX_UPLOAD_BYTES as u64 {
+        if metadata.len() > MAX_VIDEO_BYTES as u64 {
             return Err(DescribeError::TooLarge);
         }
-        let bytes = tokio::fs::read(&real)
-            .await
-            .map_err(|_| DescribeError::NotFile)?;
         let name = supplied_name
             .map(|name| {
                 let clean: String = name
@@ -176,6 +196,21 @@ impl Uploads {
                     .map(|name| name.to_string_lossy().into_owned())
                     .unwrap_or_default()
             });
+        // A video goes by its path, so only its header is read.
+        if let Some(mime) = sniff_video(&read_header(&real).await?) {
+            return Ok(StoredUpload {
+                path: real,
+                name,
+                mime,
+                size: metadata.len(),
+            });
+        }
+        if metadata.len() > MAX_UPLOAD_BYTES as u64 {
+            return Err(DescribeError::TooLarge);
+        }
+        let bytes = tokio::fs::read(&real)
+            .await
+            .map_err(|_| DescribeError::NotFile)?;
         let bytes = if documents::is_zip(&bytes) || documents::is_rtf(&bytes) {
             let (bytes, extracted) = tokio::task::spawn_blocking(move || {
                 let extracted = documents::extract(&bytes);
@@ -267,6 +302,19 @@ impl Uploads {
     }
 }
 
+async fn read_header(path: &Path) -> Result<Vec<u8>, DescribeError> {
+    use tokio::io::AsyncReadExt as _;
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| DescribeError::NotFile)?;
+    let mut header = Vec::with_capacity(VIDEO_HEADER_BYTES);
+    file.take(VIDEO_HEADER_BYTES as u64)
+        .read_to_end(&mut header)
+        .await
+        .map_err(|_| DescribeError::NotFile)?;
+    Ok(header)
+}
+
 fn is_word_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.ends_with(".doc") || name.ends_with(".docx")
@@ -286,6 +334,8 @@ pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
         Some("image/webp")
     } else if bytes.starts_with(b"%PDF-") {
         Some("application/pdf")
+    } else if let Some(video) = sniff_video(bytes) {
+        Some(video)
     } else if bytes.len() >= 4
         && bytes[0] == 0x50
         && bytes[1] == 0x4b
@@ -302,11 +352,52 @@ pub fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// Images, text and PDFs, which every harness can take.
+/// The video container the file's header says: an ISO media file whose
+/// major brand is MP4's or QuickTime's, or a Matroska file whose document
+/// type is WebM. Other ISO media, such as HEIC images and M4A audio, and
+/// other Matroska files are not videos here.
+pub fn sniff_video(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        return match &bytes[8..12] {
+            b"qt  " => Some("video/quicktime"),
+            b"isom" | b"iso2" | b"iso3" | b"iso4" | b"iso5" | b"iso6" | b"mp41" | b"mp42"
+            | b"avc1" | b"M4V " | b"M4VH" | b"M4VP" | b"dash" | b"mmp4" | b"MSNV" => {
+                Some("video/mp4")
+            }
+            _ => None,
+        };
+    }
+    // The EBML header's DocType element: ID 0x4282, a one-byte size of 4,
+    // then "webm".
+    let header = &bytes[..bytes.len().min(VIDEO_HEADER_BYTES)];
+    (header.starts_with(&[0x1a, 0x45, 0xdf, 0xa3])
+        && header
+            .windows(7)
+            .any(|window| window == b"\x42\x82\x84webm"))
+    .then_some("video/webm")
+}
+
+fn video_extension(mime: &str) -> &'static str {
+    match mime {
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
+        _ => "mp4",
+    }
+}
+
+/// Images, text, PDFs and videos. Every harness takes the first three
+/// inline; videos go as their path.
 pub fn is_supported_attachment_mime(mime: &str) -> bool {
     matches!(
         mime,
-        "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "application/pdf"
+        "image/png"
+            | "image/jpeg"
+            | "image/gif"
+            | "image/webp"
+            | "application/pdf"
+            | "video/mp4"
+            | "video/quicktime"
+            | "video/webm"
     ) || mime.starts_with("text/")
         || matches!(
             mime,

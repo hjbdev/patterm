@@ -16,7 +16,9 @@ use patterm_protocol::harness_host::{self, Command, GoalAction, PromptOutcome};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::common::{Held, attachment_data, text_with_references};
+use super::common::{
+    Held, VIDEO_DETAIL, attachment_data, is_video, text_with_references, video_note,
+};
 use super::sessions::{Boxed, Context, Live, Pumped, Sink, lock, pump};
 
 struct Claude {
@@ -113,18 +115,29 @@ impl Claude {
             .map_err(|_| "A Claude prompt's ID must be a UUID".to_owned())?;
         let text = text_with_references(&prompt.text, &prompt.references);
         let mut uploads = Vec::with_capacity(prompt.attachments.len());
+        let mut videos = Vec::new();
         for attachment in &prompt.attachments {
-            uploads.push((attachment, attachment_data(attachment).await?));
+            if is_video(attachment) {
+                videos.push(attachment);
+            } else {
+                uploads.push((attachment, attachment_data(attachment).await?));
+            }
         }
-        if text.is_empty() && uploads.is_empty() {
+        if text.is_empty() && uploads.is_empty() && videos.is_empty() {
             return Err("Message is empty".into());
         }
         // Images become image blocks; PDFs and text become documents.
+        // Claude takes no video, so a video goes as its path.
         let mut content = Vec::new();
         if !text.is_empty() {
             content.push(UserContent::Text { text: text.clone() });
         }
-        let (mut images, mut documents) = (0, 0);
+        for video in &videos {
+            content.push(UserContent::Text {
+                text: video_note(video, false),
+            });
+        }
+        let (mut images, mut documents) = (0, videos.len());
         for (attachment, data) in uploads.iter().filter(|(a, _)| a.mime.starts_with("image/")) {
             images += 1;
             content.push(UserContent::image(attachment.mime.clone(), data.clone()));
@@ -178,6 +191,14 @@ impl Claude {
                     "mime": attachment.mime,
                 }))
             });
+        }
+        for video in &videos {
+            attachments.push(descriptor(json!({
+                "type": "file",
+                "name": video.name,
+                "mime": video.mime,
+                "detail": VIDEO_DETAIL,
+            })));
         }
         let driver = self.driver.get()?;
         {

@@ -31,6 +31,7 @@ import {
   type AntigravityTaskOutput
 } from './AntigravityTaskOutput';
 import type { TranscriptImageStore } from './TranscriptImageStore';
+import { VIDEO_DETAIL, isVideoAttachment, videoNote } from './VideoAttachments';
 
 type Row = Record<string, any>;
 
@@ -154,16 +155,19 @@ export class AcpProviderService implements AgentAdapter {
     for (const attachment of input.attachments) {
       // agy 1.5.8 silently ignores embedded PDF blobs. A real file reference
       // reaches its native reader instead, with its normal file permissions.
-      if (attachment.mime === 'application/pdf') {
+      // A video goes the same way, with a note saying where it is.
+      const video = isVideoAttachment(attachment);
+      if (attachment.mime === 'application/pdf' || video) {
         try {
           const stat = await fs.promises.stat(attachment.path);
           if (!stat.isFile()) throw new Error('Attachment is not a file');
           await fs.promises.access(attachment.path, fs.constants.R_OK);
         } catch {
-          throw new Error(`Antigravity cannot read “${attachment.name}” on this host. Attach the PDF again before sending.`);
+          throw new Error(`Antigravity cannot read “${attachment.name}” on this host. Attach the ${video ? 'video' : 'PDF'} again before sending.`);
         }
+        if (video) prompt.push({ type: 'text', text: videoNote(attachment, true) });
         prompt.push({ type: 'resource_link', uri: pathToFileURL(attachment.path).href, name: attachment.name, mimeType: attachment.mime });
-        attachments.push({ type: 'file', name: attachment.name, mime: attachment.mime });
+        attachments.push({ type: 'file', name: attachment.name, mime: attachment.mime, ...(video ? { detail: VIDEO_DETAIL } : {}) });
         continue;
       }
       const data = attachment.data ?? (await fs.promises.readFile(attachment.path)).toString('base64');

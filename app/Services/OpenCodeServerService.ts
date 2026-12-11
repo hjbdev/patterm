@@ -33,6 +33,7 @@ import type { McpLaunchServer } from './McpServerRegistry';
 import { messagesTaskOutput, textTaskOutput, type IntegratedConversationEvent, type IntegratedConversationListener, type IntegratedDeliveryStatus, type IntegratedQueuedMessage, type IntegratedTaskOutput } from './IntegratedConversation';
 import type { TranscriptImageRef, TranscriptImageStore } from './TranscriptImageStore';
 import { GoalLog, snapshotWithGoal, type IntegratedGoal, type IntegratedGoalAction } from './IntegratedGoal';
+import { isVideoAttachment, withVideoNotes } from './VideoAttachments';
 
 // `opencode api` sends the JSON body as one argv entry: the kernel rejects any
 // single argument at or above 128 KiB (E2BIG) before the CLI starts. Managed
@@ -489,7 +490,7 @@ export class OpenCodeServerService implements AgentAdapter {
     const files = this.promptFiles(input);
     await this.ensureMcp(runtime);
     const body = {
-      text: input.text.trim(),
+      text: withVideoNotes(input.text, input.attachments),
       ...(files.length ? { files } : {}),
       ...(review ? { id: `msg_${review.id}` } : input.messageId ? { id: `msg_${input.messageId}` } : {}),
       // Like OpenCode's own clients, a prompt sent mid-turn joins the turn
@@ -501,7 +502,7 @@ export class OpenCodeServerService implements AgentAdapter {
       if (!input.admitGuard) return;
       const checked = input.admitGuard();
       if (!checked) throw new PromptDroppedError();
-      const nextText = checked.text.trim();
+      const nextText = withVideoNotes(checked.text, input.attachments);
       if (!nextText && !files.length) throw new PromptDroppedError();
       body.text = nextText;
     };
@@ -560,12 +561,14 @@ export class OpenCodeServerService implements AgentAdapter {
   // Project references remain file URLs. OpenCode reads a file and lists a
   // directory; a directory URL ends in `/`, as OpenCode's own clients mark it.
   // Managed uploads travel inline so OpenCode does not request
-  // external-directory access to Patterm's store.
+  // external-directory access to Patterm's store. A video, which the model
+  // can't take as a file part, goes as a note in the text instead.
   private promptFiles(input: ResolvedIntegratedPrompt): Array<Record<string, unknown>> {
-    if (input.attachments.some((attachment) => !attachment.data)) throw new Error('Attachment content is unavailable');
+    const inline = input.attachments.filter((attachment) => !isVideoAttachment(attachment));
+    if (inline.some((attachment) => !attachment.data)) throw new Error('Attachment content is unavailable');
     return [
       ...input.references.map((reference) => ({ uri: `${pathToFileURL(reference.path).href}${reference.directory ? '/' : ''}`, name: reference.relativePath })),
-      ...input.attachments.map((attachment) => ({ uri: `data:${attachment.mime};base64,${attachment.data}`, name: attachment.name }))
+      ...inline.map((attachment) => ({ uri: `data:${attachment.mime};base64,${attachment.data}`, name: attachment.name }))
     ];
   }
 

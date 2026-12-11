@@ -17,7 +17,7 @@ use patterm_protocol::harness_host::{self, Command, PromptOutcome, TrackedPrompt
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::common::{Held, attachment_data};
+use super::common::{Held, attachment_data, is_video, video_note};
 use super::sessions::{Boxed, Context, Live, Pumped, Sink, lock, pump};
 use shared::Daemon;
 
@@ -174,7 +174,18 @@ impl OpenCode {
                 directory: reference.directory,
             })
             .collect();
+        // A video would go to the model as a file part it can't take, so
+        // OpenCode is told where it is instead.
+        let mut text = prompt.text;
         for attachment in &prompt.attachments {
+            if is_video(attachment) {
+                text = [text.trim(), &video_note(attachment, false)]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                continue;
+            }
             files.push(PromptFile::Inline {
                 mime: attachment.mime.clone(),
                 name: attachment.name.clone(),
@@ -185,7 +196,7 @@ impl OpenCode {
         let sent = attached
             .session
             .prompt(opencode::Prompt {
-                text: prompt.text,
+                text,
                 files,
                 message_id: Some(prompt.client_message_id),
                 relayed,

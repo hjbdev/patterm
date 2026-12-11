@@ -27,6 +27,7 @@ import { containsReferenceToken, referenceToken } from './PromptReferences';
 import type { TranscriptImageStore } from './TranscriptImageStore';
 import { claudeMcpServers } from '../Harness/McpDelivery';
 import { parseClaudeCatalog, type HarnessModel } from '../Harness/ModelCatalog';
+import { VIDEO_DETAIL, isVideoAttachment, videoNote } from './VideoAttachments';
 
 const CLAUDE_CACHE_TTL_MS = 57 * 60_000;
 
@@ -200,16 +201,19 @@ export class ClaudeStreamService implements AgentAdapter {
     const text = [input.text.trim(), ...references.map((reference) => referenceToken(reference.relativePath))].filter(Boolean).join(' ');
     // Inline the exact bytes validated by UploadService rather than re-reading.
     // Images become image blocks; PDFs and text become document blocks.
-    const uploads = await Promise.all(input.attachments.map(async (attachment) => ({
+    // Claude takes no video, so a video goes as its path.
+    const videos = input.attachments.filter(isVideoAttachment);
+    const uploads = await Promise.all(input.attachments.filter((attachment) => !isVideoAttachment(attachment)).map(async (attachment) => ({
       attachment,
       data: attachment.data ?? (await fs.promises.readFile(attachment.path)).toString('base64')
     })));
-    let promptText = text;
+    const notes = videos.map((attachment) => videoNote(attachment));
+    let promptText = [text, ...notes].filter(Boolean).join('\n\n');
     if (input.admitGuard) {
       const checked = input.admitGuard();
       if (!checked) return { delivery: 'dropped' };
       const checkedRefs = checked.references.filter((reference) => !containsReferenceToken(checked.text, reference.relativePath));
-      promptText = [checked.text.trim(), ...checkedRefs.map((reference) => referenceToken(reference.relativePath))].filter(Boolean).join(' ');
+      promptText = [[checked.text.trim(), ...checkedRefs.map((reference) => referenceToken(reference.relativePath))].filter(Boolean).join(' '), ...notes].filter(Boolean).join('\n\n');
       if (!promptText && !uploads.length) return { delivery: 'dropped' };
     }
     const images = uploads.filter(({ attachment }) => attachment.mime.startsWith('image/'))
@@ -227,7 +231,8 @@ export class ClaudeStreamService implements AgentAdapter {
         if (!attachment.mime.startsWith('image/')) return { type: 'file', name: attachment.name, mime: attachment.mime };
         const stored = this.images?.fromBase64(data);
         return { type: 'image', name: attachment.name, mime: attachment.mime, ...(stored ? { sha256: stored.sha256 } : {}) };
-      })
+      }),
+      ...videos.map((attachment) => ({ type: 'file', name: attachment.name, mime: attachment.mime, detail: VIDEO_DETAIL }))
     ];
     if (!promptText && !uploads.length) throw new Error('Message is empty');
     try {

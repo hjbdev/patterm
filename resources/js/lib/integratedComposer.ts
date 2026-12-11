@@ -73,6 +73,8 @@ const MIME_BY_EXTENSION: Record<string, string> = {
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   odt: 'application/vnd.oasis.opendocument.text',
   rtf: 'application/rtf',
+  // Sent to agents as their path, as no harness takes video inline.
+  m4v: 'video/mp4', mov: 'video/quicktime', mp4: 'video/mp4', webm: 'video/webm',
   yaml: 'application/yaml', yml: 'application/yaml'
 };
 
@@ -85,8 +87,16 @@ export function isImageMime(mime: string): boolean {
   return mime.startsWith('image/');
 }
 
+// The videos the server takes, which go to agents as their path.
+const VIDEO_MIME = new Set(['video/mp4', 'video/quicktime', 'video/webm']);
+
+export function isVideoMime(mime: string): boolean {
+  return VIDEO_MIME.has(mime);
+}
+
 // Any file can be attached: the server reads its content and refuses, with a
-// reason, anything that isn't text, a supported image, a PDF or a document.
+// reason, anything that isn't text, a supported image, a PDF, a document or
+// an MP4, QuickTime or WebM video.
 export function attachmentMime(file: { name: string; type: string }): string {
   if (IMAGE_MIME.has(file.type) || TEXT_MIME.test(file.type)) return file.type;
   return file.type || MIME_BY_EXTENSION[fileExtension(file.name)] || 'application/octet-stream';

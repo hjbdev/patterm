@@ -14,7 +14,7 @@ use patterm_protocol::harness_host::{self, Command, PromptOutcome};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::common::attachment_data;
+use super::common::{VIDEO_DETAIL, attachment_data, is_video, video_note};
 use super::sessions::{Boxed, Context, Live, Pumped, Sink, lock, pump};
 
 struct Agy {
@@ -112,17 +112,23 @@ impl Agy {
         }
         for attachment in &prompt.attachments {
             // agy ignores embedded PDFs; a file link reaches its own reader,
-            // with its normal file permissions.
-            if attachment.mime == "application/pdf" {
+            // with its normal file permissions. A video goes the same way,
+            // with a note saying where it is.
+            let video = is_video(attachment);
+            if attachment.mime == "application/pdf" || video {
                 let readable = tokio::fs::metadata(&attachment.path)
                     .await
                     .is_ok_and(|metadata| metadata.is_file())
                     && tokio::fs::File::open(&attachment.path).await.is_ok();
                 if !readable {
                     return Err(format!(
-                        "Antigravity cannot read “{}” on this host. Attach the PDF again before sending.",
-                        attachment.name
+                        "Antigravity cannot read “{}” on this host. Attach the {} again before sending.",
+                        attachment.name,
+                        if video { "video" } else { "PDF" }
                     ));
+                }
+                if video {
+                    blocks.push(json!({ "type": "text", "text": video_note(attachment, true) }));
                 }
                 blocks.push(json!({
                     "type": "resource_link",
@@ -130,9 +136,12 @@ impl Agy {
                     "name": attachment.name,
                     "mimeType": attachment.mime,
                 }));
-                attachments.push(
-                    json!({ "type": "file", "name": attachment.name, "mime": attachment.mime }),
-                );
+                let mut descriptor =
+                    json!({ "type": "file", "name": attachment.name, "mime": attachment.mime });
+                if video {
+                    descriptor["detail"] = VIDEO_DETAIL.into();
+                }
+                attachments.push(descriptor);
                 continue;
             }
             let data = attachment_data(attachment).await?;
