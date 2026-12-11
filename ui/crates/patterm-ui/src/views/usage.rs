@@ -10,9 +10,9 @@ use crate::components;
 use crate::ds::{self, r, ty};
 use crate::state::routines::harness_label;
 use crate::state::usage::{
-    QuotaGroup, QuotaTone, SKILL_LIMIT, UsageMetric, UsagePeriod, ago_label, chart_series,
+    QuotaGroup, SKILL_LIMIT, UsageMetric, UsagePeriod, ago_label, chart_series,
     chart_ticks, compact_tokens, daily_columns, day_label, format_metric, format_tick, format_usd,
-    pace_label, processed_tokens, quota_groups, quota_tone, remaining_percent, series_color,
+    pace_label, processed_tokens, quota_groups, remaining_percent, series_color,
     until_label,
 };
 use crate::state::{AppState, ConnState};
@@ -333,13 +333,24 @@ fn quota_card(s: &AppState, g: &QuotaGroup<'_>, mobile: bool) -> El {
         .child(tiles)
 }
 
+/// `QuotaCard.vue` `toneClass` / `barClass`: thresholds read off the used percentage
+/// (`>= 90` destructive, `>= 75` warning), so a window at 89.6% used stays warning even
+/// though its rounded remaining reads 10%.
 fn tone_colors(used: f64) -> (Color, Color) {
     let c = ds::c();
-    match quota_tone(used) {
-        QuotaTone::Critical => (c.danger, c.danger),
-        QuotaTone::Low => (c.warning, c.warning),
-        QuotaTone::Calm => (c.primary, c.primary.alpha(0.5)),
+    if used >= 90.0 {
+        (c.danger, c.danger)
+    } else if used >= 75.0 {
+        (c.warning, c.warning)
+    } else {
+        (c.primary, c.primary.alpha(0.5))
     }
+}
+
+/// `QuotaCard.vue:58`: the bar fills to the used share (`width: usedPercent%`), so a window
+/// 48% used and 52% left fills 48% of its track.
+fn quota_bar_fraction(used: f64) -> f32 {
+    (used.clamp(0.0, 100.0) / 100.0) as f32
 }
 
 fn quota_tile(l: &UsageLimit, now: i64) -> El {
@@ -400,7 +411,8 @@ fn quota_tile(l: &UsageLimit, now: i64) -> El {
         .clip_soft(0.0)
         .fill(c.chip_bg)
         .child(
-            el().w_frac(left as f32 / 100.0)
+            el().key(format!("quota-fill-{}-{}", l.harness, l.label))
+                .w_frac(quota_bar_fraction(used))
                 .h_full()
                 .radius(r::FULL)
                 .fill(bar_tone),
@@ -1183,6 +1195,11 @@ mod tests {
                 .all(|e| e.text.as_deref().is_none_or(|t| !t.contains("% used"))),
             "no tile reports usage as \"% used\""
         );
+        // `QuotaCard.vue:58`: 48% used, 52% left fills 48% of the track.
+        let track = find(&rt, &format!("quota-bar-claude-{label}")).expect("quota bar");
+        let fill = find(&rt, &format!("quota-fill-claude-{label}")).expect("quota fill");
+        let share = fill.target[2] / track.target[2];
+        assert!((share - 0.48).abs() < 0.01, "bar fills the used share, got {share}");
     }
 
     #[test]

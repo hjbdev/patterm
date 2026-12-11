@@ -9,8 +9,14 @@
 use std::collections::{HashMap, HashSet};
 
 use patterm_protocol::agents::{AgentConversation, ConversationEvents};
-use patterm_protocol::bots::{ASSISTANT_BOT_ID, Bot, BotPurview, BotRelayState, BotState};
+use patterm_protocol::bots::{
+    ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotPurview, BotRelayState, BotState,
+};
 use patterm_protocol::conversation::{Change, DeliveryStatus, Message, MessageKind, Role};
+use patterm_protocol::harnesses::{
+    FaceColor, FaceEyes, FaceFinish, FaceHat, FaceIdle, FaceMarking, FaceMouth, FaceShape,
+    ProfileLook,
+};
 use rune::TextEdit;
 use serde::Deserialize;
 use serde_json::Value;
@@ -58,6 +64,15 @@ pub struct BotsState {
     pub expanded_rows: HashSet<String>,
     /// The mobile picker is showing instead of a conversation.
     pub picker_open: bool,
+    /// Each bot's avatar (`BotAvatar.vue`), keyed by bot ID. `BotItem` keeps only the
+    /// monogram, so the face, emoji or mark lives here.
+    pub avatars: HashMap<String, BotAvatar>,
+    /// Focus mode per bot, from its relay state (`relay.focus`): `(allowed, enabled)`.
+    pub focus: HashMap<String, (bool, bool)>,
+    /// The header's `⋯` actions menu is open.
+    pub menu_open: bool,
+    /// A start or restart is in flight (`BotPage.vue` `busy`).
+    pub busy: bool,
     pub(crate) subscribed_process: Option<String>,
     loaded: bool,
     settings_in_flight: bool,
@@ -75,6 +90,10 @@ impl BotsState {
             composer: TextEdit::new(""),
             expanded_rows: HashSet::new(),
             picker_open: false,
+            avatars: HashMap::new(),
+            focus: HashMap::new(),
+            menu_open: false,
+            busy: false,
             subscribed_process: None,
             loaded: false,
             settings_in_flight: false,
@@ -91,6 +110,10 @@ impl BotsState {
         self.composer = TextEdit::new("");
         self.expanded_rows.clear();
         self.picker_open = false;
+        self.avatars.clear();
+        self.focus.clear();
+        self.menu_open = false;
+        self.busy = false;
         self.subscribed_process = None;
         self.loaded = false;
         self.settings_in_flight = false;
@@ -266,7 +289,9 @@ impl BotsState {
             .collect();
 
         let mut items: Vec<BotItem> = Vec::new();
+        let avatars = &mut self.avatars;
         let mut add = |bot: Bot, is_remote: bool| {
+            avatars.insert(bot.id.clone(), bot.avatar.clone());
             let state = states.get(&bot.id);
             let mut item = item_from_bot(bot, state, is_remote);
             if let Some(&flag) = pinned.get(&item.id) {
@@ -363,6 +388,8 @@ impl BotsState {
             return false;
         };
         let changed_process = item.process_id != state.process_id;
+        self.focus
+            .insert(item.id.clone(), (state.focus.allowed, state.focus.enabled));
         item.enabled = state.enabled;
         item.process_id = state.process_id.clone();
         if state.process_id.is_none() && item.activity == "working" {
@@ -435,6 +462,152 @@ impl AppState {
         self.ensure_bots_loaded();
         self.bots_ensure_conversation();
         self.enter_mobile_detail();
+    }
+
+    /// The selected bot's avatar, when its settings carry one.
+    pub fn bot_avatar(&self, bot_id: &str) -> Option<&BotAvatar> {
+        self.bots.avatars.get(bot_id)
+    }
+
+    /// Open or close the bot header's `⋯` actions menu.
+    pub fn toggle_bot_menu(&mut self) {
+        self.bots.menu_open = !self.bots.menu_open;
+    }
+
+    /// `BotPage.vue` `restart(fresh)`: restart a running bot over the socket, or start one
+    /// that isn't running, on a new conversation when `fresh`.
+    pub fn restart_bot(&mut self, fresh: bool) {
+        self.bots.menu_open = false;
+        if self.bots.busy {
+            return;
+        }
+        let Some(bot) = self.bots.selected().cloned() else {
+            return;
+        };
+        self.bots.error = None;
+        if self.conn != ConnState::Live {
+            // Offline demo: the bot simply comes back, fresh when asked.
+            if fresh {
+                self.bots.conversations.insert(bot.id.clone(), Vec::new());
+            }
+            if let Some(item) = self.bots.bots.iter_mut().find(|b| b.id == bot.id) {
+                item.activity = "idle".into();
+                item.enabled = true;
+                if item.process_id.is_none() {
+                    item.process_id = Some(format!("bot_proc_{}", item.id));
+                }
+            }
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        self.bots.busy = true;
+        match bot.process_id.clone() {
+            Some(process_id) => net.send(NetCommand::Rpc {
+                id: format!("bot_restart:{}", bot.id),
+                tool: "patterm:bot:restart".into(),
+                arguments: serde_json::json!({ "process_id": process_id, "fresh": fresh }),
+            }),
+            None => net.send(NetCommand::HttpPost {
+                id: format!("bot_start:{}", bot.id),
+                path: format!("/api/bots/{}/start", url_encode_component(&bot.id)),
+                body: Some(serde_json::json!({ "fresh": fresh })),
+            }),
+        }
+        if fresh {
+            self.bots.conversations.insert(bot.id.clone(), Vec::new());
+        }
+    }
+
+    /// Turn the selected bot's Focus mode on or off (`setBotFocus`).
+    pub fn toggle_bot_focus(&mut self) {
+        self.bots.menu_open = false;
+        let Some(bot_id) = self.bots.selected_id() else {
+            return;
+        };
+        let (allowed, enabled) = self.bots.focus.get(&bot_id).copied().unwrap_or_default();
+        if !allowed {
+            return;
+        }
+        self.bots.focus.insert(bot_id.clone(), (allowed, !enabled));
+        if self.conn != ConnState::Live {
+            return;
+        }
+        if let Some(net) = self.net.clone() {
+            net.send(NetCommand::HttpPut {
+                id: format!("bot_focus:{bot_id}"),
+                path: format!("/api/bots/{}/focus", url_encode_component(&bot_id)),
+                body: Some(serde_json::json!({ "enabled": !enabled })),
+            });
+        }
+    }
+
+    /// Stop the bot's current turn (`BotChat.vue` `interrupt`).
+    pub fn interrupt_bot(&mut self) {
+        let Some(bot) = self.bots.selected().cloned() else {
+            return;
+        };
+        if self.conn == ConnState::Live {
+            if let (Some(net), Some(process_id)) = (self.net.clone(), bot.process_id.clone()) {
+                net.send(NetCommand::Rpc {
+                    id: format!("bot_interrupt:{process_id}"),
+                    tool: "patterm:agent:interrupt".into(),
+                    arguments: serde_json::json!({ "process_id": process_id }),
+                });
+                return;
+            }
+        }
+        if let Some(item) = self.bots.bots.iter_mut().find(|b| b.id == bot.id) {
+            item.activity = "idle".into();
+        }
+        if let Some(rows) = self.bots.conversations.get_mut(&bot.id) {
+            for m in rows.iter_mut() {
+                m.row.streaming = false;
+            }
+        }
+    }
+
+    /// Open the session context beside the bot (`openPeek({ kind: 'context' })`).
+    pub fn open_bot_context(&mut self) {
+        self.bots.menu_open = false;
+        self.context.sidebar_open = true;
+        self.ensure_context_loaded();
+        self.ensure_session_context_loaded();
+    }
+
+    /// Open Settings › Bots on the selected bot (`openSettings`).
+    pub fn open_bot_settings(&mut self) {
+        self.bots.menu_open = false;
+        let id = self.bots.selected_id();
+        self.open_settings(super::settings::SettingsSection::Bots);
+        if let Some(id) = id {
+            self.settings_edit_bot(&id);
+        }
+    }
+
+    /// Pin or unpin the selected bot on the mode rail from its menu.
+    pub fn toggle_selected_bot_pinned(&mut self) {
+        self.bots.menu_open = false;
+        if let Some(bot) = self.bots.selected().cloned() {
+            self.set_bot_pinned(&bot.id, !bot.pinned);
+        }
+    }
+
+    /// Open the helper the bot started that is waiting on the user (`openHelper`).
+    pub fn open_bot_waiting_helper(&mut self) {
+        let Some(session_id) = self.bots.selected().and_then(|b| b.session_id.clone()) else {
+            return;
+        };
+        let helper = self
+            .sessions
+            .iter()
+            .find(|s| {
+                s.parent_id.as_deref() == Some(session_id.as_str())
+                    && super::shell::session_waiting(s)
+            })
+            .map(|s| s.id.clone());
+        if let Some(id) = helper {
+            self.select_session(&id);
+        }
     }
 
     /// Open the mobile bot picker sheet without leaving the Bots tab.
@@ -638,7 +811,45 @@ impl AppState {
             }
             return;
         }
-        // bot_sub / bot_unsub replies need no work.
+        if let Some(bot_id) = id
+            .strip_prefix("bot_restart:")
+            .or_else(|| id.strip_prefix("bot_start:"))
+        {
+            self.bots.busy = false;
+            if !ok {
+                self.bots.error = Some(error.unwrap_or_else(|| "The bot could not start".into()));
+                return;
+            }
+            let started = result
+                .and_then(|value| serde_json::from_value::<BotState>(value).ok())
+                .filter(|state| state.process_id.is_some());
+            if let Some(state) = started {
+                if let Some(item) = self.bots.bots.iter_mut().find(|b| b.id == bot_id) {
+                    item.process_id = state.process_id;
+                    item.session_id = state.session_id.or(item.session_id.take());
+                    item.activity = "idle".into();
+                }
+                self.bots.subscribed_process = None;
+                self.bots_ensure_conversation();
+            }
+            return;
+        }
+        if let Some(bot_id) = id.strip_prefix("bot_focus:") {
+            if ok {
+                if let Some(state) =
+                    result.and_then(|value| serde_json::from_value::<BotRelayState>(value).ok())
+                {
+                    self.bots.apply_live_state(state);
+                }
+            } else {
+                if let Some(entry) = self.bots.focus.get_mut(bot_id) {
+                    entry.1 = !entry.1;
+                }
+                self.bots.error = Some(error.unwrap_or_else(|| "Focus mode unavailable".into()));
+            }
+            return;
+        }
+        // bot_sub / bot_unsub / bot_interrupt replies need no work.
     }
 
     /// Apply a pushed `assistant-event`. Returns true when it was one.
@@ -889,9 +1100,37 @@ impl BotsState {
         ];
 
         let mut conversations = HashMap::new();
-        conversations.insert("assistant".into(), demo_assistant_conversation());
-        conversations.insert("catwalk".into(), demo_catwalk_conversation());
-        conversations.insert("workstation:sentinel".into(), demo_sentinel_conversation());
+        conversations.insert(
+            "assistant".into(),
+            demo_timed(
+                demo_assistant_conversation(),
+                &[95, 94, 94, 94, 94, 93, 12, 11, 2],
+            ),
+        );
+        conversations.insert(
+            "catwalk".into(),
+            demo_timed(demo_catwalk_conversation(), &[40, 39, 39, 38]),
+        );
+        conversations.insert(
+            "workstation:sentinel".into(),
+            demo_timed(demo_sentinel_conversation(), &[7, 6]),
+        );
+
+        let mut avatars = HashMap::new();
+        avatars.insert(
+            "assistant".into(),
+            demo_avatar(BotAvatarKind::Mark, FaceColor::White),
+        );
+        avatars.insert(
+            "catwalk".into(),
+            demo_avatar(BotAvatarKind::Face, FaceColor::Violet),
+        );
+        avatars.insert(
+            "workstation:sentinel".into(),
+            demo_avatar(BotAvatarKind::Face, FaceColor::Teal),
+        );
+        let mut focus = HashMap::new();
+        focus.insert("assistant".into(), (true, false));
 
         Self {
             bots,
@@ -902,10 +1141,43 @@ impl BotsState {
             composer: TextEdit::new(""),
             expanded_rows: HashSet::new(),
             picker_open: false,
+            avatars,
+            focus,
+            menu_open: false,
+            busy: false,
             subscribed_process: None,
             loaded: true,
             settings_in_flight: false,
         }
+    }
+}
+
+/// Stamp demo rows `minutes_ago` before now, so the chat shows its runs and times.
+fn demo_timed(mut rows: Vec<BotMessage>, minutes_ago: &[i64]) -> Vec<BotMessage> {
+    let now = super::routines::now_secs();
+    for (row, ago) in rows.iter_mut().zip(minutes_ago) {
+        row.row.created_at = Some(super::routines::format_iso(now - ago * 60));
+    }
+    rows
+}
+
+fn demo_avatar(kind: BotAvatarKind, color: FaceColor) -> BotAvatar {
+    BotAvatar {
+        kind,
+        look: ProfileLook {
+            color,
+            shape: FaceShape::Squircle,
+            finish: FaceFinish::Soft,
+            marking: FaceMarking::None,
+            eyes: FaceEyes::Dots,
+            mouth: FaceMouth::Smile,
+            cheeks: false,
+            hat: FaceHat::None,
+            accent: color,
+            idle: FaceIdle::Blink,
+        },
+        emoji: None,
+        picture: None,
     }
 }
 

@@ -8,9 +8,9 @@ use rune_kit::{ComboboxOption, Kit, Placement, TextArea};
 
 use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
+use crate::state::AppState;
 use crate::state::palette::harness_label;
 use crate::state::shell::preset_models;
-use crate::state::AppState;
 
 /// `max-w-[40rem]` hero form.
 pub const HERO_MAX_W: f32 = 640.0;
@@ -18,7 +18,34 @@ pub const HERO_MAX_W: f32 = 640.0;
 const FAN_ITEM: f32 = 40.0;
 const FAN_CURRENT: f32 = 52.0;
 
-fn fan_item(harness: HarnessId, current: bool) -> El {
+/// `.item::after`: the harness's name floating `top: -14px` over its tile, out of flow so the
+/// fan stays 52px tall. The current one shows (in the foreground once there is a choice);
+/// a sibling's shows while it is hovered or focused.
+fn fan_name(harness: HarnessId, current: bool, open: bool) -> El {
+    let c = ds::c();
+    let label = text(harness_label(harness.as_str()))
+        .font(ty::host_badge())
+        .color(if current && open {
+            c.primary
+        } else {
+            c.text_muted
+        })
+        .single_line()
+        .a11y_hidden();
+    let label = if current {
+        label
+    } else {
+        label.group_opacity(0.0, 1.0)
+    };
+    row()
+        .key(format!("hero-fan-name-{}", harness.as_str()))
+        .pin(Some(-40.0), Some(-14.0), Some(-40.0), None)
+        .h(15.0)
+        .center()
+        .child(label)
+}
+
+fn fan_item(harness: HarnessId, current: bool, open: bool) -> El {
     let c = ds::c();
     let glyph = icons::harness_icon(harness.as_str());
     if current {
@@ -30,6 +57,7 @@ fn fan_item(harness: HarnessId, current: bool) -> El {
             .h(FAN_CURRENT)
             .radius(r::XL)
             .center()
+            .children(open.then(|| fan_name(harness, true, open)))
             .child(icon(glyph, 40.0).color(c.primary));
     }
     col()
@@ -37,16 +65,18 @@ fn fan_item(harness: HarnessId, current: bool) -> El {
         .w(FAN_ITEM)
         .h(FAN_CURRENT)
         .center()
+        .hover_group()
+        .child(fan_name(harness, false, open))
         .child(
             row()
                 .role("button")
                 .focusable(true)
                 .label(format!("Use {}", harness_label(harness.as_str())))
-                .help(harness_label(harness.as_str()))
                 .w(36.0)
                 .h(36.0)
                 .radius(r::MD)
                 .center()
+                .fill(Color::TRANSPARENT)
                 .hover_fill(c.muted)
                 .press_fill(c.muted)
                 .press_scale(0.94)
@@ -54,38 +84,33 @@ fn fan_item(harness: HarnessId, current: bool) -> El {
                     tx.instant();
                     st.choose_launch_harness(harness);
                 })
-                .child(icon(glyph, 20.0).color(c.text_muted.alpha(0.70))),
+                .child(
+                    icon(glyph, 20.0)
+                        .color(c.text_muted.alpha(0.70))
+                        .group_color(c.primary),
+                ),
         )
 }
 
 /// `HarnessFan.vue`: the chosen CLI's 52px tile centred, siblings 40px wide at 70% either side,
-/// its name above in 11.5px.
+/// and the hovered or chosen name floating above without adding to the fan's 52px height.
 fn harness_fan(current: HarnessId, harnesses: &[HarnessId]) -> El {
-    let c = ds::c();
     let index = harnesses.iter().position(|h| *h == current).unwrap_or(0);
-    let before = harnesses[..index].iter().map(|h| fan_item(*h, false));
-    let after = harnesses[index + 1..].iter().map(|h| fan_item(*h, false));
+    let open = harnesses.len() > 1;
+    let before = harnesses[..index].iter().map(|h| fan_item(*h, false, open));
+    let after = harnesses[index + 1..]
+        .iter()
+        .map(|h| fan_item(*h, false, open));
     // Both wings take the wider side's width so the current tile lands exactly centred.
-    let wing = index.max(harnesses.len() - index - 1) as f32 * FAN_ITEM;
-    col()
-        .key("hero-fan")
-        .w_full()
-        .items_center()
-        .gap(2.0)
-        .child(
-            text(harness_label(current.as_str()))
-                .font(ty::host_badge())
-                .color(if harnesses.len() > 1 { c.primary } else { c.text_muted })
-                .single_line(),
-        )
-        .child(
-            row()
-                .h(FAN_CURRENT)
-                .center_y()
-                .child(row().w(wing).justify_end().children(before))
-                .child(fan_item(current, true))
-                .child(row().w(wing).children(after)),
-        )
+    let wing = index.max(harnesses.len().saturating_sub(index + 1)) as f32 * FAN_ITEM;
+    col().key("hero-fan").w_full().items_center().child(
+        row()
+            .h(FAN_CURRENT)
+            .center_y()
+            .child(row().w(wing).justify_end().children(before))
+            .child(fan_item(current, true, open))
+            .child(row().w(wing).children(after)),
+    )
 }
 
 fn round_icon_button(
@@ -98,7 +123,11 @@ fn round_icon_button(
     let c = ds::c();
     let (fill, fg) = if primary {
         (
-            if enabled { c.primary } else { c.primary.alpha(0.50) },
+            if enabled {
+                c.primary
+            } else {
+                c.primary.alpha(0.50)
+            },
             c.primary_fg,
         )
     } else {
@@ -127,7 +156,9 @@ fn round_icon_button(
     b
 }
 
-/// A `LaunchTargetPickers` ghost trigger (`h-8 px-2 text-xs`, leading glyph, `ChevronsUpDown`).
+/// A `LaunchTargetPickers` / `IntegratedControlPicker` ghost trigger: `h-8 max-w-56 gap-1.5
+/// px-2 text-xs font-medium text-muted-foreground hover:text-foreground`, its leading glyph and
+/// a `ChevronsUpDown` at 60%.
 fn picker_trigger(label: String, lead: Option<El>, open: bool) -> El {
     let c = ds::c();
     row()
@@ -136,11 +167,13 @@ fn picker_trigger(label: String, lead: Option<El>, open: bool) -> El {
         .label(label.clone())
         .h(sz::BTN_SM)
         .min_w(0.0)
-        .max_w(220.0)
+        .max_w(224.0)
         .px(8.0)
         .gap(6.0)
         .radius(r::MD)
         .center_y()
+        .hover_group()
+        .fill(if open { c.muted } else { Color::TRANSPARENT })
         .hover_fill(c.muted)
         .press_fill(c.muted)
         .children(lead)
@@ -148,10 +181,20 @@ fn picker_trigger(label: String, lead: Option<El>, open: bool) -> El {
             text(label)
                 .font(ty::compact())
                 .color(if open { c.primary } else { c.text_muted })
+                .group_color(c.primary)
                 .min_w(0.0)
                 .truncate(),
         )
         .child(icon(&icons::CHEVRONS_UP_DOWN, 12.0).color(c.text_muted.alpha(0.60)))
+}
+
+/// `Default model` for the CLI's own choice (`DEFAULT`), else the model's name.
+fn model_label(label: &str, model: Option<&str>) -> String {
+    if model.is_none() {
+        "Default model".to_owned()
+    } else {
+        label.to_owned()
+    }
 }
 
 fn dot_separator() -> El {
@@ -167,7 +210,9 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
     let menu_w = if mobile { 300.0 } else { 256.0 };
     let mut items: Vec<El> = Vec::new();
 
-    // Preset (model) — the composer selectors in the Vue hero.
+    // Model — `NewConversation.vue` `modelSelector`: the CLI's own default, then its models.
+    // (The Profile picker hides with one profile, and Rune has no saved profiles to offer;
+    // Thinking needs a chosen-reasoning field the launch state doesn't carry yet.)
     let presets = preset_models(s.shell.launch_harness);
     if presets.len() > 1 {
         let current = s.shell.launch_preset.min(presets.len() - 1);
@@ -175,39 +220,37 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             .iter()
             .enumerate()
             .map(|(i, (label, model))| {
-                let mut o = ComboboxOption::new(i.to_string(), *label);
+                let mut o = ComboboxOption::new(i.to_string(), model_label(label, *model));
                 if let Some(m) = model {
                     o = o.detail(*m);
                 }
                 o
             })
             .collect();
-        let label = presets[current].0.to_owned();
+        let label = model_label(presets[current].0, presets[current].1);
         let open = s.nav.launcher.preset_combo.is_open();
-        items.push(
-            components::searchable_select(
-                "hero-preset",
-                &s.nav.launcher.preset_combo,
-                &options,
-                |st: &mut AppState| &mut st.nav.launcher.preset_combo,
-                Some(&current.to_string()),
-                "Preset",
-                "Search presets…",
-                menu_w,
-                Placement::Bottom,
-                Some(picker_trigger(label, None, open)),
-                None,
-                |st: &mut AppState, v, _| {
-                    st.shell.launch_preset = v.parse().unwrap_or(0);
-                },
-                k,
-                layer,
-            ),
-        );
+        items.push(components::searchable_select(
+            "hero-model",
+            &s.nav.launcher.preset_combo,
+            &options,
+            |st: &mut AppState| &mut st.nav.launcher.preset_combo,
+            Some(&current.to_string()),
+            "Model",
+            "Search model…",
+            menu_w,
+            Placement::Bottom,
+            Some(picker_trigger(label, None, open)),
+            None,
+            |st: &mut AppState, v, _| {
+                st.shell.launch_preset = v.parse().unwrap_or(0);
+            },
+            k,
+            layer,
+        ));
     }
 
-    // Project — leads with its logo; shown when there is more than one target.
-    if let Some(project) = s.active_project() {
+    // Project — leads with its logo; `showProjectPicker` hides it with only one target.
+    if let Some(project) = s.active_project().filter(|_| s.projects.len() > 1) {
         let options: Vec<ComboboxOption> = s
             .projects
             .iter()
@@ -232,7 +275,12 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             Placement::Bottom,
             Some(picker_trigger(
                 project.name.clone(),
-                Some(components::avatar_tile(&project.name, 14.0)),
+                Some(components::project_logo(
+                    &project.id,
+                    &project.name,
+                    project.kind,
+                    13.0,
+                )),
                 open,
             )),
             None,
@@ -255,9 +303,11 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
         .collect();
     if !worktrees.is_empty() {
         let mut options = vec![ComboboxOption::new("", "Project checkout")];
-        options.extend(worktrees.iter().map(|w| {
-            ComboboxOption::new(w.id.clone(), w.branch.clone()).detail(w.path.clone())
-        }));
+        options.extend(
+            worktrees.iter().map(|w| {
+                ComboboxOption::new(w.id.clone(), w.branch.clone()).detail(w.path.clone())
+            }),
+        );
         let current = s.shell.launch_worktree.clone().unwrap_or_default();
         let label = worktrees
             .iter()
@@ -316,7 +366,8 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .key("hero-form")
         .w_full()
         .max_w(HERO_MAX_W)
-        .px(if mobile { 4.0 } else { 16.0 })
+        // `max-w-[40rem] px-4 pb-4 pt-6 sm:pt-4`.
+        .px(16.0)
         .pt(if mobile { 24.0 } else { 16.0 })
         .pb(16.0)
         .self_center();
@@ -375,7 +426,13 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .min_w(0.0)
             .self_center();
 
-        let mut send = round_icon_button("hero-send", &icons::ARROW_UP, "Send message", true, can_send);
+        let mut send = round_icon_button(
+            "hero-send",
+            &icons::ARROW_UP,
+            "Send message",
+            true,
+            can_send,
+        );
         if can_send {
             send = send.on_press_tx(|st: &mut AppState, tx| {
                 tx.instant();
@@ -386,8 +443,9 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         let card = row()
             .key("hero-card")
             .w_full()
-            .padding(if mobile { 6.0 } else { 8.0 })
-            .gap(if mobile { 4.0 } else { 6.0 })
+            // `flex items-end gap-1.5 p-2` at every width.
+            .padding(8.0)
+            .gap(6.0)
             .items_end()
             .radius(r::HERO)
             .fill(c.composer_bg)
@@ -404,15 +462,20 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .child(send);
 
         form = form
-            .child(col().w_full().pb(14.0).child(harness_fan(current, &harnesses)))
+            // `pb-3.5` under the fan; the floating name sits in the form's top padding.
+            .child(
+                col()
+                    .w_full()
+                    .pb(14.0)
+                    .child(harness_fan(current, &harnesses)),
+            )
             .child(card)
-            .children(s.shell.launch_error.clone().map(|err| {
-                text(err)
-                    .font(ty::caption())
-                    .color(c.danger)
-                    .pt(8.0)
-                    .wrap()
-            }))
+            .children(
+                s.shell
+                    .launch_error
+                    .clone()
+                    .map(|err| text(err).font(ty::caption()).color(c.danger).pt(8.0).wrap()),
+            )
             .child(target_pickers(s, k, mobile, layer));
     }
 
