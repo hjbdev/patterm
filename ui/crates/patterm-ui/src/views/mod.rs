@@ -1507,7 +1507,7 @@ mod verification {
                 if vw >= 640.0 {
                     let want = match which {
                         ContextPopover::Add => 224.0,
-                        ContextPopover::Scratchpads => 288.0,
+                        ContextPopover::Scratchpads => 320.0,
                         _ => crate::ds::sz::CONTEXT_POPOVER_W,
                     };
                     assert!((pop.target[2] - want).abs() < 1.0, "{key} width");

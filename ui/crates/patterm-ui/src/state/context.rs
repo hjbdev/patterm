@@ -518,9 +518,7 @@ impl AppState {
         self.context.loaded_key = None;
         self.context.session_key = None;
         self.ensure_context_loaded();
-        if self.context.sidebar_open {
-            self.ensure_session_context_loaded();
-        }
+        self.ensure_session_context_loaded();
     }
 
     /// Called when the selected project changes.
@@ -540,9 +538,7 @@ impl AppState {
         self.context.session_worktrees.clear();
         self.context.references.clear();
         self.context.error = None;
-        if self.context.sidebar_open {
-            self.ensure_session_context_loaded();
-        }
+        self.ensure_session_context_loaded();
     }
 
     /// Drop live reads after a reconnect; demo data stays put.
@@ -1124,9 +1120,7 @@ impl AppState {
                 self.context_bump();
                 if self.conn == ConnState::Live {
                     self.ensure_context_loaded();
-                    if self.context.sidebar_open {
-                        self.ensure_session_context_loaded();
-                    }
+                    self.ensure_session_context_loaded();
                 }
                 return;
             }
@@ -1201,9 +1195,7 @@ impl AppState {
         if id.starts_with("ctxw:") || id.starts_with("ctxr:") {
             self.context_bump();
             self.ensure_context_loaded();
-            if self.context.sidebar_open {
-                self.ensure_session_context_loaded();
-            }
+            self.ensure_session_context_loaded();
             if id.starts_with("ctxr:") {
                 self.context.notice = Some("Conversation resumed".into());
             }
