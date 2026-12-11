@@ -240,8 +240,15 @@ export class McpServerActions {
       ]);
       // A server redeployed without tools/list_changed would otherwise keep
       // serving agents its old catalogue until the connection closes.
-      if (server.enabled && this.options.hub) {
-        await this.options.hub.listTools(server.id, { refresh: true }).catch(() => undefined);
+      const hub = this.options.hub;
+      if (server.enabled && hub) {
+        const listed = await hub.listTools(server.id, { refresh: true }).catch(() => null);
+        // A connection to an older process, such as a stdio server upgraded
+        // on disk, still lists the old tools: reconnect.
+        if (listed?.map((tool) => tool.name).join('\n') !== tools.join('\n')) {
+          hub.invalidate(server.id);
+          await hub.listTools(server.id).catch(() => undefined);
+        }
         this.options.onChanged?.();
       }
       return { ok: true, tools, error: null };

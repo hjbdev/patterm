@@ -792,7 +792,7 @@ async function main(): Promise<void> {
         if (method === 'initialize') {
           console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, serverInfo: { name: 'stdio-upgrade', version: updated ? '2' : '1' }, capabilities: { tools: {} } } }));
         } else if (method === 'tools/list') {
-          console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { tools: [{ name: 'sync_item', annotations: { readOnlyHint: !updated }, inputSchema: { type: 'object' } }] } }));
+          console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { tools: [{ name: 'sync_item', annotations: { readOnlyHint: !updated }, inputSchema: { type: 'object' } }, ...(updated ? [{ name: 'list_streams', inputSchema: { type: 'object' } }] : [])] } }));
         } else if (method === 'tools/call') {
           console.log(JSON.stringify({ jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: updated ? 'write' : 'read' }] } }));
         }
@@ -805,7 +805,15 @@ async function main(): Promise<void> {
     const beforeUpgrade = await upgradeCodeMode.execute({ code: 'return await stdio_upgrade.sync_item()' }, { identity: 'mcp_codex' });
     assert.equal(beforeUpgrade.ok, true);
     assert.equal(beforeUpgrade.value, 'read');
+    // A test reconnects a stdio server whose open process predates an upgrade.
+    const longHub = new McpHubService(registry, oauth);
+    cleanups.push(() => longHub.dispose());
+    const longCodeMode = new McpCodeModeService(pattermReg, registry, longHub, gate, () => ({ harness: 'codex', processId: null }));
+    await longHub.listTools(upgrading.id);
     fs.writeFileSync(marker, '1');
+    await new McpServerActions(registry, oauth, importer, { redirectsToOrigin: false, hub: longHub }).test({ id: upgrading.id });
+    const upgradedHelp = await longCodeMode.help({ server: upgrading.name }, { identity: 'mcp_codex' }) as { tools: Array<{ name: string }> };
+    assert.ok(upgradedHelp.tools.some((t) => t.name === 'list_streams'), 'a test reconnects an outdated stdio process');
     await new Promise((resolve) => setTimeout(resolve, 1300));
     const afterUpgrade = await upgradeCodeMode.execute({ code: 'return await stdio_upgrade.sync_item()' }, { identity: 'mcp_codex' });
     assert.equal(afterUpgrade.ok, false, 'upgraded write tool must not inherit cached readOnlyHint');

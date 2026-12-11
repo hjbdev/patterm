@@ -155,8 +155,18 @@ pub async fn test(app: &App, id: &str) -> AppResult<McpTestResult> {
         },
     };
     if result.ok && config.enabled {
-        if let Err(error) = external.hub.list_tools(&row.id, true).await {
-            tracing::warn!(server = %row.id, %error, "could not refresh tools after a test");
+        let hub = &external.hub;
+        let current = hub
+            .list_tools(&row.id, true)
+            .await
+            .is_ok_and(|listed| listed.iter().map(|tool| &tool.name).eq(result.tools.iter()));
+        // A connection to an older process, such as a stdio server upgraded
+        // on disk, still lists the old tools: reconnect.
+        if !current {
+            hub.invalidate(&row.id);
+            if let Err(error) = hub.list_tools(&row.id, false).await {
+                tracing::warn!(server = %row.id, %error, "could not refresh tools after a test");
+            }
         }
         changed(app).await?;
     }
