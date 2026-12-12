@@ -1220,6 +1220,7 @@ fn server_badge(s: &AppState, sess: &SessionEntry) -> Option<El> {
         format!("{} running processes", owned.len())
     };
     let pty = first.pty_process_id.clone();
+    let project = first.project_id.clone();
     Some(
         row()
             .key(format!("sb-server-{}", sess.id))
@@ -1235,7 +1236,15 @@ fn server_badge(s: &AppState, sess: &SessionEntry) -> Option<El> {
             .hover_fill(c.chip_hover)
             .on_press_tx(move |st: &mut AppState, tx| {
                 tx.instant();
-                st.select_pty(&pty);
+                let full_page = st.tab == Tab::Terminal;
+                if st.selected_project_id.as_deref() != Some(project.as_str()) {
+                    st.select_project(&project);
+                }
+                if full_page {
+                    st.select_pty(&pty);
+                } else {
+                    st.select_drawer_pty(&pty);
+                }
             })
             .child(icon(&icons::SQUARE_TERMINAL, 12.0).color(c.text_muted))
             .child(

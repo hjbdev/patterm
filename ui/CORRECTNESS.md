@@ -2,6 +2,8 @@
 
 12 December 2026 · base `4058386fbc31d7d519777ed1ae18f06dc40b9929` · branch `patterm/rune-ui-spike`
 
+For current side-by-side checks, see the [isolated browser suite](parity/README.md). It includes commands to reproduce the notification and multiline task regressions.
+
 ## What passed
 
 234 tests passed in Europe/Berlin and 234 passed in UTC. These are the same 234 tests run twice. Four regressions failed when first run against the original implementation. The revised suite adds 14 tests in existing modules to the previous 220. The release browser client also ran in Chrome at 1280 × 800 and 390 × 844.

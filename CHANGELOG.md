@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- An isolated browser suite compares Vue and Rune with synthetic conversations, terminal events and network failures.
 - The Rune UI crate now has a Ctrl+K / Cmd+K command palette (local rows plus the server's `/api/commands` backend commands, with two-step confirmation), a New conversation hero launcher (harness fan, hero composer, preset/project/worktree pickers), and a richer sidebar: a Needs you filter, subagent family trees, All agents grouped by day, owned-server badges and pinned bots on the mode rail. The conversation header gains a goal line, a `+` context chip, and Worktrees and Todos popovers with diff stats and Pin/Tab actions.
 - The Rune UI crate now draws bots' faces from the same SVG as `ProfileFace.vue` (every shape, finish, marking, eye, mouth, cheek and hat), bot pictures and project logos from their data URLs, and reads bot settings on connect, so the assistant shows its face in every sidebar mode. One malformed bot or state no longer hides the whole bot list.
 - The Rune UI crate now has a Bots & Assistant tab: a shared bot picker (with paired-host and purview labels), per-bot grouped conversations without per-message avatars, a working ring on the active bot's badge, and optimistic sends that keep a failed turn with an inline Retry. Bot sessions from the hidden `bots` and `assistant` workbench projects are projected alongside regular projects instead of dropped, and bot settings, conversations and live `assistant-event` state use the existing `/api/settings/bots`, agent conversation and `patterm:agent:send` routes.
@@ -16,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Opening a running command from the Rune desktop sidebar keeps the conversation visible above the terminal drawer.
+- Switching conversations in Vue no longer tries to focus a discarded editor.
 - Clicking outside Rune’s desktop notifications and popovers closes them and activates the clicked control in one press.
 - Rune keeps multiline shell commands on one line in the background task list so they no longer overlap neighbouring rows.
 - Rune ignores repeated conversation updates and stale replies, preserves drafts on Back, saves the latest appearance choice and releases control when a terminal disappears.
