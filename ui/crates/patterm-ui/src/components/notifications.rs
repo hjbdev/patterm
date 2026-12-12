@@ -27,7 +27,7 @@ pub fn bell_button(s: &AppState) -> El {
     let c = ds::c();
     let count = s.shell.unread_total();
     let open = s.shell.notification_tray_open;
-    row()
+    let bell = row()
         .key("rail-bell")
         .role("button")
         .focusable(true)
@@ -50,7 +50,7 @@ pub fn bell_button(s: &AppState) -> El {
         .press_fill(if open { c.rail_active } else { c.chip_hover })
         .on_press_tx(|st: &mut AppState, tx| {
             tx.instant();
-            st.shell.notification_tray_open = !st.shell.notification_tray_open;
+            st.shell.notification_tray_open = true;
         })
         .child(icon(&icons::BELL, 18.0).color(if open { c.primary } else { c.text_muted }))
         .children((count > 0).then(|| {
@@ -73,7 +73,13 @@ pub fn bell_button(s: &AppState) -> El {
                     .color(c.surface)
                     .single_line(),
                 )
-        }))
+        }));
+    if open {
+        bell.on_press(|st: &mut AppState| st.shell.notification_tray_open = false)
+            .press_on_down()
+    } else {
+        bell
+    }
 }
 
 /// Lucide `shield-alert`, for permission requests.
@@ -403,7 +409,16 @@ pub fn desktop_panel(s: &AppState) -> El {
         .w(sz::NOTIF_POPOVER_W)
         .justify_end()
         .child(
-            popover_card("notif-panel", vec![list_header(s, true), list])
+            popover_card("notif-panel", vec![
+                rune_kit::headless::dialog_focus_shield(),
+                list_header(s, true),
+                list,
+            ])
+                .on_any_press(|st: &mut AppState, _, p, _| {
+                    if p.x < 0.0 || p.y < 0.0 || p.x >= p.w || p.y >= p.h {
+                        st.shell.notification_tray_open = false;
+                    }
+                })
                 .h(NOTIF_PANEL_H)
                 .shrink()
                 .min_h(0.0)

@@ -1909,6 +1909,63 @@ mod verification {
         settle(rt);
     }
 
+    #[test]
+    fn outside_press_switches_between_notifications_and_context_in_one_click() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        click(&mut rt, "rail-bell");
+        click(&mut rt, "notif-tab-unread");
+        assert!(rt.state.shell.notification_tray_open);
+        click(&mut rt, "conv-chip-add");
+        assert!(!rt.state.shell.notification_tray_open);
+        assert!(rt.state.nav.popover.is_some());
+        click(&mut rt, "rail-bell");
+        assert!(rt.state.shell.notification_tray_open);
+        assert!(rt.state.nav.popover.is_none());
+        click(&mut rt, "rail-bell");
+        assert!(!rt.state.shell.notification_tray_open);
+    }
+
+    #[test]
+    fn notification_tray_dismisses_on_empty_space_but_not_inside_its_bounds() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        click(&mut rt, "rail-bell");
+        let [x, y, w, _] = find_live(&rt, "notif-panel").unwrap().target;
+        rt.pointer_down(x + w * 0.5, y + 2.0);
+        rt.pointer_up(x + w * 0.5, y + 2.0);
+        settle(&mut rt);
+        assert!(rt.state.shell.notification_tray_open);
+        rt.pointer_down(1278.0, 2.0);
+        rt.pointer_up(1278.0, 2.0);
+        settle(&mut rt);
+        assert!(!rt.state.shell.notification_tray_open);
+    }
+
+    #[test]
+    fn outside_press_reaches_bell_under_sidebar_popover() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        click(&mut rt, "rail-mode-btn-threads");
+        click(&mut rt, "sb-view-options");
+        assert!(rt.state.nav.sidebar.view_options_open);
+        click(&mut rt, "rail-bell");
+        assert!(!rt.state.nav.sidebar.view_options_open);
+        assert!(rt.state.shell.notification_tray_open);
+    }
+
+    #[test]
+    fn outside_press_on_trigger_does_not_reopen_the_popover() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        for key in ["conv-chip-add", "rail-bell"] {
+            click(&mut rt, key);
+            assert!(rt.state.nav.popover.is_some() || rt.state.shell.notification_tray_open);
+            let [x, y, w, h] = find_live(&rt, key).unwrap().target;
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.frame(1.0 / 60.0);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            settle(&mut rt);
+            assert!(!rt.state.shell.notification_tray_open && rt.state.nav.popover.is_none(), "{key}");
+        }
+    }
+
     fn rail_labels(rt: &Runtime<AppState>) -> Vec<String> {
         let rail = find_live(rt, "mode-rail").expect("mode rail mounted");
         let [rx, ry, rw, rh] = rail.target;

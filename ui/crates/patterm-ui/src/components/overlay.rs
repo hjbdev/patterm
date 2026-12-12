@@ -5,6 +5,27 @@ use rune::{Color, El, ScrollSpec, col, el, row, text};
 use crate::ds::{self, r, ty};
 use crate::motion;
 
+/// Outside presses close the popover and still reach their original target.
+/// When that target is the open trigger, close on down too, so release cannot
+/// toggle the newly closed popover back open.
+pub fn popover<S: 'static>(
+    key: impl Into<String>,
+    trigger: El,
+    open: bool,
+    close: fn(&mut S),
+) -> rune_kit::Popover {
+    let trigger = if open {
+        trigger.on_press(close).press_on_down()
+    } else {
+        trigger
+    };
+    rune_kit::Popover::new(key)
+        .trigger(trigger)
+        .open(open)
+        .non_blocking_dismiss(true)
+        .on_close(close)
+}
+
 /// Raised popover container matching `PopoverContent.vue` (`bg-popover #1C1C1C`,
 /// `1px solid #27272A`, `rounded-md` 10.8px, `shadow-md`).
 pub fn popover_card(key: impl Into<String>, children: impl IntoIterator<Item = El>) -> El {

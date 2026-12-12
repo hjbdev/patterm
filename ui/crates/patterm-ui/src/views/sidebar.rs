@@ -3,7 +3,7 @@
 use patterm_protocol::notifications::NotificationUrgency;
 use rune::{Color, El, LoopSpec, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 use patterm_protocol::projects::ProjectKind;
-use rune_kit::{ComboboxOption, Kit, Placement, Popover};
+use rune_kit::{ComboboxOption, Kit, Placement};
 
 use crate::components;
 use crate::ds::{r, sz, ty};
@@ -218,9 +218,12 @@ fn project_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .child(icon(glyph, 16.0).color(c.text_muted))
             .child(text(label).font(ty::ui_row()).color(c.primary).single_line())
     };
-    Popover::new("sb-project-menu-pop")
-        .trigger(trigger)
-        .open(open)
+    crate::components::overlay::popover(
+        "sb-project-menu-pop",
+        trigger,
+        open,
+        |st: &mut AppState| st.project_menu_open = false,
+    )
         .placement(Placement::BottomEnd)
         .gutter(4.0)
         .width(208.0)
@@ -257,7 +260,6 @@ fn project_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                     },
                 )),
         )
-        .on_close(|st: &mut AppState| st.project_menu_open = false)
         .build(k, layer)
 }
 
@@ -497,9 +499,12 @@ pub fn view_options(
             false,
         ));
 
-    Popover::new(format!("{prefix}-view-options-pop"))
-        .trigger(trigger)
-        .open(open)
+    crate::components::overlay::popover(
+        format!("{prefix}-view-options-pop"),
+        trigger,
+        open,
+        |st: &mut AppState| st.close_sidebar_view_options(),
+    )
         .placement(Placement::BottomStart)
         .gutter(4.0)
         .width(256.0)
@@ -508,7 +513,6 @@ pub fn view_options(
         .backdrop_blur(0.0)
         .label("View options")
         .child(body)
-        .on_close(|st: &mut AppState| st.close_sidebar_view_options())
         .build(k, layer)
 }
 

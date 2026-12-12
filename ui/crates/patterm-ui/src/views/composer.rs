@@ -17,7 +17,7 @@ use rune::{
     Color, El, GrowthSpec, LineCap, LoopSpec, PillStyle, ScrollSpec, Shape, TextStyle, col, el,
     icon, row, spacer, text,
 };
-use rune_kit::{ComboboxOption, Kit, Placement, Popover, PopupItem, TextArea};
+use rune_kit::{ComboboxOption, Kit, Placement, PopupItem, TextArea};
 use rune_theme_opencode::icons as glyphs;
 
 use crate::components;
@@ -756,9 +756,12 @@ fn goal_chip(
     }
 
     Some(
-        Popover::new("conv-goal")
-            .trigger(chip)
-            .open(open)
+        crate::components::overlay::popover(
+            "conv-goal",
+            chip,
+            open,
+            |st: &mut AppState| st.conversation.goal_open = false,
+        )
             .placement(Placement::TopStart)
             .gutter(6.0)
             .width(320.0)
@@ -767,7 +770,6 @@ fn goal_chip(
             .backdrop_blur(0.0)
             .label("Goal")
             .child(body)
-            .on_close(|st: &mut AppState| st.conversation.goal_open = false)
             .build(k, layer),
     )
 }

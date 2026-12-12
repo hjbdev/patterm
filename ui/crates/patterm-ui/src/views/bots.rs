@@ -15,7 +15,7 @@ use rune::{
     Color, Cx, El, GrowthSpec, Icon, Key, KeyEvent, LoopSpec, ScrollSpec, SurfaceFit, TextStyle,
     Transition, Tx, col, el, icon, row, text,
 };
-use rune_kit::{Kit, Loader, Markdown, MarkdownStyle, Placement, Popover, TextArea, glyphs};
+use rune_kit::{Kit, Loader, Markdown, MarkdownStyle, Placement, TextArea, glyphs};
 
 use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 use crate::ds::{self, r, sz, ty};
@@ -679,9 +679,12 @@ fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, layer: &mut Vec<El>) -> El
             );
     }
 
-    Popover::new("bot-menu")
-        .trigger(trigger)
-        .open(open)
+    crate::components::overlay::popover(
+        "bot-menu",
+        trigger,
+        open,
+        |st: &mut AppState| st.bots.menu_open = false,
+    )
         .placement(Placement::BottomEnd)
         .gutter(4.0)
         .width(192.0)
@@ -690,7 +693,6 @@ fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, layer: &mut Vec<El>) -> El
         .backdrop_blur(0.0)
         .label("Bot actions")
         .child(body)
-        .on_close(|st: &mut AppState| st.bots.menu_open = false)
         .build(k, layer)
 }
 

@@ -2,7 +2,7 @@
 
 use patterm_protocol::context::{ScratchpadStatus, TodoStatus};
 use rune::{Color, Cx, El, GrowthSpec, Icon, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
-use rune_kit::{Kit, Placement, Popover, TextInput};
+use rune_kit::{Kit, Placement, TextInput};
 
 use crate::components;
 use crate::components::chips::context_chip_state;
@@ -1039,9 +1039,12 @@ fn context_popover(
         // `ResponsivePopover.vue:20`: `w-80`.
         _ => 320.0,
     };
-    Popover::new(key)
-        .trigger(chip)
-        .open(is_open)
+    crate::components::overlay::popover(
+        key,
+        chip,
+        is_open,
+        |st: &mut AppState| st.close_context_popover(),
+    )
         .placement(Placement::BottomStart)
         .gutter(6.0)
         .width(width)
@@ -1071,7 +1074,6 @@ fn context_popover(
                         .children(rows),
                 ),
         )
-        .on_close(|st: &mut AppState| st.close_context_popover())
         .build(k, layer)
 }
 
