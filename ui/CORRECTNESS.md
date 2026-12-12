@@ -50,3 +50,32 @@ The last timestamp is 9 December in Berlin and 8 December in UTC. The day-groupi
 The original width was constant and the desktop diff tree always mounted. Rune runtime tests now measure both header and transcript at 680 and 1040 pixels, then separately switch review layout and confirm the desktop tree disappears without changing the selected file. Another test serialises the saved appearance, applies the response to a fresh client and checks the terminal cell metrics at 20 and 10 pixels and conversation sizes at 18 and 12 pixels. No live preferences were changed. Rune still uses bundled fonts. Family pickers and other Vue-only preferences are labelled accordingly.
 
 This work addresses the correctness findings. Separate parity work remains for terminal selection, scrollback and search, live media and figures, voice calls, the full host model catalogue and administrative workflows. No physical phone, GPU timing, paired host, real scheduled execution or provider delivery was tested. The browser evidence is synthetic and the Rust tests cover local state and rendering. The original preview and installed services were left alone.
+
+## Adversarial review of bb379827
+
+Six regression cases failed before their respective fixes. The seven Rune tests with
+`adversarial_` in their names also cover resize ordering. All run without a provider.
+
+- Returning through browser history within one project erased unsaved fields. The test now checks the same draft and search after returning.
+- Repeating one revision produced `onceonce`. Subscription now precedes the HTTP read. The client reconciles buffered events by epoch and revision, rejects obsolete requests and reads again on gaps. The test checks a single `once` and a delayed snapshot.
+- The agent composer assumed control before the server granted it. The test verifies that observing, claiming and losing control follow the server's ownership events.
+- Switching terminals inherited control. A late claim could also grant it to the wrong terminal. The test now includes a workbench update removing the final terminal, which previously left its subscription active.
+- A snapshot from the previous terminal replaced the selected grid. The protocol test rejects it. A separate test checks that subscribe and resize share an increasing sequence.
+- An older appearance reply could restore Narrow after Wide. Rune serialises saves and keeps the latest pending choice. The server test writes appearance settings, closes the database pools, reconstructs the server and checks the full saved record.
+
+Run from the branch root with the locked dependencies cached.
+
+```sh
+for zone in Europe/Berlin UTC; do
+  TZ="$zone" mbx test --manifest-path "$PWD/ui/Cargo.toml" --locked --offline || exit 1
+done
+CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0 mbx test --locked --offline -p patterm-server --test contract -- --exact \
+  settings_round_trip appearance_survives_reopening_the_server \
+  the_socket_keeps_its_lanes_gate_and_bounds bot_send_with_a_client_message_id_never_delivers_twice
+```
+
+All 241 Rune tests passed in each time zone and the release WASM built successfully. All four selected server contracts passed with isolated storage. The duplicate bot case uses a seeded message ID. It does not measure provider delivery.
+
+Chromium ran the release WASM against a synthetic server. Two copies of revision 13 rendered one `SINGLE-DELTA`. Switching between two sessions five times including the initial selection ended on the third result for the first session. The browser serialised the delayed reads, so the reordered reply check relies on the Rust regression. A draft stayed with its session, reload restored the other project, and Back from Settings restored the Library route at 390 × 844. Refreshing an empty search returned to the empty state.
+
+Closing the socket on send produced exactly one send request. Reconnection subscribed again, checked delivery with the original message ID and fetched the transcript. The unknown result showed Unconfirmed. Terminal subscription and resize requests used sequences 2 through 8. The grid settled at 114 × 40, 67 × 33, 49 × 45 and back to 114 × 40. These measurements cover browser requests. No physical PTY was exercised. The final change for removal of the last terminal was verified in the Rune runtime after this browser run.

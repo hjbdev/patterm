@@ -144,6 +144,9 @@ impl TerminalGrid {
 
     pub fn apply_parsed(&mut self, frame: ParsedFrame) -> bool {
         let same_process = self.process_id == frame.process_id;
+        if !same_process && !self.process_id.is_empty() {
+            return false;
+        }
         if same_process && frame.resize_seq < self.last_resize_seq {
             return false;
         }
@@ -650,6 +653,15 @@ mod tests {
             &[],
         );
         assert!(!grid.apply_bytes(&wrong_epoch_damage).unwrap());
+    }
+
+    #[test]
+    fn adversarial_late_snapshot_cannot_replace_the_selected_terminal() {
+        let mut grid = TerminalGrid::empty(4, 2);
+        grid.clear_for_process("pty_2");
+        let old = encode_test_frame(3, 0, 10, 1, 2, "pty_1", 4, 2, &[], &[]);
+        assert!(!grid.apply_bytes(&old).unwrap());
+        assert_eq!(grid.process_id, "pty_2");
     }
 
     #[test]

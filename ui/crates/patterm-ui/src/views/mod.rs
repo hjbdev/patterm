@@ -954,7 +954,7 @@ mod verification {
             };
             s.on_net_event(
                 NetEvent::RpcReply {
-                    id: "workbench".into(),
+                    id: "workbench:0".into(),
                     ok: true,
                     result: Some(serde_json::to_value(empty_snapshot).unwrap()),
                     error: None,
@@ -1016,7 +1016,7 @@ mod verification {
             };
             s.on_net_event(
                 NetEvent::RpcReply {
-                    id: "workbench".into(),
+                    id: "workbench:1".into(),
                     ok: true,
                     result: Some(serde_json::to_value(read).unwrap()),
                     error: None,
@@ -1421,6 +1421,80 @@ mod verification {
     fn chord(rt: &mut Runtime<AppState>, key: Key, mods: Mods) {
         rt.key(KeyEvent { key, mods });
         settle(rt);
+    }
+
+    #[test]
+    fn adversarial_agent_control_is_confirmed_by_the_server() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        rt.update(|s, tx| {
+            s.conn = crate::state::ConnState::Live;
+            let id = s.active_agent_process_id().unwrap().to_owned();
+            s.on_net_event(
+                NetEvent::ServerPush {
+                    kind: "terminal-control".into(),
+                    payload: serde_json::json!({"processId":id,"controlling":false}),
+                },
+                tx,
+            );
+            assert!(!s.conversation_controlling());
+            s.take_control();
+            assert!(!s.conversation_controlling());
+            s.on_net_event(
+                NetEvent::ServerPush {
+                    kind: "terminal-control".into(),
+                    payload: serde_json::json!({"processId":id,"controlling":true}),
+                },
+                tx,
+            );
+            assert!(s.conversation_controlling());
+        });
+    }
+
+    #[test]
+    fn adversarial_terminal_claim_cannot_grant_control_of_another_pty() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        rt.update(|s, tx| {
+            s.on_net_event(NetEvent::Connected, tx);
+            s.terminal_controlling = true;
+            s.select_pty("pty_other");
+            assert!(!s.terminal_controlling);
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: "__term_claim:pty_old".into(),
+                    ok: true,
+                    result: Some(serde_json::json!({"ok":true})),
+                    error: None,
+                },
+                tx,
+            );
+            assert!(!s.terminal_controlling);
+
+            // The workbench can lose its final PTY without a user switching tabs.
+            s.subscribed_pty_process = Some("pty_other".into());
+            s.terminal_controlling = true;
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: "workbench:0".into(),
+                    ok: true,
+                    result: Some(serde_json::to_value(WorkbenchRead::Snapshot {
+                        epoch: "e2".into(),
+                        version: 2,
+                        snapshot: WorkbenchSnapshot {
+                            projects: Vec::new(),
+                            harnesses: Vec::new(),
+                            sidebar_state: Default::default(),
+                            terminal_available: false,
+                        },
+                    }).unwrap()),
+                    error: None,
+                },
+                tx,
+            );
+            assert!(s.selected_pty_id.is_none());
+            assert!(s.subscribed_pty_process.is_none());
+            assert!(s.terminal_grid.process_id.is_empty());
+            assert!(!s.terminal_controlling);
+        });
     }
 
     #[test]

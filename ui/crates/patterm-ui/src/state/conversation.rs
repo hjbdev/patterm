@@ -35,6 +35,7 @@ impl AppState {
         if self.selected_session_id == next {
             return;
         }
+        self.unsubscribe_agent();
         if let Some(id) = self.selected_session_id.take() {
             let ui = &mut self.conversation;
             if !self.composer.text.is_empty()
@@ -75,6 +76,7 @@ impl AppState {
         self.composer = draft.editor;
         self.messages = draft.outgoing;
         self.conversation = draft.ui;
+        self.conversation.observing = self.conn != ConnState::Demo;
         self.conversation_error = None;
         self.conversation_loading = false;
         self.conversation_status = "idle".into();
@@ -116,6 +118,12 @@ impl AppState {
 #[derive(Default)]
 pub struct ConversationUiState {
     pub snapshot: Option<Snapshot>,
+    pub(super) subscription: String,
+    pub(super) control_seen: bool,
+    pub(super) reading: bool,
+    epoch: Option<String>,
+    buffered: Vec<ConversationEvents>,
+    refresh_again: bool,
     /// Chosen labels per `request:question` key (radio choice or checked boxes).
     pub answers: HashMap<String, Vec<String>>,
     /// Free-text drafts per `request:field` key.
@@ -1245,22 +1253,17 @@ impl AppState {
 
     /// Take control of the agent from another client.
     pub fn take_control(&mut self) {
-        if let (Some(net), Some(proc_id), true) = (
-            self.net.clone(),
-            self.active_agent_process_id().map(str::to_owned),
-            self.conn == ConnState::Live,
-        ) {
+        if self.conn == ConnState::Demo {
+            self.conversation.observing = false;
+        } else if self.conn == ConnState::Live
+            && let (Some(net), Some(process)) = (&self.net, self.active_agent_process_id())
+        {
             net.send(NetCommand::Rpc {
-                id: format!("agent_sub:{proc_id}"),
-                tool: "patterm:agent:subscribe".into(),
-                arguments: serde_json::json!({
-                    "process_id": proc_id,
-                    "subscribed": true,
-                    "snapshot": false,
-                }),
+                id: format!("agent_claim:{}", self.conversation.subscription),
+                tool: "patterm:terminal:take-control".into(),
+                arguments: serde_json::json!({"process_id":process}),
             });
         }
-        self.conversation.observing = false;
     }
 
     /// Resume a stopped agent's conversation in a new process (`agentWrite('restart')`).
@@ -1420,14 +1423,30 @@ impl AppState {
             self.active_agent_process_id().map(str::to_owned),
             self.conn == ConnState::Live,
         ) {
+            if self.conversation.reading {
+                self.conversation.refresh_again = true;
+                return;
+            }
+            self.conversation.reading = true;
+            self.conversation_read = self.conversation_read.wrapping_add(1);
             net.send(NetCommand::HttpGet {
-                id: format!("conv:{proc_id}"),
+                id: format!("conv:{}:{proc_id}", self.conversation_read),
                 path: format!("/api/agents/{}/conversation", url_encode_component(&proc_id)),
             });
         }
     }
 
-    /// Only a native echo can confirm delivery.
+    pub(super) fn finish_conversation_read(&mut self) {
+        let again = std::mem::take(&mut self.conversation.refresh_again);
+        for batch in std::mem::take(&mut self.conversation.buffered) {
+            self.apply_conversation_events(batch);
+        }
+        if again && !self.conversation.reading {
+            self.refresh_conversation();
+        }
+    }
+
+    /// Check the delivery record as well as the transcript.
     pub fn reconcile_delivery(&mut self) {
         if let Some(proc_id) = self.active_agent_process_id() {
             self.check_unconfirmed(proc_id);
@@ -1569,6 +1588,19 @@ impl AppState {
         self.conversation.close_all_pickers();
     }
 
+    fn unsubscribe_agent(&mut self) {
+        if self.conn == ConnState::Live
+            && let Some(previous) = self.subscribed_agent_process.take()
+            && let Some(net) = &self.net
+        {
+            net.send(NetCommand::Rpc {
+                id: format!("agent_unsub:{previous}"),
+                tool: "patterm:agent:subscribe".into(),
+                arguments: serde_json::json!({"process_id":previous, "subscribed":false}),
+            });
+        }
+    }
+
     pub(crate) fn fetch_and_subscribe_agent(&mut self, net: NetClient, proc_id: &str) {
         if self.subscribed_agent_process.as_deref() == Some(proc_id) {
             return;
@@ -1577,23 +1609,20 @@ impl AppState {
         // Session switches already reset the transcript. A reconnect keeps unresolved sends.
         self.conversation_loading = true;
         self.conversation_error = None;
-        if let Some(prev) = self.subscribed_agent_process.take() {
-            net.send(NetCommand::Rpc {
-                id: format!("agent_unsub:{prev}"),
-                tool: "patterm:agent:subscribe".into(),
-                arguments: serde_json::json!({
-                    "process_id": prev,
-                    "subscribed": false,
-                }),
-            });
-        }
+        self.unsubscribe_agent();
         self.subscribed_agent_process = Some(proc_id.to_owned());
-        net.send(NetCommand::HttpGet {
-            id: format!("conv:{proc_id}"),
-            path: format!("/api/agents/{}/conversation", url_encode_component(proc_id)),
-        });
+        // Subscribe first so a delta cannot fall between the snapshot and the subscription.
+        // Keep the HTTP read separate so merely restoring a tab never wakes a sleeping agent.
+        self.conversation_read = self.conversation_read.wrapping_add(1);
+        let ui = &mut self.conversation;
+        ui.subscription = format!("{}:{proc_id}", self.conversation_read);
+        ui.observing = true;
+        ui.control_seen = false;
+        ui.reading = false;
+        ui.refresh_again = false;
+        ui.buffered.clear();
         net.send(NetCommand::Rpc {
-            id: format!("agent_sub:{proc_id}"),
+            id: format!("agent_sub:{}", ui.subscription),
             tool: "patterm:agent:subscribe".into(),
             arguments: serde_json::json!({
                 "process_id": proc_id,
@@ -1607,6 +1636,16 @@ impl AppState {
         if self.active_agent_process_id() != Some(&conv.process_id) {
             return;
         }
+        if self.conversation.epoch.as_ref() == Some(&conv.epoch)
+            && self
+                .conversation
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| s.revision > conv.snapshot.revision)
+        {
+            return;
+        }
+        self.conversation.epoch = Some(conv.epoch);
         self.conversation_loading = false;
         self.conversation_error = None;
         self.conversation.responding.clear();
@@ -1669,8 +1708,39 @@ impl AppState {
         if self.active_agent_process_id() != Some(&events.process_id) {
             return;
         }
+        if self.conversation.reading {
+            if self.conversation.buffered.len() < 128 {
+                self.conversation.buffered.push(events);
+            } else {
+                self.conversation.refresh_again = true;
+            }
+            return;
+        }
+        if events.resync
+            || self
+                .conversation
+                .epoch
+                .as_ref()
+                .is_some_and(|epoch| *epoch != events.epoch)
+        {
+            self.refresh_conversation();
+            return;
+        }
         let mut needs_snapshot = false;
         for ev in events.events {
+            if matches!(ev.change, Change::Reconnecting) {
+                continue;
+            }
+            if matches!(ev.change, Change::Pending | Change::Tasks { .. }) {
+                needs_snapshot = true;
+            }
+            if let Some(snapshot) = &mut self.conversation.snapshot {
+                if ev.revision <= snapshot.revision {
+                    continue;
+                }
+                needs_snapshot |= ev.revision > snapshot.revision.saturating_add(1);
+                snapshot.revision = ev.revision;
+            }
             match ev.change {
                 Change::Replace { message } => {
                     // The native echo of an optimistically sent prompt replaces it.
@@ -1726,20 +1796,7 @@ impl AppState {
 
         // Pending requests, the queue, the goal and tasks changed: read a fresh snapshot.
         if needs_snapshot {
-            if let (Some(net), Some(proc_id)) = (
-                self.net.clone(),
-                self.active_agent_process_id().map(str::to_owned),
-            ) {
-                if self.conn == ConnState::Live {
-                    net.send(NetCommand::HttpGet {
-                        id: format!("conv:{proc_id}"),
-                        path: format!(
-                            "/api/agents/{}/conversation",
-                            url_encode_component(&proc_id)
-                        ),
-                    });
-                }
-            }
+            self.refresh_conversation();
         }
     }
 }

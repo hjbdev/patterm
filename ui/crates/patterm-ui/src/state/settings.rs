@@ -487,6 +487,10 @@ pub struct SettingsUiState {
     pub error: Option<String>,
     loaded: bool,
     appearance_loaded: bool,
+    appearance_generation: u64,
+    appearance_saving: bool,
+    appearance_dirty: bool,
+    appearance_reload: bool,
     bots_loaded: bool,
     presets_loaded: bool,
     notifications_loaded: bool,
@@ -560,6 +564,10 @@ impl SettingsUiState {
             error: None,
             loaded: false,
             appearance_loaded: false,
+            appearance_generation: 0,
+            appearance_saving: false,
+            appearance_dirty: false,
+            appearance_reload: false,
             bots_loaded: false,
             presets_loaded: false,
             notifications_loaded: false,
@@ -1080,6 +1088,18 @@ impl AppState {
         }
     }
 
+    fn read_appearance(&mut self) {
+        if self.settings.appearance_saving {
+            self.settings.appearance_reload = true;
+            return;
+        }
+        self.settings.appearance_generation = self.settings.appearance_generation.wrapping_add(1);
+        self.settings_get(
+            &format!("appearance:{}", self.settings.appearance_generation),
+            "/api/settings/appearance",
+        );
+    }
+
     fn settings_get(&self, id: &str, path: &str) {
         self.settings_send(NetCommand::HttpGet {
             id: format!("settings:{id}"),
@@ -1136,7 +1156,7 @@ impl AppState {
         }
         self.settings.loaded = true;
         self.settings.error = None;
-        self.settings_get("appearance", "/api/settings/appearance");
+        self.read_appearance();
         self.settings_get("labels", "/api/settings/status-labels");
         self.settings_get("bots", "/api/settings/bots");
         self.settings_get("harnesses", "/api/harnesses");
@@ -1153,6 +1173,9 @@ impl AppState {
     pub(crate) fn settings_on_connected(&mut self) {
         self.settings.loaded = false;
         self.settings.appearance_loaded = false;
+        self.settings.appearance_saving = false;
+        self.settings.appearance_dirty = false;
+        self.settings.appearance_reload = false;
         self.settings.bots_loaded = false;
         self.settings.presets_loaded = false;
         self.settings.notifications_loaded = false;
@@ -1161,7 +1184,7 @@ impl AppState {
         if self.tab == Tab::Settings {
             self.ensure_settings_loaded();
         } else if self.settings_live() {
-            self.settings_get("appearance", "/api/settings/appearance");
+            self.read_appearance();
         }
     }
 
@@ -1178,7 +1201,7 @@ impl AppState {
         }
         if self.tab != Tab::Settings {
             if settings_changed && self.settings_live() {
-                self.settings_get("appearance", "/api/settings/appearance");
+                self.read_appearance();
             }
             self.settings.loaded = false;
             return;
@@ -1187,7 +1210,7 @@ impl AppState {
             return;
         }
         if settings_changed {
-            self.settings_get("appearance", "/api/settings/appearance");
+            self.read_appearance();
             self.settings_get("labels", "/api/settings/status-labels");
             self.settings_get("bots", "/api/settings/bots");
             self.settings_get("harnesses", "/api/harnesses");
@@ -1211,6 +1234,32 @@ impl AppState {
         error: Option<String>,
     ) {
         let kind = id.strip_prefix("settings:").unwrap_or(id);
+        let mut reload = false;
+        let kind = if let Some((op @ ("appearance" | "appearance_save"), generation)) =
+            kind.split_once(':')
+        {
+            if generation.parse().ok() != Some(self.settings.appearance_generation) {
+                return;
+            }
+            if op == "appearance_save" {
+                self.settings.appearance_saving = false;
+                reload = std::mem::take(&mut self.settings.appearance_reload);
+                if std::mem::take(&mut self.settings.appearance_dirty) && ok {
+                    // Preserve the newer draft instead of installing an older full settings record.
+                    self.settings.appearance_reload = reload;
+                    self.settings_save_appearance();
+                    return;
+                }
+            }
+            op
+        } else {
+            if matches!(kind, "appearance" | "appearance_save")
+                && self.settings.appearance_generation != 0
+            {
+                return;
+            }
+            kind
+        };
         if let Some(server) = kind.strip_prefix("mcp_test:") {
             // A failed test shows on its row, never as the page's error.
             let parsed = result
@@ -1246,7 +1295,7 @@ impl AppState {
                 "presets_save" => self.settings_get("presets", "/api/settings/harness-presets"),
                 "mcp_save" | "mcp_delete" => self.settings_get("mcp", "/api/mcp-servers"),
                 "unpair" => self.settings_get("hosts", "/api/hosts"),
-                "appearance_save" => self.settings_get("appearance", "/api/settings/appearance"),
+                "appearance_save" => self.read_appearance(),
                 "notifications_save" => {
                     self.settings_get("notifications", "/api/settings/notifications")
                 }
@@ -1273,6 +1322,12 @@ impl AppState {
                     st.terminal_font_custom = TextEdit::new(a.terminal_font.custom_family.as_str());
                     st.appearance = a;
                     st.appearance_loaded = true;
+                } else {
+                    st.error = Some("Invalid appearance settings".into());
+                    st.appearance_loaded = false;
+                }
+                if reload {
+                    self.read_appearance();
                 }
             }
             "labels" | "label_save" | "label_delete" => {
@@ -1402,12 +1457,24 @@ impl AppState {
         if self.settings_live() && !self.settings.appearance_loaded {
             self.settings.error =
                 Some("Still loading appearance settings — retrying from server".into());
-            self.settings_get("appearance", "/api/settings/appearance");
+            self.read_appearance();
             return;
         }
+        if !self.settings_live() {
+            return;
+        }
+        if self.settings.appearance_saving {
+            self.settings.appearance_dirty = true;
+            return;
+        }
+        self.settings.appearance_saving = true;
+        self.settings.appearance_generation = self.settings.appearance_generation.wrapping_add(1);
         let body = serde_json::to_value(&self.settings.appearance).ok();
         self.settings_send(NetCommand::HttpPut {
-            id: "settings:appearance_save".into(),
+            id: format!(
+                "settings:appearance_save:{}",
+                self.settings.appearance_generation
+            ),
             path: "/api/settings/appearance".into(),
             body,
         });
@@ -2458,6 +2525,50 @@ mod tests {
         ));
         s.conn = ConnState::Live;
         s
+    }
+
+    #[test]
+    fn adversarial_old_appearance_replies_cannot_undo_the_latest_choice() {
+        let mut s = live_connected();
+        s.settings.appearance_loaded = true;
+        s.settings_set_conversation_width(ConversationWidth::Narrow);
+        let first = serde_json::to_value(&s.settings.appearance).unwrap();
+        s.settings_set_conversation_width(ConversationWidth::Wide);
+        assert!(s.settings.appearance_dirty);
+        s.settings_on_net_reply(
+            "settings:appearance_save:1",
+            true,
+            Some(first.clone()),
+            None,
+        );
+        assert!(s.settings.appearance_saving);
+        assert_eq!(s.settings.appearance_generation, 2);
+        assert_eq!(
+            s.settings.appearance.conversation_width,
+            ConversationWidth::Wide
+        );
+        let second = serde_json::to_value(&s.settings.appearance).unwrap();
+        s.settings_on_net_reply("settings:appearance_save:2", true, Some(second), None);
+        assert!(!s.settings.appearance_saving);
+        s.settings_on_net_reply("settings:appearance:0", true, Some(first), None);
+        assert_eq!(
+            s.settings.appearance.conversation_width,
+            ConversationWidth::Wide
+        );
+    }
+
+    #[test]
+    fn adversarial_terminal_resize_sequences_increase_across_subscriptions() {
+        let mut s = live_connected();
+        s.select_pty("pty_a");
+        s.select_pty("pty_b");
+        let subscribed = s.terminal_subscribe_seq;
+        s.terminal_controlling = true;
+        s.update_terminal_layout(135, 49);
+        assert!(s.terminal_resize_seq > subscribed);
+        let resized = s.terminal_resize_seq;
+        s.select_pty("pty_a");
+        assert!(s.terminal_subscribe_seq > resized);
     }
 
     #[test]

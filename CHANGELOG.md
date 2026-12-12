@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rune ignores repeated conversation updates and stale replies, preserves drafts on Back, saves the latest appearance choice and releases control when a terminal disappears.
 - Rune keeps drafts and pending messages with their recipients, checks unconfirmed deliveries after reconnecting and blocks input while offline. Opening a thread switches to its project, reload restores the open page and phone navigation returns to the Library.
 - Rune loads project lists independently of session links, offers further pages and project history search, and resolves one-off schedules in the selected time zone. Attachment controls, offline licence notices, review layout and text sizing now work in the Rune client.
 

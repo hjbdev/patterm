@@ -21,6 +21,31 @@ impl TerminalProvider for AppState {
 }
 
 impl AppState {
+    pub(super) fn release_terminal(&mut self) {
+        self.terminal_control_seen = false;
+        self.terminal_controlling = false;
+        self.terminal_subscribe_seq = 0;
+        if let Some(previous) = self.subscribed_pty_process.take()
+            && let Some(net) = &self.net
+            && self.conn == ConnState::Live
+        {
+            net.send(NetCommand::Rpc {
+                id: format!("terminal_unsub:{previous}"),
+                tool: "patterm:terminal:subscribe".into(),
+                arguments: serde_json::json!({"process_id":previous, "subscribed":false}),
+            });
+        }
+    }
+
+    pub(super) fn set_terminal_control(&mut self, controlling: bool) {
+        let gained = controlling && !self.terminal_controlling;
+        self.terminal_controlling = controlling;
+        if gained {
+            // The pane may have changed size while waiting for ownership.
+            self.resize_controlled_terminal();
+        }
+    }
+
     pub fn ensure_terminal_subscribed(&mut self) {
         let Some(net) = self.net.clone() else { return };
         if self.conn != ConnState::Live {
@@ -32,9 +57,11 @@ impl AppState {
         if self.subscribed_pty_process.as_deref() == Some(&pty_id) {
             return;
         }
+        self.release_terminal();
         self.subscribed_pty_process = Some(pty_id.clone());
         self.terminal_grid.clear_for_process(&pty_id);
-        self.terminal_subscribe_seq = self.terminal_subscribe_seq.wrapping_add(1).max(1);
+        self.terminal_resize_seq = self.terminal_resize_seq.wrapping_add(1).max(1);
+        self.terminal_subscribe_seq = self.terminal_resize_seq;
         let (cols, rows) = self.terminal_cols_rows;
         net.send(NetCommand::TerminalSubscribe {
             process_id: pty_id,
@@ -49,6 +76,11 @@ impl AppState {
             return;
         }
         self.terminal_cols_rows = (cols, rows);
+        self.resize_controlled_terminal();
+    }
+
+    fn resize_controlled_terminal(&mut self) {
+        let (cols, rows) = self.terminal_cols_rows;
         if self.conn == ConnState::Live && self.terminal_controlling {
             if let (Some(net), Some(pty_id)) = (&self.net, &self.selected_pty_id) {
                 self.terminal_resize_seq = self.terminal_resize_seq.wrapping_add(1).max(1);

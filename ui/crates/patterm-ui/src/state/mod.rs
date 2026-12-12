@@ -87,7 +87,9 @@ pub struct AppState {
 
     pub terminal_grid: TerminalGrid,
     pub terminal_controlling: bool,
+    terminal_control_seen: bool,
     pub terminal_subscribe_seq: u32,
+    pub(crate) conversation_read: u64,
     pub terminal_resize_seq: u32,
     pub terminal_cols_rows: (u16, u16),
 
@@ -112,6 +114,7 @@ pub struct AppState {
     pub(crate) subscribed_pty_process: Option<String>,
     pub(crate) diff_loaded_for: Option<(String, DiffScope)>,
     held_workbench: Option<HeldWorkbench>,
+    workbench_generation: u64,
     workbench_fetch_in_flight: bool,
     workbench_fetch_dirty: bool,
     live_hydrated: bool,
@@ -164,7 +167,9 @@ impl AppState {
             password: TextEdit::new(""),
             terminal_grid: TerminalGrid::empty(92, 26),
             terminal_controlling: false,
-            terminal_subscribe_seq: 1,
+            terminal_control_seen: false,
+            terminal_subscribe_seq: 0,
+            conversation_read: 0,
             terminal_resize_seq: 1,
             terminal_cols_rows: (92, 26),
             diff_state,
@@ -185,6 +190,7 @@ impl AppState {
             subscribed_pty_process: None,
             diff_loaded_for: None,
             held_workbench: None,
+            workbench_generation: 0,
             workbench_fetch_in_flight: false,
             workbench_fetch_dirty: false,
             live_hydrated: true,
@@ -426,7 +432,9 @@ impl AppState {
             password: TextEdit::new(""),
             terminal_grid: TerminalGrid::sample_demo(),
             terminal_controlling: true,
-            terminal_subscribe_seq: 1,
+            terminal_control_seen: false,
+            terminal_subscribe_seq: 0,
+            conversation_read: 0,
             terminal_resize_seq: 1,
             terminal_cols_rows: (92, 26),
             diff_state,
@@ -452,6 +460,7 @@ impl AppState {
             subscribed_pty_process: None,
             diff_loaded_for: None,
             held_workbench: None,
+            workbench_generation: 0,
             workbench_fetch_in_flight: false,
             workbench_fetch_dirty: false,
             live_hydrated: false,
@@ -538,7 +547,12 @@ impl AppState {
                 .any(|s| s.id == *id && s.project_id == location.project)
         });
         self.tab = Tab::Conversation;
-        self.bind_project(&location.project, session);
+        if self.selected_project_id.as_ref() == Some(&location.project) {
+            self.switch_session(session);
+            self.ensure_session_context_loaded();
+        } else {
+            self.bind_project(&location.project, session);
+        }
         self.shell.mobile_section = location.section;
         self.mobile_screen = location.screen;
         self.nav.sidebar.all_agents = location.all;
@@ -686,8 +700,9 @@ impl AppState {
         {
             self.bind_pty(&pty_id);
         } else {
+            self.release_terminal();
             self.selected_pty_id = None;
-            self.subscribed_pty_process = None;
+            self.terminal_grid.clear_for_process("");
         }
         if let Some(wt_id) = self
             .worktrees
@@ -765,7 +780,7 @@ impl AppState {
         let changed = self.selected_pty_id.as_deref() != Some(pty_id);
         self.selected_pty_id = Some(pty_id.to_owned());
         if changed {
-            self.subscribed_pty_process = None;
+            self.release_terminal();
             self.terminal_grid.clear_for_process(pty_id);
         }
         if self.tab == Tab::Terminal {
@@ -860,10 +875,11 @@ impl AppState {
                 .map(HeldWorkbench::catchup_path)
                 .unwrap_or_else(|| "/api/workbench".to_owned())
         };
+        self.workbench_generation = self.workbench_generation.wrapping_add(1);
         self.workbench_fetch_in_flight = true;
         self.workbench_fetch_dirty = false;
         net.send(NetCommand::HttpGet {
-            id: "workbench".into(),
+            id: format!("workbench:{}", self.workbench_generation),
             path,
         });
     }
@@ -893,6 +909,8 @@ impl AppState {
                 if !self.live_hydrated {
                     self.clear_demo_state_for_live();
                 }
+                self.terminal_controlling = false;
+                self.conversation.observing = true;
                 self.context_invalidate();
                 self.settings_on_connected();
                 self.bots_on_connected();
@@ -909,6 +927,9 @@ impl AppState {
             }
             NetEvent::Disconnected { reason } => {
                 self.mark_delivery_interrupted();
+                self.conversation_read = self.conversation_read.wrapping_add(1);
+                self.terminal_controlling = false;
+                self.conversation.observing = true;
                 self.conn = ConnState::Disconnected;
                 self.conn_detail = reason;
                 self.subscribed_agent_process = None;
@@ -929,6 +950,61 @@ impl AppState {
                 result,
                 error,
             } => {
+                if let Some(key) = id.strip_prefix("conv:") {
+                    let Some((serial, process)) = key.split_once(':') else {
+                        return;
+                    };
+                    if serial.parse().ok() != Some(self.conversation_read)
+                        || self.active_agent_process_id() != Some(process)
+                        || self.conn != ConnState::Live
+                    {
+                        return;
+                    }
+                    self.conversation.reading = false;
+                    if let Some(conv) = result
+                        .filter(|_| ok)
+                        .and_then(|v| serde_json::from_value::<AgentConversation>(v).ok())
+                        .filter(|conv| conv.process_id == process)
+                    {
+                        self.apply_conversation(conv);
+                    } else {
+                        self.conversation_loading = false;
+                        self.conversation_error =
+                            Some(error.unwrap_or_else(|| "Conversation unavailable".into()));
+                    }
+                    self.finish_conversation_read();
+                    return;
+                }
+                if let Some(key) = id.strip_prefix("agent_sub:") {
+                    if key != self.conversation.subscription || self.conn != ConnState::Live {
+                        return;
+                    }
+                    let sub = result.filter(|_| ok).and_then(|v| {
+                        serde_json::from_value::<patterm_protocol::agents::AgentSubscribed>(v).ok()
+                    });
+                    if let Some(sub) = sub {
+                        if !self.conversation.control_seen {
+                            self.conversation.observing = !sub.controlling;
+                        }
+                        self.refresh_conversation();
+                    } else {
+                        self.conversation_loading = false;
+                        self.subscribed_agent_process = None;
+                        self.conversation.observing = true;
+                        self.conversation_error =
+                            Some(error.unwrap_or_else(|| "Subscription failed".into()));
+                    }
+                    return;
+                }
+                if let Some(key) = id.strip_prefix("agent_claim:") {
+                    // The server publishes the owner before acknowledging a claim. A later
+                    // owner change can already have superseded the acknowledgement.
+                    if !ok && key == self.conversation.subscription && self.conn == ConnState::Live
+                    {
+                        self.conversation_error = error;
+                    }
+                    return;
+                }
                 if id == "__sign_in" {
                     if ok {
                         self.auth_error = None;
@@ -953,7 +1029,13 @@ impl AppState {
                     self.on_upload_reply(attachment, ok, result, error);
                     return;
                 }
-                if id == "workbench" {
+                if let Some(serial) = id.strip_prefix("workbench:") {
+                    if serial.parse().ok() != Some(self.workbench_generation) {
+                        return;
+                    }
+                    if self.conn != ConnState::Live {
+                        return;
+                    }
                     self.workbench_fetch_in_flight = false;
                     let mut force_resync = false;
                     if ok {
@@ -1003,14 +1085,6 @@ impl AppState {
                     return;
                 }
                 if !ok {
-                    if let Some(proc_id) = id.strip_prefix("conv:") {
-                        if self.active_agent_process_id() == Some(proc_id) {
-                            self.conversation_loading = false;
-                            self.conversation_error =
-                                Some(error.unwrap_or_else(|| "Conversation unavailable".into()));
-                        }
-                        return;
-                    }
                     if id.starts_with("diff:") {
                         self.diff_loading = false;
                         self.diff_error = Some(
@@ -1047,10 +1121,6 @@ impl AppState {
                     if val["state"] == "accepted" {
                         self.confirm_delivery(mid);
                     }
-                } else if id.starts_with("conv:") {
-                    if let Ok(conv) = serde_json::from_value::<AgentConversation>(val) {
-                        self.apply_conversation(conv);
-                    }
                 } else if let Some(rest) = id.strip_prefix("diff:") {
                     if let Ok(summary) = serde_json::from_value::<DiffSummary>(val) {
                         self.note_worktree_stats(
@@ -1064,14 +1134,14 @@ impl AppState {
                     if let Ok(file) = serde_json::from_value::<DiffFileContents>(val) {
                         self.apply_diff_file(rest, file);
                     }
-                } else if id.starts_with("__term_sub:") {
-                    if let Ok(sub) = serde_json::from_value::<TerminalSubscribed>(val) {
-                        if self.selected_pty_id.as_deref() == Some(&sub.process_id) {
-                            self.terminal_controlling = sub.controlling;
-                        }
+                } else if let Some(seq) = id.strip_prefix("__term_sub:") {
+                    if seq.parse().ok() == Some(self.terminal_subscribe_seq)
+                        && !self.terminal_control_seen
+                        && let Ok(sub) = serde_json::from_value::<TerminalSubscribed>(val)
+                        && self.subscribed_pty_process.as_ref() == Some(&sub.process_id)
+                    {
+                        self.set_terminal_control(sub.ok && sub.controlling);
                     }
-                } else if id.starts_with("__term_claim:") {
-                    self.terminal_controlling = true;
                 }
             }
             NetEvent::ServerPush { kind, payload } => match kind.as_str() {
@@ -1101,7 +1171,12 @@ impl AppState {
                 "terminal-control" => {
                     if let Ok(ctrl) = serde_json::from_value::<ControlChange>(payload) {
                         if self.selected_pty_id.as_deref() == Some(&ctrl.process_id) {
-                            self.terminal_controlling = ctrl.controlling;
+                            self.terminal_control_seen = true;
+                            self.set_terminal_control(ctrl.controlling);
+                        }
+                        if self.active_agent_process_id() == Some(&ctrl.process_id) {
+                            self.conversation.control_seen = true;
+                            self.conversation.observing = !ctrl.controlling;
                         }
                     }
                 }
@@ -1121,7 +1196,12 @@ impl AppState {
                 _ => {}
             },
             NetEvent::TerminalFrame(bytes) => {
-                let _ = self.terminal_grid.apply_bytes(&bytes);
+                if self.conn == ConnState::Live
+                    && self.subscribed_pty_process.is_some()
+                    && self.subscribed_pty_process == self.selected_pty_id
+                {
+                    let _ = self.terminal_grid.apply_bytes(&bytes);
+                }
             }
         }
     }
@@ -1233,7 +1313,7 @@ impl AppState {
                 &p.pty_process_id == id && Some(&p.project_id) == self.selected_project_id.as_ref()
             })
         }) {
-            self.selected_pty_id = self
+            let replacement = self
                 .processes
                 .iter()
                 .find(|p| {
@@ -1241,6 +1321,12 @@ impl AppState {
                         && !p.pty_process_id.is_empty()
                 })
                 .map(|p| p.pty_process_id.clone());
+            if let Some(pty_id) = replacement {
+                self.bind_pty(&pty_id);
+            } else if self.selected_pty_id.take().is_some() || self.subscribed_pty_process.is_some() {
+                self.release_terminal();
+                self.terminal_grid.clear_for_process("");
+            }
         }
         if self.selected_worktree_id.as_ref().is_none_or(|id| {
             !self
@@ -1391,6 +1477,56 @@ mod tests {
         assert!(app.context.session_worktrees.is_empty());
         assert!(app.context.session_references.is_empty());
         assert!(app.messages.is_empty());
+    }
+
+    #[test]
+    fn adversarial_same_project_history_return_preserves_unsaved_fields() {
+        let mut app = AppState::demo();
+        app.context.todo_draft = TextEdit::new("not submitted");
+        app.context.history_query = TextEdit::new("private filter");
+        app.restore_location(crate::history::Location {
+            project: app.selected_project_id.clone().unwrap(),
+            session: app.selected_session_id.clone(),
+            tab: Tab::Conversation,
+            page: app.context.page,
+            section: MobileSection::Context,
+            screen: MobileScreen::Home,
+            all: false,
+            bot: None,
+            pty: None,
+            worktree: None,
+        });
+        assert_eq!(app.context.todo_draft.text, "not submitted");
+        assert_eq!(app.context.history_query.text, "private filter");
+    }
+
+    #[test]
+    fn adversarial_duplicate_stream_and_delayed_snapshot_do_not_rewind() {
+        let mut app = AppState::demo();
+        let process = app.active_agent_process_id().unwrap().to_owned();
+        let snapshot = ConversationUiState::demo_interactive().snapshot.unwrap();
+        let revision = snapshot.revision;
+        let conversation = AgentConversation {
+            process_id: process.clone(),
+            epoch: "origin".into(),
+            harness: "codex".into(),
+            capabilities: None,
+            snapshot,
+        };
+        app.apply_conversation(conversation.clone());
+        let delta: patterm_protocol::agents::ConversationEvents = serde_json::from_value(serde_json::json!({
+            "processId": process, "epoch":"origin", "resync":false,
+            "events":[{"revision":revision+1,"kind":"append","id":"row","delta":"once","messageKind":"text"}]
+        })).unwrap();
+        app.conversation.reading = true;
+        app.apply_conversation_events(delta.clone());
+        assert!(app.messages.is_empty());
+        app.conversation.reading = false;
+        app.finish_conversation_read();
+        app.apply_conversation_events(delta);
+        assert_eq!(app.messages.last().unwrap().text, "once");
+        app.apply_conversation(conversation);
+        assert_eq!(app.messages.last().unwrap().text, "once");
     }
 
     #[test]

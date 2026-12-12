@@ -183,7 +183,7 @@ pub(crate) fn build_ws_payload(ws_id: u64, cmd: &NetCommand) -> Option<(String, 
             rows,
             subscribe_seq,
         } => (
-            format!("__term_sub:{process_id}"),
+            format!("__term_sub:{subscribe_seq}"),
             "patterm:terminal:subscribe",
             json!({
                 "process_id": process_id,

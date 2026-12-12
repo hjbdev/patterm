@@ -838,6 +838,42 @@ async fn harness_settings_round_trip() {
 }
 
 #[tokio::test]
+async fn appearance_survives_reopening_the_server() {
+    let Server { app, _data: data } = server(None).await;
+    let config = app.config.clone();
+    let mut appearance = app
+        .get("/api/settings/appearance")
+        .header("host", HOST)
+        .await
+        .json();
+    appearance["conversationWidth"] = json!("wide");
+    appearance["diffViewer"] = json!("deck");
+    appearance["terminalFontSizePx"] = json!(19);
+    appearance["mobileConversationFontSizePx"] = json!(16);
+    app.put("/api/settings/appearance")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(appearance.clone())
+        .await
+        .assert_exact_json(&appearance);
+    app.db.close().await;
+    drop(app);
+
+    let access = ServerAccess::load(data.path()).expect("reload access");
+    let reopened = TestApp(
+        AppState::build(config, access, AppOverrides::default())
+            .await
+            .expect("rebuild server"),
+    );
+    reopened.db.migrate().await.expect("migrate");
+    reopened
+        .get("/api/settings/appearance")
+        .header("host", HOST)
+        .await
+        .assert_exact_json(&appearance);
+}
+
+#[tokio::test]
 async fn settings_round_trip() {
     let server = server(None).await;
     let app = &server.app;
