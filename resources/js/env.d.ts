@@ -133,7 +133,7 @@ declare global {
       terminalStatus(args: unknown): Promise<unknown>;
       // An Integrated agent over the typed API, in the browser runtime. The
       // desktop app's IPC still uses `call` and `conversationSubscribe`.
-      agentConversation?(processId: string): Promise<AgentConversation>;
+      agentConversation?(processId: string, background?: boolean): Promise<AgentConversation>;
       agentOlder?(processId: string, cursor: string): Promise<OlderPage>;
       agentDelivery?(processId: string, messageId: string): Promise<AgentDelivery>;
       agentTaskOutput?(processId: string, taskId: string, query: TaskOutputQuery): Promise<Record<string, unknown>>;

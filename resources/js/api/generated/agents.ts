@@ -103,13 +103,18 @@ export type AgentSent = { delivery: DeliveryOutcome, message_id?: string, error?
  * conversation, read after the subscription started; events with a later
  * revision follow as [`ConversationEvents`].
  */
-export type AgentSubscribe = { process_id: string, subscribed: boolean, snapshot?: boolean, };
+export type AgentSubscribe = { process_id: string, subscribed: boolean, snapshot?: boolean,
+/**
+ * Opt in to a bundled read. Empty on first use, then the previous
+ * receipt. Without snapshot=true the read must leave sleeping agents asleep.
+ */
+sync?: string, };
 
 export type AgentSubscribed = {
 /**
  * Whether this client controls the agent: only the controller writes.
  */
-controlling: boolean, conversation?: AgentConversation,
+controlling: boolean, sync?: ConversationSync, conversation?: AgentConversation,
 /**
  * Why the conversation couldn't be read; the subscription still holds.
  */
@@ -132,6 +137,24 @@ skipped: Array<AgentRestartSkipped>, };
  * only later revisions.
  */
 export type ConversationEvents = { processId: string, epoch: string, resync: boolean, events: Array<Event>, };
+
+/**
+ * A receipt names the exact unmodified response, including non-streamed
+ * controls and approvals. A missing payload with a base means unchanged.
+ */
+export type ConversationSync = { token: string, base?: string,
+/**
+ * Insert cached runs in order as [destination, source, length].
+ */
+reuse: Array<[number, number, number]>,
+/**
+ * Base64 gzip JSON in place of conversation for larger transfers.
+ */
+gzip?: string,
+/**
+ * Uncompressed size of the complete conversation.
+ */
+bytes: number, };
 
 /**
  * How a prompt went. `uncertain` may have reached the agent: check with

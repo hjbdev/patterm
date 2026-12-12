@@ -184,7 +184,7 @@ async function readTranscript(processId: string): Promise<void> {
   transcriptReads.push(read);
   let result: Record<string, unknown>;
   try {
-    result = await readConversation(processId, { transcriptOnly: true });
+    result = await readConversation(processId, { transcriptOnly: true, background: true });
   } catch (error) {
     transcriptReads.splice(transcriptReads.indexOf(read), 1);
     throw error;

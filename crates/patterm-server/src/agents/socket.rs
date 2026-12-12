@@ -284,6 +284,7 @@ async fn subscribe(caller: Caller, request: AgentSubscribe) -> AppResult<AgentSu
             .sockets
             .unsubscribe(caller.client, &request.process_id);
         return Ok(AgentSubscribed {
+            sync: None,
             controlling: false,
             conversation: None,
             snapshot_error: None,
@@ -293,8 +294,9 @@ async fn subscribe(caller: Caller, request: AgentSubscribe) -> AppResult<AgentSu
     let controlling = caller
         .sockets
         .subscribe(caller.client, &request.process_id)?;
-    if request.snapshot != Some(true) {
+    if request.snapshot != Some(true) && request.sync.is_none() {
         return Ok(AgentSubscribed {
+            sync: None,
             controlling,
             conversation: None,
             snapshot_error: None,
@@ -304,18 +306,46 @@ async fn subscribe(caller: Caller, request: AgentSubscribe) -> AppResult<AgentSu
     // The pane opening a hibernated agent's conversation wakes it, as TS's
     // controls read did; prefetches read it over HTTP and leave it asleep.
     // One that can't wake shows what it had.
-    if agents.is_hibernated(&request.process_id)
-        && let Err(error) = agents.ensure_awake(&caller.app, &request.process_id).await
-    {
-        tracing::warn!(%error, process = %request.process_id, "a hibernated agent could not wake for its conversation");
+    if request.snapshot == Some(true) && agents.is_hibernated(&request.process_id) {
+        let start = std::time::Instant::now();
+        if let Err(error) = agents.ensure_awake(&caller.app, &request.process_id).await {
+            tracing::warn!(%error, process = %request.process_id, "a hibernated agent could not wake for its conversation");
+        }
+        tracing::debug!(
+            target: "patterm::thread_load",
+            process = %request.process_id,
+            wake_us = start.elapsed().as_micros() as u64,
+            "attempted conversation wake"
+        );
     }
     match agents.conversation(&caller.app, &request.process_id).await {
+        Ok(conversation) if request.sync.is_some() => {
+            // A rapid switch can leave the host read in flight after unsubscribe.
+            if !caller
+                .sockets
+                .client_subscribed(caller.client, &request.process_id)
+            {
+                return Ok(AgentSubscribed {
+                    controlling: false,
+                    sync: None,
+                    conversation: None,
+                    snapshot_error: None,
+                });
+            }
+            agents.receipts.bundle(
+                conversation,
+                request.sync.as_deref().unwrap_or_default(),
+                controlling,
+            )
+        }
         Ok(conversation) => Ok(AgentSubscribed {
+            sync: None,
             controlling,
             conversation: Some(conversation),
             snapshot_error: None,
         }),
         Err(error) => Ok(AgentSubscribed {
+            sync: None,
             controlling,
             conversation: None,
             snapshot_error: Some(error.to_string()),
@@ -326,7 +356,9 @@ async fn subscribe(caller: Caller, request: AgentSubscribe) -> AppResult<AgentSu
 impl Agents {
     /// The conversation with Patterm's held prompts in its queue.
     pub async fn conversation(&self, app: &App, process_id: &str) -> AppResult<AgentConversation> {
+        let start = std::time::Instant::now();
         let subscribed = self.conversation_snapshot(app, process_id).await?;
+        let read = start.elapsed();
         // A hibernated agent's saved snapshot would repeat old windows; its
         // future live snapshots record them.
         if !self.is_hibernated(process_id)
@@ -337,11 +369,23 @@ impl Agents {
         }
         let mut snapshot = subscribed.snapshot;
         self.with_approvals(app, process_id, &mut snapshot).await;
+        let prepared = start.elapsed();
         let held = self.held_queue(&app.db, process_id).await?;
         snapshot.queue.extend(held);
         let harness = self.harness_of(process_id).unwrap_or_default();
         let capabilities = patterm_protocol::harnesses::HarnessId::parse(&harness)
             .map(patterm_protocol::harnesses::AgentCapabilities::of);
+        let elapsed = start.elapsed();
+        tracing::debug!(
+            target: "patterm::thread_load",
+            process = process_id,
+            harness = %harness,
+            rows = snapshot.messages.len(),
+            limits_and_approvals_us = (prepared - read).as_micros() as u64,
+            queue_and_capabilities_us = (elapsed - prepared).as_micros() as u64,
+            total_us = elapsed.as_micros() as u64,
+            "assembled conversation"
+        );
         Ok(AgentConversation {
             process_id: process_id.to_owned(),
             epoch: subscribed.epoch,

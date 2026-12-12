@@ -1,3 +1,4 @@
+import { ConversationWire } from './lib/conversationWire';
 import { pickServerDirectory } from './lib/directoryPicker';
 import { agentsApi, commandsApi, errorMessage, harnessApi, notificationsApi, pushApi, setUnauthorizedHandler, settingsApi, timersApi, workbenchApi } from './api/client';
 import type { AgentSubscribed, ConversationEvents } from './api/generated/agents';
@@ -85,6 +86,8 @@ function createBrowserApi(): Window['patterm'] {
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
   const subscriptions = new Set<string>();
   // Why each agent is subscribed: its conversation stream, control, or both.
+  const wire = new ConversationWire();
+  const prefetch = new Map<string, AbortController>();
   const agentSubscriptions = new Map<string, Set<'stream' | 'control'>>();
   const controls = new Map<string, boolean>();
   const frames = new Set<(payload: Uint8Array) => void>();
@@ -171,6 +174,7 @@ function createBrowserApi(): Window['patterm'] {
       }
       pending.clear();
       controls.clear();
+      wire.clear();
       setState('disconnected');
       reconnectTimer = setTimeout(() => { void reloadIfSignedOut().then((reloading) => { if (!reloading) connect(); }); }, reconnectDelay);
       reconnectDelay = Math.min(reconnectDelay * 2, 10_000);
@@ -381,7 +385,17 @@ function createBrowserApi(): Window['patterm'] {
       if (state !== 'connected') return Promise.resolve({ ok: false, disconnected: true });
       return terminalRequest('subscribe', args);
     },
-    agentConversation: (processId) => agentsApi.conversation(processId),
+    agentConversation: async (processId, background) => {
+      if (!background) return agentsApi.conversation(processId);
+      if (agentSubscriptions.has(processId)) throw new Error('Already subscribed');
+      const controller = new AbortController();
+      prefetch.set(processId, controller);
+      try {
+        return await agentsApi.conversation(processId, controller.signal);
+      } finally {
+        if (prefetch.get(processId) === controller) prefetch.delete(processId);
+      }
+    },
     agentOlder: (processId, cursor) => agentsApi.older(processId, cursor),
     agentDelivery: (processId, messageId) => agentsApi.delivery(processId, messageId),
     agentTaskOutput: (processId, taskId, input) => agentsApi.taskOutput(processId, taskId, input),
@@ -390,9 +404,11 @@ function createBrowserApi(): Window['patterm'] {
     agentSubscribe: async (args, reason) => {
       const reasons = agentSubscriptions.get(args.process_id) ?? new Set();
       if (args.subscribed) {
+        prefetch.get(args.process_id)?.abort();
         reasons.add(reason);
         agentSubscriptions.set(args.process_id, reasons);
       } else {
+        if (reason === 'stream') wire.leave(args.process_id);
         reasons.delete(reason);
         if (reasons.size) return { controlling: controls.get(args.process_id) ?? false };
         agentSubscriptions.delete(args.process_id);
@@ -402,6 +418,18 @@ function createBrowserApi(): Window['patterm'] {
         // A dropped socket already ended the server's subscription.
         if (!args.subscribed) return { controlling: false };
         throw new Error('Terminal is disconnected');
+      }
+      if (typedApi && args.subscribed && args.snapshot) {
+        return wire.subscribe(args.process_id, async (sync) =>
+          await socketRequest('patterm:agent:subscribe', { ...args, sync }) as AgentSubscribed);
+      }
+      if (typedApi && args.subscribed && reason === 'control') {
+        // A pane requests control and a stream in the same turn. Share the
+        // subscription without losing the separate control-only path.
+        await Promise.resolve();
+        const stream = wire.pending(args.process_id);
+        if (stream) return { controlling: (await stream).controlling };
+        if (agentSubscriptions.get(args.process_id) !== reasons || !reasons.has(reason)) return { controlling: false };
       }
       return await socketRequest('patterm:agent:subscribe', args) as AgentSubscribed;
     },
