@@ -30,6 +30,18 @@ use crate::util::lock;
 
 const WORKING: &str = "This agent is working, and restarting would stop its turn. Wait for it to finish or stop the response first.";
 
+// Only the sidebar inherits activity. Idle timers compare the process's
+// creation and update times, so neither clock can be backdated. Use this
+// same expression when restarting again before the first real activity.
+macro_rules! activity_at {
+    () => {
+        "coalesce(case when processes.updated_at = processes.created_at
+                   then json_extract(sessions.runtime_state, '$.restartActivityAt') end,
+                   processes.updated_at)"
+    };
+}
+pub(crate) use activity_at;
+
 /// The agents restarting now, so a second restart of one is refused.
 #[derive(Default)]
 pub struct Restarts {
@@ -52,6 +64,7 @@ struct Source {
     display_name: Option<String>,
     last_title: Option<String>,
     activity: Option<String>,
+    activity_at: String,
     status: String,
 }
 
@@ -170,11 +183,10 @@ async fn restart(
         };
         let (live, located) = tokio::join!(settings, location);
         // A prompt can start a turn during the read.
-        let current = source_row(&app.db, process_id, project_id).await?;
-        match &current {
-            None => return Err(refused("This agent was closed while restarting")),
-            Some(current) if !force && working(current) => return Err(refused(WORKING)),
-            Some(_) => {}
+        let current = source_row(&app.db, process_id, project_id).await?
+            .ok_or_else(|| refused("This agent was closed while restarting"))?;
+        if !force && working(&current) {
+            return Err(refused(WORKING));
         }
         // Checked before the stop: a resume that can't work mustn't end
         // the agent.
@@ -211,6 +223,7 @@ async fn restart(
                         source_session_id: Some(source.session_id.clone()),
                         reconnect_mcp: true,
                         restore_saved_settings,
+                        restart_activity_at: Some(current.activity_at),
                     }),
                 },
             )
@@ -290,17 +303,19 @@ async fn source_row(
     process_id: &str,
     project_id: &str,
 ) -> AppResult<Option<Source>> {
-    Ok(sqlx::query_as::<_, Source>(
+    Ok(sqlx::query_as::<_, Source>(concat!(
         "select sessions.id as session_id, sessions.project_id, sessions.harness,
            sessions.model, sessions.reasoning, sessions.service_tier, sessions.cwd,
            sessions.worktree_id, sessions.resume_id, sessions.session_role,
            sessions.title_set_by_user, sessions.display_name, sessions.last_title,
-           processes.activity, processes.status
+           processes.activity, processes.status, ",
+        activity_at!(),
+        " as activity_at
          from sessions join processes on processes.id = sessions.process_id
          where sessions.process_id = ? and sessions.project_id = ?
            and processes.status != 'closed'
          order by sessions.started_at desc limit 1",
-    )
+    ))
     .bind(process_id)
     .bind(project_id)
     .fetch_optional(db.read())

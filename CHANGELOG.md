@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Restarting an agent, individually or with Restart all agents, preserves its last activity time in the sidebar.
 - Switching threads no longer tries to focus a composer that has already closed.
 - Codex threads without shell commands skip a terminal lookup when loading.
 - Testing an enabled MCP server in Settings now also refreshes the tools agents see, reconnecting when the open connection still lists older tools, such as a stdio server upgraded while running. Calls already running on the old connection finish before it closes. A server redeployed without announcing a tool change used to keep its old tools in `help` and `execute`, for running and new agents alike, until its connection closed, so a new tool failed as unknown.
