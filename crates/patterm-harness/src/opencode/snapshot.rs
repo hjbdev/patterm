@@ -130,7 +130,7 @@ impl OpenCodeSession {
         })?;
         let read_at = Instant::now();
         let window = format!("limit={WINDOW}&order=desc");
-        let (page, own_permissions, own_forms, active, children, inbox, shells, goal) = tokio::join!(
+        let (page, own_permissions, own_forms, active, children, inbox, shells, goal, info) = tokio::join!(
             self.shared.page(&self.cli, &self.id, &window),
             self.get("/permission"),
             self.get("/form"),
@@ -140,6 +140,7 @@ impl OpenCodeSession {
             self.get("/inbox"),
             self.running_shells(),
             self.read_goal(),
+            self.info(),
         );
         let (page, active, inbox) = (page?, active?, inbox.ok());
         let own = |listing: Value| {
@@ -159,9 +160,8 @@ impl OpenCodeSession {
         permissions.extend(children.0);
         forms.extend(children.1);
 
-        let (subagents, info, undelivered) = tokio::join!(
+        let (subagents, undelivered) = tokio::join!(
             self.subagent_rows(&page.rows),
-            self.info(),
             self.settle_tracked(&page.rows, inbox.as_ref().map(rows)),
         );
         let usage = self.usage(&page.rows, &info).await;

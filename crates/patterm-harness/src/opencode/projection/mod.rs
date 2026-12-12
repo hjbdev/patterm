@@ -148,7 +148,7 @@ impl OpenCodeProjection {
 
     /// The snapshot from a native read. Apply the events up to its revision
     /// first: the rows here then hold the text they streamed.
-    pub fn snapshot(&mut self, native: &OpenCodeSnapshot) -> Snapshot {
+    pub fn snapshot(&mut self, native: OpenCodeSnapshot) -> Snapshot {
         self.transcript.flush_appends();
         for nested in &native.subagents {
             let row = tool_row(&native.rows, &nested.subagent).or_else(|| {
@@ -164,16 +164,16 @@ impl OpenCodeProjection {
         for child in &self.children {
             child.parts.live(&mut live);
         }
-        let mut native_rows = native.rows.clone();
-        for nested in &native.subagents {
+        // The host has finished seeding. Move the JSON trees, including tool outputs.
+        let mut native_rows = native.rows;
+        for nested in native.subagents {
             let Some(parent) = self
                 .child(&nested.subagent.session_id)
                 .map(|child| child.row_id.clone())
             else {
                 continue;
             };
-            native_rows.extend(nested.rows.iter().map(|row| {
-                let mut row = row.clone();
+            native_rows.extend(nested.rows.into_iter().map(|mut row| {
                 if let Some(object) = row.as_object_mut() {
                     object.insert("parentId".into(), parent.clone().into());
                 }
@@ -192,7 +192,7 @@ impl OpenCodeProjection {
             status,
             status_detail,
             messages: self.goals.place(rows::project(&rows)),
-            history_cursor: native.cursor.clone(),
+            history_cursor: native.cursor,
             permissions: native
                 .permissions
                 .iter()

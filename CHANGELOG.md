@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- OpenCode loads session details alongside messages and avoids copying the full transcript when opening a thread.
 - The browser reads ahead on deliberate sidebar hover or keyboard focus. It keeps short text previews for reloads in the same tab for up to ten minutes. Turning off conversation prefetch clears these previews.
 - New agent hosts validate unchanged snapshots before sending them. Returning to a streaming conversation transfers only the new text when the beginning of a message still matches.
 - The browser loads recent messages with the thread subscription, compresses large replies and reuses unchanged rows on return visits. Earlier messages remain available on demand.
