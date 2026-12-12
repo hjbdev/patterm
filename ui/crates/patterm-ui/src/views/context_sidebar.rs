@@ -201,7 +201,12 @@ fn sections(s: &AppState, _k: &Kit, mobile: bool) -> Vec<El> {
         .collect();
     out.push(section("Links", links));
 
-    if let Some(error) = &s.context.error {
+    if let Some(error) = s
+        .context
+        .session_error
+        .as_ref()
+        .or(s.context.error.as_ref())
+    {
         out.push(
             text(error.clone())
                 .font(ty::caption())

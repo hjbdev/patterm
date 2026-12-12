@@ -20,7 +20,7 @@ use super::{AppState, ConnState, MobileScreen, Tab};
 use crate::net::NetCommand;
 
 /// The mobile bottom navigation's sections.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MobileSection {
     Threads,
     Bots,
@@ -125,6 +125,8 @@ pub struct ShellUiState {
     pub launch_prompt: TextEdit,
     pub launch_error: Option<String>,
     pub launch_pending: bool,
+    pub(super) launch_drafts: std::collections::HashMap<String, TextEdit>,
+    pub(super) launch_origin: Option<(String, String, Vec<String>)>,
 
     pub new_project_open: bool,
     pub project_path: TextEdit,
@@ -167,6 +169,8 @@ impl ShellUiState {
             launch_prompt: TextEdit::new(""),
             launch_error: None,
             launch_pending: false,
+            launch_drafts: Default::default(),
+            launch_origin: None,
             new_project_open: false,
             project_path: TextEdit::new(""),
             project_name: TextEdit::new(""),
@@ -256,6 +260,8 @@ impl ShellUiState {
             launch_prompt: TextEdit::new(""),
             launch_error: None,
             launch_pending: false,
+            launch_drafts: Default::default(),
+            launch_origin: None,
             new_project_open: false,
             project_path: TextEdit::new(""),
             project_name: TextEdit::new(""),
@@ -417,7 +423,6 @@ impl AppState {
     pub fn open_new_agent(&mut self) {
         self.shell.new_agent_open = true;
         self.shell.launch_error = None;
-        self.shell.launch_pending = false;
         self.shell.launch_harness = HarnessId::Claude;
         self.shell.launch_preset = 0;
         self.shell.launch_worktree = self
@@ -430,11 +435,28 @@ impl AppState {
     pub fn close_new_agent(&mut self) {
         self.shell.new_agent_open = false;
         self.shell.launch_worktree_combo.close();
-        self.shell.launch_pending = false;
         self.shell.launch_error = None;
     }
 
     pub fn launch_agent(&mut self) {
+        if !matches!(self.conn, ConnState::Live | ConnState::Demo) {
+            return;
+        }
+        let hero = self.tab == Tab::NewConversation && !self.shell.new_agent_open;
+        if hero {
+            if self.shell.launch_prompt.text.trim().is_empty()
+                || self.attachments_block_send().is_some()
+            {
+                return;
+            }
+            let available = self.launch_harnesses();
+            let Some(first) = available.first() else {
+                return;
+            };
+            if !available.contains(&self.shell.launch_harness) {
+                self.choose_launch_harness(*first);
+            }
+        }
         if self.shell.launch_pending {
             return;
         }
@@ -460,6 +482,16 @@ impl AppState {
                 self.shell.launch_error = Some("No connection to the server.".into());
                 return;
             };
+            self.shell.launch_origin = hero.then(|| {
+                (
+                    project_id.clone(),
+                    self.shell.launch_prompt.text.clone(),
+                    self.composer_files()
+                        .iter()
+                        .map(|file| file.id.clone())
+                        .collect(),
+                )
+            });
             let payload = LaunchAgent {
                 harness: Some(harness),
                 preset: None,
@@ -470,7 +502,7 @@ impl AppState {
                 worktree_id: worktree_id.clone(),
                 name: None,
                 initial_prompt: (!prompt.is_empty()).then_some(prompt),
-                initial_attachments: Vec::new(),
+                initial_attachments: if hero { self.ready_files() } else { Vec::new() },
             };
             let body = serde_json::to_value(&payload).unwrap_or(Value::Null);
             net.send(NetCommand::HttpPost {
@@ -541,6 +573,9 @@ impl AppState {
     }
 
     pub fn create_project(&mut self) {
+        if !self.can_mutate() {
+            return;
+        }
         if self.shell.project_pending {
             return;
         }
@@ -868,6 +903,9 @@ impl AppState {
 
     /// The drawer's `+`: open a shell in the active project (`spawnDrawerShell`).
     pub fn spawn_drawer_terminal(&mut self) {
+        if !self.can_mutate() {
+            return;
+        }
         let Some(project_id) = self.active_project().map(|p| p.id.clone()) else {
             return;
         };

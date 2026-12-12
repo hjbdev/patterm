@@ -6,9 +6,13 @@ use crate::net::NetCommand;
 use crate::terminal::{TerminalGrid, TerminalProvider};
 
 impl TerminalProvider for AppState {
+    fn terminal_font_pt(&self, mobile: bool) -> f32 {
+        self.terminal_size(mobile)
+    }
+
     fn terminal_grid_for_compositor(&self) -> Option<&TerminalGrid> {
         let drawer = self.shell.terminal_drawer_open && !self.tab.is_standalone();
-        if (self.tab == Tab::Terminal || drawer) && !self.show_sign_in() {
+        if (self.tab == Tab::Terminal || drawer) && !self.show_sign_in() && !self.reconnecting() {
             Some(&self.terminal_grid)
         } else {
             None

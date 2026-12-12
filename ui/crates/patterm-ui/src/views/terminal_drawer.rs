@@ -149,8 +149,8 @@ pub fn view(s: &AppState) -> El {
             .label("Interactive terminal surface")
             .effect(TERM_SLOT)
             .effect_fallback(c.surface)
-            .on_layout(|st: &mut AppState, rect| {
-                let (cw, ch) = cell_metrics_pt(13.0);
+            .on_layout(move |st: &mut AppState, rect| {
+                let (cw, ch) = cell_metrics_pt(st.terminal_size(false));
                 let cols = ((rect[2] - 20.0) / cw).floor().max(10.0) as u16;
                 let rows = ((rect[3] - 16.0) / ch).floor().max(4.0) as u16;
                 st.update_terminal_layout(cols, rows);

@@ -32,6 +32,7 @@ pub fn tree_width(viewport_w: f32) -> f32 {
 
 pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     let c = theme::c();
+    let deck = s.settings.appearance.diff_viewer == patterm_protocol::settings::DiffViewer::Deck;
     let active_wt = s.selected_worktree_id.as_deref();
     let wt_branch = active_wt
         .and_then(|id| s.worktrees.iter().find(|w| w.id == id))
@@ -48,7 +49,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     let mut title_group = row().grow(1.0).min_w(0.0).gap(8.0).center_y();
     if mobile {
         title_group = title_group.child(super::mobile_back_btn());
-    } else {
+    } else if !deck {
         title_group = title_group.child(
             components::icon_button(
                 "diff-tree-toggle",
@@ -214,7 +215,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .h_full()
-        .children(file_bar(s, mobile))
+        .children(file_bar(s, mobile || deck))
         .child(
             col()
                 .key("diff-body")
@@ -232,12 +233,12 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .w_full()
         .min_w(0.0)
         .min_h(0.0);
-    if !mobile && !s.diff_review.tree_hidden {
+    if !mobile && !deck && !s.diff_review.tree_hidden {
         body = body.child(tree_panel(s, tree_width(s.diff_review.viewport_w)));
     }
     body = body.child(main);
 
-    if mobile && s.diff_review.sheet_open {
+    if (mobile || deck) && s.diff_review.sheet_open {
         layer.push(files_sheet(s));
     }
 
@@ -743,6 +744,17 @@ mod tests {
 
     fn selected(rt: &Runtime<AppState>) -> Option<String> {
         rt.state.diff_review.selected.clone()
+    }
+
+    #[test]
+    fn correctness_review_layout_switches_the_actual_tree() {
+        use patterm_protocol::settings::DiffViewer;
+        let mut rt = open((1280.0, 800.0));
+        assert!(live(&rt, "diff-tree").is_some());
+        rt.update(|s, _| s.settings_set_diff_viewer(DiffViewer::Deck));
+        settle(&mut rt);
+        assert!(live(&rt, "diff-tree").is_none());
+        assert_eq!(selected(&rt).as_deref(), Some(VUE));
     }
 
     #[test]

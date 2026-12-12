@@ -23,6 +23,92 @@ use super::types::{ChatRow, ConnState};
 use super::{AppState, url_encode_component, uuid};
 use crate::net::{NetClient, NetCommand};
 
+#[derive(Default)]
+pub(super) struct SessionDraft {
+    editor: TextEdit,
+    outgoing: Vec<ChatRow>,
+    ui: ConversationUiState,
+}
+
+impl AppState {
+    pub(super) fn switch_session(&mut self, next: Option<String>) {
+        if self.selected_session_id == next {
+            return;
+        }
+        if let Some(id) = self.selected_session_id.take() {
+            let ui = &mut self.conversation;
+            if !self.composer.text.is_empty()
+                || !ui.attachments.is_empty()
+                || !ui.optimistic.is_empty()
+                || ui.goal_mode
+            {
+                // Don't retain the transcript, control snapshot or interaction cards.
+                let outgoing = self
+                    .messages
+                    .drain(..)
+                    .filter(|row| ui.optimistic.contains_key(&row.id))
+                    .collect();
+                ui.sent_attachments
+                    .retain(|id, _| ui.optimistic.contains_key(id));
+                let draft = SessionDraft {
+                    editor: std::mem::take(&mut self.composer),
+                    outgoing,
+                    ui: ConversationUiState {
+                        attachments: std::mem::take(&mut ui.attachments),
+                        sent_attachments: std::mem::take(&mut ui.sent_attachments),
+                        optimistic: std::mem::take(&mut ui.optimistic),
+                        uncertain: ui.uncertain.take(),
+                        goal_mode: ui.goal_mode,
+                        goal_mode_session: ui.goal_mode_session.take(),
+                        goal_stash: ui.goal_stash.take(),
+                        ..Default::default()
+                    },
+                };
+                self.drafts.insert(id, draft);
+            }
+        }
+        let draft = next
+            .as_ref()
+            .and_then(|id| self.drafts.remove(id))
+            .unwrap_or_default();
+        self.selected_session_id = next;
+        self.composer = draft.editor;
+        self.messages = draft.outgoing;
+        self.conversation = draft.ui;
+        self.conversation_error = None;
+        self.conversation_loading = false;
+        self.conversation_status = "idle".into();
+        self.expanded_rows.clear();
+        self.clear_session_context();
+    }
+
+    pub(super) fn mark_delivery_interrupted(&mut self) {
+        for ui in std::iter::once(&mut self.conversation)
+            .chain(self.drafts.values_mut().map(|d| &mut d.ui))
+        {
+            for status in ui.optimistic.values_mut() {
+                if status.is_none() {
+                    *status =
+                        Some("Connection lost. Delivery unknown. Check before retrying.".into());
+                }
+            }
+            ui.responding.clear();
+        }
+        self.bots.interrupted();
+    }
+
+    fn outgoing_owner(&mut self, id: &str) -> Option<(&mut ConversationUiState, &[ChatRow])> {
+        if self.conversation.optimistic.contains_key(id) {
+            return Some((&mut self.conversation, &self.messages));
+        }
+        let draft = self
+            .drafts
+            .values_mut()
+            .find(|d| d.ui.optimistic.contains_key(id))?;
+        Some((&mut draft.ui, &draft.outgoing))
+    }
+}
+
 /// Everything the conversation view needs that is not a transcript row: pending requests,
 /// the queue, usage, tasks, the goal, composer selectors, and draft answers.
 ///
@@ -804,6 +890,12 @@ impl AppState {
     }
 
     pub fn send_chat_message(&mut self) {
+        if !self.conversation_controlling()
+            || (self.conn == ConnState::Live
+                && (self.net.is_none() || self.active_agent_process_id().is_none()))
+        {
+            return;
+        }
         if self.goal_mode() {
             self.submit_goal();
             return;
@@ -859,6 +951,10 @@ impl AppState {
     /// Resend a prompt whose send failed, reusing its message id: the host answers a repeated
     /// id instead of delivering the prompt twice.
     pub fn retry_send(&mut self, message_id: &str) {
+        if !self.conversation_controlling() || self.conversation.send_failure(message_id).is_none()
+        {
+            return;
+        }
         let Some(text) = self
             .messages
             .iter()
@@ -931,29 +1027,29 @@ impl AppState {
     }
 
     pub(crate) fn on_agent_send_reply(&mut self, message_id: &str, result: Option<&Value>) {
-        let sent = result
-            .and_then(|value| serde_json::from_value::<AgentSent>(value.clone()).ok());
+        let Some((ui, messages)) = self.outgoing_owner(message_id) else {
+            return;
+        };
+        let sent = result.and_then(|value| serde_json::from_value::<AgentSent>(value.clone()).ok());
         match sent.map(|sent| sent.delivery) {
-            Some(DeliveryOutcome::Accepted) | Some(DeliveryOutcome::Held) | None => {
-                self.conversation.optimistic.remove(message_id);
+            Some(DeliveryOutcome::Accepted) | Some(DeliveryOutcome::Held) => {
+                self.confirm_delivery(message_id);
             }
             Some(DeliveryOutcome::Dropped) => {
-                self.conversation.optimistic.insert(
+                ui.optimistic.insert(
                     message_id.to_owned(),
                     Some("The agent dropped this prompt".into()),
                 );
             }
-            Some(DeliveryOutcome::Uncertain) => {
-                self.conversation
-                    .optimistic
+            Some(DeliveryOutcome::Uncertain) | None => {
+                ui.optimistic
                     .insert(message_id.to_owned(), Some("Delivery uncertain".into()));
-                let text = self
-                    .messages
+                let text = messages
                     .iter()
                     .find(|row| row.id == message_id)
                     .map(|row| row.text.clone())
                     .unwrap_or_default();
-                self.conversation.uncertain = Some(UncertainSend {
+                ui.uncertain = Some(UncertainSend {
                     message_id: message_id.to_owned(),
                     text,
                     message: "The agent did not confirm it received this prompt.".into(),
@@ -963,9 +1059,10 @@ impl AppState {
     }
 
     pub(crate) fn on_agent_send_failed(&mut self, message_id: &str, error: String) {
-        self.conversation
-            .optimistic
-            .insert(message_id.to_owned(), Some(error));
+        let Some((ui, _)) = self.outgoing_owner(message_id) else {
+            return;
+        };
+        ui.optimistic.insert(message_id.to_owned(), Some(error));
     }
 
     /// Stop the running turn.
@@ -1143,7 +1240,7 @@ impl AppState {
 
     /// This client may write to the agent (Vue `controlling`).
     pub fn conversation_controlling(&self) -> bool {
-        !self.conversation.observing
+        matches!(self.conn, ConnState::Live | ConnState::Demo) && !self.conversation.observing
     }
 
     /// Take control of the agent from another client.
@@ -1330,20 +1427,59 @@ impl AppState {
         }
     }
 
-    /// Delivery uncertain → Check delivery: reread the transcript and drop the warning.
+    /// Only a native echo can confirm delivery.
     pub fn reconcile_delivery(&mut self) {
+        if let Some(proc_id) = self.active_agent_process_id() {
+            self.check_unconfirmed(proc_id);
+        }
         self.refresh_conversation();
-        if let Some(uncertain) = self.conversation.uncertain.take() {
-            self.conversation.optimistic.remove(&uncertain.message_id);
+    }
+
+    fn check_unconfirmed(&self, proc_id: &str) {
+        let Some(net) = &self.net else { return };
+        for (mid, error) in &self.conversation.optimistic {
+            if error
+                .as_deref()
+                .is_some_and(|e| e.starts_with("Connection lost") || e == "Delivery uncertain")
+            {
+                net.send(NetCommand::HttpGet {
+                    id: format!("delivery:{mid}"),
+                    path: format!(
+                        "/api/agents/{}/delivery?message_id={}",
+                        url_encode_component(proc_id),
+                        url_encode_component(mid)
+                    ),
+                });
+            }
+        }
+    }
+
+    pub(super) fn confirm_delivery(&mut self, mid: &str) {
+        let Some((ui, _)) = self.outgoing_owner(mid) else {
+            return;
+        };
+        ui.optimistic.remove(mid);
+        ui.sent_attachments.remove(mid);
+        if ui.uncertain.as_ref().is_some_and(|u| u.message_id == mid) {
+            ui.uncertain = None;
         }
     }
 
     /// Delivery uncertain → Send again: a new message, which can run the prompt twice.
     pub fn send_uncertain_again(&mut self) {
+        if !self.conversation_controlling() {
+            return;
+        }
         let Some(uncertain) = self.conversation.uncertain.take() else {
             return;
         };
+        let attachments = self
+            .conversation
+            .sent_attachments
+            .remove(&uncertain.message_id)
+            .unwrap_or_else(|| Value::Array(Vec::new()));
         self.conversation.optimistic.remove(&uncertain.message_id);
+        self.messages.retain(|row| row.id != uncertain.message_id);
         let message_id = uuid::new_v4();
         self.messages.push(ChatRow {
             id: message_id.clone(),
@@ -1352,8 +1488,13 @@ impl AppState {
             text: uncertain.text.clone(),
             ..ChatRow::default()
         });
-        self.conversation.optimistic.insert(message_id.clone(), None);
-        if !self.send_prompt(&message_id, &uncertain.text, Value::Array(Vec::new())) {
+        self.conversation
+            .optimistic
+            .insert(message_id.clone(), None);
+        self.conversation
+            .sent_attachments
+            .insert(message_id.clone(), attachments.clone());
+        if !self.send_prompt(&message_id, &uncertain.text, attachments) {
             self.conversation.optimistic.remove(&message_id);
         }
     }
@@ -1432,9 +1573,8 @@ impl AppState {
         if self.subscribed_agent_process.as_deref() == Some(proc_id) {
             return;
         }
-        self.messages.clear();
-        self.expanded_rows.clear();
-        self.conversation = ConversationUiState::default();
+        self.check_unconfirmed(proc_id);
+        // Session switches already reset the transcript. A reconnect keeps unresolved sends.
         self.conversation_loading = true;
         self.conversation_error = None;
         if let Some(prev) = self.subscribed_agent_process.take() {
@@ -1491,6 +1631,15 @@ impl AppState {
             .collect();
         for id in &native_client_ids {
             self.conversation.optimistic.remove(id);
+            self.conversation.sent_attachments.remove(id);
+            if self
+                .conversation
+                .uncertain
+                .as_ref()
+                .is_some_and(|u| &u.message_id == id)
+            {
+                self.conversation.uncertain = None;
+            }
         }
 
         self.conversation.notifies = conv
@@ -1527,7 +1676,7 @@ impl AppState {
                     // The native echo of an optimistically sent prompt replaces it.
                     if let Some(client_id) = message.client_message_id.clone() {
                         self.messages.retain(|r| r.id != client_id);
-                        self.conversation.optimistic.remove(&client_id);
+                        self.confirm_delivery(&client_id);
                     }
                     self.conversation.track_notify(&message);
                     let row = chat_row_from_message(*message, false);
@@ -2431,7 +2580,61 @@ pub fn attachment_mime(name: &str) -> String {
     .to_owned()
 }
 
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub(super) enum UploadOwner {
+    Bot(String),
+    Launch(String),
+}
+
 impl AppState {
+    fn upload_owner(&self) -> Option<UploadOwner> {
+        match self.tab {
+            super::Tab::Bots => self.bots.selected().map(|b| UploadOwner::Bot(b.id.clone())),
+            super::Tab::NewConversation => {
+                self.selected_project_id.clone().map(UploadOwner::Launch)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn upload_route(&self) -> Option<&str> {
+        match self.tab {
+            super::Tab::Bots => self.bots.selected()?.process_id.as_deref(),
+            super::Tab::NewConversation => None,
+            _ => self.active_agent_process_id(),
+        }
+    }
+
+    pub fn composer_files(&self) -> &[ComposerAttachment] {
+        match self.upload_owner() {
+            Some(owner) => self
+                .supplemental_files
+                .get(&owner)
+                .map_or(&[], Vec::as_slice),
+            None => &self.conversation.attachments,
+        }
+    }
+
+    fn composer_files_mut(&mut self) -> &mut Vec<ComposerAttachment> {
+        match self.upload_owner() {
+            Some(owner) => self.supplemental_files.entry(owner).or_default(),
+            None => &mut self.conversation.attachments,
+        }
+    }
+
+    pub(super) fn ready_files(&self) -> Vec<patterm_protocol::agents::AgentAttachment> {
+        self.composer_files()
+            .iter()
+            .filter_map(|file| {
+                Some(patterm_protocol::agents::AgentAttachment {
+                    path: file.path.clone()?,
+                    name: Some(file.name.clone()),
+                    mime: Some(file.mime.clone()),
+                })
+            })
+            .collect()
+    }
+
     /// Opens the platform file picker (`<input type="file">` on the web).
     pub fn pick_attachments(&mut self, tx: &mut Tx) {
         let options = FileDialogOptions {
@@ -2440,7 +2643,15 @@ impl AppState {
             filters: Vec::new(),
             ..FileDialogOptions::default()
         };
-        tx.pick_files(options, |st: &mut AppState, result, _tx| {
+        let owner = (
+            self.tab,
+            self.upload_owner(),
+            self.selected_session_id.clone(),
+        );
+        tx.pick_files(options, move |st: &mut AppState, result, _tx| {
+            if owner != (st.tab, st.upload_owner(), st.selected_session_id.clone()) {
+                return;
+            }
             if let Ok(Some(handles)) = result {
                 for handle in handles {
                     st.add_attachment(handle);
@@ -2459,7 +2670,8 @@ impl AppState {
             .map(str::to_owned)
             .unwrap_or_else(|| attachment_mime(&name));
         let too_large = attachment_too_large(size);
-        self.conversation.attachments.push(ComposerAttachment {
+        let route = self.upload_route().map(str::to_owned);
+        self.composer_files_mut().push(ComposerAttachment {
             id: id.clone(),
             name,
             mime,
@@ -2470,7 +2682,7 @@ impl AppState {
                 AttachmentStatus::Uploading
             },
             path: None,
-            route: self.active_agent_process_id().map(str::to_owned),
+            route,
             file: Some(file),
         });
         if !too_large {
@@ -2479,15 +2691,20 @@ impl AppState {
     }
 
     fn upload_attachment(&mut self, id: &str) {
-        let process = self.active_agent_process_id().map(str::to_owned);
+        let process = self.upload_route().map(str::to_owned);
         let live = self.conn == ConnState::Live;
         let net = self.net.clone();
-        let Some(attachment) = self.conversation.attachments.iter_mut().find(|a| a.id == id) else {
+        let demo = self.conn == ConnState::Demo;
+        let Some(attachment) = self.composer_files_mut().iter_mut().find(|a| a.id == id) else {
             return;
         };
         let (Some(net), true, Some(file)) = (net, live, attachment.file.clone()) else {
             // Offline (demo): there is no store to upload to, so the file is ready locally.
-            attachment.status = AttachmentStatus::Ready;
+            attachment.status = if demo {
+                AttachmentStatus::Ready
+            } else {
+                AttachmentStatus::Error("Reconnect and retry the upload.".into())
+            };
             return;
         };
         attachment.status = AttachmentStatus::Uploading;
@@ -2504,8 +2721,7 @@ impl AppState {
 
     pub fn retry_attachment(&mut self, id: &str) {
         if self
-            .conversation
-            .attachments
+            .composer_files()
             .iter()
             .any(|a| a.id == id && a.file.is_some())
         {
@@ -2514,7 +2730,7 @@ impl AppState {
     }
 
     pub fn remove_attachment(&mut self, id: &str) {
-        self.conversation.attachments.retain(|a| a.id != id);
+        self.composer_files_mut().retain(|a| a.id != id);
     }
 
     /// `POST /api/upload` answered with `{ path }`, or failed.
@@ -2525,7 +2741,18 @@ impl AppState {
         result: Option<Value>,
         error: Option<String>,
     ) {
-        let Some(attachment) = self.conversation.attachments.iter_mut().find(|a| a.id == id) else {
+        let Some(attachment) = self
+            .conversation
+            .attachments
+            .iter_mut()
+            .chain(self.supplemental_files.values_mut().flatten())
+            .chain(
+                self.drafts
+                    .values_mut()
+                    .flat_map(|d| d.ui.attachments.iter_mut()),
+            )
+            .find(|a| a.id == id)
+        else {
             return;
         };
         let path = result
@@ -2547,8 +2774,14 @@ impl AppState {
 
     /// Why Send is blocked by the attachments, if it is.
     pub fn attachments_block_send(&self) -> Option<&'static str> {
-        let active = self.active_agent_process_id();
-        let attachments = &self.conversation.attachments;
+        let active = self.upload_route();
+        let attachments = self.composer_files();
+        if !attachments.is_empty()
+            && self.tab == super::Tab::NewConversation
+            && self.active_project().is_some_and(|p| p.host.is_some())
+        {
+            return Some("Launch the remote agent before attaching files");
+        }
         if attachments
             .iter()
             .any(|a| a.status == AttachmentStatus::Uploading)
@@ -2933,6 +3166,96 @@ impl ConversationUiState {
 #[cfg(test)]
 mod upload_tests {
     use super::*;
+
+    #[test]
+    fn correctness_late_upload_and_send_replies_follow_the_original_thread() {
+        let mut app = AppState::demo();
+        let a = app.selected_session_id.clone().unwrap();
+        let b = app.sessions.iter().find(|s| s.id != a).unwrap().id.clone();
+        app.conversation.attachments.push(chip("private.txt", None));
+        app.demo_failed_send();
+        app.conversation
+            .optimistic
+            .insert("m_demo_failed".into(), None);
+        app.select_session(&b);
+        assert!(app.composer_files().is_empty());
+        app.on_upload_reply(
+            "a",
+            true,
+            Some(serde_json::json!({"path":"/stored/private"})),
+            None,
+        );
+        app.mark_delivery_interrupted();
+        assert!(app.conversation.optimistic.is_empty());
+        app.select_session(&a);
+        assert_eq!(app.ready_files()[0].path, "/stored/private");
+        assert!(
+            app.conversation
+                .send_failure("m_demo_failed")
+                .unwrap()
+                .contains("Delivery unknown")
+        );
+        app.select_session(&b);
+        app.on_agent_send_reply(
+            "m_demo_failed",
+            Some(&serde_json::json!({"delivery":"accepted"})),
+        );
+        assert!(app.conversation.optimistic.is_empty());
+        app.select_session(&a);
+        assert!(app.conversation.optimistic.is_empty());
+        assert_eq!(
+            app.messages
+                .iter()
+                .filter(|row| row.id == "m_demo_failed")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn correctness_files_and_launch_replies_stay_with_their_recipient() {
+        let mut app = AppState::demo();
+        let first = app.selected_project_id.clone().unwrap();
+        let second = app
+            .projects
+            .iter()
+            .find(|p| p.id != first)
+            .unwrap()
+            .id
+            .clone();
+        app.open_new_conversation();
+        app.shell.launch_prompt = rune::TextEdit::new("one");
+        app.composer_files_mut().push(chip("launch.txt", None));
+        app.on_upload_reply(
+            "a",
+            true,
+            Some(serde_json::json!({"path":"/stored/one"})),
+            None,
+        );
+        assert_eq!(app.ready_files()[0].path, "/stored/one");
+        app.shell.launch_origin = Some((first.clone(), "one".into(), vec!["a".into()]));
+        app.select_project(&second);
+        assert!(app.composer_files().is_empty());
+        assert!(app.shell.launch_prompt.text.is_empty());
+        app.shell.launch_prompt = rune::TextEdit::new("two");
+        app.launcher_on_launch_reply(true, Some(&serde_json::json!({"session_id":"other"})));
+        assert_eq!(app.shell.launch_prompt.text, "two");
+        assert_ne!(app.selected_session_id.as_deref(), Some("other"));
+        app.select_project(&first);
+        assert!(app.composer_files().is_empty());
+        app.select_bot("assistant");
+        app.composer_files_mut().push(chip("bot.txt", None));
+        app.select_bot("catwalk");
+        assert!(app.composer_files().is_empty());
+        app.on_upload_reply(
+            "a",
+            true,
+            Some(serde_json::json!({"path":"/stored/bot"})),
+            None,
+        );
+        app.select_bot("assistant");
+        assert_eq!(app.ready_files()[0].path, "/stored/bot");
+    }
 
     fn chip(name: &str, size: Option<u64>) -> ComposerAttachment {
         ComposerAttachment {

@@ -24,7 +24,7 @@ use super::{AppState, url_encode_component};
 use crate::net::NetCommand;
 
 /// Which project page is showing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProjectPageKind {
     Todos,
     Scratchpads,
@@ -129,7 +129,12 @@ impl HistoryEntry {
             return String::new();
         };
         if day >= today {
-            return iso.get(11..16).unwrap_or("").to_owned();
+            return super::routines::parse_iso(iso)
+                .map(|t| {
+                    super::routines::format_iso(t + super::routines::local_offset_at(t))[11..16]
+                        .to_owned()
+                })
+                .unwrap_or_default();
         }
         if day >= today - 6 {
             return weekday(day)[..3].to_owned();
@@ -155,6 +160,9 @@ pub fn today_days() -> i64 {
 
 /// Days since the Unix epoch of an ISO-8601 timestamp's date.
 fn iso_days(iso: &str) -> Option<i64> {
+    if iso.contains('T') {
+        return super::routines::parse_iso(iso).map(super::routines::local_day);
+    }
     let date = iso.get(..10)?;
     let mut parts = date.split('-');
     let y = parts.next()?.parse().ok()?;
@@ -221,7 +229,6 @@ pub fn day_label(iso: &str, today: i64) -> String {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct ConversationListResponse {
-    #[serde(default)]
     conversations: Vec<HistoryEntry>,
 }
 
@@ -327,8 +334,13 @@ pub struct ContextState {
     pub revision: u64,
     /// In-flight read generation; stale replies are dropped.
     pub seq: u64,
+    session_seq: u64,
 
-    pub loading: bool,
+    pub pending_lists: HashSet<String>,
+    pub more: HashSet<String>,
+    search_query: String,
+    search_hits: Vec<HistoryEntry>,
+    pub session_error: Option<String>,
     pub session_loading: bool,
     pub history_loading: bool,
     pub error: Option<String>,
@@ -398,7 +410,12 @@ impl ContextState {
             session_key: None,
             revision: 0,
             seq: 0,
-            loading: false,
+            session_seq: 0,
+            pending_lists: HashSet::new(),
+            more: HashSet::new(),
+            search_query: String::new(),
+            search_hits: Vec::new(),
+            session_error: None,
             session_loading: false,
             history_loading: false,
             error: None,
@@ -459,7 +476,11 @@ impl ContextState {
         self.loaded_key = None;
         self.session_key = None;
         self.revision = 0;
-        self.loading = false;
+        self.pending_lists.clear();
+        self.more.clear();
+        self.search_query.clear();
+        self.search_hits.clear();
+        self.session_error = None;
         self.session_loading = false;
         self.history_loading = false;
         self.error = None;
@@ -578,7 +599,7 @@ impl ContextState {
         self.references = self.session_references.clone();
         self.loaded_key = Some((project_id.to_owned(), self.revision));
         self.session_key = Some((project_id.to_owned(), session_id.to_owned(), self.revision));
-        self.loading = false;
+        self.pending_lists.clear();
         self.session_loading = false;
         self.history_loading = false;
         self.error = None;
@@ -649,8 +670,22 @@ impl ContextState {
             .collect()
     }
 
+    pub fn history_entry(&self, id: &str) -> Option<&HistoryEntry> {
+        self.history
+            .iter()
+            .chain(&self.search_hits)
+            .find(|row| row.id == id)
+    }
+
+    pub fn showing_search(&self) -> bool {
+        !self.search_query.is_empty() && self.history_query.text.trim() == self.search_query
+    }
+
     pub fn visible_history(&self) -> Vec<&HistoryEntry> {
         let query = self.history_query.text.trim().to_ascii_lowercase();
+        if self.showing_search() {
+            return self.search_hits.iter().collect();
+        }
         self.history
             .iter()
             .filter(|h| {
@@ -708,6 +743,9 @@ impl AppState {
 
     /// Load the current project's context once per revision. Safe to call every frame.
     pub fn ensure_context_loaded(&mut self) {
+        if !matches!(self.conn, ConnState::Live | ConnState::Demo) {
+            return;
+        }
         let Some(project_id) = self.context_project_id() else {
             return;
         };
@@ -715,7 +753,7 @@ impl AppState {
         if self.context.loaded_key.as_ref() == Some(&key) {
             return;
         }
-        if self.conn != ConnState::Live {
+        if self.conn == ConnState::Demo {
             self.context.load_demo(
                 &project_id,
                 self.selected_session_id.as_deref().unwrap_or("sess_local"),
@@ -728,21 +766,18 @@ impl AppState {
         self.context.seq = self.context.seq.wrapping_add(1);
         let seq = self.context.seq;
         self.context.loaded_key = Some(key);
-        self.context.loading = true;
+        self.context.pending_lists.clear();
+        self.context.more.clear();
+        let repeat_search = self.context.showing_search();
+        self.context.search_query.clear();
+        self.context.search_hits.clear();
+        if repeat_search {
+            self.more_context("search");
+        }
         self.context.error = None;
 
-        for (op, body) in [
-            ("todo_list", json!({ "limit": 100 })),
-            ("scratchpad_list", json!({ "limit": 100 })),
-        ] {
-            net.send(NetCommand::HttpPost {
-                id: format!("ctx:{seq}:{op}"),
-                path: format!(
-                    "/api/projects/{}/context/{op}",
-                    url_encode_component(&project_id)
-                ),
-                body: Some(body),
-            });
+        for op in ["todo_list", "scratchpad_list", "history"] {
+            self.read_list(op, 0);
         }
         net.send(NetCommand::HttpGet {
             id: format!("ctx:{seq}:worktrees"),
@@ -751,18 +786,75 @@ impl AppState {
                 url_encode_component(&project_id)
             ),
         });
-        self.context.history_loading = true;
-        net.send(NetCommand::HttpGet {
-            id: format!("ctx:{seq}:history"),
-            path: format!(
-                "/api/projects/{}/history?limit=40",
-                url_encode_component(&project_id)
-            ),
-        });
+    }
+
+    pub fn more_context(&mut self, op: &str) {
+        let offset = match op {
+            "history" => self.context.history.len(),
+            "todo_list" => self.context.todos.len(),
+            "scratchpad_list" => self.context.scratchpads.len(),
+            "search" => 0,
+            _ => return,
+        };
+        self.read_list(op, offset);
+    }
+
+    fn read_list(&mut self, op: &str, offset: usize) {
+        let (Some(net), Some(project)) = (&self.net, &self.selected_project_id) else {
+            return;
+        };
+        if self.conn != ConnState::Live || !self.context.pending_lists.insert(op.into()) {
+            return;
+        }
+        let base = format!("/api/projects/{}", url_encode_component(project));
+        let id = format!("ctx:{}:{op}", self.context.seq);
+        match op {
+            "history" => {
+                self.context.history_loading = true;
+                let suffix = if offset == 0 {
+                    String::new()
+                } else {
+                    format!("&offset={offset}")
+                };
+                net.send(NetCommand::HttpGet {
+                    id,
+                    path: format!("{base}/history?limit=40{suffix}"),
+                });
+            }
+            "search" => {
+                self.context.search_query = self.context.history_query.text.trim().to_owned();
+                self.context.search_hits.clear();
+                let query = url_encode_component(&self.context.search_query);
+                net.send(NetCommand::HttpGet {
+                    id,
+                    path: format!("{base}/history/search?query={query}&limit=50"),
+                });
+            }
+            _ => net.send(NetCommand::HttpPost {
+                id,
+                path: format!("{base}/context/{op}"),
+                body: Some(json!({ "limit": 100, "offset": offset })),
+            }),
+        }
+    }
+
+    pub(super) fn clear_session_context(&mut self) {
+        self.context.session_seq = self.context.session_seq.wrapping_add(1);
+        self.context.session_key = None;
+        self.context.session_loading = false;
+        self.context.session_error = None;
+        self.context.session_todos.clear();
+        self.context.session_scratchpads.clear();
+        self.context.session_references.clear();
+        self.context.session_worktrees.clear();
+        self.context.references.clear();
     }
 
     /// Load the current agent session's linked todos, scratchpads, links and worktrees.
     pub fn ensure_session_context_loaded(&mut self) {
+        if !matches!(self.conn, ConnState::Live | ConnState::Demo) {
+            return;
+        }
         let Some(project_id) = self.context_project_id() else {
             return;
         };
@@ -777,7 +869,7 @@ impl AppState {
         if self.context.session_key.as_ref() == Some(&key) {
             return;
         }
-        if self.conn != ConnState::Live {
+        if self.conn == ConnState::Demo {
             self.context.load_demo(
                 &project_id,
                 self.selected_session_id.as_deref().unwrap_or("sess_local"),
@@ -787,9 +879,10 @@ impl AppState {
         }
         let Some(net) = self.net.clone() else { return };
 
-        self.context.seq = self.context.seq.wrapping_add(1);
-        let seq = self.context.seq;
+        self.context.session_seq = self.context.session_seq.wrapping_add(1);
+        let seq = self.context.session_seq;
         self.context.session_key = Some(key);
+        self.context.session_error = None;
         self.context.session_loading = true;
         net.send(NetCommand::HttpPost {
             id: format!("ctxs:{seq}:session"),
@@ -811,21 +904,10 @@ impl AppState {
 
     /// Called when the selected project changes.
     pub fn context_on_project_changed(&mut self) {
-        self.context.loaded_key = None;
-        self.context.session_key = None;
-        self.context.selected_todo = None;
-        self.context.selected_scratchpad = None;
-        self.context.scratch_open = false;
-        self.context.todos.clear();
-        self.context.scratchpads.clear();
-        self.context.worktrees.clear();
-        self.context.history.clear();
-        self.context.session_todos.clear();
-        self.context.session_scratchpads.clear();
-        self.context.session_references.clear();
-        self.context.session_worktrees.clear();
-        self.context.references.clear();
-        self.context.error = None;
+        self.context.seq = self.context.seq.wrapping_add(1);
+        self.context.session_seq = self.context.session_seq.wrapping_add(1);
+        self.context.reset_for_live();
+        self.context.history_query = TextEdit::new("");
         self.ensure_session_context_loaded();
     }
 
@@ -884,6 +966,9 @@ impl AppState {
     }
 
     pub fn create_todo(&mut self, for_session: bool) {
+        if !self.can_mutate() {
+            return;
+        }
         let title = self.context.todo_draft.text.trim().to_owned();
         if title.is_empty() {
             self.context.error = Some("A todo needs a title.".into());
@@ -942,6 +1027,9 @@ impl AppState {
     }
 
     pub fn set_todo_status(&mut self, id: &str, status: TodoStatus) {
+        if !self.can_mutate() {
+            return;
+        }
         let record = self
             .context
             .todos
@@ -983,6 +1071,9 @@ impl AppState {
 
     /// Sets a todo's priority from its dialog (`todo_update`).
     pub fn set_todo_priority(&mut self, id: &str, priority: TodoPriority) {
+        if !self.can_mutate() {
+            return;
+        }
         let Some(todo) = self.context.todos.iter().find(|t| t.id == id).cloned() else {
             return;
         };
@@ -1035,6 +1126,9 @@ impl AppState {
     }
 
     pub fn save_todo_edits(&mut self) {
+        if !self.can_mutate() {
+            return;
+        }
         let Some(id) = self.context.selected_todo.clone() else {
             return;
         };
@@ -1078,6 +1172,9 @@ impl AppState {
     }
 
     pub fn create_scratchpad(&mut self, for_session: bool) {
+        if !self.can_mutate() {
+            return;
+        }
         let title = self.context.scratchpad_draft.text.trim().to_owned();
         if title.is_empty() {
             self.context.error = Some("A scratchpad needs a title.".into());
@@ -1159,6 +1256,9 @@ impl AppState {
     }
 
     pub fn save_scratchpad(&mut self) {
+        if !self.can_mutate() {
+            return;
+        }
         let Some(id) = self.context.selected_scratchpad.clone() else {
             return;
         };
@@ -1222,6 +1322,9 @@ impl AppState {
     }
 
     pub fn set_scratchpad_archived(&mut self, id: &str, archived: bool) {
+        if !self.can_mutate() {
+            return;
+        }
         let Some(pad) = self
             .context
             .scratchpads
@@ -1271,6 +1374,9 @@ impl AppState {
     }
 
     pub fn create_worktree(&mut self) {
+        if !self.can_mutate() {
+            return;
+        }
         let name = self.context.worktree_draft.text.trim().to_owned();
         if name.is_empty() {
             self.context.error = Some("A worktree needs a name.".into());
@@ -1321,6 +1427,9 @@ impl AppState {
     }
 
     pub fn attach_link(&mut self) {
+        if !self.can_mutate() {
+            return;
+        }
         let url = self.context.link_draft.text.trim().to_owned();
         if !url.starts_with("http://") && !url.starts_with("https://") {
             self.context.error = Some("Links must start with http:// or https://".into());
@@ -1370,6 +1479,9 @@ impl AppState {
     }
 
     pub fn detach_link(&mut self, id: &str) {
+        if !self.can_mutate() {
+            return;
+        }
         let Some(session_id) = self.selected_session_id.clone() else {
             return;
         };
@@ -1415,6 +1527,9 @@ impl AppState {
 
     /// Submits the open worktree dialog.
     pub fn submit_worktree_form(&mut self) {
+        if !self.can_mutate() {
+            return;
+        }
         match self.context.worktree_form {
             Some(WorktreeForm::Create) => {
                 if self.context.worktree_draft.text.trim().is_empty() {
@@ -1435,6 +1550,9 @@ impl AppState {
 
     /// Links an existing worktree directory (`POST /api/projects/{id}/worktrees/link`).
     pub fn link_worktree(&mut self) -> bool {
+        if !self.can_mutate() {
+            return false;
+        }
         let path = self.context.worktree_path_draft.text.trim().to_owned();
         if path.is_empty() {
             self.context.error = Some("Linking needs the worktree's path.".into());
@@ -1476,6 +1594,9 @@ impl AppState {
     /// Unlinks a worktree from the project (`DELETE /api/worktrees/{id}`). The directory and
     /// branch stay where they are.
     pub fn unlink_worktree(&mut self, id: &str) {
+        if !self.can_mutate() {
+            return;
+        }
         if self.conn == ConnState::Live {
             let Some(net) = self.net.clone() else { return };
             net.send(NetCommand::HttpDelete {
@@ -1491,6 +1612,9 @@ impl AppState {
 
     /// Opens an imported conversation in the reader, reading its newest page.
     pub fn open_history(&mut self, id: &str) {
+        if !matches!(self.conn, ConnState::Live | ConnState::Demo) {
+            return;
+        }
         if self.context.history_open.as_deref() == Some(id) {
             return;
         }
@@ -1506,9 +1630,7 @@ impl AppState {
         let Some(net) = self.net.clone() else { return };
         let count = self
             .context
-            .history
-            .iter()
-            .find(|h| h.id == id)
+            .history_entry(id)
             .map_or(0, |h| h.message_count);
         const PAGE: i64 = 200;
         let offset = (count - PAGE).max(0);
@@ -1529,6 +1651,9 @@ impl AppState {
     }
 
     pub fn resume_history(&mut self, id: &str) {
+        if !self.can_mutate() {
+            return;
+        }
         let project_id = self.context_project_id().unwrap_or_default();
         if self.conn == ConnState::Live {
             let Some(net) = self.net.clone() else { return };
@@ -1576,19 +1701,46 @@ impl AppState {
                 .collect();
             return;
         }
-        if !ok {
-            if id.starts_with("ctx") {
-                self.context.loading = false;
-                self.context.session_loading = false;
+        if let Some((kind, rest)) = id.split_once(':') {
+            if let Some((seq, op)) = rest.split_once(':') {
+                let current = match kind {
+                    "ctx" if op != "mutate" => Some(self.context.seq),
+                    "ctxs" => Some(self.context.session_seq),
+                    _ => None,
+                };
+                if current.is_some_and(|n| seq.parse::<u64>().ok() != Some(n)) {
+                    return;
+                }
+            }
+        }
+        let op = id.rsplit(':').next().unwrap_or_default();
+        let mut append = false;
+        if id.starts_with("ctx:") {
+            self.context.pending_lists.remove(op);
+            append = self.context.more.contains(op);
+            if op == "history" {
                 self.context.history_loading = false;
-                self.context.error = Some(error.unwrap_or_else(|| "Context request failed".into()));
+            }
+        }
+        if id.starts_with("ctxs:") {
+            self.context.session_loading = false;
+        }
+        if !ok {
+            let message = error.unwrap_or_else(|| "Context request failed".into());
+            if id.starts_with("ctxs:") {
+                self.context.session_error = Some(message);
+            } else {
+                if op == "search" {
+                    self.context.search_query.clear();
+                }
+                self.context.error = Some(message);
             }
             return;
         }
-        let Some(value) = result else { return };
+        let value = result.unwrap_or(Value::Null);
 
         if let Some(rest) = id.strip_prefix("ctx:") {
-            let Some((seq_text, op)) = rest.split_once(':') else {
+            let Some((_, op)) = rest.split_once(':') else {
                 return;
             };
             if op == "mutate" {
@@ -1599,34 +1751,56 @@ impl AppState {
                 }
                 return;
             }
-            let Ok(seq) = seq_text.parse::<u64>() else {
-                return;
-            };
-            if seq != self.context.seq {
-                return;
-            }
             match op {
-                "todo_list" => {
-                    if let Ok(page) = serde_json::from_value::<Page<Todo>>(value) {
-                        self.context.todos = page.items;
-                        self.context.loading = false;
-                    }
-                }
-                "scratchpad_list" => {
-                    if let Ok(page) = serde_json::from_value::<Page<Scratchpad>>(value) {
-                        self.context.scratchpads = page.items;
-                        self.context.loading = false;
+                "todo_list" | "scratchpad_list" | "history" | "search" => {
+                    let ctx = &mut self.context;
+                    let more = match op {
+                        "todo_list" => serde_json::from_value::<Page<Todo>>(value).map(|page| {
+                            if !append {
+                                ctx.todos.clear();
+                            }
+                            ctx.todos.extend(page.items);
+                            (ctx.todos.len() as i64) < page.total
+                        }),
+                        "scratchpad_list" => {
+                            serde_json::from_value::<Page<Scratchpad>>(value).map(|page| {
+                                if !append {
+                                    ctx.scratchpads.clear();
+                                }
+                                ctx.scratchpads.extend(page.items);
+                                (ctx.scratchpads.len() as i64) < page.total
+                            })
+                        }
+                        "search" => {
+                            serde_json::from_value::<ConversationListResponse>(value).map(|list| {
+                                ctx.search_hits = list.conversations;
+                                false
+                            })
+                        }
+                        _ => {
+                            serde_json::from_value::<ConversationListResponse>(value).map(|list| {
+                                let full = list.conversations.len() == 40;
+                                if !append {
+                                    ctx.history.clear();
+                                }
+                                ctx.history.extend(list.conversations);
+                                full
+                            })
+                        }
+                    };
+                    match more {
+                        Ok(true) => {
+                            ctx.more.insert(op.into());
+                        }
+                        Ok(false) => {
+                            ctx.more.remove(op);
+                        }
+                        Err(_) => ctx.error = Some(format!("Invalid response for {op}")),
                     }
                 }
                 "worktrees" => {
                     if let Ok(list) = serde_json::from_value::<WorktreeList>(value) {
                         self.context.worktrees = list.worktrees;
-                    }
-                }
-                "history" => {
-                    if let Ok(list) = serde_json::from_value::<ConversationListResponse>(value) {
-                        self.context.history = list.conversations;
-                        self.context.history_loading = false;
                     }
                 }
                 "scratchpad_get" => {
@@ -1646,23 +1820,21 @@ impl AppState {
             return;
         }
 
-        if let Some(rest) = id.strip_prefix("ctxs:") {
-            let Some(seq_text) = rest.split_once(':').map(|(s, _)| s) else {
-                return;
-            };
-            let Ok(seq) = seq_text.parse::<u64>() else {
-                return;
-            };
-            if seq != self.context.seq {
-                return;
-            }
+        if id.starts_with("ctxs:") {
             if let Ok(ctx) = serde_json::from_value::<SessionContext>(value) {
+                if self.selected_session_id.as_ref() != Some(&ctx.session_id) {
+                    self.context.session_error =
+                        Some("Received context for another session".into());
+                    return;
+                }
                 self.context.session_todos = ctx.todos.items;
                 self.context.session_scratchpads = ctx.scratchpads.items;
                 self.context.session_references = ctx.references.items;
                 self.context.references = self.context.session_references.clone();
                 self.context.session_worktrees = ctx.worktrees.items;
-                self.context.session_loading = false;
+                self.context.session_error = None;
+            } else {
+                self.context.session_error = Some("Invalid session context".into());
             }
             return;
         }
@@ -1683,6 +1855,9 @@ pub fn short_time(iso: &str) -> String {
     if iso.trim().is_empty() {
         return String::new();
     }
+    let local = super::routines::parse_iso(iso)
+        .map(|t| super::routines::format_iso(t + super::routines::local_offset_at(t)));
+    let iso = local.as_deref().unwrap_or(iso);
     let Some((date, time)) = iso.split_once('T') else {
         return iso.to_owned();
     };
@@ -2245,6 +2420,66 @@ mod tests {
     }
 
     #[test]
+    fn correctness_refresh_replies_are_independent_and_stale_failures_are_ignored() {
+        let mut app = AppState::live();
+        app.selected_session_id = Some("s".into());
+        app.context.seq = 42;
+        app.context.session_seq = 17;
+        app.context.history_loading = true;
+        app.context.session_loading = true;
+        app.on_context_reply("ctx:41:history", false, None, Some("stale".into()));
+        app.on_context_reply("ctxs:16:session", false, None, Some("stale".into()));
+        assert!(app.context.error.is_none() && app.context.session_error.is_none());
+        assert!(app.context.session_loading && app.context.history_loading);
+        app.on_context_reply("ctxs:17:session", false, None, Some("offline".into()));
+        assert!(app.context.history_loading && !app.context.session_loading);
+        let rows: Vec<_> = (0..40).map(|i| json!({"id":i.to_string()})).collect();
+        app.on_context_reply(
+            "ctx:42:history",
+            true,
+            Some(json!({"conversations":rows})),
+            None,
+        );
+        assert!(!app.context.history_loading && app.context.more.contains("history"));
+        app.on_context_reply(
+            "ctx:42:history",
+            true,
+            Some(json!({"conversations":[{"id":"40"}]})),
+            None,
+        );
+        assert_eq!(app.context.history.len(), 41);
+        assert!(!app.context.more.contains("history"));
+        app.context_on_project_changed();
+        app.on_context_reply(
+            "ctx:42:history",
+            true,
+            Some(json!({"conversations":[{"id":"stale"}]})),
+            None,
+        );
+        assert!(app.context.history.is_empty());
+    }
+
+    #[test]
+    fn correctness_body_matches_survive_title_filter_only_for_the_same_query() {
+        let mut app = AppState::live();
+        app.context.history_query = TextEdit::new("body");
+        app.context.search_query = "body".into();
+        app.on_context_reply(
+            "ctx:0:search",
+            true,
+            Some(json!({"conversations":[{"id":"hit","title":"Elsewhere"}]})),
+            None,
+        );
+        assert_eq!(app.context.visible_history()[0].id, "hit");
+        assert_eq!(
+            app.context.history_entry("hit").unwrap().display_title(),
+            "Elsewhere"
+        );
+        app.context.history_query = TextEdit::new("new query");
+        assert!(app.context.visible_history().is_empty());
+    }
+
+    #[test]
     fn history_groups_under_day_headings() {
         let ctx = ContextState::demo("proj_patterm", "sess_rune_spike");
         let today = days_from_civil(2026, 12, 8);
@@ -2255,14 +2490,22 @@ mod tests {
         assert_eq!(day_label("2026-11-20T10:00:00Z", today), "November");
         assert_eq!(day_label("2026-12-01T10:00:00Z", today), "Last week");
         assert_eq!(day_label("2025-03-01T10:00:00Z", today), "March 2025");
-        assert_eq!(ctx.history[0].corner_time(today), "11:48");
+        let local = jiff::tz::TimeZone::system()
+            .to_datetime("2026-12-08T11:48:00Z".parse::<jiff::Timestamp>().unwrap());
+        assert_eq!(
+            ctx.history[0].corner_time(today),
+            local.strftime("%H:%M").to_string()
+        );
         assert_eq!(ctx.history[2].corner_time(today), "Mon");
         assert_eq!(ctx.history[0].corner_time(today + 30), "8 Dec");
     }
 
     #[test]
     fn short_time_formats_iso_timestamps() {
-        assert_eq!(short_time("2026-12-08T11:48:00Z"), "08 Dec 11:48");
+        let iso = "2026-12-08T11:48:00Z";
+        let local =
+            jiff::tz::TimeZone::system().to_datetime(iso.parse::<jiff::Timestamp>().unwrap());
+        assert_eq!(short_time(iso), local.strftime("%d %b %H:%M").to_string());
         assert_eq!(short_time(""), "");
     }
 

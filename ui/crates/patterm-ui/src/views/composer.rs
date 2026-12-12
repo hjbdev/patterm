@@ -46,7 +46,7 @@ pub fn region(
     let mut column = col()
         .key("conv-composer-region")
         .w_full()
-        .max_w(sz::CONVERSATION_MAX_W)
+        .max_w(s.conversation_width())
         .self_center()
         // `IntegratedComposer.vue`: `px-4` on every width.
         .px(16.0)
@@ -786,8 +786,8 @@ fn working_border() -> El {
 }
 
 /// The attachment strip (`flex flex-wrap items-center gap-2 px-2 pt-2`).
-fn attachment_strip(s: &AppState) -> El {
-    let active = s.active_agent_process_id();
+pub(super) fn attachment_strip(s: &AppState) -> El {
+    let active = s.upload_route();
     row()
         .key("conv-attachments")
         .w_full()
@@ -798,8 +798,7 @@ fn attachment_strip(s: &AppState) -> El {
         .pt(8.0)
         .items_center()
         .children(
-            s.conversation
-                .attachments
+            s.composer_files()
                 .iter()
                 .map(|attachment| attachment_chip(attachment, attachment.remote(active))),
         )

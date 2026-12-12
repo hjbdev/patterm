@@ -7,7 +7,7 @@ use patterm_protocol::status_labels::StatusLabelColor;
 use patterm_protocol::tool_family::ToolFamily;
 use patterm_protocol::workbench::CloseRequestDto;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Tab {
     Conversation,
     Bots,
@@ -62,7 +62,7 @@ impl SidebarMode {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MobileScreen {
     Home,
     Detail,

@@ -551,6 +551,9 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 fn parse_day(s: &str) -> Option<i64> {
+    if s.contains('T') {
+        return super::routines::parse_iso(s).map(super::routines::local_day);
+    }
     let date = s.get(..10)?;
     let mut parts = date.split('-');
     let y = parts.next()?.parse().ok()?;
@@ -560,19 +563,7 @@ fn parse_day(s: &str) -> Option<i64> {
 }
 
 fn today_days() -> Option<i64> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let ms = js_sys::Date::now();
-        Some((ms / 86_400_000.0).floor() as i64)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs();
-        Some((secs / 86_400) as i64)
-    }
+    Some(super::routines::local_day(super::routines::now_secs()))
 }
 
 /// Lower is better; `None` hides the row (`rankedCommands` in `lib/commandPalette.ts`).
@@ -1478,7 +1469,6 @@ impl AppState {
         self.tab = Tab::NewConversation;
         self.shell.notification_tray_open = false;
         self.shell.launch_error = None;
-        self.shell.launch_pending = false;
         self.shell.launch_worktree = self
             .selected_worktree_id
             .clone()
@@ -1539,15 +1529,39 @@ impl AppState {
 
     /// `POST /api/agents` answered (`LaunchedAgent`): leave the hero for the new agent.
     pub(crate) fn launcher_on_launch_reply(&mut self, ok: bool, result: Option<&Value>) {
-        if !ok || self.tab != Tab::NewConversation {
+        let Some((project, sent, files)) = self.shell.launch_origin.take() else {
+            return;
+        };
+        if !ok {
+            return;
+        }
+        let owner = super::conversation::UploadOwner::Launch(project.clone());
+        if let Some(items) = self.supplemental_files.get_mut(&owner) {
+            items.retain(|file| !files.contains(&file.id));
+        }
+        if self.selected_project_id.as_ref() != Some(&project) {
+            if self
+                .shell
+                .launch_drafts
+                .get(&project)
+                .is_some_and(|draft| draft.text == sent)
+            {
+                self.shell.launch_drafts.remove(&project);
+            }
+            return;
+        }
+        if self.shell.launch_prompt.text != sent {
             return;
         }
         self.shell.launch_prompt = TextEdit::new("");
+        if self.tab != Tab::NewConversation {
+            return;
+        }
         if let Some(sid) = result
             .and_then(|v| v.get("session_id").or_else(|| v.get("sessionId")))
             .and_then(Value::as_str)
         {
-            self.selected_session_id = Some(sid.to_owned());
+            self.switch_session(Some(sid.to_owned()));
             self.tab = Tab::Conversation;
         }
     }
@@ -1918,8 +1932,18 @@ impl AppState {
 
     /// Link a project worktree to the agent (`worktree_attach`).
     pub fn link_session_worktree(&mut self, worktree_id: &str) {
-        let Some(session_id) = self.selected_session_id.clone() else { return };
-        if !self.context.session_worktrees.iter().any(|w| w.id == worktree_id) {
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        if !self
+            .context
+            .session_worktrees
+            .iter()
+            .any(|w| w.id == worktree_id)
+        {
             if let Some(w) = self.context.worktrees.iter().find(|w| w.id == worktree_id) {
                 self.context.session_worktrees.push(SessionWorktree {
                     id: w.id.clone(),
@@ -1941,7 +1965,12 @@ impl AppState {
 
     /// `ContextWorktreeRow` Unlink (`worktree_detach`). The agent's own worktree stays.
     pub fn unlink_session_worktree(&mut self, worktree_id: &str) {
-        let Some(session_id) = self.selected_session_id.clone() else { return };
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
         self.context
             .session_worktrees
             .retain(|w| w.own || w.id != worktree_id);
@@ -1954,7 +1983,12 @@ impl AppState {
 
     /// Assign a project todo to the agent (`todo_assign`).
     pub fn assign_session_todo(&mut self, todo_id: &str) {
-        let Some(session_id) = self.selected_session_id.clone() else { return };
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
         if !self.context.session_todos.iter().any(|t| t.id == todo_id) {
             if let Some(t) = self.context.todos.iter().find(|t| t.id == todo_id) {
                 let mut t = t.clone();
@@ -1972,7 +2006,12 @@ impl AppState {
 
     /// `ContextTodoRow` Unassign (`todo_unassign`).
     pub fn unassign_session_todo(&mut self, todo_id: &str) {
-        let Some(session_id) = self.selected_session_id.clone() else { return };
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
         self.context.session_todos.retain(|t| t.id != todo_id);
         if let Some(t) = self.context.todos.iter_mut().find(|t| t.id == todo_id) {
             t.assignments.retain(|a| a != &session_id);
@@ -1986,9 +2025,24 @@ impl AppState {
 
     /// Attach a project scratchpad to the agent (`scratchpad_attach`).
     pub fn attach_session_scratchpad(&mut self, scratchpad_id: &str) {
-        let Some(session_id) = self.selected_session_id.clone() else { return };
-        if !self.context.session_scratchpads.iter().any(|p| p.id == scratchpad_id) {
-            if let Some(p) = self.context.scratchpads.iter().find(|p| p.id == scratchpad_id) {
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        if !self
+            .context
+            .session_scratchpads
+            .iter()
+            .any(|p| p.id == scratchpad_id)
+        {
+            if let Some(p) = self
+                .context
+                .scratchpads
+                .iter()
+                .find(|p| p.id == scratchpad_id)
+            {
                 self.context.session_scratchpads.push(p.clone());
             }
         }
@@ -2002,7 +2056,12 @@ impl AppState {
 
     /// `ContextScratchpadRow` Detach (`scratchpad_detach`).
     pub fn detach_session_scratchpad(&mut self, scratchpad_id: &str) {
-        let Some(session_id) = self.selected_session_id.clone() else { return };
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
         self.context
             .session_scratchpads
             .retain(|p| p.id != scratchpad_id);
@@ -2113,6 +2172,17 @@ mod sidebar_view_tests {
         let v = SidebarViewState::default();
         assert!(v.group_by_day && v.sort_by_activity);
         assert!(!v.group_by_project && !v.hide_working && !v.view_options_open);
+    }
+
+    #[test]
+    fn correctness_day_groups_use_the_viewers_midnight() {
+        let stamp = "2026-12-08T23:30:00Z";
+        let local = jiff::tz::TimeZone::system().to_datetime(stamp.parse().unwrap());
+        assert_eq!(parse_day(stamp), parse_day(&local.date().to_string()));
+        assert_eq!(
+            super::super::context::day_label(stamp, parse_day(&local.date().to_string()).unwrap()),
+            "Today"
+        );
     }
 
     #[test]

@@ -402,7 +402,9 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         } else {
             harnesses[0]
         };
-        let can_send = !s.shell.launch_prompt.text.trim().is_empty() && !s.shell.launch_pending;
+        let can_send = !s.shell.launch_prompt.text.trim().is_empty()
+            && !s.shell.launch_pending
+            && s.attachments_block_send().is_none();
         let placeholder = format!("What should {} work on?", harness_label(current.as_str()));
         // Vue `IntegratedComposer.vue:383`: `px-1 py-1 text-[15px] leading-6 min-h-6`.
         let editor = TextArea::new(&s.shell.launch_prompt)
@@ -446,13 +448,20 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .fill(c.composer_bg)
             .border(1.0, c.border_subtle)
             .shadow(1.0, 3.0, Color::BLACK.alpha(0.35))
-            .child(round_icon_button(
-                "hero-attach",
-                &icons::PAPERCLIP,
-                "Attach files",
-                false,
-                true,
-            ))
+            .child(
+                round_icon_button(
+                    "hero-attach",
+                    &icons::PAPERCLIP,
+                    "Attach files",
+                    false,
+                    !s.shell.launch_pending,
+                )
+                .on_press_tx(|st: &mut AppState, tx| {
+                    if !st.shell.launch_pending {
+                        st.pick_attachments(tx);
+                    }
+                }),
+            )
             .child(editor)
             .child(send);
 
@@ -463,6 +472,13 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                     .w_full()
                     .pb(14.0)
                     .child(harness_fan(current, &harnesses)),
+            )
+            .children(
+                (!s.composer_files().is_empty()).then(|| super::composer::attachment_strip(s)),
+            )
+            .children(
+                s.attachments_block_send()
+                    .map(|why| text(why).color(c.danger).wrap()),
             )
             .child(card)
             .children(

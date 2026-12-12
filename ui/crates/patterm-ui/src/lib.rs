@@ -410,6 +410,9 @@ fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
 /// Window keys unhandled by the focused control: the palette (`Cmd+K`, and its keys while
 /// open) first, then Escape dismissal of shell overlays, then diff review keys.
 pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.reconnecting() {
+        return true;
+    }
     if views::palette::handle_key(s, ev, tx) {
         return true;
     }
@@ -460,6 +463,14 @@ pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         // Escape leaves a desktop standalone page (Settings, Usage, Routines) for the
         // workbench it opened from.
+        if !s.has_blocking_modal()
+            && s.tab.is_standalone()
+            && s.mobile_screen == MobileScreen::Detail
+            && s.shell.mobile_section == MobileSection::Context
+        {
+            s.open_mobile_home();
+            return true;
+        }
         if !s.has_blocking_modal() && s.leave_standalone_page() {
             tx.instant();
             return true;

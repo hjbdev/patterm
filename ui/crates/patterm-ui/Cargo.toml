@@ -13,6 +13,7 @@ name = "patterm-ui"
 path = "src/main.rs"
 
 [dependencies]
+jiff = "=1.1.0"
 rune = { workspace = true, features = ["accessibility", "png", "svg"] }
 rune-kit = { workspace = true }
 rune-psychoscript = { workspace = true }

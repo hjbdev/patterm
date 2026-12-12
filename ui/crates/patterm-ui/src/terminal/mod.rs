@@ -8,5 +8,6 @@ pub use protocol::{TermCell, TermCursor, TermCursorShape, TerminalGrid};
 
 /// Supplies the active terminal grid for the GPU compositor without coupling `terminal` to `state`.
 pub trait TerminalProvider {
+    fn terminal_font_pt(&self, mobile: bool) -> f32;
     fn terminal_grid_for_compositor(&self) -> Option<&TerminalGrid>;
 }

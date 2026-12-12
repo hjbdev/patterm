@@ -297,6 +297,7 @@ pub struct BotsState {
     pub loading: bool,
     pub error: Option<String>,
     pub composer: TextEdit,
+    drafts: HashMap<String, TextEdit>,
     /// Work log tool groups the user opened.
     pub expanded_rows: HashSet<String>,
     /// The mobile picker is showing instead of a conversation.
@@ -336,6 +337,7 @@ impl BotsState {
             loading: false,
             error: None,
             composer: TextEdit::new(""),
+            drafts: HashMap::new(),
             expanded_rows: HashSet::new(),
             picker_open: false,
             avatars: HashMap::new(),
@@ -457,6 +459,33 @@ impl BotsState {
     }
 
     /// The send failed: the bubble stays, dimmed, with an inline Retry.
+    pub(super) fn switch_recipient(&mut self, next: Option<String>) {
+        if next == self.selected_bot_id {
+            return;
+        }
+        if let Some(id) = self.selected_bot_id.take() {
+            if !self.composer.text.is_empty() {
+                self.drafts.insert(id, std::mem::take(&mut self.composer));
+            }
+        }
+        self.composer = next
+            .as_ref()
+            .and_then(|id| self.drafts.remove(id))
+            .unwrap_or_default();
+        self.selected_bot_id = next;
+    }
+
+    pub(super) fn interrupted(&mut self) {
+        for row in self.conversations.values_mut().flatten() {
+            if row.send == SendState::Pending {
+                row.send = SendState::Failed;
+                row.error = Some("Connection lost. Check delivery before retrying.".into());
+                row.pending_since = None;
+                row.slow = false;
+            }
+        }
+    }
+
     fn mark_failed(&mut self, client_id: &str, error: String) {
         if let Some(m) = self.find_local_mut(client_id) {
             m.send = SendState::Failed;
@@ -675,7 +704,7 @@ impl BotsState {
             .as_ref()
             .is_none_or(|id| !self.bots.iter().any(|b| &b.id == id))
         {
-            self.selected_bot_id = self.bots.first().map(|b| b.id.clone());
+            self.switch_recipient(self.bots.first().map(|b| b.id.clone()));
         }
     }
 
@@ -723,7 +752,7 @@ impl BotsState {
             .as_ref()
             .is_none_or(|id| !self.bots.iter().any(|b| &b.id == id))
         {
-            self.selected_bot_id = self.bots.first().map(|b| b.id.clone());
+            self.switch_recipient(self.bots.first().map(|b| b.id.clone()));
         }
     }
 
@@ -867,7 +896,7 @@ impl AppState {
         self.shell.select_bot(bot_id);
         self.tab = Tab::Bots;
         let changed = self.bots.selected_bot_id.as_deref() != Some(bot_id);
-        self.bots.selected_bot_id = Some(bot_id.to_owned());
+        self.bots.switch_recipient(Some(bot_id.to_owned()));
         self.bots.picker_open = false;
         if changed {
             self.bots.error = None;
@@ -1177,8 +1206,12 @@ impl AppState {
     /// Send the composer to the selected bot, optimistically: the bubble shows and the
     /// composer clears at once, and the stored copy replaces the bubble when it arrives.
     pub fn send_bot_message(&mut self) {
+        if !matches!(self.conn, ConnState::Live | ConnState::Demo) {
+            return;
+        }
         let raw = self.bots.composer.text.clone();
-        if raw.trim().is_empty() {
+        let files = self.ready_files();
+        if self.attachments_block_send().is_some() || (raw.trim().is_empty() && files.is_empty()) {
             return;
         }
         let Some(bot_id) = self.bots.selected_id() else {
@@ -1194,6 +1227,15 @@ impl AppState {
 
         let client_id = uuid::new_v4();
         self.bots.push_optimistic(&bot_id, &client_id, &raw);
+        if !files.is_empty() {
+            self.supplemental_files
+                .remove(&super::conversation::UploadOwner::Bot(bot_id.clone()));
+            if let Some(row) = self.bots.find_local_mut(&client_id) {
+                row.message
+                    .metadata
+                    .insert("attachments".into(), serde_json::json!(files));
+            }
+        }
         self.deliver_bot_message(&bot_id, &client_id, raw, process_id);
     }
 
@@ -1234,6 +1276,11 @@ impl AppState {
         if self.conn == ConnState::Live {
             match (&self.net, process_id) {
                 (Some(net), Some(process_id)) => {
+                    let attachments = self
+                        .bots
+                        .find_local_mut(client_id)
+                        .and_then(|row| row.message.metadata.get("attachments").cloned())
+                        .unwrap_or_else(|| Value::Array(Vec::new()));
                     net.send(NetCommand::Rpc {
                         id: format!("bot_send:{client_id}"),
                         tool: "patterm:bot:send".into(),
@@ -1242,6 +1289,7 @@ impl AppState {
                             "process_id": process_id,
                             "text": text,
                             "client_message_id": client_id,
+                            "attachments": attachments,
                         }),
                     });
                 }
@@ -2330,8 +2378,8 @@ mod tests {
     #[test]
     fn a_send_stays_with_its_bot_when_switching() {
         let mut app = AppState::demo();
-        app.bots.composer = TextEdit::new("for catwalk");
         app.select_bot("catwalk");
+        app.bots.composer = TextEdit::new("for catwalk");
         app.send_bot_message();
         app.select_bot("assistant");
         assert!(

@@ -2042,6 +2042,7 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
         .child(content);
 
     if let Some(error) = failure {
+        let unconfirmed = error.starts_with("Connection lost") || error == "Delivery uncertain";
         let on_retry = ctx.hooks.on_retry_send;
         let id = m.id.clone();
         stack = stack.child(
@@ -2059,7 +2060,16 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
                         .gap(6.0)
                         .center_y()
                         .child(icon(&icons::ALERT_TRIANGLE, 12.0).color(c.danger))
-                        .child(text("Not sent").font(xs()).color(c.danger).single_line()),
+                        .child(
+                            text(if unconfirmed {
+                                "Unconfirmed"
+                            } else {
+                                "Not sent"
+                            })
+                            .font(xs())
+                            .color(c.danger)
+                            .single_line(),
+                        ),
                 )
                 .children((!error.is_empty()).then(|| {
                     text(error)

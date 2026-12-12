@@ -40,6 +40,39 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         return sign_in::view(s, kit);
     }
 
+    if s.reconnecting() {
+        let c = theme::c();
+        return col()
+            .key("reconnecting")
+            .role("status")
+            .w_full()
+            .h_full()
+            .fill(c.frame)
+            .center()
+            .gap(8.0)
+            .padding(20.0)
+            .child(
+                text(if s.conn == crate::state::ConnState::Connecting {
+                    "Connecting…"
+                } else {
+                    "Connection lost. Reconnecting…"
+                })
+                .color(c.primary)
+                .wrap(),
+            )
+            .child(
+                text("Drafts are kept here. Pending messages won’t be resent automatically.")
+                    .color(c.text_muted)
+                    .wrap(),
+            )
+            .children(
+                (s.conn == crate::state::ConnState::Disconnected)
+                    .then(|| settings::offline_licences(s, kit)),
+            );
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    crate::history::sync_location(s);
     let (w, h) = cx.window_size();
     let mobile = w < 640.0;
     let mut layer: Vec<El> = Vec::new();
@@ -1898,6 +1931,22 @@ mod verification {
             send_key(&mut rt, Key::Escape);
             assert_eq!(rt.state.tab, Tab::Conversation, "Escape leaves {tab:?}");
         }
+    }
+
+    #[test]
+    fn correctness_disconnected_view_keeps_offline_licences_and_blocks_the_composer() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        rt.update(|s, _| s.conn = crate::state::ConnState::Disconnected);
+        settle(&mut rt);
+        assert!(find_live(&rt, "reconnecting").is_some());
+        assert!(find_live(&rt, "conv-transcript-col").is_none());
+        click(&mut rt, "settings-notices-toggle");
+        assert!(find_live(&rt, "settings-notices-text").is_some());
+        let pages = crate::state::settings::notices_pages();
+        assert_eq!(
+            pages.join("\n"),
+            include_str!("../../../../../THIRD_PARTY_NOTICES.md").trim_end_matches('\n')
+        );
     }
 
     #[test]

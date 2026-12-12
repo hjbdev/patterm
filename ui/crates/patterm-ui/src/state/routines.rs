@@ -168,7 +168,7 @@ pub struct RoutineDraft {
 
 impl RoutineDraft {
     fn blank(project_id: Option<String>, now: i64) -> Self {
-        let tomorrow = format_iso(now + 86_400);
+        let tomorrow = format_iso((local_day(now) + 1) * 86_400);
         Self {
             editing: None,
             name: TextEdit::new(""),
@@ -237,7 +237,7 @@ impl RoutineDraft {
             AutomationTrigger::At { at, .. } => {
                 d.trigger = TriggerKind::Once;
                 if let Some(t) = parse_iso(at) {
-                    let local = format_iso(t + local_offset_secs());
+                    let local = format_iso(t + offset_at(t, &d.timezone.text));
                     d.date = TextEdit::new(&local[..10]);
                     d.time = TextEdit::new(&local[11..16]);
                 }
@@ -656,13 +656,18 @@ impl AppState {
                 let Some((hh, mm)) = parse_hhmm(d.time.text.trim()) else {
                     return Err("Use a 24-hour time such as 16:30.".into());
                 };
-                let Some(day) = parse_date(d.date.text.trim()) else {
-                    return Err("Use a date such as 2026-12-11.".into());
-                };
-                // The date and time are the viewer's wall clock.
-                let at = day + i64::from(hh) * 3600 + i64::from(mm) * 60 - local_offset_secs();
+                let zone = tz
+                    .clone()
+                    .or_else(local_iana_timezone)
+                    .ok_or("Choose a time zone.")?;
+                let local = format!("{}T{hh:02}:{mm:02}:00", d.date.text.trim())
+                    .parse::<jiff::civil::DateTime>()
+                    .map_err(|_| "Use a valid date such as 2026-12-11.")?;
+                let at = schedule_zone(&zone)?.to_ambiguous_timestamp(local)
+                    .unambiguous()
+                    .map_err(|_| "This time is skipped or occurs twice. Choose another time or specify a UTC offset.")?;
                 Ok(AutomationTrigger::At {
-                    at: format_iso_offset(at, local_offset_secs()),
+                    at: at.to_string(),
                     tz,
                 })
             }
@@ -800,6 +805,9 @@ impl AppState {
     }
 
     pub fn save_routine(&mut self) {
+        if !self.can_mutate() {
+            return;
+        }
         let body = match self.draft_changes() {
             Ok(body) => body,
             Err(err) => {
@@ -919,6 +927,9 @@ impl AppState {
 
     /// The row switch: `active` ⇄ `paused`. A finished one-shot stays `done`.
     pub fn set_routine_enabled(&mut self, routine_id: &str, enabled: bool) {
+        if !self.can_mutate() {
+            return;
+        }
         let now = self.routines.now();
         let Some(a) = self
             .routines
@@ -959,6 +970,9 @@ impl AppState {
 
     /// `routine_run_now` stays local (`AGENTS.md`): a paired-host automation never offers it.
     pub fn run_routine_now(&mut self, routine_id: &str) {
+        if !self.can_mutate() {
+            return;
+        }
         let Some(a) = self.routines.routine(routine_id) else {
             return;
         };
@@ -1022,6 +1036,9 @@ impl AppState {
     }
 
     pub fn confirm_delete_routine(&mut self) {
+        if !self.can_mutate() {
+            return;
+        }
         let Some(id) = self.routines.confirm_delete.take() else {
             return;
         };
@@ -1440,8 +1457,15 @@ fn trigger_time(trigger: &AutomationTrigger) -> String {
         AutomationTrigger::Cron { cron, .. } => parse_weekly_cron(cron)
             .map(|(_, hh, mm)| format!("{hh:02}:{mm:02}"))
             .unwrap_or_default(),
-        AutomationTrigger::At { at, .. } => parse_iso(at)
-            .map(|t| format_iso(t + local_offset_secs())[11..16].to_owned())
+        AutomationTrigger::At { at, tz } => parse_iso(at)
+            .map(|t| {
+                format_iso(
+                    t + tz
+                        .as_deref()
+                        .map_or_else(|| local_offset_at(t), |z| offset_at(t, z)),
+                )[11..16]
+                    .to_owned()
+            })
             .unwrap_or_default(),
         AutomationTrigger::Every { .. } => String::new(),
     }
@@ -1452,9 +1476,18 @@ fn next_fire(trigger: &AutomationTrigger, now: i64) -> Option<i64> {
     match trigger {
         AutomationTrigger::At { at, .. } => parse_iso(at).filter(|t| *t > now),
         AutomationTrigger::Every { every, .. } => parse_interval(every).map(|s| now + s),
-        AutomationTrigger::Cron { cron, .. } => {
+        AutomationTrigger::Cron { cron, tz } => {
             let (days, hh, mm) = parse_weekly_cron(cron)?;
-            next_weekly(now, &days, hh, mm)
+            let zone = schedule_zone(tz.as_deref().unwrap_or("UTC")).ok()?;
+            let local = zone.to_datetime(jiff::Timestamp::from_second(now).ok()?);
+            let seconds = jiff::tz::TimeZone::UTC
+                .to_timestamp(local)
+                .ok()?
+                .as_second();
+            let next = next_weekly(seconds, &days, hh, mm)?;
+            let target =
+                jiff::tz::TimeZone::UTC.to_datetime(jiff::Timestamp::from_second(next).ok()?);
+            Some(zone.to_timestamp(target).ok()?.as_second())
         }
     }
 }
@@ -1532,7 +1565,10 @@ pub fn format_duration(secs: i64) -> String {
 
 /// `"Thu 11 Dec 16:30"` in the viewer's offset.
 pub fn format_when(epoch: i64) -> String {
-    let local = epoch + local_offset_secs();
+    format_calendar(epoch + local_offset_at(epoch))
+}
+
+pub fn format_calendar(local: i64) -> String {
     let days = local.div_euclid(86_400);
     let secs = local.rem_euclid(86_400);
     let (_, m, d) = civil_from_days(days);
@@ -1563,16 +1599,56 @@ pub fn now_secs() -> i64 {
     }
 }
 
-/// The viewer's UTC offset: the browser's on the web, UTC on native.
-pub fn local_offset_secs() -> i64 {
+fn schedule_zone(zone: &str) -> Result<jiff::tz::TimeZone, String> {
+    let name = zone.trim();
+    if name.starts_with(['+', '-']) {
+        let digits = name[1..].replace(':', "");
+        if (matches!(name.len(), 3 | 5) && !name.contains(':')
+            || name.len() == 6 && name.as_bytes()[3] == b':')
+            && matches!(digits.len(), 2 | 4)
+            && digits.bytes().all(|b| b.is_ascii_digit())
+        {
+            let h = digits[..2].parse::<i32>().unwrap();
+            let m = digits[2..].parse::<i32>().unwrap_or(0);
+            if h < 24 && m < 60 {
+                let sign = if name.starts_with('-') { -1 } else { 1 };
+                return jiff::tz::Offset::from_seconds(sign * (h * 3600 + m * 60))
+                    .map(jiff::tz::TimeZone::fixed)
+                    .map_err(|e| e.to_string());
+            }
+        }
+        return Err("Use a UTC offset such as +02:00.".into());
+    }
+    jiff::tz::TimeZone::get(name).map_err(|_| format!("Unknown time zone: {name}"))
+}
+
+fn offset_at(epoch: i64, zone: &str) -> i64 {
+    let Ok(ts) = jiff::Timestamp::from_second(epoch) else {
+        return 0;
+    };
+    schedule_zone(zone).map_or(0, |z| i64::from(z.to_offset(ts).seconds()))
+}
+
+pub fn local_offset_at(epoch: i64) -> i64 {
     #[cfg(target_arch = "wasm32")]
     {
-        -(js_sys::Date::new_0().get_timezone_offset() as i64) * 60
+        let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(epoch as f64 * 1000.0));
+        -(date.get_timezone_offset() as i64) * 60
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        0
+        jiff::Timestamp::from_second(epoch).map_or(0, |ts| {
+            i64::from(jiff::tz::TimeZone::system().to_offset(ts).seconds())
+        })
     }
+}
+
+pub fn local_offset_secs() -> i64 {
+    local_offset_at(now_secs())
+}
+
+pub fn local_day(epoch: i64) -> i64 {
+    (epoch + local_offset_at(epoch)).div_euclid(86_400)
 }
 
 /// Best-effort client IANA timezone name (matches `Intl.DateTimeFormat().resolvedOptions().timeZone`
@@ -1707,7 +1783,7 @@ pub fn format_iso_offset(epoch: i64, offset: i64) -> String {
     }
 }
 
-/// The next weekly occurrence strictly after `now` (UTC wall clock).
+/// The next weekly occurrence strictly after `now` (both represented as wall clock seconds).
 fn next_weekly(now: i64, days: &[i64], hh: u8, mm: u8) -> Option<i64> {
     if days.is_empty() {
         return None;
@@ -2050,11 +2126,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn correctness_wall_clock_uses_scheduled_zone_and_date() {
+        let mut app = AppState::demo();
+        app.routines.draft.trigger = TriggerKind::Once;
+        app.routines.draft.timezone = TextEdit::new("Europe/Berlin");
+        for (day, time, expected) in [
+            ("2027-01-14", "09:00", Some("2027-01-14T08:00:00Z")),
+            ("2027-07-14", "09:00", Some("2027-07-14T07:00:00Z")),
+            ("2027-02-29", "09:00", None),
+            ("2027-03-28", "02:30", None),
+            ("2027-10-31", "02:30", None),
+        ] {
+            app.routines.draft.date = TextEdit::new(day);
+            app.routines.draft.time = TextEdit::new(time);
+            let actual = app.draft_trigger().ok().map(|trigger| {
+                assert_eq!(trigger_time(&trigger), time);
+                let AutomationTrigger::At { at, .. } = trigger else {
+                    panic!()
+                };
+                at
+            });
+            assert_eq!(actual.as_deref(), expected, "{day}");
+        }
+        app.routines.draft.timezone = TextEdit::new("+02:00");
+        let AutomationTrigger::At { at, .. } = app.draft_trigger().unwrap() else {
+            panic!()
+        };
+        assert_eq!(at, "2027-10-31T00:30:00Z");
+        assert!(schedule_zone("+0::2").is_err());
+    }
+
+    #[test]
     fn iso_round_trips_and_formats() {
         assert_eq!(format_iso(DEMO_NOW), "2026-12-10T15:05:00Z");
         assert_eq!(parse_iso("2026-12-10T15:05:00Z"), Some(DEMO_NOW));
         assert_eq!(parse_iso("2026-12-10T16:05:00.123+01:00"), Some(DEMO_NOW));
-        assert_eq!(format_when(DEMO_NOW), "Thu 10 Dec 15:05");
+        assert_eq!(format_calendar(DEMO_NOW), "Thu 10 Dec 15:05");
         assert_eq!(format_duration(252), "4m 12s");
         assert_eq!(format_duration(3_780), "1h 03m");
         assert_eq!(format_duration_ms(420), "420ms");

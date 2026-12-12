@@ -100,7 +100,7 @@ bash ui/scripts/build-web.sh
 ### Offline Headless Snapshots & Live Preview
 - Render deterministic offline scenes directly with the native binary (zero network, zero live mutations):
   ```sh
-  mbx run --manifest-path ui/Cargo.toml --bin patterm-ui -- --snap-all <out_dir>
+  mbx run --manifest-path ui/Cargo.toml --bin patterm-ui -- --scene desktop --size 1280x800 --snap /tmp/rune-desktop.png
   ```
 - Inspect rendered PNGs (desktop `1280x800` and mobile `390x844`) for any visual change before reporting.
 - Live read-only preview serves `ui/target/web` against live Patterm (`127.0.0.1:8787`) on a throwaway port with `ui/dev-proxy.mjs`:

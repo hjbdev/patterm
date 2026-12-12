@@ -91,6 +91,17 @@ pub enum NetEvent {
 
 pub type EventSink = Arc<dyn Fn(NetEvent) + Send + Sync>;
 
+fn reject_pending(pending: &mut HashMap<u64, String>, sink: &EventSink) {
+    for (_, id) in pending.drain() {
+        sink(NetEvent::RpcReply {
+            id,
+            ok: false,
+            result: None,
+            error: Some("Connection lost. Delivery unknown. Check before retrying.".into()),
+        });
+    }
+}
+
 #[derive(Clone)]
 pub struct NetClient {
     server_url: String,

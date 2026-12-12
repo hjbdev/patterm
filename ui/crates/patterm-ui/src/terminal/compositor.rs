@@ -19,7 +19,7 @@ use super::protocol::{
 pub const TERM_SLOT: u32 = 1;
 
 const ATLAS_SIDE: u32 = 1024;
-const DEFAULT_FONT_PT: f32 = 13.0;
+
 
 pub fn cell_metrics_pt(font_pt: f32) -> (f32, f32) {
     let font = terminal_font();
@@ -291,6 +291,7 @@ pub struct TerminalCompositor {
     last_grid_gen: u64,
     last_slot_rect: [i32; 4],
     last_scale_key: u32,
+    last_font_pt: f32,
     last_origin: [i32; 2],
 }
 
@@ -418,6 +419,7 @@ impl TerminalCompositor {
         device_key: DeviceKey,
         format: wgpu::TextureFormat,
         grid: &TerminalGrid,
+        font_pt: f32,
         slot_rect: [f32; 4],
         scale: f32,
         origin: [f32; 2],
@@ -435,14 +437,15 @@ impl TerminalCompositor {
         if self.last_grid_gen == grid.generation
             && self.last_slot_rect == rect_key
             && self.last_scale_key == scale_key
+            && self.last_font_pt == font_pt
             && self.last_origin == origin_key
         {
             return;
         }
 
         let gpu = self.gpu.as_mut().expect("gpu initialized");
-        let font_px = (DEFAULT_FONT_PT * scale).max(8.0);
-        let (cell_w_pt, cell_h_pt) = cell_metrics_pt(DEFAULT_FONT_PT);
+        let font_px = (font_pt * scale).max(8.0);
+        let (cell_w_pt, cell_h_pt) = cell_metrics_pt(font_pt);
         let cell_w = (cell_w_pt * scale).max(2.0);
         let cell_h = (cell_h_pt * scale).max(4.0);
 
@@ -560,6 +563,7 @@ impl TerminalCompositor {
         self.last_grid_gen = grid.generation;
         self.last_slot_rect = rect_key;
         self.last_scale_key = scale_key;
+        self.last_font_pt = font_pt;
         self.last_origin = origin_key;
     }
 
@@ -622,6 +626,7 @@ impl<S: TerminalProvider + 'static> Compositor<S> for TerminalCompositor {
                         device_key,
                         f.format,
                         grid,
+                        f.rt.state.terminal_font_pt(f.size.0 as f32 / scale < 640.0),
                         rect,
                         scale,
                         [0.0, 0.0],

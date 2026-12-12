@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rune keeps drafts and pending messages with their recipients, checks unconfirmed deliveries after reconnecting and blocks input while offline. Opening a thread switches to its project, reload restores the open page and phone navigation returns to the Library.
+- Rune loads project lists independently of session links, offers further pages and project history search, and resolves one-off schedules in the selected time zone. Attachment controls, offline licence notices, review layout and text sizing now work in the Rune client.
+
 - Testing an enabled MCP server in Settings now also refreshes the tools agents see, reconnecting when the open connection still lists older tools, such as a stdio server upgraded while running. Calls already running on the old connection finish before it closes. A server redeployed without announcing a tool change used to keep its old tools in `help` and `execute`, for running and new agents alike, until its connection closed, so a new tool failed as unknown.
 
 ## [0.7.0] - 2026-12-11

@@ -499,7 +499,7 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
     let (title, description, actions, sections): (&str, &str, Option<El>, Vec<El>) = match section {
         SettingsSection::LookAndFeel => (
             "Look & feel",
-            "Workspace projects, the interface font and diff review. Changes apply as soon as you make them.",
+            "Workspace projects, interface and diff review. Font families are shared preferences for Vue. Rune uses its bundled fonts.",
             None,
             look_sections(s, k, fit, layer),
         ),
@@ -511,7 +511,7 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
         ),
         SettingsSection::Terminal => (
             "Terminal",
-            "Fonts are bundled with Patterm, except the installed Nerd Font option, which falls back to JetBrains Mono. Custom uses fonts installed on this device. Font changes resize running terminals.",
+            "Rune uses IBM Plex Mono. The family picker sets the Vue terminal font. Size changes resize running terminals here.",
             None,
             terminal_sections(s, k, fit, layer),
         ),
@@ -951,7 +951,7 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
     let projects = settings_section(
         "projects",
         "Projects",
-        Some("Which project lists show in the sidebar."),
+        Some("Which project lists appear in the Vue sidebar."),
         None,
         settings_row(
             "Personal project",
@@ -998,10 +998,13 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
         layer,
     );
     // `SettingsSection` content is `space-y-5`.
-    let mut ui_col = col()
-        .w_full()
-        .gap(20.0)
-        .child(settings_row("Font", None, ui_select, false, fit));
+    let mut ui_col = col().w_full().gap(20.0).child(settings_row(
+        "Vue font",
+        Some("Rune uses its bundled interface font.".into()),
+        ui_select,
+        false,
+        fit,
+    ));
     if a.ui_font.preset == UiFontPreset::Custom {
         ui_col = ui_col.child(
             row().w_full().child(
@@ -1030,7 +1033,9 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
             false,
         )
         .key("settings-ui-preview")
-        .help(format!("Previewing {ui_family}")),
+        .help(format!(
+            "Vue preference: {ui_family}. Sample uses the Rune font."
+        )),
     );
     let interface = settings_section(
         "interface",
@@ -1162,11 +1167,13 @@ fn terminal_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Ve
         k,
         layer,
     );
-    let mut term_col =
-        col()
-            .w_full()
-            .gap(20.0)
-            .child(settings_row("Font", None, term_select, false, fit));
+    let mut term_col = col().w_full().gap(20.0).child(settings_row(
+        "Vue font",
+        Some("Rune uses IBM Plex Mono.".into()),
+        term_select,
+        false,
+        fit,
+    ));
     if a.terminal_font.preset == TerminalFontPreset::Custom {
         term_col = term_col.child(
             row().w_full().child(
@@ -1352,7 +1359,7 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 fit,
             ))
             .child(settings_row(
-                "Breakout",
+                "Breakout in Vue",
                 Some(breakout_desc.into()),
                 forms::segmented(
                     &breakout_labels,
@@ -1372,7 +1379,7 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             ))
             .child(settings_row(
                 "Name tools in groups",
-                Some("A collapsed tool group names its skills and MCP tools, as in MCP (notify_user).".into()),
+                Some("In Vue, a collapsed tool group names its skills and MCP tools.".into()),
                 forms::switch_only(
                     a.conversation_tool_names,
                     "Name tools in groups",
@@ -1387,7 +1394,7 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             ))
             .child(settings_row(
                 "History import notices",
-                Some("Show a notice when Patterm imports conversation history.".into()),
+                Some("Show a notice in Vue when Patterm imports conversation history.".into()),
                 forms::switch_only(
                     a.history_import_toasts,
                     "History import notices",
@@ -2362,6 +2369,22 @@ fn toggle_row(label: &str, desc: &str, on: bool, key: &'static str, k: &Kit, fit
 
 // ── About ─────────────────────────────────────────────────────────────────
 
+/// Keep the bundled texts available even when the server is unreachable.
+pub(super) fn offline_licences(s: &AppState, k: &Kit) -> El {
+    let fit = Fit {
+        mobile: true,
+        wide: false,
+        roomy: false,
+    };
+    col()
+        .key("offline-licences")
+        .w_full()
+        .max_w(PANEL_MAX_W)
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec::default())
+        .children(about_sections(s, k, fit))
+}
+
 fn about_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     let c = ds::c();
     let open = s.settings.licence_open;
@@ -2390,13 +2413,53 @@ fn about_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 .wrap(),
         );
     }
-    let notices = settings_row(
+    let mut notices = settings_row(
         "Third-party licences",
         Some("Open-source components included in Patterm, and the licences they are used under. THIRD_PARTY_NOTICES.md ships with every build, generated by scripts/third-party-notices.mjs.".into()),
-        status_text("Bundled"),
-        false,
+        forms::xs_ghost_button(
+            if s.settings.notices_page.is_some() { "Hide" } else { "View" },
+            |st: &mut AppState| st.settings.notices_page = st.settings.notices_page.is_none().then_some(0),
+            k,
+        ).key("settings-notices-toggle"),
+        true,
         fit,
     );
+    if let Some(page) = s.settings.notices_page {
+        let pages = crate::state::settings::notices_pages();
+        let mut controls = row().gap(10.0).center_y();
+        if page > 0 {
+            controls = controls.child(forms::xs_ghost_button(
+                "Previous",
+                move |st: &mut AppState| {
+                    st.settings.notices_page = Some(page - 1);
+                },
+                k,
+            ));
+        }
+        controls = controls.child(text(format!("{} / {}", page + 1, pages.len())).color(c.primary));
+        if page + 1 < pages.len() {
+            controls = controls.child(forms::xs_ghost_button(
+                "Next",
+                move |st: &mut AppState| {
+                    st.settings.notices_page = Some(page + 1);
+                },
+                k,
+            ));
+        }
+        notices = col()
+            .w_full()
+            .gap(12.0)
+            .child(notices)
+            .child(controls)
+            .child(
+                text(pages[page].clone())
+                    .key("settings-notices-text")
+                    .w_full()
+                    .font(ty::mono_xs())
+                    .color(c.text_muted)
+                    .wrap(),
+            );
+    }
     vec![
         settings_section(
             "version",

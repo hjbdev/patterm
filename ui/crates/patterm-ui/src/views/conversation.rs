@@ -29,7 +29,7 @@ pub fn view(
     let c = theme::c();
     let header = header(s, k, mobile, layer);
 
-    let md_style = theme::patterm_markdown_style(k);
+    let md_style = crate::ds::kit::conversation_markdown_style(k, s.conversation_size(mobile));
     let items: Vec<TranscriptItem<'_>> = s
         .messages
         .iter()
@@ -90,7 +90,7 @@ pub fn view(
             col()
                 .key("conv-transcript-col")
                 .w_full()
-                .max_w(sz::CONVERSATION_MAX_W)
+                .max_w(s.conversation_width())
                 .self_center()
                 .px(16.0)
                 // `ConversationTranscript.vue:271-272`: `pt-6 pb-6`; rows carry their own
@@ -261,7 +261,7 @@ fn header(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     col()
         .key("conv-header")
         .w_full()
-        .max_w(sz::CONVERSATION_MAX_W)
+        .max_w(s.conversation_width())
         .self_center()
         .px(if mobile { 12.0 } else { 16.0 })
         .pt(if mobile { 6.0 } else { 16.0 })
@@ -412,6 +412,14 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
         strip.w_full().mt(10.0).flex_wrap()
     };
 
+    if let Some(error) = &ctx_state.session_error {
+        strip = strip.child(
+            text(error.clone())
+                .role("alert")
+                .font(ty::caption())
+                .color(theme::c().danger),
+        );
+    }
     let mut chip = |which: ContextPopover, glyph: &'static Icon, label: String, pin: bool, rows: Vec<El>| -> El {
         let is_open = open(which);
         let mut trigger = context_chip_state(glyph, label, is_open, pin, move |st: &mut AppState| {
@@ -1090,6 +1098,29 @@ mod tests {
         rt.pointer_down(x + w * 0.5, y + h * 0.5);
         rt.pointer_up(x + w * 0.5, y + h * 0.5);
         settle(rt);
+    }
+
+    #[test]
+    fn correctness_width_changes_the_rendered_transcript_and_header() {
+        use patterm_protocol::settings::ConversationWidth;
+        let mut app = AppState::demo();
+        app.tab = Tab::Conversation;
+        app.settings_set_conversation_width(ConversationWidth::Narrow);
+        let mut rt = Runtime::new(
+            app,
+            crate::views::view,
+            (1600.0, 900.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        for key in ["conv-transcript-col", "conv-header"] {
+            assert_eq!(find(&rt, key).unwrap().target[2], 680.0);
+        }
+        rt.update(|s, _| s.settings_set_conversation_width(ConversationWidth::Wide));
+        settle(&mut rt);
+        for key in ["conv-transcript-col", "conv-header"] {
+            assert_eq!(find(&rt, key).unwrap().target[2], 1040.0);
+        }
     }
 
     #[test]

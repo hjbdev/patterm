@@ -210,7 +210,10 @@ fn open_ws(state: Rc<RefCell<WebState>>) {
         let _ = prev.close();
     }
     state.borrow_mut()._closures = None;
-    state.borrow().pending.borrow_mut().clear();
+    super::reject_pending(
+        &mut state.borrow().pending.borrow_mut(),
+        &state.borrow().sink,
+    );
 
     let ws = match WebSocket::new(&url) {
         Ok(ws) => ws,
@@ -273,7 +276,7 @@ fn open_ws(state: Rc<RefCell<WebState>>) {
         if state_close.borrow().ws_gen != socket_gen {
             return;
         }
-        pending_close.borrow_mut().clear();
+        super::reject_pending(&mut pending_close.borrow_mut(), &sink_close);
         if ev.code() == 1008 {
             (sink_close)(NetEvent::AuthRequired {
                 detail: "Session unauthorized".to_owned(),

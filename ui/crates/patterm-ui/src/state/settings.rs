@@ -47,7 +47,19 @@ use crate::net::NetCommand;
 /// Most labels the server keeps (`STATUS_LABEL_LIMIT`).
 pub const STATUS_LABEL_LIMIT: usize = 30;
 
-/// The MIT licence, embedded so Settings › About works offline.
+/// Page the bundled notices so opening About never lays out the entire document.
+pub fn notices_pages() -> &'static [String] {
+    static PAGES: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+        include_str!("../../../../../THIRD_PARTY_NOTICES.md")
+            .lines()
+            .collect::<Vec<_>>()
+            .chunks(60)
+            .map(|page| page.join("\n"))
+            .collect()
+    });
+    &PAGES
+}
+
 pub const LICENCE_TEXT: &str = include_str!("../../../../../LICENSE");
 
 const PACKAGE_JSON: &str = include_str!("../../../../../package.json");
@@ -534,6 +546,7 @@ pub struct SettingsUiState {
 
     // About
     pub licence_open: bool,
+    pub notices_page: Option<usize>,
 
     pub confirm: Option<SettingsConfirm>,
 }
@@ -584,6 +597,7 @@ impl SettingsUiState {
             idle_minutes: None,
             remote: None,
             licence_open: false,
+            notices_page: None,
             confirm: None,
         }
     }
@@ -1146,6 +1160,8 @@ impl AppState {
         self.settings.idle_compaction_loaded = false;
         if self.tab == Tab::Settings {
             self.ensure_settings_loaded();
+        } else if self.settings_live() {
+            self.settings_get("appearance", "/api/settings/appearance");
         }
     }
 
@@ -1161,6 +1177,9 @@ impl AppState {
             return;
         }
         if self.tab != Tab::Settings {
+            if settings_changed && self.settings_live() {
+                self.settings_get("appearance", "/api/settings/appearance");
+            }
             self.settings.loaded = false;
             return;
         }
@@ -1351,6 +1370,33 @@ impl AppState {
     }
 
     // ── Look & feel ────────────────────────────────────────────────────────
+
+    pub fn conversation_width(&self) -> f32 {
+        match self.settings.appearance.conversation_width {
+            ConversationWidth::Narrow => 680.0,
+            ConversationWidth::Default => crate::ds::sz::CONVERSATION_MAX_W,
+            ConversationWidth::Wide => 1040.0,
+            ConversationWidth::Full => f32::MAX,
+        }
+    }
+
+    pub fn conversation_size(&self, mobile: bool) -> f32 {
+        let a = &self.settings.appearance;
+        bounded_value(if mobile {
+            &a.mobile_conversation_font_size_px
+        } else {
+            &a.conversation_font_size_px
+        }) as f32
+    }
+
+    pub fn terminal_size(&self, mobile: bool) -> f32 {
+        let a = &self.settings.appearance;
+        bounded_value(if mobile {
+            &a.mobile_terminal_font_size_px
+        } else {
+            &a.terminal_font_size_px
+        }) as f32
+    }
 
     fn settings_save_appearance(&mut self) {
         if self.settings_live() && !self.settings.appearance_loaded {
@@ -2494,6 +2540,26 @@ mod tests {
         s.settings.loaded = true;
         s.settings_on_net_reply("settings:remote", false, None, Some("boom".into()));
         assert!(!s.settings.loaded);
+    }
+
+    #[test]
+    fn correctness_saved_sizes_drive_the_terminal_grid_and_transcript() {
+        use crate::terminal::{TerminalProvider, cell_metrics_pt};
+        let mut app = AppState::demo();
+        app.settings_set_terminal_font_size(false, 20);
+        app.settings_set_terminal_font_size(true, 10);
+        app.settings_set_conversation_font_size(false, 18);
+        app.settings_set_conversation_font_size(true, 12);
+        let saved = serde_json::to_value(&app.settings.appearance).unwrap();
+        let mut fresh = AppState::demo();
+        fresh.settings_on_net_reply("settings:appearance", true, Some(saved), None);
+        let desktop = cell_metrics_pt(fresh.terminal_font_pt(false));
+        let phone = cell_metrics_pt(fresh.terminal_font_pt(true));
+        assert!(desktop.0 > phone.0 && desktop.1 > phone.1);
+        assert_eq!(fresh.terminal_font_pt(false), 20.0);
+        assert_eq!(fresh.terminal_font_pt(true), 10.0);
+        assert_eq!(fresh.conversation_size(false), 18.0);
+        assert_eq!(fresh.conversation_size(true), 12.0);
     }
 
     #[test]

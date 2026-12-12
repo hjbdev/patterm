@@ -159,6 +159,7 @@ async fn run_loop(server_url: String, mut rx: UnboundedReceiver<NetCommand>, sin
                                 }
                                 Some(Ok(Message::Ping(p))) => {
                                     if ws_write.send(Message::Pong(p)).await.is_err() {
+                                        (sink)(NetEvent::Disconnected { reason: "Connection lost".into() });
                                         break;
                                     }
                                 }
@@ -215,13 +216,7 @@ async fn run_loop(server_url: String, mut rx: UnboundedReceiver<NetCommand>, sin
                                     if let Some((client_id, payload)) = build_ws_payload(ws_id, &other) {
                                         pending.insert(ws_id, client_id.clone());
                                         if let Err(err) = ws_write.send(Message::Text(payload.into())).await {
-                                            pending.remove(&ws_id);
-                                            (sink)(NetEvent::RpcReply {
-                                                id: client_id,
-                                                ok: false,
-                                                result: None,
-                                                error: Some(err.to_string()),
-                                            });
+                                            (sink)(NetEvent::Disconnected { reason: err.to_string() });
                                             break;
                                         }
                                     }
@@ -230,6 +225,7 @@ async fn run_loop(server_url: String, mut rx: UnboundedReceiver<NetCommand>, sin
                         }
                     }
                 }
+                super::reject_pending(&mut pending, &sink);
             }
             Err(tokio_tungstenite::tungstenite::Error::Http(resp))
                 if resp.status() == StatusCode::UNAUTHORIZED =>

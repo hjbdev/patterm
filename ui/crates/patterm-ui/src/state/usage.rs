@@ -411,7 +411,7 @@ pub fn day_label(day: &str, with_weekday: bool) -> String {
     let Some(epoch) = parse_iso(&format!("{day}T00:00:00Z")) else {
         return day.to_owned();
     };
-    let when = super::routines::format_when(epoch - super::routines::local_offset_secs());
+    let when = super::routines::format_calendar(epoch);
     // `format_when` gives "Wed 10 Dec 00:00"; drop the time (and weekday if asked).
     let mut parts: Vec<&str> = when.split(' ').collect();
     parts.pop();

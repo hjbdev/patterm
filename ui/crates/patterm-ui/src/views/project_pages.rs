@@ -337,6 +337,13 @@ fn todos_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             );
         }
     }
+    if s.context.more.contains("todo_list") && !s.context.pending_lists.contains("todo_list") {
+        column = column.child(components::forms::xs_ghost_button(
+            "Load more",
+            |st: &mut AppState| st.more_context("todo_list"),
+            k,
+        ));
+    }
     column = column.children(error_line(s));
 
     todo_dialog(s, k, mobile, layer);
@@ -916,6 +923,15 @@ fn scratchpads_page(s: &AppState, k: &Kit, mobile: bool) -> El {
         );
     }
     list = list.children(shown.into_iter().map(scratchpad_row));
+    if s.context.more.contains("scratchpad_list")
+        && !s.context.pending_lists.contains("scratchpad_list")
+    {
+        list = list.child(components::forms::xs_ghost_button(
+            "Load more",
+            |st: &mut AppState| st.more_context("scratchpad_list"),
+            k,
+        ));
+    }
 
     centred_page(
         "scratchpads-page",
@@ -1450,15 +1466,34 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool) -> El {
     let today = today_days();
     let groups = s.context.history_groups(today);
     let mut rows = col().key("history-groups").w_full().px(6.0).pb(16.0);
-    if groups.is_empty() {
+    if s.conn == crate::state::ConnState::Live && !s.context.history_query.text.trim().is_empty() {
+        if s.context.pending_lists.contains("search") {
+            rows = rows.child(text("Searching…").font(ty::caption()));
+        } else if s.context.showing_search() {
+            rows = rows.child(text("Project search · up to 50 results").font(ty::caption()));
+        } else {
+            rows = rows.child(components::forms::xs_ghost_button(
+                "Search whole project",
+                |st: &mut AppState| st.more_context("search"),
+                k,
+            ));
+        }
+    }
+    rows = rows.children(error_line(s));
+    if groups.is_empty() && !s.context.pending_lists.contains("search") {
         let searching = !s.context.history_query.text.trim().is_empty();
         rows = rows.child(
             text(if s.context.history_loading {
                 "Loading…".to_owned()
             } else if searching {
                 format!(
-                    "No conversations match “{}”",
-                    s.context.history_query.text.trim()
+                    "No conversations match “{}”{}",
+                    s.context.history_query.text.trim(),
+                    if s.context.more.contains("history") && !s.context.showing_search() {
+                        " in loaded rows"
+                    } else {
+                        ""
+                    }
                 )
             } else {
                 "No conversations yet".to_owned()
@@ -1508,6 +1543,16 @@ fn history_list(s: &AppState, k: &Kit, mobile: bool) -> El {
             );
     }
 
+    if s.context.more.contains("history")
+        && !s.context.pending_lists.contains("history")
+        && !s.context.showing_search()
+    {
+        rows = rows.child(components::forms::xs_ghost_button(
+            "Load more",
+            |st: &mut AppState| st.more_context("history"),
+            k,
+        ));
+    }
     let list = col()
         .key("history-list")
         .h_full()
@@ -1636,7 +1681,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         .context
         .history_open
         .as_deref()
-        .and_then(|id| s.context.history.iter().find(|h| h.id == id));
+        .and_then(|id| s.context.history_entry(id));
     let Some(entry) = entry else {
         return col()
             .key("history-reader")

@@ -32,7 +32,9 @@ mod imp {
         };
         if let Ok(hist) = win.history() {
             let url = current_url();
-            let _ = hist.replace_state_with_url(&JsValue::from_str("home"), "", url.as_deref());
+            if history_state().is_none() {
+                let _ = hist.replace_state_with_url(&JsValue::from_str("home"), "", url.as_deref());
+            }
         }
         let cb = Closure::<dyn FnMut(web_sys::PopStateEvent)>::new(move |_| {
             on_popstate();
@@ -81,3 +83,66 @@ mod imp {
 }
 
 pub use imp::{install, push_detail, sync_home};
+
+/// Keep the server path intact, including deployments under a prefix. Only IDs
+/// and navigation state go in the fragment, never drafts or transcript text.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Location {
+    pub project: String,
+    pub session: Option<String>,
+    pub tab: crate::state::Tab,
+    pub page: crate::state::context::ProjectPageKind,
+    pub screen: crate::state::MobileScreen,
+    pub section: crate::state::MobileSection,
+    pub all: bool,
+    pub bot: Option<String>,
+    pub pty: Option<String>,
+    pub worktree: Option<String>,
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn read_location() -> Option<Location> {
+    let hash = web_sys::window()?.location().hash().ok()?;
+    let encoded = hash.strip_prefix("#rune=")?;
+    let raw = js_sys::decode_uri_component(encoded).ok()?.as_string()?;
+    serde_json::from_str(&raw).ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_location() -> Option<Location> {
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn sync_location(s: &crate::state::AppState) {
+    if !s.location_ready || s.conn != crate::state::ConnState::Live {
+        return;
+    }
+    let Some(project) = s.selected_project_id.clone() else {
+        return;
+    };
+    let location = Location {
+        project,
+        session: s.selected_session_id.clone(),
+        tab: s.tab,
+        page: s.context.page,
+        screen: s.mobile_screen,
+        section: s.shell.mobile_section,
+        all: s.nav.sidebar.all_agents,
+        bot: s.bots.selected_bot_id.clone(),
+        pty: s.selected_pty_id.clone(),
+        worktree: s.selected_worktree_id.clone(),
+    };
+    let Ok(raw) = serde_json::to_string(&location) else {
+        return;
+    };
+    let Some(win) = web_sys::window() else { return };
+    let hash = format!("#rune={}", js_sys::encode_uri_component(&raw));
+    if win.location().hash().ok().as_ref() == Some(&hash) {
+        return;
+    }
+    if let Ok(history) = win.history() {
+        let state = history.state().unwrap_or_default();
+        let _ = history.replace_state_with_url(&state, "", Some(&hash));
+    }
+}

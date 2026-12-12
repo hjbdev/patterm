@@ -21,7 +21,7 @@ use crate::components::transcript::{self, SendDelivery, TranscriptHooks, Transcr
 use crate::ds::{self, r, sz, ty};
 use crate::motion;
 use crate::state::bots::{BotMessage, SendState};
-use crate::state::routines::{local_offset_secs, now_secs, parse_iso};
+use crate::state::routines::{local_offset_at, now_secs, parse_iso};
 use crate::state::{AppState, BotItem, ConnState};
 use crate::theme::{self, icons};
 
@@ -815,7 +815,7 @@ fn is_shown(m: &BotMessage) -> bool {
 
 /// `chatRows`: a time between messages more than fifteen minutes apart or on a new day, and
 /// bubbles from one side within five minutes joined into a run. Voice markers never join.
-fn feed_rows(messages: &[BotMessage], offset: i64, now: i64) -> Vec<FeedRow> {
+fn feed_rows(messages: &[BotMessage], offset: fn(i64) -> i64, now: i64) -> Vec<FeedRow> {
     let mut rows: Vec<FeedRow> = Vec::new();
     let mut previous: Option<(BotMessageRole, Option<i64>)> = None;
     let mut previous_day: Option<i64> = None;
@@ -825,7 +825,7 @@ fn feed_rows(messages: &[BotMessage], offset: i64, now: i64) -> Vec<FeedRow> {
         }
         let role = m.message.role;
         let at = parse_iso(&m.message.created_at);
-        let day = at.map(|t| (t + offset).div_euclid(86_400));
+        let day = at.map(|t| (t + offset(t)).div_euclid(86_400));
         let new_day = day.is_some() && day != previous_day;
         if day.is_some() {
             previous_day = day;
@@ -859,15 +859,15 @@ fn feed_rows(messages: &[BotMessage], offset: i64, now: i64) -> Vec<FeedRow> {
 }
 
 /// `formatTime` (`HH:MM`), led by `Today`/`Yesterday`/the date on a new day.
-fn stamp_label(at: i64, offset: i64, now: i64, new_day: bool) -> String {
-    let local = at + offset;
+fn stamp_label(at: i64, offset: fn(i64) -> i64, now: i64, new_day: bool) -> String {
+    let local = at + offset(at);
     let mins = local.rem_euclid(86_400) / 60;
     let time = format!("{:02}:{:02}", mins / 60, mins % 60);
     if !new_day {
         return time;
     }
     let day = local.div_euclid(86_400);
-    let today = (now + offset).div_euclid(86_400);
+    let today = (now + offset(now)).div_euclid(86_400);
     let label = match today - day {
         0 => "Today".to_owned(),
         1 => "Yesterday".to_owned(),
@@ -902,7 +902,7 @@ fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
     let messages = s.bots.messages();
     let page = s.bots.page();
     let presence = s.bots.responding_presence(&bot.id);
-    let rows = feed_rows(messages, local_offset_secs(), now_secs());
+    let rows = feed_rows(messages, local_offset_at, now_secs());
 
     let mut column = col()
         .key("bot-transcript-col")
@@ -1240,10 +1240,19 @@ fn user_side(m: &BotMessage, row_info: &FeedRow, mobile: bool) -> El {
                 .gap(6.0)
                 .center_y()
                 .child(
-                    text("Not sent")
-                        .font(stamp_text())
-                        .color(c.danger)
-                        .single_line(),
+                    text(
+                        if m.error
+                            .as_deref()
+                            .is_some_and(|e| e.starts_with("Connection lost"))
+                        {
+                            "Unconfirmed"
+                        } else {
+                            "Not sent"
+                        },
+                    )
+                    .font(stamp_text())
+                    .color(c.danger)
+                    .single_line(),
                 )
                 .child(
                     row()
@@ -1505,7 +1514,9 @@ fn work_log_drawer(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
 fn composer(s: &AppState, bot: &BotItem, mobile: bool, live: bool) -> El {
     let c = ds::c();
     let draft = &s.bots.composer;
-    let can_send = live && !draft.text.trim().is_empty();
+    let can_send = live
+        && (!draft.text.trim().is_empty() || !s.composer_files().is_empty())
+        && s.attachments_block_send().is_none();
     let working = live && s.bots.is_working(bot);
     let stop = working && !can_send;
     let placeholder = if live {
@@ -1514,7 +1525,7 @@ fn composer(s: &AppState, bot: &BotItem, mobile: bool, live: bool) -> El {
         format!("{} is offline", bot.name)
     };
 
-    let attach = row()
+    let mut attach = row()
         .key("bot-attach-btn")
         .role("button")
         .label("Attach file")
@@ -1530,6 +1541,9 @@ fn composer(s: &AppState, bot: &BotItem, mobile: bool, live: bool) -> El {
         .opacity(if live { 1.0 } else { 0.5 })
         .child(icon(&icons::PLUS, 20.0).color(c.text_muted));
 
+    if live {
+        attach = attach.on_press_tx(|st: &mut AppState, tx| st.pick_attachments(tx));
+    }
     let action = if stop {
         row()
             .key("bot-stop-btn")
@@ -1613,6 +1627,7 @@ fn composer(s: &AppState, bot: &BotItem, mobile: bool, live: bool) -> El {
         .pt(8.0)
         .pb(12.0)
         .fill(c.surface)
+        .children((!s.composer_files().is_empty()).then(|| super::composer::attachment_strip(s)))
         .child(
             row()
                 .key("bot-composer-wrap")
@@ -1706,7 +1721,7 @@ mod tests {
             msg("e", BotMessageRole::Bot, "2026-12-11T09:40:00Z"),
         ];
         let now = parse_iso("2026-12-11T12:00:00Z").unwrap();
-        let rows = feed_rows(&messages, 0, now);
+        let rows = feed_rows(&messages, |_| 0, now);
         assert_eq!(rows.len(), 5);
         assert_eq!(rows[0].stamp.as_deref(), Some("Today 09:00"));
         assert!(!rows[0].ends_run && rows[1].joins_above && rows[1].ends_run);
@@ -1722,7 +1737,7 @@ mod tests {
         a.message.channel = BotMessageChannel::Voice;
         let mut b = msg("b", BotMessageRole::Event, "2026-12-11T09:01:00Z");
         b.message.channel = BotMessageChannel::Voice;
-        let rows = feed_rows(&[a, b], 0, 0);
+        let rows = feed_rows(&[a, b], |_| 0, 0);
         assert!(!rows[1].joins_above);
     }
 
@@ -1731,8 +1746,8 @@ mod tests {
         let now = parse_iso("2026-12-11T12:00:00Z").unwrap();
         let yesterday = parse_iso("2026-12-10T08:05:00Z").unwrap();
         let older = parse_iso("2026-11-02T23:59:00Z").unwrap();
-        assert_eq!(stamp_label(yesterday, 0, now, true), "Yesterday 08:05");
-        assert_eq!(stamp_label(older, 0, now, true), "2 Nov 23:59");
+        assert_eq!(stamp_label(yesterday, |_| 0, now, true), "Yesterday 08:05");
+        assert_eq!(stamp_label(older, |_| 0, now, true), "2 Nov 23:59");
     }
 
     #[test]

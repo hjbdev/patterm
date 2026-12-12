@@ -330,22 +330,27 @@ fn build_kit() -> Kit {
 /// prose at line-height 1.7, flat bordered code blocks with no language badge, open
 /// tables with a muted medium header and hairline rules, and a 1px quote rule.
 pub fn patterm_markdown_style(k: &Kit) -> MarkdownStyle {
+    conversation_markdown_style(k, 14.0)
+}
+
+pub fn conversation_markdown_style(k: &Kit, em: f32) -> MarkdownStyle {
     let p = c();
-    // 14px conversation size; `em` values below are relative to it.
-    let em = 14.0;
+    let h2 = em * 16.0 / 14.0;
+    let h1 = em * 18.0 / 14.0;
+    let small = em * 13.0 / 14.0;
     MarkdownStyle::from_kit(k)
         .text(p.primary)
         .muted(p.text_muted)
-        .body_font(TextStyle::new(14.0, 400.0).lh(14.0 * 1.7))
+        .body_font(TextStyle::new(em, 400.0).lh(em * 1.7))
         .paragraph_margin(0.85 * em, 0.85 * em)
         .list(32.0, 0.35 * em)
         // h1 1.2857em, h2 1.1429em, h3+ 1em; weight 600 at line-height 1.45.
-        .heading_font(1, TextStyle::new(18.0, 600.0).lh(18.0 * 1.45))
-        .heading_font(2, TextStyle::new(16.0, 600.0).lh(16.0 * 1.45))
-        .heading_font(3, TextStyle::new(14.0, 600.0).lh(14.0 * 1.45))
-        .heading_font(4, TextStyle::new(14.0, 600.0).lh(14.0 * 1.45))
-        .heading_margin(1, 1.75 * 18.0, 0.75 * 18.0)
-        .heading_margin(2, 1.75 * 16.0, 0.75 * 16.0)
+        .heading_font(1, TextStyle::new(h1, 600.0).lh(h1 * 1.45))
+        .heading_font(2, TextStyle::new(h2, 600.0).lh(h2 * 1.45))
+        .heading_font(3, TextStyle::new(em, 600.0).lh(em * 1.45))
+        .heading_font(4, TextStyle::new(em, 600.0).lh(em * 1.45))
+        .heading_margin(1, 1.75 * h1, 0.75 * h1)
+        .heading_margin(2, 1.75 * h2, 0.75 * h2)
         .heading_margin(3, 1.75 * em, 0.75 * em)
         .heading_margin(4, 1.75 * em, 0.75 * em)
         .inline_code_bg(p.muted.alpha(0.50))
@@ -356,8 +361,12 @@ pub fn patterm_markdown_style(k: &Kit) -> MarkdownStyle {
         // surface inside a 1px border.
         .code_block(p.surface, p.border)
         .code_block_radius(r::BASE)
-        .code_block_padding(13.0, 0.85 * 13.0)
-        .code_block_font(TextStyle::new(13.0, 400.0).mono().lh(20.8))
+        .code_block_padding(small, 0.85 * small)
+        .code_block_font(
+            TextStyle::new(small, 400.0)
+                .mono()
+                .lh(em * 13.0 / 14.0 * 1.6),
+        )
         .code_margin(1.25 * em, 1.25 * em)
         .quote(p.border, 1.0, 0.9 * em, p.text_muted)
         .rule(p.border)
@@ -367,9 +376,9 @@ pub fn patterm_markdown_style(k: &Kit) -> MarkdownStyle {
         .table_rules(p.border)
         .table_header_text(p.text_muted)
         .table_header_weight(500.0)
-        .table_font(TextStyle::new(13.0, 400.0).lh(13.0 * 1.58))
-        .table_cell_padding(0.625 * 13.0, 0.95 * 13.0)
-        .table_header_pad(0.625 * 13.0, 0.75 * 13.0)
+        .table_font(TextStyle::new(small, 400.0).lh(small * 1.58))
+        .table_cell_padding(0.625 * small, 0.95 * small)
+        .table_header_pad(0.625 * small, 0.75 * small)
         .table_flush_left(true)
         .table_full_width(true)
         .table_min_column(112.0)

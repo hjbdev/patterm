@@ -16,7 +16,7 @@ pub mod usage;
 pub mod uuid;
 pub mod workbench;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use patterm_protocol::agents::AgentConversation;
 use patterm_protocol::conversation::{MessageKind, Role};
@@ -49,6 +49,7 @@ pub struct AppState {
     pub auth_error: Option<String>,
     pub tab: Tab,
     pub mobile_screen: MobileScreen,
+    pub(crate) location_ready: bool,
     pub drawer_open: bool,
     pub project_menu_open: bool,
     pub shell: shell::ShellUiState,
@@ -79,6 +80,9 @@ pub struct AppState {
     pub conversation: ConversationUiState,
     pub inline_figure_open: bool,
     pub composer: TextEdit,
+    // Only unsent input and unresolved outgoing rows survive navigation.
+    drafts: HashMap<String, conversation::SessionDraft>,
+    supplemental_files: HashMap<conversation::UploadOwner, Vec<conversation::ComposerAttachment>>,
     pub password: TextEdit,
 
     pub terminal_grid: TerminalGrid,
@@ -128,6 +132,7 @@ impl AppState {
             conn_detail: "Connecting...".into(),
             auth_error: None,
             tab: Tab::Conversation,
+            location_ready: false,
             mobile_screen: MobileScreen::Home,
             drawer_open: false,
             project_menu_open: false,
@@ -154,6 +159,8 @@ impl AppState {
             conversation: ConversationUiState::default(),
             inline_figure_open: false,
             composer: TextEdit::new(""),
+            drafts: HashMap::new(),
+            supplemental_files: HashMap::new(),
             password: TextEdit::new(""),
             terminal_grid: TerminalGrid::empty(92, 26),
             terminal_controlling: false,
@@ -387,6 +394,7 @@ impl AppState {
             conn_detail: "Offline Demo".into(),
             auth_error: None,
             tab: Tab::Conversation,
+            location_ready: false,
             mobile_screen: MobileScreen::Home,
             drawer_open: false,
             project_menu_open: false,
@@ -413,6 +421,8 @@ impl AppState {
             conversation: ConversationUiState::default(),
             inline_figure_open: false,
             composer,
+            drafts: HashMap::new(),
+            supplemental_files: HashMap::new(),
             password: TextEdit::new(""),
             terminal_grid: TerminalGrid::sample_demo(),
             terminal_controlling: true,
@@ -469,6 +479,15 @@ impl AppState {
         };
     }
 
+    pub(super) fn can_mutate(&self) -> bool {
+        matches!(self.conn, ConnState::Live | ConnState::Demo)
+    }
+
+    pub fn reconnecting(&self) -> bool {
+        self.conn == ConnState::Disconnected
+            || (self.net.is_some() && self.conn == ConnState::Connecting)
+    }
+
     pub fn show_sign_in(&self) -> bool {
         self.conn == ConnState::AuthRequired
     }
@@ -503,11 +522,57 @@ impl AppState {
         self.mobile_screen = MobileScreen::Home;
         self.drawer_open = false;
         self.project_menu_open = false;
-        self.shell.mobile_section = MobileSection::Threads;
+        if self.shell.mobile_section != MobileSection::Context {
+            self.shell.mobile_section = MobileSection::Threads;
+        }
         crate::history::sync_home();
     }
 
+    fn restore_location(&mut self, location: crate::history::Location) {
+        if !self.projects.iter().any(|p| p.id == location.project) {
+            return;
+        }
+        let session = location.session.filter(|id| {
+            self.sessions
+                .iter()
+                .any(|s| s.id == *id && s.project_id == location.project)
+        });
+        self.tab = Tab::Conversation;
+        self.bind_project(&location.project, session);
+        self.shell.mobile_section = location.section;
+        self.mobile_screen = location.screen;
+        self.nav.sidebar.all_agents = location.all;
+        self.context.page = location.page;
+        if let Some(id) = location
+            .bot
+            .filter(|id| self.bots.bots.iter().any(|b| b.id == *id))
+        {
+            self.bots.switch_recipient(Some(id));
+        }
+        if let Some(id) = location.pty.filter(|id| {
+            self.processes
+                .iter()
+                .any(|p| p.project_id == location.project && p.pty_process_id == *id)
+        }) {
+            self.bind_pty(&id);
+        }
+        if let Some(id) = location.worktree.filter(|id| {
+            self.worktrees
+                .iter()
+                .any(|w| w.project_id == location.project && w.id == *id)
+        }) {
+            self.bind_worktree(&id);
+        }
+        if location.tab != Tab::Figure {
+            self.open_tab(location.tab);
+        }
+    }
+
     pub fn handle_browser_popstate(&mut self) {
+        if let Some(location) = crate::history::read_location() {
+            self.restore_location(location);
+            return;
+        }
         if self.shell.bot_picker_open {
             self.shell.bot_picker_open = false;
         } else if self.project_menu_open {
@@ -516,7 +581,9 @@ impl AppState {
             self.mobile_screen = MobileScreen::Home;
             self.drawer_open = false;
             self.project_menu_open = false;
-            self.shell.mobile_section = MobileSection::Threads;
+            if self.shell.mobile_section != MobileSection::Context {
+                self.shell.mobile_section = MobileSection::Threads;
+            }
         }
     }
 
@@ -577,36 +644,39 @@ impl AppState {
     }
 
     pub fn select_project(&mut self, project_id: &str) {
+        let session = self
+            .sessions
+            .iter()
+            .find(|s| s.project_id == project_id)
+            .map(|s| s.id.clone());
+        self.bind_project(project_id, session);
+    }
+
+    fn bind_project(&mut self, project_id: &str, session: Option<String>) {
+        if self.selected_project_id.as_deref() != Some(project_id) {
+            if let Some(previous) = &self.selected_project_id {
+                self.shell.launch_drafts.insert(
+                    previous.clone(),
+                    std::mem::take(&mut self.shell.launch_prompt),
+                );
+            }
+            self.shell.launch_prompt = self
+                .shell
+                .launch_drafts
+                .remove(project_id)
+                .unwrap_or_default();
+            self.shell.launch_worktree = None;
+            self.shell.launch_error = None;
+        }
         self.selected_project_id = Some(project_id.to_owned());
         self.drawer_open = false;
         self.project_menu_open = false;
         self.shell.project_combo.close();
-
-        if let Some(sess_id) = self
-            .sessions
-            .iter()
-            .find(|s| s.project_id == project_id)
-            .map(|s| s.id.clone())
-        {
-            if self.tab == Tab::Conversation {
-                self.bind_session(&sess_id);
-            } else if self.selected_session_id.as_deref() != Some(sess_id.as_str()) {
-                self.selected_session_id = Some(sess_id);
-                self.subscribed_agent_process = None;
-                self.messages.clear();
-                self.expanded_rows.clear();
-                self.conversation = ConversationUiState::default();
-                self.conversation_loading = false;
-                self.conversation_error = None;
+        self.switch_session(session);
+        if self.tab == Tab::Conversation {
+            if let Some(id) = self.selected_session_id.clone() {
+                self.bind_session(&id);
             }
-        } else {
-            self.selected_session_id = None;
-            self.subscribed_agent_process = None;
-            self.messages.clear();
-            self.expanded_rows.clear();
-            self.conversation = ConversationUiState::default();
-            self.conversation_loading = false;
-            self.conversation_error = None;
         }
         if let Some(pty_id) = self
             .processes
@@ -631,9 +701,6 @@ impl AppState {
             self.reset_diff();
         }
         self.context_on_project_changed();
-        if self.tab == Tab::Conversation && self.selected_session_id.is_some() {
-            self.ensure_session_context_loaded();
-        }
         if self.tab == Tab::ProjectPages {
             self.ensure_context_loaded();
         }
@@ -643,8 +710,19 @@ impl AppState {
         self.drawer_open = false;
         self.project_menu_open = false;
         self.tab = Tab::Conversation;
-        self.bind_session(session_id);
-        self.context.session_key = None;
+        let Some(project) = self
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .map(|s| s.project_id.clone())
+        else {
+            return;
+        };
+        if self.selected_project_id.as_ref() != Some(&project) {
+            self.bind_project(&project, Some(session_id.to_owned()));
+        } else {
+            self.bind_session(session_id);
+        }
         // The conversation header shows worktree/link/todo/scratchpad chips at rest, so load
         // the session context whether or not the sidebar is open (`ContextHeader.vue:161-171`).
         self.ensure_session_context_loaded();
@@ -652,8 +730,7 @@ impl AppState {
     }
 
     fn bind_session(&mut self, session_id: &str) {
-        let changed = self.selected_session_id.as_deref() != Some(session_id);
-        self.selected_session_id = Some(session_id.to_owned());
+        self.switch_session(Some(session_id.to_owned()));
 
         let proc_id = self
             .sessions
@@ -666,13 +743,6 @@ impl AppState {
                 self.fetch_and_subscribe_agent(net, &proc_id);
                 return;
             }
-        }
-        if changed && self.live_hydrated {
-            self.messages.clear();
-            self.expanded_rows.clear();
-            self.conversation = ConversationUiState::default();
-            self.conversation_loading = false;
-            self.conversation_error = None;
         }
     }
 
@@ -750,16 +820,10 @@ impl AppState {
     }
 
     pub fn active_session(&self) -> Option<&SessionEntry> {
-        self.selected_session_id
-            .as_ref()
-            .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
-            .or_else(|| {
-                self.sessions.iter().find(|s| {
-                    self.selected_project_id
-                        .as_deref()
-                        .is_none_or(|pid| s.project_id == pid)
-                })
-            })
+        let id = self.selected_session_id.as_ref()?;
+        self.sessions
+            .iter()
+            .find(|s| &s.id == id && Some(&s.project_id) == self.selected_project_id.as_ref())
     }
 
     pub fn active_agent_process_id(&self) -> Option<&str> {
@@ -807,6 +871,7 @@ impl AppState {
     pub fn on_net_event(&mut self, ev: NetEvent, tx: &mut rune::Tx) {
         match ev {
             NetEvent::AuthRequired { detail } => {
+                self.mark_delivery_interrupted();
                 self.conn = ConnState::AuthRequired;
                 self.conn_detail = if detail.is_empty() {
                     "Sign in required".into()
@@ -838,10 +903,12 @@ impl AppState {
                     Tab::Usage => self.ensure_usage_loaded(),
                     _ => {}
                 }
-                self.request_workbench_sync(false);
+                // A "current" reply carries no snapshot, so it cannot rebuild socket subscriptions.
+                self.request_workbench_sync(true);
                 self.request_notifications();
             }
             NetEvent::Disconnected { reason } => {
+                self.mark_delivery_interrupted();
                 self.conn = ConnState::Disconnected;
                 self.conn_detail = reason;
                 self.subscribed_agent_process = None;
@@ -976,7 +1043,11 @@ impl AppState {
                 }
                 let Some(val) = result else { return };
 
-                if id.starts_with("conv:") {
+                if let Some(mid) = id.strip_prefix("delivery:") {
+                    if val["state"] == "accepted" {
+                        self.confirm_delivery(mid);
+                    }
+                } else if id.starts_with("conv:") {
                     if let Ok(conv) = serde_json::from_value::<AgentConversation>(val) {
                         self.apply_conversation(conv);
                     }
@@ -1085,6 +1156,8 @@ impl AppState {
         self.conversation = ConversationUiState::default();
         self.inline_figure_open = false;
         self.composer = TextEdit::new("");
+        self.drafts.clear();
+        self.supplemental_files.clear();
         self.bots.reset_for_live();
         self.context.reset_for_live();
         self.settings.reset_for_live();
@@ -1126,14 +1199,21 @@ impl AppState {
             .as_ref()
             .is_none_or(|id| !self.projects.iter().any(|p| &p.id == id))
         {
+            if self.selected_project_id.is_some() {
+                self.context.reset_for_live();
+                self.context.seq = self.context.seq.wrapping_add(1);
+                self.shell.launch_prompt = TextEdit::new("");
+                self.shell.launch_worktree = None;
+            }
             self.selected_project_id = self.projects.first().map(|p| p.id.clone());
         }
-        if self
-            .selected_session_id
-            .as_ref()
-            .is_none_or(|id| !self.sessions.iter().any(|s| &s.id == id))
-        {
-            self.selected_session_id = self
+        if self.selected_session_id.as_ref().is_none_or(|id| {
+            !self
+                .sessions
+                .iter()
+                .any(|s| &s.id == id && Some(&s.project_id) == self.selected_project_id.as_ref())
+        }) {
+            let session = self
                 .sessions
                 .iter()
                 .find(|s| {
@@ -1146,12 +1226,13 @@ impl AppState {
                         .find(|s| Some(&s.project_id) == self.selected_project_id.as_ref())
                 })
                 .map(|s| s.id.clone());
+            self.switch_session(session);
         }
-        if self
-            .selected_pty_id
-            .as_ref()
-            .is_none_or(|id| !self.processes.iter().any(|p| &p.pty_process_id == id))
-        {
+        if self.selected_pty_id.as_ref().is_none_or(|id| {
+            !self.processes.iter().any(|p| {
+                &p.pty_process_id == id && Some(&p.project_id) == self.selected_project_id.as_ref()
+            })
+        }) {
             self.selected_pty_id = self
                 .processes
                 .iter()
@@ -1161,11 +1242,12 @@ impl AppState {
                 })
                 .map(|p| p.pty_process_id.clone());
         }
-        if self
-            .selected_worktree_id
-            .as_ref()
-            .is_none_or(|id| !self.worktrees.iter().any(|w| &w.id == id))
-        {
+        if self.selected_worktree_id.as_ref().is_none_or(|id| {
+            !self
+                .worktrees
+                .iter()
+                .any(|w| &w.id == id && Some(&w.project_id) == self.selected_project_id.as_ref())
+        }) {
             self.selected_worktree_id = self
                 .worktrees
                 .iter()
@@ -1173,6 +1255,12 @@ impl AppState {
                 .map(|w| w.id.clone());
         }
 
+        if !self.location_ready {
+            self.location_ready = true;
+            if let Some(location) = crate::history::read_location() {
+                self.restore_location(location);
+            }
+        }
         if let Some(pending) = self.shell.pending_drawer_process.clone() {
             if let Some(pty) = self
                 .processes
@@ -1198,6 +1286,9 @@ impl AppState {
                 self.ensure_bots_loaded();
                 self.bots_ensure_conversation();
             }
+        }
+        if self.tab == Tab::ProjectPages {
+            self.ensure_context_loaded();
         }
         // Hydrate the header's session chips for the active conversation; keyed, so repeat
         // workbench syncs do not refetch.
@@ -1300,5 +1391,67 @@ mod tests {
         assert!(app.context.session_worktrees.is_empty());
         assert!(app.context.session_references.is_empty());
         assert!(app.messages.is_empty());
+    }
+
+    #[test]
+    fn correctness_switches_keep_private_drafts() {
+        let mut app = AppState::demo();
+        let a = app.selected_session_id.clone().unwrap();
+        let b = app.sessions.iter().find(|s| s.id != a).unwrap().id.clone();
+        app.composer = TextEdit::new("agent A only");
+        app.select_session(&b);
+        assert!(app.composer.text.is_empty());
+        app.composer = TextEdit::new("agent B only");
+        app.select_session(&a);
+        assert_eq!(app.composer.text, "agent A only");
+        app.select_session(&b);
+        assert_eq!(app.composer.text, "agent B only");
+    }
+
+    #[test]
+    fn correctness_bot_draft_belongs_to_recipient() {
+        let mut app = AppState::demo();
+        app.select_bot("assistant");
+        app.bots.composer = TextEdit::new("unsent for assistant");
+        app.select_bot("catwalk");
+        assert!(app.bots.composer.text.is_empty());
+        app.select_bot("assistant");
+        assert_eq!(app.bots.composer.text, "unsent for assistant");
+    }
+
+    #[test]
+    fn correctness_thread_selects_owning_project() {
+        let mut app = AppState::demo();
+        let mut other = app.sessions[0].clone();
+        other.project_id = app.projects[1].id.clone();
+        other.id = "another-session".into();
+        app.sessions.push(other.clone());
+        app.select_session(&other.id);
+        assert_eq!(app.selected_project_id, Some(other.project_id.clone()));
+        assert_eq!(
+            app.context.session_key.as_ref().unwrap().0,
+            other.project_id
+        );
+        assert_eq!(app.selected_session_id, Some(other.id));
+    }
+
+    #[test]
+    fn correctness_disconnected_never_accepts_prompts_or_invents_records() {
+        let mut app = AppState::live();
+        app.conn = ConnState::Disconnected;
+        app.selected_project_id = Some("project".into());
+        app.selected_session_id = Some("session".into());
+        app.composer = TextEdit::new("still mine");
+        app.send_chat_message();
+        assert_eq!(app.composer.text, "still mine");
+        assert!(app.messages.is_empty());
+        app.ensure_context_loaded();
+        app.ensure_session_context_loaded();
+        app.context.todo_draft = TextEdit::new("not submitted");
+        app.create_todo(false);
+        app.spawn_drawer_terminal();
+        assert_eq!(app.context.todo_draft.text, "not submitted");
+        assert!(app.processes.is_empty());
+        assert!(app.context.todos.is_empty() && app.context.session_worktrees.is_empty());
     }
 }
