@@ -1973,7 +1973,7 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
         );
     trigger = match latest {
         Some(latest) => trigger.child(
-            text(latest)
+            text(task_preview(&latest))
                 .key("conv-tasks-latest")
                 .font(ty::caption())
                 .color(c.text_muted)
@@ -2053,6 +2053,11 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
 /// The task shelf's uniform row pitch (`IntegratedTaskShelf.vue` `<li>`).
 const TASK_ROW_H: f32 = 28.0;
 
+// Rune truncates to the available width but still honours explicit line breaks.
+fn task_preview(value: &str) -> String {
+    value.replace(['\r', '\n', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}'], " ")
+}
+
 fn task_row(s: &AppState, task: &Task) -> El {
     let c = theme::c();
     let finished = matches!(task.status, TaskStatus::Completed | TaskStatus::Stopped);
@@ -2079,7 +2084,8 @@ fn task_row(s: &AppState, task: &Task) -> El {
         .child(task_status_icon(task.status))
         .child(icon(task_kind_icon(task), 14.0).color(c.text_muted).a11y_hidden())
         .child(
-            text(task.label.clone())
+            text(task_preview(&task.label))
+                .key(format!("task-label-{}", task.id))
                 .font(TextStyle::new(12.0, 440.0).lh(16.0))
                 .color(if finished { c.text_muted } else { c.primary })
                 .min_w(0.0)
@@ -2088,7 +2094,7 @@ fn task_row(s: &AppState, task: &Task) -> El {
         );
     line = match task_inline_detail(task) {
         Some(detail) => line.child(
-            text(detail.to_owned())
+            text(task_preview(detail))
                 .key(format!("task-detail-{}", task.id))
                 .font(ty::caption())
                 .color(if task.status == TaskStatus::Failed {
@@ -2182,7 +2188,7 @@ pub fn task_drawer(s: &AppState) -> Option<El> {
         .child(text("/").font(ty::caption()).color(c.text_muted.alpha(0.60)).a11y_hidden())
         .child(task_status_icon(task.status))
         .child(
-            text(task.label.clone())
+            text(task_preview(&task.label))
                 .key("task-drawer-title")
                 .role("heading")
                 .font(TextStyle::new(14.0, 440.0).lh(20.0))
@@ -2567,6 +2573,38 @@ mod tests {
     fn active_session_mut(state: &mut AppState) -> &mut crate::state::types::SessionEntry {
         let id = state.selected_session_id.clone().expect("a selected session");
         state.sessions.iter_mut().find(|s| s.id == id).expect("the session")
+    }
+
+    #[test]
+    fn multiline_shell_commands_stay_inside_task_rows() {
+        for width in [390.0, 1280.0] {
+            let mut conversation = ConversationUiState::demo_shell();
+            let command = format!("bash -c 'echo first\r\n{}echo last'", "echo another line\n".repeat(43));
+            for task in &mut conversation.snapshot.as_mut().unwrap().tasks {
+                task.label = command.clone();
+                task.detail = Some("first\nsecond".into());
+            }
+            let mut rt = open(conversation, (width, 844.0));
+            let check = |rt: &Runtime<AppState>, key: &str| {
+                let value = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                    .and_then(|e| e.text)
+                    .expect(key);
+                assert_eq!(value.lines().count(), 1, "{key} at {width}");
+                assert!(rect(rt, key)[3] <= 28.0, "{key} at {width}");
+            };
+            check(&rt, "conv-tasks-latest");
+            rt.click("conv-tasks-hdr");
+            settle(&mut rt);
+            check(&rt, "task-label-task_demo_1");
+            check(&rt, "task-detail-task_demo_1");
+            rt.update(|s, _| s.open_task("task_demo_1"));
+            settle(&mut rt);
+            check(&rt, "task-drawer-title");
+            assert_eq!(rt.state.conversation.tasks()[0].label, command);
+        }
     }
 
     #[test]
