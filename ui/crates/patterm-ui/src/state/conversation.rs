@@ -30,11 +30,68 @@ pub(super) struct SessionDraft {
     ui: ConversationUiState,
 }
 
+pub(super) struct TranscriptPreview {
+    session: String,
+    process: String,
+    rows: Vec<ChatRow>,
+}
+
 impl AppState {
+    // Reuse only the displayed tail, never permissions, controls, draft input or
+    // pending sends. A preview has no revision and cannot affect reconciliation.
+    fn remember_transcript(&mut self) {
+        let Some(session) = self.selected_session_id.as_ref() else { return };
+        let Some(process) = self.conversation.snapshot_owner.take() else { return };
+        self.previews.retain(|p| p.session != *session);
+        if self.conn != ConnState::Live
+            || !self.conversation.optimistic.is_empty()
+            || self.conversation_error.is_some()
+            || self.messages.is_empty()
+        {
+            return;
+        }
+        // Move at most four short tails. Skip large tool dumps instead of
+        // retaining their payloads in the browser after leaving a thread.
+        let mut budget = 256 * 1024usize;
+        let mut count = 0;
+        for row in self.messages.iter().rev().take(16) {
+            let bytes = row.text.len() + row.notify_message.len() + [
+                &row.tool_command, &row.tool_patch, &row.tool_args_json,
+                &row.tool_plan, &row.tool_error, &row.title,
+            ].iter().filter_map(|s| s.as_ref()).map(String::len).sum::<usize>();
+            let Some(left) = budget.checked_sub(bytes) else { break };
+            budget = left;
+            count += 1;
+        }
+        if count == 0 { return; }
+        if self.previews.len() >= 4 {
+            self.previews.remove(0);
+        }
+        let rows = self.messages.split_off(self.messages.len() - count);
+        self.previews.push(TranscriptPreview { session: session.clone(), process, rows });
+    }
+
+    pub(crate) fn transcript_rows(&self) -> &[ChatRow] {
+        if self.conn == ConnState::Live
+            && self.conversation_loading
+            && self.conversation.snapshot.is_none()
+            && self.messages.is_empty()
+            && let Some(s) = self.active_session()
+            && !session_ended(&s.status)
+            && let Some(preview) = self.previews.iter().find(|p| {
+                p.session == s.id && p.process == s.process_id
+            })
+        {
+            return &preview.rows;
+        }
+        &self.messages
+    }
+
     pub(super) fn switch_session(&mut self, next: Option<String>) {
         if self.selected_session_id == next {
             return;
         }
+        self.remember_transcript();
         self.unsubscribe_agent();
         if let Some(id) = self.selected_session_id.take() {
             let ui = &mut self.conversation;
@@ -118,6 +175,7 @@ impl AppState {
 #[derive(Default)]
 pub struct ConversationUiState {
     pub snapshot: Option<Snapshot>,
+    pub(super) snapshot_owner: Option<String>,
     pub(super) subscription: String,
     pub(super) control_seen: bool,
     pub(super) reading: bool,
@@ -1645,6 +1703,7 @@ impl AppState {
         {
             return;
         }
+        self.conversation.snapshot_owner = Some(conv.process_id);
         self.conversation.epoch = Some(conv.epoch);
         self.conversation_loading = false;
         self.conversation_error = None;

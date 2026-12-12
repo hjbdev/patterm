@@ -6,9 +6,9 @@ export { closeSharedBrowser as shutdown };
 
 export async function launch(
   client,
-  { width = 1280, height = 800, thread = true, setup = () => {} } = {},
+  { realtimeBrowser, width = 1280, height = 800, thread = true, setup = () => {} } = {},
 ) {
-  const browser = await sharedBrowser();
+  const browser = realtimeBrowser ?? (await sharedBrowser());
   const context = await browser.newContext({
     viewport: { width, height },
     serviceWorkers: "block",
@@ -133,7 +133,7 @@ export async function launch(
       if (live) errors.push(e.message);
     }
   }
-  if (process.platform !== "darwin") pump();
+  if (!realtimeBrowser && process.platform !== "darwin") pump();
   page.on("pageerror", (e) => errors.push(e.stack ?? e.message));
   page.on("console", (m) => {
     if (process.env.DEBUG && m.type() === "error") console.error(m.text().slice(0, 320));

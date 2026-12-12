@@ -31,7 +31,7 @@ pub fn view(
 
     let md_style = crate::ds::kit::conversation_markdown_style(k, s.conversation_size(mobile));
     let items: Vec<TranscriptItem<'_>> = s
-        .messages
+        .transcript_rows()
         .iter()
         .map(|row| {
             let send = if let Some(err) = s.conversation.send_failure(&row.id) {

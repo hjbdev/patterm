@@ -689,11 +689,22 @@ impl Agents {
         app: &App,
         process_id: &str,
     ) -> AppResult<Subscribed> {
+        let start = std::time::Instant::now();
         let mut subscribed = self.snapshot(app, process_id).await?;
-        if !self.is_hibernated(process_id) {
+        let read = start.elapsed();
+        let asleep = self.is_hibernated(process_id);
+        if !asleep {
             self.add_archive_fallback(app, process_id, &mut subscribed.snapshot)
                 .await?;
         }
+        tracing::debug!(
+            target: "patterm::thread_load",
+            process = process_id,
+            asleep,
+            snapshot_us = read.as_micros() as u64,
+            archive_us = (start.elapsed() - read).as_micros() as u64,
+            "read conversation snapshot"
+        );
         Ok(subscribed)
     }
 

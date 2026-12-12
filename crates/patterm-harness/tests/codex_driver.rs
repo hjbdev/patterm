@@ -24,6 +24,7 @@ fn main() -> ExitCode {
     support::main(
         fake::run,
         &[
+            ("snapshot_reads", || Box::pin(snapshot_reads())),
             ("starts_and_keeps_identity_off_argv", || {
                 Box::pin(starts_and_keeps_identity_off_argv())
             }),
@@ -265,6 +266,84 @@ async fn realtime_socket_start_error_releases_the_waiter() {
     assert_eq!(answer["threadId"], "thread-1");
     driver.realtime_stop().await.unwrap();
     driver.stop().await;
+}
+
+// Use the real driver and projection against the fake Unix socket. Assert
+// RPC counts, so the regression check is independent of machine speed.
+async fn snapshot_reads() {
+    use patterm_harness::codex::CodexProjection;
+    use patterm_harness::projection::{Message, MessageKind, Role, Tool};
+    use std::time::Instant;
+
+    let scratch = Scratch::new("snapshot");
+    let measure = std::env::var_os("PATTERM_BENCH_SWITCH").is_some();
+    let mut config = launch(&scratch);
+    if measure {
+        config.env.push(("PATTERM_BENCH_SWITCH".into(), "1".into()));
+    }
+    let (driver, _events) = CodexDriver::start(config).await.unwrap();
+    let mut projection = CodexProjection::new(driver.thread_id(), None);
+    let counter = scratch.0.join("terminal-reads");
+    std::fs::write(&counter, "0").unwrap();
+    let mut reads = Vec::new();
+    for (name, rows) in [("short", 10), ("long", 200), ("shell", 200)] {
+        for n in projection.transcript().messages().len()..rows {
+            let message = Message::new(
+                format!("row-{n}"),
+                Role::Assistant,
+                MessageKind::Text,
+                "x".repeat(512),
+            );
+            projection.transcript().upsert(message, false, false);
+        }
+        if name == "shell" {
+            let mut command = Message::new("cmd", Role::Assistant, MessageKind::Tool, "");
+            command.tool = Some(Tool {
+                state: Some(json!("inProgress")),
+                input: Some(json!({"command": "build"})),
+                ..Tool::new("commandExecution")
+            });
+            projection.transcript().upsert(command, false, false);
+        }
+        let mut times = Vec::new();
+        for _ in 0..if measure { 21 } else { 2 } {
+            let start = Instant::now();
+            projection.refresh(&driver).await;
+            let refreshed = start.elapsed();
+            let snapshot = projection.snapshot(&driver.snapshot());
+            let projected = start.elapsed();
+            let bytes = serde_json::to_vec(&snapshot).unwrap();
+            times.push((
+                start.elapsed(),
+                refreshed,
+                projected - refreshed,
+                bytes.len(),
+            ));
+            assert_eq!(snapshot.messages.len(), rows);
+            if name == "shell" {
+                assert_eq!(projection.terminal("cmd"), Some("pid"));
+                assert!(
+                    snapshot
+                        .tasks
+                        .iter()
+                        .any(|task| task.id == "cmd" && task.stoppable)
+                );
+            }
+        }
+        let count: usize = std::fs::read_to_string(&counter).unwrap().parse().unwrap();
+        reads.push(count);
+        if measure {
+            let cold = times.remove(0);
+            times.sort_unstable();
+            println!(
+                "{name}: first={:?} warm p50={:?} (refresh={:?} project={:?} bytes={}) p95={:?} max={:?} cumulative_reads={count}",
+                cold.0, times[9].0, times[9].1, times[9].2, times[9].3, times[18].0, times[19].0
+            );
+        }
+    }
+    driver.stop().await;
+    assert_eq!(&reads[..2], &[0, 0]);
+    assert!(reads[2] > 0);
 }
 
 async fn starts_and_keeps_identity_off_argv() {
@@ -596,6 +675,7 @@ mod fake {
 
     #[derive(Default)]
     struct Fake {
+        terminal_reads: usize,
         turns: u32,
         client_ids: Vec<String>,
         // Turns announced late, and whether they have started yet.
@@ -668,6 +748,17 @@ mod fake {
             }
             "thread/goal/get" => {
                 reply(json!({ "goal": { "objective": "ship it", "status": "active" } }))
+            }
+            "config/read" => reply(json!({"config": {}})),
+            "model/list" => reply(json!({"data": []})),
+            "thread/backgroundTerminals/list" => {
+                let mut fake = state.lock().unwrap();
+                fake.terminal_reads += 1;
+                std::fs::write("terminal-reads", fake.terminal_reads.to_string()).unwrap();
+                if std::env::var_os("PATTERM_BENCH_SWITCH").is_some() {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                }
+                reply(json!({"data": [{"itemId":"cmd", "processId":"pid"}]}));
             }
             "thread/items/list" => {
                 let ids = state.lock().unwrap().client_ids.clone();

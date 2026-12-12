@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rune shows recent messages while a previously visited thread refreshes. Codex threads with no shell commands skip a terminal lookup when loading.
 - Opening a running command from the Rune desktop sidebar keeps the conversation visible above the terminal drawer.
 - Switching conversations in Vue no longer tries to focus a discarded editor.
 - Clicking outside Rune’s desktop notifications and popovers closes them and activates the clicked control in one press.

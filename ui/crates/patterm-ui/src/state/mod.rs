@@ -80,7 +80,8 @@ pub struct AppState {
     pub conversation: ConversationUiState,
     pub inline_figure_open: bool,
     pub composer: TextEdit,
-    // Only unsent input and unresolved outgoing rows survive navigation.
+    // Display-only transcript tails are separate from draft and delivery state.
+    previews: Vec<conversation::TranscriptPreview>,
     drafts: HashMap<String, conversation::SessionDraft>,
     supplemental_files: HashMap<conversation::UploadOwner, Vec<conversation::ComposerAttachment>>,
     pub password: TextEdit,
@@ -162,6 +163,7 @@ impl AppState {
             conversation: ConversationUiState::default(),
             inline_figure_open: false,
             composer: TextEdit::new(""),
+            previews: Vec::new(),
             drafts: HashMap::new(),
             supplemental_files: HashMap::new(),
             password: TextEdit::new(""),
@@ -427,6 +429,7 @@ impl AppState {
             conversation: ConversationUiState::default(),
             inline_figure_open: false,
             composer,
+            previews: Vec::new(),
             drafts: HashMap::new(),
             supplemental_files: HashMap::new(),
             password: TextEdit::new(""),
@@ -888,6 +891,8 @@ impl AppState {
         match ev {
             NetEvent::AuthRequired { detail } => {
                 self.mark_delivery_interrupted();
+                self.previews.clear();
+                self.conversation.snapshot_owner = None;
                 self.conn = ConnState::AuthRequired;
                 self.conn_detail = if detail.is_empty() {
                     "Sign in required".into()
@@ -1012,6 +1017,7 @@ impl AppState {
                         self.conn = ConnState::Connecting;
                         self.conn_detail = "Signed in".into();
                     } else {
+                        self.previews.clear();
                         self.conn = ConnState::AuthRequired;
                         self.auth_error = Some(error.unwrap_or_else(|| "Sign-in failed".into()));
                     }
@@ -1236,6 +1242,7 @@ impl AppState {
         self.conversation = ConversationUiState::default();
         self.inline_figure_open = false;
         self.composer = TextEdit::new("");
+        self.previews.clear();
         self.drafts.clear();
         self.supplemental_files.clear();
         self.bots.reset_for_live();
@@ -1498,6 +1505,45 @@ mod tests {
         });
         assert_eq!(app.context.todo_draft.text, "not submitted");
         assert_eq!(app.context.history_query.text, "private filter");
+    }
+
+    #[test]
+    fn warm_switch_shows_only_a_matching_tail_until_the_read_finishes() {
+        let mut app = AppState::demo();
+        app.conn = ConnState::Live;
+        let session = app.active_session().unwrap().clone();
+        let mut snapshot = ConversationUiState::demo_interactive().snapshot.unwrap();
+        snapshot.messages = (0..40).map(|i| patterm_protocol::conversation::Message::new(
+            i.to_string(), Role::Assistant, MessageKind::Text, format!("old {i}"),
+        )).collect();
+        let mut conv = AgentConversation {
+            process_id: session.process_id.clone(),
+            epoch: "origin".into(),
+            harness: "codex".into(),
+            capabilities: None,
+            snapshot,
+        };
+        app.apply_conversation(conv.clone());
+        app.switch_session(None);
+        app.switch_session(Some(session.id.clone()));
+        app.conversation_loading = true;
+        assert!(app.messages.is_empty());
+        assert!(app.conversation.snapshot.is_none());
+        assert!(!app.conversation_controlling());
+        assert_eq!(app.transcript_rows().len(), 16);
+        assert_eq!(app.transcript_rows().last().unwrap().text, "old 39");
+        let index = app.sessions.iter().position(|s| s.id == session.id).unwrap();
+        app.sessions[index].process_id = "replacement".into();
+        assert!(app.transcript_rows().is_empty());
+        app.sessions[index] = session;
+        app.conversation_loading = false;
+        assert!(app.transcript_rows().is_empty());
+        app.conversation_loading = true;
+        conv.snapshot.messages.truncate(1);
+        conv.snapshot.messages[0].text = "fresh".into();
+        app.apply_conversation(conv);
+        assert_eq!(app.transcript_rows().len(), 1);
+        assert_eq!(app.transcript_rows()[0].text, "fresh");
     }
 
     #[test]
