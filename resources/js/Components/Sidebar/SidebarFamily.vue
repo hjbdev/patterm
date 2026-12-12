@@ -10,6 +10,7 @@
           :data-node="foldable ? tab.family.rootId : undefined"
           :data-expandable="foldable ? 'true' : undefined"
           :data-expanded="foldable ? String(expanded) : undefined"
+          v-thread-intent="root"
           :data-patterm-tab-id="tab.key"
           :aria-current="active ? 'page' : undefined"
           :class="cn(
@@ -103,6 +104,7 @@
 </template>
 
 <script setup lang="ts">
+import { vThreadIntent } from '../../lib/threadIntent';
 import HostBadge from '../HostBadge.vue';
 import BotOwnerPill from '../BotOwnerPill.vue';
 import StatusLabelPill from '../StatusLabelPill.vue';

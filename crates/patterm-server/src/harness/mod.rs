@@ -13,7 +13,7 @@
 
 mod stream;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -71,6 +71,12 @@ struct State {
     hosts: HashMap<String, Host>,
 }
 
+struct SnapshotBase {
+    session_id: String,
+    receipt: String,
+    value: Subscribed,
+}
+
 pub struct Harnesses {
     state: tokio::sync::Mutex<State>,
     /// Which generation holds each session.
@@ -78,6 +84,7 @@ pub struct Harnesses {
     /// tells a drained generation's expected exit from a lost host.
     routes: Routes,
     streams: Mutex<HashMap<String, Stream>>,
+    snapshots: Mutex<VecDeque<Arc<SnapshotBase>>>,
     frames: mpsc::Sender<Frame>,
     received: Mutex<Option<mpsc::Receiver<Frame>>>,
     stopping: AtomicBool,
@@ -98,6 +105,7 @@ impl Default for Harnesses {
             state: tokio::sync::Mutex::default(),
             routes: Arc::default(),
             streams: Mutex::default(),
+            snapshots: Mutex::default(),
             frames,
             received: Mutex::new(Some(received)),
             stopping: AtomicBool::new(false),
@@ -261,16 +269,63 @@ impl Harnesses {
 
     pub async fn unsubscribe(&self, session_id: &str) -> Result<(), HostError> {
         lock(&self.streams).remove(session_id);
+        lock(&self.snapshots).retain(|entry| entry.session_id != session_id);
         self.session_request(session_id, "harness.unsubscribe", None)
             .await
             .map(drop)
     }
 
     pub async fn snapshot(&self, session_id: &str) -> Result<Subscribed, HostError> {
-        decode(
-            self.session_request(session_id, "harness.snapshot", None)
-                .await?,
-        )
+        // Keep the particular base alive across eviction and overlapping reads.
+        // Old host generations ignore known and return a normal full reply.
+        let prior = lock(&self.snapshots)
+            .iter()
+            .find(|base| base.session_id == session_id)
+            .cloned();
+        let known = prior.as_ref().map_or("", |base| base.receipt.as_str());
+        let connection = self.route(session_id).await?;
+        let started = std::time::Instant::now();
+        let value = connection
+            .request(
+                "harness.snapshot",
+                json!({
+                    "session_id": session_id, "known": known
+                }),
+            )
+            .await?;
+        let elapsed = started.elapsed();
+        let unchanged = value.get("unchanged").and_then(Value::as_str);
+        tracing::debug!(target: "patterm::thread_load", session_id, host_us = elapsed.as_micros() as u64,
+            reused = unchanged.is_some(), "host snapshot");
+        if let Some(token) = unchanged {
+            return prior
+                .filter(|base| base.receipt == token)
+                .map(|base| base.value.clone())
+                .ok_or_else(|| HostError::Protocol("invalid host snapshot receipt".into()));
+        }
+        let receipt = value
+            .get("receipt")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let current: Subscribed = decode(value)?;
+        // Store only the host projection. Server approvals, archives and held
+        // prompts are applied to a separate copy on every request.
+        let base = receipt.map(|receipt| {
+            Arc::new(SnapshotBase {
+                session_id: session_id.to_owned(),
+                receipt,
+                value: current.clone(),
+            })
+        });
+        let mut snapshots = lock(&self.snapshots);
+        snapshots.retain(|entry| entry.session_id != session_id);
+        if let Some(base) = base {
+            if snapshots.len() >= 8 {
+                snapshots.pop_front();
+            }
+            snapshots.push_back(base);
+        }
+        Ok(current)
     }
 
     pub async fn older(&self, session_id: &str, cursor: &str) -> Result<OlderPage, HostError> {
@@ -326,6 +381,7 @@ impl Harnesses {
             return Err(error);
         }
         lock(&self.streams).remove(session_id);
+        lock(&self.snapshots).retain(|entry| entry.session_id != session_id);
         // An older generation exits with its last session: stop holding it.
         if let Some(generation) = generation {
             let mut state = self.state.lock().await;

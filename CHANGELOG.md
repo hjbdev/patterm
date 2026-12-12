@@ -13,10 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The browser reads ahead on deliberate sidebar hover or keyboard focus. It keeps short text previews for reloads in the same tab for up to ten minutes. Turning off conversation prefetch clears these previews.
+- New agent hosts validate unchanged snapshots before sending them. Returning to a streaming conversation transfers only the new text when the beginning of a message still matches.
 - The browser loads recent messages with the thread subscription, compresses large replies and reuses unchanged rows on return visits. Earlier messages remain available on demand.
 
 ### Fixed
 
+- Switching threads no longer tries to focus a composer that has already closed.
 - Codex threads without shell commands skip a terminal lookup when loading.
 - Testing an enabled MCP server in Settings now also refreshes the tools agents see, reconnecting when the open connection still lists older tools, such as a stdio server upgraded while running. Calls already running on the old connection finish before it closes. A server redeployed without announcing a tool change used to keep its old tools in `help` and `execute`, for running and new agents alike, until its connection closed, so a new tool failed as unknown.
 

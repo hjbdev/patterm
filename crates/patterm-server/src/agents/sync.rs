@@ -23,6 +23,8 @@ struct Window {
     process: String,
     epoch: String,
     rows: Vec<[u8; 32]>,
+    // Message id digest -> position, UTF-8 length and digest. No plaintext retained.
+    prefixes: HashMap<[u8; 32], (u32, usize, [u8; 32])>,
 }
 
 #[derive(Default, Debug)]
@@ -86,6 +88,7 @@ impl Receipts {
         mut conversation: AgentConversation,
         prior: &str,
         controlling: bool,
+        text_deltas: bool,
     ) -> AppResult<AgentSubscribed> {
         let mut reply = AgentSubscribed {
             controlling,
@@ -104,6 +107,7 @@ impl Receipts {
             token: token.clone(),
             base: None,
             reuse: Vec::new(),
+            prefixes: Vec::new(),
             gzip: None,
             bytes: encoded.len() as u32,
         };
@@ -122,6 +126,23 @@ impl Receipts {
             process: conversation.process_id.clone(),
             epoch: conversation.epoch.clone(),
             rows: hashes,
+            prefixes: rows
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|(_, row)| row.text.len() >= 256)
+                .take(8)
+                .map(|(i, row)| {
+                    (
+                        Sha256::digest(row.id.as_bytes()).into(),
+                        (
+                            i as u32,
+                            row.text.len(),
+                            Sha256::digest(row.text.as_bytes()).into(),
+                        ),
+                    )
+                })
+                .collect(),
         });
         let previous = {
             let mut windows = lock(&self.0);
@@ -160,9 +181,23 @@ impl Receipts {
                 }
             }
             if !sync.reuse.is_empty() {
-                sync.base = Some(previous.token.clone());
                 let mut hashes = current.rows.iter();
                 rows.retain(|_| hashes.next().is_some_and(|h| !positions.contains_key(h)));
+            }
+            if text_deltas && !previous.prefixes.is_empty() {
+                for (i, row) in rows.iter_mut().enumerate() {
+                    let id: [u8; 32] = Sha256::digest(row.id.as_bytes()).into();
+                    if let Some(&(src, len, digest)) = previous.prefixes.get(&id)
+                        && let Some(prefix) = row.text.get(..len)
+                        && <[u8; 32]>::from(Sha256::digest(prefix.as_bytes())) == digest
+                    {
+                        row.text.drain(..len);
+                        sync.prefixes.push([i as u32, src]);
+                    }
+                }
+            }
+            if !sync.prefixes.is_empty() || !sync.reuse.is_empty() {
+                sync.base = Some(previous.token.clone());
                 encoded = serde_json::to_vec(&conversation)?;
             }
         }
@@ -216,16 +251,22 @@ mod tests {
     fn exact_ack_and_sliding_window_preserve_unversioned_changes() {
         let store = Receipts::default();
         let initial = thread(&[1, 2, 3, 4]);
-        let first = store.bundle(initial.clone(), "", true).expect("cold");
+        let first = store
+            .bundle(initial.clone(), "", true, false)
+            .expect("cold");
         let token = first.sync.expect("receipt").token;
-        let same = store.bundle(initial.clone(), &token, false).expect("same");
+        let same = store
+            .bundle(initial.clone(), &token, false, false)
+            .expect("same");
         assert!(!same.controlling);
         assert!(same.conversation.is_none());
         assert_eq!(same.sync.expect("ack").base.as_ref(), Some(&token));
         let mut next = thread(&[2, 3, 4, 5]);
         next.snapshot.status_detail = Some("new detail".into());
         next.snapshot.messages[1].text.push_str(" streamed");
-        let patch = store.bundle(next.clone(), &token, true).expect("delta");
+        let patch = store
+            .bundle(next.clone(), &token, true, false)
+            .expect("delta");
         let sync = patch.sync.expect("patch");
         assert_eq!(sync.reuse, [[0, 1, 1], [2, 3, 1]]);
         let mut actual = patch.conversation.expect("current metadata");
@@ -243,7 +284,7 @@ mod tests {
         next.epoch = "restart".into();
         assert_eq!(
             store
-                .bundle(next, &token, true)
+                .bundle(next, &token, true, false)
                 .expect("restart")
                 .conversation
                 .expect("full")
@@ -254,7 +295,9 @@ mod tests {
         );
         let mut changed = initial.clone();
         changed.snapshot.status_detail = Some("recheck".into());
-        let meta = store.bundle(changed, &token, true).expect("metadata");
+        let meta = store
+            .bundle(changed, &token, true, false)
+            .expect("metadata");
         let snapshot = meta.conversation.expect("metadata only").snapshot;
         assert!(snapshot.messages.is_empty());
         assert_eq!(snapshot.status_detail.as_deref(), Some("recheck"));
@@ -289,7 +332,9 @@ mod tests {
         let store = Receipts::default();
         let mut large = thread(&[1]);
         large.snapshot.messages[0].text = "a".repeat(9000);
-        let reply = store.bundle(large.clone(), "", true).expect("bundle");
+        let reply = store
+            .bundle(large.clone(), "", true, false)
+            .expect("bundle");
         let sync = reply.sync.expect("compressed");
         let compressed = STANDARD.decode(sync.gzip.expect("gzip")).expect("base64");
         let mut raw = Vec::new();
@@ -298,10 +343,10 @@ mod tests {
             .expect("inflate");
         assert_eq!(raw, serde_json::to_vec(&large).expect("encode"));
         for i in 0..WINDOWS {
-            store.bundle(thread(&[i]), "", true).expect("fill");
+            store.bundle(thread(&[i]), "", true, false).expect("fill");
         }
         let cold = store
-            .bundle(thread(&[1, 2]), &sync.token, true)
+            .bundle(thread(&[1, 2]), &sync.token, true, false)
             .expect("expired");
         assert!(cold.sync.expect("receipt").base.is_none());
         assert_eq!(cold.conversation.expect("full").snapshot.messages.len(), 2);
@@ -309,6 +354,45 @@ mod tests {
 
     // ui/parity/network.mjs replays these exact server replies, so the two
     // browser decoders are tested against Rust rather than a JS imitation.
+    #[test]
+    fn text_prefixes_require_opt_in_and_matching_utf8_content() {
+        let store = Receipts::default();
+        let mut conv = thread(&[1, 2]);
+        conv.snapshot.messages[1].text = "✓".repeat(200);
+        let token = store
+            .bundle(conv.clone(), "", true, true)
+            .expect("fixture")
+            .sync
+            .expect("fixture")
+            .token;
+        conv.snapshot.messages[1].text.push_str(" next");
+        let delta = store
+            .bundle(conv.clone(), &token, true, true)
+            .expect("fixture");
+        assert_eq!(delta.sync.expect("fixture").prefixes, [[0, 1]]);
+        assert_eq!(
+            delta.conversation.expect("fixture").snapshot.messages[0].text,
+            " next"
+        );
+        let legacy = store
+            .bundle(conv.clone(), &token, true, false)
+            .expect("fixture");
+        assert_eq!(
+            legacy.conversation.expect("fixture").snapshot.messages[0].text,
+            conv.snapshot.messages[1].text
+        );
+        conv.snapshot.messages[1].text.replace_range(..3, "edit");
+        assert!(
+            store
+                .bundle(conv, &token, true, true)
+                .expect("fixture")
+                .sync
+                .expect("fixture")
+                .prefixes
+                .is_empty()
+        );
+    }
+
     #[test]
     fn browser_windows() {
         let store = Receipts::default();
@@ -323,10 +407,12 @@ mod tests {
                 );
             }
             conv.snapshot.messages[199].text = format!("Loaded {process}");
-            let cold = store.bundle(conv.clone(), "", true).expect("cold");
+            let cold = store.bundle(conv.clone(), "", true, false).expect("cold");
             let first = cold.sync.as_ref().expect("receipt");
             assert!(first.gzip.is_some());
-            let same = store.bundle(conv.clone(), &first.token, true).expect("ack");
+            let same = store
+                .bundle(conv.clone(), &first.token, true, false)
+                .expect("ack");
             let old = serde_json::to_vec(&conv).expect("original");
             assert!(serde_json::to_vec(&same).expect("ack").len() < 300);
             conv.snapshot.revision += 3;
@@ -339,7 +425,7 @@ mod tests {
                 ));
             }
             let delta = store
-                .bundle(conv.clone(), &first.token, true)
+                .bundle(conv.clone(), &first.token, true, false)
                 .expect("delta");
             assert_eq!(delta.sync.as_ref().expect("sync").reuse, [[0, 3, 37]]);
             assert_eq!(
@@ -353,9 +439,18 @@ mod tests {
                 3
             );
             if std::env::var_os("PATTERM_NETWORK_SAMPLES").is_some() {
+                let mut extended = conv.clone();
+                extended.snapshot.messages[198]
+                    .text
+                    .push_str(" streamed fragment");
+                extended.snapshot.revision += 1;
+                let suffix = store
+                    .bundle(extended, &first.token, true, true)
+                    .expect("suffix");
+                assert_eq!(suffix.sync.as_ref().expect("patch").prefixes, [[0, 38]]);
                 println!(
                     "WIRE {}",
-                    json!({"process":process, "cold":cold, "same":same, "delta":delta, "full":conv, "originalBytes":old.len()})
+                    json!({"process":process, "cold":cold, "same":same, "delta":delta, "suffix":suffix, "full":conv, "originalBytes":old.len()})
                 );
             }
         }

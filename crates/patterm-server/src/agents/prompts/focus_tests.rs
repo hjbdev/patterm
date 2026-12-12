@@ -137,6 +137,17 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                     })
                     .expect("session info"))
                 }
+                "harness.snapshot" => {
+                    let known = request["params"]["known"].as_str().expect("receipt");
+                    let mut log = script.log.lock().expect("log");
+                    log.push(known.to_owned());
+                    Ok(match log.len() {
+                        1 => json!({"epoch":"one","snapshot":snapshot(),"receipt":"cached"}),
+                        2 => json!({"unchanged":"cached"}),
+                        3 => json!({"unchanged":"bad"}),
+                        _ => json!({"epoch":"legacy","snapshot":snapshot()}),
+                    })
+                }
                 "harness.subscribe" => {
                     script.log.lock().expect("log").push("subscribe".to_owned());
                     Ok(json!({
@@ -258,6 +269,28 @@ async fn test_app() -> (App, tempfile::TempDir, Arc<Script>) {
     )
     .await;
     (app, data, script)
+}
+
+#[tokio::test]
+async fn conditional_host_snapshots_validate_receipts_and_accept_legacy_hosts() {
+    let (app, _data, script) = test_app().await;
+    let session = "session_assistant";
+    let mut first = app.harnesses.snapshot(session).await.expect("cold");
+    first.snapshot.status_detail = Some("local edit".into());
+    let hit = app.harnesses.snapshot(session).await.expect("hit");
+    assert_eq!(hit.epoch, "one");
+    assert_eq!(hit.snapshot, snapshot());
+    assert!(app.harnesses.snapshot(session).await.is_err());
+    for _ in 0..2 {
+        assert_eq!(
+            app.harnesses.snapshot(session).await.expect("legacy").epoch,
+            "legacy"
+        );
+    }
+    assert_eq!(
+        *script.log.lock().expect("log"),
+        ["", "cached", "cached", "cached", ""]
+    );
 }
 
 async fn seed_wake(app: &App) -> AppResult<()> {

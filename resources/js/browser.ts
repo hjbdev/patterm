@@ -1,3 +1,4 @@
+import { clearPreviews } from './lib/threadPreview';
 import { ConversationWire } from './lib/conversationWire';
 import { pickServerDirectory } from './lib/directoryPicker';
 import { agentsApi, commandsApi, errorMessage, harnessApi, notificationsApi, pushApi, setUnauthorizedHandler, settingsApi, timersApi, workbenchApi } from './api/client';
@@ -54,6 +55,7 @@ async function reloadIfSignedOut(): Promise<boolean> {
   if (initial?.password_set && !initial.signed_in) return true;
   const session = await readSession();
   if (!session || session.signed_in) return false;
+  clearPreviews();
   window.location.reload();
   return true;
 }
@@ -77,6 +79,9 @@ if (window.patterm.runtime === 'browser' && import.meta.env.PROD && 'serviceWork
 }
 
 function createBrowserApi(): Window['patterm'] {
+  window.addEventListener('storage', (event) => {
+    if (event.key === 'patterm.prefetch.conversations' && event.newValue === 'never') clearPreviews();
+  });
   let socket: WebSocket;
   let state: ConnectionState = 'connecting';
   let nextId = 0;
@@ -256,7 +261,7 @@ function createBrowserApi(): Window['patterm'] {
   }
 
   // A browser that must sign in first connects after the page reloads.
-  void browserSession.then((session) => { if (!session?.password_set || session.signed_in) connect(); });
+  void browserSession.then((session) => { if (!session?.password_set || session.signed_in) connect(); else clearPreviews(); });
   window.addEventListener('pagehide', () => {
     clearTimeout(reconnectTimer);
     if (!socket) return;
@@ -372,7 +377,7 @@ function createBrowserApi(): Window['patterm'] {
     serverAccess: async () => (await readSession()) ?? Promise.reject(new Error('Patterm is unreachable')),
     serverPasswordUpdate: (args) => postJson('/api/access/password', args) as Promise<{ password_set: boolean }>,
     signIn: async (password) => { await postJson('/api/login', { password }); },
-    signOut: async () => { await postJson('/api/logout', {}); window.location.reload(); },
+    signOut: async () => { await postJson('/api/logout', {}); clearPreviews(); window.location.reload(); },
     terminalInput: (args) => terminalRequest('input', args),
     terminalResize: (args) => terminalRequest('resize', args),
     terminalConfigure: (args) => terminalRequest('configure', args),
@@ -421,7 +426,7 @@ function createBrowserApi(): Window['patterm'] {
       }
       if (typedApi && args.subscribed && args.snapshot) {
         return wire.subscribe(args.process_id, async (sync) =>
-          await socketRequest('patterm:agent:subscribe', { ...args, sync }) as AgentSubscribed);
+          await socketRequest('patterm:agent:subscribe', { ...args, sync, text_deltas: true }) as AgentSubscribed);
       }
       if (typedApi && args.subscribed && reason === 'control') {
         // A pane requests control and a stream in the same turn. Share the

@@ -788,6 +788,8 @@ onBeforeUnmount(() => {
   leaveGoalMode();
   mentionPreview.value = null;
   editor.value?.destroy();
+  // A queued nextTick focus can outlive this composer.
+  editor.value = null;
 });
 </script>
 

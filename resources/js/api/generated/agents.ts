@@ -108,7 +108,11 @@ export type AgentSubscribe = { process_id: string, subscribed: boolean, snapshot
  * Opt in to a bundled read. Empty on first use, then the previous
  * receipt. Without snapshot=true the read must leave sleeping agents asleep.
  */
-sync?: string, };
+sync?: string,
+/**
+ * Client understands text prefixes shared with the prior window.
+ */
+text_deltas?: boolean, };
 
 export type AgentSubscribed = {
 /**
@@ -147,6 +151,10 @@ export type ConversationSync = { token: string, base?: string,
  * Insert cached runs in order as [destination, source, length].
  */
 reuse: Array<[number, number, number]>,
+/**
+ * Before restoring runs, prepend the base text for each [compact row, base row].
+ */
+prefixes?: Array<[number, number]>,
 /**
  * Base64 gzip JSON in place of conversation for larger transfers.
  */

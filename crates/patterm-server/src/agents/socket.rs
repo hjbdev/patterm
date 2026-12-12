@@ -336,6 +336,7 @@ async fn subscribe(caller: Caller, request: AgentSubscribe) -> AppResult<AgentSu
                 conversation,
                 request.sync.as_deref().unwrap_or_default(),
                 controlling,
+                request.text_deltas == Some(true),
             )
         }
         Ok(conversation) => Ok(AgentSubscribed {
