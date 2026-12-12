@@ -24,6 +24,7 @@ pub mod restart;
 pub mod resume;
 pub mod socket;
 pub mod start;
+mod sync;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -60,6 +61,7 @@ struct Followed {
 /// The app's Integrated agents. One instance, from the container.
 #[derive(Debug, Default)]
 pub struct Agents {
+    receipts: sync::Receipts,
     /// Followed sessions, by the server's session ID.
     sessions: Mutex<HashMap<String, Followed>>,
     /// Session IDs by process ID.
@@ -776,6 +778,9 @@ impl Agents {
         cursor: &str,
     ) -> AppResult<patterm_protocol::conversation::OlderPage> {
         let session_id = self.live(process_id)?;
+        if cursor.starts_with(sync::PREFIX) {
+            return sync::older(self.conversation_snapshot(app, process_id).await?, cursor);
+        }
         if cursor.starts_with(archive::PREFIX) {
             return self
                 .archive_older(app, process_id, &session_id, cursor)

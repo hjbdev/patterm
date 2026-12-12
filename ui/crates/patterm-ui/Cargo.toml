@@ -13,6 +13,8 @@ name = "patterm-ui"
 path = "src/main.rs"
 
 [dependencies]
+flate2 = "1.1.11"
+base64 = "0.22.1"
 jiff = "=1.1.0"
 rune = { workspace = true, features = ["accessibility", "png", "svg"] }
 rune-kit = { workspace = true }

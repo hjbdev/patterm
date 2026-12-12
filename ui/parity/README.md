@@ -87,3 +87,22 @@ Compared the Rune client at `ce9a4af7` with the preview change on the same machi
 The preview trades some rendering work for earlier text. With no artificial delay the 200-row median for fresh content rose by 11 ms. A first visit has no preview. In the delayed case the single first visit took 220 ms before and 241 ms after. Vue already had a cache and showed first text at a median of 20 ms on delayed returns in the second run.
 
 On the synthetic Rust path, 200 text rows went from 43.03 ms to 2.28 ms median with the 40 ms delay enabled. A shell window still cost about 43 ms. This isolates an unnecessary lookup. It cannot establish the real lookup latency or account for all intermittent delays on the live service.
+
+## Thread subscription network checks
+
+Build both clients and install the browser as above. From the repository root, capture the Rust encoder's synthetic replies and replay them in Chromium.
+
+```sh
+export WIRE_LOG="$(mktemp)"
+PATTERM_NETWORK_SAMPLES=1 mbx test --locked -p patterm-server --lib agents::sync -- --nocapture > "$WIRE_LOG"
+cd ui/parity
+node network.mjs
+```
+
+The runner uses a real clock and delays subscription replies by the configured round trip plus the transfer time for the JSON reply. It tests 5 ms at 100 Mbit/s, 40 ms at 10 Mbit/s, 100 ms at 2 Mbit/s and 250 ms at 256 kbit/s. Other traffic, including the deliberate HTTP recovery, runs locally without shaping. The byte counts exclude framing and TLS. Timing starts at the click and ends when the marker appears in the DOM or Rune accessibility mirror. Initial page load is excluded. On unchanged returns a live event arrives before the acknowledgement, so the fresh marker checks that the buffered update survives.
+
+Each client makes seven visits to two threads, with seven subscriptions and two session context reads. A deliberately invalid base must cause exactly one HTTP read and display the recovery marker. The normal parity suite also exercises legacy replies and disconnection during delivery.
+
+In a local run the two repetitive 200-row fixtures were 78,475 and 79,078 bytes as raw JSON. The first 40-row compressed subscription reply for the second thread was 1,059 bytes. Unchanged replies took 231–232 bytes and three new messages took 791–803 bytes, reusing 37 rows. At 250 ms the changed threads showed cached text in 21–22 ms in Vue and 33–35 ms in Rune. New text appeared in 295–296 ms and 327–329 ms respectively. These are two observations per client on synthetic data. Production compression ratios, server read time and latency can differ substantially.
+
+The server still assembles the current snapshot before comparing digests. Edited rows are sent in full. Nested conversations and pending questions, permissions or forms keep their full window. Rune loads the original window over HTTP on demand, while Vue follows the history cursor. Older servers and paired hosts retain their existing read paths.

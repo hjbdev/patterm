@@ -14,6 +14,7 @@ pub mod terminal;
 pub mod types;
 pub mod usage;
 pub mod uuid;
+mod wire;
 pub mod workbench;
 
 use std::collections::{HashMap, HashSet};
@@ -82,6 +83,7 @@ pub struct AppState {
     pub composer: TextEdit,
     // Display-only transcript tails are separate from draft and delivery state.
     previews: Vec<conversation::TranscriptPreview>,
+    wire: wire::Windows,
     drafts: HashMap<String, conversation::SessionDraft>,
     supplemental_files: HashMap<conversation::UploadOwner, Vec<conversation::ComposerAttachment>>,
     pub password: TextEdit,
@@ -164,6 +166,7 @@ impl AppState {
             inline_figure_open: false,
             composer: TextEdit::new(""),
             previews: Vec::new(),
+            wire: wire::Windows::default(),
             drafts: HashMap::new(),
             supplemental_files: HashMap::new(),
             password: TextEdit::new(""),
@@ -430,6 +433,7 @@ impl AppState {
             inline_figure_open: false,
             composer,
             previews: Vec::new(),
+            wire: wire::Windows::default(),
             drafts: HashMap::new(),
             supplemental_files: HashMap::new(),
             password: TextEdit::new(""),
@@ -893,6 +897,8 @@ impl AppState {
                 self.mark_delivery_interrupted();
                 self.previews.clear();
                 self.conversation.snapshot_owner = None;
+                self.wire = wire::Windows::default();
+                self.context_invalidate();
                 self.conn = ConnState::AuthRequired;
                 self.conn_detail = if detail.is_empty() {
                     "Sign in required".into()
@@ -987,11 +993,19 @@ impl AppState {
                     let sub = result.filter(|_| ok).and_then(|v| {
                         serde_json::from_value::<patterm_protocol::agents::AgentSubscribed>(v).ok()
                     });
+                    self.conversation.reading = false;
                     if let Some(sub) = sub {
                         if !self.conversation.control_seen {
                             self.conversation.observing = !sub.controlling;
                         }
-                        self.refresh_conversation();
+                        let process = self.active_agent_process_id().map(str::to_owned);
+                        if let Some(conv) = process.and_then(|id| self.wire.restore(&id, sub)) {
+                            self.apply_conversation(conv);
+                            self.finish_conversation_read();
+                        } else {
+                            // Legacy servers, paired agents, evictions and oversized payloads.
+                            self.refresh_conversation();
+                        }
                     } else {
                         self.conversation_loading = false;
                         self.subscribed_agent_process = None;
@@ -1243,6 +1257,7 @@ impl AppState {
         self.inline_figure_open = false;
         self.composer = TextEdit::new("");
         self.previews.clear();
+        self.wire = wire::Windows::default();
         self.drafts.clear();
         self.supplemental_files.clear();
         self.bots.reset_for_live();

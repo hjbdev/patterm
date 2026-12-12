@@ -2961,7 +2961,9 @@ dependencies = [
 name = "patterm-ui"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytemuck",
+ "flate2",
  "fontdue",
  "futures-util",
  "getrandom 0.2.17",

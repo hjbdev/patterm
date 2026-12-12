@@ -336,6 +336,7 @@ impl Relay<'_> {
                     .await;
             }
             return serde_json::to_value(AgentSubscribed {
+                sync: None,
                 controlling: false,
                 conversation: None,
                 snapshot_error: None,

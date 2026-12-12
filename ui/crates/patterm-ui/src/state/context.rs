@@ -324,12 +324,20 @@ pub fn todo_status_label(status: TodoStatus) -> &'static str {
     }
 }
 
+struct RecentSession {
+    key: (String, String, u64),
+    epoch: String,
+    context: SessionContext,
+}
+
 /// Session context and project page state.
 pub struct ContextState {
     /// The project whose context is loaded, with the revision key it was read at.
     pub loaded_key: Option<(String, u64)>,
     /// The `(project, session)` whose linked context is loaded, with its key.
     pub session_key: Option<(String, String, u64)>,
+    // Same-project return visits only. Remotes have independent revisions.
+    recent_sessions: Vec<RecentSession>,
     /// Local write counter added to the workbench's context revision.
     pub revision: u64,
     /// In-flight read generation; stale replies are dropped.
@@ -408,6 +416,7 @@ impl ContextState {
         Self {
             loaded_key: None,
             session_key: None,
+            recent_sessions: Vec::new(),
             revision: 0,
             seq: 0,
             session_seq: 0,
@@ -475,6 +484,7 @@ impl ContextState {
     pub fn reset_for_live(&mut self) {
         self.loaded_key = None;
         self.session_key = None;
+        self.recent_sessions.clear();
         self.revision = 0;
         self.pending_lists.clear();
         self.more.clear();
@@ -510,6 +520,16 @@ impl ContextState {
         self.worktree_form = None;
         self.worktree_path_draft = TextEdit::new("");
         self.close_history();
+    }
+
+    fn show_session(&mut self, ctx: SessionContext) {
+        self.session_todos = ctx.todos.items;
+        self.session_scratchpads = ctx.scratchpads.items;
+        self.session_references = ctx.references.items;
+        self.references = self.session_references.clone();
+        self.session_worktrees = ctx.worktrees.items;
+        self.session_error = None;
+        self.session_loading = false;
     }
 
     /// Clears the history reader.
@@ -736,6 +756,15 @@ impl AppState {
         self.selected_project_id.clone()
     }
 
+    fn session_cache_epoch(&self, project_id: &str) -> Option<&str> {
+        let held = self.held_workbench.as_ref()?;
+        held.snapshot
+            .projects
+            .iter()
+            .any(|p| p.project.project.id == project_id && p.project.remotes.is_empty())
+            .then_some(held.epoch.as_str())
+    }
+
     fn context_revision_for(&self, project_id: &str) -> u64 {
         self.workbench_context_revision(project_id)
             .wrapping_add(self.context.revision)
@@ -881,6 +910,19 @@ impl AppState {
 
         self.context.session_seq = self.context.session_seq.wrapping_add(1);
         let seq = self.context.session_seq;
+        if let Some(epoch) = self.session_cache_epoch(&project_id)
+            && let Some(index) = self
+                .context
+                .recent_sessions
+                .iter()
+                .position(|entry| entry.key == key && entry.epoch == epoch)
+        {
+            let entry = self.context.recent_sessions.remove(index);
+            self.context.session_key = Some(key.clone());
+            self.context.show_session(entry.context.clone());
+            self.context.recent_sessions.push(entry);
+            return;
+        }
         self.context.session_key = Some(key);
         self.context.session_error = None;
         self.context.session_loading = true;
@@ -896,6 +938,7 @@ impl AppState {
 
     /// Force the next `ensure_*` to re-read, e.g. after refreshing.
     pub fn refresh_context(&mut self) {
+        self.context.recent_sessions.clear();
         self.context.loaded_key = None;
         self.context.session_key = None;
         self.ensure_context_loaded();
@@ -913,6 +956,7 @@ impl AppState {
 
     /// Drop live reads after a reconnect; demo data stays put.
     pub fn context_invalidate(&mut self) {
+        self.context.recent_sessions.clear();
         if self.conn == ConnState::Live {
             self.context.loaded_key = None;
             self.context.session_key = None;
@@ -920,6 +964,7 @@ impl AppState {
     }
 
     pub fn context_bump(&mut self) {
+        self.context.recent_sessions.clear();
         self.context.revision = self.context.revision.wrapping_add(1);
         if self.conn == ConnState::Live {
             // Invalidate reads; the write's reply refetches once it lands.
@@ -1827,12 +1872,21 @@ impl AppState {
                         Some("Received context for another session".into());
                     return;
                 }
-                self.context.session_todos = ctx.todos.items;
-                self.context.session_scratchpads = ctx.scratchpads.items;
-                self.context.session_references = ctx.references.items;
-                self.context.references = self.context.session_references.clone();
-                self.context.session_worktrees = ctx.worktrees.items;
-                self.context.session_error = None;
+                if let Some(key) = self.context.session_key.clone()
+                    && let Some(epoch) = self.session_cache_epoch(&key.0).map(str::to_owned)
+                    && key.2 == self.context_revision_for(&key.0)
+                    && serde_json::to_vec(&ctx).is_ok_and(|bytes| bytes.len() <= 256 * 1024)
+                {
+                    if self.context.recent_sessions.len() >= 8 {
+                        self.context.recent_sessions.remove(0);
+                    }
+                    self.context.recent_sessions.push(RecentSession {
+                        key,
+                        epoch,
+                        context: ctx.clone(),
+                    });
+                }
+                self.context.show_session(ctx);
             } else {
                 self.context.session_error = Some("Invalid session context".into());
             }

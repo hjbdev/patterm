@@ -100,6 +100,21 @@ pub fn view(
                 .animated_changes()
                 .growth(GrowthSpec::default())
                 .children(error_notice)
+                .children(s.conversation.snapshot().and_then(|snapshot| {
+                    let cursor = snapshot.history_cursor.as_deref()?;
+                    cursor.starts_with("patterm-window:").then(|| {
+                        let label = "Load earlier messages";
+                        list_row("conv-earlier".into(), label.into(), mobile)
+                            .center()
+                            .on_press_tx(|st: &mut AppState, tx| {
+                                tx.instant();
+                                if !st.conversation.reading {
+                                    st.refresh_conversation();
+                                }
+                            })
+                            .child(row_label(label.into(), c.text_muted))
+                    })
+                }))
                 .children(grouped_rows),
         );
 

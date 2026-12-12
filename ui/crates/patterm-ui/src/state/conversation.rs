@@ -178,7 +178,7 @@ pub struct ConversationUiState {
     pub(super) snapshot_owner: Option<String>,
     pub(super) subscription: String,
     pub(super) control_seen: bool,
-    pub(super) reading: bool,
+    pub(crate) reading: bool,
     epoch: Option<String>,
     buffered: Vec<ConversationEvents>,
     refresh_again: bool,
@@ -1670,13 +1670,16 @@ impl AppState {
         self.unsubscribe_agent();
         self.subscribed_agent_process = Some(proc_id.to_owned());
         // Subscribe first so a delta cannot fall between the snapshot and the subscription.
-        // Keep the HTTP read separate so merely restoring a tab never wakes a sleeping agent.
+        // snapshot=false keeps sleeping agents asleep, including on legacy servers.
+        // On reconnect keep an already loaded window and unresolved prompts intact.
+        let sync = (self.conversation.snapshot.is_none() && self.conversation.optimistic.is_empty())
+            .then(|| self.wire.token(proc_id));
         self.conversation_read = self.conversation_read.wrapping_add(1);
         let ui = &mut self.conversation;
         ui.subscription = format!("{}:{proc_id}", self.conversation_read);
         ui.observing = true;
         ui.control_seen = false;
-        ui.reading = false;
+        ui.reading = true;
         ui.refresh_again = false;
         ui.buffered.clear();
         net.send(NetCommand::Rpc {
@@ -1686,6 +1689,7 @@ impl AppState {
                 "process_id": proc_id,
                 "subscribed": true,
                 "snapshot": false,
+                "sync": sync,
             }),
         });
     }

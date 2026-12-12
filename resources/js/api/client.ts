@@ -86,13 +86,14 @@ export function errorMessage(payload: unknown, status: number): string {
   return body?.message ?? body?.error ?? `Request failed (${status})`;
 }
 
-export async function apiRequest<T>(method: 'GET' | 'PUT' | 'POST' | 'DELETE', path: string, body?: unknown): Promise<T> {
+export async function apiRequest<T>(method: 'GET' | 'PUT' | 'POST' | 'DELETE', path: string, body?: unknown, background?: AbortSignal): Promise<T> {
   const response = await fetch(path, {
     method,
     cache: 'no-store',
     headers: body === undefined ? {} : { 'Content-Type': 'application/json' },
     body: body === undefined ? null : JSON.stringify(body),
-    signal: AbortSignal.timeout(60_000)
+    priority: background ? 'low' : 'auto',
+    signal: background ? AbortSignal.any([background, AbortSignal.timeout(60_000)]) : AbortSignal.timeout(60_000)
   });
   const payload: unknown = await response.json().catch(() => null);
   if (!response.ok) {
@@ -373,7 +374,7 @@ const agent = (processId: string) => `/api/agents/${id(processId)}`;
 // (`AgentOperations`), where only the controlling client may send them.
 export const agentsApi = {
   // The snapshot includes Patterm's held prompts and code-mode approvals.
-  conversation: (processId: string) => apiRequest<AgentConversation>('GET', `${agent(processId)}/conversation`),
+  conversation: (processId: string, background?: AbortSignal) => apiRequest<AgentConversation>('GET', `${agent(processId)}/conversation`, undefined, background),
   older: (processId: string, cursor: string) => apiRequest<OlderPage>('GET', `${agent(processId)}/older${query({ cursor })}`),
   delivery: (processId: string, messageId: string) => apiRequest<AgentDelivery>('GET', `${agent(processId)}/delivery${query({ message_id: messageId })}`),
   // The harness's own task output: a page of messages, text, a workflow or
