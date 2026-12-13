@@ -97,6 +97,10 @@ function createHarness({ processId = 'process_a', exited = false, restartable = 
     }
   };
   const bindings = {
+    useWorkbench: () => ({ projects: ref([]) }),
+    prefetchPreference: () => 'never',
+    previewRows: () => [],
+    savePreview: () => {},
     computed,
     nextTick,
     onBeforeUnmount: callback => lifecycle.beforeUnmount.push(callback),

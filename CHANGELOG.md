@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Repeated idle notifications no longer cause the TypeScript service to resend a rejected queued prompt.
 - A dropped MCP client connection no longer crashes the TypeScript socket server.
 - Restarting an agent, individually or with Restart all agents, preserves its last activity time in the sidebar.
 - Switching threads no longer tries to focus a composer that has already closed.

@@ -864,7 +864,8 @@ export class IntegratedAgentService {
   private async deliverHeld(key: string, retryRejected: boolean): Promise<void> {
     if (!this.isLive(key)) return;
     for (let row = this.nextHeld(key); row; row = this.nextHeld(key)) {
-      if (row.error && !retryRejected && this.activity(key) !== 'idle') return;
+      // Snapshot reads and repeated idle notifications are not new turns.
+      if (row.error && !retryRejected) return;
       retryRejected = false;
       const resolved = JSON.parse(row.payload) as ResolvedIntegratedPrompt;
       const identity = { key, messageId: row.message_id, hash: row.payload_hash ?? submissionHash(resolved) };
@@ -1837,7 +1838,9 @@ export class IntegratedAgentService {
     const preserveAttention = this.preservedAttention.has(processId);
     if (activity === 'idle' || activity === 'error') this.preservedAttention.delete(processId);
     this.debugLog?.write('integrated', 'activity', { processId, previous, activity, snapshot });
-    if (activity === 'idle' || activity === 'error') this.flushHeld(processId);
+    // A provider can report working then error (or idle) while refusing a
+    // held prompt. That transition must not authorise retrying its own failure.
+    if (activity === 'idle' || activity === 'error') this.flushHeld(processId, activity === 'idle' && !this.dispatching.has(processId));
     this.onWorkbenchChange?.();
     for (const listener of this.activityListeners) {
       try { listener({ processId, previous, activity, snapshot, ...(preserveAttention ? { preserveAttention: true } : {}) }); } catch { /* a listener must not break observation */ }
