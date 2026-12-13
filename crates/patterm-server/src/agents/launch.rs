@@ -63,6 +63,8 @@ pub struct Resume {
     /// A restart picks up changed MCP servers.
     pub reconnect_mcp: bool,
     pub restore_saved_settings: bool,
+    /// Captured before stopping the predecessor, which updates its exit time.
+    pub restart_activity_at: Option<String>,
 }
 
 /// The rows a relaunch reuses: the process keeps its ID and place.
@@ -306,6 +308,7 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
             source_session_id: None,
             reconnect_mcp: false,
             restore_saved_settings: true,
+            restart_activity_at: None,
         }),
         replacing: Some(Replacing {
             process_id: row.process_id,
@@ -737,8 +740,8 @@ async fn register(app: &App, plan: &Plan, identity: &str, name: &str) -> AppResu
         "insert into sessions (id, project_id, process_id, mcp_identity, harness, interface_mode,
            session_role, resume_status, resume_id, started_at, cwd, worktree_id, last_title,
            display_name, model, reasoning, service_tier, created_by_actor, bot_id,
-           resumed_from_session_id)
-         values (?, ?, ?, ?, ?, 'integrated', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+           resumed_from_session_id, runtime_state)
+         values (?, ?, ?, ?, ?, 'integrated', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&session_id)
     .bind(&plan.project_id)
@@ -762,6 +765,12 @@ async fn register(app: &App, plan: &Plan, identity: &str, name: &str) -> AppResu
         plan.resume
             .as_ref()
             .and_then(|resume| resume.source_session_id.as_deref()),
+    )
+    .bind(
+        plan.resume
+            .as_ref()
+            .and_then(|r| r.restart_activity_at.as_ref())
+            .map(|at| json!({"restartActivityAt": at}).to_string()),
     )
     .execute(&mut *tx)
     .await?;

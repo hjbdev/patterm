@@ -12,7 +12,7 @@
 //! | `harness.start` | [`Start`] | [`SessionInfo`] |
 //! | `harness.subscribe` | [`SessionRef`] | [`Subscribed`] |
 //! | `harness.unsubscribe` | [`SessionRef`] | `{}` |
-//! | `harness.snapshot` | [`SessionRef`] | [`Subscribed`] |
+//! | `harness.snapshot` | [`SessionRef`] with optional `known` receipt | [`Subscribed`] with optional `receipt`, or matching `unchanged` |
 //! | `harness.older` | [`OlderRequest`] | [`OlderPage`](crate::conversation::OlderPage) |
 //! | `harness.command` | [`CommandRequest`] | the command's result |
 //! | `harness.stop` | [`SessionRef`] | `{}` |

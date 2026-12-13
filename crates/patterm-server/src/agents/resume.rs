@@ -137,6 +137,7 @@ pub async fn resume(app: &App, input: Conversation) -> AppResult<HistoryResumed>
                 source_session_id: None,
                 reconnect_mcp: false,
                 restore_saved_settings: false,
+                restart_activity_at: None,
             }),
             ..Request::default()
         },

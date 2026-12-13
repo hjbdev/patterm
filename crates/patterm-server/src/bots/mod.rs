@@ -801,6 +801,7 @@ impl Bots {
                     source_session_id: Some(previous.session_id.clone()),
                     reconnect_mcp: false,
                     restore_saved_settings: false,
+                    restart_activity_at: None,
                 })),
             )
             .await;

@@ -7,37 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-13
+
 ### Added
 
-- Rune now supports project rename, logo, snooze, wake and removal, worktree terminals, terminal selection, clipboard shortcuts, scrolling and visible text search.
-- Rune conversations can load earlier messages, open stored images and jump to the next waiting thread on mobile. Projects have a Media page.
-- Rune can edit model presets from the saved catalogue and use them for launch. Browser users can start, mute and end local bot voice calls.
-
-- An isolated browser suite compares Vue and Rune with synthetic conversations, terminal events and network failures.
-- The Rune UI crate now has a Ctrl+K / Cmd+K command palette (local rows plus the server's `/api/commands` backend commands, with two-step confirmation), a New conversation hero launcher (harness fan, hero composer, preset/project/worktree pickers), and a richer sidebar: a Needs you filter, subagent family trees, All agents grouped by day, owned-server badges and pinned bots on the mode rail. The conversation header gains a goal line, a `+` context chip, and Worktrees and Todos popovers with diff stats and Pin/Tab actions.
-- The Rune UI crate now draws bots' faces from the same SVG as `ProfileFace.vue` (every shape, finish, marking, eye, mouth, cheek and hat), bot pictures and project logos from their data URLs, and reads bot settings on connect, so the assistant shows its face in every sidebar mode. One malformed bot or state no longer hides the whole bot list.
-- The Rune UI crate now has a Bots & Assistant tab: a shared bot picker (with paired-host and purview labels), per-bot grouped conversations without per-message avatars, a working ring on the active bot's badge, and optimistic sends that keep a failed turn with an inline Retry. Bot sessions from the hidden `bots` and `assistant` workbench projects are projected alongside regular projects instead of dropped, and bot settings, conversations and live `assistant-event` state use the existing `/api/settings/bots`, agent conversation and `patterm:agent:send` routes.
 - Conversations and bot chat accept MP4, QuickTime (.mov) and WebM videos, such as a short screen recording, from the picker, drag and drop, and paste, up to 100 MiB each; other files keep their 10 MiB limit. The server checks the file's content rather than its name or type, keeps the original untouched, and gives a stored video the extension its content says. No agent CLI Patterm hosts takes video inline, so Claude, Codex, OpenCode and Antigravity get the video's path with a note saying what it is and to open it with their own tools (Antigravity also gets it as a file link); the composer and the sent message say the agent gets the file path. Other ISO media such as M4A audio, and other Matroska files, are refused with the reason. An MP4 or WebM holding only audio still counts as a video. The upload store now holds up to 1 GiB, and a file over 10 MiB can't yet go to an agent on a paired host.
 
 ### Changed
 
-- Vue and Rune can reuse the unchanged beginning of a streaming message. In the browser, hovering over or focusing a thread reads ahead and a short text preview survives a reload in the same tab for up to ten minutes. Choose Never under Prefetch conversations to clear saved previews.
-
-- Vue and Rune load recent thread messages with the subscription, compress large replies and reuse unchanged rows on return visits. Earlier messages remain available on demand.
+- OpenCode loads session details alongside messages and avoids copying the full transcript when opening a thread.
+- The browser reads ahead on deliberate sidebar hover or keyboard focus. It keeps short text previews for reloads in the same tab for up to ten minutes. Turning off conversation prefetch clears these previews.
+- New agent hosts validate unchanged snapshots before sending them. Returning to a streaming conversation transfers only the new text when the beginning of a message still matches.
+- The browser loads recent messages with the thread subscription, compresses large replies and reuses unchanged rows on return visits. Earlier messages remain available on demand.
 
 ### Fixed
 
-- A single click outside Rune’s project switcher now dismisses it and activates the control underneath.
-
-- Rune shows recent messages while a previously visited thread refreshes. Codex threads with no shell commands skip a terminal lookup when loading.
-- Opening a running command from the Rune desktop sidebar keeps the conversation visible above the terminal drawer.
-- Switching conversations in Vue no longer tries to focus a discarded editor.
-- Clicking outside Rune’s desktop notifications and popovers closes them and activates the clicked control in one press.
-- Rune keeps multiline shell commands on one line in the background task list so they no longer overlap neighbouring rows.
-- Rune ignores repeated conversation updates and stale replies, preserves drafts on Back, saves the latest appearance choice and releases control when a terminal disappears.
-- Rune keeps drafts and pending messages with their recipients, checks unconfirmed deliveries after reconnecting and blocks input while offline. Opening a thread switches to its project, reload restores the open page and phone navigation returns to the Library.
-- Rune loads project lists independently of session links, offers further pages and project history search, and resolves one-off schedules in the selected time zone. Attachment controls, offline licence notices, review layout and text sizing now work in the Rune client.
-
+- A dropped MCP client connection no longer crashes the TypeScript socket server.
+- Restarting an agent, individually or with Restart all agents, preserves its last activity time in the sidebar.
+- Switching threads no longer tries to focus a composer that has already closed.
+- Codex threads without shell commands skip a terminal lookup when loading.
 - Testing an enabled MCP server in Settings now also refreshes the tools agents see, reconnecting when the open connection still lists older tools, such as a stdio server upgraded while running. Calls already running on the old connection finish before it closes. A server redeployed without announcing a tool change used to keep its old tools in `help` and `execute`, for running and new agents alike, until its connection closed, so a new tool failed as unknown.
 
 ## [0.7.0] - 2026-12-11
