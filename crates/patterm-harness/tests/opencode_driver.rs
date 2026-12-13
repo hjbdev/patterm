@@ -972,7 +972,7 @@ async fn snapshot_nests_subagents_and_lists_tasks() {
     });
     // Newest first, as the daemon lists them.
     fake.stub("GET /api/session/ses_root/message", json!({ "data": [reply, { "id": "msg_1", "type": "user" }], "cursor": { "next": "older" } }));
-    fake.stub("GET /api/session/ses_child/message", json!({ "data": [{ "id": "msg_c2", "type": "assistant" }, { "id": "msg_c1", "type": "user" }] }));
+    fake.stub("GET /api/session/ses_child/message", json!({ "data": [{ "id": "msg_c2", "type": "assistant", "content": [{ "type": "text", "text": "Found it" }] }, { "id": "msg_c1", "type": "user" }] }));
     fake.stub("GET /api/session/active", json!({ "data": { "ses_root": { "type": "running" }, "ses_child": { "type": "running" } } }));
     fake.stub("GET /api/session/ses_root", json!({ "data": { "tokens": { "input": 1000, "output": 50, "reasoning": 5, "cache": { "read": 10, "write": 0 } }, "cost": 0.5 } }));
     fake.stub("GET /api/model", json!({ "data": [{ "providerID": "anthropic", "id": "claude", "limit": { "context": 200_000 } }] }));
@@ -1016,6 +1016,18 @@ async fn snapshot_nests_subagents_and_lists_tasks() {
         (Some(1010), Some(55), Some(0.5))
     );
     assert!(usage.last_model_activity_at.is_some());
+
+    let mut projection = patterm_harness::opencode::OpenCodeProjection::new(SESSION, None);
+    projection.seed(&snapshot);
+    let view = projection.snapshot(snapshot);
+    assert_eq!(view.history_cursor.as_deref(), Some("older"));
+    let child = view
+        .messages
+        .iter()
+        .find(|row| row.id == "msg_c2-0")
+        .unwrap();
+    assert_eq!(child.parent_id.as_deref(), Some("msg_2-1"));
+    assert_eq!(child.text, "Found it");
 
     // A subagent is stopped on its own session, and only this session's.
     session.stop_task("ses_child").await.unwrap();

@@ -111,6 +111,9 @@ export class McpSocketServer {
     });
     socket.setEncoding('utf8');
     const lines = createInterface({ input: socket, crlfDelay: Infinity });
+    // Readline re-emits socket errors. A reset belongs to this client only.
+    lines.on('error', () => socket.destroy());
+    socket.once('close', () => lines.close());
     lines.on('line', (line) => {
       if (line.trim()) {
         void this.handleLine(line, socket, disconnect.signal, inflight);

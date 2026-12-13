@@ -137,6 +137,17 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                     })
                     .expect("session info"))
                 }
+                "harness.snapshot" => {
+                    let known = request["params"]["known"].as_str().expect("receipt");
+                    let mut log = script.log.lock().expect("log");
+                    log.push(known.to_owned());
+                    Ok(match log.len() {
+                        1 => json!({"epoch":"one","snapshot":snapshot(),"receipt":"cached"}),
+                        2 => json!({"unchanged":"cached"}),
+                        3 => json!({"unchanged":"bad"}),
+                        _ => json!({"epoch":"legacy","snapshot":snapshot()}),
+                    })
+                }
                 "harness.subscribe" => {
                     script.log.lock().expect("log").push("subscribe".to_owned());
                     Ok(json!({
@@ -258,6 +269,28 @@ async fn test_app() -> (App, tempfile::TempDir, Arc<Script>) {
     )
     .await;
     (app, data, script)
+}
+
+#[tokio::test]
+async fn conditional_host_snapshots_validate_receipts_and_accept_legacy_hosts() {
+    let (app, _data, script) = test_app().await;
+    let session = "session_assistant";
+    let mut first = app.harnesses.snapshot(session).await.expect("cold");
+    first.snapshot.status_detail = Some("local edit".into());
+    let hit = app.harnesses.snapshot(session).await.expect("hit");
+    assert_eq!(hit.epoch, "one");
+    assert_eq!(hit.snapshot, snapshot());
+    assert!(app.harnesses.snapshot(session).await.is_err());
+    for _ in 0..2 {
+        assert_eq!(
+            app.harnesses.snapshot(session).await.expect("legacy").epoch,
+            "legacy"
+        );
+    }
+    assert_eq!(
+        *script.log.lock().expect("log"),
+        ["", "cached", "cached", "cached", ""]
+    );
 }
 
 async fn seed_wake(app: &App) -> AppResult<()> {
@@ -1140,4 +1173,63 @@ fn malformed_native_outcome_is_uncertain() {
         outcome(json!({ "delivery": "nonsense" })),
         Err(Failed::Uncertain(_))
     ));
+}
+
+#[tokio::test]
+async fn restart_preserves_sidebar_activity_until_the_next_turn() {
+    use patterm_protocol::workbench::WorkbenchRecordQuery;
+    async fn activity(app: &App, id: &str) -> String {
+        crate::workbench::record(
+            &app.db,
+            WorkbenchRecordQuery {
+                project_id: "project_a".into(),
+                process_id: Some(id.into()),
+                session_id: None,
+            },
+        )
+        .await
+        .expect("record")
+        .session
+        .expect("session")
+        .activity_at
+        .expect("last activity")
+    }
+
+    let (app, data, _script) = test_app().await;
+    let old = "2026-01-03T03:04:05.000Z";
+    sqlx::query("insert into projects (id,name,path,created_at,updated_at,kind) values ('project_a','A',?,?,?,'workspace')")
+        .bind(data.path().to_string_lossy().as_ref()).bind(old).bind(old)
+        .execute(app.db.write()).await.expect("project");
+    sqlx::query("insert into harness_installations (id,harness,executable_path,version,status,discovered_at,last_checked_at) values ('codex','codex','/bin/true','1','available',?,?)")
+        .bind(old).bind(old).execute(app.db.write()).await.expect("fake harness");
+    sqlx::query("insert into processes (id,project_id,kind,name,status,activity,created_at,updated_at) values ('p_old','project_a','agent','A','running','idle','2026-01-01T00:00:00.000Z',?)")
+        .bind(old).execute(app.db.write()).await.expect("process");
+    sqlx::query("insert into sessions (id,project_id,process_id,harness,session_role,started_at,cwd,mcp_identity,resume_id) values ('s_old','project_a','p_old','codex','orchestrator','2026-01-01T00:00:00.000Z',?,'mcp_old','thread')")
+        .bind(data.path().to_string_lossy().as_ref()).execute(app.db.write()).await.expect("session");
+    assert_eq!(activity(&app, "p_old").await, old);
+    let all = app.restarts.restart_all(&app).await.expect("bulk restart");
+    assert!(all.skipped.is_empty(), "{:?}", all.skipped);
+    let id = &all.restarted[0].to;
+    assert_eq!(activity(&app, id).await, old);
+    let again = app
+        .restarts
+        .restart(&app, id, "project_a", false)
+        .await
+        .expect("single restart");
+    let id = &again.process_id;
+    assert_eq!(activity(&app, id).await, old);
+    let (created, updated): (String, String) =
+        sqlx::query_as("select created_at,updated_at from processes where id=?")
+            .bind(id)
+            .fetch_one(app.db.read())
+            .await
+            .expect("process clock");
+    assert_eq!(created, updated);
+    assert_ne!(created, old);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    app.agents
+        .set_activity(&app, id, "working", false, false)
+        .await
+        .expect("new turn");
+    assert!(activity(&app, id).await > created);
 }

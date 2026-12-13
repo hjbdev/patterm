@@ -1,4 +1,5 @@
 import { onScopeDispose, watch } from 'vue';
+import { clearPreviews } from './threadPreview';
 import { readConversation } from './agentConversation';
 import { useWorkbench } from '../Composables/useWorkbench';
 import type { ConversationMessageRecord, ProjectWorkbench, SessionRecord } from '../types';
@@ -29,6 +30,7 @@ export function prefetchPreference(): PrefetchPreference {
 }
 
 export function setPrefetchPreference(value: PrefetchPreference): void {
+  if (value === 'never') clearPreviews();
   try { localStorage.setItem(PREFERENCE_KEY, value); } catch { /* Applies to this page only. */ }
 }
 
@@ -184,7 +186,7 @@ async function readTranscript(processId: string): Promise<void> {
   transcriptReads.push(read);
   let result: Record<string, unknown>;
   try {
-    result = await readConversation(processId, { transcriptOnly: true });
+    result = await readConversation(processId, { transcriptOnly: true, background: true });
   } catch (error) {
     transcriptReads.splice(transcriptReads.indexOf(read), 1);
     throw error;

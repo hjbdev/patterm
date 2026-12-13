@@ -1,3 +1,5 @@
+import { clearPreviews } from './lib/threadPreview';
+import { ConversationWire } from './lib/conversationWire';
 import { pickServerDirectory } from './lib/directoryPicker';
 import { agentsApi, commandsApi, errorMessage, harnessApi, notificationsApi, pushApi, setUnauthorizedHandler, settingsApi, timersApi, workbenchApi } from './api/client';
 import type { AgentSubscribed, ConversationEvents } from './api/generated/agents';
@@ -53,6 +55,7 @@ async function reloadIfSignedOut(): Promise<boolean> {
   if (initial?.password_set && !initial.signed_in) return true;
   const session = await readSession();
   if (!session || session.signed_in) return false;
+  clearPreviews();
   window.location.reload();
   return true;
 }
@@ -76,6 +79,9 @@ if (window.patterm.runtime === 'browser' && import.meta.env.PROD && 'serviceWork
 }
 
 function createBrowserApi(): Window['patterm'] {
+  window.addEventListener('storage', (event) => {
+    if (event.key === 'patterm.prefetch.conversations' && event.newValue === 'never') clearPreviews();
+  });
   let socket: WebSocket;
   let state: ConnectionState = 'connecting';
   let nextId = 0;
@@ -85,6 +91,8 @@ function createBrowserApi(): Window['patterm'] {
   const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> }>();
   const subscriptions = new Set<string>();
   // Why each agent is subscribed: its conversation stream, control, or both.
+  const wire = new ConversationWire();
+  const prefetch = new Map<string, AbortController>();
   const agentSubscriptions = new Map<string, Set<'stream' | 'control'>>();
   const controls = new Map<string, boolean>();
   const frames = new Set<(payload: Uint8Array) => void>();
@@ -171,6 +179,7 @@ function createBrowserApi(): Window['patterm'] {
       }
       pending.clear();
       controls.clear();
+      wire.clear();
       setState('disconnected');
       reconnectTimer = setTimeout(() => { void reloadIfSignedOut().then((reloading) => { if (!reloading) connect(); }); }, reconnectDelay);
       reconnectDelay = Math.min(reconnectDelay * 2, 10_000);
@@ -252,7 +261,7 @@ function createBrowserApi(): Window['patterm'] {
   }
 
   // A browser that must sign in first connects after the page reloads.
-  void browserSession.then((session) => { if (!session?.password_set || session.signed_in) connect(); });
+  void browserSession.then((session) => { if (!session?.password_set || session.signed_in) connect(); else clearPreviews(); });
   window.addEventListener('pagehide', () => {
     clearTimeout(reconnectTimer);
     if (!socket) return;
@@ -368,7 +377,7 @@ function createBrowserApi(): Window['patterm'] {
     serverAccess: async () => (await readSession()) ?? Promise.reject(new Error('Patterm is unreachable')),
     serverPasswordUpdate: (args) => postJson('/api/access/password', args) as Promise<{ password_set: boolean }>,
     signIn: async (password) => { await postJson('/api/login', { password }); },
-    signOut: async () => { await postJson('/api/logout', {}); window.location.reload(); },
+    signOut: async () => { await postJson('/api/logout', {}); clearPreviews(); window.location.reload(); },
     terminalInput: (args) => terminalRequest('input', args),
     terminalResize: (args) => terminalRequest('resize', args),
     terminalConfigure: (args) => terminalRequest('configure', args),
@@ -381,7 +390,17 @@ function createBrowserApi(): Window['patterm'] {
       if (state !== 'connected') return Promise.resolve({ ok: false, disconnected: true });
       return terminalRequest('subscribe', args);
     },
-    agentConversation: (processId) => agentsApi.conversation(processId),
+    agentConversation: async (processId, background) => {
+      if (!background) return agentsApi.conversation(processId);
+      if (agentSubscriptions.has(processId)) throw new Error('Already subscribed');
+      const controller = new AbortController();
+      prefetch.set(processId, controller);
+      try {
+        return await agentsApi.conversation(processId, controller.signal);
+      } finally {
+        if (prefetch.get(processId) === controller) prefetch.delete(processId);
+      }
+    },
     agentOlder: (processId, cursor) => agentsApi.older(processId, cursor),
     agentDelivery: (processId, messageId) => agentsApi.delivery(processId, messageId),
     agentTaskOutput: (processId, taskId, input) => agentsApi.taskOutput(processId, taskId, input),
@@ -390,9 +409,11 @@ function createBrowserApi(): Window['patterm'] {
     agentSubscribe: async (args, reason) => {
       const reasons = agentSubscriptions.get(args.process_id) ?? new Set();
       if (args.subscribed) {
+        prefetch.get(args.process_id)?.abort();
         reasons.add(reason);
         agentSubscriptions.set(args.process_id, reasons);
       } else {
+        if (reason === 'stream') wire.leave(args.process_id);
         reasons.delete(reason);
         if (reasons.size) return { controlling: controls.get(args.process_id) ?? false };
         agentSubscriptions.delete(args.process_id);
@@ -402,6 +423,18 @@ function createBrowserApi(): Window['patterm'] {
         // A dropped socket already ended the server's subscription.
         if (!args.subscribed) return { controlling: false };
         throw new Error('Terminal is disconnected');
+      }
+      if (typedApi && args.subscribed && args.snapshot) {
+        return wire.subscribe(args.process_id, async (sync) =>
+          await socketRequest('patterm:agent:subscribe', { ...args, sync, text_deltas: true }) as AgentSubscribed);
+      }
+      if (typedApi && args.subscribed && reason === 'control') {
+        // A pane requests control and a stream in the same turn. Share the
+        // subscription without losing the separate control-only path.
+        await Promise.resolve();
+        const stream = wire.pending(args.process_id);
+        if (stream) return { controlling: (await stream).controlling };
+        if (agentSubscriptions.get(args.process_id) !== reasons || !reasons.has(reason)) return { controlling: false };
       }
       return await socketRequest('patterm:agent:subscribe', args) as AgentSubscribed;
     },

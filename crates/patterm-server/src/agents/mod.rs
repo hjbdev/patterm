@@ -24,6 +24,7 @@ pub mod restart;
 pub mod resume;
 pub mod socket;
 pub mod start;
+mod sync;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -60,6 +61,7 @@ struct Followed {
 /// The app's Integrated agents. One instance, from the container.
 #[derive(Debug, Default)]
 pub struct Agents {
+    receipts: sync::Receipts,
     /// Followed sessions, by the server's session ID.
     sessions: Mutex<HashMap<String, Followed>>,
     /// Session IDs by process ID.
@@ -689,11 +691,22 @@ impl Agents {
         app: &App,
         process_id: &str,
     ) -> AppResult<Subscribed> {
+        let start = std::time::Instant::now();
         let mut subscribed = self.snapshot(app, process_id).await?;
-        if !self.is_hibernated(process_id) {
+        let read = start.elapsed();
+        let asleep = self.is_hibernated(process_id);
+        if !asleep {
             self.add_archive_fallback(app, process_id, &mut subscribed.snapshot)
                 .await?;
         }
+        tracing::debug!(
+            target: "patterm::thread_load",
+            process = process_id,
+            asleep,
+            snapshot_us = read.as_micros() as u64,
+            archive_us = (start.elapsed() - read).as_micros() as u64,
+            "read conversation snapshot"
+        );
         Ok(subscribed)
     }
 
@@ -765,6 +778,9 @@ impl Agents {
         cursor: &str,
     ) -> AppResult<patterm_protocol::conversation::OlderPage> {
         let session_id = self.live(process_id)?;
+        if cursor.starts_with(sync::PREFIX) {
+            return sync::older(self.conversation_snapshot(app, process_id).await?, cursor);
+        }
         if cursor.starts_with(archive::PREFIX) {
             return self
                 .archive_older(app, process_id, &session_id, cursor)

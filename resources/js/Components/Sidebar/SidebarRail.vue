@@ -125,6 +125,7 @@
             <SidebarItemMenu :session="tab.kind === 'agent' ? tab.family.root.session : undefined" :tab="tab">
               <button
                 type="button"
+                v-thread-intent="tab.kind === 'agent' ? tab.family.root.session : undefined"
                 :data-patterm-tab-id="tab.key"
                 :aria-label="`${tabLabel(tab)}, ${describeActivity(activityOf(tab))}`"
                 class="relative isolate flex h-8 w-8 items-center justify-center gap-0.5 rounded-tab transition-[color,background-color,box-shadow] hover:bg-muted/50 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
@@ -205,6 +206,7 @@
 </template>
 
 <script setup lang="ts">
+import { vThreadIntent } from '../../lib/threadIntent';
 import { computed, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { BellRing, Folder, FolderOpen, FolderPlus, FolderX, PanelLeftOpen, Pencil, Plus, TerminalSquare } from 'lucide-vue-next';

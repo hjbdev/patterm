@@ -426,9 +426,10 @@ impl Live for OpenCode {
                     projection.controls = Some(native.controls_revision.clone());
                 }
             }
-            let snapshot = projection.inner.snapshot(&native);
+            let has_status = native.status.is_some();
+            let snapshot = projection.inner.snapshot(native);
             self.sent(&mut projection);
-            if native.status.is_some() {
+            if has_status {
                 *lock(&self.status) = snapshot.status;
             }
             Ok(snapshot)

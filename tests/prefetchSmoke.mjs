@@ -26,10 +26,16 @@ function load({ connection = undefined, runtime = 'browser', touch = false, pref
     matchMedia: () => ({ matches: touch }),
     PerformanceObserver: undefined
   };
+  const previews = {};
+  const code = fs.readFileSync(new URL('../resources/js/lib/threadPreview.ts', import.meta.url), 'utf8');
+  new Function('exports', 'sessionStorage', ts.transpileModule(code, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS }
+  }).outputText)(previews, { ...globals.localStorage, removeItem: key => storage.delete(key) });
   const modules = {
     vue,
     '../Composables/useWorkbench': { useWorkbench: () => ({ projects, lifecycleRevision: vue.ref(0), loaded: vue.ref(true) }) },
     './historyTranscript': { archiveTranscript },
+    './threadPreview': previews,
     // The adapter reads `window` when called.
     './agentConversation': { readConversation: (...args) => { globalThis.window = globals.window; return agentApi.readConversation(...args); } },
     './integratedConversation': { hasCachedConversation, rememberConversation, snapshotHistoryCursor, normaliseConversation: (value) => ({ messages: value.messages ?? [], permissions: [], questions: [], forms: [], usage: null, tasks: [], queue: [] }) },
@@ -40,7 +46,7 @@ function load({ connection = undefined, runtime = 'browser', touch = false, pref
   };
   const exports = {};
   new Function('exports', 'require', ...Object.keys(globals), outputText)(exports, (name) => modules[name], ...Object.values(globals));
-  return { prefetch: exports, calls, contextReads, projects, document, storage };
+  return { prefetch: exports, previews, calls, contextReads, projects, document, storage };
 }
 
 const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
@@ -64,6 +70,21 @@ test('the preference is stored per device and defaults to automatic', () => {
   prefetch.setPrefetchPreference('never');
   assert.equal(storage.get('patterm.prefetch.conversations'), 'never');
   assert.equal(prefetch.prefetchPreference(), 'never');
+});
+
+test('reload previews keep only text, isolate sessions and clear on opt-out', () => {
+  const { prefetch, previews } = load({});
+  const row = { id: 'm', role: 'assistant', kind: 'text', text: 'recent' };
+  previews.savePreview('one', [
+    { ...row, tool: { result: 'private' } },
+    { ...row, delivery: { state: 'uncertain' } },
+    { ...row, kind: 'reasoning' },
+    { ...row, attachments: [{ path: '/private' }] }
+  ]);
+  assert.deepEqual(previews.previewRows('one'), [row]);
+  assert.deepEqual(previews.previewRows('two'), []);
+  prefetch.setPrefetchPreference('never');
+  assert.deepEqual(previews.previewRows('one'), []);
 });
 
 test('at most two reads run at once, the pointer first, and none while hidden', async () => {

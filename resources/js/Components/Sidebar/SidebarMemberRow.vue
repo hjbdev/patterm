@@ -9,6 +9,7 @@
         :data-node="nodeId"
         :data-expandable="nodeId ? 'true' : undefined"
         :data-expanded="nodeId ? String(expanded) : undefined"
+        v-thread-intent="session"
         :data-patterm-tab-id="tab?.key"
         :title="hostLabel(label, host)"
         :aria-current="active ? 'page' : undefined"
@@ -56,6 +57,7 @@
 </template>
 
 <script setup lang="ts">
+import { vThreadIntent } from '../../lib/threadIntent';
 import HostBadge from '../HostBadge.vue';
 import StatusLabelPill from '../StatusLabelPill.vue';
 import ProjectLogo from '../ProjectLogo.vue';

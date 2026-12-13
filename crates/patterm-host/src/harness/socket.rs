@@ -16,6 +16,7 @@ use patterm_protocol::harness_host::{
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal};
@@ -218,11 +219,14 @@ async fn run(registry: &Arc<Registry>, method: &str, params_value: Value) -> Res
                 .subscribe(&params::<SessionRef>(params_value)?.session_id)
                 .await?,
         ),
-        "harness.snapshot" => to_value(
-            &registry
-                .snapshot(&params::<SessionRef>(params_value)?.session_id)
-                .await?,
-        ),
+        "harness.snapshot" => {
+            let known = params_value.get("known").and_then(Value::as_str);
+            let session_id = params_value["session_id"]
+                .as_str()
+                .ok_or("missing session_id")?;
+            let current = registry.snapshot(session_id).await?;
+            snapshot_reply(&current, known)
+        }
         "harness.older" => {
             let request = params::<OlderRequest>(params_value)?;
             to_value(&registry.older(&request.session_id, request.cursor).await?)
@@ -261,6 +265,28 @@ fn ordered(command: &Command) -> bool {
             | Command::Compact
             | Command::Command { .. }
     )
+}
+
+// A revision alone misses controls and native state. Hash the entire typed
+// projection, including its epoch, before building a JSON tree or IPC frame.
+fn snapshot_reply(
+    current: &harness_host::Subscribed,
+    known: Option<&str>,
+) -> Result<Value, String> {
+    let Some(known) = known else {
+        return to_value(current);
+    };
+    let bytes = serde_json::to_vec(current).map_err(|error| error.to_string())?;
+    if !(4096..=2 * 1024 * 1024).contains(&bytes.len()) {
+        return to_value(current);
+    }
+    let receipt = hex::encode(Sha256::digest(&bytes));
+    if known == receipt {
+        return Ok(json!({ "unchanged": receipt }));
+    }
+    let mut value = to_value(current)?;
+    value["receipt"] = Value::String(receipt);
+    Ok(value)
 }
 
 fn params<T: DeserializeOwned>(value: Value) -> Result<T, String> {
@@ -471,5 +497,35 @@ mod tests {
             references: Vec::new(),
             attachments: Vec::new(),
         })));
+    }
+    #[test]
+    fn conditional_read_covers_epoch_and_unversioned_fields() {
+        let mut current: harness_host::Subscribed = serde_json::from_value(serde_json::json!({
+            "epoch":"one","snapshot":{"revision":7,"status":"idle","statusDetail":"x".repeat(5000),
+            "messages":[],"permissions":[],"questions":[],"forms":[],"tasks":[],"queue":[],"controls":{"selectors":[],"commands":[]}}
+        })).expect("fixture");
+        let full = super::snapshot_reply(&current, Some("")).expect("cold");
+        let key = full["receipt"].as_str().expect("receipt");
+        assert_eq!(
+            super::snapshot_reply(&current, Some(key)).expect("same")["unchanged"],
+            key
+        );
+        assert!(
+            super::snapshot_reply(&current, None)
+                .expect("legacy")
+                .get("receipt")
+                .is_none()
+        );
+        current.snapshot.status_detail = Some("new".repeat(1600));
+        assert_ne!(
+            super::snapshot_reply(&current, Some(key)).expect("changed")["receipt"],
+            key
+        );
+        current.snapshot.status_detail = Some("x".repeat(5000));
+        current.epoch = "two".into();
+        assert_ne!(
+            super::snapshot_reply(&current, full["receipt"].as_str()).expect("epoch")["receipt"],
+            key
+        );
     }
 }

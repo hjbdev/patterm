@@ -260,7 +260,22 @@ impl CodexProjection {
             self.cursor = page.cursor;
             self.cursor_stale = false;
         }
-        let terminals = driver.background_terminals().await;
+        // Only command rows can become shell tasks (views::tasks). Avoid
+        // a native round trip under the projection lock for other threads.
+        // Include the gap restored above, and retain previously seen tasks.
+        let terminals = if self
+            .gap
+            .iter()
+            .chain(self.transcript.messages())
+            .any(|row| {
+                row.tool
+                    .as_ref()
+                    .is_some_and(|tool| tool.name == "commandExecution")
+            }) {
+            driver.background_terminals().await
+        } else {
+            Vec::new()
+        };
         let snapshot = driver.snapshot();
         self.track_background(terminals, snapshot.active_turn.is_some());
         if self.config_tier.is_none() {

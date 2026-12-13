@@ -84,8 +84,8 @@ export function conversationEnvelope(conversation: AgentConversation): Record<st
 }
 
 // `transcriptOnly` reads an ended agent's transcript in the desktop app.
-export async function readConversation(processId: string, options: { transcriptOnly?: boolean } = {}): Promise<Record<string, unknown>> {
-  if (window.patterm.agentConversation) return conversationEnvelope(await window.patterm.agentConversation(processId));
+export async function readConversation(processId: string, options: { transcriptOnly?: boolean; background?: boolean } = {}): Promise<Record<string, unknown>> {
+  if (window.patterm.agentConversation) return conversationEnvelope(await window.patterm.agentConversation(processId, options.background));
   return await window.patterm.call('integrated_get', { process_id: processId, ...(options.transcriptOnly ? { transcript_only: true } : {}) }) as Record<string, unknown>;
 }
 

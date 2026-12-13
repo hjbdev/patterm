@@ -7,12 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-13
+
 ### Added
 
 - Conversations and bot chat accept MP4, QuickTime (.mov) and WebM videos, such as a short screen recording, from the picker, drag and drop, and paste, up to 100 MiB each; other files keep their 10 MiB limit. The server checks the file's content rather than its name or type, keeps the original untouched, and gives a stored video the extension its content says. No agent CLI Patterm hosts takes video inline, so Claude, Codex, OpenCode and Antigravity get the video's path with a note saying what it is and to open it with their own tools (Antigravity also gets it as a file link); the composer and the sent message say the agent gets the file path. Other ISO media such as M4A audio, and other Matroska files, are refused with the reason. An MP4 or WebM holding only audio still counts as a video. The upload store now holds up to 1 GiB, and a file over 10 MiB can't yet go to an agent on a paired host.
 
+### Changed
+
+- OpenCode loads session details alongside messages and avoids copying the full transcript when opening a thread.
+- The browser reads ahead on deliberate sidebar hover or keyboard focus. It keeps short text previews for reloads in the same tab for up to ten minutes. Turning off conversation prefetch clears these previews.
+- New agent hosts validate unchanged snapshots before sending them. Returning to a streaming conversation transfers only the new text when the beginning of a message still matches.
+- The browser loads recent messages with the thread subscription, compresses large replies and reuses unchanged rows on return visits. Earlier messages remain available on demand.
+
 ### Fixed
 
+- Repeated idle notifications no longer cause the TypeScript service to resend a rejected queued prompt.
+- A dropped MCP client connection no longer crashes the TypeScript socket server.
+- Restarting an agent, individually or with Restart all agents, preserves its last activity time in the sidebar.
+- Switching threads no longer tries to focus a composer that has already closed.
+- Codex threads without shell commands skip a terminal lookup when loading.
 - Testing an enabled MCP server in Settings now also refreshes the tools agents see, reconnecting when the open connection still lists older tools, such as a stdio server upgraded while running. Calls already running on the old connection finish before it closes. A server redeployed without announcing a tool change used to keep its old tools in `help` and `execute`, for running and new agents alike, until its connection closed, so a new tool failed as unknown.
 
 ## [0.7.0] - 2026-12-11

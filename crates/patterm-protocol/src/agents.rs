@@ -37,6 +37,38 @@ pub struct AgentSubscribe {
     #[serde(default)]
     #[ts(optional)]
     pub snapshot: Option<bool>,
+    /// Opt in to a bundled read. Empty on first use, then the previous
+    /// receipt. Without snapshot=true the read must leave sleeping agents asleep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sync: Option<String>,
+    /// Client understands text prefixes shared with the prior window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub text_deltas: Option<bool>,
+}
+
+/// A receipt names the exact unmodified response, including non-streamed
+/// controls and approvals. A missing payload with a base means unchanged.
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
+#[ts(export_to = "agents.ts")]
+pub struct ConversationSync {
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub base: Option<String>,
+    /// Insert cached runs in order as [destination, source, length].
+    pub reuse: Vec<[u32; 3]>,
+    /// Before restoring runs, prepend the base text for each [compact row, base row].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(optional, type = "Array<[number, number]>")]
+    pub prefixes: Vec<[u32; 2]>,
+    /// Base64 gzip JSON in place of conversation for larger transfers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub gzip: Option<String>,
+    /// Uncompressed size of the complete conversation.
+    pub bytes: u32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, TS)]
@@ -44,6 +76,9 @@ pub struct AgentSubscribe {
 pub struct AgentSubscribed {
     /// Whether this client controls the agent: only the controller writes.
     pub controlling: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub sync: Option<ConversationSync>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub conversation: Option<AgentConversation>,
