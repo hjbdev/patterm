@@ -848,6 +848,13 @@ async function heldPrompts(database: DatabaseService): Promise<void> {
   emit({ processId: 'process_held', revision: 2, kind: 'status', status: 'idle' });
   for (let index = 0; index < 5; index++) await settle();
   assert.equal(attempts, 1, 'a rejected held prompt is not retried in a loop');
+  emit({ processId: 'process_held', revision: 3, kind: 'status', status: 'idle' });
+  await settle();
+  assert.equal(attempts, 1, 'another report of the same idle state cannot resend a rejected prompt');
+  emit({ processId: 'process_held', revision: 4, kind: 'status', status: 'working' });
+  emit({ processId: 'process_held', revision: 5, kind: 'status', status: 'idle' });
+  await settle();
+  assert.equal(attempts, 2, 'a new turn ending permits one more attempt');
   failWith = null;
   await restarted.updateQueued('process_held', 'held-6', 'cancel');
 
