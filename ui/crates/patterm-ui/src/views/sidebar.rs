@@ -1140,6 +1140,14 @@ fn member_row(
         .center_y()
         .fill(row_rest(lit))
         .hover_fill(row_hover(lit))
+        .on_hover_change({
+            let id = id.clone();
+            move |st: &mut AppState, inside, tx| st.thread_intent(&id, inside, tx)
+        })
+        .on_focus_change({
+            let id = id.clone();
+            move |st: &mut AppState, focused, tx| st.thread_intent(&id, focused, tx)
+        })
         .on_press_tx(move |st: &mut AppState, tx| {
             tx.instant();
             st.select_session(&id);
@@ -1422,6 +1430,14 @@ fn session_row(
         .items_start()
         .fill(row_rest(selected))
         .hover_fill(row_hover(selected))
+        .on_hover_change({
+            let id = id.clone();
+            move |st: &mut AppState, inside, tx| st.thread_intent(&id, inside, tx)
+        })
+        .on_focus_change({
+            let id = id.clone();
+            move |st: &mut AppState, focused, tx| st.thread_intent(&id, focused, tx)
+        })
         .on_press_tx(move |st: &mut AppState, tx| {
             tx.instant();
             st.select_session(&id);

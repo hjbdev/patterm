@@ -24,7 +24,7 @@ function withMarker(conversation) {
 }
 
 export default async function navigation(app) {
-  const { client, page, button, click, until, visible } = app;
+  const { client, page, button, click, until, visible, backend } = app;
 
   // Vue names the switcher with aria-label; Rune derives the same name from
   // its label text, so match the accessible name rather than the attribute.
@@ -88,23 +88,53 @@ export default async function navigation(app) {
   await waitForMarker("proc_main");
   assert.equal(await projectName(), "patterm-desktop");
 
-  // Switch threads inside the project and keep the project selection.
-  await switchThread("Auth Token Migration");
-  await waitForMarker("proc_waiting");
-  assert.equal(await projectName(), "patterm-desktop");
-  assert.equal(await showsMarker("proc_main"), false, "previous thread left the transcript");
-
-  // The chosen thread survives a reload.
-  await page.reload({ waitUntil: "domcontentloaded" });
-  await waitForMarker("proc_waiting");
-  assert.equal(await projectName(), "patterm-desktop");
+  // Keep the authoritative response pending until the cached text is visible.
+  const waiting = client === "vue"
+    ? button(/Auth Token Migration/)
+    : page.getByText("Auth Token Migration", { exact: true }).first();
+  const box = await waiting.boundingBox();
+  assert(box);
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  const ahead = () => backend.requests.filter(r => r.path === "/api/agents/proc_waiting/conversation");
+  await until(() => ahead().length, "deliberate hover reads ahead");
+  assert.equal(ahead().length, 1);
+  assert(!backend.messages.some(m => m.args?.process_id === "proc_waiting" && m.args.subscribed));
+  await page.waitForTimeout(150);
+  for (const action of ["click", "reload"]) {
+    const gate = Promise.withResolvers();
+    let requested = false;
+    backend.intercept = async (m, ws) => {
+      if (m.channel === "patterm:agent:subscribe" && m.args.process_id === "proc_waiting" &&
+          m.args.subscribed && typeof m.args.sync === "string") {
+        requested = true;
+        await gate.promise;
+        const conversation = backend.conversation("proc_waiting");
+        conversation.snapshot.messages.at(-1).text = marker("fresh-" + action);
+        conversation.snapshot.revision += action === "click" ? 1 : 2;
+        ws.send(JSON.stringify({ id: m.id, result: { controlling: true, conversation } }));
+        return true;
+      }
+    };
+    try {
+      if (action === "click") await switchThread("Auth Token Migration");
+      else await page.reload({ waitUntil: "domcontentloaded" });
+      await until(() => requested, action + " subscription");
+      await waitForMarker(action === "click" ? "proc_waiting" : "fresh-click");
+      assert.equal(await showsMarker("proc_main"), false);
+      assert.equal(await projectName(), "patterm-desktop");
+    } finally {
+      gate.resolve();
+    }
+    await waitForMarker("fresh-" + action);
+    backend.intercept = undefined;
+  }
 
   // Switch projects, open that project's thread, and keep it across a reload.
   await switchProject("popdog-web");
   await switchThread("Creator Summary Pipeline");
   await waitForMarker("proc_popdog");
   assert.equal(await projectName(), "popdog-web");
-  assert.equal(await showsMarker("proc_waiting"), false, "previous project left the transcript");
+  assert.equal(await showsMarker("fresh-reload"), false, "previous project left the transcript");
 
   await page.reload({ waitUntil: "domcontentloaded" });
   await waitForMarker("proc_popdog");

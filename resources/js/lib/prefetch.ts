@@ -1,4 +1,5 @@
 import { onScopeDispose, watch } from 'vue';
+import { clearPreviews } from './threadPreview';
 import { readConversation } from './agentConversation';
 import { useWorkbench } from '../Composables/useWorkbench';
 import type { ConversationMessageRecord, ProjectWorkbench, SessionRecord } from '../types';
@@ -29,6 +30,7 @@ export function prefetchPreference(): PrefetchPreference {
 }
 
 export function setPrefetchPreference(value: PrefetchPreference): void {
+  if (value === 'never') clearPreviews();
   try { localStorage.setItem(PREFERENCE_KEY, value); } catch { /* Applies to this page only. */ }
 }
 

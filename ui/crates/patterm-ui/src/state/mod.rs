@@ -15,6 +15,8 @@ pub mod types;
 pub mod usage;
 pub mod uuid;
 mod wire;
+#[cfg(target_arch = "wasm32")]
+mod preview;
 pub mod workbench;
 
 use std::collections::{HashMap, HashSet};
@@ -83,6 +85,8 @@ pub struct AppState {
     pub composer: TextEdit,
     // Display-only transcript tails are separate from draft and delivery state.
     previews: Vec<conversation::TranscriptPreview>,
+    #[cfg(target_arch = "wasm32")]
+    intent: preview::Intent,
     wire: wire::Windows,
     drafts: HashMap<String, conversation::SessionDraft>,
     supplemental_files: HashMap<conversation::UploadOwner, Vec<conversation::ComposerAttachment>>,
@@ -166,6 +170,8 @@ impl AppState {
             inline_figure_open: false,
             composer: TextEdit::new(""),
             previews: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            intent: preview::Intent::default(),
             wire: wire::Windows::default(),
             drafts: HashMap::new(),
             supplemental_files: HashMap::new(),
@@ -433,6 +439,8 @@ impl AppState {
             inline_figure_open: false,
             composer,
             previews: Vec::new(),
+            #[cfg(target_arch = "wasm32")]
+            intent: preview::Intent::default(),
             wire: wire::Windows::default(),
             drafts: HashMap::new(),
             supplemental_files: HashMap::new(),
@@ -509,6 +517,8 @@ impl AppState {
     }
 
     pub fn poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        self.poll_intent(tx);
         let mut changed = self.figure.poll(now, tx);
         changed |= self.bots_poll(now, tx);
         if let Some(delay) = self.pending_reconnect_after_s.take() {
@@ -895,6 +905,8 @@ impl AppState {
         match ev {
             NetEvent::AuthRequired { detail } => {
                 self.mark_delivery_interrupted();
+                #[cfg(target_arch = "wasm32")]
+                self.clear_tab_previews();
                 self.previews.clear();
                 self.conversation.snapshot_owner = None;
                 self.wire = wire::Windows::default();
@@ -949,6 +961,7 @@ impl AppState {
                 self.workbench_fetch_dirty = false;
                 #[cfg(target_arch = "wasm32")]
                 {
+                    self.intent = preview::Intent::default();
                     self.pending_reconnect_after_s = Some(2.5);
                     tx.wake_after(std::time::Duration::from_secs_f64(2.5));
                 }
@@ -961,6 +974,11 @@ impl AppState {
                 result,
                 error,
             } => {
+                #[cfg(target_arch = "wasm32")]
+                if id.starts_with("preview:") {
+                    self.complete_intent(&id, result.filter(|_| ok));
+                    return;
+                }
                 if let Some(key) = id.strip_prefix("conv:") {
                     let Some((serial, process)) = key.split_once(':') else {
                         return;
@@ -1651,4 +1669,9 @@ mod tests {
         assert!(app.processes.is_empty());
         assert!(app.context.todos.is_empty() && app.context.session_worktrees.is_empty());
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AppState {
+    pub(crate) fn thread_intent(&mut self, _id: &str, _inside: bool, _tx: &mut rune::Tx) {}
 }

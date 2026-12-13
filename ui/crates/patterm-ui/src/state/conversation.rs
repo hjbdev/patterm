@@ -31,9 +31,9 @@ pub(super) struct SessionDraft {
 }
 
 pub(super) struct TranscriptPreview {
-    session: String,
-    process: String,
-    rows: Vec<ChatRow>,
+    pub(super) session: String,
+    pub(super) process: String,
+    pub(super) rows: Vec<ChatRow>,
 }
 
 impl AppState {
@@ -1663,6 +1663,8 @@ impl AppState {
         if self.subscribed_agent_process.as_deref() == Some(proc_id) {
             return;
         }
+        #[cfg(target_arch = "wasm32")]
+        self.restore_tab_preview(proc_id);
         self.check_unconfirmed(proc_id);
         // Session switches already reset the transcript. A reconnect keeps unresolved sends.
         self.conversation_loading = true;
@@ -1690,6 +1692,7 @@ impl AppState {
                 "subscribed": true,
                 "snapshot": false,
                 "sync": sync,
+                "text_deltas": true,
             }),
         });
     }
@@ -1707,6 +1710,8 @@ impl AppState {
         {
             return;
         }
+        #[cfg(target_arch = "wasm32")]
+        self.save_current_preview(&conv);
         self.conversation.snapshot_owner = Some(conv.process_id);
         self.conversation.epoch = Some(conv.epoch);
         self.conversation_loading = false;

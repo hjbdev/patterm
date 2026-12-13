@@ -49,16 +49,31 @@ impl Windows {
         } else if let Some(c) = reply.conversation {
             c
         } else {
-            return (sync.base.as_ref() == Some(&sync.token) && sync.reuse.is_empty())
-                .then(|| prior.cloned())
-                .flatten();
+            return (sync.base.as_ref() == Some(&sync.token)
+                && sync.reuse.is_empty()
+                && sync.prefixes.is_empty())
+            .then(|| prior.cloned())
+            .flatten();
         };
         if current.process_id != process {
             return None;
         }
-        if !sync.reuse.is_empty() {
+        if !sync.reuse.is_empty() || !sync.prefixes.is_empty() {
             let source = prior.filter(|c| c.epoch == current.epoch)?;
             let rows = &mut current.snapshot.messages;
+            // Prefix destinations refer to the compact rows, before insertion.
+            let mut last = None;
+            let mut remaining = LIMIT as usize;
+            for [at, from] in sync.prefixes {
+                let row = rows.get_mut(at as usize)?;
+                let base = source.snapshot.messages.get(from as usize)?;
+                if last.is_some_and(|prev| prev >= at) || row.id != base.id {
+                    return None;
+                }
+                remaining = remaining.checked_sub(base.text.len())?;
+                row.text.insert_str(0, &base.text);
+                last = Some(at);
+            }
             let mut end = 0;
             for [at, from, len] in sync.reuse {
                 let (at, from, len) = (at as usize, from as usize, len as usize);

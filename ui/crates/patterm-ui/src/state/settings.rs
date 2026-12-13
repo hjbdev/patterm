@@ -169,7 +169,7 @@ impl SettingsSection {
                 "appearance sidebar personal projects interface font typeface preview diff review layout file tree review deck changes"
             }
             Self::Conversations => {
-                "appearance conversation transcript font size text zoom width column narrow default wide full breakout wide tables media figures images tool names groups mcp skills history import notices"
+                "appearance conversation transcript prefetch preview mobile data font size text zoom width column narrow default wide full breakout wide tables media figures images tool names groups mcp skills history import notices"
             }
             Self::Terminal => {
                 "appearance shell terminal font typeface monospace nerd size zoom frame centre center container"

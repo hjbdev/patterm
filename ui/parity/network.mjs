@@ -49,7 +49,8 @@ async function measure(browser, client, [rtt, kbps]) {
       const id = m.args.process_id;
       const sample = windows.get(id);
       const n = replies.filter((r) => r.id === id).length;
-      const phase = ["cold", "same", "delta", "invalid"][n];
+      const phase = ["cold", "same", id === thread[1] ? "suffix" : "delta", "invalid"][n];
+      if (!m.args.text_deltas) b.errors.push("Missing text delta opt-in");
       const result = structuredClone(sample[phase] ?? sample.delta);
       if (phase === "invalid") result.sync.base = "expired";
       const packet = JSON.stringify({ id: m.id, ok: true, result });
@@ -103,7 +104,9 @@ async function measure(browser, client, [rtt, kbps]) {
             ? "Loaded " + id
             : i < 4
               ? "Buffered " + id
-              : "New " + id + " 202";
+              : i === 5
+                ? "Unicode ✓  streamed fragment"
+                : "New " + id + " 202";
       const row =
         client === "vue"
           ? page.getByRole("button", { name: new RegExp(titles[index]) })

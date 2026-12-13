@@ -8,7 +8,7 @@
         <!-- Runs on under the composer's top padding when nothing sits
              between them, so text fades out at the card's edge. -->
         <div v-show="!blank" class="min-h-0 flex-1" :class="composerAdjoins && '-mb-4'">
-          <ConversationTranscript ref="transcriptRef" :messages="transcriptMessages" :provider="provider ?? harness ?? null" :truncated="historyTruncated" :history-unavailable="historyUnavailable" :has-older="Boolean(historyCursor)" :loading-older="loadingOlder" :history-error="historyError" :process-id="processId" :project-id="projectId" :live="streaming" :working="streamStatus === 'working' && !ended" :settling="loadingTranscript" :can-retry="canReply && !submission" :can-cancel="canReply" auto-load-older @load-older="loadOlder" @retry-message="retryMessage" @resend-message="resendMessage" @edit-message="editQueued" @cancel-message="cancelQueued" />
+          <ConversationTranscript ref="transcriptRef" :messages="displayRows" :provider="provider ?? harness ?? null" :truncated="historyTruncated" :history-unavailable="historyUnavailable" :has-older="Boolean(historyCursor)" :loading-older="loadingOlder" :history-error="historyError" :process-id="processId" :project-id="projectId" :live="streaming" :working="streamStatus === 'working' && !ended" :settling="loadingTranscript" :can-retry="canReply && !submission" :can-cancel="canReply" auto-load-older @load-older="loadOlder" @retry-message="retryMessage" @resend-message="resendMessage" @edit-message="editQueued" @cancel-message="cancelQueued" />
         </div>
       </div>
       <section v-if="recoveryError || ended || restartNeedsServer" class="mx-auto mb-3 w-full max-w-[var(--patterm-conversation-max-width,50rem)] shrink-0 px-4" aria-label="Agent recovery">
@@ -310,6 +310,9 @@
 </template>
 
 <script setup lang="ts">
+import { useWorkbench } from '../Composables/useWorkbench';
+import { previewRows, savePreview } from '../lib/threadPreview';
+import { prefetchPreference } from '../lib/prefetch';
 import { hiddenFromBot } from '../lib/bots';
 import { randomId } from '../lib/randomId';
 import { awaitingUser } from '../lib/activity';
@@ -395,6 +398,18 @@ const emit = defineEmits<{ transcript: [messages: TranscriptMessage[], status: s
 // snapshots produce new arrays), so shallow refs skip deep proxying of every
 // message and tool record.
 const messages = shallowRef<TranscriptMessage[]>([]);
+const preview = shallowRef<TranscriptMessage[]>([]);
+const { projects: previewProjects } = useWorkbench();
+function previewKey(): string {
+  if (window.patterm.runtime !== 'browser' || props.hideBackground || props.exited
+      || props.processId.includes(':') || prefetchPreference() === 'never') return '';
+  for (const project of previewProjects.value) {
+    if (props.projectId && props.projectId !== project.project.id) continue;
+    const session = project.projectSessions.find(s => s.processId === props.processId && !s.exitedAt);
+    if (session) return JSON.stringify([project.project.id, session.id, props.processId]);
+  }
+  return '';
+}
 const permissions = shallowRef<IntegratedPermission[]>([]);
 const questions = shallowRef<IntegratedQuestionRequest[]>([]);
 const forms = shallowRef<IntegratedFormRequest[]>([]);
@@ -419,6 +434,9 @@ const transcriptMessages = computed(() => {
   const all = outgoingTranscript(props.processId, messages.value, queue.value);
   return props.hideBackground ? all.filter((message) => !(message.role === 'user' && message.kind === 'text' && hiddenFromBot(message.text))) : all;
 });
+// Only the renderer may see a reload preview. Delivery, parent events and
+// history merging must operate on the authoritative transcript.
+const displayRows = computed(() => transcriptMessages.value.length ? transcriptMessages.value : preview.value);
 // Natively queued prompts show in the transcript; this lists Patterm's held ones.
 const shownQueue = computed(() => queue.value.filter((item) => (item.delivery === 'held' || item.delivery === 'unconfirmed') && !(props.hideBackground && hiddenFromBot(item.text))));
 // A phone docks a pending prompt in the composer's place, once it has control:
@@ -624,6 +642,7 @@ watch([() => props.processId, controls, ended], ([processId, value, isEnded], pr
 }, { immediate: true });
 watch(() => props.exited, (value) => {
   if (value) {
+    preview.value = [];
     forgetConversation(props.processId);
     // A read that raced the close saw the host already gone.
     refreshError.value = '';
@@ -716,9 +735,13 @@ function rememberState(processId: string | undefined): void {
 }
 
 function restoreState(processId: string): void {
+  preview.value = [];
   if (props.exited) return;
   const cached = cachedConversation(processId);
-  if (!cached) return;
+  if (!cached) {
+    preview.value = previewRows(previewKey());
+    return;
+  }
   messages.value = cached.messages;
   archivedRows = Array.isArray(cached.archivedRows) ? (cached.archivedRows as ConversationMessageRecord[]) : [];
   permissions.value = cached.permissions;
@@ -901,6 +924,8 @@ async function applySnapshot(load: () => Promise<Record<string, unknown>>, reque
         historyTruncated.value = true;
       }
       messages.value = mergedArchived ? rows : historyLoaded ? replaceLiveWindow(messages.value, rows) : rows;
+      preview.value = [];
+      if (!readOnly) savePreview(previewKey(), messages.value);
       permissions.value = projection.permissions;
       applyQuestions(projection.questions);
       applyForms(projection.forms);
@@ -919,6 +944,7 @@ async function applySnapshot(load: () => Promise<Record<string, unknown>>, reque
     // A read that fails after the agent ended only saw its host go away.
     if (token !== generation || stopped || (ended.value && !readOnly) || request < appliedSequence) return;
     appliedSequence = request;
+    preview.value = [];
     const message = cause instanceof Error ? cause.message : String(cause);
     if (isSessionUnavailableError(message)) {
       ended.value = true;

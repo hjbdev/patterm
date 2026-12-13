@@ -1314,6 +1314,24 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             fit,
         ));
     }
+    #[cfg(target_arch = "wasm32")]
+    {
+        sizes = sizes.child(settings_row(
+            "Prefetch conversations",
+            Some("Read ahead on hover or keyboard focus. Never also clears this tab’s saved text previews.".into()),
+            forms::segmented(
+                &["Automatic", "Always", "Never"],
+                None,
+                Some(s.prefetch_choice()),
+                "Prefetch conversations",
+                |st: &mut AppState, index, _| st.set_prefetch_choice(index),
+                k,
+            )
+            .key("settings-conversation-prefetch"),
+            false,
+            fit,
+        ));
+    }
     let width_idx = CONVERSATION_WIDTHS
         .iter()
         .position(|(w, _, _)| *w == a.conversation_width);

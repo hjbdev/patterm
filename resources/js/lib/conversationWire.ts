@@ -32,14 +32,23 @@ async function restore(id: string, reply: AgentSubscribed, prior?: Base): Promis
   if (sync.bytes > LIMIT || (sync.base && sync.base !== prior?.token)) return;
   const conversation = sync.gzip ? await unpack(sync.gzip) : reply.conversation;
   if (!conversation) {
-    if (prior && sync.base === prior.token && sync.token === prior.token && !sync.reuse.length) return prior.conversation;
+    if (prior && sync.base === prior.token && sync.token === prior.token && !sync.reuse.length && !sync.prefixes?.length) return prior.conversation;
     return;
   }
   if (conversation.processId !== id) return;
-  if (sync.reuse.length) {
+  if (sync.reuse.length || sync.prefixes?.length) {
     if (!prior || sync.base !== prior.token || conversation.epoch !== prior.conversation.epoch) return;
     const source = prior.conversation.snapshot.messages;
     const rows = conversation.snapshot.messages;
+    let last = -1;
+    for (const [at, from] of sync.prefixes ?? []) {
+      if (!Number.isSafeInteger(at) || !Number.isSafeInteger(from) || at <= last) return;
+      const row = rows[at];
+      const base = source[from];
+      if (!row || !base || row.id !== base.id || typeof row.text !== 'string' || typeof base.text !== 'string') return;
+      row.text = base.text + row.text;
+      last = at;
+    }
     let end = 0;
     for (const [at, from, length] of sync.reuse) {
       if (![at, from, length].every(Number.isSafeInteger) || at < end || at > rows.length ||
