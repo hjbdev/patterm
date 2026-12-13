@@ -30,6 +30,7 @@ BUILD_JSON="$(mktemp)"
 trap 'rm -f "$BUILD_JSON"' EXIT
 "${CARGO_CMD[@]}" build \
   --manifest-path "$UI_DIR/Cargo.toml" \
+  --locked \
   --target wasm32-unknown-unknown \
   --release \
   --lib \

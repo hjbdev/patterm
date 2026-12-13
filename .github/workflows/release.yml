@@ -49,7 +49,36 @@ jobs:
       - uses: ./.github/actions/cache-typecheck
       - run: pnpm run check:ci
 
+  # Both Linux packages ship the same opt-in browser client at /experimental/.
+  rune:
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - name: Build the locked Rune browser client
+        env:
+          RUNE_SKIP_SIZES: '1'
+          RUNE_WEB_OUT: dist/experimental
+        run: |
+          rustup update stable --no-self-update
+          rustup target add wasm32-unknown-unknown
+          version="$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' ui/Cargo.lock)"
+          cargo install wasm-bindgen-cli --locked --version "=$version"
+          bash ui/scripts/build-web.sh
+          test -s dist/experimental/app_bg.wasm
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rune
+          path: dist/experimental/
+          if-no-files-found: error
+          retention-days: 7
+
   build:
+    needs: rune
     if: github.server_url == 'https://github.com'
     strategy:
       matrix:
@@ -83,6 +112,13 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Build the renderer
         run: pnpm run build:renderer
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rune
+          path: dist/renderer/experimental
+      - name: Verify the Rune bundle
+        run: |
+          for file in index.html boot.js app.js app_bg.wasm; do test -s "dist/renderer/experimental/$file"; done
       - name: Package
         run: scripts/release/package-rust.sh --version "${GITHUB_REF_NAME#v}" --arch ${{ matrix.arch }} --repo "$GITHUB_REPOSITORY" --out "$RUNNER_TEMP/release"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -203,6 +239,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: '*-*' # Platform packages only, exclude the intermediate rune bundle.
           path: release
           merge-multiple: true
       - name: Write and sign the manifest

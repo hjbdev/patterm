@@ -75,7 +75,16 @@ export async function launch(
       if (response.status === 404) errors.push("unhandled " + call.method + " " + call.path);
       return route.fulfill(response);
     }
-    const file = site.lookup(url.pathname);
+    // The Rust release mounts the WASM bundle beside Vue at /experimental/.
+    const path = client === "rune" ? url.pathname.replace(/^\/experimental\//, "/") : url.pathname;
+    if (client === "rune" && path === url.pathname) {
+      errors.push("Rune asset outside /experimental/ " + url.pathname);
+      return route.abort();
+    }
+    const file = site.lookup(path);
+    if (client === "rune" && file.contentType.startsWith("text/html")) {
+      file.headers = { "Content-Security-Policy": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self' blob:; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'" };
+    }
     if (client === "vue" && file.contentType.startsWith("text/html")) {
       file.body = Buffer.from(file.body)
         .toString()
@@ -172,7 +181,7 @@ export async function launch(
     if (process.env.DEBUG && m.type() === "error") console.error(m.text().slice(0, 320));
   });
   await page.goto(
-    origin + (thread && client === "vue" ? "/projects/proj_patterm/agents/sess_main" : "/"),
+    origin + (client === "rune" ? "/experimental/" : thread ? "/projects/proj_patterm/agents/sess_main" : "/"),
     { waitUntil: "domcontentloaded" },
   );
   return {
