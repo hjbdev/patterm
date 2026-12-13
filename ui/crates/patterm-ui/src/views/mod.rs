@@ -1943,6 +1943,15 @@ mod verification {
     #[test]
     fn outside_press_reaches_bell_under_sidebar_popover() {
         let mut rt = demo_rt(1280.0, 800.0);
+        click(&mut rt, "sb-proj-toggle");
+        assert!(rt.state.shell.project_combo.is_open());
+        click(&mut rt, "sb-proj-toggle");
+        assert!(!rt.state.shell.project_combo.is_open());
+        click(&mut rt, "sb-proj-toggle");
+        click(&mut rt, "rail-bell");
+        assert!(!rt.state.shell.project_combo.is_open());
+        assert!(rt.state.shell.notification_tray_open);
+        click(&mut rt, "rail-bell");
         click(&mut rt, "rail-mode-btn-threads");
         click(&mut rt, "sb-view-options");
         assert!(rt.state.nav.sidebar.view_options_open);

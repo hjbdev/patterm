@@ -31,6 +31,11 @@ export default async function mobile({ client, button, click, until }) {
     "back to project threads",
   );
   assert(!(await back.isVisible()));
+  if (client === "vue") await projects.click({ trial: true });
+  await click(projects);
+  await until(async () => (await project.isVisible()) && !(await projects.isVisible()), "back to projects");
+  await click(project);
+  await until(async () => (await thread.isVisible()) && (await projects.isVisible()), "reopen library");
   return { thread: "Auth Token Migration", backToList: true };
 }
 mobile.options = { width: 390, height: 844, thread: false };

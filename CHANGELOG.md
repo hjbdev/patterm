@@ -17,9 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Vue and Rune can reuse the unchanged beginning of a streaming message. In the browser, hovering over or focusing a thread reads ahead and a short text preview survives a reload in the same tab for up to ten minutes. Choose Never under Prefetch conversations to clear saved previews.
+
 - Vue and Rune load recent thread messages with the subscription, compress large replies and reuse unchanged rows on return visits. Earlier messages remain available on demand.
 
 ### Fixed
+
+- A single click outside Rune’s project switcher now dismisses it and activates the control underneath.
 
 - Rune shows recent messages while a previously visited thread refreshes. Codex threads with no shell commands skip a terminal lookup when loading.
 - Opening a running command from the Rune desktop sidebar keeps the conversation visible above the terminal drawer.

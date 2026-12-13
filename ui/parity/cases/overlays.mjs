@@ -9,6 +9,61 @@ export default async function overlays({ client, page, button, click, until }) {
   const sort = option("Sort by recent activity");
   const region = page.getByRole("region", { name: "Background tasks" });
 
+  const child = button(/^Close Penpot Design System Audit/);
+  assert(!(await child.isVisible()));
+  await click(button(/^Show 2 subagents/));
+  await until(() => child.isVisible(), "expand subagents");
+  await click(button(/^Hide 2 subagents/));
+  await until(async () => !(await child.isVisible()), "collapse subagents");
+
+  const actions = page.getByRole(client === "vue" ? "menu" : "dialog", {
+    name: /^(Actions for patterm-desktop|Project actions)/,
+  });
+  await click(button(/^(Actions for patterm-desktop|Project actions)/));
+  await until(() => actions.isVisible(), "project actions");
+  await page.keyboard.press("Escape");
+  await until(async () => !(await actions.isVisible()), "Escape closes project actions");
+
+  const confirm = page.getByRole("dialog", { name: /^Close Rune Frontend Rewrite/ });
+  const closeThread = button(/^Close Rune Frontend Rewrite/);
+  for (const dismiss of ["Escape", "Cancel"]) {
+    if (client === "vue") await button(/^Working.*Rune Frontend Rewrite/).hover();
+    await click(closeThread);
+    await until(() => confirm.isVisible(), "close confirmation");
+    if (dismiss === "Escape") await page.keyboard.press("Escape");
+    else await click(confirm.getByRole("button", { name: "Cancel" }));
+    await until(async () => !(await confirm.isVisible()), dismiss + " leaves thread open");
+    assert(await button(/^Background tasks/).isVisible());
+  }
+
+  const palette = page.getByRole("dialog", { name: "Search or jump to" });
+  await page.keyboard.press("Control+k");
+  await until(() => palette.isVisible(), "keyboard opens command palette");
+  await page.keyboard.type("Auth Token");
+  await until(() => palette.getByText(/Auth Token Migration/).first().isVisible(), "filter commands");
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Escape");
+  await until(async () => !(await palette.isVisible()), "Escape closes command palette");
+
+  const chips = [/^2 worktrees/, /^2 todos/, /^1 scratchpad/, /^2 subagents/, /^Add .*worktree/, /switch project$/];
+  const expanded = async (chip) => await chip.getAttribute("aria-expanded") === "true";
+  for (const name of chips) {
+    const chip = button(name);
+    await click(chip);
+    await until(() => expanded(chip), "open " + name);
+    await page.keyboard.press("Escape");
+    await until(async () => !(await expanded(chip)), "Escape closes " + name);
+    await click(chip);
+    await until(() => expanded(chip), "reopen " + name);
+    const bell = button(/^Notifications/);
+    await click(bell);
+    await until(async () => !(await expanded(chip)) && await button(/^Mark all read/).isVisible(),
+      "one press switches to notifications from " + name);
+    await page.keyboard.press("Escape");
+    await until(async () => !(await button(/^Mark all read/).isVisible()), "close tray");
+  }
+
   // Escape closes the menu and leaves its heading in place.
   await click(trigger);
   await until(() => sort.isVisible(), "view options open");

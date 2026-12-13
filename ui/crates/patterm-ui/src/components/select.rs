@@ -78,7 +78,10 @@ pub fn searchable_select<S: 'static>(
 ) -> El {
     let c = ds::c();
     let label = label.into();
-    let mut combo = Combobox::new(key, state, options, access)
+    let key = key.into();
+    let access = std::rc::Rc::new(access);
+    let bind = access.clone();
+    let mut combo = Combobox::new(key.clone(), state, options, move |s| bind(s))
         .label(label.clone())
         .search_placeholder(search_placeholder)
         .empty_message(format!("No matching {}.", label.to_lowercase()))
@@ -90,11 +93,34 @@ pub fn searchable_select<S: 'static>(
         .backdrop_blur(0.0)
         .modal_wheel_outside(true)
         .on_choose(on_choose);
-    if let Some(t) = trigger {
-        combo = combo.trigger(t);
-    }
     if let Some(f) = footer {
         combo = combo.footer(f);
+    }
+    if let Some(t) = trigger {
+        if state.is_open() {
+            // Rune Kit's Combobox doesn't expose Popover::non_blocking_dismiss.
+            // Keep its anchored, Escape-aware surface and replace only the
+            // outside-press scrim. Underlying controls receive the same press.
+            use rune_kit::headless::{anchor_trigger, content_key, scrim_key, trigger_key};
+            let start = layer.len();
+            combo.build_overlay(k, layer);
+            if let [scrim, surface] = &layer[start..]
+                && scrim.key_ref() == Some(scrim_key(&key).as_str())
+                && surface.key_ref() == Some(content_key(&key).as_str())
+            {
+                let dismiss = access.clone();
+                let surface = layer.remove(start + 1);
+                layer[start] = surface.on_any_press(move |s: &mut S, _, p, _| {
+                    if p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h {
+                        dismiss(s).close();
+                    }
+                });
+            }
+            // Closing on down avoids toggling the picker back on release.
+            let close = t.expanded(true).on_press(move |s: &mut S| access(s).close()).press_on_down();
+            return anchor_trigger(trigger_key(&key), Some(close));
+        }
+        combo = combo.trigger(t);
     }
     combo.build(k, layer)
 }
