@@ -115,6 +115,7 @@ pub enum PaletteGlyph {
     Scratchpad,
     Worktree,
     History,
+    Media,
     Folder,
     Terminal,
     GoTo,
@@ -723,6 +724,7 @@ impl AppState {
                 ProjectPageKind::Scratchpads => "scratchpads",
                 ProjectPageKind::Worktrees => "worktrees",
                 ProjectPageKind::History => "history",
+                ProjectPageKind::Media => "media",
             },
             Tab::Settings => "settings",
             Tab::Routines => "routines",
@@ -864,7 +866,7 @@ impl AppState {
                 hint_below: false,
                 section: PaletteSection::Create,
                 glyph: PaletteGlyph::Rocket,
-                drills: true,
+                drills: false,
                 current: false,
                 action: PaletteAction::NewConversation,
             });
@@ -884,9 +886,22 @@ impl AppState {
         if let Some(pid) = &project_id {
             for (label, kind, glyph) in [
                 ("Todos", ProjectPageKind::Todos, PaletteGlyph::Todo),
-                ("Scratchpads", ProjectPageKind::Scratchpads, PaletteGlyph::Scratchpad),
-                ("Worktrees", ProjectPageKind::Worktrees, PaletteGlyph::Worktree),
-                ("Conversation history", ProjectPageKind::History, PaletteGlyph::History),
+                (
+                    "Scratchpads",
+                    ProjectPageKind::Scratchpads,
+                    PaletteGlyph::Scratchpad,
+                ),
+                (
+                    "Worktrees",
+                    ProjectPageKind::Worktrees,
+                    PaletteGlyph::Worktree,
+                ),
+                (
+                    "Conversation history",
+                    ProjectPageKind::History,
+                    PaletteGlyph::History,
+                ),
+                ("Media", ProjectPageKind::Media, PaletteGlyph::Media),
             ] {
                 rows.push(PaletteRow {
                     id: format!("navigate:project-tab:{pid}:{}", label.to_lowercase()),
@@ -1403,8 +1418,9 @@ impl AppState {
     /// Keyboard for the palette and its global shortcut. Returns true when consumed.
     ///
     /// `Cmd+K` / `Ctrl+K` toggles; while open, `Up`/`Down` move, `Enter` runs (twice for a
-    /// confirmation) and `Escape` disarms, then leaves a page, then closes. `Backspace` in an
-    /// empty query leaves a page.
+    /// confirmation) and `Escape` disarms, then leaves a page, then closes. `Tab` opens the
+    /// highlighted drill-in row, `Shift+Tab` leaves the page, and `Backspace` in an empty
+    /// query leaves a page.
     pub fn palette_key(&mut self, ev: &KeyEvent) -> bool {
         let shortcut = ev.is_command('k')
             || ((ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
@@ -1413,6 +1429,23 @@ impl AppState {
         if shortcut {
             if !self.nav.palette.open && self.has_blocking_modal() {
                 return false;
+            }
+            // `CommandPalette.vue`: a second Ctrl+K (not Meta) on the empty catalogue hands
+            // ^K to the visible terminal instead of closing the palette over it. Meta is
+            // reported as `logo` (Command also sets `logo` on macOS).
+            let ctrl_only = ev.mods.ctrl && !ev.mods.logo;
+            let terminal_visible = self.tab == Tab::Terminal
+                || (self.shell.terminal_drawer_open && !self.tab.is_standalone());
+            if ctrl_only
+                && self.nav.palette.open
+                && self.nav.palette.page == PalettePage::Root
+                && self.nav.palette.query.text.trim().is_empty()
+                && terminal_visible
+                && !self.has_blocking_modal()
+            {
+                self.close_palette();
+                self.send_terminal_bytes("\u{b}");
+                return true;
             }
             self.toggle_palette();
             return true;
@@ -1450,6 +1483,16 @@ impl AppState {
                 }
                 true
             }
+            Key::Tab if !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo => {
+                if ev.mods.shift {
+                    if self.nav.palette.page == PalettePage::Root {
+                        return false;
+                    }
+                    self.palette_pop();
+                    return true;
+                }
+                self.palette_tab_open()
+            }
             Key::Backspace
                 if plain
                     && self.nav.palette.page != PalettePage::Root
@@ -1460,6 +1503,26 @@ impl AppState {
             }
             _ => false,
         }
+    }
+
+    /// `handleTab`: opens the highlighted row's page, leaving ordinary rows to move focus.
+    fn palette_tab_open(&mut self) -> bool {
+        let Some(row) = self
+            .palette_visible()
+            .get(self.nav.palette.highlighted)
+            .cloned()
+        else {
+            return false;
+        };
+        match row.action {
+            PaletteAction::OpenSelector { id, label } => {
+                self.palette_push(PalettePage::Selector { id, label });
+            }
+            PaletteAction::OpenRename => self.palette_push(PalettePage::Rename),
+            PaletteAction::OpenSubagents => self.palette_push(PalettePage::Subagents),
+            _ => return false,
+        }
+        true
     }
 
     // ── Hero launcher ──────────────────────────────────────────────────────
@@ -1573,7 +1636,13 @@ impl AppState {
         let pid = self.selected_project_id.as_deref();
         self.sessions
             .iter()
-            .filter(|s| self.nav.sidebar.all_agents || pid.is_none_or(|p| s.project_id == p))
+            .filter(|s| {
+                if self.nav.sidebar.all_agents {
+                    !self.project_snoozed(&s.project_id)
+                } else {
+                    pid.is_none_or(|p| s.project_id == p)
+                }
+            })
             .collect()
     }
 

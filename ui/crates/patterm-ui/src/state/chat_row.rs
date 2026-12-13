@@ -444,7 +444,8 @@ fn attachment(raw: &Map<String, Value>) -> Option<ChatAttachment> {
     let s = |k: &str| raw.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
     let kind_name = s("type").unwrap_or("");
     let path = s("path").or_else(|| s("uri"));
-    let has_image_hash = s("sha256").is_some_and(|h| h.len() == 64);
+    let hash = s("sha256").filter(|h| super::images::valid_sha256(h));
+    let has_image_hash = hash.is_some();
     let name = s("name")
         .map(str::to_owned)
         .or_else(|| {
@@ -467,6 +468,7 @@ fn attachment(raw: &Map<String, Value>) -> Option<ChatAttachment> {
     // Both backends label a video `VIDEO_DETAIL`; older rows fall back to it too.
     let video = super::conversation::is_video_mime(mime).then_some(VIDEO_DETAIL);
     Some(ChatAttachment {
+        sha256: hash.map(str::to_owned),
         name: name.unwrap_or_else(|| "Attachment".to_owned()),
         detail: s("detail").or(video).or(path).map(str::to_owned),
         kind,

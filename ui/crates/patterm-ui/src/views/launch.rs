@@ -8,7 +8,6 @@ use rune_kit::{ComboboxOption, Kit, Placement, TextArea, TextInput};
 
 use crate::components::{self, forms};
 use crate::ds::ty;
-use crate::state::shell::preset_models;
 use crate::state::{AppState, ConnState};
 use crate::theme::{self, icons};
 
@@ -27,23 +26,24 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         return;
     }
     let c = theme::c();
+    let available = s.launch_harnesses();
     let harness = s.shell.launch_harness;
-    let presets = preset_models(harness);
+    let presets = s.launch_profiles(harness);
     let project = s.active_project();
     let project_name = project
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "No project".into());
     let project_host = project.and_then(|p| p.host.clone());
 
-    let harness_labels: Vec<&str> = HarnessId::ALL
+    let harness_labels: Vec<&str> = available
         .iter()
         .map(|h| short_harness_label(*h))
         .collect();
-    let harness_icons: Vec<Option<&'static rune::Icon>> = HarnessId::ALL
+    let harness_icons: Vec<Option<&'static rune::Icon>> = available
         .iter()
         .map(|h| Some(icons::harness_icon(h.as_str())))
         .collect();
-    let harness_idx = HarnessId::ALL.iter().position(|h| *h == harness);
+    let harness_idx = available.iter().position(|h| *h == harness);
 
     let harness_ctrl = forms::segmented(
         &harness_labels,
@@ -51,16 +51,18 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         harness_idx,
         "Harness",
         |st: &mut AppState, i, _| {
-            if let Some(&h) = HarnessId::ALL.get(i) {
-                st.shell.launch_harness = h;
-                st.shell.launch_preset = 0;
+            if let Some(&h) = st.launch_harnesses().get(i) {
+                st.choose_launch_harness(h);
             }
         },
         k,
     )
     .key("launch-harness-row");
 
-    let preset_labels: Vec<&str> = presets.iter().map(|(label, _)| *label).collect();
+    let preset_labels: Vec<&str> = presets
+        .iter()
+        .map(|profile| profile.name.as_str())
+        .collect();
     let preset_ctrl = forms::segmented(
         &preset_labels,
         None,
@@ -127,14 +129,14 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
                 .w_full()
                 .gap(6.0)
                 .child(forms::field_label("Harness"))
-                .child(harness_ctrl),
+                .child(if available.is_empty() { text("No harness available") } else { harness_ctrl }),
         )
         .child(
             col()
                 .w_full()
                 .gap(6.0)
                 .child(forms::field_label("Model"))
-                .child(preset_ctrl),
+                .children((!available.is_empty()).then_some(preset_ctrl)),
         )
         .child(
             col()
@@ -183,7 +185,7 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
                 } else {
                     "Launch"
                 },
-                s.shell.launch_pending,
+                s.shell.launch_pending || available.is_empty(),
                 |st: &mut AppState| st.launch_agent(),
                 k,
             )

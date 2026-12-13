@@ -898,11 +898,9 @@ export function api(req) {
   if (p === "/api/settings/status-labels") return json({ labels: statusLabels });
   if (p === "/api/settings/bots") {
     const states = botsList.map((b) => ({
-      botId: b.id,
-      enabled: b.enabled,
-      processId: b.id === "assistant" ? "proc_assistant" : null,
-      voice: { available: false, active: false, callId: null },
-      focus: { enabled: false, since: null, pending: 0, allowed: b.focus },
+      bot_id: b.id,
+      process_id: b.id === "assistant" ? "proc_assistant" : null,
+      session_id: b.id === "assistant" ? "sess_assistant" : null,
     }));
     return json({
       bots: botsList,
@@ -945,7 +943,7 @@ export function api(req) {
         bot_id: b.id,
         enabled: b.enabled,
         process_id: b.id === "assistant" ? "proc_assistant" : null,
-        voice: { active: false, call_id: null },
+        voice: { available: false, active: false },
         focus: { enabled: false, since: null, pending: 0, allowed: b.focus },
       })),
       presences: [],
@@ -957,7 +955,7 @@ export function api(req) {
       bot_id: botId,
       enabled: true,
       process_id: botId === "assistant" ? "proc_assistant" : null,
-      voice: { active: false, call_id: null },
+      voice: { available: false, active: false },
       focus: { enabled: false, since: null, pending: 0, allowed: true },
     });
   }

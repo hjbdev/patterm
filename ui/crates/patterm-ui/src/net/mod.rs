@@ -276,3 +276,9 @@ pub(crate) fn parse_ws_text(text: &str, pending: &mut HashMap<u64, String>) -> O
 
     None
 }
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) enum LogoSource {
+    Candidate(String),
+    Upload(rune::FileHandle),
+}

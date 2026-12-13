@@ -15,8 +15,8 @@ use patterm_protocol::bots::{
 };
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harnesses::{
-    HarnessId, HarnessInstallation, HarnessList, HarnessPreset, HarnessPresetSettings,
-    HarnessStatus,
+    CatalogSource, HarnessId, HarnessInstallation, HarnessList, HarnessModel, HarnessModelCatalog,
+    HarnessPreset, HarnessPresetSettings, HarnessProviderCatalog, HarnessStatus, ServiceTier,
 };
 use patterm_protocol::hosts::{
     HostIdentity, HostOverview, PeerDirection, PeerHost, PeerLinkState, PeerLinkStatus, ProjectLink,
@@ -37,7 +37,7 @@ use patterm_protocol::status_labels::{
     StatusLabel, StatusLabelColor, StatusLabelCreator, StatusLabelSettings,
 };
 use rune::TextEdit;
-use rune_kit::ComboboxState;
+use rune_kit::{ComboboxOption, ComboboxState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -252,14 +252,48 @@ pub struct BotEditor {
     pub error: Option<String>,
 }
 
-/// The Add/Edit model preset dialog.
+/// The "Custom model ID…" choice in a preset's model picker (`CUSTOM_MODEL`).
+pub const CUSTOM_MODEL: &str = "__custom__";
+
+/// The model a launch would use: its preset's ID and the fields it overrides.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LaunchSelection {
+    pub preset_id: Option<String>,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+    pub service_tier: Option<String>,
+}
+
+/// One choice the launch menu offers for a harness: a saved preset, or the CLI's
+/// own default when none are known yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchProfile {
+    pub harness: HarnessId,
+    pub id: Option<String>,
+    pub name: String,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+    pub service_tier: Option<String>,
+}
+
+/// The Add/Edit model preset dialog. Choices are bounded by the cached model
+/// catalogue (`harness.models.v1`), so a preset can only name a listed model,
+/// the harness default, or a deliberately entered custom ID.
 #[derive(Clone, Debug)]
 pub struct PresetEditor {
     pub id: Option<String>,
     pub harness: HarnessId,
     pub name: TextEdit,
-    pub model: TextEdit,
-    pub reasoning: TextEdit,
+    /// `""` for the harness default, a catalogue model ID, or [`CUSTOM_MODEL`].
+    pub model_choice: String,
+    pub model_combo: ComboboxState,
+    pub custom_model: TextEdit,
+    /// `""` for the model default, else one of the model's levels.
+    pub reasoning: String,
+    pub reasoning_combo: ComboboxState,
+    /// `""` for the harness default, `"default"` for Standard, or a tier ID.
+    pub service_tier: String,
+    pub service_tier_combo: ComboboxState,
     pub make_default: bool,
     pub error: Option<String>,
 }
@@ -326,6 +360,7 @@ pub struct McpEditor {
 /// A destructive action waiting on the owner's confirmation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SettingsConfirm {
+    DeletePreset { id: String, name: String },
     Unpair { host_id: String, name: String },
     RemoveMcp { id: String, name: String },
 }
@@ -522,6 +557,11 @@ pub struct SettingsUiState {
     pub harnesses: Vec<HarnessInstallation>,
     pub presets: HarnessPresetSettings,
     pub preset_editor: Option<PresetEditor>,
+    /// Each harness's cached models (`GET /api/harnesses/models`).
+    pub catalog: HarnessModelCatalog,
+    /// A "Discover models" request is in flight.
+    pub models_refreshing: bool,
+    models_loaded: bool,
 
     // MCP servers
     pub mcp_servers: Vec<McpServerView>,
@@ -592,6 +632,9 @@ impl SettingsUiState {
                 default_preset_id_by_harness: Default::default(),
             },
             preset_editor: None,
+            catalog: HarnessModelCatalog::default(),
+            models_refreshing: false,
+            models_loaded: false,
             mcp_servers: Vec::new(),
             mcp_editor: None,
             mcp_tests: HashMap::new(),
@@ -617,6 +660,193 @@ impl SettingsUiState {
             || self.preset_editor.is_some()
             || self.mcp_editor.is_some()
             || self.confirm.is_some()
+    }
+
+    /// The cached models for one harness; empty until the catalogue loads.
+    pub fn models_for(&self, harness: HarnessId) -> &[HarnessModel] {
+        self.catalog
+            .providers
+            .get(harness)
+            .map(|provider| provider.models.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// A model's name, with the provider that serves it when the catalogue says.
+    pub fn model_display(&self, harness: HarnessId, model: Option<&str>) -> String {
+        let Some(model) = model else {
+            return "Harness default".into();
+        };
+        match self
+            .models_for(harness)
+            .iter()
+            .find(|entry| entry.id == model)
+        {
+            Some(entry) => match &entry.provider {
+                Some(provider) => format!("{} ({provider})", entry.label),
+                None => entry.label.clone(),
+            },
+            None => model.to_owned(),
+        }
+    }
+
+    /// A Codex speed's label, as a preset's summary shows it.
+    pub fn speed_label(&self, harness: HarnessId, tier: &str) -> String {
+        if tier == "default" {
+            return "Standard".into();
+        }
+        self.models_for(harness)
+            .iter()
+            .flat_map(|model| model.service_tiers.iter().flatten())
+            .find(|entry| entry.id == tier)
+            .map(|entry| entry.label.clone())
+            .unwrap_or_else(|| tier.to_owned())
+    }
+
+    /// The levels a chosen model offers; with no chosen model, every listed
+    /// level (the same fallback `profileFields.ts` uses).
+    pub fn reasoning_levels(&self, harness: HarnessId, model: Option<&str>) -> Vec<String> {
+        let chosen: Vec<String> = model
+            .and_then(|id| self.models_for(harness).iter().find(|entry| entry.id == id))
+            .map(|entry| entry.reasoning.clone())
+            .unwrap_or_default();
+        if !chosen.is_empty() {
+            return chosen;
+        }
+        let mut levels: Vec<String> = Vec::new();
+        for entry in self.models_for(harness) {
+            for level in &entry.reasoning {
+                if !levels.contains(level) {
+                    levels.push(level.clone());
+                }
+            }
+        }
+        levels
+    }
+
+    /// Speed choices for a model, or every listed tier when no model is chosen.
+    pub fn service_tiers_for(&self, harness: HarnessId, model: Option<&str>) -> Vec<ServiceTier> {
+        let mut tiers: Vec<ServiceTier> = Vec::new();
+        for entry in self.models_for(harness) {
+            if model.is_some_and(|id| entry.id != id) {
+                continue;
+            }
+            for tier in entry.service_tiers.iter().flatten() {
+                if !tiers.iter().any(|known| known.id == tier.id) {
+                    tiers.push(tier.clone());
+                }
+            }
+        }
+        tiers
+    }
+
+    /// A preset's model picker: the CLI default, the catalogued models, and a custom ID.
+    pub fn model_choices(&self, harness: HarnessId) -> Vec<ComboboxOption> {
+        let mut choices = vec![ComboboxOption::new("", "Harness default (no override)")];
+        choices.extend(self.models_for(harness).iter().map(|model| {
+            let option = ComboboxOption::new(model.id.clone(), model.label.clone());
+            match &model.provider {
+                Some(provider) => option.detail(provider.clone()),
+                None => option,
+            }
+        }));
+        choices.push(ComboboxOption::new(CUSTOM_MODEL, "Custom model ID…"));
+        choices
+    }
+
+    /// The one-line model · reasoning · speed summary a preset row shows.
+    pub fn preset_summary(&self, preset: &HarnessPreset) -> String {
+        let mut summary = self.model_display(preset.harness, preset.model.as_deref());
+        if let Some(reasoning) = &preset.reasoning {
+            summary.push_str(" · ");
+            summary.push_str(reasoning);
+        }
+        if let Some(tier) = &preset.service_tier {
+            summary.push_str(" · ");
+            summary.push_str(&self.speed_label(preset.harness, tier));
+        }
+        summary
+    }
+
+    /// The same line for a launch profile.
+    pub fn launch_summary(&self, profile: &LaunchProfile) -> String {
+        let mut summary = self.model_display(profile.harness, profile.model.as_deref());
+        if let Some(reasoning) = &profile.reasoning {
+            summary.push_str(" · ");
+            summary.push_str(reasoning);
+        }
+        if let Some(tier) = &profile.service_tier {
+            summary.push_str(" · ");
+            summary.push_str(&self.speed_label(profile.harness, tier));
+        }
+        summary
+    }
+
+    /// How one harness's cache reads under its heading: count, refresh date, or the error.
+    pub fn catalog_line(&self, harness: HarnessId) -> String {
+        let Some(entry) = self.catalog.providers.get(harness) else {
+            return "Models never refreshed".into();
+        };
+        let count = entry.models.len();
+        let mut line = if count == 1 {
+            "1 model".to_owned()
+        } else {
+            format!("{count} models")
+        };
+        match entry.refreshed_at.as_deref().and_then(|at| at.get(..10)) {
+            Some(day) => {
+                line.push_str(" · Models updated ");
+                line.push_str(day);
+            }
+            None => line.push_str(" · Models never refreshed"),
+        }
+        if let Some(error) = &entry.error {
+            line.push_str(" · ");
+            line.push_str(error);
+        }
+        line
+    }
+
+    /// The presets the launch menu offers, default first, or one CLI-default entry.
+    pub fn launch_profiles(&self, harness: HarnessId) -> Vec<LaunchProfile> {
+        let default_id = self.presets.default_preset_id_by_harness.get(harness);
+        let mut profiles: Vec<LaunchProfile> = self
+            .presets
+            .presets
+            .iter()
+            .filter(|preset| preset.harness == harness)
+            .map(|preset| LaunchProfile {
+                harness,
+                id: Some(preset.id.clone()),
+                name: preset.name.clone(),
+                model: preset.model.clone(),
+                reasoning: preset.reasoning.clone(),
+                service_tier: preset.service_tier.clone(),
+            })
+            .collect();
+        profiles.sort_by_key(|profile| profile.id.as_deref() != default_id);
+        if profiles.is_empty() {
+            profiles.push(LaunchProfile {
+                harness,
+                id: None,
+                name: "Default model".into(),
+                model: None,
+                reasoning: None,
+                service_tier: None,
+            });
+        }
+        profiles
+    }
+
+    /// The preset or model the launch would use, by its index in `launch_profiles`.
+    fn launch_profile_at(&self, harness: HarnessId, index: usize) -> LaunchProfile {
+        let profiles = self.launch_profiles(harness);
+        let index = index.min(profiles.len().saturating_sub(1));
+        profiles[index].clone()
+    }
+
+    /// The launch menu's current choice for the shell's selected harness.
+    pub fn selected_launch_profile(&self, harness: HarnessId, index: usize) -> LaunchProfile {
+        self.launch_profile_at(harness, index)
     }
 
     /// Wipe every demo record so live hydration starts clean, keeping the open page.
@@ -725,7 +955,12 @@ impl SettingsUiState {
         presets
             .default_preset_id_by_harness
             .set(HarnessId::Claude, Some("preset_opus_high".into()));
+        presets
+            .default_preset_id_by_harness
+            .set(HarnessId::Codex, Some("preset_codex_fast".into()));
         st.presets = presets;
+        st.catalog = demo_catalog();
+        st.models_loaded = true;
 
         st.mcp_servers = vec![
             demo_mcp(
@@ -847,6 +1082,106 @@ fn demo_label(
         description: description.into(),
         created_by,
     }
+}
+
+fn demo_model(
+    id: &str,
+    label: &str,
+    reasoning: &[&str],
+    default_reasoning: Option<&str>,
+    provider: Option<&str>,
+    service_tiers: Option<Vec<ServiceTier>>,
+) -> HarnessModel {
+    HarnessModel {
+        id: id.into(),
+        label: label.into(),
+        reasoning: reasoning.iter().map(|level| (*level).to_owned()).collect(),
+        default_reasoning: default_reasoning.map(str::to_owned),
+        provider: provider.map(str::to_owned),
+        service_tiers,
+    }
+}
+
+fn demo_provider(
+    harness: HarnessId,
+    source: CatalogSource,
+    models: Vec<HarnessModel>,
+) -> HarnessProviderCatalog {
+    HarnessProviderCatalog {
+        harness,
+        source,
+        refreshed_at: Some("2026-12-10T09:41:00Z".into()),
+        error: None,
+        models,
+    }
+}
+
+/// Offline demo catalogue: the models the launch menu and preset editor offer.
+fn demo_catalog() -> HarnessModelCatalog {
+    let mut catalog = HarnessModelCatalog::default();
+    catalog.providers.claude = Some(demo_provider(
+        HarnessId::Claude,
+        CatalogSource::Cli,
+        vec![
+            demo_model(
+                "claude-opus-4-6",
+                "Opus 4.6",
+                &["low", "medium", "high"],
+                Some("high"),
+                None,
+                None,
+            ),
+            demo_model(
+                "claude-sonnet-4-5",
+                "Sonnet 4.5",
+                &["low", "medium", "high"],
+                Some("medium"),
+                None,
+                None,
+            ),
+        ],
+    ));
+    catalog.providers.codex = Some(demo_provider(
+        HarnessId::Codex,
+        CatalogSource::Cli,
+        vec![
+            demo_model(
+                "gpt-5.4",
+                "GPT-5.4",
+                &["low", "medium", "high"],
+                Some("medium"),
+                None,
+                Some(vec![ServiceTier {
+                    id: "priority".into(),
+                    label: "Fast".into(),
+                }]),
+            ),
+            demo_model(
+                "gpt-5.4-mini",
+                "GPT-5.4 mini",
+                &["low", "medium"],
+                Some("low"),
+                None,
+                None,
+            ),
+        ],
+    ));
+    catalog.providers.opencode = Some(demo_provider(
+        HarnessId::OpenCode,
+        CatalogSource::Api,
+        vec![
+            demo_model(
+                "sonnet",
+                "Sonnet",
+                &["low", "medium", "high"],
+                Some("medium"),
+                Some("Zen"),
+                None,
+            ),
+            demo_model("glm-5", "GLM-5", &[], None, Some("Zen"), None),
+        ],
+    ));
+    catalog
 }
 
 fn demo_harness(
@@ -1161,6 +1496,7 @@ impl AppState {
         self.settings_get("bots", "/api/settings/bots");
         self.settings_get("harnesses", "/api/harnesses");
         self.settings_get("presets", "/api/settings/harness-presets");
+        self.settings_get("models", "/api/harnesses/models");
         self.settings_get("mcp", "/api/mcp-servers");
         self.settings_get("hosts", "/api/hosts");
         self.settings_get("notifications", "/api/settings/notifications");
@@ -1181,10 +1517,29 @@ impl AppState {
         self.settings.notifications_loaded = false;
         self.settings.auto_summaries_loaded = false;
         self.settings.idle_compaction_loaded = false;
+        self.settings.models_loaded = false;
+        self.settings.models_refreshing = false;
         if self.tab == Tab::Settings {
             self.ensure_settings_loaded();
         } else if self.settings_live() {
             self.read_appearance();
+            // The launch menu needs the harnesses, presets and model catalogue
+            // without Settings ever being opened.
+            self.ensure_launch_profiles();
+            self.settings_get("notifications", "/api/settings/notifications");
+        }
+    }
+
+    /// Read what the launch menu needs unless it is already here. Cheap to call
+    /// before opening New conversation.
+    pub fn ensure_launch_profiles(&mut self) {
+        if !self.settings_live() {
+            return;
+        }
+        self.settings_get("harnesses", "/api/harnesses");
+        self.settings_get("presets", "/api/settings/harness-presets");
+        if !self.settings.models_loaded {
+            self.settings_get("models", "/api/harnesses/models");
         }
     }
 
@@ -1202,6 +1557,8 @@ impl AppState {
         if self.tab != Tab::Settings {
             if settings_changed && self.settings_live() {
                 self.read_appearance();
+                self.ensure_launch_profiles();
+                self.settings_get("notifications", "/api/settings/notifications");
             }
             self.settings.loaded = false;
             return;
@@ -1215,6 +1572,7 @@ impl AppState {
             self.settings_get("bots", "/api/settings/bots");
             self.settings_get("harnesses", "/api/harnesses");
             self.settings_get("presets", "/api/settings/harness-presets");
+            self.settings_get("models", "/api/harnesses/models");
             self.settings_get("hosts", "/api/hosts");
             self.settings_get("notifications", "/api/settings/notifications");
             self.settings_get("auto_summaries", "/api/settings/auto-summaries");
@@ -1284,9 +1642,13 @@ impl AppState {
             // A failed write reloads the page's records so local state matches the server.
             // A failed initial GET clears `loaded` so revisiting Settings retries it.
             match kind {
-                "appearance" | "labels" | "bots" | "harnesses" | "presets" | "mcp" | "hosts"
-                | "notifications" | "auto_summaries" | "idle_compaction" | "remote" => {
+                "appearance" | "labels" | "bots" | "harnesses" | "presets" | "models" | "mcp"
+                | "hosts" | "notifications" | "auto_summaries" | "idle_compaction" | "remote" => {
                     self.settings.loaded = false;
+                }
+                "models_refresh" => {
+                    self.settings.models_refreshing = false;
+                    self.settings_get("models", "/api/harnesses/models");
                 }
                 "label_save" | "label_delete" => {
                     self.settings_get("labels", "/api/settings/status-labels")
@@ -1353,8 +1715,31 @@ impl AppState {
             }
             "presets" | "presets_save" => {
                 if let Ok(p) = serde_json::from_value::<HarnessPresetSettings>(val) {
+                    let harness = self.shell.launch_harness;
+                    let selected = st
+                        .selected_launch_profile(harness, self.shell.launch_preset)
+                        .id;
                     st.presets = p;
+                    if let Some(id) = selected {
+                        self.shell.launch_preset = st
+                            .launch_profiles(harness)
+                            .iter()
+                            .position(|profile| profile.id.as_ref() == Some(&id))
+                            .unwrap_or(0);
+                    }
                     st.presets_loaded = true;
+                }
+            }
+            "models" | "models_refresh" => {
+                if kind == "models_refresh" {
+                    st.models_refreshing = false;
+                }
+                match serde_json::from_value::<HarnessModelCatalog>(val) {
+                    Ok(catalog) => {
+                        st.catalog = catalog;
+                        st.models_loaded = true;
+                    }
+                    Err(_) => st.error = Some("Invalid model catalogue".into()),
                 }
             }
             "mcp" => {
@@ -1876,6 +2261,45 @@ impl AppState {
 
     // ── Harnesses & presets ────────────────────────────────────────────────
 
+    /// Settings › Harnesses › Discover models: asks every installed CLI for its
+    /// current list (`POST /api/harnesses/models/refresh`).
+    pub fn settings_refresh_models(&mut self) {
+        if self.settings.models_refreshing {
+            return;
+        }
+        self.settings.error = None;
+        if !self.settings_live() {
+            return;
+        }
+        self.settings.models_refreshing = true;
+        self.settings_send(NetCommand::HttpPost {
+            id: "settings:models_refresh".into(),
+            path: "/api/harnesses/models/refresh".into(),
+            body: None,
+        });
+    }
+
+    /// The presets the launch menu offers for one harness, default first.
+    pub fn launch_profiles(&self, harness: HarnessId) -> Vec<LaunchProfile> {
+        self.settings.launch_profiles(harness)
+    }
+
+    /// The preset and overrides the selected launch index resolves to. The shell
+    /// keeps the index across harness switches, so this clamps safely while
+    /// `launch_profiles` is still empty and late catalogue replies arrive.
+    pub fn launch_selection(&self) -> LaunchSelection {
+        let harness = self.shell.launch_harness;
+        let profile = self
+            .settings
+            .selected_launch_profile(harness, self.shell.launch_preset);
+        LaunchSelection {
+            preset_id: profile.id,
+            model: profile.model,
+            reasoning: profile.reasoning,
+            service_tier: profile.service_tier,
+        }
+    }
+
     fn settings_save_presets(&mut self) {
         if self.settings_live() && !self.settings.presets_loaded {
             self.settings.error =
@@ -1910,36 +2334,139 @@ impl AppState {
     }
 
     pub fn settings_add_preset(&mut self, harness: HarnessId) {
+        // Vue starts a new profile on the first catalogued model, or on the
+        // CLI's own when nothing is listed, and makes the first one default.
+        let model_choice = self
+            .settings
+            .models_for(harness)
+            .first()
+            .map(|model| model.id.clone())
+            .unwrap_or_default();
+        let first = !self
+            .settings
+            .presets
+            .presets
+            .iter()
+            .any(|preset| preset.harness == harness);
         self.settings.preset_editor = Some(PresetEditor {
             id: None,
             harness,
             name: TextEdit::new(""),
-            model: TextEdit::new(""),
-            reasoning: TextEdit::new(""),
-            make_default: false,
+            model_choice,
+            model_combo: ComboboxState::default(),
+            custom_model: TextEdit::new(""),
+            reasoning: String::new(),
+            reasoning_combo: ComboboxState::default(),
+            service_tier: String::new(),
+            service_tier_combo: ComboboxState::default(),
+            make_default: first,
             error: None,
         });
     }
 
     pub fn settings_edit_preset(&mut self, id: &str) {
-        let Some(p) = self.settings.presets.presets.iter().find(|p| p.id == id) else {
-            return;
+        let (harness, name, model, reasoning, service_tier) = {
+            let Some(preset) = self
+                .settings
+                .presets
+                .presets
+                .iter()
+                .find(|preset| preset.id == id)
+            else {
+                return;
+            };
+            (
+                preset.harness,
+                preset.name.clone(),
+                preset.model.clone(),
+                preset.reasoning.clone().unwrap_or_default(),
+                preset.service_tier.clone().unwrap_or_default(),
+            )
         };
         let is_default = self
             .settings
             .presets
             .default_preset_id_by_harness
-            .get(p.harness)
+            .get(harness)
             == Some(id);
+        // A model the cache no longer lists stays editable as a custom ID.
+        let known = model.as_deref().is_some_and(|id| {
+            self.settings
+                .models_for(harness)
+                .iter()
+                .any(|model| model.id == id)
+        });
+        let (model_choice, custom_model) = match model {
+            None => (String::new(), String::new()),
+            Some(id) if known => (id, String::new()),
+            Some(id) => (CUSTOM_MODEL.to_owned(), id),
+        };
         self.settings.preset_editor = Some(PresetEditor {
-            id: Some(p.id.clone()),
-            harness: p.harness,
-            name: TextEdit::new(p.name.as_str()),
-            model: TextEdit::new(p.model.as_deref().unwrap_or("")),
-            reasoning: TextEdit::new(p.reasoning.as_deref().unwrap_or("")),
+            id: Some(id.to_owned()),
+            harness,
+            name: TextEdit::new(name),
+            model_choice,
+            model_combo: ComboboxState::default(),
+            custom_model: TextEdit::new(custom_model),
+            reasoning,
+            reasoning_combo: ComboboxState::default(),
+            service_tier,
+            service_tier_combo: ComboboxState::default(),
             make_default: is_default,
             error: None,
         });
+    }
+
+    /// A new preset switches harness: start on that CLI's first catalogued model.
+    pub fn settings_preset_harness_chosen(&mut self, harness: HarnessId) {
+        let model = self
+            .settings
+            .models_for(harness)
+            .first()
+            .map(|entry| entry.id.clone())
+            .unwrap_or_default();
+        if let Some(ed) = self.settings.preset_editor.as_mut() {
+            ed.harness = harness;
+            ed.model_choice = model;
+            ed.custom_model = TextEdit::new("");
+            ed.reasoning.clear();
+            ed.service_tier.clear();
+            ed.error = None;
+        }
+    }
+
+    pub fn settings_preset_model_chosen(&mut self, value: &str) {
+        let Some(ed) = self.settings.preset_editor.as_ref() else {
+            return;
+        };
+        let harness = ed.harness;
+        let model = (value != CUSTOM_MODEL && !value.is_empty()).then_some(value);
+        let offered = self.settings.reasoning_levels(harness, model);
+        let Some(ed) = self.settings.preset_editor.as_mut() else {
+            return;
+        };
+        ed.model_choice = value.to_owned();
+        ed.error = None;
+        if value.is_empty() {
+            ed.reasoning.clear();
+            ed.service_tier.clear();
+        } else if !ed.reasoning.is_empty() && !offered.iter().any(|level| level == &ed.reasoning) {
+            ed.reasoning.clear();
+        }
+    }
+
+    pub fn settings_preset_reasoning_chosen(&mut self, value: &str) {
+        if let Some(ed) = self.settings.preset_editor.as_mut() {
+            ed.reasoning = value.to_owned();
+            ed.error = None;
+        }
+    }
+
+    pub fn settings_preset_service_tier_chosen(&mut self, value: &str) {
+        if let Some(ed) = self.settings.preset_editor.as_mut() {
+            ed.service_tier = value.to_owned();
+            ed.error = None;
+        }
     }
 
     pub fn settings_close_preset_editor(&mut self) {
@@ -1947,47 +2474,72 @@ impl AppState {
     }
 
     pub fn settings_apply_preset_editor(&mut self) {
-        let Some(ed) = self.settings.preset_editor.as_mut() else {
+        let Some(ed) = self.settings.preset_editor.as_ref() else {
             return;
         };
-        let name = ed.name.text.trim().to_owned();
-        if name.is_empty() {
-            ed.error = Some("Give the preset a name.".into());
-            return;
-        }
-        let model = Some(ed.model.text.trim().to_owned()).filter(|m| !m.is_empty());
-        let reasoning = Some(ed.reasoning.text.trim().to_owned()).filter(|m| !m.is_empty());
-        if reasoning.is_some() && model.is_none() {
-            ed.error = Some("Reasoning needs a model.".into());
-            return;
-        }
+        // Copy the draft out so the validations can report through `&mut self`.
         let (id, harness, make_default) = (ed.id.clone(), ed.harness, ed.make_default);
-        if self.settings.presets.presets.iter().any(|p| {
-            p.harness == harness
-                && Some(&p.id) != id.as_ref()
-                && p.name.to_lowercase() == name.to_lowercase()
-        }) {
-            if let Some(ed) = self.settings.preset_editor.as_mut() {
-                ed.error = Some(format!(
-                    "{} already has a preset called {name}.",
-                    harness_label(harness)
+        let (raw_name, model_choice) = (ed.name.text.clone(), ed.model_choice.clone());
+        let custom_model = ed.custom_model.text.clone();
+        let raw_reasoning = ed.reasoning.clone();
+        let raw_service_tier = ed.service_tier.clone();
+        let name = raw_name.trim().to_owned();
+        if name.is_empty() {
+            return self.preset_editor_error("Give the preset a name.".into());
+        }
+        let model = match model_choice.as_str() {
+            "" => None,
+            CUSTOM_MODEL => {
+                let custom = custom_model.trim().to_owned();
+                if custom.is_empty() {
+                    return self.preset_editor_error("Enter a custom model ID.".into());
+                }
+                Some(custom)
+            }
+            id => Some(id.to_owned()),
+        };
+        let reasoning = Some(raw_reasoning.trim().to_owned()).filter(|level| !level.is_empty());
+        if reasoning.is_some() && model.is_none() {
+            return self.preset_editor_error("Reasoning needs a model.".into());
+        }
+        if let (Some(model_id), Some(level)) = (model.as_deref(), reasoning.as_deref()) {
+            let offered = self.settings.reasoning_levels(harness, Some(model_id));
+            if !offered.is_empty() && !offered.iter().any(|entry| entry == level) {
+                return self.preset_editor_error(format!(
+                    "{} doesn't offer {level} reasoning.",
+                    self.settings.model_display(harness, Some(model_id))
                 ));
             }
-            return;
+        }
+        let service_tier = if harness.supports_service_tier() {
+            Some(raw_service_tier.trim().to_owned()).filter(|tier| !tier.is_empty())
+        } else {
+            None
+        };
+        if self.settings.presets.presets.iter().any(|preset| {
+            preset.harness == harness
+                && Some(&preset.id) != id.as_ref()
+                && preset.name.to_lowercase() == name.to_lowercase()
+        }) {
+            return self.preset_editor_error(format!(
+                "{} already has a preset called {name}.",
+                harness_label(harness)
+            ));
         }
         self.settings.preset_editor = None;
         let id = match id {
             Some(id) => {
-                if let Some(p) = self
+                if let Some(preset) = self
                     .settings
                     .presets
                     .presets
                     .iter_mut()
-                    .find(|p| p.id == id)
+                    .find(|preset| preset.id == id)
                 {
-                    p.name = name;
-                    p.model = model;
-                    p.reasoning = reasoning;
+                    preset.name = name;
+                    preset.model = model;
+                    preset.reasoning = reasoning;
+                    preset.service_tier = service_tier;
                 }
                 id
             }
@@ -1999,7 +2551,7 @@ impl AppState {
                     name,
                     model,
                     reasoning,
-                    service_tier: None,
+                    service_tier,
                     look: None,
                 });
                 id
@@ -2014,7 +2566,13 @@ impl AppState {
         self.settings_save_presets();
     }
 
-    pub fn settings_delete_preset(&mut self, id: &str) {
+    fn preset_editor_error(&mut self, error: String) {
+        if let Some(ed) = self.settings.preset_editor.as_mut() {
+            ed.error = Some(error);
+        }
+    }
+
+    fn settings_delete_preset(&mut self, id: &str) {
         let Some(harness) = self
             .settings
             .presets
@@ -2226,6 +2784,7 @@ impl AppState {
 
     pub fn settings_run_confirm(&mut self) {
         match self.settings.confirm.take() {
+            Some(SettingsConfirm::DeletePreset { id, .. }) => self.settings_delete_preset(&id),
             Some(SettingsConfirm::Unpair { host_id, .. }) => {
                 if let Some(h) = self.settings.hosts.as_mut() {
                     h.peers.retain(|p| p.host_id != host_id);
@@ -2706,5 +3265,201 @@ mod tests {
                 .is_some_and(|c| c.is_ascii_digit())
         );
         assert!(LICENCE_TEXT.contains("MIT"));
+    }
+
+    #[test]
+    fn preset_editor_uses_the_catalogue_and_keeps_codex_speed() {
+        let mut s = AppState::demo();
+        s.settings_edit_preset("preset_codex_fast");
+        let ed = s.settings.preset_editor.as_ref().unwrap();
+        assert_eq!(ed.model_choice, "gpt-5.4");
+        assert_eq!(ed.reasoning, "low");
+        assert_eq!(ed.service_tier, "priority");
+        assert_eq!(
+            s.settings.model_display(HarnessId::Codex, Some("gpt-5.4")),
+            "GPT-5.4"
+        );
+        assert_eq!(s.settings.speed_label(HarnessId::Codex, "priority"), "Fast");
+
+        s.settings_apply_preset_editor();
+        let preset = s
+            .settings
+            .presets
+            .presets
+            .iter()
+            .find(|preset| preset.id == "preset_codex_fast")
+            .unwrap();
+        assert_eq!(preset.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(preset.reasoning.as_deref(), Some("low"));
+        assert_eq!(
+            preset.service_tier.as_deref(),
+            Some("priority"),
+            "editing a preset keeps its Codex speed"
+        );
+    }
+
+    #[test]
+    fn preset_editor_rejects_a_reasoning_level_the_model_does_not_offer() {
+        let mut s = AppState::demo();
+        s.settings_add_preset(HarnessId::Claude);
+        assert_eq!(
+            s.settings.preset_editor.as_ref().unwrap().model_choice,
+            "claude-opus-4-6",
+            "a new preset starts on the first catalogued model"
+        );
+        s.settings.preset_editor.as_mut().unwrap().name = TextEdit::new("Deep");
+        s.settings_preset_reasoning_chosen("maximum");
+        s.settings_apply_preset_editor();
+        assert!(
+            s.settings
+                .preset_editor
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("doesn't offer maximum")),
+            "unsafe reasoning stays in the dialog"
+        );
+
+        s.settings_preset_reasoning_chosen("high");
+        s.settings_apply_preset_editor();
+        let preset = s
+            .settings
+            .presets
+            .presets
+            .iter()
+            .find(|preset| preset.name == "Deep")
+            .unwrap();
+        assert_eq!(preset.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(preset.reasoning.as_deref(), Some("high"));
+        assert_eq!(preset.service_tier, None);
+    }
+
+    #[test]
+    fn custom_model_needs_an_id_and_the_harness_default_clears_overrides() {
+        let mut s = AppState::demo();
+        s.settings_edit_preset("preset_opus_high");
+        s.settings_preset_model_chosen(CUSTOM_MODEL);
+        s.settings_apply_preset_editor();
+        assert_eq!(
+            s.settings.preset_editor.as_ref().unwrap().error.as_deref(),
+            Some("Enter a custom model ID.")
+        );
+
+        s.settings.preset_editor.as_mut().unwrap().custom_model = TextEdit::new("claude-opus-4-8");
+        s.settings_apply_preset_editor();
+        let preset = s
+            .settings
+            .presets
+            .presets
+            .iter()
+            .find(|preset| preset.id == "preset_opus_high")
+            .unwrap();
+        assert_eq!(preset.model.as_deref(), Some("claude-opus-4-8"));
+
+        s.settings_edit_preset("preset_opus_high");
+        s.settings_preset_model_chosen("");
+        let ed = s.settings.preset_editor.as_ref().unwrap();
+        assert!(ed.reasoning.is_empty(), "no reasoning without a model");
+        assert!(ed.service_tier.is_empty());
+    }
+
+    #[test]
+    fn deleting_a_preset_requires_confirmation() {
+        let mut s = AppState::demo();
+        let preset = &s.settings.presets.presets[0];
+        let id = preset.id.clone();
+        let action = SettingsConfirm::DeletePreset { id: id.clone(), name: preset.name.clone() };
+        s.settings_ask(action.clone());
+        s.settings_cancel_confirm();
+        assert!(s.settings.presets.presets.iter().any(|p| p.id == id));
+        s.settings_ask(action);
+        s.settings_run_confirm();
+        assert!(!s.settings.presets.presets.iter().any(|p| p.id == id));
+    }
+
+    #[test]
+    fn launch_profiles_put_the_default_preset_first_and_resolve_overrides() {
+        let mut s = AppState::demo();
+        let profiles = s.launch_profiles(HarnessId::Claude);
+        assert_eq!(profiles[0].name, "Opus deep");
+        assert_eq!(
+            s.launch_selection().preset_id.as_deref(),
+            Some("preset_opus_high")
+        );
+        assert_eq!(
+            s.launch_selection().model.as_deref(),
+            Some("claude-opus-4-6")
+        );
+
+        s.shell.launch_preset = usize::MAX;
+        let last = profiles.last().unwrap();
+        assert_eq!(
+            s.launch_selection().preset_id.as_deref(),
+            last.id.as_deref(),
+            "an out-of-range index clamps instead of panicking"
+        );
+
+        s.shell.launch_harness = HarnessId::Codex;
+        s.shell.launch_preset = 0;
+        let codex = s.launch_selection();
+        assert_eq!(codex.preset_id.as_deref(), Some("preset_codex_fast"));
+        assert_eq!(codex.service_tier.as_deref(), Some("priority"));
+        assert_eq!(
+            s.launch_selection().reasoning.as_deref(),
+            Some("low"),
+            "the payload carries the preset's reasoning"
+        );
+    }
+
+    #[test]
+    fn launch_falls_back_to_the_cli_default_without_saved_presets() {
+        let live = AppState::live();
+        let profiles = live.launch_profiles(HarnessId::Codex);
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "Default model");
+        assert_eq!(profiles[0].id, None);
+        assert_eq!(live.launch_selection().preset_id, None);
+    }
+
+    #[test]
+    fn model_catalogue_reply_replaces_the_fixture_and_labels_providers() {
+        let mut s = AppState::demo();
+        s.settings_on_net_reply(
+            "settings:models",
+            true,
+            Some(json!({
+                "providers": {
+                    "opencode": {
+                        "harness": "opencode",
+                        "source": "api",
+                        "refreshedAt": "2026-12-12T10:00:00Z",
+                        "error": null,
+                        "models": [
+                            { "id": "zen/opus", "label": "Opus via Zen", "reasoning": ["low", "high"], "defaultReasoning": "high", "provider": "Zen" }
+                        ]
+                    }
+                }
+            })),
+            None,
+        );
+        assert_eq!(
+            s.settings
+                .model_display(HarnessId::OpenCode, Some("zen/opus")),
+            "Opus via Zen (Zen)"
+        );
+        assert_eq!(
+            s.settings.catalog_line(HarnessId::OpenCode),
+            "1 model · Models updated 2026-12-12"
+        );
+        assert!(
+            s.settings.catalog.providers.claude.is_none(),
+            "the reply is the whole catalogue, not a merge"
+        );
+        assert_eq!(
+            s.settings
+                .reasoning_levels(HarnessId::OpenCode, Some("zen/opus")),
+            vec!["low".to_owned(), "high".to_owned()]
+        );
     }
 }

@@ -99,6 +99,9 @@ pub struct TerminalGrid {
     pub cursor: TermCursor,
     pub generation: u64,
     pub frames_applied: u64,
+    /// Selection and search state; its revision invalidates the compositor independently
+    /// of frame damage.
+    pub ui: super::TerminalUiState,
 }
 
 impl TerminalGrid {
@@ -116,6 +119,7 @@ impl TerminalGrid {
             cursor: TermCursor::default(),
             generation: 1,
             frames_applied: 0,
+            ui: super::TerminalUiState::default(),
         }
     }
 
@@ -133,6 +137,7 @@ impl TerminalGrid {
         self.last_frame_seq = None;
         self.last_resize_seq = 0;
         self.cells.fill(TermCell::default());
+        self.ui = super::TerminalUiState::default();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -167,9 +172,15 @@ impl TerminalGrid {
         }
 
         if frame.is_snapshot || self.cols != frame.cols || self.rows != frame.rows {
+            let size_changed = self.cols != frame.cols || self.rows != frame.rows;
             self.cols = frame.cols;
             self.rows = frame.rows;
-            self.cells = vec![TermCell::default(); usize::from(frame.cols) * usize::from(frame.rows)];
+            self.cells =
+                vec![TermCell::default(); usize::from(frame.cols) * usize::from(frame.rows)];
+            if size_changed {
+                self.ui.selection = None;
+                self.ui.touch();
+            }
         }
 
         self.process_id = frame.process_id;
@@ -192,6 +203,9 @@ impl TerminalGrid {
 
         self.generation = self.generation.wrapping_add(1);
         self.frames_applied = self.frames_applied.wrapping_add(1);
+        if self.ui.search.open && !self.ui.search.query().is_empty() {
+            self.refresh_search();
+        }
         true
     }
 
@@ -306,10 +320,10 @@ pub fn decode_color(kind: u8, value: u32, fallback: u32) -> u32 {
             0..=15 => ANSI_16[value as usize],
             // DimBlack..=DimWhite (NamedColor::DimBlack = 259..=266)
             259..=266 => dim_rgb(ANSI_16[(value - 259) as usize]),
-            256 | 267 | 268 => DEFAULT_FG,
+            256 | 267 => DEFAULT_FG,
             257 => DEFAULT_BG,
-            258 => DEFAULT_FG,
-            269 => MUTED_FG,
+            258 => DEFAULT_FG, // Cursor uses the foreground in the default theme.
+            268 => MUTED_FG,
             _ => fallback,
         },
         _ => fallback,

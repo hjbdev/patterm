@@ -270,6 +270,7 @@ pub enum AttachmentKind {
 /// One attachment on a user turn (`normaliseTranscriptAttachments`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ChatAttachment {
+    pub sha256: Option<String>,
     pub name: String,
     pub detail: Option<String>,
     pub kind: AttachmentKind,

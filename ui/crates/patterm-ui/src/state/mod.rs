@@ -2,9 +2,10 @@
 
 pub mod bots;
 pub mod chat_row;
-pub mod conversation;
 pub mod context;
+pub mod conversation;
 pub mod diff;
+pub mod gallery;
 pub mod images;
 pub mod palette;
 pub mod routines;
@@ -68,6 +69,7 @@ pub struct AppState {
     pub selected_worktree_id: Option<String>,
 
     pub bots: BotsState,
+    pub gallery: gallery::Gallery,
     pub context: context::ContextState,
     /// Command palette, hero launcher, sidebar view toggles and ContextHeader popovers.
     pub nav: palette::NavUiState,
@@ -113,6 +115,7 @@ pub struct AppState {
     pub figure: FigureHost,
     /// Decoded project logos, bot pictures and faces, shared by content.
     pub images: rune::ImageCache,
+    pub media: images::MediaStore,
     pub net: Option<NetClient>,
     pub next_msg_seq: u64,
     pub pending_reconnect_after_s: Option<f64>,
@@ -156,6 +159,7 @@ impl AppState {
             selected_pty_id: None,
             selected_worktree_id: None,
             bots: BotsState::live(),
+            gallery: gallery::Gallery::default(),
             context: context::ContextState::live(),
             nav: palette::NavUiState::live(),
             settings: settings::SettingsUiState::live(),
@@ -193,6 +197,7 @@ impl AppState {
             diff_review: diff::DiffReview::default(),
             figure: FigureHost::demo(),
             images: rune::ImageCache::new(std::sync::Arc::new(|| {})),
+            media: images::MediaStore::default(),
             net: None,
             next_msg_seq: 1,
             pending_reconnect_after_s: None,
@@ -425,6 +430,7 @@ impl AppState {
             selected_pty_id: Some("pty_1".into()),
             selected_worktree_id: Some("wt_spike".into()),
             bots: BotsState::demo(),
+            gallery: gallery::Gallery::default(),
             context: context::ContextState::demo("proj_patterm", "sess_rune_spike"),
             nav: palette::NavUiState::demo(),
             settings: settings::SettingsUiState::demo(),
@@ -467,6 +473,7 @@ impl AppState {
             diff_review,
             figure: FigureHost::demo(),
             images: rune::ImageCache::new(std::sync::Arc::new(|| {})),
+            media: images::MediaStore::default(),
             net: None,
             next_msg_seq: 1,
             pending_reconnect_after_s: None,
@@ -520,6 +527,12 @@ impl AppState {
         #[cfg(target_arch = "wasm32")]
         self.poll_intent(tx);
         let mut changed = self.figure.poll(now, tx);
+        if let Some(call) = self.bot_voice()
+            && (self.tab != Tab::Bots || self.bots.selected_bot_id.as_deref() != Some(&call.bot_id))
+        {
+            self.end_bot_voice();
+            changed = true;
+        }
         changed |= self.bots_poll(now, tx);
         if let Some(delay) = self.pending_reconnect_after_s.take() {
             let deadline = now + delay;
@@ -545,6 +558,7 @@ impl AppState {
     }
 
     pub fn open_mobile_home(&mut self) {
+        self.end_bot_voice();
         self.mobile_screen = MobileScreen::Home;
         self.drawer_open = false;
         self.project_menu_open = false;
@@ -634,6 +648,7 @@ impl AppState {
             self.shell.terminal_drawer_open = false;
         }
         self.tab = tab;
+        self.sync_gallery();
         self.shell.notification_tray_open = false;
         match tab {
             Tab::Diff => self.ensure_diff_loaded(),
@@ -733,6 +748,7 @@ impl AppState {
             self.reset_diff();
         }
         self.context_on_project_changed();
+        self.sync_gallery();
         if self.tab == Tab::ProjectPages {
             self.ensure_context_loaded();
         }
@@ -742,6 +758,7 @@ impl AppState {
         self.drawer_open = false;
         self.project_menu_open = false;
         self.tab = Tab::Conversation;
+        self.sync_gallery();
         let Some(project) = self
             .sessions
             .iter()
@@ -851,6 +868,14 @@ impl AppState {
             .or_else(|| self.projects.first())
     }
 
+    pub fn project_snoozed(&self, id: &str) -> bool {
+        self.shell
+            .project_snoozes
+            .get(id)
+            .and_then(|until| until.parse::<jiff::Timestamp>().ok())
+            .is_some_and(|until| until.as_second() > routines::now_secs())
+    }
+
     pub fn active_session(&self) -> Option<&SessionEntry> {
         let id = self.selected_session_id.as_ref()?;
         self.sessions
@@ -904,6 +929,13 @@ impl AppState {
     pub fn on_net_event(&mut self, ev: NetEvent, tx: &mut rune::Tx) {
         match ev {
             NetEvent::AuthRequired { detail } => {
+                self.end_bot_voice();
+                self.close_project_action();
+                self.shell.waking.clear();
+                self.shell.wake_error = None;
+                self.gallery = gallery::Gallery::default();
+                self.media = images::MediaStore::default();
+                self.conversation.older = Default::default();
                 self.mark_delivery_interrupted();
                 #[cfg(target_arch = "wasm32")]
                 self.clear_tab_previews();
@@ -949,6 +981,13 @@ impl AppState {
                 self.request_notifications();
             }
             NetEvent::Disconnected { reason } => {
+                self.end_bot_voice();
+                self.close_project_action();
+                self.shell.waking.clear();
+                self.shell.wake_error = None;
+                self.gallery = gallery::Gallery::default();
+                self.media = images::MediaStore::default();
+                self.conversation.older = Default::default();
                 self.mark_delivery_interrupted();
                 self.conversation_read = self.conversation_read.wrapping_add(1);
                 self.terminal_controlling = false;
@@ -977,6 +1016,14 @@ impl AppState {
                 #[cfg(target_arch = "wasm32")]
                 if id.starts_with("preview:") {
                     self.complete_intent(&id, result.filter(|_| ok));
+                    return;
+                }
+                if let Some(token) = id.strip_prefix("interaction:") {
+                    self.interaction_reply(token, ok, error);
+                    return;
+                }
+                if let Some(request) = id.strip_prefix("older:") {
+                    self.older_reply(request, result.filter(|_| ok), error);
                     return;
                 }
                 if let Some(key) = id.strip_prefix("conv:") {
@@ -1059,7 +1106,7 @@ impl AppState {
                     self.settings_on_net_reply(&id, ok, result, error);
                     return;
                 }
-                if id.starts_with("bot_") {
+                if id.starts_with("bot_") || id.starts_with("voice_") {
                     self.bots_on_net_reply(&id, ok, result, error);
                     return;
                 }
@@ -1103,6 +1150,14 @@ impl AppState {
                 if id == "launch_agent" {
                     self.launcher_on_launch_reply(ok, result.as_ref());
                 }
+                if let Some(key) = id.strip_prefix("media:") {
+                    self.media_response(key, ok, result.as_ref(), error.as_deref());
+                    return;
+                }
+                if let Some(key) = id.strip_prefix("gallery:") {
+                    self.gallery_reply(key, result.filter(|_| ok), error);
+                    return;
+                }
                 if id.starts_with("ctx") {
                     self.on_context_reply(&id, ok, result, error);
                     return;
@@ -1117,8 +1172,13 @@ impl AppState {
                 }
                 if matches!(
                     id.as_str(),
-                    "notifications" | "launch_agent" | "create_project" | "close_process" | "spawn_terminal"
-                ) {
+                    "notifications"
+                        | "launch_agent"
+                        | "create_project"
+                        | "close_process"
+                        | "spawn_terminal"
+                ) || id.starts_with("project_")
+                {
                     self.apply_shell_rpc(&id, ok, result, error);
                     return;
                 }
@@ -1227,6 +1287,15 @@ impl AppState {
                     self.apply_shell_push(kind.as_str(), payload);
                 }
                 "data-changed" => {
+                    if self.tab == Tab::ProjectPages
+                        && self.context.page == context::ProjectPageKind::Media
+                        && payload
+                            .get("topics")
+                            .and_then(|v| v.as_array())
+                            .is_some_and(|topics| topics.iter().any(|t| t == "history"))
+                    {
+                        self.load_gallery(self.gallery.filter, self.gallery.offset);
+                    }
                     self.routines_on_data_changed(&payload);
                     self.settings_on_data_changed(&payload);
                     self.bots_on_data_changed(&payload);
@@ -1247,6 +1316,8 @@ impl AppState {
     /// True when a modal dialog or confirmation overlay is currently open.
     pub(crate) fn has_blocking_modal(&self) -> bool {
         self.shell.new_project_open
+            || self.shell.project_action.is_some()
+            || self.shell.wake_error.is_some()
             || self.shell.new_agent_open
             || self.shell.confirm.is_some()
             || self.settings.has_modal_open()
@@ -1297,6 +1368,7 @@ impl AppState {
         if !self.live_hydrated {
             self.clear_demo_state_for_live();
         }
+        self.normalise_launch_harness();
         let Some(held) = self.held_workbench.as_ref() else {
             return;
         };
@@ -1305,6 +1377,15 @@ impl AppState {
             workbench::project_snapshot(&held.snapshot);
         let bot_sessions = workbench::project_bot_sessions(&held.snapshot);
         let shell_bots = workbench::project_bots(&held.snapshot);
+        self.shell.project_snoozes = held
+            .snapshot
+            .projects
+            .iter()
+            .filter_map(|pw| {
+                let project = &pw.project.project;
+                Some((project.id.clone(), project.snoozed_until.clone()?))
+            })
+            .collect();
         self.projects = projects;
         self.sessions = sessions;
         self.processes = processes;
@@ -1413,6 +1494,7 @@ impl AppState {
                 self.bots_ensure_conversation();
             }
         }
+        self.sync_gallery();
         if self.tab == Tab::ProjectPages {
             self.ensure_context_loaded();
         }

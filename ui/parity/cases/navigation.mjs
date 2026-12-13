@@ -140,9 +140,26 @@ export default async function navigation(app) {
   await waitForMarker("proc_popdog");
   assert.equal(await projectName(), "popdog-web");
 
-  return { project: "popdog-web", thread: "Creator Summary Pipeline", reloads: 2 };
+  // Session thumbnails use this endpoint too. Only project-wide requests count.
+  const path = "/api/projects/proj_popdog/media";
+  const kinds = () => backend.requests.filter(r => r.path === path && !r.url.includes("session_id="))
+    .map(r => new URL(r.url).searchParams.get("kind"));
+  await click(button(/^Media$/));
+  await until(() => kinds().includes(null), "project media");
+  await until(() => backend.requests.some(r => r.path === path + "/" + digest), "thumbnail");
+  const source = client === "vue" ? page.getByText("Fixture artwork", { exact: true }) : button(/red\.png · Fixture artwork/);
+  await until(() => visible(source), "image source");
+  for (const label of ["Pasted", "Viewed"]) {
+    await click(page.getByRole("tab", { name: label, exact: true }));
+    await until(() => kinds().at(-1) === label.toLowerCase(), label + " filter");
+    const empty = label === "Pasted" ? "No pasted images." : "No images viewed by agents.";
+    await until(() => visible(page.getByText(empty, { exact: true }).first()), empty);
+  }
+
+  return { media: true, project: "popdog-web", thread: "Creator Summary Pipeline", reloads: 2 };
 }
 
+const digest = "a".repeat(64);
 navigation.options = {
   setup(backend) {
     const conversation = backend.conversation;
@@ -150,6 +167,16 @@ navigation.options = {
 
     const api = backend.api;
     backend.api = (request) => {
+      const path = "/api/projects/proj_popdog/media";
+      if (request.path === path && !new URL(request.url).search) throw Error("missing page");
+      if (request.path === path && !/session_id=|kind=/.test(request.url)) {
+        const image = { conversationId: "conv_fixture", conversationTitle: "Fixture artwork",
+          sha256: digest, name: "red.png", mime: "image/png", kind: "pasted", occurredAt: "2026-12-10T12:00:00Z" };
+        return { json: { items: [image], total: 1 } };
+      }
+      if (request.path === path + "/" + digest) {
+        return { json: { mime: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==" } };
+      }
       const response = api(request);
       if (!request.path.match(/^\/api\/agents\/[^/]+\/conversation$/)) return response;
       return { ...response, json: withMarker(response.json) };

@@ -4,7 +4,7 @@ set -euo pipefail
 export PATH="$HOME/.local/share/mbx/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
 UI_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-OUT_DIR="$UI_DIR/target/web"
+OUT_DIR="${RUNE_WEB_OUT:-$UI_DIR/target/web}"
 
 if ! command -v wasm-bindgen >/dev/null 2>&1; then
   echo "error: wasm-bindgen CLI not found on PATH (checked \$HOME/.cargo/bin)" >&2
@@ -114,6 +114,7 @@ cat >"$OUT_DIR/index.html" <<'HTML'
 </html>
 HTML
 
+if [[ "${RUNE_SKIP_SIZES:-}" == 1 ]]; then exit 0; fi
 echo "==> Bundle sizes in $OUT_DIR:"
 node - "$OUT_DIR" <<'NODE'
 const fs = require("node:fs");

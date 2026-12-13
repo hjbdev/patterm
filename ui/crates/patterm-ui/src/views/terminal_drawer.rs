@@ -2,7 +2,7 @@
 //! a `h-9` tab strip of the project's processes with `+`, pop-out and hide actions, over the
 //! GPU terminal surface.
 
-use rune::{Color, El, KeyEvent, TextStyle, col, el, icon, row, text};
+use rune::{Color, El, KeyEvent, TextStyle, Tx, col, el, icon, row, text};
 
 use crate::components;
 use crate::ds::{r, ty};
@@ -123,6 +123,18 @@ pub fn view(s: &AppState) -> El {
         .child(tabs)
         .children(active.map(|_| {
             drawer_btn(
+                "term-drawer-find",
+                &icons::SEARCH,
+                "Find in terminal",
+                14.0,
+                |st| {
+                    let open = !st.terminal_grid.ui.search.open;
+                    st.terminal_grid.toggle_search(open);
+                },
+            )
+        }))
+        .children(active.map(|_| {
+            drawer_btn(
                 "term-drawer-popout",
                 &icons::MAXIMIZE_2,
                 "Open terminal full page",
@@ -138,7 +150,7 @@ pub fn view(s: &AppState) -> El {
             |st| st.shell.terminal_drawer_open = false,
         ));
 
-    let body = if active.is_some() {
+    let body_inner = if active.is_some() {
         el().key("term-drawer-canvas")
             .grow(1.0)
             .min_h(0.0)
@@ -155,14 +167,14 @@ pub fn view(s: &AppState) -> El {
                 let rows = ((rect[3] - 16.0) / ch).floor().max(4.0) as u16;
                 st.update_terminal_layout(cols, rows);
             })
-            .on_key(|st: &mut AppState, ev: &KeyEvent, _| {
-                match super::terminal::encode_key_to_vt(ev) {
-                    Some(seq) => {
-                        st.send_terminal_bytes(&seq);
-                        true
-                    }
-                    None => false,
-                }
+            .on_key(|st: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+                super::terminal::handle_terminal_key(st, ev, tx, false)
+            })
+            .on_drag(|st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx| {
+                super::terminal::selection_drag(st, drag, tx, false);
+            })
+            .on_wheel(|st: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
+                super::terminal::wheel_scroll(st, &ev, false)
             })
     } else {
         col()
@@ -207,6 +219,15 @@ pub fn view(s: &AppState) -> El {
                     )
             }))
     };
+
+    let search_open = s.terminal_grid.ui.search.open;
+    let body = col()
+        .key("term-drawer-body")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .children(search_open.then(|| super::terminal::search_bar(s, crate::ds::patterm_kit())))
+        .child(body_inner);
 
     col()
         .key("terminal-drawer")

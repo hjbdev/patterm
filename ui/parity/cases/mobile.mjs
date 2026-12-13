@@ -36,6 +36,13 @@ export default async function mobile({ client, button, click, until }) {
   await until(async () => (await project.isVisible()) && !(await projects.isVisible()), "back to projects");
   await click(project);
   await until(async () => (await thread.isVisible()) && (await projects.isVisible()), "reopen library");
+  if (client === "rune") {
+    await click(button(/^Project actions$/));
+    await click(button(/^Snooze…/));
+    await until(() => button(/^For 1 hour/).isVisible(), "phone snooze presets");
+    await click(button(/^Close$/));
+    await until(async () => !(await button(/^For 1 hour/).isVisible()), "cancel phone snooze");
+  }
   return { thread: "Auth Token Migration", backToList: true };
 }
 mobile.options = { width: 390, height: 844, thread: false };

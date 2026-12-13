@@ -23,8 +23,8 @@ use patterm_protocol::auto_summaries::{SUMMARY_INTERVALS, SummaryProvider};
 use rune::{Key, KeyEvent, Tx};
 
 use crate::state::settings::{
-    BotScope, CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, IDLE_COMPACTION_HARNESSES, LICENCE_TEXT,
-    McpKind, McpTestState, NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm,
+    BotScope, CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, CUSTOM_MODEL, IDLE_COMPACTION_HARNESSES,
+    LICENCE_TEXT, McpKind, McpTestState, NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm,
     SettingsSection, TERMINAL_FONTS, UI_FONTS, bounded_value, harness_label, idle_compaction_on,
     idle_minutes_for, patterm_version, purview_label, remote_mode_label, source_level,
     tailscale_url, visible_sections, wire_name,
@@ -552,8 +552,20 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
         ),
         SettingsSection::Harnesses => (
             "Harnesses",
-            "The agent CLIs Patterm found on this host, and the model presets the launch menu offers for each.",
-            None,
+            "The agent CLIs Patterm found on this host, the models each one lists, and the presets the launch menu offers.",
+            Some(
+                forms::compact_outline_button(
+                    if s.settings.models_refreshing {
+                        "Discovering…"
+                    } else {
+                        "Discover models"
+                    },
+                    s.settings.models_refreshing,
+                    |st: &mut AppState| st.settings_refresh_models(),
+                    k,
+                )
+                .key("settings-models-refresh"),
+            ),
             harness_sections(s, k, fit),
         ),
         SettingsSection::McpServers => (
@@ -1675,18 +1687,8 @@ fn harness_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                     .center_y()
                     .child(item_title(p.name.clone()))
                     .children(is_default.then(|| subtle_badge("Default", k)));
-                let mut meta = p
-                    .model
-                    .clone()
-                    .unwrap_or_else(|| "Harness default model".into());
-                if let Some(r) = &p.reasoning {
-                    meta.push_str(" · ");
-                    meta.push_str(r);
-                }
-                if let Some(t) = &p.service_tier {
-                    meta.push_str(" · ");
-                    meta.push_str(t);
-                }
+                let meta = st.preset_summary(p);
+                let name = p.name.clone();
                 let (edit_id, def_id, del_id) = (p.id.clone(), p.id.clone(), p.id.clone());
                 let mut actions = vec![forms::xs_ghost_button(
                     "Edit",
@@ -1702,7 +1704,9 @@ fn harness_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 }
                 actions.push(forms::xs_ghost_danger_button(
                     "Delete",
-                    move |st: &mut AppState| st.settings_delete_preset(&del_id),
+                    move |st: &mut AppState| st.settings_ask(SettingsConfirm::DeletePreset {
+                        id: del_id.clone(), name: name.clone(),
+                    }),
                 ));
                 settings_item(
                     format!("settings-preset-{}", p.id),
@@ -1723,10 +1727,14 @@ fn harness_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             move |st: &mut AppState| st.settings_add_preset(harness),
             k,
         );
+        let description = format!(
+            "Model presets the launch menu offers. {}",
+            st.catalog_line(harness)
+        );
         out.push(settings_section(
             harness.as_str(),
             harness_label(harness),
-            Some("Model presets the launch menu offers."),
+            Some(description.as_str()),
             Some(add),
             settings_list(
                 &format!("presets-{}", harness.as_str()),
@@ -2848,19 +2856,119 @@ fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     let Some(ed) = s.settings.preset_editor.as_ref() else {
         return;
     };
+    let harness = ed.harness;
+    let catalog_model = (ed.model_choice != CUSTOM_MODEL && !ed.model_choice.is_empty())
+        .then_some(ed.model_choice.as_str());
+    let model_options = s.settings.model_choices(harness);
+    let model_select = components::searchable_select(
+        "preset-model-select",
+        &ed.model_combo,
+        &model_options,
+        |st: &mut AppState| {
+            &mut st
+                .settings
+                .preset_editor
+                .as_mut()
+                .expect("preset editor")
+                .model_combo
+        },
+        Some(ed.model_choice.as_str()),
+        "Model",
+        "Search models…",
+        if mobile { 300.0 } else { 360.0 },
+        Placement::BottomStart,
+        None,
+        None,
+        |st: &mut AppState, value, _| st.settings_preset_model_chosen(value),
+        k,
+        layer,
+    );
+
+    let levels = s.settings.reasoning_levels(harness, catalog_model);
+    let mut reasoning_options = vec![ComboboxOption::new("", "Model default")];
+    reasoning_options.extend(
+        levels
+            .iter()
+            .map(|level| ComboboxOption::new(level.clone(), level.clone())),
+    );
+    if !ed.reasoning.is_empty() && !levels.contains(&ed.reasoning) {
+        reasoning_options.push(ComboboxOption::new(
+            ed.reasoning.clone(),
+            ed.reasoning.clone(),
+        ));
+    }
+    let reasoning_select = components::searchable_select(
+        "preset-reasoning-select",
+        &ed.reasoning_combo,
+        &reasoning_options,
+        |st: &mut AppState| {
+            &mut st
+                .settings
+                .preset_editor
+                .as_mut()
+                .expect("preset editor")
+                .reasoning_combo
+        },
+        Some(ed.reasoning.as_str()),
+        "Reasoning",
+        "Search levels…",
+        if mobile { 300.0 } else { 360.0 },
+        Placement::BottomStart,
+        None,
+        None,
+        |st: &mut AppState, value, _| st.settings_preset_reasoning_chosen(value),
+        k,
+        layer,
+    );
+
+    let mut speed_options = vec![
+        ComboboxOption::new("", "Harness default"),
+        ComboboxOption::new("default", "Standard"),
+    ];
+    let tiers = s.settings.service_tiers_for(harness, catalog_model);
+    speed_options.extend(
+        tiers
+            .iter()
+            .map(|tier| ComboboxOption::new(tier.id.clone(), tier.label.clone())),
+    );
+    if !ed.service_tier.is_empty()
+        && ed.service_tier != "default"
+        && !tiers.iter().any(|tier| tier.id == ed.service_tier)
+    {
+        speed_options.push(ComboboxOption::new(
+            ed.service_tier.clone(),
+            ed.service_tier.clone(),
+        ));
+    }
+    let speed_select = components::searchable_select(
+        "preset-speed-select",
+        &ed.service_tier_combo,
+        &speed_options,
+        |st: &mut AppState| {
+            &mut st
+                .settings
+                .preset_editor
+                .as_mut()
+                .expect("preset editor")
+                .service_tier_combo
+        },
+        Some(ed.service_tier.as_str()),
+        "Speed",
+        "Search speeds…",
+        if mobile { 300.0 } else { 360.0 },
+        Placement::BottomStart,
+        None,
+        None,
+        |st: &mut AppState, value, _| st.settings_preset_service_tier_chosen(value),
+        k,
+        layer,
+    );
+
     let mut body = col().key("preset-editor").w_full().gap(14.0);
     if ed.id.is_none() {
         body = body.child(field(
             "Harness",
-            harness_picker(
-                ed.harness,
-                |st, h| {
-                    if let Some(ed) = st.settings.preset_editor.as_mut() {
-                        ed.harness = h;
-                    }
-                },
-                k,
-            ),
+            harness_picker(ed.harness, |st, h| st.settings_preset_harness_chosen(h), k),
         ));
     }
     body = body
@@ -2883,11 +2991,13 @@ fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                 .on_submit(|st: &mut AppState, _| st.settings_apply_preset_editor())
                 .build(k),
         ))
-        .child(field(
-            "Model",
-            TextInput::new(&ed.model)
-                .placeholder("Leave empty for the CLI's own model")
-                .label("Model")
+        .child(field("Model", model_select));
+    if ed.model_choice == CUSTOM_MODEL {
+        body = body.child(field(
+            "Custom ID",
+            TextInput::new(&ed.custom_model)
+                .placeholder("claude-opus-4-8")
+                .label("Custom model ID")
                 .width(None)
                 .height(32.0)
                 .on_edit(|st: &mut AppState| {
@@ -2896,27 +3006,20 @@ fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                         .preset_editor
                         .as_mut()
                         .expect("preset editor")
-                        .model
+                        .custom_model
                 })
-                .build(k),
-        ))
-        .child(field(
-            "Reasoning",
-            TextInput::new(&ed.reasoning)
-                .placeholder("low, medium or high")
-                .label("Reasoning")
-                .width(None)
-                .height(32.0)
-                .on_edit(|st: &mut AppState| {
-                    &mut st
-                        .settings
-                        .preset_editor
-                        .as_mut()
-                        .expect("preset editor")
-                        .reasoning
-                })
-                .build(k),
-        ))
+                .on_submit(|st: &mut AppState, _| st.settings_apply_preset_editor())
+                .build(k)
+                .key("preset-custom-model"),
+        ));
+    }
+    if catalog_model.is_some() {
+        body = body.child(field("Reasoning", reasoning_select));
+    }
+    if harness.supports_service_tier() {
+        body = body.child(field("Speed", speed_select));
+    }
+    body = body
         .child(forms::checkbox(
             ed.make_default,
             format!("Default for {}", harness_label(ed.harness)),
@@ -3064,6 +3167,11 @@ fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         return;
     };
     let (heading, body, label) = match confirm {
+        SettingsConfirm::DeletePreset { name, .. } => (
+            format!("Delete {name}?"),
+            "This removes the preset from all projects and may change the default for new agents.".to_owned(),
+            "Delete",
+        ),
         SettingsConfirm::Unpair { name, .. } => (
             format!("Unpair {name}?"),
             "Its agents stop showing here, and project links between the hosts are removed on both.".to_owned(),
@@ -3439,5 +3547,59 @@ mod verification {
         assert!(st.ui_font_custom.text.is_empty(), "demo custom font leaked");
         assert!(st.remote.is_none(), "demo remote access leaked");
         assert!(st.idle_minutes.is_none() && st.summary_providers.is_empty());
+        assert!(
+            st.catalog.providers.claude.is_none(),
+            "demo model catalogue leaked"
+        );
+    }
+
+    #[test]
+    fn preset_dialog_uses_the_model_catalogue_and_hides_non_codex_speed() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::Harnesses);
+            s.settings_edit_preset("preset_codex_fast");
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            within(&rt, "settings-models-refresh", vw, vh);
+            within(&rt, "preset-editor", vw, vh);
+            within(&rt, "preset-model-select-trigger", vw, vh);
+            within(&rt, "preset-reasoning-select-trigger", vw, vh);
+            within(&rt, "preset-speed-select-trigger", vw, vh);
+            assert!(
+                find(&rt, "preset-custom-model").is_none(),
+                "the custom ID field only shows for a custom model"
+            );
+
+            // Codex is the only harness with a speed; Claude keeps model and reasoning.
+            rt.update(|st, _| st.settings_edit_preset("preset_opus_high"));
+            settle(&mut rt);
+            within(&rt, "preset-model-select-trigger", vw, vh);
+            within(&rt, "preset-reasoning-select-trigger", vw, vh);
+            assert!(find(&rt, "preset-speed-select-trigger").is_none());
+
+            // Choosing a custom model reveals its ID field.
+            rt.update(|st, _| {
+                st.settings_preset_model_chosen(crate::state::settings::CUSTOM_MODEL)
+            });
+            settle(&mut rt);
+            within(&rt, "preset-custom-model", vw, vh);
+            assert!(
+                find(&rt, "preset-reasoning-select").is_none(),
+                "reasoning waits for a model"
+            );
+        }
+    }
+
+    #[test]
+    fn harness_section_summarises_the_model_catalogue() {
+        let mut rt = Runtime::new(
+            settings_state(SettingsSection::Harnesses),
+            crate::views::view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        within(&rt, "settings-preset-preset_codex_fast", 1280.0, 800.0);
+        within(&rt, "settings-preset-preset_opus_high", 1280.0, 800.0);
     }
 }

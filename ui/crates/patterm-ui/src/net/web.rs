@@ -344,7 +344,9 @@ async fn http_get(state: Rc<RefCell<WebState>>, id: String, path: String) {
     let server_url = state.borrow().server_url.clone();
     let sink = state.borrow().sink.clone();
     let url = api_url(&server_url, &path);
-    match fetch_text("GET", &url, None).await {
+    let bounded =
+        id.starts_with("media:") || id.starts_with("gallery:") || id.starts_with("older:");
+    match fetch_with_init("GET", &url, None, bounded.then_some(30_000)).await {
         Ok((status, text)) if (200..300).contains(&status) => {
             match serde_json::from_str::<Value>(&text) {
                 Ok(val) => (sink)(NetEvent::RpcReply {
@@ -544,4 +546,67 @@ async fn fetch_with_init(
         .await
         .map_err(|e| format!("{e:?}"))?;
     Ok((status, text_val.as_string().unwrap_or_default()))
+}
+
+// Match projectLogo.ts. The server stores small raster logos even when the
+// source is a vector favicon. Never fetch a URL supplied by a project.
+#[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
+export async function rasterLogo(src) {
+    if (!/^data:image\/[a-z0-9.+-]+(?:;charset=[\w-]+)?;base64,/i.test(src)) throw Error("Image required");
+    const image = new Image();
+    image.src = src;
+    await image.decode();
+    const canvas = document.createElement('canvas');
+    canvas.width = canvas.height = 64;
+    const ctx = canvas.getContext("2d");
+    ctx.imageSmoothingQuality = "high";
+    const w = image.naturalWidth || 64, h = image.naturalHeight || 64;
+    const scale = 64 / Math.max(w, h);
+    ctx.drawImage(image, (64-w*scale)/2, (64-h*scale)/2, w*scale, h*scale);
+    return canvas.toDataURL("image/png");
+}
+"#)]
+unsafe extern "C" {
+    #[wasm_bindgen::prelude::wasm_bindgen(catch, js_name = rasterLogo)]
+    async fn raster_logo(source: &str) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+}
+
+impl super::NetClient {
+    pub(crate) fn prepare_logo(&self, id: String, source: super::LogoSource) {
+        use base64::Engine;
+        let sink = self.inner.state.borrow().sink.clone();
+        spawn_local(async move {
+            let data = match source {
+                super::LogoSource::Candidate(data) => Some(data),
+                super::LogoSource::Upload(file) => {
+                    let mime = file.mime().unwrap_or("").to_owned();
+                    const LIMIT: u64 = 16 * 1024 * 1024;
+                    if !mime.starts_with("image/") || file.size().is_some_and(|size| size > LIMIT) {
+                        None
+                    } else {
+                        file.read()
+                            .await
+                            .ok()
+                            .filter(|bytes| bytes.len() <= LIMIT as usize)
+                            .map(|bytes| {
+                                format!(
+                                    "data:{mime};base64,{}",
+                                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                                )
+                            })
+                    }
+                }
+            };
+            let logo = match data {
+                Some(src) => raster_logo(&src).await.ok().and_then(|v| v.as_string()),
+                None => None,
+            };
+            sink(NetEvent::RpcReply {
+                id,
+                ok: logo.is_some(),
+                result: logo.map(Value::String),
+                error: None,
+            });
+        });
+    }
 }

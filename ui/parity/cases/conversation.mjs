@@ -54,11 +54,50 @@ export default async function conversation({ page, click, until, visible }) {
     6000,
   );
 
+  // Stored image bytes come exclusively from the intercepted fixture.
+  const media = await (async () => {
+    const tile = page
+      .getByRole("button", { name: /^View (image|.+\.(png|jpe?g|gif|webp))$/i })
+      .first();
+    await until(() => tile.isVisible(), "image tile");
+    await click(tile);
+    const dialog = page.getByRole("dialog").last();
+    await until(() => visible(dialog), "image viewer");
+    const close = page.getByRole("button", { name: /^Close( image viewer)?$/ }).last();
+    await click(close);
+    await until(async () => !(await visible(dialog)), "image viewer closes");
+    return { present: true, opened: true, closed: true };
+  })();
+
   return {
     transcript: { prompt: true, reply: true, closing: true },
     group: true,
     steps: steps.length,
     expanded: openGap > closedGap + 40,
     collapsed: Math.abs((await gap()) - closedGap) <= 2,
+    media,
   };
 }
+
+conversation.options = {
+  setup(backend) {
+    const sha256 = "b".repeat(64);
+    function withImage(c) {
+      c.snapshot.messages.find(m => m.role === "user").attachments = [
+        { type: "image", name: "red.png", mime: "image/png", size: 70, sha256 },
+      ];
+      return c;
+    }
+    const original = backend.conversation;
+    backend.conversation = id => withImage(original(id));
+    const api = backend.api;
+    backend.api = r => {
+      if (r.path === "/api/transcript-images/" + sha256) {
+        return { json: { mime: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==" } };
+      }
+      const response = api(r);
+      if (r.path === "/api/agents/proc_main/conversation") withImage(response.json);
+      return response;
+    };
+  },
+};

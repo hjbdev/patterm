@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Rune now supports project rename, logo, snooze, wake and removal, worktree terminals, terminal selection, clipboard shortcuts, scrolling and visible text search.
+- Rune conversations can load earlier messages, open stored images and jump to the next waiting thread on mobile. Projects have a Media page.
+- Rune can edit model presets from the saved catalogue and use them for launch. Browser users can start, mute and end local bot voice calls.
+
 - An isolated browser suite compares Vue and Rune with synthetic conversations, terminal events and network failures.
 - The Rune UI crate now has a Ctrl+K / Cmd+K command palette (local rows plus the server's `/api/commands` backend commands, with two-step confirmation), a New conversation hero launcher (harness fan, hero composer, preset/project/worktree pickers), and a richer sidebar: a Needs you filter, subagent family trees, All agents grouped by day, owned-server badges and pinned bots on the mode rail. The conversation header gains a goal line, a `+` context chip, and Worktrees and Todos popovers with diff stats and Pin/Tab actions.
 - The Rune UI crate now draws bots' faces from the same SVG as `ProfileFace.vue` (every shape, finish, marking, eye, mouth, cheek and hat), bot pictures and project logos from their data URLs, and reads bot settings on connect, so the assistant shows its face in every sidebar mode. One malformed bot or state no longer hides the whole bot list.

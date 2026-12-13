@@ -10,7 +10,6 @@ use crate::components::{self, forms};
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::AppState;
 use crate::state::palette::harness_label;
-use crate::state::shell::preset_models;
 
 /// `max-w-[40rem]` hero form.
 pub const HERO_MAX_W: f32 = 640.0;
@@ -188,15 +187,7 @@ fn picker_trigger(label: String, lead: Option<El>, open: bool) -> El {
         .child(icon(&icons::CHEVRONS_UP_DOWN, 12.0).color(c.text_muted.alpha(0.60)))
 }
 
-/// `Default model` for the CLI's own choice (`DEFAULT`), else the model's name.
-fn model_label(label: &str, model: Option<&str>) -> String {
-    if model.is_none() {
-        "Default model".to_owned()
-    } else {
-        label.to_owned()
-    }
-}
-
+/// The `·` between target pickers (`NewConversation.vue` meta row).
 fn dot_separator() -> El {
     let c = ds::c();
     text("·")
@@ -210,24 +201,20 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
     let menu_w = if mobile { 300.0 } else { 256.0 };
     let mut items: Vec<El> = Vec::new();
 
-    // Model — `NewConversation.vue` `modelSelector`: the CLI's own default, then its models.
-    // (The Profile picker hides with one profile, and Rune has no saved profiles to offer;
-    // Thinking needs a chosen-reasoning field the launch state doesn't carry yet.)
-    let presets = preset_models(s.shell.launch_harness);
+    // Model — `NewConversation.vue` `modelSelector`: the selected profile, and
+    // every profile the launch menu offers for this CLI, default first.
+    let presets = s.launch_profiles(s.shell.launch_harness);
     if presets.len() > 1 {
         let current = s.shell.launch_preset.min(presets.len() - 1);
         let options: Vec<ComboboxOption> = presets
             .iter()
             .enumerate()
-            .map(|(i, (label, model))| {
-                let mut o = ComboboxOption::new(i.to_string(), model_label(label, *model));
-                if let Some(m) = model {
-                    o = o.detail(*m);
-                }
-                o
+            .map(|(i, profile)| {
+                ComboboxOption::new(i.to_string(), profile.name.clone())
+                    .detail(s.settings.launch_summary(profile))
             })
             .collect();
-        let label = model_label(presets[current].0, presets[current].1);
+        let label = presets[current].name.clone();
         let open = s.nav.launcher.preset_combo.is_open();
         items.push(components::searchable_select(
             "hero-model",

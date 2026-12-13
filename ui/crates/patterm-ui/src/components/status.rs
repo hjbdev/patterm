@@ -340,11 +340,18 @@ pub fn project_status_logo(
     wrap.child(bar)
 }
 
-/// Sidebar/top "Next waiting" jump pill for agents waiting on permission, question, or close.
+/// On phones, move from a completed answer to another waiting family.
 pub fn next_waiting_pill(s: &AppState) -> Option<El> {
     let c = ds::c();
     let waiting = s.next_waiting_session()?;
-    let title = waiting.title.clone();
+    let root = s.family_root_id(&waiting.id);
+    let title = s
+        .sessions
+        .iter()
+        .find(|entry| entry.id == root)
+        .unwrap_or(waiting)
+        .title
+        .clone();
     Some(
         row()
             .key("next-waiting-pill")
@@ -367,7 +374,7 @@ pub fn next_waiting_pill(s: &AppState) -> Option<El> {
             })
             .child(status_dot(&waiting.activity))
             .child(
-                text(format!("Needs you · {title}"))
+                text(format!("Next waiting · {title}"))
                     .font(ty::compact_125())
                     .color(c.amber_badge)
                     .grow(1.0)

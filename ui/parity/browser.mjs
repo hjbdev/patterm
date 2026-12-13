@@ -12,6 +12,7 @@ export async function launch(
   const context = await browser.newContext({
     viewport: { width, height },
     serviceWorkers: "block",
+    permissions: [],
   });
   const dir =
     client === "vue"
@@ -32,6 +33,30 @@ export async function launch(
   };
   setup(backend);
   const origin = "http://parity.tear.localhost";
+  // Route handlers fulfil all fixture traffic even when Chromium is offline.
+  // Never allow a missed route or an unexpected popup to contact a real service.
+  await context.setOffline(true);
+  // WebRTC can bypass request routing. Deny capture before any app script,
+  // and count attempts so the voice error path is observable on both clients.
+  await context.addInitScript(() => {
+    window.fixtureMedia = { capture: 0, peers: 0 };
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: {
+        enumerateDevices: async () => [],
+        getUserMedia: async () => {
+          window.fixtureMedia.capture++;
+          throw new DOMException("Fixture denies microphone access", "NotAllowedError");
+        },
+      },
+    });
+    const blockedPeer = class {
+      constructor() {
+        window.fixtureMedia.peers++;
+        throw Error("Real WebRTC is disabled in this fixture");
+      }
+    };
+    window.RTCPeerConnection = window.webkitRTCPeerConnection = blockedPeer;
+  });
   await context.route("**/*", async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -63,11 +88,18 @@ export async function launch(
     return route.fulfill({ ...file, body: Buffer.from(file.body) });
   });
   await context.routeWebSocket("**/*", (ws) => {
+    if (ws.url() !== "ws://parity.tear.localhost/api/events") {
+      errors.push("blocked unexpected socket");
+      return ws.close();
+    }
     sockets.push(ws);
     ws.onMessage(async (data) => {
       const msg = JSON.parse(data.toString());
       messages.push(msg);
-      if (msg.id == null) return;
+      if (msg.id == null) {
+        errors.push("unexpected unnumbered socket message");
+        return;
+      }
       if (await backend.intercept?.(msg, ws)) return;
       const args = msg.args ?? msg.arguments ?? {};
       const id = args.process_id;
@@ -103,6 +135,7 @@ export async function launch(
         case "patterm:presence:update":
         case "patterm:terminal:configure":
         case "patterm:terminal:focus":
+        case "patterm:terminal:wheel":
         case "patterm:terminal:resize":
           result = { ok: true, cols: args.cols, rows: args.rows };
           break;

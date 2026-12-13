@@ -544,16 +544,18 @@ fn permission_card(
         } else {
             "Tell the agent what to do instead (optional)"
         };
+        let id = permission.id.clone();
+        let empty = rune::TextEdit::new("");
         body.push(
             inline_input(
-                &s.conversation.reject_note,
+                s.conversation.reject_notes.get(&id).unwrap_or(&empty),
                 placeholder,
                 &format!("Feedback if you deny {}", permission.action),
                 k,
-                |st: &mut AppState| &mut st.conversation.reject_note,
+                move |st: &mut AppState| st.conversation.reject_notes.entry(id.clone()).or_default(),
                 None,
             )
-            .key("perm-feedback")
+            .key(format!("perm-feedback-{}", permission.id))
             .mt(8.0),
         );
     }
@@ -903,10 +905,15 @@ fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool)
     }
     body.push(footer);
 
-    shell(format!("question-card-{}", request.id))
+    let card = shell(format!("question-card-{}", request.id))
         .gap(0.0)
         .radius(if mobile { r::BOT_BUBBLE } else { r::XL })
-        .children(body)
+        .children(body);
+    if s.conversation.is_responding(&request.id) || s.conversation.observing {
+        card.inert().opacity(0.5)
+    } else {
+        card
+    }
 }
 
 /// One question: header (single questions only), the question, `Choose any that apply.`,

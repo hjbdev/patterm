@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use patterm_protocol::conversation::{MessageKind, NoticeLevel, Role};
 use patterm_protocol::tool_family::ToolFamily;
 use rune::{
-    Align, Color, El, GrowthSpec, LoopSpec, ScrollSpec, Span, TextHighlight, TextStyle, col, icon,
+    Align, Color, El, GrowthSpec, LoopSpec, ScrollSpec, Span, SurfaceFit, TextHighlight, TextStyle, col, el, icon,
     rich, row, spacer, text,
 };
 use rune_kit::diff as kdiff;
@@ -20,6 +20,7 @@ use rune_kit::{Markdown, MarkdownStyle};
 
 use crate::ds::{self, r};
 use crate::motion;
+use crate::state::images::{MediaItem, MediaStatus};
 use crate::state::types::{AttachmentKind, ChatAttachment, PattermIcon, RowSender};
 use crate::state::{AppState, ChatRow};
 use crate::theme::{self, icons};
@@ -40,7 +41,8 @@ pub struct TranscriptItem<'a> {
 
 /// Caller callbacks & key prefix separating Agent and Bot transcripts.
 #[derive(Clone, Copy)]
-pub struct TranscriptHooks {
+pub struct TranscriptHooks<'a> {
+    pub media: Option<(&'a AppState, &'a [MediaItem])>,
     pub key_prefix: &'static str,
     /// Kept for callers; Vue shows no extra "Working…" row under a streaming reply.
     pub show_working_dot: bool,
@@ -88,7 +90,7 @@ struct Ctx<'a> {
     expanded: &'a HashSet<String>,
     md_style: &'a MarkdownStyle,
     mobile: bool,
-    hooks: TranscriptHooks,
+    hooks: TranscriptHooks<'a>,
     thought_ms: HashMap<String, i64>,
     turn_ms: HashMap<String, i64>,
     working: bool,
@@ -108,7 +110,7 @@ pub fn render_grouped(
     expanded: &HashSet<String>,
     md_style: &MarkdownStyle,
     mobile: bool,
-    hooks: TranscriptHooks,
+    hooks: TranscriptHooks<'_>,
 ) -> Vec<El> {
     let nodes = nest(items);
     let rows: Vec<&ChatRow> = nodes.iter().map(|n| n.item.row).collect();
@@ -2000,12 +2002,20 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
                 .wrap()
                 .justify_end()
                 .gap(8.0)
-                .children(
-                    m.attachments
-                        .iter()
-                        .enumerate()
-                        .map(|(i, a)| attachment_chip(format!("{p}attachment-{}-{i}", m.id), a)),
-                ),
+                .children(m.attachments.iter().enumerate().map(|(i, a)| {
+                    let key = format!("{p}attachment-{}-{i}", m.id);
+                    if let Some((state, gallery)) = ctx.hooks.media
+                        && matches!(a.kind, AttachmentKind::Image)
+                        && let Some(hash) = &a.sha256
+                        && let Some((index, item)) = gallery
+                            .iter()
+                            .enumerate()
+                            .find(|(_, item)| &item.sha256 == hash)
+                    {
+                        return media_tile(key, state, item, index, gallery, ctx.mobile);
+                    }
+                    attachment_chip(key, a)
+                })),
         );
     }
     if !m.text.trim().is_empty() {
@@ -2124,6 +2134,83 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
         .hover_group()
         .arrives_whole()
         .child(stack)
+}
+
+/// `TranscriptImage.vue`'s filled square: the stored image cropped to a tile, with a quiet
+/// skeleton while it loads and `data-state="unavailable"` when it is gone.
+pub(crate) fn media_tile(
+    key: String,
+    s: &AppState,
+    item: &MediaItem,
+    index: usize,
+    gallery: &[MediaItem],
+    mobile: bool,
+) -> El {
+    let c = theme::c();
+    let size = if mobile { 96.0 } else { 112.0 };
+    let label = item
+        .name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "Image".to_owned());
+    let mut frame = el()
+        .key(key)
+        .role("button")
+        .label(format!("View {label}"))
+        .help(label.clone())
+        .focusable(true)
+        .w(size)
+        .h(size)
+        .radius(r::MD)
+        .clip_rounded(r::MD)
+        .fill(c.muted.alpha(0.30))
+        .border(1.0, c.border_60);
+    match s.transcript_image(&item.sha256, item.name.as_deref()) {
+        Some(image) if image.error().is_none() => {
+            let gallery = gallery.to_vec();
+            frame
+                .pixels_fit(image.pixels(), SurfaceFit::Fill)
+                .on_press_tx(move |st: &mut AppState, tx| {
+                    tx.instant();
+                    st.open_media_viewer(gallery.clone(), index);
+                })
+        }
+        other => {
+            let status = s.transcript_media_status(&item.sha256);
+            let unavailable = other.is_some() || status == MediaStatus::Failed;
+            let why = s.transcript_media_error(&item.sha256).unwrap_or_else(|| {
+                if unavailable {
+                    "No longer stored".to_owned()
+                } else {
+                    "Loading".to_owned()
+                }
+            });
+            frame = frame.help(why.clone()).label(format!("{label}: {why}"));
+            if unavailable {
+                let hash = item.sha256.clone();
+                frame
+                    .label(format!("Retry {label}"))
+                    .on_press(move |st: &mut AppState| st.retry_media(&hash))
+                    .center()
+                    .child(
+                        col()
+                            .center()
+                            .gap(4.0)
+                            .child(icon(&icons::IMAGE, 16.0).color(c.text_muted))
+                            .child(
+                                text("Retry")
+                                    .font(ds::ty::caption())
+                                    .color(c.text_muted)
+                                    .single_line(),
+                            ),
+                    )
+            } else {
+                frame
+                    .center()
+                    .child(icon(&icons::IMAGE, 16.0).color(c.text_muted.alpha(0.60)))
+            }
+        }
+    }
 }
 
 fn attachment_chip(key: String, a: &ChatAttachment) -> El {
@@ -2789,6 +2876,7 @@ mod tests {
             &style,
             mobile,
             TranscriptHooks {
+                media: None,
                 key_prefix: "",
                 show_working_dot: true,
                 bot_bubbles: false,

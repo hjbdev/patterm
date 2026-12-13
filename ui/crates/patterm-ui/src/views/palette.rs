@@ -85,6 +85,7 @@ fn glyph_icon(glyph: &PaletteGlyph) -> Option<&'static Icon> {
         PaletteGlyph::Scratchpad => &icons::NOTEBOOK_PEN,
         PaletteGlyph::Worktree => &icons::GIT_BRANCH,
         PaletteGlyph::History => &icons::HISTORY,
+        PaletteGlyph::Media => &icons::IMAGE,
         PaletteGlyph::Folder => &icons::FOLDER,
         PaletteGlyph::Terminal => &icons::SQUARE_TERMINAL,
         PaletteGlyph::GoTo => &icons::ARROW_UP_RIGHT,
@@ -666,6 +667,82 @@ mod tests {
             rt.state.sessions.iter().find(|s| s.id == "sess_rune_spike").map(|s| s.title.as_str()),
             Some("Palette pass")
         );
+    }
+
+    #[test]
+    fn tab_opens_a_drill_row_and_shift_tab_returns_to_the_catalogue() {
+        let mut rt = palette_over_conversation();
+        let model = row_index(&rt, "Model");
+        rt.state.nav.palette.highlighted = model;
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        settle(&mut rt);
+        assert!(
+            matches!(&rt.state.nav.palette.page, PalettePage::Selector { id, .. } if id == "model"),
+            "Tab opens the highlighted selector without running an ordinary row"
+        );
+
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.nav.palette.page, PalettePage::Root);
+        assert!(rt.state.nav.palette.open);
+        assert_eq!(
+            rt.state.nav.palette.highlighted, model,
+            "the row keeps focus"
+        );
+
+        // Tab on an ordinary row leaves the page alone.
+        let ordinary = row_index(&rt, "Open session context");
+        rt.state.nav.palette.highlighted = ordinary;
+        rt.key(KeyEvent {
+            key: Key::Tab,
+            mods: Mods::default(),
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.nav.palette.page, PalettePage::Root);
+        assert!(rt.state.nav.palette.open);
+        assert_eq!(rt.state.nav.palette.highlighted, ordinary);
+    }
+
+    #[test]
+    fn second_ctrl_k_passes_through_to_a_visible_terminal() {
+        let mut state = AppState::demo();
+        state.mobile_screen = MobileScreen::Detail;
+        state.tab = Tab::Terminal;
+        state.selected_pty_id = Some("pty_demo".into());
+        state.open_palette();
+        let ctrl_k = KeyEvent {
+            key: Key::Command('k'),
+            mods: Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        };
+        assert!(state.palette_key(&ctrl_k));
+        assert!(
+            !state.nav.palette.open,
+            "Ctrl+K on the empty catalogue leaves it open over the terminal"
+        );
+
+        // Meta/Command+K never passes through, even with a terminal visible.
+        state.open_palette();
+        let cmd_k = KeyEvent {
+            key: Key::Command('k'),
+            mods: Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        };
+        assert!(state.palette_key(&cmd_k));
+        assert!(!state.nav.palette.open);
     }
 
     fn settle(rt: &mut Runtime<AppState>) {

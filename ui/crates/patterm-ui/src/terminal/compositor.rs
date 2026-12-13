@@ -33,6 +33,16 @@ pub fn cell_metrics_pt(font_pt: f32) -> (f32, f32) {
     (w, h)
 }
 
+/// Mixes `b` into `a` by `amount` (0..=1), per channel.
+fn blend_rgb(a: u32, b: u32, amount: f32) -> u32 {
+    let mix = |sa: u32, sb: u32| {
+        let av = (sa & 0xff) as f32;
+        let bv = (sb & 0xff) as f32;
+        (av + (bv - av) * amount).round().clamp(0.0, 255.0) as u32
+    };
+    (mix(a >> 16, b >> 16) << 16) | (mix(a >> 8, b >> 8) << 8) | mix(a, b)
+}
+
 fn terminal_font() -> &'static Font {
     static FONT: std::sync::OnceLock<Font> = std::sync::OnceLock::new();
     FONT.get_or_init(|| {
@@ -289,6 +299,7 @@ pub struct TerminalCompositor {
     instance_count: u32,
     drew_terminal: bool,
     last_grid_gen: u64,
+    last_ui_rev: u64,
     last_slot_rect: [i32; 4],
     last_scale_key: u32,
     last_font_pt: f32,
@@ -435,6 +446,7 @@ impl TerminalCompositor {
         let origin_key = [origin[0].round() as i32, origin[1].round() as i32];
 
         if self.last_grid_gen == grid.generation
+            && self.last_ui_rev == grid.ui.revision()
             && self.last_slot_rect == rect_key
             && self.last_scale_key == scale_key
             && self.last_font_pt == font_pt
@@ -481,6 +493,23 @@ impl TerminalCompositor {
                 }
                 if cell.flags & FLAG_DIM != 0 {
                     fg_rgb = dim_rgb(fg_rgb);
+                }
+
+                // In-view search marks come first; a mouse selection paints over them, and
+                // a block cursor over both, so each stays legible.
+                if let Some(active) = grid.search_hit(r, c) {
+                    bg_rgb = blend_rgb(
+                        bg_rgb,
+                        if active { 0xfacc15 } else { 0x854d0e },
+                        if active { 0.55 } else { 0.30 },
+                    );
+                }
+                if grid
+                    .ui
+                    .selection
+                    .is_some_and(|selection| selection.contains(r, c))
+                {
+                    bg_rgb = blend_rgb(bg_rgb, 0x3b82f6, 0.45);
                 }
 
                 let is_cursor = grid.cursor.visible
@@ -561,6 +590,7 @@ impl TerminalCompositor {
         }
 
         self.last_grid_gen = grid.generation;
+        self.last_ui_rev = grid.ui.revision();
         self.last_slot_rect = rect_key;
         self.last_scale_key = scale_key;
         self.last_font_pt = font_pt;
@@ -650,6 +680,7 @@ impl<S: TerminalProvider + 'static> Compositor<S> for TerminalCompositor {
     fn release_gpu(&mut self) {
         self.gpu = None;
         self.last_grid_gen = 0;
+        self.last_ui_rev = 0;
         self.instance_count = 0;
         self.drew_terminal = false;
     }

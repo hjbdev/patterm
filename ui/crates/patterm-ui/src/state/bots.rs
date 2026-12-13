@@ -27,6 +27,7 @@ use serde_json::Value;
 use super::types::{BotItem, BotSessionEntry, ChatRow, ConnState};
 use super::{AppState, Tab, url_encode_component, uuid};
 use crate::net::NetCommand;
+use crate::voice::{self, SignalKind};
 
 /// `localMessage`'s ID prefix: a row the server hasn't stored yet.
 const LOCAL_PREFIX: &str = "local:";
@@ -278,6 +279,105 @@ impl TimelinePage {
     }
 }
 
+/// What a bot's voice call is doing, as its pane labels it (`VoicePhase` in
+/// `assistantVoicePhase.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoicePhase {
+    Connecting,
+    Listening,
+    Working,
+    Muted,
+    Ended,
+    Failed,
+}
+
+impl VoicePhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "Connecting…",
+            Self::Listening => "Listening",
+            Self::Working => "Working",
+            Self::Muted => "Muted",
+            Self::Ended => "Voice ended",
+            Self::Failed => "Voice stopped",
+        }
+    }
+
+    /// One line so each state says what it means for the user.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Connecting => "Setting up the call",
+            Self::Listening => "Go ahead, I’m listening",
+            Self::Working => "Codex is on it",
+            Self::Muted => "Your microphone is off",
+            Self::Ended => "Start voice again from the header",
+            Self::Failed => "",
+        }
+    }
+}
+
+/// How a call stands with the browser peer (`VoiceStatus` in `assistantVoice.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VoiceStatus {
+    Connecting,
+    Connected,
+    Ended,
+    Failed,
+}
+
+impl VoiceStatus {
+    pub fn ended(self) -> bool {
+        matches!(self, Self::Ended | Self::Failed)
+    }
+}
+
+/// One voice call the user started from the bot header. A session is single use:
+/// retrying replaces it with a fresh call ID.
+#[derive(Clone, Debug)]
+pub struct VoiceCall {
+    process_id: String,
+    pub id: String,
+    pub bot_id: String,
+    pub status: VoiceStatus,
+    /// A sentence under the status, from the peer, the server or the microphone.
+    pub failure: String,
+    pub muted: bool,
+    /// The last spoken reply (`thread/realtime/transcript/done`).
+    pub caption: String,
+}
+
+impl VoiceCall {
+    fn new(id: String, bot_id: String, process_id: String) -> Self {
+        Self {
+            process_id,
+            id,
+            bot_id,
+            status: VoiceStatus::Connecting,
+            failure: String::new(),
+            muted: false,
+            caption: String::new(),
+        }
+    }
+
+    /// The phase the pane shows, from the call and the bot's turn state.
+    pub fn phase(&self, working: bool) -> VoicePhase {
+        match self.status {
+            VoiceStatus::Failed => VoicePhase::Failed,
+            VoiceStatus::Ended => VoicePhase::Ended,
+            VoiceStatus::Connecting => VoicePhase::Connecting,
+            VoiceStatus::Connected if self.muted => VoicePhase::Muted,
+            VoiceStatus::Connected if working => VoicePhase::Working,
+            VoiceStatus::Connected => VoicePhase::Listening,
+        }
+    }
+
+    /// Whether a settled server event names this call. Servers that predate call
+    /// IDs send none, which still ends the current call.
+    pub fn owns(&self, call_id: Option<&str>) -> bool {
+        call_id.is_none_or(|id| id.is_empty() || id == self.id)
+    }
+}
+
 /// Bots & Assistant state held on `AppState`.
 pub struct BotsState {
     pub bots: Vec<BotItem>,
@@ -294,6 +394,14 @@ pub struct BotsState {
     presence_events: HashMap<String, u64>,
     /// `presence_events` as they stood when the `/api/bots/state` read went out.
     states_seen: Option<HashMap<String, u64>>,
+    /// Relay state events seen per bot, so a `/api/bots/state` snapshot that was
+    /// read before a newer event cannot put back its older voice, Focus or
+    /// process state.
+    relay_events: HashMap<String, u64>,
+    relay_seen: Option<HashMap<String, u64>>,
+    /// Relay states that arrived before `/api/settings/bots` listed their bot.
+    /// The two replies race; a state kept here is applied once the list lands.
+    pending_states: HashMap<String, BotRelayState>,
     pub loading: bool,
     pub error: Option<String>,
     pub composer: TextEdit,
@@ -307,6 +415,10 @@ pub struct BotsState {
     pub avatars: HashMap<String, BotAvatar>,
     /// Focus mode per bot, from its relay state (`relay.focus`): `(allowed, enabled)`.
     pub focus: HashMap<String, (bool, bool)>,
+    /// Whether each bot can take a voice call (`relay.voice.available`).
+    pub voice_available: HashMap<String, bool>,
+    /// The open voice call, whose pane replaces the chat while it is set.
+    pub voice: Option<VoiceCall>,
     /// The header's `⋯` actions menu is open.
     pub menu_open: bool,
     /// A start or restart is in flight (`BotPage.vue` `busy`).
@@ -334,6 +446,9 @@ impl BotsState {
             presences: HashMap::new(),
             presence_events: HashMap::new(),
             states_seen: None,
+            relay_events: HashMap::new(),
+            relay_seen: None,
+            pending_states: HashMap::new(),
             loading: false,
             error: None,
             composer: TextEdit::new(""),
@@ -342,6 +457,8 @@ impl BotsState {
             picker_open: false,
             avatars: HashMap::new(),
             focus: HashMap::new(),
+            voice_available: HashMap::new(),
+            voice: None,
             menu_open: false,
             busy: false,
             work_log_open: false,
@@ -698,6 +815,8 @@ impl BotsState {
         // The assistant first, then this host's bots, then paired hosts'.
         items.sort_by_key(|bot| (!bot.assistant, bot.remote, bot.name.to_ascii_lowercase()));
         self.bots = items;
+        // Relay states that beat the bot list still apply now that it exists.
+        self.apply_pending_states();
 
         if self
             .selected_bot_id
@@ -746,6 +865,7 @@ impl BotsState {
                 item.activity = "dead".into();
             }
         }
+        self.apply_pending_states();
 
         if self
             .selected_bot_id
@@ -762,17 +882,56 @@ impl BotsState {
             .iter_mut()
             .find(|b| bot_ids_match(&b.id, &state.bot_id))
         else {
+            // `/api/bots/state` can answer before `/api/settings/bots`; keep the
+            // state until the bot list catches up rather than dropping voice and
+            // Focus support for the session.
+            self.pending_states.insert(state.bot_id.clone(), state);
             return false;
         };
+        self.pending_states.remove(&item.id);
+        self.pending_states.remove(&state.bot_id);
         let changed_process = item.process_id != state.process_id;
         self.focus
             .insert(item.id.clone(), (state.focus.allowed, state.focus.enabled));
+        self.voice_available
+            .insert(item.id.clone(), state.voice.available);
         item.enabled = state.enabled;
         item.process_id = state.process_id.clone();
         if state.process_id.is_none() && item.activity == "working" {
             item.activity = "idle".into();
         }
         changed_process
+    }
+
+    /// The listed bot a relay state names, so a paired host's unqualified bot ID
+    /// and this host's qualified one share one counter.
+    fn relay_key(&self, bot_id: &str) -> String {
+        self.bots
+            .iter()
+            .find(|bot| bot_ids_match(&bot.id, bot_id))
+            .map(|bot| bot.id.clone())
+            .unwrap_or_else(|| bot_id.to_owned())
+    }
+
+    /// Note a relay state that arrived as an event, so an older
+    /// `/api/bots/state` snapshot cannot overwrite it.
+    fn note_relay_event(&mut self, bot_id: &str) {
+        let key = self.relay_key(bot_id);
+        *self.relay_events.entry(key).or_default() += 1;
+    }
+
+    /// Apply states that raced ahead of the bot list. Each counts as newer than
+    /// any snapshot already in flight.
+    fn apply_pending_states(&mut self) {
+        let pending: Vec<BotRelayState> = self
+            .pending_states
+            .drain()
+            .map(|(_, state)| state)
+            .collect();
+        for state in pending {
+            self.note_relay_event(&state.bot_id);
+            self.apply_live_state(state);
+        }
     }
 
     /// Stamp sends the poll hasn't seen, and flag those waiting past 700ms as slow. Returns
@@ -853,6 +1012,7 @@ impl AppState {
         if !self.bots.states_in_flight && self.bots.states_seen.is_none() {
             self.bots.states_in_flight = true;
             self.bots.states_seen = Some(self.bots.presence_events.clone());
+            self.bots.relay_seen = Some(self.bots.relay_events.clone());
             net.send(NetCommand::HttpGet {
                 id: "bot_states".into(),
                 path: "/api/bots/state".into(),
@@ -878,6 +1038,10 @@ impl AppState {
         self.bots.settings_in_flight = false;
         self.bots.states_in_flight = false;
         self.bots.states_seen = None;
+        self.bots.relay_seen = None;
+        // Counters and raced-ahead states belong to the dropped connection.
+        self.bots.relay_events.clear();
+        self.bots.pending_states.clear();
         self.bots.subscribed_process = None;
         for page in self.bots.pages.values_mut() {
             page.loaded = false;
@@ -902,6 +1066,9 @@ impl AppState {
             self.bots.error = None;
             self.bots.menu_open = false;
             self.bots.work_log_open = false;
+            // Leaving a bot's page unmounts its voice call, releasing the
+            // microphone rather than keeping it in the background.
+            self.end_bot_voice();
         }
         self.ensure_bots_loaded();
         self.bots_ensure_conversation();
@@ -1066,6 +1233,300 @@ impl AppState {
                 m.streaming = false;
             }
         }
+    }
+
+    /// Whether the bot's relay says it can take a voice call
+    /// (`relay.voice.available`): voice is on and it runs a Codex profile.
+    pub fn bot_voice_available(&self, bot_id: &str) -> bool {
+        self.bots
+            .voice_available
+            .get(bot_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// The open voice call, if one is showing.
+    pub fn bot_voice(&self) -> Option<&VoiceCall> {
+        self.bots.voice.as_ref()
+    }
+
+    /// Whether the header can start a call with this bot. A call needs a live
+    /// Codex session and a browser peer; a paired host's bot is set up and
+    /// carried there, which this client cannot do yet.
+    pub fn can_start_bot_voice(&self, bot: &BotItem) -> bool {
+        self.conn == ConnState::Live
+            && !bot.remote
+            && bot.host.is_none()
+            && bot.enabled
+            && bot.process_id.is_some()
+            && self.bot_voice_available(&bot.id)
+    }
+
+    /// The header's voice button: open the call pane and start a call, or close
+    /// the open one (`mode = mode === 'voice' ? 'chat' : 'voice'`).
+    pub fn toggle_bot_voice(&mut self) {
+        if self.bots.voice.is_some() {
+            self.end_bot_voice();
+        } else {
+            self.start_bot_voice();
+        }
+    }
+
+    fn start_bot_voice(&mut self) {
+        let Some(bot) = self.bots.selected() else {
+            return;
+        };
+        if self.bots.voice.is_some() || !self.can_start_bot_voice(bot) {
+            return;
+        }
+        let bot_id = bot.id.clone();
+        let Some(process_id) = bot.process_id.clone() else { return };
+        // The root poll closes a call whose bot is no longer the selected one;
+        // pin the selection before the call exists.
+        self.bots.selected_bot_id = Some(bot_id.clone());
+        let call = VoiceCall::new(uuid::new_v4(), bot_id, process_id);
+        let call_id = call.id.clone();
+        self.bots.voice = Some(call);
+        if let Err(detail) = voice::start(call_id.clone()) {
+            self.voice_fail(&call_id, detail);
+        }
+    }
+
+    /// End voice: release the microphone and peer, then hang up on the server.
+    /// The pane closes, as `@end` returns the bot page to chat.
+    pub fn end_bot_voice(&mut self) {
+        let Some(call) = self.bots.voice.take() else {
+            return;
+        };
+        voice::end();
+        self.send_voice_stop(&call.id);
+    }
+
+    /// Try again with a fresh session; a Patterm call is single use.
+    pub fn retry_bot_voice(&mut self) {
+        if let Some(call) = self.bots.voice.take() {
+            voice::end();
+            self.send_voice_stop(&call.id);
+        }
+        self.start_bot_voice();
+    }
+
+    /// Mute or unmute the microphone. Only a connected call can mute, matching
+    /// the disabled Mute button before the peer connects.
+    pub fn toggle_bot_voice_mute(&mut self) {
+        let Some(call) = self.bots.voice.as_mut() else {
+            return;
+        };
+        if call.status != VoiceStatus::Connected {
+            return;
+        }
+        call.muted = !call.muted;
+        voice::set_muted(call.muted);
+    }
+
+    /// Hang up a call that failed locally and keep it for Retry.
+    fn voice_fail(&mut self, call_id: &str, detail: impl Into<String>) {
+        let detail = detail.into();
+        let Some(call) = self.bots.voice.as_mut().filter(|c| c.id == call_id) else {
+            return;
+        };
+        if call.status == VoiceStatus::Failed {
+            return;
+        }
+        call.status = VoiceStatus::Failed;
+        call.failure = detail;
+        call.muted = false;
+        // The browser owns the microphone; drop it at once rather than leaving
+        // it open behind a failed call.
+        voice::end();
+        self.send_voice_stop(call_id);
+    }
+
+    fn send_voice_stop(&self, call_id: &str) {
+        let Some(net) = self.net.clone() else {
+            return;
+        };
+        net.send(NetCommand::HttpPost {
+            id: format!("voice_stop:{call_id}"),
+            path: "/api/bots/voice/stop".into(),
+            body: Some(serde_json::json!({ "call_id": call_id })),
+        });
+    }
+
+    /// Relay the browser's offer, which names the call, to the bot's relay.
+    fn voice_send_start(&mut self, call_id: &str, sdp: String) {
+        let Some(call) = self.bots.voice.as_ref().filter(|c| c.id == call_id) else {
+            return;
+        };
+        if call.status.ended() { return; }
+        let Some(net) = self.net.clone() else {
+            self.voice_fail(call_id, "Patterm is not connected.");
+            return;
+        };
+        let arguments = serde_json::json!({
+            "bot_id": call.bot_id,
+            "call_id": call_id,
+            "sdp": sdp,
+            "process_id": call.process_id,
+        });
+        net.send(NetCommand::Rpc {
+            id: format!("voice_start:{call_id}"),
+            tool: "patterm:voice:start".into(),
+            arguments,
+        });
+    }
+
+    fn voice_on_start_reply(
+        &mut self,
+        call_id: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        let Some(call) = self.bots.voice.as_ref().filter(|c| c.id == call_id) else {
+            return;
+        };
+        // A call cancelled while it connected must not be reopened by a late
+        // reply.
+        if call.status.ended() {
+            return;
+        }
+        if !ok {
+            self.voice_fail(
+                call_id,
+                error.unwrap_or_else(|| "The voice call could not start.".into()),
+            );
+            return;
+        }
+        let sdp = result
+            .as_ref()
+            .and_then(|value| value.get("sdp"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        match sdp {
+            Some(sdp) => voice::accept(call_id, sdp),
+            None => {
+                let name = self
+                    .bots
+                    .bots
+                    .iter()
+                    .find(|bot| bot.id == call.bot_id)
+                    .map(|bot| bot.name.clone())
+                    .unwrap_or_else(|| "The bot".into());
+                self.voice_fail(call_id, format!("{name} did not answer the voice call"));
+            }
+        }
+    }
+
+    /// Apply one browser-peer signal. A signal for another call, or a newer one,
+    /// is ignored.
+    fn apply_voice_signal(&mut self, signal: voice::Signal) -> bool {
+        if self
+            .bots
+            .voice
+            .as_ref()
+            .is_none_or(|call| call.id != signal.call_id)
+        {
+            return false;
+        }
+        match signal.kind {
+            SignalKind::Offer(sdp) => self.voice_send_start(&signal.call_id.clone(), sdp),
+            SignalKind::Connected => {
+                if let Some(call) = self
+                    .bots
+                    .voice
+                    .as_mut()
+                    .filter(|call| call.id == signal.call_id && !call.status.ended())
+                {
+                    call.status = VoiceStatus::Connected;
+                    call.failure.clear();
+                }
+            }
+            SignalKind::Connecting => {
+                if let Some(call) = self.bots.voice.as_mut().filter(|call| {
+                    call.id == signal.call_id && call.status == VoiceStatus::Connected
+                }) {
+                    call.status = VoiceStatus::Connecting;
+                }
+            }
+            SignalKind::Failed(detail) => self.voice_fail(&signal.call_id, detail),
+        }
+        true
+    }
+
+    /// `thread/realtime/*`: the last spoken line, a failure, and the server
+    /// ending this call.
+    fn bots_on_realtime(&mut self, payload: &Value) {
+        let Some(bot_id) = payload.get("bot_id").and_then(Value::as_str) else {
+            return;
+        };
+        let Some(method) = payload.get("method").and_then(Value::as_str) else {
+            return;
+        };
+        let params = payload.get("params").cloned().unwrap_or(Value::Null);
+        let mut hang_up: Option<String> = None;
+        {
+            let Some(call) = self
+                .bots
+                .voice
+                .as_mut()
+                .filter(|call| call.bot_id == bot_id)
+            else {
+                return;
+            };
+            if !call.owns(params.get("call_id").and_then(Value::as_str)) {
+                return;
+            }
+            match method {
+                "thread/realtime/transcript/done" => {
+                    if let Some(text) = params.get("text").and_then(Value::as_str)
+                        && !text.trim().is_empty()
+                    {
+                        call.caption = text.trim().to_owned();
+                    }
+                }
+                "thread/realtime/error" => {
+                    if let Some(message) = params.get("message").and_then(Value::as_str)
+                        && !message.trim().is_empty()
+                    {
+                        call.failure = message.trim().to_owned();
+                    }
+                }
+                "thread/realtime/closed" => {
+                    // A close for a failed call leaves the failure showing so
+                    // Retry still explains what happened.
+                    if call.status != VoiceStatus::Failed {
+                        call.status = VoiceStatus::Ended;
+                    }
+                    call.muted = false;
+                    hang_up = Some(call.id.clone());
+                }
+                _ => {}
+            }
+        }
+        if let Some(call_id) = hang_up {
+            voice::end();
+            self.send_voice_stop(&call_id);
+        }
+    }
+
+    /// A call survives only while its bot is live with voice. Losing voice, a
+    /// restart or a stopped session closes the pane and releases the microphone.
+    fn voice_reconcile(&mut self) -> bool {
+        let Some(call) = self.bots.voice.as_ref() else { return false };
+        if self.bots.bots.iter().any(|bot| {
+            bot.id == call.bot_id && bot.enabled && !bot.remote && bot.host.is_none()
+                && bot.process_id.as_ref() == Some(&call.process_id)
+                && self.bot_voice_available(&bot.id)
+        }) {
+            return false;
+        }
+        // Closing the pane hangs up locally; the server reconciles its own call.
+        if let Some(call) = self.bots.voice.take() {
+            voice::end();
+            self.send_voice_stop(&call.id);
+        }
+        true
     }
 
     /// Open the session context beside the bot (`openPeek({ kind: 'context' })`).
@@ -1311,11 +1772,20 @@ impl AppState {
     /// Flag sends still waiting past 700ms as slow (`Sending…`) and ask to be woken for the
     /// next one due. Wire from `AppState::poll`: `changed |= self.bots_poll(now, tx);`.
     pub fn bots_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
-        let (changed, next) = self.bots.poll_sends(now);
+        let mut changed = self.voice_reconcile();
+        // The browser peer reports connection changes asynchronously; drain them
+        // here rather than wiring a second waker.
+        for signal in voice::drain() {
+            changed |= self.apply_voice_signal(signal);
+        }
+        let (send_changed, next) = self.bots.poll_sends(now);
         if let Some(due) = next {
             tx.wake_at(due);
         }
-        changed
+        if self.bots.voice.as_ref().is_some_and(|c| !c.status.ended()) {
+            tx.wake_after(std::time::Duration::from_millis(250));
+        }
+        changed || send_changed
     }
 
     pub(crate) fn bots_on_net_reply(
@@ -1325,6 +1795,11 @@ impl AppState {
         result: Option<Value>,
         error: Option<String>,
     ) {
+        if let Some(call_id) = id.strip_prefix("voice_start:") {
+            self.voice_on_start_reply(call_id, ok, result, error);
+            return;
+        }
+
         if id == "bot_settings" {
             self.bots.settings_in_flight = false;
             self.bots.loading = false;
@@ -1345,16 +1820,27 @@ impl AppState {
         if id == "bot_states" {
             self.bots.states_in_flight = false;
             let seen = self.bots.states_seen.clone().unwrap_or_default();
+            let relay_seen = self.bots.relay_seen.clone().unwrap_or_default();
             match result.filter(|_| ok) {
                 Some(value) => {
                     let (states, presences) = parse_states(&value);
                     for state in states {
+                        // A pushed state that landed while the read was out is
+                        // newer than this snapshot; keep it.
+                        let key = self.bots.relay_key(&state.bot_id);
+                        let now = self.bots.relay_events.get(&key).copied().unwrap_or(0);
+                        if now != relay_seen.get(&key).copied().unwrap_or(0) {
+                            continue;
+                        }
                         self.bots.apply_live_state(state);
                     }
                     self.bots.apply_presence_snapshot(presences, &seen);
                 }
                 // Without the snapshot the bots keep their last events; read again next time.
-                None => self.bots.states_seen = None,
+                None => {
+                    self.bots.states_seen = None;
+                    self.bots.relay_seen = None;
+                }
             }
             return;
         }
@@ -1459,6 +1945,7 @@ impl AppState {
                 if let Some(state) =
                     result.and_then(|value| serde_json::from_value::<BotRelayState>(value).ok())
                 {
+                    self.bots.note_relay_event(&state.bot_id);
                     self.bots.apply_live_state(state);
                 }
             } else {
@@ -1486,6 +1973,7 @@ impl AppState {
                     .get("state")
                     .and_then(|v| serde_json::from_value::<BotRelayState>(v.clone()).ok());
                 if let Some(state) = state {
+                    self.bots.note_relay_event(&state.bot_id);
                     let changed_process = self.bots.apply_live_state(state);
                     if changed_process
                         && self
@@ -1510,7 +1998,7 @@ impl AppState {
                     self.bots.apply_presence(presence);
                 }
             }
-            // `realtime` belongs to voice calls, which this client doesn't hold.
+            "realtime" => self.bots_on_realtime(&payload),
             _ => {}
         }
         true
@@ -2614,5 +3102,243 @@ mod tests {
     fn remote_assistant_matches_unqualified_state() {
         assert!(bot_ids_match("workstation:assistant", "assistant"));
         assert!(!bot_ids_match("workstation:sentinel", "assistant"));
+    }
+
+    fn voice_call(id: &str) -> VoiceCall {
+        VoiceCall::new(id.into(), "assistant".into(), "bot_proc_assistant".into())
+    }
+
+    fn connected_voice(id: &str) -> VoiceCall {
+        let mut call = voice_call(id);
+        call.status = VoiceStatus::Connected;
+        call
+    }
+
+    #[test]
+    fn voice_phase_follows_connection_mute_and_work() {
+        let mut call = voice_call("call-1");
+        assert_eq!(call.phase(false), VoicePhase::Connecting);
+        assert_eq!(VoicePhase::Connecting.label(), "Connecting…");
+        call.status = VoiceStatus::Connected;
+        assert_eq!(call.phase(false), VoicePhase::Listening);
+        assert_eq!(call.phase(true), VoicePhase::Working);
+        call.muted = true;
+        assert_eq!(call.phase(true), VoicePhase::Muted, "the user's mute wins");
+        assert_eq!(VoicePhase::Muted.hint(), "Your microphone is off");
+        call.status = VoiceStatus::Failed;
+        call.muted = false;
+        assert_eq!(call.phase(true), VoicePhase::Failed);
+        assert_eq!(VoicePhase::Failed.label(), "Voice stopped");
+        call.status = VoiceStatus::Ended;
+        assert_eq!(call.phase(false), VoicePhase::Ended);
+    }
+
+    #[test]
+    fn a_late_server_close_cannot_end_a_newer_call() {
+        let mut app = AppState::demo();
+        app.bots.voice = Some(connected_voice("new-call"));
+        app.bots_on_server_push(
+            "assistant-event",
+            serde_json::json!({
+                "type": "realtime", "bot_id": "assistant",
+                "method": "thread/realtime/closed",
+                "params": { "call_id": "old-call" }
+            }),
+        );
+        assert_eq!(
+            app.bots.voice.as_ref().unwrap().status,
+            VoiceStatus::Connected,
+            "an older call's close is ignored"
+        );
+
+        app.bots_on_server_push(
+            "assistant-event",
+            serde_json::json!({
+                "type": "realtime", "bot_id": "assistant",
+                "method": "thread/realtime/closed",
+                "params": { "call_id": "new-call" }
+            }),
+        );
+        assert_eq!(app.bots.voice.as_ref().unwrap().status, VoiceStatus::Ended);
+    }
+
+    #[test]
+    fn voice_transcript_and_errors_land_on_the_open_call() {
+        let mut app = AppState::demo();
+        app.bots.voice = Some(connected_voice("call-1"));
+        app.bots_on_server_push(
+            "assistant-event",
+            serde_json::json!({
+                "type": "realtime", "bot_id": "assistant",
+                "method": "thread/realtime/transcript/done",
+                "params": { "text": "  I shipped it.  " }
+            }),
+        );
+        let call = app.bots.voice.as_ref().unwrap();
+        assert_eq!(call.caption, "I shipped it.");
+        assert_eq!(call.status, VoiceStatus::Connected);
+
+        app.bots_on_server_push(
+            "assistant-event",
+            serde_json::json!({
+                "type": "realtime", "bot_id": "assistant",
+                "method": "thread/realtime/error",
+                "params": { "message": "The realtime session failed" }
+            }),
+        );
+        let call = app.bots.voice.as_ref().unwrap();
+        assert_eq!(call.failure, "The realtime session failed");
+        assert_eq!(
+            call.status,
+            VoiceStatus::Connected,
+            "a reported error does not hang up by itself"
+        );
+
+        // Another bot's events never touch this call.
+        app.bots_on_server_push(
+            "assistant-event",
+            serde_json::json!({
+                "type": "realtime", "bot_id": "catwalk",
+                "method": "thread/realtime/error",
+                "params": { "message": "other bot" }
+            }),
+        );
+        assert_eq!(
+            app.bots.voice.as_ref().unwrap().failure,
+            "The realtime session failed"
+        );
+    }
+
+    #[test]
+    fn a_call_without_an_answer_fails_with_the_bot_name() {
+        let mut app = AppState::demo();
+        app.bots.voice = Some(voice_call("call-1"));
+        app.voice_on_start_reply(
+            "call-1",
+            true,
+            Some(serde_json::json!({ "sdp": null })),
+            None,
+        );
+        let call = app.bots.voice.as_ref().unwrap();
+        assert_eq!(call.status, VoiceStatus::Failed);
+        assert!(
+            call.failure.contains("Patterm Assistant"),
+            "{}",
+            call.failure
+        );
+        assert!(call.failure.contains("did not answer"), "{}", call.failure);
+    }
+
+    #[test]
+    fn a_start_error_fails_the_call_and_releases_it() {
+        let mut app = AppState::demo();
+        app.bots.voice = Some(voice_call("call-1"));
+        app.voice_on_start_reply(
+            "call-1",
+            false,
+            None,
+            Some("Microphone access was not allowed".into()),
+        );
+        let call = app.bots.voice.as_ref().unwrap();
+        assert_eq!(call.status, VoiceStatus::Failed);
+        assert!(call.failure.contains("microphone") || call.failure.contains("Microphone"));
+    }
+
+    #[test]
+    fn replacing_the_bot_process_ends_voice() {
+        let mut app = AppState::demo();
+        app.bots.voice_available.insert("assistant".into(), true);
+        app.bots.voice = Some(connected_voice("call-1"));
+        app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap().process_id = Some("replacement".into());
+        assert!(app.voice_reconcile());
+        assert!(app.bots.voice.is_none());
+    }
+
+    #[test]
+    fn losing_voice_or_a_stopped_bot_closes_the_pane() {
+        let mut app = AppState::demo();
+        app.bots.voice_available.insert("assistant".into(), true);
+        app.bots.voice = Some(connected_voice("call-1"));
+        assert!(!app.voice_reconcile(), "live with voice keeps the call");
+
+        app.bots.voice_available.insert("assistant".into(), false);
+        assert!(app.voice_reconcile());
+        assert!(app.bots.voice.is_none());
+    }
+
+    #[test]
+    fn relay_state_that_beats_the_bot_list_is_applied_when_it_lands() {
+        let mut state = BotsState::live();
+        let value = serde_json::json!({ "bots": [{
+            "bot_id": "newbot", "enabled": true, "process_id": "p1",
+            "voice": { "available": true, "active": false },
+            "focus": { "enabled": false, "since": null, "pending": 0, "allowed": true }
+        }], "presences": [] });
+        let (states, _) = parse_states(&value);
+        assert!(!state.apply_live_state(states[0].clone()));
+        assert!(
+            !state.voice_available.contains_key("newbot"),
+            "nothing is listed yet, so the state waits"
+        );
+
+        let mut item = BotsState::demo().bots[0].clone();
+        item.id = "newbot".into();
+        state.bots.push(item);
+        state.apply_pending_states();
+        assert_eq!(state.voice_available.get("newbot"), Some(&true));
+        assert_eq!(
+            state
+                .bots
+                .iter()
+                .find(|bot| bot.id == "newbot")
+                .and_then(|bot| bot.process_id.as_deref()),
+            Some("p1")
+        );
+    }
+
+    #[test]
+    fn a_newer_push_state_beats_an_older_snapshot() {
+        let mut app = AppState::demo();
+        app.bots.relay_seen = Some(app.bots.relay_events.clone());
+        app.bots_on_server_push(
+            "assistant-event",
+            serde_json::json!({ "type": "state", "state": {
+                "bot_id": "assistant", "enabled": true, "process_id": "p1",
+                "voice": { "available": true, "active": true },
+                "focus": { "enabled": false, "since": null, "pending": 0, "allowed": true }
+            }}),
+        );
+        assert!(app.bot_voice_available("assistant"));
+
+        app.bots_on_net_reply(
+            "bot_states",
+            true,
+            Some(serde_json::json!({ "bots": [{
+                "bot_id": "assistant", "enabled": true, "process_id": "p1",
+                "voice": { "available": false, "active": false },
+                "focus": { "enabled": false, "since": null, "pending": 0, "allowed": true }
+            }], "presences": [] })),
+            None,
+        );
+        assert!(
+            app.bot_voice_available("assistant"),
+            "the snapshot read before the push cannot turn voice off"
+        );
+    }
+
+    #[test]
+    fn only_muting_a_connected_call_is_allowed() {
+        let mut app = AppState::demo();
+        app.bots.voice = Some(voice_call("call-1"));
+        app.toggle_bot_voice_mute();
+        assert!(
+            !app.bots.voice.as_ref().unwrap().muted,
+            "Mute is disabled until the peer connects"
+        );
+        app.bots.voice.as_mut().unwrap().status = VoiceStatus::Connected;
+        app.toggle_bot_voice_mute();
+        assert!(app.bots.voice.as_ref().unwrap().muted);
+        app.toggle_bot_voice_mute();
+        assert!(!app.bots.voice.as_ref().unwrap().muted);
     }
 }

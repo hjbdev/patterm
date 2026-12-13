@@ -226,10 +226,23 @@ fn phone_list_header(
         .center_y()
         .children(back)
         .child(heading)
-        .child(spacer())
-        .child(phone_action("mobile-search", &icons::SEARCH, "Search or jump to", false, |st| {
-            st.open_palette()
+        .children(has_back.then(|| {
+            phone_action(
+                "mobile-project-actions",
+                &icons::MORE,
+                "Project actions",
+                false,
+                |st| st.project_menu_open = true,
+            )
         }))
+        .child(spacer())
+        .child(phone_action(
+            "mobile-search",
+            &icons::SEARCH,
+            "Search or jump to",
+            false,
+            |st| st.open_palette(),
+        ))
         .child(phone_bell(s))
         .child(new)
 }
@@ -850,7 +863,13 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let scope: Vec<&SessionEntry> = s
         .sessions
         .iter()
-        .filter(|sess| all || pid.as_deref() == Some(sess.project_id.as_str()))
+        .filter(|sess| {
+            if all {
+                !s.project_snoozed(&sess.project_id)
+            } else {
+                pid.as_deref() == Some(sess.project_id.as_str())
+            }
+        })
         .collect();
     let waiting = AppState::family_roots(&scope)
         .into_iter()
@@ -900,6 +919,9 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         });
 
     let mut rows = col().key("m-thread-rows").w_full().px(2.0).gap(2.0);
+    if all {
+        rows = rows.children(super::sidebar::snoozed_projects(s));
+    }
     // Grouped by day, the first day's line holds Needs you.
     let by_day = sections.iter().any(|x| x.day.is_some());
     if !by_day {
@@ -1356,10 +1378,17 @@ fn context_section(s: &AppState) -> El {
         .pb(24.0)
         .scroll(ScrollSpec::default())
         .child(library_overline("Project", 8.0))
-        .children((!personal).then(|| page(ProjectPageKind::Worktrees, &icons::FOLDER_GIT_2, worktrees)))
+        .children(
+            (!personal).then(|| page(ProjectPageKind::Worktrees, &icons::FOLDER_GIT_2, worktrees)),
+        )
         .child(page(ProjectPageKind::History, &icons::HISTORY, 0))
+        .child(page(ProjectPageKind::Media, &icons::IMAGE, 0))
         .child(page(ProjectPageKind::Todos, &icons::LIST_TODO, todos))
-        .child(page(ProjectPageKind::Scratchpads, &icons::NOTEBOOK_PEN, pads))
+        .child(page(
+            ProjectPageKind::Scratchpads,
+            &icons::NOTEBOOK_PEN,
+            pads,
+        ))
         .child(library_row(
             "ctx-open-terminals",
             &icons::SQUARE_TERMINAL,
@@ -1577,84 +1606,10 @@ fn bottom_nav(s: &AppState, bottom_pad: f32) -> El {
 }
 
 fn project_sheet(s: &AppState, bottom_pad: f32) -> El {
-    let c = theme::c();
-    let active_proj = s.selected_project_id.as_deref();
-    let items: Vec<El> = s
-        .projects
-        .iter()
-        .map(|p| {
-            let selected = active_proj == Some(p.id.as_str());
-            let id = p.id.clone();
-            let count = s
-                .sessions
-                .iter()
-                .filter(|sess| sess.project_id == p.id)
-                .count();
-            row()
-                .key(format!("sheet-proj-{}", p.id))
-                .role("button")
-                .label(p.name.clone())
-                .w_full()
-                .min_h(48.0)
-                .px(10.0)
-                .gap(10.0)
-                .radius(10.0)
-                .center_y()
-                .fill(if selected { c.row_active } else { rune::Color::TRANSPARENT })
-                .hover_fill(if selected { c.row_active } else { c.row_hover })
-                .press_fill(c.row_active)
-                .on_press_tx(move |st: &mut AppState, tx| {
-                    tx.instant();
-                    st.select_project(&id);
-                    st.open_mobile_home();
-                })
-                .child(components::project_logo(s, p, 26.0))
-                .child(
-                    text(p.name.clone())
-                        .font(TextStyle::new(14.5, if selected { 540.0 } else { 440.0 }).lh(20.0))
-                        .color(c.primary)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .children(p.host.as_ref().map(|h| components::host_badge(h)))
-                .children((count > 0).then(|| {
-                    text(format!("{count}"))
-                        .font(TextStyle::new(12.5, 440.0).lh(16.0))
-                        .color(c.text_muted)
-                        .single_line()
-                }))
-                .children(selected.then(|| icon(&icons::CHECK, 15.0).color(c.primary)))
-        })
-        .chain(std::iter::once(
-            row()
-                .key("sheet-new-project")
-                .role("button")
-                .label("New project")
-                .w_full()
-                .min_h(46.0)
-                .px(10.0)
-                .gap(9.0)
-                .radius(10.0)
-                .center_y()
-                .hover_fill(c.row_hover)
-                .on_press(|st: &mut AppState| {
-                    st.project_menu_open = false;
-                    st.open_new_project();
-                })
-                .child(icon(&icons::PLUS, 15.0).color(c.text_muted))
-                .child(
-                    text("New project…")
-                        .font(TextStyle::new(13.5, 460.0).lh(17.0))
-                        .color(c.text_soft)
-                        .single_line(),
-                ),
-        ))
-        .collect();
-
+    let items = vec![super::sidebar::project_actions(s, true)];
     components::bottom_sheet(
         "mobile-proj",
-        "Projects",
+        "Project actions",
         bottom_pad,
         |st: &mut AppState| st.project_menu_open = false,
         items,

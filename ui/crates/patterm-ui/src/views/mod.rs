@@ -8,6 +8,7 @@ pub mod context_sidebar;
 pub mod conversation_cards;
 pub mod diff;
 pub mod figure;
+pub mod gallery;
 pub mod launch;
 pub mod mobile;
 pub mod new_conversation;
@@ -86,6 +87,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 
     launch::mount_new_project(s, kit, mobile, &mut layer);
     launch::mount_new_agent(s, kit, mobile, &mut layer);
+    sidebar::mount_project_dialogs(s, kit, mobile, &mut layer);
     launch::mount_confirm(s, kit, mobile, &mut layer);
     settings::mount_modals(s, kit, mobile, &mut layer);
     routines::mount_dialogs(s, kit, mobile, &mut layer);

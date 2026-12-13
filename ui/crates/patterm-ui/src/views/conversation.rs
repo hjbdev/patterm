@@ -1,13 +1,17 @@
 //! Streaming agent conversation view styled after Patterm's Vue transcript & floating composer.
 
 use patterm_protocol::context::{ScratchpadStatus, TodoStatus};
-use rune::{Color, Cx, El, GrowthSpec, Icon, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune::{
+    Color, Cx, El, GrowthSpec, Icon, Key, KeyEvent, ScrollSpec, SurfaceFit, TextStyle, col, el,
+    icon, row, spacer, text,
+};
 use rune_kit::{Kit, Placement, TextInput};
 
 use crate::components;
 use crate::components::chips::context_chip_state;
 use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 use crate::ds::{r, sz, ty};
+use crate::state::images::{MediaItem, MediaStatus, conversation_media};
 use crate::state::palette::{AddStep, ContextPopover};
 use crate::state::shell::MobileSection;
 use crate::state::{AppState, SessionEntry};
@@ -31,8 +35,11 @@ pub fn view(
 
     let md_style = crate::ds::kit::conversation_markdown_style(k, s.conversation_size(mobile));
     let items: Vec<TranscriptItem<'_>> = s
-        .transcript_rows()
+        .conversation
+        .older
+        .rows
         .iter()
+        .chain(s.transcript_rows())
         .map(|row| {
             let send = if let Some(err) = s.conversation.send_failure(&row.id) {
                 SendDelivery::Failed(err)
@@ -44,12 +51,18 @@ pub fn view(
             TranscriptItem { row, send }
         })
         .collect();
+    let gallery = s
+        .conversation
+        .snapshot()
+        .map(|snapshot| conversation_media(&snapshot.messages))
+        .unwrap_or_default();
     let grouped_rows = transcript::render_grouped(
         &items,
         &s.expanded_rows,
         &md_style,
         mobile,
         TranscriptHooks {
+            media: Some((s, &gallery)),
             key_prefix: "",
             show_working_dot: true,
             bot_bubbles: false,
@@ -74,50 +87,60 @@ pub fn view(
                 .child(text(err.clone()).font(ty::body()).color(c.danger).wrap())
         });
 
-    let scroll = col()
-        .key(TRANSCRIPT_SCROLL)
-        .grow(1.0)
-        .min_w(0.0)
-        .min_h(0.0)
-        .w_full()
-        .scroll(ScrollSpec::stick_bottom())
-        .on_scroll_tail_gap_if(120.0, |st: &mut AppState, far| {
-            let changed = st.nav.transcript_far != far;
-            st.nav.transcript_far = far;
-            changed
-        })
-        .child(
-            col()
-                .key("conv-transcript-col")
-                .w_full()
-                .max_w(s.conversation_width())
-                .self_center()
-                .px(16.0)
-                // `ConversationTranscript.vue:271-272`: `pt-6 pb-6`; rows carry their own
-                // `pb-3`/`pb-5` rhythm instead of a uniform gap.
-                .pt(24.0)
-                .pb(24.0)
-                .animated_changes()
-                .growth(GrowthSpec::default())
-                .children(error_notice)
-                .children(s.conversation.snapshot().and_then(|snapshot| {
-                    let cursor = snapshot.history_cursor.as_deref()?;
-                    cursor.starts_with("patterm-window:").then(|| {
-                        let label = "Load earlier messages";
+    let scroll =
+        col()
+            .key(TRANSCRIPT_SCROLL)
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .w_full()
+            .scroll(ScrollSpec::stick_bottom())
+            .on_scroll_tail_gap_if(120.0, |st: &mut AppState, far| {
+                let changed = st.nav.transcript_far != far;
+                st.nav.transcript_far = far;
+                changed
+            })
+            .child(
+                col()
+                    .key("conv-transcript-col")
+                    .w_full()
+                    .max_w(s.conversation_width())
+                    .self_center()
+                    .px(16.0)
+                    // `ConversationTranscript.vue:271-272`: `pt-6 pb-6`; rows carry their own
+                    // `pb-3`/`pb-5` rhythm instead of a uniform gap.
+                    .pt(24.0)
+                    .pb(24.0)
+                    .animated_changes()
+                    .growth(GrowthSpec::default())
+                    .children(error_notice)
+                    .children(s.conversation.older.cursor.as_ref().map(|_| {
+                        let older = &s.conversation.older;
+                        let label = if older.pending.is_some() {
+                            "Loading earlier messages…"
+                        } else if older.error.is_some() {
+                            "Retry loading earlier messages"
+                        } else {
+                            "Load earlier messages"
+                        };
                         list_row("conv-earlier".into(), label.into(), mobile)
                             .center()
-                            .on_press_tx(|st: &mut AppState, tx| {
-                                tx.instant();
-                                if !st.conversation.reading {
-                                    st.refresh_conversation();
+                            .on_visible(|st: &mut AppState, visible, _| {
+                                if visible && st.conversation.older.error.is_none() {
+                                    st.load_older_rows();
                                 }
                             })
+                            .on_press(|st: &mut AppState| st.load_older_rows())
                             .child(row_label(label.into(), c.text_muted))
-                    })
-                }))
-                .children(grouped_rows),
-        );
-
+                    }))
+                    .children(
+                        s.conversation.older.error.as_ref().map(|message| {
+                            text(message.clone()).role("alert").color(c.danger).wrap()
+                        }),
+                    )
+                    .children(grouped_rows)
+                    .children(media_section(s, mobile, &gallery)),
+            );
     let transcript = col()
         .key("conv-transcript")
         .grow(1.0)
@@ -153,8 +176,24 @@ pub fn view(
         .min_h(0.0)
         .w_full()
         .child(transcript)
+        .children(
+            if mobile
+                && s.conversation.answered_interaction
+                && drawer.is_none()
+                && !s.conversation_ended()
+                && !conversation_cards::docked(s, mobile)
+            {
+                components::next_waiting_pill(s)
+            } else {
+                None
+            },
+        )
         .child(composer_region)
         .children(drawer);
+
+    if let Some(viewer) = media_viewer(s, k, cx, mobile) {
+        layer.push(viewer);
+    }
 
     col()
         .key("conv-pane")
@@ -1092,6 +1131,341 @@ fn context_popover(
         .build(k, layer)
 }
 
+/// Attachments appear on their user turn. Tool images remain accessible even
+/// when their group is folded.
+fn media_section(s: &AppState, mobile: bool, gallery: &[MediaItem]) -> Option<El> {
+    let items: Vec<_> = gallery
+        .iter()
+        .enumerate()
+        .filter(|(_, image)| image.caption.is_some())
+        .collect();
+    let figures = html_figure_count(s);
+    if items.is_empty() && figures == 0 {
+        return None;
+    }
+    let c = theme::c();
+    let count = items.len();
+    let mut section = col()
+        .key("conv-media")
+        .w_full()
+        .min_w(0.0)
+        .mt(10.0)
+        .gap(8.0);
+    if count > 0 {
+        section = section
+            .child(
+                row()
+                    .key("conv-media-head")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(icon(&icons::IMAGE, 13.0).color(c.text_muted))
+                    .child(
+                        text(if count == 1 {
+                            "Image in this conversation".to_owned()
+                        } else {
+                            format!("{count} images in this conversation")
+                        })
+                        .font(ty::caption())
+                        .color(c.text_muted)
+                        .single_line(),
+                    ),
+            )
+            .child(
+                row()
+                    .key("conv-media-grid")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .children(items.iter().map(|&(index, item)| {
+                        transcript::media_tile(
+                            format!("conv-media-{}", item.sha256),
+                            s,
+                            item,
+                            index,
+                            gallery,
+                            mobile,
+                        )
+                    })),
+            );
+    }
+    if figures > 0 {
+        section = section.child(
+            row()
+                .key("conv-figures-unavailable")
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(8.0)
+                .gap(8.0)
+                .radius(r::MD)
+                .items_start()
+                .fill(c.muted.alpha(0.30))
+                .border(1.0, c.border_subtle)
+                .child(icon(&icons::CUBE, 14.0).color(c.text_muted))
+                .child(
+                    text(format!(
+                        "{} HTML {} in this conversation. Rune never runs agent HTML in this client; open the conversation in Patterm's desktop or browser app to view {}.",
+                        figures,
+                        if figures == 1 { "figure" } else { "figures" },
+                        if figures == 1 { "it" } else { "them" },
+                    ))
+                    .font(ty::caption())
+                    .color(c.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+                ),
+        );
+    }
+    Some(section)
+}
+
+/// `html_render` calls that produced a page, which this client will not execute.
+fn html_figure_count(s: &AppState) -> usize {
+    let Some(snapshot) = s.conversation.snapshot() else {
+        return 0;
+    };
+    snapshot
+        .messages
+        .iter()
+        .filter(|message| {
+            message.tool.as_ref().is_some_and(|tool| {
+                let name = tool.name.to_ascii_lowercase();
+                name.contains("html_render") || name.contains("html.render")
+            })
+        })
+        .count()
+}
+
+fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> Option<El> {
+    let owner = s.active_agent_process_id().map(str::to_owned);
+    let viewer = s.media_viewer(owner.as_deref())?;
+    let item = viewer.items.get(viewer.index)?.clone();
+    let c = theme::c();
+    let (window_w, window_h) = cx.window_size();
+    let total = viewer.items.len();
+    let title = item
+        .name
+        .clone()
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| "Image".to_owned());
+    let max_w = (window_w - if mobile { 40.0 } else { 160.0 }).max(160.0);
+    let max_h = (window_h * if mobile { 0.66 } else { 0.72 }).max(140.0);
+    let image = s.transcript_image(&item.sha256, item.name.as_deref());
+    let body = match image {
+        Some(image) if image.error().is_none() => {
+            let natural = image.intrinsic_size().or_else(|| {
+                Some([item.width? as f32, item.height? as f32])
+                    .filter(|[w, h]| *w > 0.0 && *h > 0.0)
+            });
+            match natural {
+                Some([w, h]) => {
+                    let scale = (max_w / w).min(max_h / h).min(1.0);
+                    el().key("conv-media-viewer-image")
+                        .w((w * scale).round())
+                        .h((h * scale).round())
+                        .radius(6.0)
+                        .clip_rounded(6.0)
+                        .pixels_fit(image.pixels(), SurfaceFit::Fit)
+                }
+                None => el()
+                    .key("conv-media-viewer-image")
+                    .w(max_w.min(640.0))
+                    .h(max_h.min(480.0))
+                    .pixels_fit(image.pixels(), SurfaceFit::Fit),
+            }
+        }
+        _ => col()
+            .key("conv-media-viewer-missing")
+            .w(max_w.min(360.0))
+            .h(200.0)
+            .center()
+            .gap(8.0)
+            .radius(r::MD)
+            .fill(c.muted.alpha(0.40))
+            .child(icon(&icons::IMAGE, 22.0).color(c.text_muted))
+            .child(
+                text(s.transcript_media_error(&item.sha256).unwrap_or_else(|| {
+                    if s.transcript_media_status(&item.sha256) == MediaStatus::Failed {
+                        "No longer stored".to_owned()
+                    } else {
+                        "Loading".to_owned()
+                    }
+                }))
+                .font(k.ty.small)
+                .color(c.text_muted)
+                .single_line(),
+            ),
+    };
+
+    let bar = row()
+        .key("conv-media-viewer-bar")
+        .w_full()
+        .min_w(0.0)
+        .max_w(max_w)
+        .gap(10.0)
+        .center_y()
+        .child(
+            text(if total > 1 {
+                format!("{} / {} · {title}", viewer.index + 1, total)
+            } else {
+                title
+            })
+            .font(k.ty.small)
+            .color(c.text_soft)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+        )
+        .child(viewer_close_button());
+
+    let mut stage = row()
+        .key("conv-media-viewer-stage")
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .center_y();
+    if total > 1 {
+        stage = stage.child(viewer_step_button(
+            "conv-media-prev",
+            &icons::CHEVRON_LEFT,
+            "Previous image",
+            -1,
+        ));
+    } else {
+        stage = stage.child(spacer());
+    }
+    stage = stage.child(body);
+    if total > 1 {
+        stage = stage.child(viewer_step_button(
+            "conv-media-next",
+            &icons::CHEVRON_RIGHT,
+            "Next image",
+            1,
+        ));
+    } else {
+        stage = stage.child(spacer());
+    }
+
+    Some(
+        col()
+            .key("conv-media-viewer")
+            .role("dialog")
+            .label("Image viewer")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .w_full()
+            .h_full()
+            .fill(Color::BLACK.alpha(0.90))
+            .center()
+            .px(if mobile { 12.0 } else { 28.0 })
+            .py(if mobile { 16.0 } else { 24.0 })
+            .gap(12.0)
+            .focusable(true)
+            .autofocus()
+            .modal_tx(true, |st: &mut AppState, tx| {
+                tx.instant();
+                st.close_media_viewer();
+            })
+            .on_escape(|st: &mut AppState, tx| {
+                tx.instant();
+                st.close_media_viewer();
+            })
+            .on_key(|st: &mut AppState, ev: &KeyEvent, tx| match ev.key {
+                Key::Left => {
+                    tx.instant();
+                    st.step_media_viewer(-1);
+                    true
+                }
+                Key::Right => {
+                    tx.instant();
+                    st.step_media_viewer(1);
+                    true
+                }
+                _ => false,
+            })
+            .child(
+                el().key("conv-media-viewer-top")
+                    .grow(1.0)
+                    .w_full()
+                    .on_press_tx(|st: &mut AppState, tx| {
+                        tx.instant();
+                        st.close_media_viewer();
+                    }),
+            )
+            .child(
+                col()
+                    .key("conv-media-viewer-content")
+                    .w_full()
+                    .max_w(max_w)
+                    .self_center()
+                    .gap(12.0)
+                    .child(bar)
+                    .child(stage),
+            )
+            .child(
+                el().key("conv-media-viewer-bottom")
+                    .grow(1.0)
+                    .w_full()
+                    .on_press_tx(|st: &mut AppState, tx| {
+                        tx.instant();
+                        st.close_media_viewer();
+                    }),
+            ),
+    )
+}
+
+fn viewer_close_button() -> El {
+    let c = theme::c();
+    row()
+        .key("conv-media-close")
+        .role("button")
+        .label("Close image viewer")
+        .help("Close")
+        .focusable(true)
+        .w(32.0)
+        .h(32.0)
+        .radius(r::FULL)
+        .center()
+        .fill(c.surface.alpha(0.80))
+        .hover_fill(c.muted)
+        .press_scale(0.95)
+        .on_press_tx(|st: &mut AppState, tx| {
+            tx.instant();
+            st.close_media_viewer();
+        })
+        .child(icon(&icons::CLOSE, 16.0).color(c.text_soft))
+}
+
+fn viewer_step_button(
+    key: &'static str,
+    glyph: &'static Icon,
+    label: &'static str,
+    delta: isize,
+) -> El {
+    let c = theme::c();
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .w(36.0)
+        .h(36.0)
+        .radius(r::FULL)
+        .center()
+        .fill(c.surface.alpha(0.80))
+        .hover_fill(c.muted)
+        .press_scale(0.95)
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            st.step_media_viewer(delta);
+        })
+        .child(icon(glyph, 18.0).color(c.text_soft))
+}
+
 #[cfg(test)]
 mod tests {
     use rune::{Env, Runtime};
@@ -1174,6 +1548,81 @@ mod tests {
         settle(&mut rt);
         assert!(find(&rt, "conv-context-chips").is_some());
         assert!(find(&rt, "conv-context-chips-scroll").is_none());
+    }
+
+    #[test]
+    fn transcript_images_open_a_safe_viewer() {
+        use crate::state::images::MediaItem;
+        use patterm_protocol::conversation::Snapshot;
+
+        const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let snapshot: Snapshot = serde_json::from_value(serde_json::json!({
+            "revision": 1,
+            "status": "idle",
+            "messages": [{
+                "id": "m1",
+                "role": "assistant",
+                "kind": "tool",
+                "text": "",
+                "tool": {
+                    "name": "Read",
+                    "images": [{ "type": "image", "sha256": SHA, "mime": "image/png", "size": 68 }]
+                }
+            }],
+            "permissions": [],
+            "questions": [],
+            "forms": [],
+            "tasks": [],
+            "queue": [],
+            "controls": { "selectors": [], "commands": [] }
+        }))
+        .expect("fixture snapshot");
+
+        let mut app = AppState::demo();
+        app.tab = Tab::Conversation;
+        app.conversation.snapshot = Some(snapshot);
+        let mut rt = Runtime::new(
+            app,
+            crate::views::view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+
+        assert!(
+            find(&rt, "conv-media").is_some(),
+            "the gallery is below the rows"
+        );
+        assert!(find(&rt, &format!("conv-media-{SHA}")).is_some());
+        assert!(find(&rt, "conv-media-viewer").is_none());
+
+        let items = vec![
+            MediaItem {
+                sha256: SHA.to_owned(),
+                name: Some("shot.png".into()),
+                width: Some(1),
+                height: Some(1),
+                caption: None,
+            },
+            MediaItem {
+                sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                name: Some("second.png".into()),
+                width: None,
+                height: None,
+                caption: None,
+            },
+        ];
+        rt.update(|s, _| s.open_media_viewer(items, 0));
+        settle(&mut rt);
+        assert!(find(&rt, "conv-media-viewer").is_some());
+        assert!(
+            find(&rt, "conv-media-next").is_some(),
+            "two images can step"
+        );
+        tap(&mut rt, "conv-media-next");
+        assert!(find(&rt, "conv-media-viewer").is_some());
+        tap(&mut rt, "conv-media-close");
+        assert!(find(&rt, "conv-media-viewer").is_none());
     }
 
     #[test]

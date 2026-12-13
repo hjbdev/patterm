@@ -1,9 +1,11 @@
 //! Desktop sidebar matching Patterm's borderless dark-zinc panel beside the floating card.
 
 use patterm_protocol::notifications::NotificationUrgency;
-use rune::{Color, El, LoopSpec, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 use patterm_protocol::projects::ProjectKind;
-use rune_kit::{ComboboxOption, Kit, Placement};
+use rune::{
+    Color, El, LoopSpec, ScrollSpec, SurfaceFit, TextStyle, col, el, icon, row, spacer, text,
+};
+use rune_kit::{ComboboxOption, Kit, Placement, TextInput};
 
 use crate::components;
 use crate::ds::{r, sz, ty};
@@ -11,7 +13,10 @@ use crate::state::context::ProjectPageKind;
 use crate::components::status::{ProjectAgentState, WashSide};
 use crate::state::palette::{DayGroup, SidebarSection, SidebarViewOption, command_port};
 use crate::state::settings::SettingsSection;
-use crate::state::shell::session_waiting;
+use crate::state::shell::{
+    ProjectAction, ProjectLogoUi, ProjectRemoveUi, ProjectRenameUi, ProjectSnoozeUi,
+    describe_project_wake, next_workday_start, session_waiting,
+};
 use crate::state::{AppState, SessionEntry, SidebarMode, Tab};
 use crate::theme::{self, icons};
 
@@ -68,6 +73,10 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "Choose a project".into());
     let proj_host = active_project.and_then(|p| p.host.clone());
+    let proj_snoozed = active_proj
+        .filter(|id| s.project_snoozed(id))
+        .and_then(|id| s.shell.project_snoozes.get(id))
+        .cloned();
 
     let proj_options: Vec<ComboboxOption> = s
         .projects
@@ -114,6 +123,15 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .min_w(0.0)
                 .truncate(),
         )
+        .children(proj_snoozed.as_deref().map(|until| {
+            icon(&icons::MOON, 14.0)
+                .key("sb-proj-snoozed")
+                .color(c.text_muted)
+                .help(format!(
+                    "Snoozed until {}",
+                    crate::state::shell::describe_project_wake(until)
+                ))
+        }))
         .children(proj_host.as_deref().map(components::host_badge))
         .child(spacer())
         .child(icon(&icons::CHEVRONS_UP_DOWN, 14.0).color(c.text_muted));
@@ -198,69 +216,470 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 fn project_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = theme::c();
     let open = s.project_menu_open;
-    let trigger = ghost_btn("sb-project-menu", &icons::MORE, "Project actions", 32.0, |st| {
-        st.project_menu_open = !st.project_menu_open;
-    });
-    let item = |key: &'static str, glyph: &'static rune::Icon, label: &'static str| {
-        row()
-            .key(key)
-            .role("menuitem")
-            .label(label)
-            .focusable(true)
-            .w_full()
-            .h(32.0)
-            .px(8.0)
-            .gap(8.0)
-            .radius(r::SM)
-            .center_y()
-            .fill(Color::TRANSPARENT)
-            .hover_fill(c.muted.alpha(0.60))
-            .child(icon(glyph, 16.0).color(c.text_muted))
-            .child(text(label).font(ty::ui_row()).color(c.primary).single_line())
-    };
+    let trigger = ghost_btn(
+        "sb-project-menu",
+        &icons::MORE,
+        "Project actions",
+        32.0,
+        |st| {
+            st.project_menu_open = !st.project_menu_open;
+        },
+    );
+    let item = |key, glyph, label| project_item(key, glyph, label, false);
+    let mut body = col()
+        .key("sb-project-menu-body")
+        .w_full()
+        .gap(1.0)
+        .child(
+            item(
+                "sb-pm-new-conv",
+                &icons::MESSAGE_SQUARE_PLUS,
+                "New conversation",
+            )
+            .on_press_tx(|st: &mut AppState, tx| {
+                tx.instant();
+                st.project_menu_open = false;
+                st.open_new_conversation();
+            }),
+        )
+        .child(
+            item("sb-pm-new-term", &icons::SQUARE_TERMINAL, "New terminal").on_press_tx(
+                |st: &mut AppState, tx| {
+                    tx.instant();
+                    st.project_menu_open = false;
+                    st.spawn_drawer_terminal();
+                },
+            ),
+        )
+        .child(
+            item("sb-pm-context", &icons::PANEL_RIGHT, "Session context").on_press_tx(
+                |st: &mut AppState, tx| {
+                    tx.instant();
+                    st.project_menu_open = false;
+                    st.context.sidebar_open = true;
+                    st.ensure_context_loaded();
+                    st.ensure_session_context_loaded();
+                },
+            ),
+        )
+        .child(
+            el().key("sb-pm-sep")
+                .w_full()
+                .my(4.0)
+                .h(1.0)
+                .fill(c.border_shell),
+        );
+    body = body.child(project_actions(s, false));
     crate::components::overlay::popover(
         "sb-project-menu-pop",
         trigger,
         open,
         |st: &mut AppState| st.project_menu_open = false,
     )
-        .placement(Placement::BottomEnd)
-        .gutter(4.0)
-        .width(208.0)
-        .padding(4.0)
-        .surface_fill(c.popover)
-        .backdrop_blur(0.0)
-        .label("Project actions")
+    .placement(Placement::BottomEnd)
+    .gutter(4.0)
+    .width(208.0)
+    .padding(4.0)
+    .surface_fill(c.popover)
+    .backdrop_blur(0.0)
+    .label("Project actions")
+    .child(body)
+    .build(k, layer)
+}
+
+/// Mounts the one open project dialog (`ProjectActionDialogs.vue`, `ProjectLogoDialog.vue`,
+/// `ProjectSnoozeDialog.vue`) into the window's overlay layer.
+pub fn mount_project_dialogs(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
+    let c = theme::c();
+    let Some(action) = s.shell.project_action.as_ref() else {
+        if let Some(message) = &s.shell.wake_error {
+            components::modal_dialog(
+                "wake-error",
+                "Could not wake project",
+                None,
+                true,
+                if mobile { 320. } else { 384. },
+                text(message.clone()).wrap().role("alert").color(c.primary),
+                None,
+                |st: &mut AppState| st.shell.wake_error = None,
+                k,
+                layer,
+            );
+        }
+        return;
+    };
+    let error_line = |error: &Option<String>| {
+        error.as_ref().map(|message| {
+            text(message.clone())
+                .role("alert")
+                .font(ty::caption())
+                .color(c.danger)
+                .wrap()
+        })
+    };
+    let narrow = if mobile { 356.0 } else { 384.0 };
+    let wide = if mobile { 356.0 } else { 448.0 };
+    match action {
+        ProjectAction::Rename(form) => {
+            rename_dialog(s, form, narrow, error_line(&form.error), k, layer)
+        }
+        ProjectAction::Logo(form) => logo_dialog(s, form, wide, error_line(&form.error), k, layer),
+        ProjectAction::Snooze(form) => {
+            snooze_dialog(s, form, narrow, error_line(&form.error), k, layer)
+        }
+        ProjectAction::Remove(form) => remove_dialog(form, wide, error_line(&form.error), k, layer),
+    }
+}
+
+fn rename_dialog(
+    s: &AppState,
+    form: &ProjectRenameUi,
+    width: f32,
+    error: Option<El>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let body = col()
+        .w_full()
+        .gap(12.0)
+        .child(components::forms::field_label("Project name"))
         .child(
-            col()
-                .key("sb-project-menu-body")
-                .w_full()
-                .gap(1.0)
-                .child(item("sb-pm-new-conv", &icons::MESSAGE_SQUARE_PLUS, "New conversation").on_press_tx(
-                    |st: &mut AppState, tx| {
-                        tx.instant();
-                        st.project_menu_open = false;
-                        st.open_new_conversation();
-                    },
-                ))
-                .child(item("sb-pm-new-term", &icons::SQUARE_TERMINAL, "New terminal").on_press_tx(
-                    |st: &mut AppState, tx| {
-                        tx.instant();
-                        st.project_menu_open = false;
-                        st.spawn_drawer_terminal();
-                    },
-                ))
-                .child(item("sb-pm-context", &icons::PANEL_RIGHT, "Session context").on_press_tx(
-                    |st: &mut AppState, tx| {
-                        tx.instant();
-                        st.project_menu_open = false;
-                        st.context.sidebar_open = true;
-                        st.ensure_context_loaded();
-                        st.ensure_session_context_loaded();
-                    },
-                )),
+            TextInput::new(&form.name)
+                .label("Project name")
+                .width(None)
+                .height(sz::BTN_DEFAULT)
+                .on_edit(|st: &mut AppState| {
+                    if let Some(ProjectAction::Rename(form)) = st.shell.project_action.as_mut() {
+                        &mut form.name
+                    } else {
+                        unreachable!()
+                    }
+                })
+                .on_submit(|st: &mut AppState, _| st.submit_project_rename())
+                .build(k)
+                .key("project-rename-name"),
         )
-        .build(k, layer)
+        .children(error);
+    let disabled =
+        form.busy || s.shell.project_action.is_none() || form.name.text.trim().is_empty();
+    let footer = row()
+        .gap(8.0)
+        .child(components::forms::compact_secondary_button(
+            "Cancel",
+            false,
+            |st: &mut AppState| st.close_project_action(),
+            k,
+        ))
+        .child(components::forms::compact_primary_button(
+            "Save",
+            disabled,
+            |st: &mut AppState| st.submit_project_rename(),
+            k,
+        ));
+    components::modal_dialog(
+        "project-rename-dialog",
+        "Rename project",
+        Some("Changes the name Patterm shows. The folder keeps its name.".into()),
+        true,
+        width,
+        body,
+        Some(footer),
+        |st: &mut AppState| st.close_project_action(),
+        k,
+        layer,
+    );
+}
+
+fn logo_dialog(
+    s: &AppState,
+    form: &ProjectLogoUi,
+    width: f32,
+    error: Option<El>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let c = theme::c();
+    let mut gallery = row().w_full().gap(6.0).flex_wrap();
+    for (index, candidate) in form.candidates.iter().enumerate() {
+        let data = candidate.data_url.clone();
+        let path = candidate.path.clone();
+        let mut tile = row()
+            .key(format!("project-logo-candidate-{index}"))
+            .role("button")
+            .label(format!("Use {path}"))
+            .help(path)
+            .focusable(true)
+            .w(48.0)
+            .h(48.0)
+            .radius(r::MD)
+            .center()
+            .fill(Color::TRANSPARENT)
+            .hover_fill(c.muted.alpha(0.60))
+            .on_press(move |st: &mut AppState| st.select_project_logo(data.clone()));
+        if let Some(img) = s.decode_data_url(&candidate.data_url, 32.0) {
+            tile = tile.child(
+                el().w(32.0)
+                    .h(32.0)
+                    .pixels_fit(img.pixels(), SurfaceFit::Fit),
+            );
+        } else {
+            tile = tile.child(icon(&icons::IMAGE, 24.0).color(c.text_muted));
+        }
+        gallery = gallery.child(tile);
+    }
+    let mut body = col()
+        .w_full()
+        .gap(12.0)
+        .child(components::forms::field_label("From this project"));
+    if form.loading {
+        body = body.child(
+            text("Looking for logo files…")
+                .font(ty::body())
+                .color(c.text_muted)
+                .wrap(),
+        );
+    } else if form.candidates.is_empty() {
+        body = body.child(
+            text("No favicon, icon, or logo files found.")
+                .font(ty::body())
+                .color(c.text_muted)
+                .wrap(),
+        );
+    } else {
+        body = body.child(if form.busy {
+            gallery.inert().opacity(0.5)
+        } else {
+            gallery
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        body = body.child(
+            row()
+                .role("button")
+                .label("Upload image…")
+                .focusable(true)
+                .h(36.)
+                .w_full()
+                .center()
+                .radius(r::MD)
+                .hover_fill(c.row_hover)
+                .on_press_tx(|st: &mut AppState, tx| st.pick_project_logo(tx))
+                .child(text("Upload image…").font(ty::ui_row()).color(c.primary)),
+        );
+    }
+    body = body.children(error);
+    let mut footer = row().w_full().gap(8.0);
+    if form.has_logo {
+        footer = footer.child(components::forms::compact_secondary_button(
+            "Use monogram",
+            form.busy,
+            |st: &mut AppState| st.submit_project_logo(None),
+            k,
+        ));
+    }
+    footer = footer
+        .child(spacer())
+        .child(components::forms::compact_secondary_button(
+            "Close",
+            false,
+            |st: &mut AppState| st.close_project_action(),
+            k,
+        ));
+    components::modal_dialog(
+        "project-logo-dialog",
+        "Project logo",
+        Some(format!(
+            "Shown beside {} in the project menu and on the projects page.",
+            form.project_name
+        )),
+        true,
+        width,
+        body,
+        Some(footer),
+        |st: &mut AppState| st.close_project_action(),
+        k,
+        layer,
+    );
+}
+
+fn snooze_dialog(
+    s: &AppState,
+    form: &ProjectSnoozeUi,
+    width: f32,
+    error: Option<El>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let c = theme::c();
+    let now = crate::state::shell::project_now();
+    let one_hour = jiff::Timestamp::from_second(now.as_second() + 3_600).ok();
+    let four_hours = jiff::Timestamp::from_second(now.as_second() + 4 * 3_600).ok();
+    let next_workday = next_workday_start(&s.settings.notifications.workday_start);
+    let choice = |key: &'static str, label: &'static str, until: jiff::Timestamp| {
+        row()
+            .key(key)
+            .role("button")
+            .label(format!(
+                "{label}, {}",
+                describe_project_wake(&until.to_string())
+            ))
+            .focusable(true)
+            .w_full()
+            .h(36.0)
+            .px(8.0)
+            .gap(12.0)
+            .radius(r::MD)
+            .center_y()
+            .fill(Color::TRANSPARENT)
+            .hover_fill(c.muted.alpha(0.60))
+            .on_press(move |st: &mut AppState| st.snooze_project_until(until))
+            .child(
+                text(label)
+                    .font(ty::ui_row())
+                    .color(c.primary)
+                    .grow(1.0)
+                    .single_line(),
+            )
+            .child(
+                text(describe_project_wake(&until.to_string()))
+                    .font(ty::caption())
+                    .color(c.text_muted)
+                    .single_line(),
+            )
+    };
+    let mut choices = col()
+        .key("project-snooze-choices")
+        .w_full()
+        .gap(1.0)
+        .child(choice(
+            "project-snooze-workday",
+            "Until the next workday starts",
+            next_workday,
+        ));
+    if let Some(until) = one_hour {
+        choices = choices.child(choice("project-snooze-1h", "For 1 hour", until));
+    }
+    if let Some(until) = four_hours {
+        choices = choices.child(choice("project-snooze-4h", "For 4 hours", until));
+    }
+    let custom = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            TextInput::new(&form.custom)
+                .placeholder("2026-12-14 09:00")
+                .label("Snooze until")
+                .width(None)
+                .height(sz::BTN_DEFAULT)
+                .on_edit(|st: &mut AppState| {
+                    if let Some(ProjectAction::Snooze(form)) = st.shell.project_action.as_mut() {
+                        &mut form.custom
+                    } else {
+                        unreachable!()
+                    }
+                })
+                .on_submit(|st: &mut AppState, _| st.submit_project_snooze_custom())
+                .build(k)
+                .key("project-snooze-custom"),
+        )
+        .child(components::forms::compact_secondary_button(
+            "Snooze",
+            form.busy || AppState::custom_wake_time(&form.custom.text).is_err(),
+            |st: &mut AppState| st.submit_project_snooze_custom(),
+            k,
+        ));
+    let body = col()
+        .w_full()
+        .gap(12.0)
+        .child(if form.busy {
+            choices.inert().opacity(0.5)
+        } else {
+            choices
+        })
+        .child(custom)
+        .children(error);
+    let _ = s;
+    components::modal_dialog(
+        "project-snooze-dialog",
+        format!("Snooze {}", form.project_name),
+        Some("Its notifications wait until then, and All agents tucks it away.".into()),
+        true,
+        width,
+        body,
+        None,
+        |st: &mut AppState| st.close_project_action(),
+        k,
+        layer,
+    );
+}
+
+fn remove_dialog(
+    form: &ProjectRemoveUi,
+    width: f32,
+    error: Option<El>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let c = theme::c();
+    let mut body = col().w_full().gap(8.0);
+    if form.live_agents > 0 {
+        let agents = if form.live_agents == 1 {
+            "1 agent is".to_owned()
+        } else {
+            format!("{} agents are", form.live_agents)
+        };
+        body = body.child(
+            text(format!("{agents} running and will be stopped."))
+                .font(ty::body())
+                .color(c.primary)
+                .wrap(),
+        );
+    }
+    body = body
+        .child(
+            text("Its agents and processes, worktree records, todos, scratchpads, links, routines, and conversation history are deleted.")
+                .font(ty::body())
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .child(
+            text(format!(
+                "Files on disk stay: {}, its worktree folders, and its branches.",
+                form.project_path
+            ))
+            .font(ty::body())
+            .color(c.text_muted)
+            .wrap_anywhere(),
+        )
+        .children(error);
+    let footer = row()
+        .gap(8.0)
+        .child(components::forms::compact_secondary_button(
+            "Cancel",
+            form.busy,
+            |st: &mut AppState| st.close_project_action(),
+            k,
+        ))
+        .child(components::forms::compact_danger_button(
+            "Remove project",
+            form.busy,
+            |st: &mut AppState| st.submit_project_remove(),
+            k,
+        ));
+    components::modal_dialog(
+        "project-remove-dialog",
+        format!("Remove {}?", form.project_name),
+        Some("This deletes everything Patterm holds for it and can’t be undone.".into()),
+        true,
+        width,
+        body,
+        Some(footer),
+        |st: &mut AppState| st.close_project_action(),
+        k,
+        layer,
+    );
 }
 
 /// `ProjectHomePanel.vue` page links: compact `h-7` chips under the switcher.
@@ -325,6 +744,7 @@ fn page_links(s: &AppState) -> El {
         .child(link(ProjectPageKind::History, &icons::HISTORY, 0))
         .child(link(ProjectPageKind::Todos, &icons::LIST_TODO, 0))
         .child(link(ProjectPageKind::Scratchpads, &icons::NOTEBOOK_PEN, 0))
+        .child(link(ProjectPageKind::Media, &icons::IMAGE, 0))
 }
 
 /// `SidebarList.vue` desktop header (`h-11`): the list's title, the one-click "Needs you"
@@ -1568,6 +1988,9 @@ fn agents_list(s: &AppState) -> El {
     let scope = s.sidebar_scope();
 
     let mut list = col().key("sb-sessions").w_full().gap(2.0);
+    if view.all_agents {
+        list = list.children(snoozed_projects(s));
+    }
 
     if scope.is_empty() {
         return list.child(
@@ -1649,6 +2072,95 @@ mod tests {
     }
 
     #[test]
+    fn project_menu_opens_rename_logo_snooze_and_remove_dialogs() {
+        use crate::state::shell::ProjectAction;
+
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.shell.sidebar_mode = SidebarMode::Projects;
+        let (vw, vh) = (1280.0, 800.0);
+        let mut rt = Runtime::new(state, crate::views::view, (vw, vh), Env::new(false, 1.0));
+        rt.on_key = Some(crate::app_on_key);
+        settle(&mut rt);
+
+        tap(&mut rt, "sb-project-menu");
+        for key in ["sb-pm-rename", "sb-pm-logo", "sb-pm-snooze", "sb-pm-remove"] {
+            assert!(find(&rt, key).is_some(), "{key} in the project menu");
+        }
+
+        tap(&mut rt, "sb-pm-rename");
+        assert!(find(&rt, "project-rename-name").is_some());
+        if let Some(ProjectAction::Rename(form)) = rt.state.shell.project_action.as_mut() {
+            form.name.replace_text("Renamed project");
+        }
+        rt.state.submit_project_rename();
+        settle(&mut rt);
+        assert_eq!(rt.state.active_project().unwrap().name, "Renamed project");
+        assert!(rt.state.shell.project_action.is_none());
+
+        tap(&mut rt, "sb-project-menu");
+        tap(&mut rt, "sb-pm-snooze");
+        assert!(find(&rt, "project-snooze-choices").is_some());
+        tap(&mut rt, "project-snooze-1h");
+        assert!(
+            rt.state
+                .shell
+                .project_snoozes
+                .contains_key(&rt.state.selected_project_id.clone().unwrap())
+        );
+        assert!(rt.state.shell.project_action.is_none());
+
+        // A snoozed project offers Wake instead.
+        tap(&mut rt, "sb-project-menu");
+        assert!(find(&rt, "sb-pm-wake").is_some());
+        tap(&mut rt, "sb-pm-wake");
+        assert!(rt.state.shell.project_snoozes.is_empty());
+
+        // Remove asks first, then leaves the next project selected.
+        let removed = rt.state.selected_project_id.clone().unwrap();
+        tap(&mut rt, "sb-project-menu");
+        tap(&mut rt, "sb-pm-remove");
+        assert!(matches!(
+            rt.state.shell.project_action,
+            Some(ProjectAction::Remove(_))
+        ));
+        rt.state.submit_project_remove();
+        settle(&mut rt);
+        assert!(!rt.state.projects.iter().any(|p| p.id == removed));
+        assert_ne!(
+            rt.state.selected_project_id.as_deref(),
+            Some(removed.as_str())
+        );
+    }
+
+    #[test]
+    fn project_custom_snooze_rejects_empty_and_past_times() {
+        let mut state = AppState::demo();
+        state.open_project_snooze("proj_patterm");
+        state.submit_project_snooze_custom();
+        if let Some(crate::state::shell::ProjectAction::Snooze(form)) =
+            state.shell.project_action.as_mut()
+        {
+            assert!(
+                form.error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Choose a time")
+            );
+            form.custom.replace_text("2000-01-01 09:00");
+        }
+        state.submit_project_snooze_custom();
+        if let Some(crate::state::shell::ProjectAction::Snooze(form)) =
+            state.shell.project_action.as_mut()
+        {
+            assert!(
+                form.error.as_deref().unwrap_or("").contains("future"),
+                "a past time is refused"
+            );
+        }
+    }
+
+    #[test]
     fn threads_heading_opens_view_options_that_regroup_the_list() {
         let mut state = AppState::demo();
         state.tab = Tab::Conversation;
@@ -1705,4 +2217,129 @@ mod tests {
             "Escape closes the menu"
         );
     }
+}
+
+fn project_item(
+    key: &'static str,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    mobile: bool,
+) -> El {
+    let c = theme::c();
+    row()
+        .key(key)
+        .role(if mobile { "button" } else { "menuitem" })
+        .label(label)
+        .focusable(true)
+        .w_full()
+        .h(if mobile { 44.0 } else { 32.0 })
+        .px(8.0)
+        .gap(8.0)
+        .radius(r::SM)
+        .center_y()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.muted.alpha(0.60))
+        .child(icon(glyph, 16.0).color(c.text_muted))
+        .child(
+            text(label)
+                .font(ty::ui_row())
+                .color(c.primary)
+                .single_line(),
+        )
+}
+
+pub(super) fn project_actions(s: &AppState, mobile: bool) -> El {
+    let c = theme::c();
+    let item = |key, glyph, label| project_item(key, glyph, label, mobile);
+    let Some(project) = s.active_project() else {
+        return el();
+    };
+    let project_id = project.id.clone();
+    let personal = project.kind == ProjectKind::Personal;
+    let snoozed = s.project_snoozed(&project_id);
+    let mut body = col().w_full().gap(1.);
+    let rename_id = project_id.clone();
+    body = body.child(item("sb-pm-rename", &icons::PENCIL, "Rename…").on_press_tx(
+        move |st: &mut AppState, tx| {
+            tx.instant();
+            st.open_project_rename(&rename_id);
+        },
+    ));
+    let logo_id = project_id.clone();
+    body = body.child(
+        item("sb-pm-logo", &icons::IMAGE, "Change logo…").on_press_tx(
+            move |st: &mut AppState, tx| {
+                tx.instant();
+                st.open_project_logo(&logo_id);
+            },
+        ),
+    );
+    if snoozed {
+        let wake_id = project_id.clone();
+        body = body.child(item("sb-pm-wake", &icons::ROTATE_CW, "Wake").on_press_tx(
+            move |st: &mut AppState, tx| {
+                tx.instant();
+                st.project_menu_open = false;
+                st.wake_project(&wake_id);
+            },
+        ));
+    } else {
+        let snooze_id = project_id.clone();
+        body = body.child(item("sb-pm-snooze", &icons::MOON, "Snooze…").on_press_tx(
+            move |st: &mut AppState, tx| {
+                tx.instant();
+                st.open_project_snooze(&snooze_id);
+            },
+        ));
+    }
+    if !personal {
+        let remove_id = project_id.clone();
+        body = body
+            .child(
+                el().key("sb-pm-sep-remove")
+                    .w_full()
+                    .my(4.0)
+                    .h(1.0)
+                    .fill(c.border_shell),
+            )
+            .child(
+                item("sb-pm-remove", &icons::TRASH_2, "Remove…").on_press_tx(
+                    move |st: &mut AppState, tx| {
+                        tx.instant();
+                        st.open_project_remove(&remove_id);
+                    },
+                ),
+            );
+    }
+    body
+}
+
+pub(super) fn snoozed_projects(s: &AppState) -> Vec<El> {
+    s.projects
+        .iter()
+        .filter(|p| s.project_snoozed(&p.id))
+        .map(|p| {
+            let id = p.id.clone();
+            let label = format!("Wake {}", p.name);
+            row()
+                .key(format!("wake-{id}"))
+                .role("button")
+                .label(label.clone())
+                .focusable(true)
+                .w_full()
+                .h(42.)
+                .center_y()
+                .gap(8.)
+                .px(10.)
+                .hover_fill(theme::c().row_hover)
+                .on_press(move |st: &mut AppState| st.wake_project(&id))
+                .child(icon(&icons::MOON, 16.).color(theme::c().text_muted))
+                .child(
+                    text(label)
+                        .truncate()
+                        .font(ty::ui_row())
+                        .color(theme::c().primary),
+                )
+        })
+        .collect()
 }

@@ -20,7 +20,7 @@ use rune_kit::{Kit, Loader, Markdown, MarkdownStyle, Placement, TextArea, glyphs
 use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 use crate::ds::{self, r, sz, ty};
 use crate::motion;
-use crate::state::bots::{BotMessage, SendState};
+use crate::state::bots::{BotMessage, SendState, VoiceCall, VoiceStatus};
 use crate::state::routines::{local_offset_at, now_secs, parse_iso};
 use crate::state::{AppState, BotItem, ConnState};
 use crate::theme::{self, icons};
@@ -30,6 +30,41 @@ static PHONE: Icon = Icon {
     name: "phone",
     view: 24.0,
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6 19.79 19.79 0 0 1-3.07-8.67A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7A2 2 0 0 1 22 16.92z"/>"#,
+};
+
+/// Lucide `audio-lines`, for the header's Voice call button.
+static AUDIO_LINES: Icon = Icon {
+    name: "audio-lines",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M2 10v3M6 6v11M10 3v18M14 8v7M18 5v13M22 10v3"/>"#,
+};
+
+/// Lucide `message-square`, for returning to the chat from a call.
+static MESSAGE_SQUARE: Icon = Icon {
+    name: "message-square",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/>"#,
+};
+
+/// Lucide `mic`.
+static MIC: Icon = Icon {
+    name: "mic",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
+};
+
+/// Lucide `mic-off`.
+static MIC_OFF: Icon = Icon {
+    name: "mic-off",
+    view: 24.0,
+    body: r#"<line x1="2" x2="22" y1="2" y2="22" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M5 10v2a7 7 0 0 0 12 5"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
+};
+
+/// Lucide `phone-off`, for ending a call.
+static PHONE_OFF: Icon = Icon {
+    name: "phone-off",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M10.68 13.31a16 16 0 0 0 3.41 2.6l1.27-1.27a2 2 0 0 1 2.11-.45 12.84 12.84 0 0 0 2.81.7 2 2 0 0 1 1.72 2v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.42 19.42 0 0 1-3.33-2.67m-2.67-3.34a19.79 19.79 0 0 1-3.07-8.63A2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72 12.84 12.84 0 0 0 .7 2.81 2 2 0 0 1-.45 2.11L8.09 9.91"/><line x1="22" x2="2" y1="2" y2="22" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
 };
 
 /// `RUN_GAP` in `botChat.ts`: same sender within five minutes joins the run above.
@@ -425,6 +460,11 @@ fn chat_pane(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut Vec
     if !live && bot.session_id.is_none() && s.bots.messages().is_empty() {
         return pane.child(start_state(s, bot));
     }
+    // The call pane replaces the feed while voice is open, as `AssistantVoice`
+    // stands in for `BotChat`; the chat's draft stays in state underneath.
+    if let Some(call) = s.bot_voice().filter(|call| call.bot_id == bot.id) {
+        return pane.child(voice_pane(s, bot, call, mobile));
+    }
     if !live {
         pane = pane.child(stopped_bar(s, bot));
     }
@@ -484,6 +524,7 @@ fn header(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut Vec<El
                 ),
         )
         .children(s.bot_waiting_helper(bot).then(waiting_helper_chip))
+        .children(voice_button(s, bot))
         .child(actions_menu(s, k, bot, layer));
 
     col()
@@ -519,6 +560,209 @@ fn waiting_helper_chip() -> El {
                 .font(ty::compact())
                 .color(c.warning)
                 .single_line(),
+        )
+}
+
+/// The header's `AudioLines`/`MessageSquare` icon button (`h-8 w-8 rounded-tab`).
+/// Shown when the relay says voice is available, or while a call is open so the
+/// user can get back to chat.
+fn voice_button(s: &AppState, bot: &BotItem) -> Option<El> {
+    let c = ds::c();
+    let open = s.bot_voice().is_some_and(|call| call.bot_id == bot.id);
+    if !open && !s.bot_voice_available(&bot.id) {
+        return None;
+    }
+    let enabled = open || s.can_start_bot_voice(bot);
+    let label = if open { "Back to chat" } else { "Voice call" };
+    let mut button = row()
+        .key("bot-voice-toggle")
+        .role("button")
+        .label(label)
+        .help(label)
+        .focusable(enabled)
+        .w(sz::BTN_SM)
+        .h(sz::BTN_SM)
+        .radius(r::TAB)
+        .center()
+        .fill(if open { c.muted } else { Color::TRANSPARENT })
+        .opacity(if enabled { 1.0 } else { 0.5 })
+        .child(icon(if open { &MESSAGE_SQUARE } else { &AUDIO_LINES }, 16.0).color(c.text_soft));
+    if enabled {
+        button =
+            button
+                .hover_fill(c.muted)
+                .press_scale(0.95)
+                .on_press_tx(|st: &mut AppState, tx| {
+                    tx.instant();
+                    st.toggle_bot_voice();
+                });
+    }
+    Some(button)
+}
+
+/// `AssistantVoice.vue` without the orb or the action log: the phase label and
+/// hint, a failure with Retry, the last spoken line, and the call controls.
+fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El {
+    let c = ds::c();
+    let phase = call.phase(s.bots.is_working(bot));
+    let connected = call.status == VoiceStatus::Connected;
+    let failed = call.status == VoiceStatus::Failed;
+    let failure = !call.failure.is_empty();
+    let top = if mobile { 16.0 } else { 32.0 };
+
+    let retry = row()
+        .key("bot-voice-retry")
+        .role("button")
+        .label("Try again")
+        .help("Try the voice call again")
+        .focusable(true)
+        .h(sz::CONTEXT_CHIP_H)
+        .px(10.0)
+        .gap(6.0)
+        .radius(r::MD)
+        .center_y()
+        .fill(c.muted)
+        .hover_fill(c.muted_hover)
+        .press_scale(0.97)
+        .on_press_tx(|st: &mut AppState, tx| {
+            tx.instant();
+            st.retry_bot_voice();
+        })
+        .child(icon(&icons::ROTATE_CW, 14.0).color(c.primary))
+        .child(
+            text("Try again")
+                .font(ty::compact())
+                .color(c.primary)
+                .single_line(),
+        );
+
+    let mut status = col()
+        .key("bot-voice-stage")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .items_center()
+        .pt(top)
+        .px(24.0)
+        .pb(16.0)
+        .gap(8.0)
+        .child(
+            text(phase.label())
+                .key("bot-voice-status")
+                .role("status")
+                .font(ty::body())
+                .color(c.primary)
+                .single_line(),
+        )
+        .child(
+            text(phase.hint())
+                .key("bot-voice-hint")
+                .font(ty::caption())
+                .color(c.text_muted)
+                .single_line(),
+        );
+    if failure {
+        status = status
+            .child(
+                text(call.failure.clone())
+                    .key("bot-voice-failure")
+                    .role("alert")
+                    .font(ty::caption())
+                    .color(c.danger)
+                    .max_w(360.0)
+                    .wrap(),
+            )
+            .children(failed.then_some(retry));
+    } else if !call.caption.is_empty() {
+        status = status.child(
+            text(call.caption.clone())
+                .key("bot-voice-caption")
+                .font(ty::caption())
+                .color(c.text_muted)
+                .max_w(480.0)
+                .wrap(),
+        );
+    }
+
+    let mut mute = row()
+        .key("bot-voice-mute")
+        .role("button")
+        .label(if call.muted { "Unmute" } else { "Mute" })
+        .help(if call.muted {
+            "Unmute the microphone"
+        } else {
+            "Mute the microphone"
+        })
+        .focusable(connected)
+        .h(sz::BTN_SM)
+        .px(10.0)
+        .gap(6.0)
+        .radius(r::MD)
+        .center_y()
+        .opacity(if connected { 1.0 } else { 0.5 })
+        .fill(Color::TRANSPARENT)
+        .child(icon(if call.muted { &MIC_OFF } else { &MIC }, 16.0).color(c.text_soft))
+        .child(
+            text(if call.muted { "Unmute" } else { "Mute" })
+                .font(ty::compact())
+                .color(c.primary)
+                .single_line(),
+        );
+    if connected {
+        mute =
+            mute.hover_fill(c.chip_hover)
+                .press_scale(0.97)
+                .on_press_tx(|st: &mut AppState, tx| {
+                    tx.instant();
+                    st.toggle_bot_voice_mute();
+                });
+    }
+
+    let end = row()
+        .key("bot-voice-end")
+        .role("button")
+        .label("End voice")
+        .help("End the voice call")
+        .focusable(true)
+        .h(sz::BTN_SM)
+        .px(10.0)
+        .gap(6.0)
+        .radius(r::MD)
+        .center_y()
+        .fill(c.muted)
+        .hover_fill(c.muted_hover)
+        .press_scale(0.97)
+        .on_press_tx(|st: &mut AppState, tx| {
+            tx.instant();
+            st.end_bot_voice();
+        })
+        .child(icon(&PHONE_OFF, 16.0).color(c.primary))
+        .child(
+            text("End voice")
+                .font(ty::compact())
+                .color(c.primary)
+                .single_line(),
+        );
+
+    col()
+        .key("bot-voice-pane")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .w_full()
+        .h_full()
+        .fill(c.surface)
+        .child(status)
+        .child(
+            row()
+                .key("bot-voice-controls")
+                .w_full()
+                .center()
+                .gap(8.0)
+                .py(12.0)
+                .border_sides([1.0, 0.0, 0.0, 0.0], c.border_subtle)
+                .child(mute)
+                .child(end),
         )
 }
 
@@ -1377,6 +1621,7 @@ fn work_log_drawer(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
         &md_style,
         mobile,
         TranscriptHooks {
+            media: None,
             key_prefix: "bot-",
             show_working_dot: false,
             bot_bubbles: false,
@@ -1802,6 +2047,43 @@ mod tests {
         });
         settle(&mut rt);
         assert!(live_key(&rt, "bot-load-older"));
+    }
+
+    #[test]
+    fn voice_button_opens_the_call_pane_and_end_returns_to_chat() {
+        let mut rt = bots_rt();
+        assert!(
+            !live_key(&rt, "bot-voice-toggle"),
+            "no relay availability yet"
+        );
+        rt.update(|s, _| {
+            s.conn = ConnState::Live;
+            s.bots.voice_available.insert("assistant".into(), true);
+        });
+        settle(&mut rt);
+        assert!(live_key(&rt, "bot-voice-toggle"));
+
+        click(&mut rt, "bot-voice-toggle");
+        assert!(live_key(&rt, "bot-voice-pane"));
+        assert!(live_key(&rt, "bot-voice-status"));
+        assert_eq!(
+            rt.state.bots.voice.as_ref().unwrap().status,
+            VoiceStatus::Failed,
+            "native voice start says it needs a browser"
+        );
+        assert!(live_key(&rt, "bot-voice-failure"));
+        assert!(live_key(&rt, "bot-voice-retry"));
+        assert!(
+            !rt.elements()
+                .into_iter()
+                .any(|e| e.key.as_deref() == Some("bot-composer-input")),
+            "the call pane replaces the chat"
+        );
+
+        click(&mut rt, "bot-voice-end");
+        assert!(!live_key(&rt, "bot-voice-pane"));
+        assert!(rt.state.bots.voice.is_none());
+        assert!(live_key(&rt, "bot-composer-input"), "chat returns");
     }
 
     #[test]

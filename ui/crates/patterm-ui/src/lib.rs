@@ -10,6 +10,7 @@ pub mod state;
 pub mod terminal;
 pub mod theme;
 pub mod views;
+pub mod voice;
 
 use patterm_kit_imports::*;
 mod patterm_kit_imports {
@@ -416,12 +417,11 @@ pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if views::palette::handle_key(s, ev, tx) {
         return true;
     }
-    if ev.key == Key::Escape
-        && !ev.mods.ctrl
-        && !ev.mods.alt
-        && !ev.mods.cmd
-        && !ev.mods.logo
-    {
+    if ev.key == Key::Escape && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo {
+        if s.shell.project_action.is_some() {
+            s.close_project_action();
+            return true;
+        }
         if s.shell.confirm.is_some() {
             s.cancel_confirm();
             return true;
@@ -456,6 +456,9 @@ pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         if s.context.mobile_sheet_open {
             s.context.mobile_sheet_open = false;
+            return true;
+        }
+        if !s.has_blocking_modal() && s.gallery.selected.take().is_some() {
             return true;
         }
         if s.close_bot_work_log() {

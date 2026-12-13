@@ -60,6 +60,31 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
                 .build(k),
         );
 
+    // Agent-authored HTML never runs here: figures are PsychoScript, interpreted by the
+    // Rune VM with host nodes. A script error is shown rather than an empty pane.
+    let error = s.figure.error();
+    let error_card = error.map(|message| {
+        col()
+            .key("fig-error")
+            .w_full()
+            .gap(6.0)
+            .padding(14.0)
+            .radius(10.0)
+            .fill(c.danger.alpha(0.10))
+            .border(1.0, c.danger.alpha(0.40))
+            .child(
+                text("This figure stopped")
+                    .font(k.ty.small_medium)
+                    .color(c.danger),
+            )
+            .child(
+                text(message)
+                    .font(k.ty.mono)
+                    .color(c.text_soft)
+                    .wrap_anywhere(),
+            )
+    });
+
     let answers_card = col()
         .key("fig-answers-card")
         .w_full()
@@ -87,7 +112,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
                 })),
         )
         .children(if answers.is_empty() {
-            vec![text("Click a decision button inside the sandboxed figure above to emit patterm.answer(...) events to the Rust host.")
+            vec![text("Click a decision button inside the sandboxed figure above to emit patterm.answer(...) events to the Rust host. Figures run as PsychoScript in the Rune VM; agent HTML is never executed.")
                 .font(k.ty.small)
                 .color(c.text_muted)
                 .wrap()]
@@ -140,6 +165,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
                 .padding(if mobile { 12.0 } else { 20.0 })
                 .gap(14.0)
                 .child(figure_el)
+                .children(error_card)
                 .child(answers_card),
         );
 

@@ -46,5 +46,27 @@ export default async function terminal({ client, page, resize, button, click, un
       (g, i, all) => g.cols > 0 && g.rows > 0 && (!i || g.resize_seq > all[i - 1].resize_seq),
     ),
   );
+  if (client === "rune") {
+    const pane = page.getByRole("region", { name: "Interactive terminal surface" });
+    const box = await pane.boundingBox();
+    assert(box?.height > 0);
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.wheel(0, -120);
+    const wheel = await until(() => backend.messages.find(m => m.channel === "patterm:terminal:wheel"), "scrollback wheel");
+    assert.equal(wheel.args.process_id, "pty_vite");
+    assert(wheel.args.lines < 0);
+    // The in-pane find bar is Rune-only: Vue leaves terminal search to the
+    // browser. It must open over the drawer, accept a query and close on Escape.
+    await click(button("Find in terminal"));
+    const find = page.getByRole("textbox", { name: "Find in terminal" });
+    await until(() => find.isVisible(), "terminal find bar");
+    await click(find);
+    await page.keyboard.type("vite");
+    const bar = page.getByRole("search", { name: "Find in terminal" });
+    await until(() => bar.getByRole("status", { name: "No matches" }).isVisible(), "search empty grid");
+    assert.equal(await page.evaluate(() => document.activeElement?.value), "vite");
+    await page.keyboard.press("Escape");
+    await until(async () => !(await bar.isVisible()), "find bar closes on Escape");
+  }
   return { terminal: "vite-dev", restored: true };
 }

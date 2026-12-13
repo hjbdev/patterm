@@ -30,6 +30,7 @@ pub enum ProjectPageKind {
     Scratchpads,
     Worktrees,
     History,
+    Media,
 }
 
 impl ProjectPageKind {
@@ -39,15 +40,17 @@ impl ProjectPageKind {
             Self::Scratchpads => "Scratchpads",
             Self::Worktrees => "Worktrees",
             Self::History => "History",
+            Self::Media => "Media",
         }
     }
 
-    pub fn all() -> [Self; 4] {
+    pub fn all() -> [Self; 5] {
         [
             Self::Todos,
             Self::Scratchpads,
             Self::Worktrees,
             Self::History,
+            Self::Media,
         ]
     }
 }
@@ -1653,6 +1656,47 @@ impl AppState {
             self.context.notice = Some("Worktree unlinked".into());
         }
         self.context_bump();
+    }
+
+    /// `ProjectResourcesView.vue` `openShell`: a shell in the worktree, opened in the drawer.
+    pub fn open_worktree_terminal(&mut self, worktree_id: &str) {
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(project_id) = self.context_project_id() else {
+            return;
+        };
+        self.shell.terminal_drawer_open = true;
+        if self.conn == ConnState::Live {
+            if let Some(net) = &self.net {
+                net.send(NetCommand::HttpPost {
+                    id: "spawn_terminal".into(),
+                    path: "/api/processes".into(),
+                    body: Some(json!({
+                        "project_id": project_id,
+                        "worktree_id": worktree_id,
+                    })),
+                });
+            }
+            return;
+        }
+        // Demo mode never touches the network: add a local shell for the worktree.
+        let short = crate::state::uuid::new_v4();
+        let short = &short[..8];
+        let pty = format!("pty_{short}");
+        self.processes.push(crate::state::types::ProcessEntry {
+            id: format!("proc_{short}"),
+            owner_process_id: None,
+            project_id,
+            name: "shell".into(),
+            command: String::new(),
+            status: "running".into(),
+            activity: "idle".into(),
+            pty_process_id: pty.clone(),
+            worktree_id: Some(worktree_id.to_owned()),
+            host: None,
+        });
+        self.bind_drawer_pty(&pty);
     }
 
     /// Opens an imported conversation in the reader, reading its newest page.

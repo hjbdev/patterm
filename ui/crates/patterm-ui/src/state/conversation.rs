@@ -91,6 +91,7 @@ impl AppState {
         if self.selected_session_id == next {
             return;
         }
+        self.close_media_viewer();
         self.remember_transcript();
         self.unsubscribe_agent();
         if let Some(id) = self.selected_session_id.take() {
@@ -98,6 +99,7 @@ impl AppState {
             if !self.composer.text.is_empty()
                 || !ui.attachments.is_empty()
                 || !ui.optimistic.is_empty()
+                || !ui.pending_interactions.is_empty()
                 || ui.goal_mode
             {
                 // Don't retain the transcript, control snapshot or interaction cards.
@@ -116,6 +118,7 @@ impl AppState {
                         sent_attachments: std::mem::take(&mut ui.sent_attachments),
                         optimistic: std::mem::take(&mut ui.optimistic),
                         uncertain: ui.uncertain.take(),
+                        pending_interactions: std::mem::take(&mut ui.pending_interactions),
                         goal_mode: ui.goal_mode,
                         goal_mode_session: ui.goal_mode_session.take(),
                         goal_stash: ui.goal_stash.take(),
@@ -133,6 +136,8 @@ impl AppState {
         self.composer = draft.editor;
         self.messages = draft.outgoing;
         self.conversation = draft.ui;
+        // Vue's `answered` is component state: a different thread starts unanswered.
+        self.conversation.answered_interaction = false;
         self.conversation.observing = self.conn != ConnState::Demo;
         self.conversation_error = None;
         self.conversation_loading = false;
@@ -152,6 +157,7 @@ impl AppState {
                 }
             }
             ui.responding.clear();
+            ui.pending_interactions.clear();
         }
         self.bots.interrupted();
     }
@@ -168,12 +174,101 @@ impl AppState {
     }
 }
 
+/// Keep paged rows independent of the live window. They must never change
+/// the receipt used for incremental subscriptions or replace a newer live row.
+#[derive(Default)]
+pub(crate) struct OlderRows {
+    pub rows: Vec<ChatRow>,
+    pub cursor: Option<String>,
+    pub pending: Option<String>,
+    pub error: Option<String>,
+    loaded: bool,
+}
+
+impl AppState {
+    pub fn load_older_rows(&mut self) {
+        let older = &self.conversation.older;
+        if self.conn != ConnState::Live || older.pending.is_some() {
+            return;
+        }
+        let (Some(cursor), Some(process), Some(net)) = (
+            older.cursor.as_deref(),
+            self.active_agent_process_id(),
+            &self.net,
+        ) else {
+            return;
+        };
+        let request = uuid::new_v4();
+        let path = format!(
+            "/api/agents/{}/older?cursor={}",
+            url_encode_component(process),
+            url_encode_component(cursor)
+        );
+        self.conversation.older.pending = Some(request.clone());
+        self.conversation.older.error = None;
+        net.send(NetCommand::HttpGet {
+            id: format!("older:{request}"),
+            path,
+        });
+    }
+
+    pub(super) fn older_reply(
+        &mut self,
+        request: &str,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        let older = &mut self.conversation.older;
+        if older.pending.as_deref() != Some(request) {
+            return;
+        }
+        older.pending = None;
+        let Some(page) = result.and_then(|v| {
+            serde_json::from_value::<patterm_protocol::conversation::OlderPage>(v).ok()
+        }) else {
+            if error.as_ref().is_some_and(|e| e.contains("cursor expired")) {
+                *older = OlderRows::default();
+                self.refresh_conversation();
+            } else {
+                older.error = Some(error.unwrap_or_else(|| "Earlier messages unavailable".into()));
+            }
+            return;
+        };
+        let seen: HashSet<_> = self
+            .messages
+            .iter()
+            .chain(&older.rows)
+            .map(|row| row.id.as_str())
+            .collect();
+        let mut rows: Vec<_> = page
+            .archived_messages
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<super::context::HistoryMessage>(v).ok())
+            .filter_map(|m| m.to_row())
+            .chain(
+                page.messages
+                    .into_iter()
+                    .map(|m| super::chat_row::from_message(m, false)),
+            )
+            .collect();
+        let mut unique = HashSet::new();
+        rows.retain(|row| !seen.contains(row.id.as_str()) && unique.insert(row.id.clone()));
+        rows.append(&mut older.rows);
+        older.rows = rows;
+        older.loaded = true;
+        older.cursor = page
+            .cursor
+            .filter(|c| !c.is_empty() && Some(c) != older.cursor.as_ref());
+    }
+}
+
 /// Everything the conversation view needs that is not a transcript row: pending requests,
 /// the queue, usage, tasks, the goal, composer selectors, and draft answers.
 ///
 /// The snapshot is authoritative; drafts only hold what the owner is typing.
 #[derive(Default)]
 pub struct ConversationUiState {
+    pub(crate) older: OlderRows,
     pub snapshot: Option<Snapshot>,
     pub(super) snapshot_owner: Option<String>,
     pub(super) subscription: String,
@@ -186,7 +281,9 @@ pub struct ConversationUiState {
     pub answers: HashMap<String, Vec<String>>,
     /// Free-text drafts per `request:field` key.
     pub drafts: HashMap<String, TextEdit>,
-    pub reject_note: TextEdit,
+    pub reject_notes: HashMap<String, TextEdit>,
+    /// Correlate replies with their originating thread, even across a refresh.
+    pending_interactions: HashMap<String, String>,
     pub close_feedback: TextEdit,
     /// Send outcomes by message id: `None` while in flight, `Some(error)` once it failed.
     pub optimistic: HashMap<String, Option<String>>,
@@ -195,6 +292,9 @@ pub struct ConversationUiState {
     pub task_open: Option<String>,
     /// Another client controls this agent: the composer offers Take control (Vue `!controlling`).
     pub observing: bool,
+    /// A permission, question or form was answered in this thread. The phone's
+    /// `NextWaitingPill` shows once the owner can be led to the next waiting agent.
+    pub answered_interaction: bool,
     /// The composer goal chip's popover (`IntegratedGoalChip.vue`).
     pub goal_open: bool,
     /// Goal mode (`IntegratedComposer.vue` `goalMode`): the next submission sets the agent's
@@ -527,7 +627,7 @@ impl ConversationUiState {
     }
 
     pub fn is_responding(&self, key: &str) -> bool {
-        self.responding.contains(key)
+        self.responding.contains(key) || self.pending_interactions.values().any(|id| id == key)
     }
 
     pub fn tasks(&self) -> &[Task] {
@@ -1145,35 +1245,76 @@ impl AppState {
         }
     }
 
-    pub fn reply_permission(&mut self, request_id: &str, choice: PermissionChoice) {
-        // One reply per request: the buttons disable while it is in flight.
-        if !self.conversation.responding.insert(request_id.to_owned()) {
+    fn send_interaction(&mut self, key: &str, tool: &str, args: Value) -> bool {
+        if !self.conversation_controlling() || self.conversation.is_responding(key) {
+            return false;
+        }
+        if self.conn == ConnState::Demo {
+            return true;
+        }
+        let token = uuid::new_v4();
+        if !self.agent_rpc(format!("interaction:{token}"), tool, args) {
+            return false;
+        }
+        self.conversation.pending_interactions.insert(token, key.into());
+        true
+    }
+
+    pub(super) fn interaction_reply(&mut self, token: &str, ok: bool, error: Option<String>) {
+        let Some(key) = self.conversation.pending_interactions.remove(token) else {
+            for draft in self.drafts.values_mut() {
+                if draft.ui.pending_interactions.remove(token).is_some() { break; }
+            }
+            return;
+        };
+        if !ok {
+            self.conversation_error = Some(error.unwrap_or_else(|| "Could not send reply".into()));
+            self.refresh_conversation();
             return;
         }
-        let message = self.conversation.reject_note.text.trim().to_owned();
-        self.conversation.reject_note = TextEdit::new("");
+        if key != "close" {
+            self.conversation.answered_interaction = true;
+        }
+        // A snapshot can restore an optimistically hidden card before the ack.
+        if let Some(snapshot) = &mut self.conversation.snapshot {
+            snapshot.permissions.retain(|p| p.id != key);
+            snapshot.questions.retain(|q| q.id != key);
+            snapshot.forms.retain(|f| f.id != key);
+        }
+    }
+
+    pub fn reply_permission(&mut self, request_id: &str, choice: PermissionChoice) {
+        // The card leaves the snapshot below; a queued second click must not reply twice.
+        if !self
+            .conversation
+            .permissions()
+            .iter()
+            .any(|p| p.id == request_id)
+        {
+            return;
+        }
+        let message = self.conversation.reject_notes.get(request_id)
+            .map(|note| note.text.trim()).unwrap_or_default().to_owned();
         let mut arguments = serde_json::json!({ "request_id": request_id, "reply": choice });
         if choice == PermissionChoice::Reject && !message.is_empty() {
             arguments["message"] = Value::String(message);
         }
-        self.agent_rpc(
-            format!("agent_permission:{request_id}"),
-            "patterm:agent:permission",
-            arguments,
-        );
+        if !self.send_interaction(request_id, "patterm:agent:permission", arguments) { return; }
+        self.conversation.reject_notes.remove(request_id);
         if let Some(snapshot) = &mut self.conversation.snapshot {
             snapshot.permissions.retain(|p| p.id != request_id);
         }
-        self.conversation.responding.remove(request_id);
+        if self.conn == ConnState::Demo { self.conversation.answered_interaction = true; }
     }
 
     pub fn reply_question(&mut self, request: &QuestionRequest) {
         let answers = self.conversation.question_answers(request);
-        self.agent_rpc(
-            format!("agent_question:{}", request.id),
+        if !self.conversation.questions().iter().any(|item| item.id == request.id) { return; }
+        if !self.send_interaction(
+            &request.id,
             "patterm:agent:question",
             serde_json::json!({ "request_id": request.id, "answers": answers }),
-        );
+        ) { return; }
         if let Some(snapshot) = &mut self.conversation.snapshot {
             snapshot.questions.retain(|q| q.id != request.id);
         }
@@ -1185,15 +1326,17 @@ impl AppState {
         }
         self.conversation.question_step.remove(&request.id);
         self.conversation.question_attempted.remove(&request.id);
+        if self.conn == ConnState::Demo { self.conversation.answered_interaction = true; }
     }
 
     pub fn reply_form(&mut self, form: &FormRequest, action: FormChoice) {
         let answer = self.conversation.form_answer(form);
-        self.agent_rpc(
-            format!("agent_form:{}", form.id),
+        if !self.conversation.forms().iter().any(|item| item.id == form.id) { return; }
+        if !self.send_interaction(
+            &form.id,
             "patterm:agent:form",
             serde_json::json!({ "form_id": form.id, "answer": answer, "action": action }),
-        );
+        ) { return; }
         if let Some(snapshot) = &mut self.conversation.snapshot {
             snapshot.forms.retain(|f| f.id != form.id);
         }
@@ -1202,6 +1345,7 @@ impl AppState {
             self.conversation.answers.remove(&key);
             self.conversation.drafts.remove(&key);
         }
+        if self.conn == ConnState::Demo { self.conversation.answered_interaction = true; }
     }
 
     /// Submit a form, or say which required field is still empty.
@@ -1245,11 +1389,7 @@ impl AppState {
         if decision == CloseRequestDecision::KeepOpen && !feedback.is_empty() {
             arguments["feedback"] = Value::String(feedback);
         }
-        self.agent_rpc(
-            "agent_close_answer".into(),
-            "patterm:agent:close-answer",
-            arguments,
-        );
+        if !self.send_interaction("close", "patterm:agent:close-answer", arguments) { return; }
         if let Some(session_id) = self.selected_session_id.clone() {
             if let Some(session) = self.sessions.iter_mut().find(|s| s.id == session_id) {
                 session.close_request = None;
@@ -1712,6 +1852,25 @@ impl AppState {
         }
         #[cfg(target_arch = "wasm32")]
         self.save_current_preview(&conv);
+        let older = &mut self.conversation.older;
+        if self.conversation.epoch.as_ref() != Some(&conv.epoch) {
+            *older = OlderRows::default();
+        }
+        if !older.loaded {
+            if older.cursor != conv.snapshot.history_cursor {
+                older.pending = None;
+            }
+            older.cursor = conv.snapshot.history_cursor.clone();
+        }
+        if !older.rows.is_empty() {
+            let ids: HashSet<_> = conv
+                .snapshot
+                .messages
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect();
+            older.rows.retain(|row| !ids.contains(row.id.as_str()));
+        }
         self.conversation.snapshot_owner = Some(conv.process_id);
         self.conversation.epoch = Some(conv.epoch);
         self.conversation_loading = false;
@@ -3285,6 +3444,68 @@ impl ConversationUiState {
 
     pub fn dismiss_notify(&mut self, id: &str) {
         self.notify_dismissed.insert(id.to_owned());
+    }
+}
+
+#[cfg(test)]
+mod interaction_tests {
+    use super::*;
+
+    #[test]
+    fn denial_feedback_and_pending_replies_are_scoped() {
+        let mut app = AppState::demo();
+        app.conversation = ConversationUiState::demo_prompts();
+        app.conversation.reject_notes.insert("other".into(), TextEdit::new("other note"));
+        app.conversation.pending_interactions.insert("token".into(), "perm_demo_1".into());
+        app.reply_permission("perm_demo_1", PermissionChoice::Reject);
+        assert!(app.conversation.permissions().iter().any(|p| p.id == "perm_demo_1"));
+        app.interaction_reply("token", true, None);
+        assert!(!app.conversation.permissions().iter().any(|p| p.id == "perm_demo_1"));
+        assert_eq!(app.conversation.reject_notes["other"].text, "other note");
+        assert!(!app.conversation.is_responding("perm_demo_1"));
+    }
+
+    #[test]
+    fn expired_history_drops_stale_rows() {
+        let mut app = AppState::demo();
+        app.conversation.older.rows = std::mem::take(&mut app.messages);
+        assert!(!app.conversation.older.rows.is_empty());
+        app.conversation.older.pending = Some("old".into());
+        app.older_reply("old", None, Some("cursor expired".into()));
+        assert!(app.conversation.older.rows.is_empty());
+        assert!(app.conversation.older.error.is_none());
+    }
+
+    #[test]
+    fn answering_an_interaction_marks_the_thread_and_switching_clears_it() {
+        let mut app = AppState::demo();
+        app.conversation = ConversationUiState::demo_prompts();
+        assert!(!app.conversation.answered_interaction);
+        app.reply_permission("perm_demo_1", PermissionChoice::Once);
+        assert!(app.conversation.answered_interaction);
+
+        if let Some(other) = app
+            .sessions
+            .iter()
+            .find(|s| Some(&s.id) != app.selected_session_id.as_ref())
+            .map(|s| s.id.clone())
+        {
+            app.select_session(&other);
+            assert!(
+                !app.conversation.answered_interaction,
+                "another thread starts unanswered"
+            );
+        }
+    }
+
+    #[test]
+    fn answering_a_question_or_form_marks_the_thread() {
+        let mut app = AppState::demo();
+        app.conversation = ConversationUiState::demo_prompts();
+        app.conversation.answered_interaction = false;
+        let question = app.conversation.questions()[0].clone();
+        app.reply_question(&question);
+        assert!(app.conversation.answered_interaction);
     }
 }
 

@@ -101,6 +101,7 @@ pub fn view_layered(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) ->
         ProjectPageKind::Scratchpads => scratchpads_page(s, k, mobile),
         ProjectPageKind::Worktrees => worktrees_page(s, k, mobile, layer),
         ProjectPageKind::History => history_page(s, k, mobile),
+        ProjectPageKind::Media => super::gallery::view(s, k, mobile),
     };
     col()
         .key("project-pages")
@@ -1247,6 +1248,7 @@ fn worktrees_page(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
 fn worktree_card(s: &AppState, wt: &Worktree, k: &Kit) -> El {
     let c = theme::c();
     let id = wt.id.clone();
+    let shell_id = wt.id.clone();
     let unlink_id = wt.id.clone();
     let current = s.selected_worktree_id.as_deref() == Some(wt.id.as_str());
     let stats = s.nav.worktree_stats.get(&wt.id).copied();
@@ -1316,12 +1318,24 @@ fn worktree_card(s: &AppState, wt: &Worktree, k: &Kit) -> El {
                 .key("actions")
                 .mt(12.0)
                 .gap(8.0)
-                .child(components::forms::compact_outline_button(
-                    "Open diff",
-                    false,
-                    move |st: &mut AppState| st.select_worktree(&id),
-                    k,
-                ))
+                .child(
+                    components::forms::compact_outline_button(
+                        "Open terminal",
+                        false,
+                        move |st: &mut AppState| st.open_worktree_terminal(&shell_id),
+                        k,
+                    )
+                    .key(format!("wt-open-terminal-{}", wt.id)),
+                )
+                .child(
+                    components::forms::compact_outline_button(
+                        "Open diff",
+                        false,
+                        move |st: &mut AppState| st.select_worktree(&id),
+                        k,
+                    )
+                    .key(format!("wt-open-diff-{}", wt.id)),
+                )
                 .child(
                     Button::new("Unlink")
                         .variant(ButtonVariant::Ghost)
@@ -1808,6 +1822,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         &md_style,
         mobile,
         TranscriptHooks {
+            media: None,
             key_prefix: "history-",
             show_working_dot: false,
             bot_bubbles: false,
@@ -1956,6 +1971,17 @@ mod tests {
         assert!(live(&rt, "worktree-dialog").is_none(), "no inline form");
         let card = live(&rt, "wt-wt_ctx").expect("worktree card");
         assert!(card.target[2] > 400.0);
+        assert!(live(&rt, "wt-open-terminal-wt_ctx").is_some());
+        rt.click("wt-open-terminal-wt_ctx");
+        settle(&mut rt);
+        assert!(rt.state.shell.terminal_drawer_open, "opens the drawer");
+        assert!(
+            rt.state
+                .processes
+                .iter()
+                .any(|p| p.worktree_id.as_deref() == Some("wt_ctx")),
+            "a shell for the worktree"
+        );
         rt.click("worktree-create-open");
         settle(&mut rt);
         assert_eq!(rt.state.context.worktree_form, Some(WorktreeForm::Create));

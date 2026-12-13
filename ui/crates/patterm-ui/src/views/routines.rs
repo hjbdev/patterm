@@ -18,7 +18,6 @@ use crate::state::routines::{
     harness_id, harness_label, next_run_label, outcome_label, outcome_tone, parse_iso,
     run_duration, run_text, run_time, status_tone, trigger_code,
 };
-use crate::state::shell::preset_models;
 use crate::state::{AppState, ConnState};
 
 /// `max-w-[44rem]`.
@@ -1457,10 +1456,13 @@ fn target_editor(s: &AppState, k: &Kit, mobile: bool) -> El {
             }
             .key("routine-harness");
 
-            let mut presets: Vec<(String, Option<String>)> = preset_models(harness_id(d.harness))
-                .iter()
-                .map(|(label, model)| ((*label).to_owned(), model.map(str::to_owned)))
-                .collect();
+            let mut presets = vec![("Default".to_owned(), None)];
+            presets.extend(
+                s.settings
+                    .models_for(harness_id(d.harness))
+                    .iter()
+                    .map(|model| (model.label.clone(), Some(model.id.clone()))),
+            );
             if let Some(m) = &d.model {
                 if !presets.iter().any(|(_, pm)| pm.as_ref() == Some(m)) {
                     presets.push((m.clone(), Some(m.clone())));

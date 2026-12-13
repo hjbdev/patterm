@@ -1653,7 +1653,7 @@ pub fn local_day(epoch: i64) -> i64 {
 
 /// Best-effort client IANA timezone name (matches `Intl.DateTimeFormat().resolvedOptions().timeZone`
 /// on web; reads `TZ` / `/etc/localtime` zoneinfo symlink on native Linux/macOS).
-fn local_iana_timezone() -> Option<String> {
+pub(super) fn local_iana_timezone() -> Option<String> {
     #[cfg(target_arch = "wasm32")]
     {
         let opts = js_sys::Intl::DateTimeFormat::new(&js_sys::Array::new(), &js_sys::Object::new())

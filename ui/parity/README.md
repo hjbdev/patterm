@@ -2,13 +2,16 @@
 
 Run the two real frontends in fresh Chromium contexts with the same synthetic workbench. The test runner never opens the preview. It answers page requests in memory, blocks service workers, intercepts WebSockets without opening an upstream connection and fails on unexpected API requests, socket commands and page errors. There is no model, agent CLI, PTY or application database in the test path.
 
+See [the workflow audit](FEATURES.md) and [Vue source index](SOURCES.md). Regenerate the index from the repository root with `node ui/parity/inventory.mjs > ui/parity/SOURCES.md`.
+
 ## Run locally
 
-Use Node 24, pnpm 11 and the Rune build prerequisites. In a disposable checkout with the root dependencies installed, build Vue and Rune first. The web build replaces the checkout's preview assets. To use existing bundles instead, set `VUE_DIR` and `RUNE_DIR` to the absolute paths of their respective static directories and skip the builds.
+Use Node 24, pnpm 11 and the Rune build prerequisites. In a disposable checkout with the root dependencies installed, build Vue and Rune first. The commands below direct Rune output away from the running preview. To use existing bundles instead, set `VUE_DIR` and `RUNE_DIR` to the absolute paths of their respective static directories and skip the builds.
 
 ```sh
 pnpm run build:renderer
-bash ui/scripts/build-web.sh
+export RUNE_DIR="$(mktemp -d)"
+RUNE_WEB_OUT="$RUNE_DIR" RUNE_SKIP_SIZES=1 bash ui/scripts/build-web.sh
 cd ui/parity
 pnpm --ignore-workspace install --frozen-lockfile --ignore-scripts
 node node_modules/playwright-core/cli.js install chromium --only-shell
@@ -16,7 +19,7 @@ ARTIFACTS=artifacts node run.mjs
 node explore.mjs
 ```
 
-Dependency and Chromium installation require network access. The test cases run offline. The nested package keeps the browser tooling out of the shipped application. Linux is the verified platform.
+Dependency and Chromium installation require network access. The test cases run offline. Each browser context denies capture through a fake media device and replaces the WebRTC constructor before app scripts run. The voice case exercises denial and retry without a microphone or a peer. The nested package keeps the browser tooling out of the shipped application. Linux is the verified platform.
 
 Pass case names to restrict a run, for example `node run.mjs tray tasks`. With `ARTIFACTS` set, failures save a PNG and JSON with the accessibility tree and simulated traffic. The task case also saves its successful crops. The runner exits non-zero on either client's assertion failure or a disagreement between their results.
 
@@ -109,4 +112,4 @@ Each client makes seven visits to two threads, with seven subscriptions and two 
 
 One changed thread appends three rows. The other also extends a message containing Unicode text. The test requires both clients to opt in and render the original text joined to its suffix. At 250 ms in one synthetic run, Rune showed cached text in 34 and 40 ms, then fresh text in 329 and 319 ms. Vue showed cached text in 20 and 23 ms, then fresh text in 292 and 298 ms. The two replies were 791 and 907 bytes. These observations include simulated network delay and exclude live server processing.
 
-The server still assembles the current snapshot before comparing digests. A matching prefix permits transferring just the suffix and row metadata. Other edits require the full changed row. Nested conversations and pending questions, permissions or forms keep their full window. Rune loads the original window over HTTP on demand, while Vue follows the history cursor. Older servers and paired hosts retain their existing read paths.
+The server still assembles the current snapshot before comparing digests. A matching prefix permits transferring just the suffix and row metadata. Other edits require the full changed row. Nested conversations and pending questions, permissions or forms keep their full window. Both clients can follow a history cursor over HTTP when the reader reaches the top. Older servers and paired hosts retain their existing read paths.

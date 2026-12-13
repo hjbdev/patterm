@@ -10,10 +10,13 @@ use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::notifications::{
     NotificationChange, NotificationPage, NotificationRecord, NotificationUrgency,
 };
-use patterm_protocol::projects::Project;
+use patterm_protocol::projects::{LogoCandidate, Project};
+use patterm_protocol::snooze::{ProjectSnoozed, ProjectWoke, SnoozeProject};
 use rune::TextEdit;
 use rune_kit::ComboboxState;
 use serde_json::{Value, json};
+
+use std::collections::HashMap;
 
 use super::types::{BotEntry, ProjectEntry, SessionEntry, SidebarMode};
 use super::{AppState, ConnState, MobileScreen, Tab};
@@ -105,6 +108,63 @@ pub enum ConfirmAction {
     },
 }
 
+/// The one project dialog a menu has open (`ProjectActionDialogs.vue`).
+pub enum ProjectAction {
+    Rename(ProjectRenameUi),
+    Logo(ProjectLogoUi),
+    Snooze(ProjectSnoozeUi),
+    Remove(ProjectRemoveUi),
+}
+
+impl ProjectAction {
+    pub fn project_id(&self) -> &str {
+        match self {
+            Self::Rename(form) => &form.project_id,
+            Self::Logo(form) => &form.project_id,
+            Self::Snooze(form) => &form.project_id,
+            Self::Remove(form) => &form.project_id,
+        }
+    }
+}
+
+/// `Rename project`: changes the name Patterm shows, never the folder.
+pub struct ProjectRenameUi {
+    pub project_id: String,
+    pub name: TextEdit,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+/// `Project logo`: pick a file already in the project, or go back to the monogram.
+pub struct ProjectLogoUi {
+    pub project_id: String,
+    pub project_name: String,
+    pub candidates: Vec<LogoCandidate>,
+    pub has_logo: bool,
+    pub loading: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+/// `Snooze <project>`: a preset or a custom local time.
+pub struct ProjectSnoozeUi {
+    pub project_id: String,
+    pub project_name: String,
+    pub custom: TextEdit,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+/// `Remove <project>?`: Patterm's records go; files on disk stay.
+pub struct ProjectRemoveUi {
+    pub project_id: String,
+    pub project_name: String,
+    pub project_path: String,
+    pub live_agents: usize,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
 /// Shell-owned UI state.
 pub struct ShellUiState {
     pub notification_tray_open: bool,
@@ -136,6 +196,16 @@ pub struct ShellUiState {
     pub project_pending: bool,
 
     pub confirm: Option<ConfirmDialog>,
+
+    /// The open project action dialog (`ProjectActionDialogs.vue`).
+    pub project_action: Option<ProjectAction>,
+    /// Projects snoozed until a time, keyed by project id. The server holds the canonical
+    /// value; `ProjectEntry` stays free of presentation state.
+    pub project_snoozes: HashMap<String, String>,
+    /// Identifies one opening of a dialog, even if the same project is reopened.
+    project_dialog_id: String,
+    pub(super) waking: std::collections::HashSet<String>,
+    pub wake_error: Option<String>,
 
     /// The desktop sidebar's rail mode. Threads and Projects follow `nav.sidebar.all_agents`
     /// (see [`AppState::sidebar_mode`]); Bots is held here.
@@ -178,6 +248,11 @@ impl ShellUiState {
             project_error: None,
             project_pending: false,
             confirm: None,
+            project_action: None,
+            project_snoozes: HashMap::new(),
+            project_dialog_id: String::new(),
+            waking: Default::default(),
+            wake_error: None,
             sidebar_mode: SidebarMode::Projects,
             sidebar_collapsed: false,
             terminal_drawer_open: false,
@@ -269,6 +344,11 @@ impl ShellUiState {
             project_error: None,
             project_pending: false,
             confirm: None,
+            project_action: None,
+            project_snoozes: HashMap::new(),
+            project_dialog_id: String::new(),
+            waking: Default::default(),
+            wake_error: None,
             sidebar_mode: SidebarMode::Projects,
             sidebar_collapsed: false,
             terminal_drawer_open: false,
@@ -296,6 +376,11 @@ impl ShellUiState {
         self.project_error = None;
         self.project_pending = false;
         self.confirm = None;
+        self.project_action = None;
+        self.project_snoozes.clear();
+        self.project_dialog_id.clear();
+        self.waking.clear();
+        self.wake_error = None;
         self.terminal_drawer_open = false;
         self.last_workbench_tab = Tab::Conversation;
         self.pending_drawer_process = None;
@@ -400,30 +485,20 @@ pub fn session_waiting(sess: &SessionEntry) -> bool {
         || matches!(sess.activity.as_str(), "permission" | "question")
 }
 
-/// Models offered for a harness in the launch sheet. `None` keeps the
-/// harness's own default.
-pub fn preset_models(harness: HarnessId) -> &'static [(&'static str, Option<&'static str>)] {
-    match harness {
-        HarnessId::Claude => &[
-            ("Default", None),
-            ("Opus", Some("claude-opus-4-6")),
-            ("Sonnet", Some("claude-sonnet-4-5")),
-        ],
-        HarnessId::Codex => &[
-            ("Default", None),
-            ("GPT-5.4", Some("gpt-5.4")),
-            ("GPT-5.4 mini", Some("gpt-5.4-mini")),
-        ],
-        HarnessId::OpenCode => &[("Default", None), ("Sonnet", Some("sonnet"))],
-        HarnessId::Agy => &[("Default", None)],
-    }
-}
-
 impl AppState {
+    pub(super) fn normalise_launch_harness(&mut self) {
+        let available = self.launch_harnesses();
+        if !available.contains(&self.shell.launch_harness)
+            && let Some(&first) = available.first()
+        {
+            self.choose_launch_harness(first);
+        }
+    }
+
     pub fn open_new_agent(&mut self) {
         self.shell.new_agent_open = true;
         self.shell.launch_error = None;
-        self.shell.launch_harness = HarnessId::Claude;
+        self.normalise_launch_harness();
         self.shell.launch_preset = 0;
         self.shell.launch_worktree = self
             .selected_worktree_id
@@ -449,13 +524,10 @@ impl AppState {
             {
                 return;
             }
-            let available = self.launch_harnesses();
-            let Some(first) = available.first() else {
-                return;
-            };
-            if !available.contains(&self.shell.launch_harness) {
-                self.choose_launch_harness(*first);
-            }
+        }
+        if !self.launch_harnesses().contains(&self.shell.launch_harness) {
+            self.shell.launch_error = Some("Select an available harness before launching.".into());
+            return;
         }
         if self.shell.launch_pending {
             return;
@@ -469,11 +541,8 @@ impl AppState {
             return;
         };
         let harness = self.shell.launch_harness;
-        let models = preset_models(harness);
-        let model = models
-            .get(self.shell.launch_preset)
-            .and_then(|(_, model)| *model)
-            .map(str::to_owned);
+        let selection = self.launch_selection();
+        let model = selection.model;
         let prompt = self.shell.launch_prompt.text.trim().to_owned();
         let worktree_id = self.shell.launch_worktree.clone();
 
@@ -494,10 +563,10 @@ impl AppState {
             });
             let payload = LaunchAgent {
                 harness: Some(harness),
-                preset: None,
+                preset: selection.preset_id,
                 model,
-                reasoning: None,
-                service_tier: None,
+                reasoning: selection.reasoning,
+                service_tier: selection.service_tier,
                 project_id: project_id.clone(),
                 worktree_id: worktree_id.clone(),
                 name: None,
@@ -626,6 +695,422 @@ impl AppState {
         self.select_project(&id);
         self.shell.mobile_section = MobileSection::Threads;
         self.close_new_project();
+    }
+
+    /// `openProjectRename`: the project menu closes, then the rename dialog opens.
+    pub fn open_project_rename(&mut self, project_id: &str) {
+        let Some(project) = self.projects.iter().find(|p| p.id == project_id) else {
+            return;
+        };
+        let mut name = TextEdit::new(project.name.clone());
+        let len = name.text.len();
+        name.set_selection(0, len);
+        self.project_menu_open = false;
+        self.shell.project_dialog_id = super::uuid::new_v4();
+        self.shell.project_action = Some(ProjectAction::Rename(ProjectRenameUi {
+            project_id: project_id.to_owned(),
+            name,
+            busy: false,
+            error: None,
+        }));
+    }
+
+    /// `openProjectLogo`: fetch the files in the project that look like its logo.
+    pub fn open_project_logo(&mut self, project_id: &str) {
+        let Some(project) = self.projects.iter().find(|p| p.id == project_id) else {
+            return;
+        };
+        let form = ProjectLogoUi {
+            project_id: project_id.to_owned(),
+            project_name: project.name.clone(),
+            candidates: Vec::new(),
+            has_logo: project.logo.is_some(),
+            loading: self.conn == ConnState::Live && self.net.is_some(),
+            busy: false,
+            error: None,
+        };
+        self.project_menu_open = false;
+        self.shell.project_dialog_id = super::uuid::new_v4();
+        self.shell.project_action = Some(ProjectAction::Logo(form));
+        if self.conn == ConnState::Live {
+            if let Some(net) = &self.net {
+                net.send(NetCommand::HttpGet {
+                    id: format!("project_logo_candidates:{}", self.shell.project_dialog_id),
+                    path: format!(
+                        "/api/projects/{}/logo-candidates",
+                        super::url_encode_component(project_id)
+                    ),
+                });
+            }
+        }
+    }
+
+    /// `openProjectSnooze`.
+    pub fn open_project_snooze(&mut self, project_id: &str) {
+        let Some(project) = self.projects.iter().find(|p| p.id == project_id) else {
+            return;
+        };
+        self.project_menu_open = false;
+        self.shell.project_dialog_id = super::uuid::new_v4();
+        self.shell.project_action = Some(ProjectAction::Snooze(ProjectSnoozeUi {
+            project_id: project_id.to_owned(),
+            project_name: project.name.clone(),
+            custom: TextEdit::new(""),
+            busy: false,
+            error: None,
+        }));
+    }
+
+    /// `openProjectRemove(project, liveAgents)`: names the agents the removal stops.
+    pub fn open_project_remove(&mut self, project_id: &str) {
+        let Some(project) = self.projects.iter().find(|p| p.id == project_id) else {
+            return;
+        };
+        let live_agents = self
+            .sessions
+            .iter()
+            .filter(|s| {
+                s.project_id == project_id
+                    && !s.process_id.is_empty()
+                    && !matches!(s.status.as_str(), "closed" | "exited")
+            })
+            .count();
+        self.project_menu_open = false;
+        self.shell.project_dialog_id = super::uuid::new_v4();
+        self.shell.project_action = Some(ProjectAction::Remove(ProjectRemoveUi {
+            project_id: project_id.to_owned(),
+            project_name: project.name.clone(),
+            project_path: project.path.clone(),
+            live_agents,
+            busy: false,
+            error: None,
+        }));
+    }
+
+    /// Dismiss whichever project dialog is open.
+    pub fn close_project_action(&mut self) {
+        self.shell.project_action = None;
+    }
+
+    /// `submitRename`: trims the name, and leaves the folder's name alone.
+    pub fn submit_project_rename(&mut self) {
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(ProjectAction::Rename(form)) = self.shell.project_action.as_mut() else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let name = form.name.text.trim().to_owned();
+        if name.is_empty() {
+            form.error = Some("Name the project.".into());
+            return;
+        }
+        if name.encode_utf16().count() > 200 {
+            form.error = Some("A project name has at most 200 characters.".into());
+            return;
+        }
+        form.error = None;
+        let project_id = form.project_id.clone();
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else {
+                form.error = Some("No connection to the server.".into());
+                return;
+            };
+            form.busy = true;
+            net.send(NetCommand::HttpPut {
+                id: format!("project_rename:{}", self.shell.project_dialog_id),
+                path: format!(
+                    "/api/projects/{}/name",
+                    super::url_encode_component(&project_id)
+                ),
+                body: Some(json!({ "name": name })),
+            });
+            return;
+        }
+        self.shell.project_action = None;
+        if let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id) {
+            project.name = name;
+        }
+    }
+
+    /// `ProjectLogoDialog.save`: a candidate or uploaded data URL, or `None` for the monogram.
+    pub fn select_project_logo(&mut self, data: String) {
+        #[cfg(target_arch = "wasm32")]
+        self.prepare_logo(crate::net::LogoSource::Candidate(data));
+        #[cfg(not(target_arch = "wasm32"))]
+        self.submit_project_logo(Some(data));
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn pick_project_logo(&mut self, tx: &mut rune::Tx) {
+        let dialog = self.shell.project_dialog_id.clone();
+        let options = rune::FileDialogOptions {
+            title: "Project logo".into(),
+            ..Default::default()
+        };
+        tx.pick_files(options, move |st: &mut AppState, files, _| {
+            if st.shell.project_dialog_id == dialog
+                && let Ok(Some(files)) = files
+                && let Some(file) = files.into_iter().next()
+            {
+                st.prepare_logo(crate::net::LogoSource::Upload(file));
+            }
+        });
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn prepare_logo(&mut self, source: crate::net::LogoSource) {
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(ProjectAction::Logo(form)) = self.shell.project_action.as_mut() else {
+            return;
+        };
+        if form.loading || form.busy {
+            return;
+        }
+        if let Some(net) = &self.net {
+            form.busy = true;
+            form.error = None;
+            net.prepare_logo(
+                format!("project_raster:{}", self.shell.project_dialog_id),
+                source,
+            );
+        }
+    }
+
+    pub fn submit_project_logo(&mut self, logo: Option<String>) {
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(ProjectAction::Logo(form)) = self.shell.project_action.as_mut() else {
+            return;
+        };
+        if form.busy || form.loading {
+            return;
+        }
+        form.error = None;
+        let project_id = form.project_id.clone();
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else {
+                form.error = Some("No connection to the server.".into());
+                return;
+            };
+            form.busy = true;
+            net.send(NetCommand::HttpPut {
+                id: format!("project_logo:{}", self.shell.project_dialog_id),
+                path: format!(
+                    "/api/projects/{}/logo",
+                    super::url_encode_component(&project_id)
+                ),
+                body: Some(json!({ "logo": logo })),
+            });
+            return;
+        }
+        self.shell.project_action = None;
+        if let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id) {
+            project.logo = logo;
+        }
+    }
+
+    /// `snoozeProjectUntil`.
+    pub fn snooze_project_until(&mut self, until: jiff::Timestamp) {
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(ProjectAction::Snooze(form)) = self.shell.project_action.as_mut() else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let until = until.to_string();
+        form.error = None;
+        let project_id = form.project_id.clone();
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else {
+                form.error = Some("No connection to the server.".into());
+                return;
+            };
+            let body = serde_json::to_value(SnoozeProject {
+                until: until.clone(),
+            })
+            .unwrap_or(Value::Null);
+            form.busy = true;
+            net.send(NetCommand::HttpPut {
+                id: format!("project_snooze:{}", self.shell.project_dialog_id),
+                path: format!(
+                    "/api/projects/{}/snooze",
+                    super::url_encode_component(&project_id)
+                ),
+                body: Some(body),
+            });
+            return;
+        }
+        self.shell.project_snoozes.insert(project_id, until);
+        self.shell.project_action = None;
+    }
+
+    pub fn snooze_project_for(&mut self, hours: i64) {
+        let seconds = project_now().as_second().saturating_add(hours * 3600);
+        if let Ok(until) = jiff::Timestamp::from_second(seconds) {
+            self.snooze_project_until(until);
+        }
+    }
+
+    pub fn snooze_project_next_workday(&mut self) {
+        self.snooze_project_until(next_workday_start(
+            &self.settings.notifications.workday_start,
+        ));
+    }
+
+    /// The custom `datetime-local` field: a local date-time such as `2026-12-14T09:00`.
+    pub fn submit_project_snooze_custom(&mut self) {
+        let Some(ProjectAction::Snooze(form)) = self.shell.project_action.as_mut() else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let ts = match Self::custom_wake_time(&form.custom.text) {
+            Ok(ts) => ts,
+            Err(error) => {
+                form.error = Some(error.into());
+                return;
+            }
+        };
+        form.error = None;
+        self.snooze_project_until(ts);
+    }
+
+    pub fn custom_wake_time(raw: &str) -> Result<jiff::Timestamp, &'static str> {
+        let mut text = raw.trim().replace(' ', "T");
+        if text.is_empty() {
+            return Err("Choose a time.");
+        }
+        if text.len() == 16 {
+            text.push_str(":00");
+        }
+        let local = text
+            .parse::<jiff::civil::DateTime>()
+            .map_err(|_| "Use a time such as 2026-12-14 09:00.")?;
+        let ts = project_zone()
+            .to_ambiguous_timestamp(local)
+            .unambiguous()
+            .map_err(|_| "This time is skipped or occurs twice. Choose another.")?;
+        if ts <= project_now() {
+            return Err("Choose a time in the future.");
+        }
+        Ok(ts)
+    }
+
+    /// `wakeProject`: the project's held notifications return to the tray.
+    pub fn wake_project(&mut self, project_id: &str) {
+        if !self.can_mutate() {
+            return;
+        }
+        if self.conn == ConnState::Live {
+            if let Some(net) = &self.net {
+                if !self.shell.waking.insert(project_id.to_owned()) {
+                    return;
+                }
+                self.shell.wake_error = None;
+                net.send(NetCommand::HttpDelete {
+                    id: format!("project_wake:{project_id}"),
+                    path: format!(
+                        "/api/projects/{}/snooze",
+                        super::url_encode_component(project_id)
+                    ),
+                });
+            }
+            return;
+        }
+        self.shell.project_snoozes.remove(project_id);
+    }
+
+    /// `submitRemove`: removes Patterm's records, stopping live agents first on the server.
+    pub fn submit_project_remove(&mut self) {
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(ProjectAction::Remove(form)) = self.shell.project_action.as_mut() else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        form.error = None;
+        let project_id = form.project_id.clone();
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else {
+                form.error = Some("No connection to the server.".into());
+                return;
+            };
+            form.busy = true;
+            net.send(NetCommand::HttpDelete {
+                id: format!("project_remove:{}", self.shell.project_dialog_id),
+                path: format!("/api/projects/{}", super::url_encode_component(&project_id)),
+            });
+            return;
+        }
+        self.remove_project_local(&project_id);
+    }
+
+    fn remove_project_local(&mut self, project_id: &str) {
+        self.shell.project_action = None;
+        self.projects.retain(|p| p.id != project_id);
+        self.sessions.retain(|s| s.project_id != project_id);
+        self.processes.retain(|p| p.project_id != project_id);
+        self.worktrees.retain(|w| w.project_id != project_id);
+        self.shell.project_snoozes.remove(project_id);
+        if self.selected_project_id.as_deref() == Some(project_id) {
+            match self.projects.first().map(|p| p.id.clone()) {
+                Some(next) => self.select_project(&next),
+                None => {
+                    self.selected_project_id = None;
+                    self.selected_session_id = None;
+                    self.messages.clear();
+                    self.tab = Tab::Conversation;
+                }
+            }
+        }
+    }
+
+    /// Mirror a typed `Project` from a rename or logo response.
+    fn apply_project_update(&mut self, project: &Project) {
+        if let Some(entry) = self.projects.iter_mut().find(|p| p.id == project.id) {
+            entry.name = project.name.clone();
+            entry.path = project.path.clone();
+            entry.logo = project.logo.clone();
+            entry.kind = project.kind;
+            entry.host = project.host.clone();
+        }
+    }
+
+    fn project_action_error(&mut self, message: String) {
+        match self.shell.project_action.as_mut() {
+            Some(ProjectAction::Rename(form)) => {
+                form.busy = false;
+                form.error = Some(message);
+            }
+            Some(ProjectAction::Logo(form)) => {
+                form.busy = false;
+                form.loading = false;
+                form.error = Some(message);
+            }
+            Some(ProjectAction::Snooze(form)) => {
+                form.busy = false;
+                form.error = Some(message);
+            }
+            Some(ProjectAction::Remove(form)) => {
+                form.busy = false;
+                form.error = Some(message);
+            }
+            None => {}
+        }
     }
 
     pub fn ask_close_session(&mut self, session_id: &str) {
@@ -760,7 +1245,17 @@ impl AppState {
     }
 
     pub fn next_waiting_session(&self) -> Option<&SessionEntry> {
-        self.sessions.iter().find(|sess| session_waiting(sess))
+        let current = self
+            .selected_session_id
+            .as_deref()
+            .map(|id| self.family_root_id(id));
+        self.sidebar_scope().into_iter().find(|sess| {
+            matches!(sess.activity.as_str(), "permission" | "question")
+                && !super::conversation::session_ended(&sess.status)
+                && current
+                    .as_ref()
+                    .is_none_or(|id| self.family_root_id(&sess.id) != *id)
+        })
     }
 
     pub fn jump_to_next_waiting(&mut self) -> bool {
@@ -775,6 +1270,9 @@ impl AppState {
     /// The mobile bottom navigation. Re-tapping Bots opens the picker;
     /// tapping it from elsewhere opens the last bot directly.
     pub fn open_mobile_section(&mut self, section: MobileSection) {
+        if section != MobileSection::Bots {
+            self.end_bot_voice();
+        }
         self.drawer_open = false;
         self.project_menu_open = false;
         match section {
@@ -978,6 +1476,17 @@ impl AppState {
         result: Option<Value>,
         error: Option<String>,
     ) -> bool {
+        let (id, tag) = id.split_once(':').unwrap_or((id, ""));
+        if id.starts_with("project_")
+            && id != "project_wake"
+            && (self.shell.project_action.is_none() || self.shell.project_dialog_id != tag)
+        {
+            // A dismissed mutation can still have committed on the server.
+            if ok && !matches!(id, "project_logo_candidates" | "project_raster") {
+                self.request_workbench_sync(false);
+            }
+            return true;
+        }
         match id {
             "notifications" => {
                 if ok {
@@ -1030,6 +1539,150 @@ impl AppState {
                 }
                 true
             }
+            "project_rename" => {
+                if ok {
+                    if let Some(project) = result
+                        .as_ref()
+                        .cloned()
+                        .and_then(|v| serde_json::from_value::<Project>(v).ok())
+                    {
+                        self.apply_project_update(&project);
+                        self.shell.project_action = None;
+                        self.request_workbench_sync(false);
+                    } else {
+                        self.project_action_error(
+                            "Rename saved, but the project changed unexpectedly".into(),
+                        );
+                    }
+                } else {
+                    self.project_action_error(
+                        error.unwrap_or_else(|| "Could not rename the project".into()),
+                    );
+                }
+                true
+            }
+            "project_logo_candidates" => {
+                let parsed = result.as_ref().and_then(parse_logo_candidates);
+                if let Some(ProjectAction::Logo(form)) = self.shell.project_action.as_mut() {
+                    form.loading = false;
+                    match parsed {
+                        Some(candidates) if ok => form.candidates = candidates,
+                        Some(_) => {}
+                        None if ok => {
+                            form.error = Some("Could not read the project's logo files".into())
+                        }
+                        None => {}
+                    }
+                    if !ok {
+                        form.error =
+                            Some(error.unwrap_or_else(|| "Could not look for logo files".into()));
+                    }
+                }
+                true
+            }
+            "project_raster" => {
+                if let Some(ProjectAction::Logo(form)) = self.shell.project_action.as_mut() {
+                    form.busy = false;
+                    if let Some(Value::String(data)) = result.filter(|_| ok) {
+                        self.submit_project_logo(Some(data));
+                    } else {
+                        form.error = Some("That image could not be read.".into());
+                    }
+                }
+                true
+            }
+            "project_logo" => {
+                if ok {
+                    if let Some(project) = result
+                        .as_ref()
+                        .cloned()
+                        .and_then(|v| serde_json::from_value::<Project>(v).ok())
+                    {
+                        self.apply_project_update(&project);
+                        self.shell.project_action = None;
+                        self.request_workbench_sync(false);
+                    } else {
+                        self.project_action_error(
+                            "Logo saved, but the project changed unexpectedly".into(),
+                        );
+                    }
+                } else {
+                    self.project_action_error(
+                        error.unwrap_or_else(|| "Could not save the project logo".into()),
+                    );
+                }
+                true
+            }
+            "project_snooze" => {
+                if ok {
+                    let until = result
+                        .as_ref()
+                        .cloned()
+                        .and_then(|v| serde_json::from_value::<ProjectSnoozed>(v).ok())
+                        .map(|s| s.snoozed_until);
+                    if let Some(until) = until {
+                        if let Some(id) = self
+                            .shell
+                            .project_action
+                            .as_ref()
+                            .map(|a| a.project_id().to_owned())
+                        {
+                            self.shell.project_snoozes.insert(id, until);
+                        }
+                        self.shell.project_action = None;
+                        self.request_workbench_sync(false);
+                    } else {
+                        self.project_action_error(
+                            "Snoozed, but the server gave no wake time".into(),
+                        );
+                    }
+                } else {
+                    self.project_action_error(
+                        error.unwrap_or_else(|| "Could not snooze the project".into()),
+                    );
+                }
+                true
+            }
+            "project_wake" => {
+                let woke = result
+                    .as_ref()
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<ProjectWoke>(v).ok());
+                self.shell.waking.remove(tag);
+                if !ok || woke.is_none() {
+                    self.shell.wake_error =
+                        Some(error.unwrap_or_else(|| "Could not wake this project.".into()));
+                }
+                if ok && woke.is_some() {
+                    self.shell.project_snoozes.remove(tag);
+                }
+                if ok && woke.is_some_and(|w| w.woke) {
+                    self.request_workbench_sync(false);
+                    // Waking returns the notifications the project held to the tray.
+                    self.request_notifications();
+                }
+                true
+            }
+            "project_remove" => {
+                if ok {
+                    if let Some(id) = self
+                        .shell
+                        .project_action
+                        .as_ref()
+                        .map(|a| a.project_id().to_owned())
+                    {
+                        self.remove_project_local(&id);
+                    } else {
+                        self.shell.project_action = None;
+                    }
+                    self.request_workbench_sync(false);
+                } else {
+                    self.project_action_error(
+                        error.unwrap_or_else(|| "Could not remove the project".into()),
+                    );
+                }
+                true
+            }
             "close_process" => true,
             "spawn_terminal" => {
                 if ok {
@@ -1061,6 +1714,79 @@ impl AppState {
     }
 }
 
+/// `LogoCandidates` is generated for the TypeScript client only, so read the two string
+/// fields it carries into the same typed records the view draws.
+fn parse_logo_candidates(value: &Value) -> Option<Vec<LogoCandidate>> {
+    value
+        .get("candidates")?
+        .as_array()?
+        .iter()
+        .map(|candidate| {
+            Some(LogoCandidate {
+                path: candidate.get("path")?.as_str()?.to_owned(),
+                data_url: candidate
+                    .get("dataUrl")
+                    .or_else(|| candidate.get("data_url"))?
+                    .as_str()?
+                    .to_owned(),
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn project_now() -> jiff::Timestamp {
+    jiff::Timestamp::from_second(super::routines::now_secs()).unwrap_or_default()
+}
+
+fn project_zone() -> jiff::tz::TimeZone {
+    #[cfg(target_arch = "wasm32")]
+    if let Some(zone) = super::routines::local_iana_timezone()
+        && let Ok(tz) = jiff::tz::TimeZone::get(&zone)
+    {
+        return tz;
+    }
+    jiff::tz::TimeZone::system()
+}
+
+/// Calculate the start on each local date separately across DST changes.
+pub fn next_workday_start(start: &str) -> jiff::Timestamp {
+    let (hour, minute) = start
+        .split_once(':')
+        .and_then(|(h, m)| Some((h.parse::<i8>().ok()?, m.parse::<i8>().ok()?)))
+        .filter(|(h, m)| (0..24).contains(h) && (0..60).contains(m))
+        .unwrap_or((9, 0));
+    let zone = project_zone();
+    let now = project_now();
+    let today = zone.to_datetime(now).date();
+    let at = |date: jiff::civil::Date| {
+        zone.to_ambiguous_timestamp(date.at(hour, minute, 0, 0))
+            .compatible()
+            .ok()
+    };
+    at(today)
+        .filter(|time| *time > now)
+        .or_else(|| today.tomorrow().ok().and_then(at))
+        .unwrap_or(now)
+}
+
+/// "09:00 tomorrow", "17:30 today", or a date and time further out
+/// (`describeWake` in `lib/projectSnooze.ts`).
+pub fn describe_project_wake(until: &str) -> String {
+    let Ok(ts) = until.parse::<jiff::Timestamp>() else {
+        return until.to_owned();
+    };
+    let zone = project_zone();
+    let local = zone.to_datetime(ts);
+    let now = zone.to_datetime(project_now());
+    let days = (now.date().duration_until(local.date()).as_secs_f64() / 86_400.0).round() as i64;
+    let time = format!("{:02}:{:02}", local.hour(), local.minute());
+    match days {
+        0 => format!("{time} today"),
+        1 => format!("{time} tomorrow"),
+        _ => format!("{} {time}", local.date()),
+    }
+}
+
 pub fn harness_label(harness: HarnessId) -> &'static str {
     match harness {
         HarnessId::Claude => "Claude",
@@ -1076,4 +1802,61 @@ fn truncate_label(text: &str, max: usize) -> String {
         out.push('…');
     }
     out
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+    #[test]
+    fn late_removal_cannot_remove_the_project_in_a_new_dialog() {
+        let mut state = AppState::demo();
+        state.open_project_remove("proj_patterm");
+        let reply = format!("project_remove:{}", state.shell.project_dialog_id);
+        state.close_project_action();
+        state.open_project_rename("proj_rune");
+        state.apply_shell_rpc(&reply, true, None, None);
+        assert!(
+            state
+                .projects
+                .iter()
+                .any(|project| project.id == "proj_rune")
+        );
+        assert!(matches!(
+            state.shell.project_action,
+            Some(ProjectAction::Rename(_))
+        ));
+    }
+
+    #[test]
+    fn failed_wake_leaves_the_snooze_in_place() {
+        let mut state = AppState::demo();
+        state.open_project_snooze("proj_patterm");
+        state.snooze_project_for(1);
+        state.nav.sidebar.all_agents = true;
+        state.apply_shell_rpc(
+            "project_wake:proj_patterm",
+            false,
+            None,
+            Some("offline".into()),
+        );
+        assert!(state.project_snoozed("proj_patterm"));
+        assert!(
+            state
+                .sidebar_scope()
+                .iter()
+                .all(|s| s.project_id != "proj_patterm")
+        );
+        state.apply_shell_rpc(
+            "project_wake:proj_patterm",
+            true,
+            Some(json!({"woke":true,"held":0})),
+            None,
+        );
+        assert!(
+            state
+                .sidebar_scope()
+                .iter()
+                .any(|s| s.project_id == "proj_patterm")
+        );
+    }
 }

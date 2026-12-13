@@ -119,4 +119,97 @@ impl AppState {
             }
         }
     }
+
+    /// Sends pasted text as `kind: "paste"`, so the host applies bracketed paste when the
+    /// program enables it. The generic terminal request path keeps the existing transport
+    /// unchanged; controller checks mirror `send_terminal_bytes`.
+    pub fn send_terminal_paste(&mut self, text: &str) {
+        if text.is_empty() || !self.terminal_controlling || self.conn != ConnState::Live {
+            return;
+        }
+        let (Some(net), Some(pty_id)) = (&self.net, &self.selected_pty_id) else {
+            return;
+        };
+        net.send(NetCommand::Rpc {
+            id: format!("term_paste:{pty_id}"),
+            tool: "patterm:terminal:input".into(),
+            arguments: serde_json::json!({
+                "process_id": pty_id,
+                "kind": "paste",
+                "text": text,
+            }),
+        });
+    }
+
+    /// Forwards a wheel gesture exactly as `TerminalPane.vue`'s `handleWheel` does: the host
+    /// decides between scrollback and the program's mouse/alternate scroll mode.
+    pub fn send_terminal_wheel(&mut self, lines: i64, col: u16, row: u16) -> bool {
+        if lines == 0 || !self.terminal_controlling || self.conn != ConnState::Live {
+            return false;
+        }
+        let (Some(net), Some(pty_id)) = (&self.net, &self.selected_pty_id) else {
+            return false;
+        };
+        net.send(NetCommand::Rpc {
+            id: format!("term_wheel:{pty_id}"),
+            tool: "patterm:terminal:wheel".into(),
+            arguments: serde_json::json!({
+                "process_id": pty_id,
+                "lines": lines,
+                "col": col,
+                "row": row,
+            }),
+        });
+        true
+    }
+
+    /// Scrolls the host's viewport (PageUp/PageDown fallback when the host has no mouse mode).
+    pub fn send_terminal_scroll(&mut self, lines: i64) -> bool {
+        if lines == 0 || !self.terminal_controlling || self.conn != ConnState::Live {
+            return false;
+        }
+        let (Some(net), Some(pty_id)) = (&self.net, &self.selected_pty_id) else {
+            return false;
+        };
+        net.send(NetCommand::Rpc {
+            id: format!("term_scroll:{pty_id}"),
+            tool: "patterm:terminal:scroll".into(),
+            arguments: serde_json::json!({
+                "process_id": pty_id,
+                "lines": lines,
+            }),
+        });
+        true
+    }
+
+    /// Maps a canvas point in layout points to a grid cell, using the same 10×8 content
+    /// padding the compositor draws with.
+    pub fn terminal_cell_at(
+        &self,
+        x: f32,
+        y: f32,
+        mobile: bool,
+    ) -> Option<crate::terminal::CellPoint> {
+        let (cell_w, cell_h) = crate::terminal::cell_metrics_pt(self.terminal_size(mobile));
+        if cell_w <= 0.0 || cell_h <= 0.0 {
+            return None;
+        }
+        let col = ((x - 10.0) / cell_w).floor();
+        let row = ((y - 8.0) / cell_h).floor();
+        if col < 0.0 || row < 0.0 {
+            return None;
+        }
+        let col = col as u16;
+        let row = row as u16;
+        (col < self.terminal_grid.cols && row < self.terminal_grid.rows)
+            .then(|| crate::terminal::CellPoint::new(row, col))
+    }
+
+    /// Copies the current selection and returns it, clearing the highlight like the Vue
+    /// pane does after a successful copy.
+    pub fn take_terminal_selection(&mut self) -> Option<String> {
+        let text = self.terminal_grid.selection_text()?;
+        self.terminal_grid.clear_selection();
+        Some(text)
+    }
 }
