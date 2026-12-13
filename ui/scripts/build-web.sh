@@ -28,13 +28,17 @@ fi
 echo "==> Building patterm-ui for wasm32-unknown-unknown (--release via ${CARGO_CMD[0]})..."
 BUILD_JSON="$(mktemp)"
 trap 'rm -f "$BUILD_JSON"' EXIT
-"${CARGO_CMD[@]}" build \
-  --manifest-path "$UI_DIR/Cargo.toml" \
-  --locked \
-  --target wasm32-unknown-unknown \
-  --release \
-  --lib \
-  --message-format=json-render-diagnostics >"$BUILD_JSON"
+# Cargo discovers ui/.cargo/config.toml from its working directory.
+(
+  cd "$UI_DIR"
+  "${CARGO_CMD[@]}" build \
+    --manifest-path "$UI_DIR/Cargo.toml" \
+    --locked \
+    --target wasm32-unknown-unknown \
+    --release \
+    --lib \
+    --message-format=json-render-diagnostics
+) >"$BUILD_JSON"
 
 WASM_IN="$(node - "$BUILD_JSON" "$UI_DIR/target/wasm32-unknown-unknown/release/patterm_ui.wasm" <<'NODE'
 const fs = require("node:fs");

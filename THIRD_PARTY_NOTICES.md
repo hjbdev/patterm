@@ -2746,14 +2746,9 @@ SOFTWARE.
 
 - unicode-general-category 1.1.0 (Rust crate)
 - unicode-joining-type 1.0.0 (Rust crate)
-
-- Shared licence text 10 (Apache License) — see below.
-
-## Apache-2.0
-
 - winit 0.30.13 (Rust crate)
 
-- Shared licence text 11 (MIT License) — see below.
+- Shared licence text 10 (Apache License) — see below.
 
 ## Apache-2.0 AND ISC
 
@@ -3127,7 +3122,7 @@ have been licensed under extremely permissive terms.
 
 - Shared licence text 3 (Apache License) — see below.
 
-- Shared licence text 12 (Boost Software License - Version 1.0 - August 17th, 2003) — see below.
+- Shared licence text 11 (Boost Software License - Version 1.0 - August 17th, 2003) — see below.
 
 ## Apache-2.0 OR BSL-1.0 OR MIT
 
@@ -3135,9 +3130,9 @@ have been licensed under extremely permissive terms.
 
 - Shared licence text 3 (Apache License) — see below.
 
-- Shared licence text 12 (Boost Software License - Version 1.0 - August 17th, 2003) — see below.
+- Shared licence text 11 (Boost Software License - Version 1.0 - August 17th, 2003) — see below.
 
-- Shared licence text 13 (MIT License) — see below.
+- Shared licence text 12 (MIT License) — see below.
 
 ## Apache-2.0 OR ISC OR MIT
 
@@ -3146,9 +3141,9 @@ have been licensed under extremely permissive terms.
 
 - Shared licence text 1 (Apache License) — see below.
 
-- Shared licence text 14 (ISC License (ISC)) — see below.
+- Shared licence text 13 (ISC License (ISC)) — see below.
 
-- Shared licence text 15 (Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>) — see below.
+- Shared licence text 14 (Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>) — see below.
 
 ## Apache-2.0 OR ISC OR MIT
 
@@ -3168,9 +3163,9 @@ of these licenses, at your option.
 
 - Shared licence text 1 (Apache License) — see below.
 
-- Shared licence text 14 (ISC License (ISC)) — see below.
+- Shared licence text 13 (ISC License (ISC)) — see below.
 
-- Shared licence text 15 (Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>) — see below.
+- Shared licence text 14 (Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>) — see below.
 
 ## Apache-2.0 OR MIT
 
@@ -3180,7 +3175,7 @@ of these licenses, at your option.
 
 - Shared licence text 1 (Apache License) — see below.
 
-- Shared licence text 16 (Copyright (c) 2019-2026 The RustCrypto Project Developers) — see below.
+- Shared licence text 15 (Copyright (c) 2019-2026 The RustCrypto Project Developers) — see below.
 
 ## Apache-2.0 OR MIT
 
@@ -3362,7 +3357,7 @@ DEALINGS IN THE SOFTWARE.
 
 - Shared licence text 1 (Apache License) — see below.
 
-- Shared licence text 17 (Copyright (c) 2022-2026 The RustCrypto Project Developers) — see below.
+- Shared licence text 16 (Copyright (c) 2022-2026 The RustCrypto Project Developers) — see below.
 
 ## Apache-2.0 OR MIT
 
@@ -3370,7 +3365,7 @@ DEALINGS IN THE SOFTWARE.
 
 - Shared licence text 1 (Apache License) — see below.
 
-- Shared licence text 18 (Copyright (c) 2020-2026 The RustCrypto Project Developers) — see below.
+- Shared licence text 17 (Copyright (c) 2020-2026 The RustCrypto Project Developers) — see below.
 
 ## Apache-2.0 OR MIT
 
@@ -3549,7 +3544,7 @@ DEALINGS IN THE SOFTWARE.
 
 - Shared licence text 1 (Apache License) — see below.
 
-- Shared licence text 19 (Copyright (c) 2018 Raph Levien) — see below.
+- Shared licence text 18 (Copyright (c) 2018 Raph Levien) — see below.
 
 ## Apache-2.0 OR MIT
 
@@ -3557,7 +3552,7 @@ DEALINGS IN THE SOFTWARE.
 
 - Shared licence text 3 (Apache License) — see below.
 
-- Shared licence text 13 (MIT License) — see below.
+- Shared licence text 12 (MIT License) — see below.
 
 ## Apache-2.0 OR MIT
 
@@ -3619,7 +3614,35 @@ DEALINGS IN THE SOFTWARE.
 
 - parley_engine 0.12.0 (Rust crate)
 
-- Shared licence text 11 (MIT License) — see below.
+- Shared licence text 3 (Apache License) — see below.
+
+```text
+Copyright 2025 the Parley Authors
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+```
 
 ## Apache-2.0 OR MIT
 
@@ -3706,7 +3729,7 @@ SOFTWARE.
 
 - Shared licence text 1 (Apache License) — see below.
 
-- Shared licence text 20 (Copyright (c) 2018 Yevhenii Reizner) — see below.
+- Shared licence text 19 (Copyright (c) 2018 Yevhenii Reizner) — see below.
 
 ## Apache-2.0 OR MIT
 
@@ -4897,7 +4920,7 @@ DEALINGS IN THE SOFTWARE.
 - alloc-no-stdlib 3.0.0 (Rust crate)
 - alloc-stdlib 0.3.0 (Rust crate)
 
-- Shared licence text 21 (Copyright (c) 2016 Dropbox, Inc.) — see below.
+- Shared licence text 20 (Copyright (c) 2016 Dropbox, Inc.) — see below.
 
 ## BSD-3-Clause
 
@@ -4994,8 +5017,41 @@ The complete list of contributors can be found at:
 ## BSD-3-Clause
 
 - rune-tiny-skia-path 0.11.4 (Rust crate)
+- tiny-skia 0.12.0 (Rust crate)
+- tiny-skia-path 0.12.0 (Rust crate)
 
-- Shared licence text 11 (MIT License) — see below.
+```text
+Copyright (c) 2011 Google Inc. All rights reserved.
+Copyright (c) 2020 Yevhenii Reizner All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+  * Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+
+  * Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in
+    the documentation and/or other materials provided with the
+    distribution.
+
+  * Neither the name of the copyright holder nor the names of its
+    contributors may be used to endorse or promote products derived
+    from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ## BSD-3-Clause
 
@@ -5101,54 +5157,16 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ## BSD-3-Clause
 
-- tiny-skia 0.12.0 (Rust crate)
-- tiny-skia-path 0.12.0 (Rust crate)
-
-```text
-Copyright (c) 2011 Google Inc. All rights reserved.
-Copyright (c) 2020 Yevhenii Reizner All rights reserved.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are
-met:
-
-  * Redistributions of source code must retain the above copyright
-    notice, this list of conditions and the following disclaimer.
-
-  * Redistributions in binary form must reproduce the above copyright
-    notice, this list of conditions and the following disclaimer in
-    the documentation and/or other materials provided with the
-    distribution.
-
-  * Neither the name of the copyright holder nor the names of its
-    contributors may be used to endorse or promote products derived
-    from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
-"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
-LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
-A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
-OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
-LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
-DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
-THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
-(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-```
-
-## BSD-3-Clause
-
 - zstd 0.13.6 (Rust crate)
 - zstd-safe 7.4.2 (Rust crate)
 
-- Shared licence text 22 (BSD 3-Clause License) — see below.
+- Shared licence text 21 (BSD 3-Clause License) — see below.
 
 ## BSD-3-Clause AND BSD-2-Clause
 
 - zstd-sys 2.2.0+zstd.1.6.0 (Rust crate)
 
-- Shared licence text 22 (BSD 3-Clause License) — see below.
+- Shared licence text 21 (BSD 3-Clause License) — see below.
 
 ```text
 The decoders for legacy formats, in zstd/lib/legacy/, include code under the
@@ -5221,7 +5239,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 - brotli 9.1.3 (Rust crate)
 
-- Shared licence text 21 (Copyright (c) 2016 Dropbox, Inc.) — see below.
+- Shared licence text 20 (Copyright (c) 2016 Dropbox, Inc.) — see below.
 
 ```text
 Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
@@ -5487,7 +5505,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 - brotli-decompressor 6.4.1 (Rust crate)
 
-- Shared licence text 21 (Copyright (c) 2016 Dropbox, Inc.) — see below.
+- Shared licence text 20 (Copyright (c) 2016 Dropbox, Inc.) — see below.
 
 ## CC0-1.0
 
@@ -5966,7 +5984,7 @@ the License, but only in their entirety and only with respect to the Combined
 Software.
 ```
 
-- Shared licence text 23 (Creative Commons Legal Code) — see below.
+- Shared licence text 22 (Creative Commons Legal Code) — see below.
 
 ## CC0-1.0 OR MIT-0 OR Apache-2.0
 
@@ -5974,7 +5992,7 @@ Software.
 
 - Shared licence text 3 (Apache License) — see below.
 
-- Shared licence text 23 (Creative Commons Legal Code) — see below.
+- Shared licence text 22 (Creative Commons Legal Code) — see below.
 
 ```text
 Permission is hereby granted, free of charge, to any person obtaining a
@@ -6542,13 +6560,13 @@ That's all there is to it!
 - GStreamer (system library). Plays figure videos in the desktop shell. It loads its plugins from the system: gst-plugins-base, -good and -bad, and gst-libav, which decodes H.264 with the system FFmpeg under that build's licence.
 - GTK 3 (system library). The desktop shell's window toolkit.
 
-- Shared licence text 24 (GNU LESSER GENERAL PUBLIC LICENSE) — see below.
+- Shared licence text 23 (GNU LESSER GENERAL PUBLIC LICENSE) — see below.
 
 ## LGPL-2.1-or-later AND BSD-2-Clause
 
 - WebKitGTK (webkit2gtk-4.1) (system library). The desktop shell's web engine, with JavaScriptCore. Its BSD-2-Clause and other notices ship with the system package.
 
-- Shared licence text 24 (GNU LESSER GENERAL PUBLIC LICENSE) — see below.
+- Shared licence text 23 (GNU LESSER GENERAL PUBLIC LICENSE) — see below.
 
 ## MIT
 
@@ -7205,7 +7223,7 @@ SOFTWARE.
 - @types/web-bluetooth 0.0.20 (npm)
 - @types/web-bluetooth 0.0.21 (npm)
 
-- Shared licence text 25 (MIT License) — see below.
+- Shared licence text 24 (MIT License) — see below.
 
 ## MIT
 
@@ -8950,7 +8968,7 @@ DEALINGS IN THE SOFTWARE.
 
 - hyper 1.13.0 (Rust crate)
 
-- Shared licence text 26 (Copyright (c) 2014-2026 Sean McArthur) — see below.
+- Shared licence text 25 (Copyright (c) 2014-2026 Sean McArthur) — see below.
 
 ## MIT
 
@@ -9609,7 +9627,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 
 - llama.cpp and ggml v0.7.0 (prebuilt binary). Compiled into the node-llama-cpp binaries, with nlohmann/json. They run the optional semantic search model on the CPU.
 
-- Shared licence text 27 (MIT License) — see below.
+- Shared licence text 26 (MIT License) — see below.
 
 ```text
 MIT License
@@ -9639,7 +9657,7 @@ SOFTWARE.
 
 - llama.cpp and ggml (bundled in llama-cpp-sys-4) 0.12.0 (statically linked). Bundled by llama-cpp-sys-4 (CPU-only static build) and linked into the Rust server's optional semantic history search.
 
-- Shared licence text 27 (MIT License) — see below.
+- Shared licence text 26 (MIT License) — see below.
 
 ## MIT
 
@@ -11222,7 +11240,7 @@ THE SOFTWARE.
 - rune-text 0.0.1 (Rust crate)
 - rune-theme-opencode 0.0.1 (Rust crate)
 
-- Shared licence text 11 (MIT License) — see below.
+- Shared licence text 27 (MIT License) — see below.
 
 ## MIT
 
@@ -12894,7 +12912,7 @@ SOFTWARE.
 
 - rune-highlights 0.0.1 (Rust crate)
 
-- Shared licence text 11 (MIT License) — see below.
+- Shared licence text 27 (MIT License) — see below.
 
 - Shared licence text 8 (Apache License) — see below.
 
@@ -13414,7 +13432,7 @@ DEALINGS IN THE SOFTWARE.
 
 - Shared licence text 1 (Apache License) — see below.
 
-- Shared licence text 16 (Copyright (c) 2019-2026 The RustCrypto Project Developers) — see below.
+- Shared licence text 15 (Copyright (c) 2019-2026 The RustCrypto Project Developers) — see below.
 
 ## MIT OR Apache-2.0
 
@@ -14042,7 +14060,7 @@ DEALINGS IN THE SOFTWARE.
 
 - Shared licence text 1 (Apache License) — see below.
 
-- Shared licence text 18 (Copyright (c) 2020-2026 The RustCrypto Project Developers) — see below.
+- Shared licence text 17 (Copyright (c) 2020-2026 The RustCrypto Project Developers) — see below.
 
 ## MIT OR Apache-2.0
 
@@ -15811,7 +15829,7 @@ DEALINGS IN THE SOFTWARE.
 
 - Shared licence text 3 (Apache License) — see below.
 
-- Shared licence text 13 (MIT License) — see below.
+- Shared licence text 12 (MIT License) — see below.
 
 ## MIT OR Apache-2.0
 
@@ -17073,7 +17091,7 @@ THE SOFTWARE.
 
 - Shared licence text 1 (Apache License) — see below.
 
-- Shared licence text 17 (Copyright (c) 2022-2026 The RustCrypto Project Developers) — see below.
+- Shared licence text 16 (Copyright (c) 2022-2026 The RustCrypto Project Developers) — see below.
 
 ## MIT OR Apache-2.0
 
@@ -18023,16 +18041,11 @@ THE SOFTWARE.
 ## MIT OR Apache-2.0
 
 - naga 30.0.1 (Rust crate)
-- wgpu-hal 30.0.1 (Rust crate)
-
-- Shared licence text 11 (MIT License) — see below.
-
-## MIT OR Apache-2.0
-
 - naga-types 30.0.2 (Rust crate)
 - wgpu 30.0.2 (Rust crate)
 - wgpu-core 30.0.2 (Rust crate)
 - wgpu-core-deps-wasm 30.0.2 (Rust crate)
+- wgpu-hal 30.0.1 (Rust crate)
 - wgpu-naga-bridge 30.0.2 (Rust crate)
 - wgpu-types 30.0.2 (Rust crate)
 
@@ -18665,7 +18678,7 @@ DEALINGS IN THE SOFTWARE.
 
 - Shared licence text 1 (Apache License) — see below.
 
-- Shared licence text 19 (Copyright (c) 2018 Raph Levien) — see below.
+- Shared licence text 18 (Copyright (c) 2018 Raph Levien) — see below.
 
 ## MIT OR Apache-2.0
 
@@ -21053,7 +21066,7 @@ DEALINGS IN THE SOFTWARE.
 
 - Shared licence text 1 (Apache License) — see below.
 
-- Shared licence text 20 (Copyright (c) 2018 Yevhenii Reizner) — see below.
+- Shared licence text 19 (Copyright (c) 2018 Yevhenii Reizner) — see below.
 
 ## MIT OR Apache-2.0
 
@@ -21356,7 +21369,7 @@ SOFTWARE.
 
 - Shared licence text 1 (Apache License) — see below.
 
-- Shared licence text 26 (Copyright (c) 2014-2026 Sean McArthur) — see below.
+- Shared licence text 25 (Copyright (c) 2014-2026 Sean McArthur) — see below.
 
 ## MIT OR Apache-2.0
 
@@ -21931,7 +21944,7 @@ Apache License
    limitations under the License.
 ```
 
-- Shared licence text 25 (MIT License) — see below.
+- Shared licence text 24 (MIT License) — see below.
 
 ## MIT OR Apache-2.0 OR Zlib
 
@@ -26378,33 +26391,7 @@ Apache License
    limitations under the License.
 ```
 
-### Shared licence text 11: MIT License
-
-```text
-MIT License
-
-Copyright (c) 2026 Anomaly
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-```
-
-### Shared licence text 12: Boost Software License - Version 1.0 - August 17th, 2003
+### Shared licence text 11: Boost Software License - Version 1.0 - August 17th, 2003
 
 ```text
 Boost Software License - Version 1.0 - August 17th, 2003
@@ -26432,7 +26419,7 @@ ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Shared licence text 13: MIT License
+### Shared licence text 12: MIT License
 
 ```text
 MIT License
@@ -26456,7 +26443,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Shared licence text 14: ISC License (ISC)
+### Shared licence text 13: ISC License (ISC)
 
 ```text
 ISC License (ISC)
@@ -26476,7 +26463,7 @@ ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
 ```
 
-### Shared licence text 15: Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
+### Shared licence text 14: Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
 
 ```text
 Copyright (c) 2016 Joseph Birr-Pixton <jpixton@gmail.com>
@@ -26506,7 +26493,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Shared licence text 16: Copyright (c) 2019-2026 The RustCrypto Project Developers
+### Shared licence text 15: Copyright (c) 2019-2026 The RustCrypto Project Developers
 
 ```text
 Copyright (c) 2019-2026 The RustCrypto Project Developers
@@ -26536,7 +26523,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Shared licence text 17: Copyright (c) 2022-2026 The RustCrypto Project Developers
+### Shared licence text 16: Copyright (c) 2022-2026 The RustCrypto Project Developers
 
 ```text
 Copyright (c) 2022-2026 The RustCrypto Project Developers
@@ -26566,7 +26553,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Shared licence text 18: Copyright (c) 2020-2026 The RustCrypto Project Developers
+### Shared licence text 17: Copyright (c) 2020-2026 The RustCrypto Project Developers
 
 ```text
 Copyright (c) 2020-2026 The RustCrypto Project Developers
@@ -26596,7 +26583,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Shared licence text 19: Copyright (c) 2018 Raph Levien
+### Shared licence text 18: Copyright (c) 2018 Raph Levien
 
 ```text
 Copyright (c) 2018 Raph Levien
@@ -26626,7 +26613,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Shared licence text 20: Copyright (c) 2018 Yevhenii Reizner
+### Shared licence text 19: Copyright (c) 2018 Yevhenii Reizner
 
 ```text
 Copyright (c) 2018 Yevhenii Reizner
@@ -26650,7 +26637,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### Shared licence text 21: Copyright (c) 2016 Dropbox, Inc.
+### Shared licence text 20: Copyright (c) 2016 Dropbox, Inc.
 
 ```text
 Copyright (c) 2016 Dropbox, Inc.
@@ -26667,7 +26654,7 @@ Redistribution and use in source and binary forms, with or without modification,
 THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Shared licence text 22: BSD 3-Clause License
+### Shared licence text 21: BSD 3-Clause License
 
 ```text
 BSD 3-Clause License
@@ -26700,7 +26687,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Shared licence text 23: Creative Commons Legal Code
+### Shared licence text 22: Creative Commons Legal Code
 
 ```text
 Creative Commons Legal Code
@@ -26826,7 +26813,7 @@ express Statement of Purpose.
     this CC0 or use of the Work.
 ```
 
-### Shared licence text 24: GNU LESSER GENERAL PUBLIC LICENSE
+### Shared licence text 23: GNU LESSER GENERAL PUBLIC LICENSE
 
 ```text
 GNU LESSER GENERAL PUBLIC LICENSE
@@ -27007,7 +26994,7 @@ Ty Coon, President of Vice
 That's all there is to it!
 ```
 
-### Shared licence text 25: MIT License
+### Shared licence text 24: MIT License
 
 ```text
 MIT License
@@ -27033,7 +27020,7 @@ MIT License
     SOFTWARE
 ```
 
-### Shared licence text 26: Copyright (c) 2014-2026 Sean McArthur
+### Shared licence text 25: Copyright (c) 2014-2026 Sean McArthur
 
 ```text
 Copyright (c) 2014-2026 Sean McArthur
@@ -27057,12 +27044,38 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### Shared licence text 27: MIT License
+### Shared licence text 26: MIT License
 
 ```text
 MIT License
 
 Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### Shared licence text 27: MIT License
+
+```text
+MIT License
+
+Copyright (c) 2026 Anomaly
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

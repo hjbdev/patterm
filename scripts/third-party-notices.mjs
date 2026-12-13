@@ -337,7 +337,7 @@ function crates() {
   }
   return [...shipped.values()].map((pkg) => ({
     name: pkg.name, version: pkg.version, license: pkg.license, dir: path.dirname(pkg.manifest_path),
-    rune: pkg.source?.startsWith('git+https://github.com/anomalyco/rune?')
+    rune: pkg.source?.startsWith('git+https://github.com/anomalyco/rune?') && !pkg.manifest_path.split(path.sep).includes('vendor')
   }));
 }
 

@@ -53,3 +53,11 @@ The eleven paired Chromium scenarios cover notifications, task layout, arrival, 
 Run the [offline commands](README.md) with separate static bundles. For the native suite use `mbx test --manifest-path ui/Cargo.toml --offline --locked`. The browser runner fails on unexpected API calls, socket operations, page exceptions or mismatched summaries. Some additional assertions exercise one client only. For example, Vue uses a native confirmation prompt for preset deletion and Rune uses a rendered dialog.
 
 The reviewed build passed 292 Rust tests. All 15 cases passed in both Vue and Rune. The browser set comprises tray, tasks, arrival, voice, permission, waiting, earlier, overlays, navigation, conversation, composer, mobile, settings, delivery and terminal. Three generated overlay sequences passed with seed 157. All eight network replays passed using synthetic Rust responses for both clients at four simulated round trips from 5 to 250 ms, including an invalid cache base. These checks cover isolated behaviour only. They do not measure production latency or prove complete parity.
+
+## Linux beta release review
+
+- Kept the upstream licences for Rune's vendored crates. The regenerated notices cover 876 components and retain every npm and Rust entry from 0.8.0.
+- Kept conditional requests for static Rune assets. The local WASM exceeds 40 MiB. A matching ETag saves transfer and compression on reload. The server still reads and hashes the file. Session HTML stays private and uncached.
+- Kept the 2 MiB stack setting. Building from the UI directory picks up its Cargo configuration. The initial stack pointer was 2,097,152 in both the raw module and the wasm-bindgen output.
+- Kept HTTP contract coverage for the redirect, separate Vue root, session injection, missing assets, WASM type, empty 304 response and same-size asset replacement.
+- Out of scope for this beta are a permanent Rune build on every pull request and updating the dormant manual release-rust workflow. The local build covers the PR and the tag workflow builds Rune for both Linux packages. The manual workflow does not package Rune.

@@ -371,6 +371,71 @@ fn session_cookie(response: &TestResponse) -> String {
 }
 
 #[tokio::test]
+async fn experimental_bundle_revalidates_assets_and_keeps_session_html_private() {
+    let server = server(Some(node_access())).await;
+    let app = &server.app;
+    let renderer = server._data.path().join("renderer");
+    let dir = renderer.join("experimental");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(renderer.join("index.html"), "<head></head>Vue").unwrap();
+    std::fs::write(
+        dir.join("index.html"),
+        r#"<head></head><script src="./boot.js"></script>"#,
+    )
+    .unwrap();
+    let wasm = dir.join("app_bg.wasm");
+    std::fs::write(&wasm, "first").unwrap();
+
+    let redirect = app.get("/experimental").header("host", HOST).await;
+    redirect.assert_status(307);
+    assert_eq!(redirect.header("location"), Some("/experimental/"));
+    assert!(
+        app.get("/")
+            .header("host", HOST)
+            .await
+            .text()
+            .contains("Vue")
+    );
+    let page = app
+        .get("/experimental/")
+        .header("host", HOST)
+        .header("if-none-match", "*")
+        .await;
+    page.assert_ok();
+    assert!(page.text().contains("./boot.js"));
+    assert!(page.text().contains("&quot;signed_in&quot;:false"));
+    assert_eq!(page.header("cache-control"), Some("no-store"));
+    app.get("/experimental/missing.js")
+        .header("host", HOST)
+        .await
+        .assert_status(404);
+
+    let url = "/experimental/app_bg.wasm";
+    let asset = app.get(url).header("host", HOST).await;
+    asset.assert_ok();
+    assert_eq!(asset.header("content-type"), Some("application/wasm"));
+    assert_eq!(asset.text(), "first");
+    let tag = asset.header("etag").unwrap();
+    let cached = app
+        .get(url)
+        .header("host", HOST)
+        .header("if-none-match", tag)
+        .await;
+    cached.assert_status(304);
+    assert_eq!(cached.header("etag"), Some(tag));
+    assert!(cached.text().is_empty());
+    std::fs::write(wasm, "other").unwrap();
+    let updated = app
+        .get(url)
+        .header("host", HOST)
+        .header("if-none-match", tag)
+        .await;
+    updated.assert_ok();
+    assert_eq!(updated.text(), "other");
+    assert_ne!(updated.header("etag"), Some(tag));
+}
+
+#[tokio::test]
 async fn a_signed_in_cookie_matches_node() {
     let server = server(Some(node_access())).await;
     let app = &server.app;

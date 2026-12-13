@@ -10,6 +10,7 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse as _, Redirect, Response};
 use regex::Regex;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use super::session::session_state;
 use crate::app::App;
@@ -87,7 +88,7 @@ pub async fn file(State(app): State<App>, request: Request<Body>) -> Response {
         return Redirect::temporary(&format!("{EXPERIMENTAL_UI_PATH}/")).into_response();
     }
     if path.starts_with(&format!("{EXPERIMENTAL_UI_PATH}/")) {
-        return experimental_file(app.clone(), cookies.as_deref(), path).await;
+        return experimental_file(app.clone(), cookies.as_deref(), path, request.headers()).await;
     }
     let Some(relative) = relative_path(path) else {
         return super::error(StatusCode::NOT_FOUND, "Not found");
@@ -120,34 +121,60 @@ pub async fn file(State(app): State<App>, request: Request<Body>) -> Response {
 }
 
 /// Serves one file from the experimental Rune bundle, or a clean hint when it
-/// has not been built. The bundle is rebuilt often, so nothing it serves is
-/// cached.
-async fn experimental_file(app: App, cookies: Option<&str>, path: &str) -> Response {
+/// has not been built. Revalidate assets by content across bundle updates.
+async fn experimental_file(
+    app: App,
+    cookies: Option<&str>,
+    path: &str,
+    headers: &axum::http::HeaderMap,
+) -> Response {
     let Some(relative) = experimental_relative(path) else {
         return super::error(StatusCode::NOT_FOUND, "Not found");
     };
     let Some(dir) = experimental_dir(&app.config) else {
         return experimental_missing();
     };
-    let Ok(body) = tokio::fs::read(dir.join(&relative)).await else {
-        return super::error(StatusCode::NOT_FOUND, "Not found");
-    };
-    let body = if relative == Path::new("index.html") {
-        // Keep the bundle's relative ./app.js URLs so it also works under
-        // /experimental/; only the session marker is added.
-        with_session_relative(
+    let file = dir.join(&relative);
+    if relative == Path::new("index.html") {
+        let Ok(body) = tokio::fs::read(file).await else {
+            return super::error(StatusCode::NOT_FOUND, "Not found");
+        };
+        let html = with_session_relative(
             &String::from_utf8_lossy(&body),
             &session_json(&app, cookies),
-        )
-        .into_bytes()
-    } else {
-        body
+        );
+        return no_store(axum::response::Html(html).into_response());
+    }
+
+    // Hash the exact bytes off the async executor. A weak validator covers
+    // both the original file and compressed responses from the middleware.
+    let Ok(Ok((body, tag))) = tokio::task::spawn_blocking(move || {
+        std::fs::read(file).map(|body| {
+            let tag = format!(r#""{:x}""#, Sha256::digest(&body));
+            (body, tag)
+        })
+    })
+    .await
+    else {
+        return super::error(StatusCode::NOT_FOUND, "Not found");
     };
+    let unchanged = headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .any(|v| v == "*" || v.strip_prefix("W/").unwrap_or(v) == tag);
+    let cache = [
+        (header::ETAG, format!("W/{tag}")),
+        (header::CACHE_CONTROL, "no-cache".to_owned()),
+    ];
+    if unchanged {
+        return (StatusCode::NOT_MODIFIED, cache).into_response();
+    }
     (
-        [
-            (header::CONTENT_TYPE, content_type(&relative)),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
+        cache,
+        [(header::CONTENT_TYPE, content_type(&relative))],
         body,
     )
         .into_response()
