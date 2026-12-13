@@ -7,7 +7,7 @@ use ts_rs::TS;
 
 /// `patterm:terminal:subscribe`. A subscriber that controls the terminal
 /// may send its pane size; it applies before the first snapshot.
-#[derive(Clone, Debug, Deserialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[ts(export_to = "terminals.ts")]
 pub struct TerminalSubscribe {
     pub process_id: String,
@@ -35,7 +35,7 @@ pub struct TerminalSize {
     pub resize_seq: Option<u32>,
 }
 
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[ts(export_to = "terminals.ts")]
 pub struct TerminalSubscribed {
     pub ok: bool,
@@ -53,7 +53,7 @@ pub struct TerminalSubscribed {
 }
 
 /// `patterm:terminal:resize`.
-#[derive(Clone, Debug, Deserialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[ts(export_to = "terminals.ts")]
 pub struct TerminalResize {
     pub process_id: String,
@@ -62,7 +62,7 @@ pub struct TerminalResize {
 }
 
 /// `patterm:terminal:configure`: how often the terminal sends frames.
-#[derive(Clone, Debug, Deserialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[ts(export_to = "terminals.ts")]
 pub struct TerminalConfigure {
     pub process_id: String,
@@ -72,7 +72,7 @@ pub struct TerminalConfigure {
 
 /// Any other `patterm:terminal:<op>`. The parameters pass to the terminal
 /// host as sent; it validates them.
-#[derive(Clone, Debug, Deserialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[ts(export_to = "terminals.ts")]
 pub struct TerminalRequest {
     pub process_id: String,

@@ -1,0 +1,548 @@
+//! Shared Rune UI crate targeting native Linux desktop and WebAssembly browsers.
+
+pub mod components;
+pub mod ds;
+pub mod figure;
+pub mod history;
+pub mod motion;
+pub mod net;
+pub mod state;
+pub mod terminal;
+pub mod theme;
+pub mod views;
+pub mod voice;
+
+use patterm_kit_imports::*;
+mod patterm_kit_imports {
+    pub use rune::{App, AppSpec, Key, KeyEvent, Tx, Waker};
+    pub use rune_kit::diff::DiffMode;
+}
+
+use crate::net::{NetClient, default_server_url};
+use crate::state::context::ProjectPageKind;
+use crate::state::settings::SettingsSection;
+use crate::state::conversation::ConversationUiState;
+use crate::state::{AppState, MobileScreen, MobileSection, Tab};
+use crate::terminal::TerminalCompositor;
+use patterm_protocol::snooze::AgentSnooze;
+use patterm_protocol::workbench::CloseRequestDto;
+
+const SCENES: &[(&str, fn(&mut AppState))] = &[
+    ("desktop", |s| {
+        s.tab = Tab::Conversation;
+        s.drawer_open = false;
+    }),
+    ("mobile-home", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Home;
+        s.shell.mobile_section = MobileSection::Threads;
+        s.drawer_open = false;
+        s.project_menu_open = false;
+    }),
+    ("mobile", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.shell.mobile_section = MobileSection::Threads;
+        s.drawer_open = false;
+        s.project_menu_open = false;
+    }),
+    ("terminal", |s| {
+        s.tab = Tab::Terminal;
+        s.mobile_screen = MobileScreen::Detail;
+        s.shell.mobile_section = MobileSection::Terminals;
+    }),
+    ("diff", |s| {
+        s.tab = Tab::Diff;
+        s.mobile_screen = MobileScreen::Detail;
+        s.shell.mobile_section = MobileSection::Diff;
+        s.toggle_diff_mode(DiffMode::Split);
+    }),
+    ("figure", |s| {
+        s.tab = Tab::Figure;
+        s.mobile_screen = MobileScreen::Detail;
+        s.shell.mobile_section = MobileSection::Threads;
+    }),
+    ("mobile-bots", |s| {
+        s.mobile_screen = MobileScreen::Detail;
+        s.shell.mobile_section = MobileSection::Bots;
+    }),
+    ("mobile-context", |s| {
+        s.mobile_screen = MobileScreen::Home;
+        s.shell.mobile_section = MobileSection::Context;
+    }),
+    ("mobile-picker", |s| {
+        s.mobile_screen = MobileScreen::Detail;
+        s.shell.mobile_section = MobileSection::Bots;
+        s.shell.bot_picker_open = true;
+    }),
+    ("launch-agent", |s| {
+        s.open_new_agent();
+    }),
+    ("new-project", |s| {
+        s.open_new_project();
+    }),
+    ("notifications", |s| {
+        s.shell.notification_tray_open = true;
+    }),
+    ("confirm-close", |s| {
+        s.ask_close_session("sess_rune_spike");
+    }),
+    // Interactive conversation surfaces, verified entirely offline.
+    ("conv-cards", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.conversation = ConversationUiState::demo_prompts();
+        s.conversation_status = "permission".into();
+        for row in &mut s.messages {
+            row.streaming = false;
+        }
+        if let Some(session) = s.sessions.iter_mut().find(|s| s.id == "sess_rune_spike") {
+            session.activity = "permission".into();
+        }
+    }),
+    ("conv-shell", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.conversation = ConversationUiState::demo_shell();
+        s.conversation_status = "idle".into();
+        for row in &mut s.messages {
+            row.streaming = false;
+        }
+        if let Some(session) = s.sessions.iter_mut().find(|s| s.id == "sess_rune_spike") {
+            session.activity = "idle".into();
+            session.close_request = Some(CloseRequestDto {
+                summary: "Wave 1 conversation parity is implemented: permission, question and form cards, the queue shelf, usage meter and optimistic retry. Tests and both checks pass.".into(),
+                requested_at: "2026-12-08T17:06:00Z".into(),
+            });
+            session.snooze = Some(AgentSnooze {
+                snoozed_at: Some("2026-12-08T16:40:00Z".into()),
+                reminder: Some("Re-run the wasm check before reporting.".into()),
+            });
+        }
+    }),
+    ("conv-form", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.conversation = ConversationUiState::demo_form();
+        s.conversation_status = "question".into();
+        for row in &mut s.messages {
+            row.streaming = false;
+        }
+    }),
+    ("conv-working", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.conversation = ConversationUiState::demo_working();
+        s.conversation_status = "working".into();
+        s.demo_failed_send();
+    }),
+    // Wave 2 Slice B: composer menus and attachments, notify cards, phone drawer, diff tree.
+    ("slash-menu", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.conversation = ConversationUiState::demo_shell();
+        if let Some(snapshot) = s.conversation.snapshot.as_mut() {
+            snapshot.queue.clear();
+            snapshot.tasks.clear();
+            snapshot.goal = None;
+        }
+        s.conversation.attachments = ConversationUiState::demo_attachments();
+        s.conversation_status = "idle".into();
+        s.composer = rune::TextEdit::new("/co");
+        s.composer.anchor = 3;
+        s.composer.focus = 3;
+        s.on_composer_changed();
+        for row in &mut s.messages {
+            row.streaming = false;
+        }
+    }),
+    ("notify-card", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.conversation = ConversationUiState::demo_notify();
+        s.conversation_status = "idle".into();
+        s.composer = rune::TextEdit::new("");
+        for row in &mut s.messages {
+            row.streaming = false;
+        }
+    }),
+    ("control-drawer", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.conversation = ConversationUiState::demo_drawer();
+        s.conversation_status = "idle".into();
+        s.composer = rune::TextEdit::new("");
+        for row in &mut s.messages {
+            row.streaming = false;
+        }
+    }),
+    ("diff-tree", |s| {
+        s.tab = Tab::Diff;
+        s.mobile_screen = MobileScreen::Detail;
+        s.shell.mobile_section = MobileSection::Diff;
+        s.toggle_diff_mode(DiffMode::Unified);
+        s.diff_review.exclude_docs = true;
+        s.diff_review.exclude_tests = true;
+        s.diff_review.sheet_open = true;
+    }),
+    ("composer-models", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.composer = rune::TextEdit::new("");
+        s.conversation = ConversationUiState::demo_shell();
+        if let Some(snap) = s.conversation.snapshot.as_mut() {
+            if let Some(sel) = snap.controls.selectors.iter_mut().find(|x| x.id == "model") {
+                sel.value = "claude-haiku-5.5".into();
+                sel.options = (0..50)
+                    .map(|i| {
+                        let (val, label, prov) = match i {
+                            0 => ("muse-ember-1.1".into(), "Muse Ember 1.1 Free".into(), "OpenCode"),
+                            1 => ("subq-savant-1.4".into(), "SubQ Savant 1.4 Free".into(), "OpenCode Go"),
+                            2 => ("gpt-6.2-astra".into(), "GPT-6.2 Astra".into(), "OpenAI"),
+                            3 => ("claude-haiku-5.5".into(), "Claude Haiku 5.5".into(), "OpenCode Go"),
+                            4 => ("grok-4.7".into(), "Grok 4.7".into(), "OpenCode Go"),
+                            _ => (
+                                format!("model-{i:02}"),
+                                format!("Model Variant {i:02}"),
+                                if i % 2 == 0 { "OpenCode Go" } else { "OpenAI" },
+                            ),
+                        };
+                        patterm_protocol::conversation::ControlOption {
+                            value: val,
+                            label,
+                            description: Some(prov.into()),
+                        }
+                    })
+                    .collect();
+            }
+        }
+        s.conversation
+            .combo_mut("model")
+            .step(rune_kit::ComboboxEvent::Toggle {
+                current: Some("claude-haiku-5.5"),
+            });
+    }),
+    ("bots", |s| {
+        s.tab = Tab::Bots;
+        s.mobile_screen = MobileScreen::Detail;
+        s.bots.selected_bot_id = Some("assistant".into());
+        s.bots.picker_open = false;
+    }),
+    ("context", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.sidebar_open = true;
+        s.context.mobile_sheet_open = false;
+        s.ensure_context_loaded();
+        s.ensure_session_context_loaded();
+    }),
+    ("mobile-context", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Home;
+        s.context.sidebar_open = false;
+        s.context.mobile_sheet_open = true;
+        s.ensure_context_loaded();
+        s.ensure_session_context_loaded();
+    }),
+    ("todos", |s| {
+        s.tab = Tab::ProjectPages;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.page = ProjectPageKind::Todos;
+        s.context.selected_todo = None;
+        s.context.sidebar_open = false;
+        s.ensure_context_loaded();
+    }),
+    ("todo", |s| {
+        s.tab = Tab::ProjectPages;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.page = ProjectPageKind::Todos;
+        s.context.selected_todo = Some("todo_ctx_sidebar".into());
+        s.context.sidebar_open = false;
+        s.ensure_context_loaded();
+        s.context_reload_edits();
+    }),
+    ("scratchpad", |s| {
+        s.tab = Tab::ProjectPages;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.page = ProjectPageKind::Scratchpads;
+        s.context.scratch_open = true;
+        s.context.selected_scratchpad = Some("pad_design".into());
+        s.context.sidebar_open = false;
+        s.ensure_context_loaded();
+        s.context_reload_edits();
+    }),
+    ("scratchpads", |s| {
+        s.tab = Tab::ProjectPages;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.page = ProjectPageKind::Scratchpads;
+        s.context.scratch_open = false;
+        s.context.sidebar_open = false;
+        s.ensure_context_loaded();
+    }),
+    ("worktrees", |s| {
+        s.tab = Tab::ProjectPages;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.page = ProjectPageKind::Worktrees;
+        s.context.sidebar_open = false;
+        s.ensure_context_loaded();
+    }),
+    // Wave 2 Slice A: command palette, hero launcher, ContextHeader popovers, sidebar views.
+    ("palette", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.open_palette();
+    }),
+    ("hero-launch", |s| {
+        s.drawer_open = false;
+        s.composer = rune::TextEdit::new("");
+        s.open_new_conversation();
+        s.mobile_screen = MobileScreen::Detail;
+    }),
+    ("context-popover", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.ensure_context_loaded();
+        s.ensure_session_context_loaded();
+        s.nav.popover = Some(crate::state::palette::ContextPopover::Worktrees);
+    }),
+    ("context-popover-todos", |s| {
+        s.tab = Tab::Conversation;
+        s.mobile_screen = MobileScreen::Detail;
+        s.drawer_open = false;
+        s.ensure_context_loaded();
+        s.ensure_session_context_loaded();
+        s.nav.popover = Some(crate::state::palette::ContextPopover::Todos);
+    }),
+    ("sidebar-all-agents", |s| {
+        s.tab = Tab::Conversation;
+        s.nav.sidebar.all_agents = true;
+    }),
+    ("sidebar-needs-you", |s| {
+        s.tab = Tab::Conversation;
+        s.nav.sidebar.only_waiting = true;
+    }),
+    ("settings-look", |s| {
+        s.tab = Tab::Settings;
+        s.mobile_screen = MobileScreen::Detail;
+        s.settings.section = SettingsSection::LookAndFeel;
+        s.settings.mobile_list_open = false;
+    }),
+    ("settings-labels", |s| {
+        s.tab = Tab::Settings;
+        s.mobile_screen = MobileScreen::Detail;
+        s.settings.section = SettingsSection::StatusLabels;
+        s.settings.mobile_list_open = false;
+        s.settings_edit_label("label_review");
+    }),
+    ("settings-label-list", |s| {
+        s.tab = Tab::Settings;
+        s.mobile_screen = MobileScreen::Detail;
+        s.settings.section = SettingsSection::StatusLabels;
+        s.settings.mobile_list_open = false;
+    }),
+    ("settings-bots", |s| {
+        s.tab = Tab::Settings;
+        s.mobile_screen = MobileScreen::Detail;
+        s.settings.section = SettingsSection::Bots;
+        s.settings.mobile_list_open = false;
+    }),
+    ("routines", |s| {
+        s.tab = Tab::Routines;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.sidebar_open = false;
+        s.open_routines_list();
+    }),
+    ("routine-log", |s| {
+        s.tab = Tab::Routines;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.sidebar_open = false;
+        s.open_routine_log(Some("routine_roundup"));
+    }),
+    ("routine-new", |s| {
+        s.tab = Tab::Routines;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.sidebar_open = false;
+        s.open_new_routine();
+    }),
+    ("usage", |s| {
+        s.tab = Tab::Usage;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.sidebar_open = false;
+        s.ensure_usage_loaded();
+    }),
+    ("history", |s| {
+        s.tab = Tab::ProjectPages;
+        s.mobile_screen = MobileScreen::Detail;
+        s.context.page = ProjectPageKind::History;
+        s.context.sidebar_open = false;
+        s.ensure_context_loaded();
+    }),
+];
+
+fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
+    AppSpec {
+        title: "Patterm",
+        size: (1280.0, 800.0),
+        min_size: Some((360.0, 480.0)),
+        init,
+        view: views::view,
+        scenes: SCENES,
+        fonts: rune_theme_opencode::FONTS,
+        families: rune_theme_opencode::FAMILIES,
+        setup: Some(|s: &mut AppState, waker: Waker| {
+            s.images = rune::ImageCache::new(waker.clone());
+            s.figure.set_waker(waker);
+        }),
+        poll: Some(|s: &mut AppState, now: f64, tx: &mut Tx| s.poll(now, tx)),
+        on_key: Some(app_on_key),
+    }
+}
+
+/// Window keys unhandled by the focused control: the palette (`Cmd+K`, and its keys while
+/// open) first, then Escape dismissal of shell overlays, then diff review keys.
+pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.reconnecting() {
+        return true;
+    }
+    if views::palette::handle_key(s, ev, tx) {
+        return true;
+    }
+    if ev.key == Key::Escape && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo {
+        if s.shell.project_action.is_some() {
+            s.close_project_action();
+            return true;
+        }
+        if s.shell.confirm.is_some() {
+            s.cancel_confirm();
+            return true;
+        }
+        if s.shell.new_agent_open {
+            s.close_new_agent();
+            return true;
+        }
+        if s.shell.new_project_open {
+            s.close_new_project();
+            return true;
+        }
+        if s.shell.notification_tray_open {
+            s.shell.notification_tray_open = false;
+            return true;
+        }
+        if s.shell.bot_picker_open {
+            s.shell.bot_picker_open = false;
+            return true;
+        }
+        if s.project_menu_open {
+            s.project_menu_open = false;
+            return true;
+        }
+        if s.nav.agent_menu_open {
+            s.nav.agent_menu_open = false;
+            return true;
+        }
+        if s.nav.popover.is_some() {
+            s.close_context_popover();
+            return true;
+        }
+        if s.context.mobile_sheet_open {
+            s.context.mobile_sheet_open = false;
+            return true;
+        }
+        if !s.has_blocking_modal() && s.gallery.selected.take().is_some() {
+            return true;
+        }
+        if s.close_bot_work_log() {
+            return true;
+        }
+        // Escape leaves a desktop standalone page (Settings, Usage, Routines) for the
+        // workbench it opened from.
+        if !s.has_blocking_modal()
+            && s.tab.is_standalone()
+            && s.mobile_screen == MobileScreen::Detail
+            && s.shell.mobile_section == MobileSection::Context
+        {
+            s.open_mobile_home();
+            return true;
+        }
+        if !s.has_blocking_modal() && s.leave_standalone_page() {
+            tx.instant();
+            return true;
+        }
+    }
+    if s.tab == Tab::Diff {
+        s.diff_state.key(ev, tx)
+    } else {
+        false
+    }
+}
+
+fn wire_live_network(handle: rune::AppHandle<AppState>) {
+    let url = default_server_url();
+    let event_handle = handle.clone();
+    handle.update(move |st, _tx| {
+        let h = event_handle.clone();
+        let net = NetClient::connect(
+            url,
+            std::sync::Arc::new(move |ev| {
+                h.update(move |st, tx| {
+                    st.on_net_event(ev, tx);
+                });
+            }),
+        );
+        st.attach_net(net);
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_native() {
+    let demo_mode = std::env::args().any(|arg| {
+        matches!(arg.as_str(), "--snap" | "--snap-all" | "--demo")
+    });
+    let init = if demo_mode {
+        AppState::demo
+    } else {
+        AppState::live
+    };
+    let app = App::new(app_spec(init)).compositor(TerminalCompositor::new());
+    let handle = app.handle();
+    let started = std::sync::Once::new();
+    // `on_ready` is skipped by headless `--snap` runs, keeping snapshots 100% deterministic.
+    app.on_ready(move |_| {
+        if demo_mode {
+            return;
+        }
+        let h = handle.clone();
+        started.call_once(move || {
+            wire_live_network(h);
+        });
+    })
+    .run();
+}
+
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(start)]
+pub fn start() {
+    let app = App::new(app_spec(AppState::live))
+        .compositor(TerminalCompositor::new())
+        .full_viewport();
+    let handle = app.handle();
+    let pop_handle = handle.clone();
+    history::install(move || {
+        pop_handle.update(|st, tx| {
+            tx.instant();
+            st.handle_browser_popstate();
+        });
+    });
+    wire_live_network(handle);
+    app.run();
+}

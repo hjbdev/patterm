@@ -1,0 +1,2345 @@
+//! Desktop sidebar matching Patterm's borderless dark-zinc panel beside the floating card.
+
+use patterm_protocol::notifications::NotificationUrgency;
+use patterm_protocol::projects::ProjectKind;
+use rune::{
+    Color, El, LoopSpec, ScrollSpec, SurfaceFit, TextStyle, col, el, icon, row, spacer, text,
+};
+use rune_kit::{ComboboxOption, Kit, Placement, TextInput};
+
+use crate::components;
+use crate::ds::{r, sz, ty};
+use crate::state::context::ProjectPageKind;
+use crate::components::status::{ProjectAgentState, WashSide};
+use crate::state::palette::{DayGroup, SidebarSection, SidebarViewOption, command_port};
+use crate::state::settings::SettingsSection;
+use crate::state::shell::{
+    ProjectAction, ProjectLogoUi, ProjectRemoveUi, ProjectRenameUi, ProjectSnoozeUi,
+    describe_project_wake, next_workday_start, session_waiting,
+};
+use crate::state::{AppState, SessionEntry, SidebarMode, Tab};
+use crate::theme::{self, icons};
+
+pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let c = theme::c();
+    // `WorkbenchSidebar.vue:7`: `border-l border-white/[0.06] py-2 pl-2 pr-1.5`, a hairline
+    // between the mode rail and the sidebar.
+    let panel = col()
+        .key("sidebar-panel")
+        .w(sz::SIDEBAR_W)
+        .h_full()
+        .min_h(0.0)
+        .pt(8.0)
+        .pb(8.0)
+        .pl(8.0)
+        .pr(6.0)
+        .gap(2.0)
+        .instant_changes()
+        .fill(c.frame)
+        .border_sides([0.0, 0.0, 0.0, 1.0], c.border_shell);
+    let panel = match s.sidebar_mode() {
+        SidebarMode::Projects => panel
+            .child(project_header(s, k, layer))
+            .child(page_links(s))
+            .child(threads_header(s, k, layer, "Threads"))
+            .child(scroll_list(agents_list(s))),
+        SidebarMode::Threads => panel
+            .child(threads_header(s, k, layer, "Threads"))
+            .child(scroll_list(agents_list(s))),
+        SidebarMode::Bots => panel.child(bots_header()).child(scroll_list(bots_list(s))),
+    };
+    panel.child(footer(s))
+}
+
+fn scroll_list(list: El) -> El {
+    col()
+        .key("sb-scroll")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .pb(8.0)
+        .instant_changes()
+        .scroll(ScrollSpec::default())
+        // `SidebarList.vue:39`: `px-0.5 pb-2`.
+        .child(list.px(2.0))
+}
+
+/// `ProjectHomePanel.vue` header: the project switcher (logo, name, chevrons) and `+`.
+fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let c = theme::c();
+    let active_proj = s.selected_project_id.as_deref();
+    let active_project = s.active_project();
+    let proj_name = active_project
+        .map(|p| p.name.clone())
+        .unwrap_or_else(|| "Choose a project".into());
+    let proj_host = active_project.and_then(|p| p.host.clone());
+    let proj_snoozed = active_proj
+        .filter(|id| s.project_snoozed(id))
+        .and_then(|id| s.shell.project_snoozes.get(id))
+        .cloned();
+
+    let proj_options: Vec<ComboboxOption> = s
+        .projects
+        .iter()
+        .map(|p| {
+            let mut opt = ComboboxOption::new(p.id.clone(), p.name.clone());
+            if let Some(host) = &p.host {
+                opt = opt.detail(format!("on {host}"));
+            }
+            opt
+        })
+        .collect();
+    let proj_open = s.shell.project_combo.is_open();
+    let proj_trigger = row()
+        .key("sb-proj-toggle")
+        .role("button")
+        .label(format!("{proj_name}, switch project"))
+        .focusable(true)
+        .w_full()
+        .min_w(0.0)
+        .h(40.0)
+        .px(8.0)
+        .gap(10.0)
+        .radius(r::LG)
+        .center_y()
+        .fill(if proj_open { c.chip_bg } else { Color::TRANSPARENT })
+        .hover_fill(c.chip_bg)
+        .press_fill(c.row_active)
+        .children(active_project.map(|p| {
+            components::status::project_status_logo(
+                s,
+                p,
+                24.0,
+                project_agent_state(s, &p.id),
+                "sb-proj-status",
+            )
+            .key("sb-proj-logo")
+        }))
+        .child(
+            text(proj_name)
+                .font(ty::sidebar_title())
+                .color(c.primary)
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .children(proj_snoozed.as_deref().map(|until| {
+            icon(&icons::MOON, 14.0)
+                .key("sb-proj-snoozed")
+                .color(c.text_muted)
+                .help(format!(
+                    "Snoozed until {}",
+                    crate::state::shell::describe_project_wake(until)
+                ))
+        }))
+        .children(proj_host.as_deref().map(components::host_badge))
+        .child(spacer())
+        .child(icon(&icons::CHEVRONS_UP_DOWN, 14.0).color(c.text_muted));
+
+    // `ProjectHomePanel.vue` switcher foot (`MENU_ROW`, `h-9 text-[14px]`): New project… and
+    // All projects.
+    let menu_row = |key: &'static str, glyph: &'static rune::Icon, label: &'static str| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .w_full()
+            .h(36.0)
+            .px(8.0)
+            .gap(10.0)
+            .radius(r::MD)
+            .center_y()
+            .fill(Color::TRANSPARENT)
+            .hover_fill(c.muted.alpha(0.50))
+            .child(icon(glyph, 16.0).color(c.text_muted))
+            .child(
+                text(label)
+                    .font(ty::ui_row())
+                    .color(c.primary)
+                    .grow(1.0)
+                    .single_line(),
+            )
+    };
+    let switcher_footer = col()
+        .key("sb-proj-footer")
+        .w_full()
+        .gap(1.0)
+        .child(menu_row("sb-proj-new", &icons::PLUS, "New project…").on_press_tx(
+            |st: &mut AppState, tx| {
+                tx.instant();
+                st.shell.project_combo.close();
+                st.open_new_project();
+            },
+        ))
+        .child(menu_row("sb-proj-all", &icons::FOLDERS, "All projects").on_press_tx(
+            |st: &mut AppState, tx| {
+                tx.instant();
+                st.shell.project_combo.close();
+                st.choose_sidebar_mode(SidebarMode::Threads);
+            },
+        ));
+
+    let proj_picker = components::searchable_select(
+        "sb-proj-picker",
+        &s.shell.project_combo,
+        &proj_options,
+        |st: &mut AppState| &mut st.shell.project_combo,
+        active_proj,
+        "Project",
+        "Find a project",
+        280.0,
+        Placement::BottomStart,
+        Some(proj_trigger),
+        Some(switcher_footer),
+        |st: &mut AppState, id, tx| {
+            tx.instant();
+            st.select_project(id);
+        },
+        k,
+        layer,
+    )
+    .grow(1.0)
+    .min_w(0.0);
+
+    row()
+        .key("sb-proj-header")
+        .w_full()
+        .h(44.0)
+        .gap(2.0)
+        .center_y()
+        .child(proj_picker)
+        .children(active_project.map(|_| project_menu(s, k, layer)))
+}
+
+/// `ProjectMenu.vue`: the `MoreHorizontal` (`h-8 w-8`) menu of the project's own actions.
+fn project_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+    let c = theme::c();
+    let open = s.project_menu_open;
+    let trigger = ghost_btn(
+        "sb-project-menu",
+        &icons::MORE,
+        "Project actions",
+        32.0,
+        |st| {
+            st.project_menu_open = !st.project_menu_open;
+        },
+    );
+    let item = |key, glyph, label| project_item(key, glyph, label, false);
+    let mut body = col()
+        .key("sb-project-menu-body")
+        .w_full()
+        .gap(1.0)
+        .child(
+            item(
+                "sb-pm-new-conv",
+                &icons::MESSAGE_SQUARE_PLUS,
+                "New conversation",
+            )
+            .on_press_tx(|st: &mut AppState, tx| {
+                tx.instant();
+                st.project_menu_open = false;
+                st.open_new_conversation();
+            }),
+        )
+        .child(
+            item("sb-pm-new-term", &icons::SQUARE_TERMINAL, "New terminal").on_press_tx(
+                |st: &mut AppState, tx| {
+                    tx.instant();
+                    st.project_menu_open = false;
+                    st.spawn_drawer_terminal();
+                },
+            ),
+        )
+        .child(
+            item("sb-pm-context", &icons::PANEL_RIGHT, "Session context").on_press_tx(
+                |st: &mut AppState, tx| {
+                    tx.instant();
+                    st.project_menu_open = false;
+                    st.context.sidebar_open = true;
+                    st.ensure_context_loaded();
+                    st.ensure_session_context_loaded();
+                },
+            ),
+        )
+        .child(
+            el().key("sb-pm-sep")
+                .w_full()
+                .my(4.0)
+                .h(1.0)
+                .fill(c.border_shell),
+        );
+    body = body.child(project_actions(s, false));
+    crate::components::overlay::popover(
+        "sb-project-menu-pop",
+        trigger,
+        open,
+        |st: &mut AppState| st.project_menu_open = false,
+    )
+    .placement(Placement::BottomEnd)
+    .gutter(4.0)
+    .width(208.0)
+    .padding(4.0)
+    .surface_fill(c.popover)
+    .backdrop_blur(0.0)
+    .label("Project actions")
+    .child(body)
+    .build(k, layer)
+}
+
+/// Mounts the one open project dialog (`ProjectActionDialogs.vue`, `ProjectLogoDialog.vue`,
+/// `ProjectSnoozeDialog.vue`) into the window's overlay layer.
+pub fn mount_project_dialogs(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
+    let c = theme::c();
+    let Some(action) = s.shell.project_action.as_ref() else {
+        if let Some(message) = &s.shell.wake_error {
+            components::modal_dialog(
+                "wake-error",
+                "Could not wake project",
+                None,
+                true,
+                if mobile { 320. } else { 384. },
+                text(message.clone()).wrap().role("alert").color(c.primary),
+                None,
+                |st: &mut AppState| st.shell.wake_error = None,
+                k,
+                layer,
+            );
+        }
+        return;
+    };
+    let error_line = |error: &Option<String>| {
+        error.as_ref().map(|message| {
+            text(message.clone())
+                .role("alert")
+                .font(ty::caption())
+                .color(c.danger)
+                .wrap()
+        })
+    };
+    let narrow = if mobile { 356.0 } else { 384.0 };
+    let wide = if mobile { 356.0 } else { 448.0 };
+    match action {
+        ProjectAction::Rename(form) => {
+            rename_dialog(s, form, narrow, error_line(&form.error), k, layer)
+        }
+        ProjectAction::Logo(form) => logo_dialog(s, form, wide, error_line(&form.error), k, layer),
+        ProjectAction::Snooze(form) => {
+            snooze_dialog(s, form, narrow, error_line(&form.error), k, layer)
+        }
+        ProjectAction::Remove(form) => remove_dialog(form, wide, error_line(&form.error), k, layer),
+    }
+}
+
+fn rename_dialog(
+    s: &AppState,
+    form: &ProjectRenameUi,
+    width: f32,
+    error: Option<El>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let body = col()
+        .w_full()
+        .gap(12.0)
+        .child(components::forms::field_label("Project name"))
+        .child(
+            TextInput::new(&form.name)
+                .label("Project name")
+                .width(None)
+                .height(sz::BTN_DEFAULT)
+                .on_edit(|st: &mut AppState| {
+                    if let Some(ProjectAction::Rename(form)) = st.shell.project_action.as_mut() {
+                        &mut form.name
+                    } else {
+                        unreachable!()
+                    }
+                })
+                .on_submit(|st: &mut AppState, _| st.submit_project_rename())
+                .build(k)
+                .key("project-rename-name"),
+        )
+        .children(error);
+    let disabled =
+        form.busy || s.shell.project_action.is_none() || form.name.text.trim().is_empty();
+    let footer = row()
+        .gap(8.0)
+        .child(components::forms::compact_secondary_button(
+            "Cancel",
+            false,
+            |st: &mut AppState| st.close_project_action(),
+            k,
+        ))
+        .child(components::forms::compact_primary_button(
+            "Save",
+            disabled,
+            |st: &mut AppState| st.submit_project_rename(),
+            k,
+        ));
+    components::modal_dialog(
+        "project-rename-dialog",
+        "Rename project",
+        Some("Changes the name Patterm shows. The folder keeps its name.".into()),
+        true,
+        width,
+        body,
+        Some(footer),
+        |st: &mut AppState| st.close_project_action(),
+        k,
+        layer,
+    );
+}
+
+fn logo_dialog(
+    s: &AppState,
+    form: &ProjectLogoUi,
+    width: f32,
+    error: Option<El>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let c = theme::c();
+    let mut gallery = row().w_full().gap(6.0).flex_wrap();
+    for (index, candidate) in form.candidates.iter().enumerate() {
+        let data = candidate.data_url.clone();
+        let path = candidate.path.clone();
+        let mut tile = row()
+            .key(format!("project-logo-candidate-{index}"))
+            .role("button")
+            .label(format!("Use {path}"))
+            .help(path)
+            .focusable(true)
+            .w(48.0)
+            .h(48.0)
+            .radius(r::MD)
+            .center()
+            .fill(Color::TRANSPARENT)
+            .hover_fill(c.muted.alpha(0.60))
+            .on_press(move |st: &mut AppState| st.select_project_logo(data.clone()));
+        if let Some(img) = s.decode_data_url(&candidate.data_url, 32.0) {
+            tile = tile.child(
+                el().w(32.0)
+                    .h(32.0)
+                    .pixels_fit(img.pixels(), SurfaceFit::Fit),
+            );
+        } else {
+            tile = tile.child(icon(&icons::IMAGE, 24.0).color(c.text_muted));
+        }
+        gallery = gallery.child(tile);
+    }
+    let mut body = col()
+        .w_full()
+        .gap(12.0)
+        .child(components::forms::field_label("From this project"));
+    if form.loading {
+        body = body.child(
+            text("Looking for logo files…")
+                .font(ty::body())
+                .color(c.text_muted)
+                .wrap(),
+        );
+    } else if form.candidates.is_empty() {
+        body = body.child(
+            text("No favicon, icon, or logo files found.")
+                .font(ty::body())
+                .color(c.text_muted)
+                .wrap(),
+        );
+    } else {
+        body = body.child(if form.busy {
+            gallery.inert().opacity(0.5)
+        } else {
+            gallery
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        body = body.child(
+            row()
+                .role("button")
+                .label("Upload image…")
+                .focusable(true)
+                .h(36.)
+                .w_full()
+                .center()
+                .radius(r::MD)
+                .hover_fill(c.row_hover)
+                .on_press_tx(|st: &mut AppState, tx| st.pick_project_logo(tx))
+                .child(text("Upload image…").font(ty::ui_row()).color(c.primary)),
+        );
+    }
+    body = body.children(error);
+    let mut footer = row().w_full().gap(8.0);
+    if form.has_logo {
+        footer = footer.child(components::forms::compact_secondary_button(
+            "Use monogram",
+            form.busy,
+            |st: &mut AppState| st.submit_project_logo(None),
+            k,
+        ));
+    }
+    footer = footer
+        .child(spacer())
+        .child(components::forms::compact_secondary_button(
+            "Close",
+            false,
+            |st: &mut AppState| st.close_project_action(),
+            k,
+        ));
+    components::modal_dialog(
+        "project-logo-dialog",
+        "Project logo",
+        Some(format!(
+            "Shown beside {} in the project menu and on the projects page.",
+            form.project_name
+        )),
+        true,
+        width,
+        body,
+        Some(footer),
+        |st: &mut AppState| st.close_project_action(),
+        k,
+        layer,
+    );
+}
+
+fn snooze_dialog(
+    s: &AppState,
+    form: &ProjectSnoozeUi,
+    width: f32,
+    error: Option<El>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let c = theme::c();
+    let now = crate::state::shell::project_now();
+    let one_hour = jiff::Timestamp::from_second(now.as_second() + 3_600).ok();
+    let four_hours = jiff::Timestamp::from_second(now.as_second() + 4 * 3_600).ok();
+    let next_workday = next_workday_start(&s.settings.notifications.workday_start);
+    let choice = |key: &'static str, label: &'static str, until: jiff::Timestamp| {
+        row()
+            .key(key)
+            .role("button")
+            .label(format!(
+                "{label}, {}",
+                describe_project_wake(&until.to_string())
+            ))
+            .focusable(true)
+            .w_full()
+            .h(36.0)
+            .px(8.0)
+            .gap(12.0)
+            .radius(r::MD)
+            .center_y()
+            .fill(Color::TRANSPARENT)
+            .hover_fill(c.muted.alpha(0.60))
+            .on_press(move |st: &mut AppState| st.snooze_project_until(until))
+            .child(
+                text(label)
+                    .font(ty::ui_row())
+                    .color(c.primary)
+                    .grow(1.0)
+                    .single_line(),
+            )
+            .child(
+                text(describe_project_wake(&until.to_string()))
+                    .font(ty::caption())
+                    .color(c.text_muted)
+                    .single_line(),
+            )
+    };
+    let mut choices = col()
+        .key("project-snooze-choices")
+        .w_full()
+        .gap(1.0)
+        .child(choice(
+            "project-snooze-workday",
+            "Until the next workday starts",
+            next_workday,
+        ));
+    if let Some(until) = one_hour {
+        choices = choices.child(choice("project-snooze-1h", "For 1 hour", until));
+    }
+    if let Some(until) = four_hours {
+        choices = choices.child(choice("project-snooze-4h", "For 4 hours", until));
+    }
+    let custom = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            TextInput::new(&form.custom)
+                .placeholder("2026-12-14 09:00")
+                .label("Snooze until")
+                .width(None)
+                .height(sz::BTN_DEFAULT)
+                .on_edit(|st: &mut AppState| {
+                    if let Some(ProjectAction::Snooze(form)) = st.shell.project_action.as_mut() {
+                        &mut form.custom
+                    } else {
+                        unreachable!()
+                    }
+                })
+                .on_submit(|st: &mut AppState, _| st.submit_project_snooze_custom())
+                .build(k)
+                .key("project-snooze-custom"),
+        )
+        .child(components::forms::compact_secondary_button(
+            "Snooze",
+            form.busy || AppState::custom_wake_time(&form.custom.text).is_err(),
+            |st: &mut AppState| st.submit_project_snooze_custom(),
+            k,
+        ));
+    let body = col()
+        .w_full()
+        .gap(12.0)
+        .child(if form.busy {
+            choices.inert().opacity(0.5)
+        } else {
+            choices
+        })
+        .child(custom)
+        .children(error);
+    let _ = s;
+    components::modal_dialog(
+        "project-snooze-dialog",
+        format!("Snooze {}", form.project_name),
+        Some("Its notifications wait until then, and All agents tucks it away.".into()),
+        true,
+        width,
+        body,
+        None,
+        |st: &mut AppState| st.close_project_action(),
+        k,
+        layer,
+    );
+}
+
+fn remove_dialog(
+    form: &ProjectRemoveUi,
+    width: f32,
+    error: Option<El>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let c = theme::c();
+    let mut body = col().w_full().gap(8.0);
+    if form.live_agents > 0 {
+        let agents = if form.live_agents == 1 {
+            "1 agent is".to_owned()
+        } else {
+            format!("{} agents are", form.live_agents)
+        };
+        body = body.child(
+            text(format!("{agents} running and will be stopped."))
+                .font(ty::body())
+                .color(c.primary)
+                .wrap(),
+        );
+    }
+    body = body
+        .child(
+            text("Its agents and processes, worktree records, todos, scratchpads, links, routines, and conversation history are deleted.")
+                .font(ty::body())
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .child(
+            text(format!(
+                "Files on disk stay: {}, its worktree folders, and its branches.",
+                form.project_path
+            ))
+            .font(ty::body())
+            .color(c.text_muted)
+            .wrap_anywhere(),
+        )
+        .children(error);
+    let footer = row()
+        .gap(8.0)
+        .child(components::forms::compact_secondary_button(
+            "Cancel",
+            form.busy,
+            |st: &mut AppState| st.close_project_action(),
+            k,
+        ))
+        .child(components::forms::compact_danger_button(
+            "Remove project",
+            form.busy,
+            |st: &mut AppState| st.submit_project_remove(),
+            k,
+        ));
+    components::modal_dialog(
+        "project-remove-dialog",
+        format!("Remove {}?", form.project_name),
+        Some("This deletes everything Patterm holds for it and can’t be undone.".into()),
+        true,
+        width,
+        body,
+        Some(footer),
+        |st: &mut AppState| st.close_project_action(),
+        k,
+        layer,
+    );
+}
+
+/// `ProjectHomePanel.vue` page links: compact `h-7` chips under the switcher.
+fn page_links(s: &AppState) -> El {
+    let c = theme::c();
+    let pid = s.selected_project_id.as_deref();
+    let worktrees = s
+        .worktrees
+        .iter()
+        .filter(|w| pid.is_none_or(|id| w.project_id == id))
+        .count();
+    let link = |page: ProjectPageKind, glyph: &'static rune::Icon, count: usize| -> El {
+        let current = s.tab == Tab::ProjectPages && s.context.page == page;
+        let label = page.label();
+        row()
+            .key(format!("sb-page-{}", label.to_lowercase()))
+            .role("button")
+            .label(label)
+            .checked(current)
+            .focusable(true)
+            .h(28.0)
+            .px(8.0)
+            .gap(6.0)
+            .radius(r::MD)
+            .center_y()
+            .fill(if current { c.primary.alpha(0.10) } else { c.primary.alpha(0.035) })
+            .hover_fill(if current { c.primary.alpha(0.10) } else { c.primary.alpha(0.07) })
+            .press_scale(0.97)
+            .on_press_tx(move |st: &mut AppState, tx| {
+                tx.instant();
+                st.context.page = page;
+                st.open_tab(Tab::ProjectPages);
+            })
+            .child(icon(glyph, 14.0).color(if current { c.primary } else { c.text_muted }))
+            .child(
+                text(label)
+                    .font(ty::compact_125())
+                    .color(if current { c.primary } else { c.text_muted })
+                    .single_line(),
+            )
+            .children((count > 0).then(|| {
+                text(count.to_string())
+                    .font(ty::compact())
+                    .color(c.text_muted.alpha(0.70))
+                    .single_line()
+            }))
+    };
+    row()
+        .key("sb-page-links")
+        .w_full()
+        .px(2.0)
+        .pt(4.0)
+        .pb(4.0)
+        .gap(4.0)
+        .flex_wrap()
+        // The Personal project is not a repository, so it has no worktrees.
+        .children(
+            s.active_project()
+                .is_none_or(|p| p.kind != ProjectKind::Personal)
+                .then(|| link(ProjectPageKind::Worktrees, &icons::FOLDER_GIT_2, worktrees)),
+        )
+        .child(link(ProjectPageKind::History, &icons::HISTORY, 0))
+        .child(link(ProjectPageKind::Todos, &icons::LIST_TODO, 0))
+        .child(link(ProjectPageKind::Scratchpads, &icons::NOTEBOOK_PEN, 0))
+        .child(link(ProjectPageKind::Media, &icons::IMAGE, 0))
+}
+
+/// `SidebarList.vue` desktop header (`h-11`): the list's title, the one-click "Needs you"
+/// filter (`h-7 px-2 text-[12.5px]`), and the `+` new conversation button.
+fn threads_header(s: &AppState, k: &Kit, layer: &mut Vec<El>, title: &str) -> El {
+    let c = theme::c();
+    let pressed = s.nav.sidebar.only_waiting;
+    let waiting = s.sidebar_waiting_count();
+
+    let mut needs = row()
+        .key("sb-needs-you")
+        .role("button")
+        .label(format!("Needs you, {waiting}"))
+        .help("Show only agents needing you")
+        .checked(pressed)
+        .focusable(true)
+        .h(28.0)
+        .px(8.0)
+        .gap(4.0)
+        .radius(r::MD)
+        .center_y()
+        .fill(if pressed { c.amber_badge.alpha(0.15) } else { Color::TRANSPARENT })
+        .hover_fill(if pressed { c.amber_badge.alpha(0.20) } else { c.chip_bg })
+        .press_scale(0.97)
+        .on_press_tx(|st: &mut AppState, tx| {
+            tx.instant();
+            st.toggle_only_waiting();
+        })
+        .child(
+            text("Needs you")
+                .font(ty::compact_125())
+                .color(if pressed { c.amber_badge } else { c.text_muted })
+                .single_line(),
+        );
+    if waiting > 0 {
+        needs = needs.child(
+            text(waiting.to_string())
+                .font(ty::compact())
+                .color(c.amber_badge)
+                .single_line(),
+        );
+    }
+
+    row()
+        .key("sb-agents-header")
+        .w_full()
+        .h(44.0)
+        .pl(8.0)
+        .gap(4.0)
+        .center_y()
+        .child(view_options(s, k, layer, title, "sb"))
+        .child(spacer())
+        .child(needs)
+        .child(ghost_btn("sb-new-agent", &icons::PLUS, "New conversation", 32.0, |st| {
+            st.open_new_conversation()
+        }))
+}
+
+/// `SidebarViewOptions.vue`: the list heading (`Threads ▾`) opens a menu of checkbox
+/// options that apply to the list at once and keep the menu open. Group by day and Then by
+/// project only apply to Threads (All agents). Shared with the mobile header, keyed by
+/// `prefix`.
+pub fn view_options(
+    s: &AppState,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    title: &str,
+    prefix: &'static str,
+) -> El {
+    let c = theme::c();
+    let open = s.nav.sidebar.view_options_open;
+    let trigger = row()
+        .key(format!("{prefix}-view-options"))
+        .role("button")
+        .label(format!("{title}: view options"))
+        .checked(open)
+        .focusable(true)
+        .h(28.0)
+        .px(8.0)
+        .gap(4.0)
+        .min_w(0.0)
+        .radius(r::TAB)
+        .center_y()
+        .fill(if open {
+            c.muted.alpha(0.5)
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(c.muted.alpha(0.5))
+        .on_press_tx(|st: &mut AppState, tx| {
+            tx.instant();
+            st.toggle_sidebar_view_options();
+        })
+        .child(
+            text(title.to_owned())
+                .font(ty::sidebar_title())
+                .color(c.primary)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(icon(&icons::CHEVRON_DOWN, 14.0).color(c.text_muted.alpha(0.6)));
+
+    let item = |option: SidebarViewOption,
+                key: &'static str,
+                glyph: &'static rune::Icon,
+                label: &'static str,
+                indent: bool| {
+        let on = s.sidebar_view_option(option);
+        row()
+            .key(format!("{prefix}-vo-{key}"))
+            .role("menuitemcheckbox")
+            .label(label)
+            .checked(on)
+            .focusable(true)
+            .w_full()
+            .h(32.0)
+            .pl(if indent { 32.0 } else { 8.0 })
+            .pr(8.0)
+            .gap(8.0)
+            .radius(r::SM)
+            .center_y()
+            .fill(Color::TRANSPARENT)
+            .hover_fill(c.muted.alpha(0.60))
+            .on_press_tx(move |st: &mut AppState, tx| {
+                tx.instant();
+                st.toggle_sidebar_view_option(option);
+            })
+            .child(icon(glyph, 16.0).color(c.text_muted))
+            .child(
+                text(label)
+                    .font(ty::ui_row())
+                    .color(c.primary)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .single_line(),
+            )
+            .children(on.then(|| icon(&icons::CHECK, 14.0).color(c.primary)))
+    };
+    let threads = s.nav.sidebar.all_agents || (prefix == "m" && s.active_project().is_none());
+    let mut body = col().key(format!("{prefix}-vo-body")).w_full().gap(1.0);
+    if threads {
+        body = body.child(item(
+            SidebarViewOption::GroupByDay,
+            "day",
+            &icons::CALENDAR_CLOCK,
+            "Group by day",
+            false,
+        ));
+        if s.nav.sidebar.group_by_day {
+            body = body.child(item(
+                SidebarViewOption::GroupByProject,
+                "project",
+                &icons::FOLDERS,
+                "Then by project",
+                true,
+            ));
+        }
+    }
+    body = body
+        .child(item(
+            SidebarViewOption::SortByActivity,
+            "sort",
+            &icons::ARROW_DOWN,
+            "Sort by recent activity",
+            false,
+        ))
+        .child(item(
+            SidebarViewOption::HideWorking,
+            "hide-working",
+            &icons::CIRCLE_SLASH,
+            "Hide working",
+            false,
+        ));
+
+    crate::components::overlay::popover(
+        format!("{prefix}-view-options-pop"),
+        trigger,
+        open,
+        |st: &mut AppState| st.close_sidebar_view_options(),
+    )
+        .placement(Placement::BottomStart)
+        .gutter(4.0)
+        .width(256.0)
+        .padding(4.0)
+        .surface_fill(c.popover)
+        .backdrop_blur(0.0)
+        .label("View options")
+        .child(body)
+        .build(k, layer)
+}
+
+/// A project sub-heading inside a day (Then by project): compact logo and name.
+fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usize) -> El {
+    let c = theme::c();
+    let project = s.projects.iter().find(|p| p.id == project_id);
+    let name = project.map_or_else(|| project_id.to_owned(), |p| p.name.clone());
+    row()
+        .key(format!("sb-day-{}-project-{project_id}", day.id()))
+        .label(format!("{name}, {count} agents"))
+        .w_full()
+        .h(28.0)
+        .mt(4.0)
+        .pl(12.0)
+        .pr(8.0)
+        .gap(6.0)
+        .center_y()
+        .children(project.map(|p| components::status::project_logo(s, p, 14.0)))
+        .child(
+            text(name)
+                .font(ty::caption())
+                .color(c.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(
+            text(count.to_string())
+                .font(ty::caption())
+                .color(c.text_muted)
+                .single_line(),
+        )
+}
+
+/// `BotsPanel.vue` header: `Bots` and Manage bots.
+fn bots_header() -> El {
+    let c = theme::c();
+    row()
+        .key("sb-bots-header")
+        .w_full()
+        .h(44.0)
+        .pl(8.0)
+        .gap(4.0)
+        .center_y()
+        .child(
+            text("Bots")
+                .font(ty::sidebar_title())
+                .color(c.primary)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(ghost_btn("sb-manage-bots", &icons::SETTINGS, "Manage bots", 32.0, |st| {
+            st.open_settings(SettingsSection::Bots)
+        }))
+}
+
+/// `BotList.vue` panel rows (`items-start gap-2.5 px-2 py-2`): the avatar, the name with its
+/// host, pin toggle and unread dot, then a second line: what it asks in amber, else its last
+/// reply, else its purview.
+fn bots_list(s: &AppState) -> El {
+    let c = theme::c();
+    let bots: Vec<_> = s.bots.bots.iter().filter(|b| b.enabled).collect();
+    let mut list = col().key("sb-bots").w_full().gap(2.0);
+    if bots.is_empty() {
+        return list.child(
+            text("No bots are on")
+                .font(ty::body())
+                .color(c.text_muted)
+                .px(10.0)
+                .py(8.0)
+                .wrap(),
+        );
+    }
+    let active = (s.tab == Tab::Bots)
+        .then(|| s.bots.selected_bot_id.as_deref())
+        .flatten();
+    list = list.children(bots.into_iter().map(|bot| {
+        let selected = active == Some(bot.id.as_str());
+        let asking = matches!(bot.activity.as_str(), "question" | "permission")
+            || s.bot_waiting_helper(bot);
+        let unread = if selected {
+            None
+        } else {
+            bot.process_id.as_deref().and_then(|pid| s.unread_urgency(pid))
+        };
+        let preview = s.bot_preview(&bot.id);
+        let (line, line_color) = if asking {
+            ("Waiting for you".to_owned(), c.amber_badge.alpha(0.90))
+        } else if let Some(preview) = preview {
+            (preview, c.primary.alpha(0.90))
+        } else {
+            (bot.scope_label.clone(), c.text_muted)
+        };
+        let id = bot.id.clone();
+        let pin_id = bot.id.clone();
+        let pinned = bot.pinned;
+        row()
+            .key(format!("sb-bot-{}", bot.id))
+            .hover_group()
+            .role("button")
+            .label(bot.name.clone())
+            .checked(selected)
+            .focusable(true)
+            .w_full()
+            .min_w(0.0)
+            .px(8.0)
+            .py(8.0)
+            .gap(10.0)
+            .radius(r::TAB)
+            .items_start()
+            .fill(row_rest(selected))
+            .hover_fill(row_hover(selected))
+            .on_press_tx(move |st: &mut AppState, tx| {
+                tx.instant();
+                st.open_tab(Tab::Bots);
+                st.select_bot(&id);
+            })
+            .child(col().pt(2.0).child(crate::views::bots::bot_avatar(
+                s,
+                bot,
+                24.0,
+                s.bot_responding(&bot.id) && !selected,
+            )))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .h(20.0)
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                text(bot.name.clone())
+                                    .font(TextStyle::new(14.0, if selected { 500.0 } else { 400.0 }).lh(20.0))
+                                    .color(if selected { c.primary } else { c.text_soft })
+                                    .shrink()
+                                    .min_w(0.0)
+                                    .truncate(),
+                            )
+                            .children(bot.host.as_deref().map(components::host_badge))
+                            .child(spacer())
+                            .child(
+                                row()
+                                    .key(format!("sb-bot-pin-{}", bot.id))
+                                    .role("button")
+                                    .label(if pinned { "Unpin from rail" } else { "Pin to rail" })
+                                    .help(if pinned { "Unpin from rail" } else { "Pin to rail" })
+                                    .checked(pinned)
+                                    .focusable(true)
+                                    .w(20.0)
+                                    .h(20.0)
+                                    .radius(r::BASE)
+                                    .center()
+                                    .group_opacity(if pinned { 1.0 } else { 0.0 }, 1.0)
+                                    .fill(Color::TRANSPARENT)
+                                    .hover_fill(c.chip_hover)
+                                    .on_press_tx(move |st: &mut AppState, tx| {
+                                        tx.instant();
+                                        st.set_bot_pinned(&pin_id, !pinned);
+                                    })
+                                    .child(icon(&icons::PIN, 12.0).color(c.text_muted.alpha(0.70))),
+                            )
+                            .children(components::status::urgency_dot(unread).map(|dot| dot.mr(4.0))),
+                    )
+                    .child(
+                        text(line)
+                            .font(TextStyle::new(13.5, 400.0).lh(18.0))
+                            .color(line_color)
+                            .w_full()
+                            .min_w(0.0)
+                            .mt(2.0)
+                            .truncate(),
+                    ),
+            )
+    }));
+    list
+}
+
+/// `SidebarList.vue:166-182` footer: the Terminals drawer toggle and the collapse button.
+fn footer(s: &AppState) -> El {
+    let c = theme::c();
+    let open = s.shell.terminal_drawer_open;
+    let count = s.project_processes().len();
+    row()
+        .key("sb-footer")
+        .w_full()
+        .pt(8.0)
+        .px(4.0)
+        .gap(2.0)
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_shell)
+        .child(
+            row()
+                .key("sb-terminals")
+                .role("button")
+                .label("Toggle terminals drawer")
+                .help("Terminals  Ctrl+`")
+                .checked(open)
+                .focusable(true)
+                .h(32.0)
+                .px(8.0)
+                .gap(6.0)
+                .radius(r::TAB)
+                .center_y()
+                .fill(if open { c.primary.alpha(0.10) } else { Color::TRANSPARENT })
+                .hover_fill(if open { c.primary.alpha(0.10) } else { c.muted.alpha(0.50) })
+                .on_press_tx(|st: &mut AppState, tx| {
+                    tx.instant();
+                    st.toggle_terminal_drawer();
+                })
+                .child(icon(&icons::SQUARE_TERMINAL, 16.0).color(if open { c.primary } else { c.text_muted }))
+                .child(
+                    text("Terminals")
+                        .font(ty::sub_135())
+                        .color(if open { c.primary } else { c.text_muted })
+                        .single_line(),
+                )
+                .children((count > 0).then(|| {
+                    text(count.to_string())
+                        .font(ty::caption())
+                        .color(c.text_muted.alpha(0.75))
+                        .single_line()
+                })),
+        )
+        .child(spacer())
+        .child(
+            ghost_btn("sb-collapse", &icons::PANEL_LEFT_CLOSE, "Hide sidebar", 28.0, |st| {
+                st.toggle_sidebar_collapsed()
+            })
+            .radius(r::TAB),
+        )
+}
+
+/// A ghost icon button (`h-8 w-8 rounded-lg`), transparent at rest.
+fn ghost_btn(
+    key: &'static str,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    size: f32,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let c = theme::c();
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .focusable(true)
+        .w(size)
+        .h(size)
+        .radius(r::LG)
+        .center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.chip_bg)
+        .press_fill(c.chip_hover)
+        .press_scale(0.95)
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            on_press(st);
+        })
+        .child(icon(glyph, if size <= 28.0 { 14.0 } else { 16.0 }).color(c.text_muted))
+}
+
+/// A row's resting fill: selected `bg-primary/10`, else transparent (never an opaque fill
+/// under a translucent hover); rows needing the user carry a [`components::status::tab_wash`].
+fn row_rest(selected: bool) -> Color {
+    let c = theme::c();
+    if selected { c.row_active } else { Color::TRANSPARENT }
+}
+
+fn row_hover(selected: bool) -> Color {
+    let c = theme::c();
+    if selected { c.row_active } else { c.muted.alpha(0.50) }
+}
+
+/// The family tree for one agent: its subagents at any depth, in spawn order.
+fn children_of<'a>(scope: &[&'a SessionEntry], parent: &str) -> Vec<&'a SessionEntry> {
+    scope
+        .iter()
+        .copied()
+        .filter(|sess| sess.parent_id.as_deref() == Some(parent))
+        .collect()
+}
+
+/// Every subagent below `parent`, at any depth.
+fn descendants<'a>(scope: &[&'a SessionEntry], parent: &str) -> Vec<&'a SessionEntry> {
+    let mut out = Vec::new();
+    for child in children_of(scope, parent) {
+        out.push(child);
+        out.extend(descendants(scope, &child.id));
+    }
+    out
+}
+
+/// A row's own activity as the sidebar shows it (`sidebar.activity`): waiting agents read as
+/// their prompt, an agent asking to close as `closing`.
+fn row_activity(sess: &SessionEntry) -> &str {
+    if session_waiting(sess) {
+        if sess.activity == "permission" { "permission" } else { "question" }
+    } else if sess.close_request.is_some() {
+        "closing"
+    } else {
+        sess.activity.as_str()
+    }
+}
+
+/// `projectOverview.ts` `agentState` folded over a project's agents for its logo's status bar:
+/// any agent at a prompt or failed makes the project wait; otherwise any working agent makes
+/// it work.
+fn project_agent_state(s: &AppState, project_id: &str) -> Option<ProjectAgentState> {
+    let agents = s.sessions.iter().filter(|x| x.project_id == project_id);
+    let mut working = false;
+    for sess in agents {
+        if session_waiting(sess) || sess.activity == "error" {
+            return Some(ProjectAgentState::Waiting);
+        }
+        working |= matches!(sess.activity.as_str(), "working" | "thinking");
+    }
+    working.then_some(ProjectAgentState::Working)
+}
+
+/// Whether a family's (or member's) subagents show. Families start folded, as Vue's
+/// `SidebarFamily.vue` does, so `nav.sidebar.folded_families` holds the ones opened by hand
+/// (`toggle_family` flips membership either way).
+fn family_open(s: &AppState, id: &str) -> bool {
+    s.nav.sidebar.folded_families.contains(id)
+}
+
+/// `subagentPulse`: the most pressing prompt or failure among the subagents below.
+fn subagent_pulse(below: &[&SessionEntry]) -> Option<&'static str> {
+    let acts: Vec<&str> = below.iter().map(|x| row_activity(x)).collect();
+    if acts.iter().any(|a| *a == "permission") {
+        Some("permission")
+    } else if acts.iter().any(|a| *a == "question") {
+        Some("question")
+    } else if acts.iter().any(|a| *a == "error") {
+        Some("error")
+    } else {
+        None
+    }
+}
+
+/// `subagentCountClass`: amber for a waiting subagent, red for a failed one, else muted.
+fn subagent_count_color(pulse: Option<&str>) -> Color {
+    let c = theme::c();
+    match pulse {
+        Some("permission" | "question") => c.warning,
+        Some("error") => c.danger,
+        _ => c.text_muted,
+    }
+}
+
+/// `TabWash.vue`: the row's own prompt washes from its icon; a subagent's from the far end.
+fn row_wash(own: &str, pulse: Option<&str>, key: String) -> Option<El> {
+    components::status::tab_wash(own, WashSide::Start)
+        .or_else(|| pulse.and_then(|p| components::status::tab_wash(p, WashSide::End)))
+        .map(|wash| wash.key(key))
+}
+
+/// `familyUrgency` / `nodeUrgency`: open, the agent's own unread; folded, `high` while anyone
+/// below needs the user, else the most urgent unread among it, its subagents and their servers.
+fn folded_urgency(
+    s: &AppState,
+    sess: &SessionEntry,
+    below: &[&SessionEntry],
+    folded: bool,
+) -> Option<NotificationUrgency> {
+    let own = s.unread_urgency(&sess.process_id);
+    if !folded {
+        return own;
+    }
+    if below.iter().any(|x| session_waiting(x)) {
+        return Some(NotificationUrgency::High);
+    }
+    std::iter::once(sess)
+        .chain(below.iter().copied())
+        .flat_map(|x| {
+            std::iter::once(s.unread_urgency(&x.process_id)).chain(
+                s.owned_processes(&x.process_id)
+                    .into_iter()
+                    .map(|p| s.unread_urgency(&p.id)),
+            )
+        })
+        .flatten()
+        .max()
+}
+
+/// `MemberCount.vue`: a `10px` tabular count over a small chevron that flips up while the
+/// members show, in a `h-5 rounded px-1` toggle tinted by the subagents' state. `bare` shows
+/// only the chevron, when the count already sits inside the status ring (`RingCount.vue`).
+fn member_toggle(
+    key: String,
+    toggle_id: String,
+    members: usize,
+    folded: bool,
+    bare: bool,
+    color: Color,
+) -> El {
+    let c = theme::c();
+    let label = if members == 1 {
+        "1 subagent".to_owned()
+    } else {
+        format!("{members} subagents")
+    };
+    row()
+        .key(key)
+        .role("button")
+        .label(format!("{} {label}", if folded { "Show" } else { "Hide" }))
+        .help(label)
+        .h(20.0)
+        .px(4.0)
+        .radius(r::BASE)
+        .center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.chip_hover)
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            st.toggle_family(&toggle_id);
+        })
+        .child(
+            row()
+                .h(16.0)
+                .gap(3.0)
+                .center_y()
+                .children((!bare).then(|| {
+                    text(members.to_string())
+                        .font(TextStyle::new(10.0, 500.0).lh(10.0))
+                        .color(color)
+                        .single_line()
+                }))
+                .child(
+                    icon(if folded { &icons::CHEVRON_DOWN } else { &icons::CHEVRON_UP }, 8.0)
+                        .color(color),
+                ),
+        )
+}
+
+/// `RowStatus.vue`: the status ring, with the subagent count inside it (`RingCount.vue`) while
+/// the ring shows and the row has subagents.
+fn row_status(activity: &str, count: usize, in_ring: bool, color: Color, key: String) -> El {
+    let ring = theme::status_dot(activity).key(key.clone());
+    if count > 0 && in_ring {
+        ring.child(components::chips::ring_count(count, color).key(format!("{key}-count")))
+    } else {
+        ring
+    }
+}
+
+/// The unread dot and the hover close button sharing one 20×20 slot, so nothing moves.
+fn trailing_slot(key_id: &str, urgency: Option<NotificationUrgency>, close: El) -> El {
+    row()
+        .key(format!("sess-trail-{key_id}"))
+        .w(20.0)
+        .h(20.0)
+        .center()
+        .children(components::status::urgency_dot(urgency).map(|dot| {
+            dot.key(format!("sess-unread-{key_id}"))
+                .group_opacity(1.0, 0.0)
+        }))
+        .child(close.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)))
+}
+
+/// The family whose thread is selected: its root, and the path down to the selected agent.
+fn selected_path(s: &AppState) -> Option<Vec<String>> {
+    if s.tab != Tab::Conversation {
+        return None;
+    }
+    let mut id = s.selected_session_id.clone()?;
+    let mut path = vec![id.clone()];
+    while let Some(parent) = s
+        .sessions
+        .iter()
+        .find(|x| x.id == id)
+        .and_then(|x| x.parent_id.clone())
+    {
+        path.push(parent.clone());
+        id = parent;
+        if path.len() > 64 {
+            break;
+        }
+    }
+    Some(path)
+}
+
+/// `SidebarFamily.vue` + `styles.css` `.sidebar-tree`: members hang off a 1px `white/8%` line,
+/// each with a 9px stub into its status glyph; the last member's line stops at its stub.
+fn family(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry) -> El {
+    let folded = !family_open(s, &sess.id);
+    let parent_host = if s.nav.sidebar.all_agents {
+        s.projects
+            .iter()
+            .find(|p| p.id == sess.project_id)
+            .and_then(|p| p.host.clone())
+    } else {
+        s.active_project().and_then(|p| p.host.clone())
+    };
+    let path = selected_path(s);
+    let mut block = col()
+        .key(format!("sb-family-{}", sess.id))
+        .w_full()
+        .child(session_row(s, scope, sess, folded, parent_host.as_deref(), path.as_deref()));
+    if !folded {
+        block = block.children(member_tree(s, scope, sess, 1, path.as_deref()));
+    }
+    block
+}
+
+/// `SidebarNode.vue`: the members below `parent`, indented on the tree line up to
+/// `MAX_INDENT_DEPTH` (5); deeper members stay at that indent.
+fn member_tree(
+    s: &AppState,
+    scope: &[&SessionEntry],
+    parent: &SessionEntry,
+    depth: usize,
+    path: Option<&[String]>,
+) -> Option<El> {
+    const MAX_INDENT_DEPTH: usize = 5;
+    let c = theme::c();
+    let kids = children_of(scope, &parent.id);
+    if kids.is_empty() {
+        return None;
+    }
+    let indent = depth <= MAX_INDENT_DEPTH;
+    let last = kids.len() - 1;
+    Some(
+        col()
+            .key(format!("sb-tree-{}", parent.id))
+            .w_full()
+            .pl(if indent { 16.0 } else { 0.0 })
+            .children(kids.into_iter().enumerate().map(|(i, kid)| {
+                let folded = !family_open(s, &kid.id);
+                let mut member = col()
+                    .key(format!("sb-member-{}", kid.id))
+                    .w_full()
+                    .pl(if indent { 4.0 } else { 0.0 });
+                if indent {
+                    let vertical = if i == last {
+                        el().pin(Some(0.0), Some(0.0), None, None).w(1.0).h(17.0)
+                    } else {
+                        el().pin(Some(0.0), Some(0.0), None, Some(0.0)).w(1.0)
+                    };
+                    member = member
+                        .child(vertical.fill(c.tree_line).a11y_hidden())
+                        .child(
+                            el().pin(Some(1.0), Some(16.0), None, None)
+                                .w(9.0)
+                                .h(1.0)
+                                .fill(c.tree_line)
+                                .a11y_hidden(),
+                        );
+                }
+                member = member.child(member_row(s, scope, kid, parent.host.as_deref(), folded, path));
+                if !folded {
+                    member = member.children(member_tree(s, scope, kid, depth + 1, path));
+                }
+                member
+            })),
+    )
+}
+
+/// `SidebarMemberRow.vue`: a fixed `h-[34px]` single-line subagent row with no server pill; its
+/// text dims outside the selected thread, and a folded member holding the selection lights up.
+fn member_row(
+    s: &AppState,
+    scope: &[&SessionEntry],
+    sess: &SessionEntry,
+    parent_host: Option<&str>,
+    folded: bool,
+    path: Option<&[String]>,
+) -> El {
+    let c = theme::c();
+    let below = descendants(scope, &sess.id);
+    let members = below.len();
+    let own = row_activity(sess);
+    let pulse = subagent_pulse(&below);
+    let selected =
+        s.tab == Tab::Conversation && s.selected_session_id.as_deref() == Some(sess.id.as_str());
+    let holds_selection = folded
+        && members > 0
+        && s.tab == Tab::Conversation
+        && below
+            .iter()
+            .any(|x| s.selected_session_id.as_deref() == Some(x.id.as_str()));
+    let lit = selected || holds_selection;
+    let dimmed = path.is_some_and(|p| !p.iter().any(|id| id == &sess.id));
+    let id = sess.id.clone();
+    let close_id = sess.id.clone();
+    let working = matches!(own, "working" | "thinking")
+        || below.iter().any(|x| matches!(x.activity.as_str(), "working" | "thinking"));
+    let dot_activity = if matches!(own, "permission" | "question" | "error" | "closing") {
+        own
+    } else if working {
+        "working"
+    } else {
+        own
+    };
+    // `countInRing`: the count sits in the ring unless a mark holds the status column.
+    let in_ring = !matches!(own, "permission" | "question" | "error" | "closing" | "dead");
+
+    let close_btn = close_row_button(
+        format!("sess-close-{}", sess.id),
+        format!("Close {}", sess.title),
+        "Close agent",
+        move |st: &mut AppState| st.ask_close_session(&close_id),
+    );
+
+    row()
+        .key(format!("sess-{}", sess.id))
+        .hover_group()
+        .role("button")
+        .label(sess.title.clone())
+        .focusable(true)
+        .w_full()
+        .min_w(0.0)
+        .h(sz::SIDEBAR_ROW_H)
+        .pl(8.0)
+        .pr(6.0)
+        .gap(10.0)
+        .radius(r::TAB)
+        .center_y()
+        .fill(row_rest(lit))
+        .hover_fill(row_hover(lit))
+        .on_hover_change({
+            let id = id.clone();
+            move |st: &mut AppState, inside, tx| st.thread_intent(&id, inside, tx)
+        })
+        .on_focus_change({
+            let id = id.clone();
+            move |st: &mut AppState, focused, tx| st.thread_intent(&id, focused, tx)
+        })
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            st.select_session(&id);
+        })
+        .children(row_wash(own, pulse, format!("sess-wash-{}", sess.id)))
+        .child(
+            row()
+                .key(format!("sess-lead-{}", sess.id))
+                .w(16.0)
+                .h(16.0)
+                .center()
+                .child(row_status(
+                    dot_activity,
+                    members,
+                    in_ring,
+                    subagent_count_color(pulse),
+                    format!("sess-lead-status-{}", sess.id),
+                )),
+        )
+        .child(
+            text(sess.title.clone())
+                .key(format!("sess-title-{}", sess.id))
+                .font(TextStyle::new(14.0, 400.0).lh(20.0))
+                .color(if lit {
+                    c.primary
+                } else if dimmed {
+                    c.text_muted.alpha(0.80)
+                } else {
+                    c.text_soft
+                })
+                .group_color(if lit { c.primary } else { c.text_soft })
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        .children(sess.status_label.as_ref().map(|label| {
+            components::status_label_pill(label, true).key(format!("sess-status-{}", sess.id))
+        }))
+        .children(
+            sess.host
+                .as_deref()
+                .filter(|h| Some(*h) != parent_host)
+                .map(|h| components::host_badge(h).key(format!("sess-host-{}", sess.id))),
+        )
+        .child(spacer().key(format!("sess-spacer-{}", sess.id)))
+        .children((members > 0).then(|| {
+            member_toggle(
+                format!("sess-fam-{}", sess.id),
+                sess.id.clone(),
+                members,
+                folded,
+                in_ring,
+                subagent_count_color(pulse),
+            )
+        }))
+        .child(trailing_slot(
+            &sess.id,
+            folded_urgency(s, sess, &below, folded),
+            close_btn,
+        ))
+}
+
+/// The owned-server pill on a family row (`TerminalSquare 12px` + `:port` or count).
+fn server_badge(s: &AppState, sess: &SessionEntry) -> Option<El> {
+    let c = theme::c();
+    let owned = s.owned_processes(&sess.process_id);
+    let first = owned.first()?;
+    let label = if owned.len() == 1 {
+        command_port(&first.command)
+            .map(|p| format!(":{p}"))
+            .unwrap_or_else(|| "1".into())
+    } else {
+        owned.len().to_string()
+    };
+    let help = if owned.len() == 1 {
+        format!("Open {} terminal", first.name)
+    } else {
+        format!("{} running processes", owned.len())
+    };
+    let pty = first.pty_process_id.clone();
+    let project = first.project_id.clone();
+    Some(
+        row()
+            .key(format!("sb-server-{}", sess.id))
+            .role("button")
+            .label(help.clone())
+            .help(help)
+            .h(20.0)
+            .px(4.0)
+            .gap(2.0)
+            .radius(r::BASE)
+            .center_y()
+            .fill(Color::TRANSPARENT)
+            .hover_fill(c.chip_hover)
+            .on_press_tx(move |st: &mut AppState, tx| {
+                tx.instant();
+                let full_page = st.tab == Tab::Terminal;
+                if st.selected_project_id.as_deref() != Some(project.as_str()) {
+                    st.select_project(&project);
+                }
+                if full_page {
+                    st.select_pty(&pty);
+                } else {
+                    st.select_drawer_pty(&pty);
+                }
+            })
+            .child(icon(&icons::SQUARE_TERMINAL, 12.0).color(c.text_muted))
+            .child(
+                text(label)
+                    .font(ty::meta_11())
+                    .color(c.text_muted)
+                    .single_line(),
+            ),
+    )
+}
+
+/// `SidebarFamily.vue:16-53`: the root agent's row, a compact `34px` line; a second line shows
+/// only what a waiting agent asks or a snooze reminder, and a row needing the user carries the
+/// amber wash.
+///
+/// One leading icon column: the status ring, or in Threads ("All agents") the project's logo
+/// (with a working comet circling it while busy). `?`, `✕` and `✓` take the leading column
+/// instead, moving the project logo beside the title.
+fn session_row(
+    s: &AppState,
+    scope: &[&SessionEntry],
+    sess: &SessionEntry,
+    folded: bool,
+    parent_host: Option<&str>,
+    path: Option<&[String]>,
+) -> El {
+    let c = theme::c();
+    let below = descendants(scope, &sess.id);
+    let members = below.len();
+    let in_family = |id: &str| id == sess.id || below.iter().any(|x| x.id == id);
+    let selected_self =
+        s.tab == Tab::Conversation && s.selected_session_id.as_deref() == Some(sess.id.as_str());
+    // A folded family holding the selection is highlighted, so you can see where you are.
+    let family_selected = path.is_some_and(|p| p.iter().any(|id| in_family(id)));
+    let selected = selected_self || (folded && family_selected);
+    let id = sess.id.clone();
+    let close_id = sess.id.clone();
+    let waiting = session_waiting(sess);
+    let own = row_activity(sess);
+    let pulse = subagent_pulse(&below);
+    let working = matches!(own, "working" | "thinking")
+        || below.iter().any(|x| matches!(x.activity.as_str(), "working" | "thinking"));
+    // Matches `countInRing` in `lib/rowActivity.ts` + `logoSlot` in `SidebarFamily.vue:157`.
+    let count_in_ring = !matches!(own, "permission" | "question" | "error" | "closing" | "dead");
+    let project = s
+        .nav
+        .sidebar
+        .all_agents
+        .then(|| s.projects.iter().find(|p| p.id == sess.project_id))
+        .flatten();
+    let logo_slot = project.is_some() && count_in_ring;
+    let second_line = sess.asking.clone().or_else(|| {
+        sess.snooze
+            .as_ref()
+            .and_then(|z| z.reminder.clone())
+            .filter(|r| !r.is_empty())
+    });
+
+    let close_btn = close_row_button(
+        format!("sess-close-{}", sess.id),
+        format!("Close {}", sess.title),
+        "Close agent",
+        move |st: &mut AppState| st.ask_close_session(&close_id),
+    );
+
+    let leading = if let (true, Some(p)) = (logo_slot, project) {
+        row()
+            .key(format!("sess-lead-logo-{}", sess.id))
+            .w(14.0)
+            .h(14.0)
+            .center()
+            .child(components::project_logo(s, p, 14.0))
+            .children(working.then(|| {
+                // `SidebarFamily.vue:29,214-222`: 16px StatusRing scaled 1.375× (22px)
+                // orbiting the 14px project logo (`(14 - 22) / 2 = -4px`).
+                icon(&icons::STATUS_RING_WORKING, 22.0)
+                    .key(format!("sess-lead-comet-{}", sess.id))
+                    .color(c.primary)
+                    .pin(Some(-4.0), Some(-4.0), None, None)
+                    .looping(LoopSpec::rotation(1.1))
+            }))
+    } else {
+        let dot_activity = if count_in_ring && working { "working" } else { own };
+        row_status(
+            dot_activity,
+            members,
+            count_in_ring,
+            subagent_count_color(pulse),
+            format!("sess-lead-status-{}", sess.id),
+        )
+    };
+
+    let first_line = row()
+        .key(format!("sess-line-{}", sess.id))
+        .w_full()
+        .min_w(0.0)
+        .h(20.0)
+        .gap(6.0)
+        .center_y()
+        // While `?`, `✕` or `✓` holds the leading column, keep the project logo beside the title.
+        .children(
+            project.filter(|_| !logo_slot).map(|p| {
+                components::project_logo(s, p, 15.0).key(format!("sess-proj-{}", sess.id))
+            }),
+        )
+        .child(
+            text(sess.title.clone())
+                .key(format!("sess-title-{}", sess.id))
+                .font(TextStyle::new(14.0, if family_selected { 500.0 } else { 400.0 }).lh(20.0))
+                .color(if selected { c.primary } else { c.text_soft })
+                .shrink()
+                .min_w(0.0)
+                .truncate(),
+        )
+        // Vue `SidebarFamily.vue:43`: StatusLabelPill dot mode (8px).
+        .children(sess.status_label.as_ref().map(|label| {
+            components::status_label_pill(label, true).key(format!("sess-status-{}", sess.id))
+        }))
+        .children(
+            sess.host
+                .as_deref()
+                .filter(|h| Some(*h) != parent_host)
+                .map(|h| components::host_badge(h).key(format!("sess-host-{}", sess.id))),
+        )
+        .child(spacer().key(format!("sess-spacer-{}", sess.id)))
+        .children(
+            sess.is_snoozed()
+                .then(|| components::snooze_indicator().key(format!("sess-snooze-{}", sess.id))),
+        )
+        .children(server_badge(s, sess).map(|el| el.key(format!("sess-srv-{}", sess.id))))
+        .children((members > 0).then(|| {
+            member_toggle(
+                format!("sess-fam-{}", sess.id),
+                sess.id.clone(),
+                members,
+                folded,
+                !logo_slot && count_in_ring,
+                subagent_count_color(pulse),
+            )
+        }))
+        .child(trailing_slot(
+            &sess.id,
+            folded_urgency(s, sess, &below, folded),
+            close_btn,
+        ));
+
+    let body = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(first_line)
+        .children(second_line.map(|line| {
+            text(line)
+                .font(ty::tool_row())
+                .color(if waiting { c.primary.alpha(0.75) } else { c.text_muted })
+                .w_full()
+                .min_w(0.0)
+                .truncate()
+        }));
+
+    let two_lines = body_has_second_line(sess);
+    row()
+        .key(format!("sess-{}", sess.id))
+        .hover_group()
+        .role("button")
+        .label(sess.title.clone())
+        .focusable(true)
+        .w_full()
+        .min_w(0.0)
+        .min_h(sz::SIDEBAR_ROW_H)
+        .px(8.0)
+        .py(if two_lines { 8.0 } else { 7.0 })
+        .gap(10.0)
+        .radius(r::TAB)
+        .items_start()
+        .fill(row_rest(selected))
+        .hover_fill(row_hover(selected))
+        .on_hover_change({
+            let id = id.clone();
+            move |st: &mut AppState, inside, tx| st.thread_intent(&id, inside, tx)
+        })
+        .on_focus_change({
+            let id = id.clone();
+            move |st: &mut AppState, focused, tx| st.thread_intent(&id, focused, tx)
+        })
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            st.select_session(&id);
+        })
+        .children(row_wash(own, pulse, format!("sess-wash-{}", sess.id)))
+        .child(
+            row()
+                .key(format!("sess-lead-{}", sess.id))
+                .w(16.0)
+                .h(20.0)
+                .center()
+                .child(leading),
+        )
+        .child(body)
+}
+
+fn body_has_second_line(sess: &SessionEntry) -> bool {
+    sess.asking.is_some()
+        || sess
+            .snooze
+            .as_ref()
+            .and_then(|z| z.reminder.as_deref())
+            .is_some_and(|r| !r.is_empty())
+}
+
+/// Vue `CloseRowButton.vue`: 20×20 rounded inline close button hidden at rest and faded in
+/// when the parent `.hover_group()` row is hovered or focused.
+fn close_row_button(
+    key: String,
+    label: String,
+    help: &'static str,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let c = theme::c();
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(help)
+        .focusable(true)
+        .w(20.0)
+        .h(20.0)
+        .radius(r::BASE)
+        .center()
+        .group_opacity(0.0, 1.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.chip_hover)
+        .press_fill(c.chip_active)
+        .press_scale(0.92)
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            on_press(st);
+        })
+        .child(icon(&icons::CLOSE, 18.0).color(c.text_muted))
+}
+
+/// A day heading in All agents (`h-8 rounded-tab px-2 text-[13.5px] font-semibold`); folded,
+/// it shows who needs you and its count.
+fn day_heading(
+    s: &AppState,
+    scope: &[&SessionEntry],
+    day: DayGroup,
+    sessions: &[&SessionEntry],
+    first: bool,
+) -> El {
+    let c = theme::c();
+    let open = !s.nav.sidebar.folded_days.contains(day.id());
+    let waiting = sessions
+        .iter()
+        .filter(|x| !x.is_snoozed() && AppState::family_waiting(scope, x))
+        .count();
+    row()
+        .key(format!("sb-day-{}", day.id()))
+        .role("button")
+        .label(format!("{}, {} agents", day.label(), sessions.len()))
+        .focusable(true)
+        .w_full()
+        .h(32.0)
+        .mt(if first { 0.0 } else { 8.0 })
+        .px(8.0)
+        .gap(6.0)
+        .radius(r::TAB)
+        .center_y()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.muted.alpha(0.5))
+        .on_press_tx(move |st: &mut AppState, tx| {
+            tx.instant();
+            st.toggle_day(day);
+        })
+        .child(
+            icon(
+                if open {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                },
+                14.0,
+            )
+            .color(c.text_muted),
+        )
+        .child(
+            text(day.label())
+                .font(ty::day_heading())
+                .color(if open { c.primary.alpha(0.90) } else { c.text_muted })
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .children((!open && waiting > 0).then(|| {
+            text(format!("{waiting} need you"))
+                .font(ty::caption())
+                .color(c.amber_badge)
+                .single_line()
+        }))
+        .child(
+            text(sessions.len().to_string())
+                .font(ty::caption())
+                .color(c.text_muted)
+                .single_line(),
+        )
+}
+
+/// The Agents list: project families, or All agents by day; "Needs you" narrows it to the
+/// families waiting on the user (leaving out snoozed ones), each with its tree.
+fn agents_list(s: &AppState) -> El {
+    let c = theme::c();
+    let view = &s.nav.sidebar;
+    let scope = s.sidebar_scope();
+
+    let mut list = col().key("sb-sessions").w_full().gap(2.0);
+    if view.all_agents {
+        list = list.children(snoozed_projects(s));
+    }
+
+    if scope.is_empty() {
+        return list.child(
+            text("No agents running")
+                .font(ty::body())
+                .color(c.text_muted)
+                .px(10.0)
+                .py(8.0)
+                .wrap(),
+        );
+    }
+
+    let sections = s.sidebar_sections(&scope, view.all_agents);
+    if sections.iter().all(SidebarSection::is_empty) {
+        let empty = if view.only_waiting {
+            "Nothing needs you right now"
+        } else {
+            "No agents to show"
+        };
+        return list.child(
+            text(empty)
+                .font(ty::body())
+                .color(c.text_muted)
+                .px(10.0)
+                .py(8.0)
+                .wrap(),
+        );
+    }
+
+    let mut first = true;
+    for section in &sections {
+        let Some(day) = section.day else {
+            list = list.children(section.roots().map(|sess| family(s, &scope, sess)));
+            continue;
+        };
+        let in_day: Vec<&SessionEntry> = section.roots().collect();
+        list = list.child(day_heading(s, &scope, day, &in_day, first));
+        first = false;
+        if view.folded_days.contains(day.id()) {
+            continue;
+        }
+        for group in &section.groups {
+            if let Some(pid) = group.project_id.as_deref() {
+                list = list.child(project_subheading(s, day, pid, group.roots.len()));
+            }
+            list = list.children(group.roots.iter().map(|sess| family(s, &scope, sess)));
+        }
+    }
+    list
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+    use crate::state::{AppState, SidebarMode, Tab};
+
+    fn settle(rt: &mut Runtime<AppState>) {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn find(rt: &Runtime<AppState>, key: &str) -> Option<rune::ElementInfo> {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    }
+
+    fn tap(rt: &mut Runtime<AppState>, key: &str) {
+        let [x, y, w, h] = find(rt, key).unwrap_or_else(|| panic!("{key}")).target;
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+        settle(rt);
+    }
+
+    fn inside(r: [f32; 4], vw: f32, vh: f32) -> bool {
+        r[0] >= 0.0 && r[1] >= 0.0 && r[0] + r[2] <= vw + 0.5 && r[1] + r[3] <= vh + 0.5
+    }
+
+    #[test]
+    fn project_menu_opens_rename_logo_snooze_and_remove_dialogs() {
+        use crate::state::shell::ProjectAction;
+
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.shell.sidebar_mode = SidebarMode::Projects;
+        let (vw, vh) = (1280.0, 800.0);
+        let mut rt = Runtime::new(state, crate::views::view, (vw, vh), Env::new(false, 1.0));
+        rt.on_key = Some(crate::app_on_key);
+        settle(&mut rt);
+
+        tap(&mut rt, "sb-project-menu");
+        for key in ["sb-pm-rename", "sb-pm-logo", "sb-pm-snooze", "sb-pm-remove"] {
+            assert!(find(&rt, key).is_some(), "{key} in the project menu");
+        }
+
+        tap(&mut rt, "sb-pm-rename");
+        assert!(find(&rt, "project-rename-name").is_some());
+        if let Some(ProjectAction::Rename(form)) = rt.state.shell.project_action.as_mut() {
+            form.name.replace_text("Renamed project");
+        }
+        rt.state.submit_project_rename();
+        settle(&mut rt);
+        assert_eq!(rt.state.active_project().unwrap().name, "Renamed project");
+        assert!(rt.state.shell.project_action.is_none());
+
+        tap(&mut rt, "sb-project-menu");
+        tap(&mut rt, "sb-pm-snooze");
+        assert!(find(&rt, "project-snooze-choices").is_some());
+        tap(&mut rt, "project-snooze-1h");
+        assert!(
+            rt.state
+                .shell
+                .project_snoozes
+                .contains_key(&rt.state.selected_project_id.clone().unwrap())
+        );
+        assert!(rt.state.shell.project_action.is_none());
+
+        // A snoozed project offers Wake instead.
+        tap(&mut rt, "sb-project-menu");
+        assert!(find(&rt, "sb-pm-wake").is_some());
+        tap(&mut rt, "sb-pm-wake");
+        assert!(rt.state.shell.project_snoozes.is_empty());
+
+        // Remove asks first, then leaves the next project selected.
+        let removed = rt.state.selected_project_id.clone().unwrap();
+        tap(&mut rt, "sb-project-menu");
+        tap(&mut rt, "sb-pm-remove");
+        assert!(matches!(
+            rt.state.shell.project_action,
+            Some(ProjectAction::Remove(_))
+        ));
+        rt.state.submit_project_remove();
+        settle(&mut rt);
+        assert!(!rt.state.projects.iter().any(|p| p.id == removed));
+        assert_ne!(
+            rt.state.selected_project_id.as_deref(),
+            Some(removed.as_str())
+        );
+    }
+
+    #[test]
+    fn project_custom_snooze_rejects_empty_and_past_times() {
+        let mut state = AppState::demo();
+        state.open_project_snooze("proj_patterm");
+        state.submit_project_snooze_custom();
+        if let Some(crate::state::shell::ProjectAction::Snooze(form)) =
+            state.shell.project_action.as_mut()
+        {
+            assert!(
+                form.error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("Choose a time")
+            );
+            form.custom.replace_text("2000-01-01 09:00");
+        }
+        state.submit_project_snooze_custom();
+        if let Some(crate::state::shell::ProjectAction::Snooze(form)) =
+            state.shell.project_action.as_mut()
+        {
+            assert!(
+                form.error.as_deref().unwrap_or("").contains("future"),
+                "a past time is refused"
+            );
+        }
+    }
+
+    #[test]
+    fn threads_heading_opens_view_options_that_regroup_the_list() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.choose_sidebar_mode(SidebarMode::Threads);
+        let (vw, vh) = (1280.0, 800.0);
+        let mut rt = Runtime::new(state, crate::views::view, (vw, vh), Env::new(false, 1.0));
+        rt.on_key = Some(crate::app_on_key);
+        settle(&mut rt);
+        assert!(find(&rt, "sb-day-today").is_some(), "Threads groups by day");
+
+        tap(&mut rt, "sb-view-options");
+        assert!(rt.state.nav.sidebar.view_options_open);
+        for key in [
+            "sb-vo-day",
+            "sb-vo-project",
+            "sb-vo-sort",
+            "sb-vo-hide-working",
+        ] {
+            let r = find(&rt, key)
+                .unwrap_or_else(|| panic!("{key} listed"))
+                .target;
+            assert!(inside(r, vw, vh), "{key} inside the viewport: {r:?}");
+        }
+        let day = find(&rt, "sb-vo-day").unwrap().target;
+        let project = find(&rt, "sb-vo-project").unwrap().target;
+        assert!(
+            project[1] > day[1],
+            "Then by project sits under Group by day"
+        );
+
+        // Then by project: each day gets project sub-headings; the menu stays open.
+        tap(&mut rt, "sb-vo-project");
+        assert!(rt.state.nav.sidebar.group_by_project && rt.state.nav.sidebar.view_options_open);
+        assert!(
+            rt.elements().iter().any(|e| e
+                .key
+                .as_deref()
+                .is_some_and(|k| k.starts_with("sb-day-today-project-"))),
+            "today splits by project"
+        );
+
+        // Group by day off: one flat list, and Then by project leaves the menu.
+        tap(&mut rt, "sb-vo-day");
+        assert!(find(&rt, "sb-day-today").is_none(), "no day headings");
+        assert!(find(&rt, "sb-vo-project").is_none());
+
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        settle(&mut rt);
+        assert!(
+            !rt.state.nav.sidebar.view_options_open,
+            "Escape closes the menu"
+        );
+    }
+}
+
+fn project_item(
+    key: &'static str,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    mobile: bool,
+) -> El {
+    let c = theme::c();
+    row()
+        .key(key)
+        .role(if mobile { "button" } else { "menuitem" })
+        .label(label)
+        .focusable(true)
+        .w_full()
+        .h(if mobile { 44.0 } else { 32.0 })
+        .px(8.0)
+        .gap(8.0)
+        .radius(r::SM)
+        .center_y()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.muted.alpha(0.60))
+        .child(icon(glyph, 16.0).color(c.text_muted))
+        .child(
+            text(label)
+                .font(ty::ui_row())
+                .color(c.primary)
+                .single_line(),
+        )
+}
+
+pub(super) fn project_actions(s: &AppState, mobile: bool) -> El {
+    let c = theme::c();
+    let item = |key, glyph, label| project_item(key, glyph, label, mobile);
+    let Some(project) = s.active_project() else {
+        return el();
+    };
+    let project_id = project.id.clone();
+    let personal = project.kind == ProjectKind::Personal;
+    let snoozed = s.project_snoozed(&project_id);
+    let mut body = col().w_full().gap(1.);
+    let rename_id = project_id.clone();
+    body = body.child(item("sb-pm-rename", &icons::PENCIL, "Rename…").on_press_tx(
+        move |st: &mut AppState, tx| {
+            tx.instant();
+            st.open_project_rename(&rename_id);
+        },
+    ));
+    let logo_id = project_id.clone();
+    body = body.child(
+        item("sb-pm-logo", &icons::IMAGE, "Change logo…").on_press_tx(
+            move |st: &mut AppState, tx| {
+                tx.instant();
+                st.open_project_logo(&logo_id);
+            },
+        ),
+    );
+    if snoozed {
+        let wake_id = project_id.clone();
+        body = body.child(item("sb-pm-wake", &icons::ROTATE_CW, "Wake").on_press_tx(
+            move |st: &mut AppState, tx| {
+                tx.instant();
+                st.project_menu_open = false;
+                st.wake_project(&wake_id);
+            },
+        ));
+    } else {
+        let snooze_id = project_id.clone();
+        body = body.child(item("sb-pm-snooze", &icons::MOON, "Snooze…").on_press_tx(
+            move |st: &mut AppState, tx| {
+                tx.instant();
+                st.open_project_snooze(&snooze_id);
+            },
+        ));
+    }
+    if !personal {
+        let remove_id = project_id.clone();
+        body = body
+            .child(
+                el().key("sb-pm-sep-remove")
+                    .w_full()
+                    .my(4.0)
+                    .h(1.0)
+                    .fill(c.border_shell),
+            )
+            .child(
+                item("sb-pm-remove", &icons::TRASH_2, "Remove…").on_press_tx(
+                    move |st: &mut AppState, tx| {
+                        tx.instant();
+                        st.open_project_remove(&remove_id);
+                    },
+                ),
+            );
+    }
+    body
+}
+
+pub(super) fn snoozed_projects(s: &AppState) -> Vec<El> {
+    s.projects
+        .iter()
+        .filter(|p| s.project_snoozed(&p.id))
+        .map(|p| {
+            let id = p.id.clone();
+            let label = format!("Wake {}", p.name);
+            row()
+                .key(format!("wake-{id}"))
+                .role("button")
+                .label(label.clone())
+                .focusable(true)
+                .w_full()
+                .h(42.)
+                .center_y()
+                .gap(8.)
+                .px(10.)
+                .hover_fill(theme::c().row_hover)
+                .on_press(move |st: &mut AppState| st.wake_project(&id))
+                .child(icon(&icons::MOON, 16.).color(theme::c().text_muted))
+                .child(
+                    text(label)
+                        .truncate()
+                        .font(ty::ui_row())
+                        .color(theme::c().primary),
+                )
+        })
+        .collect()
+}

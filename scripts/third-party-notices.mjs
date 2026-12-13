@@ -19,6 +19,11 @@ const check = process.argv.includes('--check');
 
 // Packages published without a licence file. The text comes from upstream.
 const overrides = {
+  // Repository licences at the revisions recorded in each crate's .cargo_vcs_info.json.
+  spirv: { license: 'Apache-2.0', file: 'rspirv.LICENSE' },
+  profiling: { license: 'MIT', file: 'profiling.LICENSE' },
+  taffy: { license: 'MIT', file: 'taffy.LICENSE' },
+  accesskit: { license: 'MIT', file: 'accesskit.LICENSE' },
   '@radix-icons/vue': { license: 'MIT', file: 'radix-icons-vue.LICENSE' },
   '@vue/devtools-api': { license: 'MIT', file: 'vue-devtools-api.LICENSE' },
   dlopen2: { license: 'MIT', file: 'dlopen2.LICENSE' },
@@ -300,8 +305,11 @@ function crates() {
   // One platform at a time: given several, cargo keeps every dependency whose
   // target matches any of them, so a Linux-only crate's Windows dependencies
   // would be listed too.
-  for (const platform of platforms) {
-    const args = ['metadata', '--format-version', '1', '--locked', '--manifest-path', path.join(root, 'Cargo.toml'), '--filter-platform', platform];
+  // The Linux prerelease also distributes the separate browser WASM workspace.
+  const builds = platforms.map(platform => [platform, 'Cargo.toml']);
+  builds.push(['wasm32-unknown-unknown', 'ui/Cargo.toml']);
+  for (const [platform, manifest] of builds) {
+    const args = ['metadata', '--format-version', '1', '--locked', '--manifest-path', path.join(root, manifest), '--filter-platform', platform];
     const metadata = JSON.parse(execFileSync('cargo', args, { env: cargoEnv, encoding: 'utf8', maxBuffer: 64 << 20 }));
     const nodes = new Map(metadata.resolve.nodes.map((node) => [node.id, node]));
     const byId = new Map(metadata.packages.map((pkg) => [pkg.id, pkg]));
@@ -319,9 +327,18 @@ function crates() {
         if (dep.dep_kinds.some((kind) => kind.kind === null) && !isProcMacro(byId.get(dep.pkg))) pending.push(dep.pkg);
       }
     }
-    for (const id of reached) if (!members.has(id)) shipped.set(id, byId.get(id));
+    for (const id of reached) {
+      // The UI imports our protocol from the root workspace. Other local
+      // dependencies include vendored third-party crates such as Alacritty.
+      const pkg = byId.get(id);
+      if (members.has(id) || (!pkg.source && pkg.name === 'patterm-protocol')) continue;
+      shipped.set(id, pkg);
+    }
   }
-  return [...shipped.values()].map((pkg) => ({ name: pkg.name, version: pkg.version, license: pkg.license, dir: path.dirname(pkg.manifest_path) }));
+  return [...shipped.values()].map((pkg) => ({
+    name: pkg.name, version: pkg.version, license: pkg.license, dir: path.dirname(pkg.manifest_path),
+    rune: pkg.source?.startsWith('git+https://github.com/anomalyco/rune?') && !pkg.manifest_path.split(path.sep).includes('vendor')
+  }));
 }
 
 // A Windows checkout may hold text files with CRLF line endings.
@@ -333,7 +350,9 @@ const problems = [];
 function resolve(pkg, ecosystem) {
   const override = overrides[pkg.name];
   const license = override?.license ?? pkg.license;
-  const texts = override ? [readText(path.join(overridesDir, override.file))] : licenceTexts(pkg.dir);
+  const texts = pkg.rune ? [readText(path.join(overridesDir, 'rune.LICENSE'))]
+    : override ? [readText(path.join(overridesDir, override.file))] : licenceTexts(pkg.dir);
+  if (pkg.rune && pkg.name === 'rune-highlights') texts.push(readText(path.join(overridesDir, 'rune-highlights.LICENSE')));
   const label = `${pkg.name}@${pkg.version}`;
   if (!license || /^unknown$/i.test(license)) problems.push(`${label} declares no licence; add an override`);
   else if (copyleft.test(license)) problems.push(`${label} is ${license}; review before shipping`);
@@ -411,6 +430,7 @@ const packages = [
   ...npmPackages().map((pkg) => resolve(pkg, 'npm')),
   ...crates().map((pkg) => resolve(pkg, 'Rust crate')),
   ...copied.map((entry) => bundled(entry, 'copied source')),
+  bundled({ name: 'Rune Inter and IBM Plex Mono', license: 'OFL-1.1', files: ['rune-Inter.LICENSE', 'rune-IBMPlexMono.LICENSE'] }, 'font'),
   ...fonts.map((entry) => bundled(entry, 'font')),
   ...linked.map((entry) => bundled(entry, 'statically linked')),
   ...system.map((entry) => bundled(entry, 'system library')),

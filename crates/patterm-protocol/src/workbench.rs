@@ -13,7 +13,7 @@ use crate::status_labels::StatusLabelColor;
 use crate::timers::Timer;
 use crate::worktrees::Worktree;
 
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "workbench.ts")]
 pub struct WorkbenchSnapshot {
@@ -84,7 +84,7 @@ pub struct WorkbenchSince {
 
 /// What a client lacks: nothing, the patches it missed, or the whole
 /// snapshot when the server restarted or no longer keeps those patches.
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[serde(untagged)]
 #[ts(export_to = "workbench.ts")]
 pub enum WorkbenchRead {
@@ -111,7 +111,7 @@ pub enum WorkbenchRead {
 
 /// One workbench change. `epoch` names one server run; versions restart
 /// with each.
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[ts(export_to = "workbench.ts")]
 pub struct WorkbenchPatch {
     pub epoch: String,
@@ -123,7 +123,7 @@ pub struct WorkbenchPatch {
 }
 
 /// New projects arrive whole; changed ones carry list patches only.
-#[derive(Clone, Debug, Default, Serialize, TS)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "workbench.ts")]
 pub struct WorkbenchChanges {
@@ -141,16 +141,16 @@ pub struct WorkbenchChanges {
     pub terminal_available: Option<bool>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, TS)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
 #[ts(export_to = "workbench.ts")]
 pub struct ProjectsPatch {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<String>>", optional)]
     pub remove: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<Placed>>", optional)]
     pub add: Vec<Placed>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<ProjectPatch>>", optional)]
     pub change: Vec<ProjectPatch>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -160,7 +160,7 @@ pub struct ProjectsPatch {
 
 /// A changed project: its summary when that changed, and a patch for each
 /// list that changed.
-#[derive(Clone, Debug, Default, Serialize, TS)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "workbench.ts")]
 pub struct ProjectPatch {
@@ -186,13 +186,13 @@ pub struct ProjectPatch {
 /// in their final order, each placed after the key in `after`, or first
 /// when null. `order` lists every key, sent only when kept items moved.
 /// `replace` is the whole list, sent when keys are not unique.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, TS)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export_to = "workbench.ts")]
 pub struct KeyedPatch {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<String>>", optional)]
     pub remove: Vec<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<Placed>>", optional)]
     pub upsert: Vec<Placed>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -203,7 +203,7 @@ pub struct KeyedPatch {
     pub replace: Option<Vec<Value>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, TS)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export_to = "workbench.ts")]
 pub struct Placed {
     #[ts(type = "unknown")]
@@ -224,7 +224,7 @@ pub struct WorkbenchRecordQuery {
     pub process_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, TS)]
+#[derive(Clone, Debug, Serialize, Deserialize, TS)]
 #[ts(export_to = "workbench.ts")]
 pub struct WorkbenchRecord {
     pub session: Option<SessionDto>,

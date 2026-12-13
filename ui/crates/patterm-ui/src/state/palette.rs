@@ -1,0 +1,2357 @@
+//! Wave 2 navigation state: the `CommandPalette` (`Cmd+K`), the `NewConversation` hero
+//! launcher, the sidebar's view toggles (Needs you, All agents, family folding), and the
+//! `ContextHeader` chip popovers.
+//!
+//! Live rows come from the workbench projection plus `GET /api/commands`
+//! (`patterm_protocol::palette::CommandList`); backend rows run through
+//! `POST /api/commands/run` (`RunCommand`). Demo fixtures live only in [`NavUiState::demo`].
+
+use std::collections::{HashMap, HashSet};
+
+use patterm_protocol::context::SessionWorktree;
+use patterm_protocol::harnesses::HarnessId;
+use patterm_protocol::notifications::NotificationUrgency;
+use rune::{Key, KeyEvent, TextEdit};
+use rune_kit::ComboboxState;
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+
+use super::context::ProjectPageKind;
+use super::shell::{MobileSection, session_waiting};
+use super::types::SessionEntry;
+use super::{AppState, ConnState, MobileScreen, Tab, url_encode_component};
+use crate::net::NetCommand;
+
+/// Request IDs this module owns on the shared `RpcReply` channel.
+pub const PALETTE_LIST_ID: &str = "palette_commands";
+pub const PALETTE_RUN_ID: &str = "palette_run";
+
+/// A `patterm_protocol::palette::Command` as the client reads it back (the protocol type is
+/// serialise-only on the server).
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ServerCommand {
+    pub id: String,
+    pub label: String,
+    pub hint: Option<String>,
+    pub confirmation: Option<String>,
+    pub confirm_verb: Option<String>,
+    /// `current`, `agent`, `process`, `create`, `navigation`, `worktree`, `project`, `app`.
+    pub group: String,
+    /// `backend`, `navigate`, `renderer`, `page`.
+    pub kind: String,
+    pub input: Option<Value>,
+    pub target: Option<ServerTarget>,
+    pub primary: Option<String>,
+    pub result: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ServerTarget {
+    pub kind: String,
+    pub project_id: String,
+    pub process_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct ServerCommandList {
+    #[serde(default)]
+    commands: Vec<ServerCommand>,
+}
+
+/// The palette's sections, ordered as `SECTION_TITLES` in `lib/commandPalette.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PaletteSection {
+    Current,
+    Create,
+    Navigation,
+    Agents,
+    Processes,
+    Worktrees,
+    Projects,
+    App,
+}
+
+impl PaletteSection {
+    fn from_group(group: &str) -> Self {
+        match group {
+            "current" => Self::Current,
+            "create" => Self::Create,
+            "agent" => Self::Agents,
+            "process" => Self::Processes,
+            "worktree" => Self::Worktrees,
+            "project" => Self::Projects,
+            "app" => Self::App,
+            _ => Self::Navigation,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Current => "Current",
+            Self::Create => "Create",
+            Self::Navigation => "Go to",
+            Self::Agents => "Agents",
+            Self::Processes => "Processes",
+            Self::Worktrees => "Worktrees",
+            Self::Projects => "Projects",
+            Self::App => "Patterm",
+        }
+    }
+}
+
+/// The leading glyph of a palette row (mapped to `ds::icons` in the view).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteGlyph {
+    Harness(String),
+    Status(String),
+    Stop,
+    NewConversation,
+    Review,
+    SessionContext,
+    Rocket,
+    Todo,
+    Scratchpad,
+    Worktree,
+    History,
+    Media,
+    Folder,
+    Terminal,
+    GoTo,
+    Arrow,
+    /// A native selector of the open conversation, by selector ID (`SELECTOR_ICONS`).
+    Selector(String),
+    Rename,
+    Copy,
+    Close,
+    /// Plain choices, such as models, leave out the icon column.
+    None,
+}
+
+/// What Enter does on a row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PaletteAction {
+    NewConversation,
+    NewProject,
+    StopResponse,
+    ReviewChanges,
+    ToggleSessionContext,
+    ProjectPage(ProjectPageKind),
+    GotoSession(String),
+    GotoProject(String),
+    GotoTerminal(String),
+    /// Drill into one of the open conversation's selectors.
+    OpenSelector { id: String, label: String },
+    /// Apply a selector choice through `patterm:agent:configure`.
+    Configure { selector: String, value: String },
+    /// Drill into the rename entry page.
+    OpenRename,
+    /// Rename the open agent to the entry page's text.
+    RenameAgent,
+    /// Drill into the open agent's subagents.
+    OpenSubagents,
+    /// Copy text, such as the process ID, to the clipboard.
+    Copy(String),
+    /// Open the close confirmation for a session.
+    CloseAgent(String),
+    /// A backend row from `GET /api/commands`, run with `POST /api/commands/run`.
+    Server {
+        id: String,
+        confirmation: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct PaletteRow {
+    pub id: String,
+    pub label: String,
+    pub hint: Option<String>,
+    /// Rows for things (agents, projects) describe them under the name instead of at the right.
+    pub hint_below: bool,
+    pub section: PaletteSection,
+    pub glyph: PaletteGlyph,
+    /// Drill-in rows end with a chevron rather than an ellipsis.
+    pub drills: bool,
+    /// The selected choice in a list of choices, marked with a check.
+    pub current: bool,
+    pub action: PaletteAction,
+}
+
+/// Pages set settings and destructive actions apart from the rest (`actionCluster`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteCluster {
+    Main,
+    Settings,
+    Danger,
+}
+
+impl PaletteRow {
+    pub fn cluster(&self) -> PaletteCluster {
+        match self.action {
+            PaletteAction::OpenSelector { .. } => PaletteCluster::Settings,
+            PaletteAction::CloseAgent(_) => PaletteCluster::Danger,
+            _ => PaletteCluster::Main,
+        }
+    }
+}
+
+/// The page the palette has drilled into (`pages` in `CommandPalette.vue`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PalettePage {
+    Root,
+    /// One selector's choices, such as the models.
+    Selector { id: String, label: String },
+    /// The rename entry: the query holds the new name.
+    Rename,
+    /// The open agent's direct subagents.
+    Subagents,
+}
+
+impl PalettePage {
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Root => "",
+            Self::Selector { label, .. } => label,
+            Self::Rename => "Rename agent",
+            Self::Subagents => "Go to subagent",
+        }
+    }
+
+    /// Entry pages hold a value in the input instead of a filter.
+    pub fn is_entry(&self) -> bool {
+        matches!(self, Self::Rename)
+    }
+}
+
+/// A rendered group of rows sharing a heading (top level only; search results are flat).
+#[derive(Clone, Debug)]
+pub struct PaletteGroup {
+    pub title: Option<String>,
+    /// `mt-1 border-t border-border/60 pt-1` above a page's later clusters.
+    pub divider: bool,
+    pub rows: Vec<(usize, PaletteRow)>,
+}
+
+pub struct PaletteState {
+    pub open: bool,
+    pub query: TextEdit,
+    pub highlighted: usize,
+    /// A destructive row waiting for a second Enter (`armedId` in `CommandPalette.vue`).
+    pub armed: Option<String>,
+    pub server_commands: Vec<ServerCommand>,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// The page drilled into; `Root` is the catalogue.
+    pub page: PalettePage,
+    /// The catalogue's query and highlight, restored when the page pops.
+    pub root_query: String,
+    pub root_highlighted: usize,
+    /// Text a row asked to copy; the view hands it to the clipboard.
+    pub pending_copy: Option<String>,
+}
+
+impl PaletteState {
+    fn new() -> Self {
+        Self {
+            open: false,
+            query: TextEdit::new(""),
+            highlighted: 0,
+            armed: None,
+            server_commands: Vec::new(),
+            loading: false,
+            error: None,
+            page: PalettePage::Root,
+            root_query: String::new(),
+            root_highlighted: 0,
+            pending_copy: None,
+        }
+    }
+}
+
+/// The `NewConversation` hero launcher's pickers. Harness, prompt, preset and worktree reuse
+/// `ShellUiState`'s launch fields so both the dialog and the hero launch through
+/// [`AppState::launch_agent`].
+#[derive(Default)]
+pub struct LauncherState {
+    pub project_combo: ComboboxState,
+    pub worktree_combo: ComboboxState,
+    pub preset_combo: ComboboxState,
+}
+
+/// The `ContextHeader` chip whose popover is open, in the header's fixed chip order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContextPopover {
+    Worktrees,
+    Links,
+    Servers,
+    Agents,
+    Todos,
+    Scratchpads,
+    /// The `+` chip's `w-56` "Add to this agent" list.
+    Add,
+}
+
+impl ContextPopover {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Worktrees => "Worktrees",
+            Self::Links => "Links",
+            Self::Servers => "Servers",
+            Self::Agents => "Agents",
+            Self::Todos => "Todos",
+            Self::Scratchpads => "Scratchpads",
+            Self::Add => "Add to this agent",
+        }
+    }
+
+    /// The element key of the chip's popover (`ctx-pop-worktrees`, …).
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Worktrees => "ctx-pop-worktrees",
+            Self::Links => "ctx-pop-links",
+            Self::Servers => "ctx-pop-servers",
+            Self::Agents => "ctx-pop-agents",
+            Self::Todos => "ctx-pop-todos",
+            Self::Scratchpads => "ctx-pop-scratchpads",
+            Self::Add => "ctx-pop-add",
+        }
+    }
+
+    /// The project page a list opens as with `ContextPinBar` Tab.
+    pub fn page(self) -> Option<ProjectPageKind> {
+        match self {
+            Self::Worktrees => Some(ProjectPageKind::Worktrees),
+            Self::Todos => Some(ProjectPageKind::Todos),
+            Self::Scratchpads => Some(ProjectPageKind::Scratchpads),
+            Self::Links | Self::Servers | Self::Agents | Self::Add => None,
+        }
+    }
+}
+
+/// The picker the `+` chip's list has stepped into (`ContextPicker` / `LinkAttachPopover`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddStep {
+    Worktree,
+    Todo,
+    Scratchpad,
+    Link,
+}
+
+/// One server in the agent family's Servers chip (`familyServers`): an owned process, or a
+/// preview link.
+#[derive(Clone, Debug)]
+pub struct FamilyServer {
+    pub key: String,
+    pub label: String,
+    pub port: Option<String>,
+    /// The process's terminal, for its Logs button.
+    pub pty_process_id: Option<String>,
+    pub activity: Option<String>,
+    pub url: Option<String>,
+}
+
+/// A port from a command such as `pnpm dev --port 5173` or `serve :8080` (`processPort`).
+pub fn command_port(command: &str) -> Option<&str> {
+    let mut words = command.split_whitespace().peekable();
+    while let Some(word) = words.next() {
+        if matches!(word, "--port" | "-p" | "--listen") {
+            if let Some(next) = words.peek().filter(|w| w.chars().all(|ch| ch.is_ascii_digit())) {
+                return Some(next);
+            }
+        }
+        if let Some(port) = word.strip_prefix("--port=") {
+            return Some(port);
+        }
+        if let Some(port) = word.rsplit(':').next().filter(|p| {
+            word.contains(':') && !p.is_empty() && p.len() <= 5 && p.chars().all(|ch| ch.is_ascii_digit())
+        }) {
+            return Some(port);
+        }
+    }
+    None
+}
+
+/// Sidebar list view options (`SidebarList.vue`, `SidebarViewOptions.vue`).
+pub struct SidebarViewState {
+    /// "Needs you" pressed: list only agents waiting on the user.
+    pub only_waiting: bool,
+    /// All agents across projects (Threads).
+    pub all_agents: bool,
+    /// Families whose subagent tree is folded.
+    pub folded_families: HashSet<String>,
+    /// Day groups folded to their count.
+    pub folded_days: HashSet<String>,
+    /// Threads splits its list by day of last activity (`groupByDay`).
+    pub group_by_day: bool,
+    /// "Then by project": each day split by project (`groupByProject`); off, a day's
+    /// agents mix across projects.
+    pub group_by_project: bool,
+    /// Leave out families that are working and not waiting on the user (`hideWorking`).
+    pub hide_working: bool,
+    /// Families with the most recent activity first (`sortByActivity`).
+    pub sort_by_activity: bool,
+    /// The heading's view options menu is open.
+    pub view_options_open: bool,
+}
+
+impl Default for SidebarViewState {
+    fn default() -> Self {
+        Self {
+            only_waiting: false,
+            all_agents: false,
+            folded_families: HashSet::new(),
+            folded_days: HashSet::new(),
+            group_by_day: true,
+            group_by_project: false,
+            hide_working: false,
+            sort_by_activity: true,
+            view_options_open: false,
+        }
+    }
+}
+
+/// One option in the sidebar's view options menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarViewOption {
+    GroupByDay,
+    GroupByProject,
+    SortByActivity,
+    HideWorking,
+}
+
+/// A run of sidebar families under one project sub-heading; `project_id` is `None` when
+/// the list doesn't split by project.
+pub struct SidebarProjectGroup<'a> {
+    pub project_id: Option<String>,
+    pub roots: Vec<&'a SessionEntry>,
+}
+
+/// A day's families (or the whole list when `day` is `None`), possibly split by project.
+pub struct SidebarSection<'a> {
+    pub day: Option<DayGroup>,
+    pub groups: Vec<SidebarProjectGroup<'a>>,
+}
+
+impl SidebarSection<'_> {
+    pub fn roots(&self) -> impl Iterator<Item = &SessionEntry> {
+        self.groups.iter().flat_map(|g| g.roots.iter().copied())
+    }
+
+    pub fn len(&self) -> usize {
+        self.groups.iter().map(|g| g.roots.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+pub struct NavUiState {
+    pub palette: PaletteState,
+    pub launcher: LauncherState,
+    pub sidebar: SidebarViewState,
+    pub popover: Option<ContextPopover>,
+    /// The `+` chip's list has stepped into one of its pickers.
+    pub add_step: Option<AddStep>,
+    /// The transcript is scrolled up from its end, so the jump-to-end button shows.
+    pub transcript_far: bool,
+    /// The ContextHeader goal line shows the whole recap.
+    pub goal_open: bool,
+    /// `+additions -deletions` per worktree, learnt from diff summaries.
+    pub worktree_stats: HashMap<String, (u64, u64)>,
+    /// A fixed `YYYY-MM-DD` "today" for deterministic demo snapshots.
+    pub today_override: Option<String>,
+    /// The notification list's Unread tab (`lastView` in `NotificationHistory.vue`); it
+    /// outlives the tray closing.
+    pub notifications_unread_only: bool,
+    /// Mobile conversation header `⋯` actions sheet is open.
+    pub agent_menu_open: bool,
+}
+
+impl NavUiState {
+    /// Empty navigation state for live startup: no stats, no server rows, no fixed clock.
+    pub fn live() -> Self {
+        Self {
+            palette: PaletteState::new(),
+            launcher: LauncherState::default(),
+            sidebar: SidebarViewState::default(),
+            popover: None,
+            add_step: None,
+            transcript_far: false,
+            goal_open: false,
+            worktree_stats: HashMap::new(),
+            today_override: None,
+            notifications_unread_only: false,
+            agent_menu_open: false,
+        }
+    }
+
+    /// Offline fixtures: diff stats for the demo worktrees and a pinned date.
+    pub fn demo() -> Self {
+        let mut s = Self::live();
+        s.worktree_stats.insert("wt_ctx".into(), (412, 87));
+        s.worktree_stats.insert("wt_spike".into(), (96, 12));
+        s.worktree_stats.insert("wt_main".into(), (31, 4));
+        s.today_override = Some("2026-12-10".into());
+        s
+    }
+
+    pub fn reset_for_live(&mut self) {
+        *self = Self::live();
+    }
+}
+
+/// Day groups for All agents (`SidebarList.vue` day entries).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum DayGroup {
+    Today,
+    Yesterday,
+    Earlier,
+}
+
+impl DayGroup {
+    pub const ALL: [Self; 3] = [Self::Today, Self::Yesterday, Self::Earlier];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::Yesterday => "Yesterday",
+            Self::Earlier => "Earlier",
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Today => "today",
+            Self::Yesterday => "yesterday",
+            Self::Earlier => "earlier",
+        }
+    }
+}
+
+pub fn harness_label(harness: &str) -> &'static str {
+    match HarnessId::parse(harness) {
+        Some(HarnessId::Claude) => "Claude Code",
+        Some(HarnessId::Codex) => "Codex",
+        Some(HarnessId::OpenCode) => "OpenCode",
+        Some(HarnessId::Agy) => "Antigravity",
+        None => "Agent",
+    }
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn parse_day(s: &str) -> Option<i64> {
+    if s.contains('T') {
+        return super::routines::parse_iso(s).map(super::routines::local_day);
+    }
+    let date = s.get(..10)?;
+    let mut parts = date.split('-');
+    let y = parts.next()?.parse().ok()?;
+    let m = parts.next()?.parse().ok()?;
+    let d = parts.next()?.parse().ok()?;
+    Some(days_from_civil(y, m, d))
+}
+
+fn today_days() -> Option<i64> {
+    Some(super::routines::local_day(super::routines::now_secs()))
+}
+
+/// Lower is better; `None` hides the row (`rankedCommands` in `lib/commandPalette.ts`).
+fn match_score(row: &PaletteRow, query: &str) -> Option<u8> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let label = row.label.to_lowercase();
+    if label.starts_with(&q) {
+        return Some(0);
+    }
+    if label
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|word| word.starts_with(&q))
+    {
+        return Some(1);
+    }
+    if label.contains(&q) {
+        return Some(2);
+    }
+    if row
+        .hint
+        .as_deref()
+        .is_some_and(|h| h.to_lowercase().contains(&q))
+    {
+        return Some(3);
+    }
+    let mut chars = label.chars();
+    q.chars()
+        .filter(|c| !c.is_whitespace())
+        .all(|qc| chars.any(|lc| lc == qc))
+        .then_some(4)
+}
+
+fn session_subject(sess: &SessionEntry) -> String {
+    let state = if session_waiting(sess) {
+        "Needs you"
+    } else {
+        match sess.activity.as_str() {
+            "working" | "thinking" => "Working",
+            "error" => "Failed",
+            _ => "Idle",
+        }
+    };
+    format!("{} · {state}", harness_label(&sess.harness))
+}
+
+impl AppState {
+    // ── Command palette ────────────────────────────────────────────────────
+
+    pub fn open_palette(&mut self) {
+        let p = &mut self.nav.palette;
+        p.open = true;
+        p.query = TextEdit::new("");
+        p.highlighted = 0;
+        p.armed = None;
+        p.error = None;
+        p.page = PalettePage::Root;
+        p.root_query.clear();
+        p.root_highlighted = 0;
+        self.nav.popover = None;
+        self.request_palette_commands();
+    }
+
+    pub fn close_palette(&mut self) {
+        let p = &mut self.nav.palette;
+        p.open = false;
+        p.armed = None;
+        p.page = PalettePage::Root;
+    }
+
+    /// Drill into `page`, remembering the catalogue's query and highlight. A list of choices
+    /// opens on the current one; an entry page starts from its current value.
+    pub fn palette_push(&mut self, page: PalettePage) {
+        let value = match &page {
+            PalettePage::Rename => self
+                .palette_current_session()
+                .map(|s| s.title.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        let p = &mut self.nav.palette;
+        p.root_query = p.query.text.clone();
+        p.root_highlighted = p.highlighted;
+        p.query = TextEdit::new(&value);
+        p.page = page;
+        p.armed = None;
+        p.error = None;
+        let current = self.palette_visible().iter().position(|r| r.current);
+        self.nav.palette.highlighted = current.unwrap_or(0);
+    }
+
+    /// Back to the catalogue, with its query and highlight as they were.
+    pub fn palette_pop(&mut self) {
+        let p = &mut self.nav.palette;
+        if p.page == PalettePage::Root {
+            return;
+        }
+        p.page = PalettePage::Root;
+        p.query = TextEdit::new(&p.root_query);
+        p.highlighted = p.root_highlighted;
+        p.armed = None;
+        p.error = None;
+        self.clamp_palette_highlight();
+    }
+
+    pub fn toggle_palette(&mut self) {
+        if self.nav.palette.open {
+            self.close_palette();
+        } else {
+            self.open_palette();
+        }
+    }
+
+    /// `GET /api/commands` with the client's routed context as its query.
+    fn request_palette_commands(&mut self) {
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        let mut query = Vec::new();
+        if let Some(pid) = &self.selected_project_id {
+            query.push(format!("active_project_id={}", url_encode_component(pid)));
+        }
+        query.push(format!("active_tab={}", self.palette_tab_name()));
+        if self.tab == Tab::Conversation {
+            if let Some(sess) = self.active_session() {
+                query.push(format!("active_session_id={}", url_encode_component(&sess.id)));
+                query.push(format!(
+                    "active_process_id={}",
+                    url_encode_component(&sess.process_id)
+                ));
+            }
+        }
+        if self.tab == Tab::Terminal {
+            if let Some(pty) = &self.selected_pty_id {
+                query.push(format!("active_terminal_id={}", url_encode_component(pty)));
+            }
+        }
+        self.nav.palette.loading = true;
+        net.send(NetCommand::HttpGet {
+            id: PALETTE_LIST_ID.into(),
+            path: format!("/api/commands?{}", query.join("&")),
+        });
+    }
+
+    fn palette_tab_name(&self) -> &'static str {
+        match self.tab {
+            Tab::Conversation | Tab::NewConversation => "agents",
+            Tab::Bots => "bots",
+            Tab::Terminal => "terminals",
+            Tab::Diff => "worktrees",
+            Tab::Figure => "agents",
+            Tab::ProjectPages => match self.context.page {
+                ProjectPageKind::Todos => "todos",
+                ProjectPageKind::Scratchpads => "scratchpads",
+                ProjectPageKind::Worktrees => "worktrees",
+                ProjectPageKind::History => "history",
+                ProjectPageKind::Media => "media",
+            },
+            Tab::Settings => "settings",
+            Tab::Routines => "routines",
+            Tab::Usage => "usage",
+        }
+    }
+
+    fn palette_context(&self) -> Value {
+        let session = (self.tab == Tab::Conversation)
+            .then(|| self.active_session())
+            .flatten();
+        json!({
+            "active_project_id": self.selected_project_id,
+            "active_terminal_id": (self.tab == Tab::Terminal).then(|| self.selected_pty_id.clone()).flatten(),
+            "active_tab": self.palette_tab_name(),
+            "active_session_id": session.map(|s| s.id.clone()),
+            "active_process_id": session.map(|s| s.process_id.clone()),
+        })
+    }
+
+    /// Replies for [`PALETTE_LIST_ID`] and [`PALETTE_RUN_ID`].
+    pub(crate) fn palette_on_reply(
+        &mut self,
+        id: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        match id {
+            PALETTE_LIST_ID => {
+                self.nav.palette.loading = false;
+                if !ok {
+                    self.nav.palette.error =
+                        Some(error.unwrap_or_else(|| "Could not load commands.".into()));
+                    return;
+                }
+                let list = result
+                    .and_then(|v| serde_json::from_value::<ServerCommandList>(v).ok())
+                    .unwrap_or_default();
+                self.nav.palette.server_commands = list.commands;
+                self.clamp_palette_highlight();
+            }
+            PALETTE_RUN_ID => {
+                if !ok {
+                    self.shell.launch_error = None;
+                    self.conn_detail = error.unwrap_or_else(|| "Command failed".into());
+                    return;
+                }
+                let Some(result) = result else { return };
+                if let Some(nav) = result.get("navigate") {
+                    let project = nav.get("projectId").and_then(Value::as_str);
+                    let session = nav.get("sessionId").and_then(Value::as_str);
+                    if let Some(pid) = project {
+                        if self.selected_project_id.as_deref() != Some(pid) {
+                            self.select_project(pid);
+                        }
+                    }
+                    if let Some(sid) = session {
+                        self.select_session(sid);
+                    }
+                }
+                if result.get("refresh").and_then(Value::as_bool) == Some(true) {
+                    self.request_workbench_sync(false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Every row the palette offers before filtering, in section order.
+    pub fn palette_rows(&self) -> Vec<PaletteRow> {
+        let mut rows = Vec::new();
+        let project_id = self.selected_project_id.clone();
+        let current = (self.tab == Tab::Conversation)
+            .then(|| self.active_session())
+            .flatten();
+
+        if let Some(sess) = current {
+            if matches!(sess.activity.as_str(), "working" | "thinking") {
+                rows.push(PaletteRow {
+                    id: format!("integrated:interrupt:{}", sess.process_id),
+                    label: "Stop response".into(),
+                    hint: None,
+                    hint_below: false,
+                    section: PaletteSection::Current,
+                    glyph: PaletteGlyph::Stop,
+                    drills: false,
+                    current: false,
+                    action: PaletteAction::StopResponse,
+                });
+            }
+            if let Some(wt) = self
+                .worktrees
+                .iter()
+                .find(|w| Some(&w.id) == self.selected_worktree_id.as_ref())
+            {
+                rows.push(PaletteRow {
+                    id: format!("renderer:review:{}", sess.id),
+                    label: "Review changes".into(),
+                    hint: Some(wt.branch.rsplit('/').next().unwrap_or(&wt.branch).to_owned()),
+                    hint_below: false,
+                    section: PaletteSection::Current,
+                    glyph: PaletteGlyph::Review,
+                    drills: false,
+                    current: false,
+                    action: PaletteAction::ReviewChanges,
+                });
+            }
+            rows.push(PaletteRow {
+                id: format!("renderer:session-context:{}", sess.id),
+                label: "Open session context".into(),
+                hint: Some("Worktrees, todos, scratchpads, and links".into()),
+                hint_below: false,
+                section: PaletteSection::Current,
+                glyph: PaletteGlyph::SessionContext,
+                drills: false,
+                current: false,
+                action: PaletteAction::ToggleSessionContext,
+            });
+            rows.extend(self.palette_session_rows(sess));
+        }
+
+        if project_id.is_some() {
+            rows.push(PaletteRow {
+                id: "renderer:new-conversation".into(),
+                label: "New conversation".into(),
+                hint: None,
+                hint_below: false,
+                section: PaletteSection::Create,
+                glyph: PaletteGlyph::NewConversation,
+                drills: false,
+                current: false,
+                action: PaletteAction::NewConversation,
+            });
+            rows.push(PaletteRow {
+                id: "page:launch".into(),
+                label: "Launch agent…".into(),
+                hint: Some(harness_label(self.shell.launch_harness.as_str()).into()),
+                hint_below: false,
+                section: PaletteSection::Create,
+                glyph: PaletteGlyph::Rocket,
+                drills: false,
+                current: false,
+                action: PaletteAction::NewConversation,
+            });
+        }
+        rows.push(PaletteRow {
+            id: "renderer:project-create".into(),
+            label: "New project".into(),
+            hint: None,
+            hint_below: false,
+            section: PaletteSection::Create,
+            glyph: PaletteGlyph::Folder,
+            drills: false,
+            current: false,
+            action: PaletteAction::NewProject,
+        });
+
+        if let Some(pid) = &project_id {
+            for (label, kind, glyph) in [
+                ("Todos", ProjectPageKind::Todos, PaletteGlyph::Todo),
+                (
+                    "Scratchpads",
+                    ProjectPageKind::Scratchpads,
+                    PaletteGlyph::Scratchpad,
+                ),
+                (
+                    "Worktrees",
+                    ProjectPageKind::Worktrees,
+                    PaletteGlyph::Worktree,
+                ),
+                (
+                    "Conversation history",
+                    ProjectPageKind::History,
+                    PaletteGlyph::History,
+                ),
+                ("Media", ProjectPageKind::Media, PaletteGlyph::Media),
+            ] {
+                rows.push(PaletteRow {
+                    id: format!("navigate:project-tab:{pid}:{}", label.to_lowercase()),
+                    label: label.into(),
+                    hint: None,
+                    hint_below: false,
+                    section: PaletteSection::Navigation,
+                    glyph,
+                    drills: false,
+                    current: false,
+                    action: PaletteAction::ProjectPage(kind),
+                });
+            }
+        }
+
+        for sess in self.sessions.iter().filter(|s| {
+            project_id.as_deref().is_none_or(|pid| s.project_id == pid)
+                && current.is_none_or(|c| c.id != s.id)
+        }) {
+            rows.push(PaletteRow {
+                id: format!("goto:{}", sess.id),
+                label: sess.title.clone(),
+                hint: Some(session_subject(sess)),
+                hint_below: true,
+                section: PaletteSection::Agents,
+                glyph: PaletteGlyph::Harness(sess.harness.clone()),
+                drills: false,
+                current: false,
+                action: PaletteAction::GotoSession(sess.id.clone()),
+            });
+        }
+
+        for proc in self
+            .processes
+            .iter()
+            .filter(|p| project_id.as_deref().is_none_or(|pid| p.project_id == pid))
+        {
+            rows.push(PaletteRow {
+                id: format!("navigate:process:{}", proc.id),
+                label: proc.name.clone(),
+                hint: (!proc.command.is_empty() && proc.command != proc.name)
+                    .then(|| proc.command.clone()),
+                hint_below: true,
+                section: PaletteSection::Processes,
+                glyph: PaletteGlyph::Terminal,
+                drills: false,
+                current: false,
+                action: PaletteAction::GotoTerminal(proc.pty_process_id.clone()),
+            });
+        }
+
+        for project in self
+            .projects
+            .iter()
+            .filter(|p| project_id.as_deref() != Some(p.id.as_str()))
+        {
+            rows.push(PaletteRow {
+                id: format!("navigate:project:{}", project.id),
+                label: project.name.clone(),
+                hint: Some(match &project.host {
+                    Some(host) => format!("{} · on {host}", project.path),
+                    None => project.path.clone(),
+                }),
+                hint_below: true,
+                section: PaletteSection::Projects,
+                glyph: PaletteGlyph::Folder,
+                drills: false,
+                current: false,
+                action: PaletteAction::GotoProject(project.id.clone()),
+            });
+        }
+
+        // Backend rows the server offers here, such as Restart or Quit. Navigate, renderer,
+        // page and text-entry rows have local equivalents above.
+        let known: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
+        for cmd in &self.nav.palette.server_commands {
+            if cmd.kind != "backend" || cmd.input.is_some() || known.contains(&cmd.id) {
+                continue;
+            }
+            rows.push(PaletteRow {
+                id: cmd.id.clone(),
+                label: cmd.label.clone(),
+                hint: cmd.hint.clone().or_else(|| cmd.primary.clone()),
+                hint_below: cmd.target.is_some(),
+                section: PaletteSection::from_group(&cmd.group),
+                glyph: if cmd.target.as_ref().is_some_and(|t| t.kind == "process") {
+                    PaletteGlyph::Terminal
+                } else {
+                    PaletteGlyph::Arrow
+                },
+                drills: false,
+                current: false,
+                action: PaletteAction::Server {
+                    id: cmd.id.clone(),
+                    confirmation: cmd.confirmation.clone(),
+                },
+            });
+        }
+
+        // Stable sort by section keeps each section's rows together, as the Vue catalogue does.
+        let order = [
+            PaletteSection::Current,
+            PaletteSection::Create,
+            PaletteSection::Agents,
+            PaletteSection::Processes,
+            PaletteSection::Navigation,
+            PaletteSection::Worktrees,
+            PaletteSection::Projects,
+            PaletteSection::App,
+        ];
+        rows.sort_by_key(|r| order.iter().position(|s| *s == r.section).unwrap_or(99));
+        rows
+    }
+
+    /// The open agent's settings and actions after its main ones (`paletteAgentActions` with
+    /// `withIntegratedSelectors`): its selectors, Rename, the parent and subagent jumps, Copy
+    /// process ID and Close agent.
+    fn palette_session_rows(&self, sess: &SessionEntry) -> Vec<PaletteRow> {
+        let mut rows = Vec::new();
+        let row = |id: String, label: &str, hint: Option<String>, glyph, drills, action| PaletteRow {
+            id,
+            label: label.into(),
+            hint,
+            hint_below: false,
+            section: PaletteSection::Current,
+            glyph,
+            drills,
+            current: false,
+            action,
+        };
+        for selector in self.conversation.selectors().iter().filter(|s| s.options.len() > 1) {
+            let hint = selector
+                .options
+                .iter()
+                .find(|o| o.value == selector.value)
+                .map(|o| o.label.clone())
+                .unwrap_or_else(|| selector.value.clone());
+            rows.push(row(
+                format!("integrated:selector:{}:{}", sess.process_id, selector.id),
+                &selector.label,
+                Some(hint),
+                PaletteGlyph::Selector(selector.id.clone()),
+                true,
+                PaletteAction::OpenSelector {
+                    id: selector.id.clone(),
+                    label: selector.label.clone(),
+                },
+            ));
+        }
+        rows.push(row(
+            format!("process:rename:{}", sess.process_id),
+            "Rename agent…",
+            Some(sess.title.clone()),
+            PaletteGlyph::Rename,
+            false,
+            PaletteAction::OpenRename,
+        ));
+        if let Some(parent) = sess
+            .parent_id
+            .as_deref()
+            .and_then(|pid| self.sessions.iter().find(|s| s.id == pid))
+        {
+            rows.push(row(
+                format!("goto:{}", parent.id),
+                "Go to parent agent",
+                Some(parent.title.clone()),
+                PaletteGlyph::Harness(parent.harness.clone()),
+                false,
+                PaletteAction::GotoSession(parent.id.clone()),
+            ));
+        }
+        let children = self.palette_subagents(sess);
+        match children.as_slice() {
+            [] => {}
+            [child] => rows.push(row(
+                format!("goto:{}", child.id),
+                "Go to subagent",
+                Some(child.title.clone()),
+                PaletteGlyph::Harness(child.harness.clone()),
+                false,
+                PaletteAction::GotoSession(child.id.clone()),
+            )),
+            many => rows.push(row(
+                format!("page:subagents:{}", sess.id),
+                "Go to subagent…",
+                Some(format!("{} subagents", many.len())),
+                PaletteGlyph::GoTo,
+                true,
+                PaletteAction::OpenSubagents,
+            )),
+        }
+        rows.push(row(
+            format!("renderer:copy:{}", sess.process_id),
+            "Copy process ID",
+            Some(sess.process_id.clone()),
+            PaletteGlyph::Copy,
+            false,
+            PaletteAction::Copy(sess.process_id.clone()),
+        ));
+        rows.push(row(
+            format!("process:close:{}", sess.process_id),
+            "Close agent",
+            Some(sess.title.clone()),
+            PaletteGlyph::Close,
+            false,
+            PaletteAction::CloseAgent(sess.id.clone()),
+        ));
+        rows
+    }
+
+    fn palette_current_session(&self) -> Option<&SessionEntry> {
+        (self.tab == Tab::Conversation)
+            .then(|| self.active_session())
+            .flatten()
+    }
+
+    /// The open agent's direct subagents.
+    fn palette_subagents(&self, sess: &SessionEntry) -> Vec<&SessionEntry> {
+        self.sessions
+            .iter()
+            .filter(|s| s.parent_id.as_deref() == Some(sess.id.as_str()))
+            .collect()
+    }
+
+    /// The rows of the page the palette has drilled into.
+    fn palette_page_rows(&self, page: &PalettePage) -> Vec<PaletteRow> {
+        let row = |id: String, label: String, hint: Option<String>, glyph, current, action| PaletteRow {
+            id,
+            label,
+            hint,
+            hint_below: false,
+            section: PaletteSection::Current,
+            glyph,
+            drills: false,
+            current,
+            action,
+        };
+        match page {
+            PalettePage::Root => Vec::new(),
+            PalettePage::Selector { id, .. } => {
+                let Some(selector) = self.conversation.selectors().iter().find(|s| &s.id == id) else {
+                    return Vec::new();
+                };
+                selector
+                    .options
+                    .iter()
+                    .map(|option| {
+                        row(
+                            format!("integrated:configure:{}:{}", selector.id, option.value),
+                            option.label.clone(),
+                            option.description.clone(),
+                            PaletteGlyph::None,
+                            option.value == selector.value,
+                            PaletteAction::Configure {
+                                selector: selector.id.clone(),
+                                value: option.value.clone(),
+                            },
+                        )
+                    })
+                    .collect()
+            }
+            PalettePage::Rename => {
+                let name = self.nav.palette.query.text.trim();
+                vec![row(
+                    "process:rename".into(),
+                    if name.is_empty() {
+                        "Rename agent".into()
+                    } else {
+                        format!("Rename to “{name}”")
+                    },
+                    None,
+                    PaletteGlyph::Rename,
+                    false,
+                    PaletteAction::RenameAgent,
+                )]
+            }
+            PalettePage::Subagents => {
+                let Some(sess) = self.palette_current_session() else {
+                    return Vec::new();
+                };
+                self.palette_subagents(sess)
+                    .into_iter()
+                    .map(|child| PaletteRow {
+                        hint_below: true,
+                        ..row(
+                            format!("goto:{}", child.id),
+                            child.title.clone(),
+                            Some(session_subject(child)),
+                            PaletteGlyph::Harness(child.harness.clone()),
+                            false,
+                            PaletteAction::GotoSession(child.id.clone()),
+                        )
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Rows matching the current query, ranked; unfiltered rows keep section order. A page
+    /// lists its own rows, filtered unless it takes an entry.
+    pub fn palette_visible(&self) -> Vec<PaletteRow> {
+        let page = &self.nav.palette.page;
+        let query = if page.is_entry() {
+            String::new()
+        } else {
+            self.nav.palette.query.text.clone()
+        };
+        let source = if *page == PalettePage::Root {
+            self.palette_rows()
+        } else {
+            self.palette_page_rows(page)
+        };
+        let mut scored: Vec<(u8, usize, PaletteRow)> = source
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, row)| match_score(&row, &query).map(|s| (s, i, row)))
+            .collect();
+        if !query.trim().is_empty() {
+            scored.sort_by_key(|(s, i, _)| (*s, *i));
+        }
+        scored.into_iter().map(|(_, _, row)| row).collect()
+    }
+
+    /// Visible rows grouped under section headings; a query flattens them. The open agent's
+    /// rows, like a page's, set their settings and Close apart behind a divider.
+    pub fn palette_groups(&self) -> Vec<PaletteGroup> {
+        let rows = self.palette_visible();
+        let page = &self.nav.palette.page;
+        let filtered = !page.is_entry() && !self.nav.palette.query.text.trim().is_empty();
+        if filtered {
+            return vec![PaletteGroup {
+                title: None,
+                divider: false,
+                rows: rows.into_iter().enumerate().collect(),
+            }];
+        }
+        let on_page = *page != PalettePage::Root;
+        let current_title = self.active_session().map(|s| s.title.clone());
+        let mut groups: Vec<PaletteGroup> = Vec::new();
+        let mut last: Option<(PaletteSection, PaletteCluster)> = None;
+        for (i, row) in rows.into_iter().enumerate() {
+            let key = (row.section, row.cluster());
+            if last == Some(key) {
+                if let Some(g) = groups.last_mut() {
+                    g.rows.push((i, row));
+                }
+                continue;
+            }
+            let same_section = last.is_some_and(|(section, _)| section == row.section);
+            last = Some(key);
+            let (title, divider) = if on_page {
+                (None, !groups.is_empty())
+            } else if same_section {
+                (None, true)
+            } else if row.section == PaletteSection::Current {
+                (Some(current_title.clone().unwrap_or_else(|| "Current".into())), false)
+            } else {
+                (Some(row.section.title().into()), false)
+            };
+            groups.push(PaletteGroup {
+                title,
+                divider,
+                rows: vec![(i, row)],
+            });
+        }
+        groups
+    }
+
+    fn clamp_palette_highlight(&mut self) {
+        let len = self.palette_visible().len();
+        let p = &mut self.nav.palette;
+        if len == 0 {
+            p.highlighted = 0;
+        } else if p.highlighted >= len {
+            p.highlighted = len - 1;
+        }
+    }
+
+    pub fn palette_query_changed(&mut self) {
+        self.nav.palette.highlighted = 0;
+        self.nav.palette.armed = None;
+    }
+
+    pub fn palette_move(&mut self, delta: i32) {
+        let len = self.palette_visible().len() as i32;
+        if len == 0 {
+            return;
+        }
+        let p = &mut self.nav.palette;
+        p.armed = None;
+        p.highlighted = ((p.highlighted as i32 + delta).rem_euclid(len)) as usize;
+    }
+
+    pub fn palette_hover(&mut self, index: usize) {
+        if self.nav.palette.highlighted != index {
+            self.nav.palette.highlighted = index;
+            self.nav.palette.armed = None;
+        }
+    }
+
+    pub fn palette_run_highlighted(&mut self) {
+        let rows = self.palette_visible();
+        let Some(row) = rows.get(self.nav.palette.highlighted).cloned() else {
+            return;
+        };
+        self.palette_run(row);
+    }
+
+    pub fn palette_run_index(&mut self, index: usize) {
+        self.nav.palette.highlighted = index;
+        self.palette_run_highlighted();
+    }
+
+    fn palette_run(&mut self, row: PaletteRow) {
+        if let PaletteAction::Server {
+            confirmation: Some(_),
+            ..
+        } = &row.action
+        {
+            if self.nav.palette.armed.as_deref() != Some(row.id.as_str()) {
+                self.nav.palette.armed = Some(row.id.clone());
+                return;
+            }
+        }
+        match &row.action {
+            PaletteAction::OpenSelector { id, label } => {
+                self.palette_push(PalettePage::Selector {
+                    id: id.clone(),
+                    label: label.clone(),
+                });
+                return;
+            }
+            PaletteAction::OpenRename => {
+                self.palette_push(PalettePage::Rename);
+                return;
+            }
+            PaletteAction::OpenSubagents => {
+                self.palette_push(PalettePage::Subagents);
+                return;
+            }
+            PaletteAction::RenameAgent if self.nav.palette.query.text.trim().is_empty() => {
+                self.nav.palette.error = Some("Type a name.".into());
+                return;
+            }
+            _ => {}
+        }
+        let name = self.nav.palette.query.text.trim().to_owned();
+        self.close_palette();
+        match row.action {
+            PaletteAction::OpenSelector { .. }
+            | PaletteAction::OpenRename
+            | PaletteAction::OpenSubagents => {}
+            PaletteAction::Configure { selector, value } => self.configure_selector(&selector, &value),
+            PaletteAction::RenameAgent => self.palette_rename_agent(&name),
+            PaletteAction::Copy(text) => self.nav.palette.pending_copy = Some(text),
+            PaletteAction::CloseAgent(id) => self.ask_close_session(&id),
+            PaletteAction::NewConversation => self.open_new_conversation(),
+            PaletteAction::NewProject => self.open_new_project(),
+            PaletteAction::StopResponse => self.interrupt_agent(),
+            PaletteAction::ReviewChanges => self.open_tab(Tab::Diff),
+            PaletteAction::ToggleSessionContext => {
+                self.context.sidebar_open = true;
+                self.ensure_session_context_loaded();
+                self.ensure_context_loaded();
+            }
+            PaletteAction::ProjectPage(kind) => {
+                self.context.page = kind;
+                self.open_tab(Tab::ProjectPages);
+            }
+            PaletteAction::GotoSession(id) => self.select_session(&id),
+            PaletteAction::GotoProject(id) => self.select_project(&id),
+            PaletteAction::GotoTerminal(pty) => self.select_pty(&pty),
+            PaletteAction::Server { id, confirmation } => {
+                if let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) {
+                    let mut input = Map::new();
+                    if confirmation.is_some() {
+                        input.insert("confirmed".into(), Value::Bool(true));
+                    }
+                    net.send(NetCommand::HttpPost {
+                        id: PALETTE_RUN_ID.into(),
+                        path: "/api/commands/run".into(),
+                        body: Some(json!({
+                            "id": id,
+                            "context": self.palette_context(),
+                            "input": input,
+                        })),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Rename the open agent (`process:rename:<pid>` through `POST /api/commands/run`), showing
+    /// the new title at once.
+    fn palette_rename_agent(&mut self, name: &str) {
+        let Some(sess) = self.palette_current_session() else { return };
+        let (session_id, process_id) = (sess.id.clone(), sess.process_id.clone());
+        if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
+            sess.title = name.to_owned();
+        }
+        if let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) {
+            net.send(NetCommand::HttpPost {
+                id: PALETTE_RUN_ID.into(),
+                path: "/api/commands/run".into(),
+                body: Some(json!({
+                    "id": format!("process:rename:{process_id}"),
+                    "context": self.palette_context(),
+                    "input": { "name": name },
+                })),
+            });
+        }
+    }
+
+    /// Keyboard for the palette and its global shortcut. Returns true when consumed.
+    ///
+    /// `Cmd+K` / `Ctrl+K` toggles; while open, `Up`/`Down` move, `Enter` runs (twice for a
+    /// confirmation) and `Escape` disarms, then leaves a page, then closes. `Tab` opens the
+    /// highlighted drill-in row, `Shift+Tab` leaves the page, and `Backspace` in an empty
+    /// query leaves a page.
+    pub fn palette_key(&mut self, ev: &KeyEvent) -> bool {
+        let shortcut = ev.is_command('k')
+            || ((ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
+                && !ev.mods.alt
+                && matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("k")));
+        if shortcut {
+            if !self.nav.palette.open && self.has_blocking_modal() {
+                return false;
+            }
+            // `CommandPalette.vue`: a second Ctrl+K (not Meta) on the empty catalogue hands
+            // ^K to the visible terminal instead of closing the palette over it. Meta is
+            // reported as `logo` (Command also sets `logo` on macOS).
+            let ctrl_only = ev.mods.ctrl && !ev.mods.logo;
+            let terminal_visible = self.tab == Tab::Terminal
+                || (self.shell.terminal_drawer_open && !self.tab.is_standalone());
+            if ctrl_only
+                && self.nav.palette.open
+                && self.nav.palette.page == PalettePage::Root
+                && self.nav.palette.query.text.trim().is_empty()
+                && terminal_visible
+                && !self.has_blocking_modal()
+            {
+                self.close_palette();
+                self.send_terminal_bytes("\u{b}");
+                return true;
+            }
+            self.toggle_palette();
+            return true;
+        }
+        let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.logo;
+        if !self.nav.palette.open {
+            // The sidebar's view options menu closes on Escape, like the kit's menus.
+            if ev.key == Key::Escape && plain && self.nav.sidebar.view_options_open {
+                self.close_sidebar_view_options();
+                return true;
+            }
+            return false;
+        }
+        match ev.key {
+            Key::Down if plain => {
+                self.palette_move(1);
+                true
+            }
+            Key::Up if plain => {
+                self.palette_move(-1);
+                true
+            }
+            Key::Enter if plain => {
+                self.palette_run_highlighted();
+                true
+            }
+            Key::Escape if plain => {
+                let disarmed = self.nav.palette.armed.take().is_some();
+                if disarmed {
+                    // Out of the confirmation only.
+                } else if self.nav.palette.page != PalettePage::Root {
+                    self.palette_pop();
+                } else {
+                    self.close_palette();
+                }
+                true
+            }
+            Key::Tab if !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo => {
+                if ev.mods.shift {
+                    if self.nav.palette.page == PalettePage::Root {
+                        return false;
+                    }
+                    self.palette_pop();
+                    return true;
+                }
+                self.palette_tab_open()
+            }
+            Key::Backspace
+                if plain
+                    && self.nav.palette.page != PalettePage::Root
+                    && self.nav.palette.query.text.is_empty() =>
+            {
+                self.palette_pop();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// `handleTab`: opens the highlighted row's page, leaving ordinary rows to move focus.
+    fn palette_tab_open(&mut self) -> bool {
+        let Some(row) = self
+            .palette_visible()
+            .get(self.nav.palette.highlighted)
+            .cloned()
+        else {
+            return false;
+        };
+        match row.action {
+            PaletteAction::OpenSelector { id, label } => {
+                self.palette_push(PalettePage::Selector { id, label });
+            }
+            PaletteAction::OpenRename => self.palette_push(PalettePage::Rename),
+            PaletteAction::OpenSubagents => self.palette_push(PalettePage::Subagents),
+            _ => return false,
+        }
+        true
+    }
+
+    // ── Hero launcher ──────────────────────────────────────────────────────
+
+    /// The `NewConversation` hero: a project with nothing open starts its next agent here.
+    pub fn open_new_conversation(&mut self) {
+        self.tab = Tab::NewConversation;
+        self.shell.notification_tray_open = false;
+        self.shell.launch_error = None;
+        self.shell.launch_worktree = self
+            .selected_worktree_id
+            .clone()
+            .filter(|id| {
+                self.worktrees.iter().any(|w| {
+                    &w.id == id && Some(&w.project_id) == self.selected_project_id.as_ref()
+                })
+            });
+        self.nav.launcher.project_combo.close();
+        self.nav.launcher.worktree_combo.close();
+        self.nav.launcher.preset_combo.close();
+        if self.mobile_screen == MobileScreen::Home {
+            self.mobile_screen = MobileScreen::Detail;
+            crate::history::push_detail();
+        }
+        self.shell.mobile_section = MobileSection::Threads;
+    }
+
+    /// The agent CLIs the HarnessFan offers, in `claude, codex, opencode, agy` order: the
+    /// server's available installations once a snapshot arrives, else every harness (demo).
+    pub fn launch_harnesses(&self) -> Vec<HarnessId> {
+        let installed: Vec<HarnessId> = self
+            .held_workbench
+            .as_ref()
+            .map(|held| {
+                HarnessId::ALL
+                    .into_iter()
+                    .filter(|id| {
+                        held.snapshot.harnesses.iter().any(|h| {
+                            h.harness == *id
+                                && h.status == patterm_protocol::harnesses::HarnessStatus::Available
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if installed.is_empty() && self.live_hydrated && self.held_workbench.is_some() {
+            return Vec::new();
+        }
+        if installed.is_empty() {
+            HarnessId::ALL.to_vec()
+        } else {
+            installed
+        }
+    }
+
+    pub fn choose_launch_harness(&mut self, harness: HarnessId) {
+        if self.shell.launch_harness != harness {
+            self.shell.launch_harness = harness;
+            self.shell.launch_preset = 0;
+        }
+    }
+
+    /// Hero send: launches through the same flow as the New agent dialog.
+    pub fn launch_from_hero(&mut self) {
+        self.launch_agent();
+    }
+
+    /// `POST /api/agents` answered (`LaunchedAgent`): leave the hero for the new agent.
+    pub(crate) fn launcher_on_launch_reply(&mut self, ok: bool, result: Option<&Value>) {
+        let Some((project, sent, files)) = self.shell.launch_origin.take() else {
+            return;
+        };
+        if !ok {
+            return;
+        }
+        let owner = super::conversation::UploadOwner::Launch(project.clone());
+        if let Some(items) = self.supplemental_files.get_mut(&owner) {
+            items.retain(|file| !files.contains(&file.id));
+        }
+        if self.selected_project_id.as_ref() != Some(&project) {
+            if self
+                .shell
+                .launch_drafts
+                .get(&project)
+                .is_some_and(|draft| draft.text == sent)
+            {
+                self.shell.launch_drafts.remove(&project);
+            }
+            return;
+        }
+        if self.shell.launch_prompt.text != sent {
+            return;
+        }
+        self.shell.launch_prompt = TextEdit::new("");
+        if self.tab != Tab::NewConversation {
+            return;
+        }
+        if let Some(sid) = result
+            .and_then(|v| v.get("session_id").or_else(|| v.get("sessionId")))
+            .and_then(Value::as_str)
+        {
+            self.switch_session(Some(sid.to_owned()));
+            self.tab = Tab::Conversation;
+        }
+    }
+
+    // ── Sidebar view ───────────────────────────────────────────────────────
+
+    /// The sessions the sidebar lists: the selected project's, or every project's in All agents.
+    pub fn sidebar_scope(&self) -> Vec<&SessionEntry> {
+        let pid = self.selected_project_id.as_deref();
+        self.sessions
+            .iter()
+            .filter(|s| {
+                if self.nav.sidebar.all_agents {
+                    !self.project_snoozed(&s.project_id)
+                } else {
+                    pid.is_none_or(|p| s.project_id == p)
+                }
+            })
+            .collect()
+    }
+
+    /// The family roots in `scope`: agents whose parent isn't listed beside them.
+    pub fn family_roots<'a>(scope: &[&'a SessionEntry]) -> Vec<&'a SessionEntry> {
+        scope
+            .iter()
+            .copied()
+            .filter(|sess| {
+                sess.parent_id
+                    .as_deref()
+                    .is_none_or(|pid| !scope.iter().any(|x| x.id == pid))
+            })
+            .collect()
+    }
+
+    /// Whether anyone in the family rooted at `root` waits on the user (`familyAttention`).
+    pub fn family_waiting(scope: &[&SessionEntry], root: &SessionEntry) -> bool {
+        fn any_below(scope: &[&SessionEntry], id: &str) -> bool {
+            scope.iter().any(|x| {
+                x.parent_id.as_deref() == Some(id) && (session_waiting(x) || any_below(scope, &x.id))
+            })
+        }
+        session_waiting(root) || any_below(scope, &root.id)
+    }
+
+    /// Families in the sidebar's scope that need the user, leaving out snoozed families
+    /// (`waitingCount` in `SidebarList.vue`).
+    pub fn sidebar_waiting_count(&self) -> usize {
+        let scope = self.sidebar_scope();
+        Self::family_roots(&scope)
+            .into_iter()
+            .filter(|root| !root.is_snoozed() && Self::family_waiting(&scope, root))
+            .count()
+    }
+
+    /// The most urgent unread notification on a process (`unreadUrgency`).
+    pub fn unread_urgency(&self, process_id: &str) -> Option<NotificationUrgency> {
+        self.shell
+            .notifications
+            .iter()
+            .filter(|n| !n.read && n.process_id.as_deref() == Some(process_id))
+            .map(|n| n.urgency)
+            .max()
+    }
+
+    pub fn toggle_only_waiting(&mut self) {
+        self.nav.sidebar.only_waiting = !self.nav.sidebar.only_waiting;
+    }
+
+    pub fn toggle_sidebar_view_options(&mut self) {
+        self.nav.sidebar.view_options_open = !self.nav.sidebar.view_options_open;
+    }
+
+    pub fn close_sidebar_view_options(&mut self) {
+        self.nav.sidebar.view_options_open = false;
+    }
+
+    pub fn sidebar_view_option(&self, option: SidebarViewOption) -> bool {
+        let v = &self.nav.sidebar;
+        match option {
+            SidebarViewOption::GroupByDay => v.group_by_day,
+            SidebarViewOption::GroupByProject => v.group_by_project,
+            SidebarViewOption::SortByActivity => v.sort_by_activity,
+            SidebarViewOption::HideWorking => v.hide_working,
+        }
+    }
+
+    /// Flips one view option; the menu stays open, as Vue's `@select.prevent` keeps it.
+    pub fn toggle_sidebar_view_option(&mut self, option: SidebarViewOption) {
+        let v = &mut self.nav.sidebar;
+        let slot = match option {
+            SidebarViewOption::GroupByDay => &mut v.group_by_day,
+            SidebarViewOption::GroupByProject => &mut v.group_by_project,
+            SidebarViewOption::SortByActivity => &mut v.sort_by_activity,
+            SidebarViewOption::HideWorking => &mut v.hide_working,
+        };
+        *slot = !*slot;
+    }
+
+    /// Whether anyone in the family rooted at `root` is working (`familyStatus` ==
+    /// `working`): a family waiting on the user never counts.
+    pub fn family_working(scope: &[&SessionEntry], root: &SessionEntry) -> bool {
+        fn busy(x: &SessionEntry) -> bool {
+            matches!(x.activity.as_str(), "working" | "thinking")
+        }
+        fn any_below(scope: &[&SessionEntry], id: &str) -> bool {
+            scope
+                .iter()
+                .any(|x| x.parent_id.as_deref() == Some(id) && (busy(x) || any_below(scope, &x.id)))
+        }
+        !Self::family_waiting(scope, root) && (busy(root) || any_below(scope, &root.id))
+    }
+
+    /// The newest activity anywhere in a family (`familyActivityAt`).
+    pub fn family_activity_at<'a>(scope: &[&'a SessionEntry], root: &'a SessionEntry) -> &'a str {
+        let mut latest = root.activity_at.as_deref().unwrap_or("");
+        for x in scope
+            .iter()
+            .filter(|x| x.parent_id.as_deref() == Some(root.id.as_str()))
+        {
+            let at = Self::family_activity_at(scope, x);
+            if at > latest {
+                latest = at;
+            }
+        }
+        latest
+    }
+
+    /// The sidebar's families after "Needs you", Hide working and Sort by recent activity,
+    /// split into day sections (Threads with Group by day) and, with Then by project,
+    /// per-project groups in the projects' order (`groups` in `SidebarList.vue`).
+    /// `all` is whether the list is Threads (every project's agents), where day and
+    /// project grouping apply.
+    pub fn sidebar_sections<'a>(
+        &'a self,
+        scope: &[&'a SessionEntry],
+        all: bool,
+    ) -> Vec<SidebarSection<'a>> {
+        let view = &self.nav.sidebar;
+        let mut roots = Self::family_roots(scope);
+        if view.only_waiting {
+            roots.retain(|root| !root.is_snoozed() && Self::family_waiting(scope, root));
+        }
+        if view.hide_working {
+            roots.retain(|root| !Self::family_working(scope, root));
+        }
+        if view.sort_by_activity {
+            // Stable: ties keep the order given.
+            roots.sort_by(|a, b| {
+                Self::family_activity_at(scope, b).cmp(Self::family_activity_at(scope, a))
+            });
+        }
+        if !(all && view.group_by_day) {
+            let groups = vec![SidebarProjectGroup {
+                project_id: None,
+                roots,
+            }];
+            return vec![SidebarSection { day: None, groups }];
+        }
+        let by_project = view.group_by_project;
+        DayGroup::ALL
+            .into_iter()
+            .filter_map(|day| {
+                let in_day: Vec<&SessionEntry> = roots
+                    .iter()
+                    .copied()
+                    .filter(|sess| self.session_day(sess) == day)
+                    .collect();
+                if in_day.is_empty() {
+                    return None;
+                }
+                let groups = if by_project {
+                    let mut ids: Vec<&str> = Vec::new();
+                    for p in &self.projects {
+                        if in_day.iter().any(|x| x.project_id == p.id) {
+                            ids.push(&p.id);
+                        }
+                    }
+                    for x in &in_day {
+                        if !ids.contains(&x.project_id.as_str()) {
+                            ids.push(&x.project_id);
+                        }
+                    }
+                    ids.into_iter()
+                        .map(|pid| SidebarProjectGroup {
+                            project_id: Some(pid.to_owned()),
+                            roots: in_day
+                                .iter()
+                                .copied()
+                                .filter(|x| x.project_id == pid)
+                                .collect(),
+                        })
+                        .collect()
+                } else {
+                    vec![SidebarProjectGroup {
+                        project_id: None,
+                        roots: in_day,
+                    }]
+                };
+                Some(SidebarSection {
+                    day: Some(day),
+                    groups,
+                })
+            })
+            .collect()
+    }
+
+    pub fn toggle_all_agents(&mut self) {
+        self.nav.sidebar.all_agents = !self.nav.sidebar.all_agents;
+    }
+
+    pub fn toggle_family(&mut self, root_id: &str) {
+        let folded = &mut self.nav.sidebar.folded_families;
+        if !folded.remove(root_id) {
+            folded.insert(root_id.to_owned());
+        }
+    }
+
+    pub fn toggle_day(&mut self, day: DayGroup) {
+        let folded = &mut self.nav.sidebar.folded_days;
+        if !folded.remove(day.id()) {
+            folded.insert(day.id().to_owned());
+        }
+    }
+
+    /// Which day group a session falls in, from its last activity.
+    pub fn session_day(&self, sess: &SessionEntry) -> DayGroup {
+        let today = self
+            .nav
+            .today_override
+            .as_deref()
+            .and_then(parse_day)
+            .or_else(today_days);
+        match (today, sess.activity_at.as_deref().and_then(parse_day)) {
+            (Some(t), Some(d)) if d >= t => DayGroup::Today,
+            (Some(t), Some(d)) if d == t - 1 => DayGroup::Yesterday,
+            (None, _) => DayGroup::Today,
+            _ => DayGroup::Earlier,
+        }
+    }
+
+    /// Owned running processes started by an agent (`processesByOwner`).
+    pub fn owned_processes(&self, process_id: &str) -> Vec<&super::types::ProcessEntry> {
+        self.processes
+            .iter()
+            .filter(|p| p.owner_process_id.as_deref() == Some(process_id))
+            .collect()
+    }
+
+    // ── ContextHeader popovers ────────────────────────────────────────────
+
+    pub fn toggle_context_popover(&mut self, which: ContextPopover) {
+        self.nav.add_step = None;
+        self.context.link_form_open = false;
+        if self.nav.popover == Some(which) {
+            self.nav.popover = None;
+        } else {
+            self.nav.popover = Some(which);
+            self.ensure_session_context_loaded();
+            self.ensure_context_loaded();
+        }
+    }
+
+    pub fn close_context_popover(&mut self) {
+        self.nav.popover = None;
+        self.nav.add_step = None;
+        self.context.link_form_open = false;
+    }
+
+    /// Step the `+` list into one of its pickers, or back out with `None`.
+    pub fn choose_add_step(&mut self, step: Option<AddStep>) {
+        self.nav.add_step = step;
+        self.context.link_form_open = step == Some(AddStep::Link);
+        if step == Some(AddStep::Link) {
+            self.context.link_draft = TextEdit::new("");
+        }
+        self.ensure_context_loaded();
+    }
+
+    /// The root of the agent's family, following parents while they're listed.
+    pub fn family_root_id(&self, session_id: &str) -> String {
+        let mut id = session_id.to_owned();
+        let mut guard = 0;
+        while let Some(parent) = self
+            .sessions
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.parent_id.clone())
+            .filter(|p| self.sessions.iter().any(|s| &s.id == p))
+        {
+            id = parent;
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+        }
+        id
+    }
+
+    /// Every session in the family rooted at `root_id`, root first.
+    pub fn family_sessions(&self, root_id: &str) -> Vec<&SessionEntry> {
+        let mut out: Vec<&SessionEntry> = self.sessions.iter().filter(|s| s.id == root_id).collect();
+        let mut i = 0;
+        while i < out.len() {
+            let id = out[i].id.clone();
+            out.extend(self.sessions.iter().filter(|s| s.parent_id.as_deref() == Some(id.as_str())));
+            i += 1;
+        }
+        out
+    }
+
+    /// The rest of the agent's family (`useAgentFamily` `agents`).
+    pub fn family_agents(&self, session_id: &str) -> Vec<&SessionEntry> {
+        let root = self.family_root_id(session_id);
+        self.family_sessions(&root)
+            .into_iter()
+            .filter(|s| s.id != session_id)
+            .collect()
+    }
+
+    /// Servers the agent's family started, then preview links (`familyServers`).
+    pub fn family_servers(&self, session_id: &str) -> Vec<FamilyServer> {
+        let root = self.family_root_id(session_id);
+        let mut out: Vec<FamilyServer> = self
+            .family_sessions(&root)
+            .into_iter()
+            .flat_map(|member| self.owned_processes(&member.process_id))
+            .map(|p| FamilyServer {
+                key: p.id.clone(),
+                label: p.name.clone(),
+                port: command_port(&p.command).map(str::to_owned),
+                pty_process_id: Some(p.pty_process_id.clone()),
+                activity: Some(p.activity.clone()),
+                url: None,
+            })
+            .collect();
+        out.extend(
+            self.context
+                .session_references
+                .iter()
+                .filter(|r| r.resource_type == "preview")
+                .map(|r| FamilyServer {
+                    key: r.id.clone(),
+                    label: r
+                        .title
+                        .clone()
+                        .or_else(|| r.identifier.clone())
+                        .unwrap_or_else(|| r.url.clone()),
+                    port: None,
+                    pty_process_id: None,
+                    activity: None,
+                    url: Some(r.url.clone()),
+                }),
+        );
+        out
+    }
+
+    /// Post a session context write through the project's context API. Replies on the
+    /// `ctx:…:mutate` channel, which refreshes the lists.
+    fn session_context_mutate(&mut self, op: &str, body: Value) {
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        let project_id = self.context_project_id().unwrap_or_default();
+        net.send(NetCommand::HttpPost {
+            id: format!("ctx:{}:mutate", self.context.seq),
+            path: format!(
+                "/api/projects/{}/context/{op}",
+                url_encode_component(&project_id)
+            ),
+            body: Some(body),
+        });
+    }
+
+    /// Link a project worktree to the agent (`worktree_attach`).
+    pub fn link_session_worktree(&mut self, worktree_id: &str) {
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        if !self
+            .context
+            .session_worktrees
+            .iter()
+            .any(|w| w.id == worktree_id)
+        {
+            if let Some(w) = self.context.worktrees.iter().find(|w| w.id == worktree_id) {
+                self.context.session_worktrees.push(SessionWorktree {
+                    id: w.id.clone(),
+                    branch: w.branch.clone(),
+                    worktree_path: w.worktree_path.clone(),
+                    repo_path: w.repo_path.clone(),
+                    linked_at: None,
+                    own: false,
+                });
+            }
+        }
+        self.session_context_mutate(
+            "worktree_attach",
+            json!({ "worktree_id": worktree_id, "session_id": session_id }),
+        );
+        self.close_context_popover();
+        self.context_bump();
+    }
+
+    /// `ContextWorktreeRow` Unlink (`worktree_detach`). The agent's own worktree stays.
+    pub fn unlink_session_worktree(&mut self, worktree_id: &str) {
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        self.context
+            .session_worktrees
+            .retain(|w| w.own || w.id != worktree_id);
+        self.session_context_mutate(
+            "worktree_detach",
+            json!({ "worktree_id": worktree_id, "session_id": session_id }),
+        );
+        self.context_bump();
+    }
+
+    /// Assign a project todo to the agent (`todo_assign`).
+    pub fn assign_session_todo(&mut self, todo_id: &str) {
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        if !self.context.session_todos.iter().any(|t| t.id == todo_id) {
+            if let Some(t) = self.context.todos.iter().find(|t| t.id == todo_id) {
+                let mut t = t.clone();
+                t.assignments.push(session_id.clone());
+                self.context.session_todos.push(t);
+            }
+        }
+        self.session_context_mutate(
+            "todo_assign",
+            json!({ "todo_id": todo_id, "assignee_id": session_id }),
+        );
+        self.close_context_popover();
+        self.context_bump();
+    }
+
+    /// `ContextTodoRow` Unassign (`todo_unassign`).
+    pub fn unassign_session_todo(&mut self, todo_id: &str) {
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        self.context.session_todos.retain(|t| t.id != todo_id);
+        if let Some(t) = self.context.todos.iter_mut().find(|t| t.id == todo_id) {
+            t.assignments.retain(|a| a != &session_id);
+        }
+        self.session_context_mutate(
+            "todo_unassign",
+            json!({ "todo_id": todo_id, "assignee_id": session_id }),
+        );
+        self.context_bump();
+    }
+
+    /// Attach a project scratchpad to the agent (`scratchpad_attach`).
+    pub fn attach_session_scratchpad(&mut self, scratchpad_id: &str) {
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        if !self
+            .context
+            .session_scratchpads
+            .iter()
+            .any(|p| p.id == scratchpad_id)
+        {
+            if let Some(p) = self
+                .context
+                .scratchpads
+                .iter()
+                .find(|p| p.id == scratchpad_id)
+            {
+                self.context.session_scratchpads.push(p.clone());
+            }
+        }
+        self.session_context_mutate(
+            "scratchpad_attach",
+            json!({ "scratchpad_id": scratchpad_id, "session_id": session_id }),
+        );
+        self.close_context_popover();
+        self.context_bump();
+    }
+
+    /// `ContextScratchpadRow` Detach (`scratchpad_detach`).
+    pub fn detach_session_scratchpad(&mut self, scratchpad_id: &str) {
+        if !self.can_mutate() {
+            return;
+        }
+        let Some(session_id) = self.selected_session_id.clone() else {
+            return;
+        };
+        self.context
+            .session_scratchpads
+            .retain(|p| p.id != scratchpad_id);
+        self.session_context_mutate(
+            "scratchpad_detach",
+            json!({ "scratchpad_id": scratchpad_id, "session_id": session_id }),
+        );
+        self.context_bump();
+    }
+
+    /// `ContextPinBar` Pin: keep the list beside the conversation.
+    pub fn pin_context_popover(&mut self) {
+        self.close_context_popover();
+        self.context.sidebar_open = true;
+        self.ensure_session_context_loaded();
+        self.ensure_context_loaded();
+    }
+
+    /// `ContextPinBar` Tab: open the list as its project page.
+    pub fn tab_context_popover(&mut self, which: ContextPopover) {
+        let Some(page) = which.page() else {
+            self.pin_context_popover();
+            return;
+        };
+        self.close_context_popover();
+        self.context.page = page;
+        self.open_tab(Tab::ProjectPages);
+    }
+
+    /// Record a worktree's `+additions -deletions` from a `diff:` reply.
+    pub(crate) fn note_worktree_stats(&mut self, request: &str, additions: u64, deletions: u64) {
+        let wt = request.split_once(':').map(|(w, _)| w).unwrap_or(request);
+        self.nav
+            .worktree_stats
+            .insert(wt.to_owned(), (additions, deletions));
+    }
+}
+
+#[cfg(test)]
+mod sidebar_view_tests {
+    use super::*;
+    use patterm_protocol::projects::ProjectKind;
+
+    use crate::state::ProjectEntry;
+
+    fn session(
+        id: &str,
+        project: &str,
+        activity: &str,
+        at: &str,
+        parent: Option<&str>,
+    ) -> SessionEntry {
+        SessionEntry {
+            id: id.into(),
+            project_id: project.into(),
+            title: id.into(),
+            process_id: format!("process_{id}"),
+            status: "running".into(),
+            activity: activity.into(),
+            harness: "claude".into(),
+            model: None,
+            host: None,
+            status_label: None,
+            asking: None,
+            close_request: None,
+            snooze: None,
+            parent_id: parent.map(str::to_owned),
+            activity_at: Some(at.into()),
+            goal: None,
+        }
+    }
+
+    fn project(id: &str) -> ProjectEntry {
+        ProjectEntry {
+            id: id.into(),
+            name: id.to_uppercase(),
+            path: format!("/srv/{id}"),
+            kind: ProjectKind::Workspace,
+            host: None,
+            logo: None,
+        }
+    }
+
+    /// Threads over two projects: three agents today across both, one yesterday.
+    fn threads() -> AppState {
+        let mut s = AppState::demo();
+        s.nav.today_override = Some("2026-12-10".into());
+        s.projects = vec![project("alpha"), project("beta")];
+        s.sessions = vec![
+            session("a1", "alpha", "idle", "2026-12-10T09:00:00Z", None),
+            session("b1", "beta", "idle", "2026-12-10T11:00:00Z", None),
+            session("a2", "alpha", "idle", "2026-12-10T10:00:00Z", None),
+            session("b2", "beta", "idle", "2026-12-09T12:00:00Z", None),
+        ];
+        s.nav.sidebar = SidebarViewState {
+            all_agents: true,
+            ..SidebarViewState::default()
+        };
+        s
+    }
+
+    fn ids(section: &SidebarSection<'_>) -> Vec<String> {
+        section.roots().map(|x| x.id.clone()).collect()
+    }
+
+    #[test]
+    fn defaults_match_the_vue_view_options() {
+        let v = SidebarViewState::default();
+        assert!(v.group_by_day && v.sort_by_activity);
+        assert!(!v.group_by_project && !v.hide_working && !v.view_options_open);
+    }
+
+    #[test]
+    fn correctness_day_groups_use_the_viewers_midnight() {
+        let stamp = "2026-12-08T23:30:00Z";
+        let local = jiff::tz::TimeZone::system().to_datetime(stamp.parse().unwrap());
+        assert_eq!(parse_day(stamp), parse_day(&local.date().to_string()));
+        assert_eq!(
+            super::super::context::day_label(stamp, parse_day(&local.date().to_string()).unwrap()),
+            "Today"
+        );
+    }
+
+    #[test]
+    fn days_mix_projects_newest_first_until_then_by_project_splits_them() {
+        let mut s = threads();
+        let scope = s.sidebar_scope();
+        let sections = s.sidebar_sections(&scope, true);
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].day, Some(DayGroup::Today));
+        assert_eq!(sections[0].groups.len(), 1);
+        assert_eq!(sections[0].groups[0].project_id, None);
+        assert_eq!(ids(&sections[0]), ["b1", "a2", "a1"]);
+        assert_eq!(sections[1].day, Some(DayGroup::Yesterday));
+        drop(sections);
+        drop(scope);
+
+        s.toggle_sidebar_view_option(SidebarViewOption::GroupByProject);
+        let scope = s.sidebar_scope();
+        let sections = s.sidebar_sections(&scope, true);
+        let today = &sections[0];
+        let split: Vec<(Option<&str>, Vec<&str>)> = today
+            .groups
+            .iter()
+            .map(|g| {
+                (
+                    g.project_id.as_deref(),
+                    g.roots.iter().map(|x| x.id.as_str()).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            split,
+            [
+                (Some("alpha"), vec!["a2", "a1"]),
+                (Some("beta"), vec!["b1"])
+            ],
+            "a day splits by project in the projects' order, newest first within each"
+        );
+        assert_eq!(sections[1].groups.len(), 1);
+        assert_eq!(sections[1].groups[0].project_id.as_deref(), Some("beta"));
+    }
+
+    #[test]
+    fn group_by_day_off_flattens_and_sort_off_keeps_the_given_order() {
+        let mut s = threads();
+        s.toggle_sidebar_view_option(SidebarViewOption::GroupByDay);
+        let scope = s.sidebar_scope();
+        let sections = s.sidebar_sections(&scope, true);
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].day, None);
+        assert_eq!(ids(&sections[0]), ["b1", "a2", "a1", "b2"]);
+        drop(sections);
+        drop(scope);
+
+        s.toggle_sidebar_view_option(SidebarViewOption::SortByActivity);
+        let scope = s.sidebar_scope();
+        let sections = s.sidebar_sections(&scope, true);
+        assert_eq!(ids(&sections[0]), ["a1", "b1", "a2", "b2"]);
+        // A project's list never groups by day, even with the option on.
+        let s2 = threads();
+        let scope2 = s2.sidebar_scope();
+        let sections2 = s2.sidebar_sections(&scope2, false);
+        assert_eq!(sections2.len(), 1);
+        assert_eq!(sections2[0].day, None);
+    }
+
+    #[test]
+    fn hide_working_drops_busy_families_unless_they_need_you() {
+        let mut s = threads();
+        s.sessions[0].activity = "working".into(); // a1 works
+        // b1 is idle, but its subagent thinks.
+        s.sessions.push(session(
+            "b1s",
+            "beta",
+            "thinking",
+            "2026-12-10T11:30:00Z",
+            Some("b1"),
+        ));
+        // a2 works and asks a question: it still needs you.
+        s.sessions[2].activity = "working".into();
+        s.sessions[2].asking = Some("Ship it?".into());
+        s.toggle_sidebar_view_option(SidebarViewOption::HideWorking);
+        let scope = s.sidebar_scope();
+        let sections = s.sidebar_sections(&scope, true);
+        let listed: Vec<String> = sections.iter().flat_map(ids).collect();
+        assert_eq!(listed, ["a2", "b2"]);
+    }
+
+    #[test]
+    fn view_options_menu_opens_and_closes() {
+        let mut s = threads();
+        s.toggle_sidebar_view_options();
+        assert!(s.nav.sidebar.view_options_open);
+        s.toggle_sidebar_view_option(SidebarViewOption::HideWorking);
+        assert!(
+            s.nav.sidebar.view_options_open,
+            "toggling an option keeps the menu open"
+        );
+        assert!(s.sidebar_view_option(SidebarViewOption::HideWorking));
+        s.close_sidebar_view_options();
+        assert!(!s.nav.sidebar.view_options_open);
+    }
+}

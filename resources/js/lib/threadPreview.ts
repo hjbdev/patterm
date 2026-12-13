@@ -52,5 +52,8 @@ export function savePreview(key: string, rows: TranscriptMessage[]): void {
 }
 
 export function clearPreviews(): void {
-  try { sessionStorage.removeItem(KEY); } catch { /* Storage is optional. */ }
+  try {
+    sessionStorage.removeItem(KEY);
+    sessionStorage.removeItem('patterm.rune.thread-previews.v1');
+  } catch { /* Storage is optional. */ }
 }

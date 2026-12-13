@@ -1,0 +1,374 @@
+//! Core UI state enums and projected workbench records.
+
+use patterm_protocol::conversation::{MessageKind, NoticeLevel, Role};
+use patterm_protocol::projects::ProjectKind;
+use patterm_protocol::snooze::AgentSnooze;
+use patterm_protocol::status_labels::StatusLabelColor;
+use patterm_protocol::tool_family::ToolFamily;
+use patterm_protocol::workbench::CloseRequestDto;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Tab {
+    Conversation,
+    Bots,
+    Terminal,
+    Diff,
+    Figure,
+    ProjectPages,
+    /// The `NewConversation` hero launcher (HarnessFan + hero composer + target pickers).
+    NewConversation,
+    Settings,
+    Routines,
+    Usage,
+}
+
+impl Tab {
+    /// Settings, Usage and Routines open as full-screen pages without the rail or sidebar
+    /// (`WorkbenchLayout.vue` `showStandalonePage`).
+    pub fn is_standalone(self) -> bool {
+        matches!(self, Self::Settings | Self::Usage | Self::Routines)
+    }
+
+    /// The standalone page's header title.
+    pub fn standalone_title(self) -> &'static str {
+        match self {
+            Self::Settings => "Settings",
+            Self::Usage => "Usage",
+            Self::Routines => "Automations",
+            _ => "",
+        }
+    }
+}
+
+/// What the desktop sidebar shows, chosen in the mode rail (`sidebarMode.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SidebarMode {
+    /// Every project's agents, grouped by day (All agents).
+    Threads,
+    Bots,
+    /// The active project's home: switcher, page links and its threads.
+    Projects,
+}
+
+impl SidebarMode {
+    pub const ALL: [Self; 3] = [Self::Threads, Self::Bots, Self::Projects];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Threads => "Threads",
+            Self::Bots => "Bots",
+            Self::Projects => "Projects",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum MobileScreen {
+    Home,
+    Detail,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnState {
+    Demo,
+    Connecting,
+    Live,
+    AuthRequired,
+    Disconnected,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProjectEntry {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub kind: ProjectKind,
+    pub host: Option<String>,
+    /// An image data URL (`Project.logo`), or none for the monogram.
+    pub logo: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SessionEntry {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    pub process_id: String,
+    pub status: String,
+    pub activity: String,
+    pub harness: String,
+    pub model: Option<String>,
+    pub host: Option<String>,
+    /// The label pinned on a running agent, such as "Waiting for review".
+    pub status_label: Option<StatusLabelEntry>,
+    /// What an agent waiting on the user asks, in one line.
+    pub asking: Option<String>,
+    /// The agent asked to be closed and awaits the owner's answer.
+    pub close_request: Option<CloseRequestDto>,
+    /// Snoozed until its next message, or woken with a reminder still to dismiss.
+    pub snooze: Option<AgentSnooze>,
+    /// The session of the agent that spawned this one (`SessionDto.parent_id`).
+    pub parent_id: Option<String>,
+    /// When the process last changed activity, status or name (`SessionDto.activity_at`),
+    /// falling back to `started_at`; drives All agents day grouping.
+    pub activity_at: Option<String>,
+    /// One line from the latest automatic recap (`ContextHeader.vue` goal line).
+    pub goal: Option<String>,
+}
+
+impl SessionEntry {
+    pub fn is_snoozed(&self) -> bool {
+        self.snooze.as_ref().is_some_and(|s| s.snoozed_at.is_some())
+    }
+}
+
+/// A status label as a session row shows it.
+#[derive(Clone, Debug)]
+pub struct StatusLabelEntry {
+    pub name: String,
+    pub color: StatusLabelColor,
+}
+
+/// A bot entry projected from workbench for mobile shell compatibility.
+#[derive(Clone, Debug)]
+pub struct BotEntry {
+    pub id: String,
+    pub name: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub session_id: Option<String>,
+    pub process_id: Option<String>,
+    pub harness: String,
+    pub model: Option<String>,
+    pub host: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProcessEntry {
+    pub id: String,
+    /// The agent process that started this command (`Process.parent_process_id`), whose
+    /// sidebar family row shows its server badge.
+    pub owner_process_id: Option<String>,
+    pub project_id: String,
+    pub name: String,
+    pub command: String,
+    pub status: String,
+    pub activity: String,
+    pub pty_process_id: String,
+    pub worktree_id: Option<String>,
+    pub host: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct WorktreeEntry {
+    pub id: String,
+    pub project_id: String,
+    pub branch: String,
+    pub path: String,
+    pub host: Option<String>,
+}
+
+/// A bot (or the built-in assistant) as the Bots tab and pickers show it.
+#[derive(Clone, Debug)]
+pub struct BotItem {
+    pub id: String,
+    pub name: String,
+    /// The paired host that owns a remote bot; absent for this host's own.
+    pub host: Option<String>,
+    pub harness: String,
+    pub model: Option<String>,
+    pub reasoning: Option<String>,
+    /// True for the built-in assistant, which reaches every project.
+    pub assistant: bool,
+    pub enabled: bool,
+    /// True when the bot is pinned to the left mode rail (`SidebarModeRail.vue`).
+    pub pinned: bool,
+    /// A paired host's bot, listed here but set up there.
+    pub remote: bool,
+    /// A short purview label such as `All projects` or `3 projects`.
+    pub scope_label: String,
+    /// The assistant, and any bot with `all` purview, works across projects.
+    pub cross_project: bool,
+    /// Deterministic avatar tint index (0..6).
+    pub accent: usize,
+    /// The letter shown in the avatar badge.
+    pub initial: String,
+    /// The bot's live session process, when it is running.
+    pub process_id: Option<String>,
+    pub session_id: Option<String>,
+    /// `idle`, `working`, `permission`, `question`, `error` or `dead`.
+    pub activity: String,
+}
+
+/// A bot/assistant session projected from the hidden `bots` and `assistant`
+/// workbench projects, which never list beside regular projects.
+#[derive(Clone, Debug)]
+pub struct BotSessionEntry {
+    pub id: String,
+    pub project_id: String,
+    pub bot_id: Option<String>,
+    pub process_id: String,
+    pub title: String,
+    pub status: String,
+    pub activity: String,
+    pub harness: String,
+    pub model: Option<String>,
+    pub host: Option<String>,
+    pub exited: bool,
+}
+
+/// Which glyph a Patterm-typed turn shows (`ConversationAgentMessage.vue` `PATTERM_ICONS`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PattermIcon {
+    /// Notifications and anything unrecognised.
+    #[default]
+    Bell,
+    Timer,
+    /// Focus digests.
+    Focus,
+}
+
+/// Who wrote a user turn (`TranscriptProjection.ts` `TranscriptOrigin`): the user, Patterm
+/// itself (timers, notifications, focus digests), or another agent.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RowSender {
+    #[default]
+    User,
+    Patterm {
+        icon_kind: PattermIcon,
+        /// `Timer`, `Notifications` or `Focus digest`.
+        label: String,
+        /// The header detail, or else the body's first line.
+        summary: String,
+        /// The text without Patterm's header.
+        body: String,
+    },
+    Agent {
+        /// The sender's name when the header carries one, else its process ID.
+        name: String,
+        process_id: String,
+        /// The sender's harness, when known, for its avatar glyph.
+        harness: Option<String>,
+        /// A report's status, such as `completed` or `failure`.
+        status: Option<String>,
+        /// A child's `request_close` routed to its parent.
+        close_requested: bool,
+        /// The text without the header or reply hint.
+        body: String,
+    },
+}
+
+/// What an attachment chip on a user bubble represents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttachmentKind {
+    #[default]
+    File,
+    Image,
+    Mention,
+}
+
+/// One attachment on a user turn (`normaliseTranscriptAttachments`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChatAttachment {
+    pub sha256: Option<String>,
+    pub name: String,
+    pub detail: Option<String>,
+    pub kind: AttachmentKind,
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatRow {
+    pub id: String,
+    pub role: Role,
+    pub kind: MessageKind,
+    pub title: Option<String>,
+    pub text: String,
+    pub tool_name: Option<String>,
+    pub tool_target: Option<String>,
+    pub tool_command: Option<String>,
+    pub tool_failed: bool,
+    pub streaming: bool,
+    /// A notice's level.
+    pub level: Option<NoticeLevel>,
+    /// When the row began and finished, as ISO times.
+    pub created_at: Option<String>,
+    pub completed_at: Option<String>,
+    /// The tool row whose subagent produced this row.
+    pub parent_id: Option<String>,
+    /// The tool's family, when classified from a native call.
+    pub tool_family: Option<ToolFamily>,
+    pub tool_running: bool,
+    pub tool_exit_code: Option<i64>,
+    pub tool_diff_add: Option<usize>,
+    pub tool_diff_del: Option<usize>,
+    /// A unified diff of the call's changes.
+    pub tool_patch: Option<String>,
+    /// The full path behind a basename `tool_target`, shown as its tooltip.
+    pub tool_full_path: Option<String>,
+    /// Pretty-printed arguments, shown when nothing else was captured.
+    pub tool_args_json: Option<String>,
+    /// A call's error when it differs from its output.
+    pub tool_error: Option<String>,
+    /// A plan-mode handoff's plan.
+    pub tool_plan: Option<String>,
+    /// A native duration in milliseconds, which wins over the row's times.
+    pub tool_duration_ms: Option<i64>,
+    /// Extra arguments for the meta strip, such as `lines 1-40`.
+    pub tool_args: Vec<String>,
+    pub tool_server: Option<String>,
+    /// Nested subagent steps, when known up front.
+    pub tool_steps: usize,
+    pub is_notify_user: bool,
+    pub notify_urgent: bool,
+    pub notify_routed: bool,
+    /// A `notify_user` request's message.
+    pub notify_message: String,
+    pub is_subagent: bool,
+    pub is_quiet_memory: bool,
+    /// Who wrote a user turn.
+    pub sender: RowSender,
+    pub attachments: Vec<ChatAttachment>,
+}
+
+impl Default for ChatRow {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            role: Role::Assistant,
+            kind: MessageKind::Text,
+            title: None,
+            text: String::new(),
+            tool_name: None,
+            tool_target: None,
+            tool_command: None,
+            tool_failed: false,
+            streaming: false,
+            level: None,
+            created_at: None,
+            completed_at: None,
+            parent_id: None,
+            tool_family: None,
+            tool_running: false,
+            tool_exit_code: None,
+            tool_diff_add: None,
+            tool_diff_del: None,
+            tool_patch: None,
+            tool_full_path: None,
+            tool_args_json: None,
+            tool_error: None,
+            tool_plan: None,
+            tool_duration_ms: None,
+            tool_args: Vec::new(),
+            tool_server: None,
+            tool_steps: 0,
+            is_notify_user: false,
+            notify_urgent: false,
+            notify_routed: false,
+            notify_message: String::new(),
+            is_subagent: false,
+            is_quiet_memory: false,
+            sender: RowSender::User,
+            attachments: Vec::new(),
+        }
+    }
+}

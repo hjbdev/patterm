@@ -1,0 +1,593 @@
+//! Live GPU-composited terminal view backed by `TERM_SLOT` and v3 binary PTY frames.
+
+use rune::{El, Key, KeyEvent, Phase, Tx, col, el, icon, row, spacer, text};
+use rune_kit::{ControlSize, FindBar, FindBarAppearance, Kit};
+
+use crate::components::forms;
+use crate::ds::{r, sz, ty};
+use crate::state::AppState;
+use crate::terminal::{TERM_SLOT, cell_metrics_pt};
+use crate::theme::{self, icons};
+
+pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
+    let c = theme::c();
+    let active_pty = s.selected_pty_id.as_deref();
+    let active_proc = s
+        .processes
+        .iter()
+        .find(|p| active_pty == Some(p.pty_process_id.as_str()));
+
+    // Vue `TerminalPage.vue:37-40` & Penpot Page 04: `h-9` (36px), `border-b white/[0.06]`,
+    // RowStatus + `14/500` name + right ghost `h-7` (28px) action buttons with 14px icons.
+    let mut header = row()
+        .key("term-header")
+        .w_full()
+        .min_w(0.0)
+        .h(if mobile { 44.0 } else { sz::TERMINAL_HEADER_H })
+        .px(if mobile { 8.0 } else { 14.0 })
+        .gap(8.0)
+        .center_y()
+        .fill(c.surface)
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell);
+
+    if mobile {
+        header = header.child(super::mobile_back_btn());
+    }
+
+    if let Some(proc_item) = active_proc {
+        header = header
+            .child(theme::status_dot("idle"))
+            .child(
+                text(proc_item.name.clone())
+                    .font(ty::ui_control())
+                    .color(c.primary)
+                    .shrink()
+                    .truncate(),
+            );
+    }
+
+    let proj_procs: Vec<_> = s
+        .processes
+        .iter()
+        .filter(|p| {
+            s.selected_project_id
+                .as_deref()
+                .is_none_or(|pid| p.project_id == pid)
+        })
+        .take(if mobile { 2 } else { 5 })
+        .collect();
+    if proj_procs.len() > 1 {
+        let pty_chips = row().gap(4.0).min_w(0.0).center_y().children(
+            proj_procs.into_iter().map(|p| {
+                let selected = active_pty == Some(p.pty_process_id.as_str());
+                let pty_id = p.pty_process_id.clone();
+                row()
+                    .key(format!("term-tab-{}", p.id))
+                    .role("tab")
+                    .label(p.name.clone())
+                    .focusable(true)
+                    .h(24.0)
+                    .px(8.0)
+                    .radius(r::TAB)
+                    .center_y()
+                    .fill(if selected {
+                        c.row_active
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
+                    .hover_fill(if selected { c.row_active } else { c.row_hover })
+                    .on_press(move |st: &mut AppState| st.select_pty(&pty_id))
+                    .child(
+                        text(p.name.clone())
+                            .font(ty::caption_medium())
+                            .color(if selected { c.primary } else { c.text_muted })
+                            .single_line(),
+                    )
+            }),
+        );
+        header = header.child(pty_chips);
+    }
+
+    let search_open = s.terminal_grid.ui.search.open;
+    header = header.child(
+        row()
+            .key("term-find-btn")
+            .role("button")
+            .label("Find in terminal")
+            .checked(search_open)
+            .focusable(true)
+            .h(28.0)
+            .px(8.0)
+            .gap(5.0)
+            .radius(r::MD)
+            .center_y()
+            .fill(if search_open {
+                c.row_active
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover_fill(c.row_hover)
+            .press_fill(c.row_active)
+            .on_press_tx(|st: &mut AppState, tx| {
+                let open = !st.terminal_grid.ui.search.open;
+                st.terminal_grid.toggle_search(open);
+                if open {
+                    tx.focus("term-search-input", false);
+                }
+                tx.instant();
+            })
+            .child(icon(&icons::SEARCH, 14.0).color(if search_open {
+                c.primary
+            } else {
+                c.text_muted
+            })),
+    );
+
+    header = header.child(spacer()).children((!mobile).then(|| {
+        text(format!("{}×{}", s.terminal_grid.cols, s.terminal_grid.rows))
+            .font(ty::mono_xs())
+            .color(c.text_muted)
+            .single_line()
+    }));
+
+    if let Some(proc_item) = active_proc {
+        let close_id = proc_item.id.clone();
+        header = header.child(
+            row()
+                .key("term-close-btn")
+                .role("button")
+                .label("Close terminal")
+                .focusable(true)
+                .h(28.0)
+                .px(8.0)
+                .gap(5.0)
+                .radius(r::MD)
+                .center_y()
+                .hover_fill(c.row_hover)
+                .press_fill(c.row_active)
+                .on_press(move |st: &mut AppState| st.ask_close_process(&close_id))
+                .child(icon(&icons::CLOSE, 14.0).color(c.text_muted))
+                .child(
+                    text("Close")
+                        .font(ty::caption_medium())
+                        .color(c.text_soft)
+                        .single_line(),
+                ),
+        );
+    }
+
+    // Vue browser-only shared terminal banner (Penpot Page 05).
+    let shared_banner = (!s.terminal_controlling).then(|| {
+        row()
+            .key("term-shared-banner")
+            .w_full()
+            .px(14.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .fill(c.muted.alpha(0.40))
+            .border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell)
+            .child(
+                text("Viewing shared terminal — another window has control.")
+                    .font(ty::caption())
+                    .color(c.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate(),
+            )
+            .child(forms::xs_secondary_button(
+                "Take control",
+                false,
+                |st: &mut AppState| st.claim_terminal_control(),
+                k,
+            ))
+    });
+
+    let canvas = el()
+        .key("term-canvas")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .focusable(true)
+        .focus_on_press()
+        .role("region")
+        .label("Interactive terminal surface")
+        .effect(TERM_SLOT)
+        .effect_fallback(c.surface)
+        .on_layout(move |st: &mut AppState, rect| {
+            let (cw, ch) = cell_metrics_pt(st.terminal_size(mobile));
+            let cols = ((rect[2] - 20.0) / cw).floor().max(10.0) as u16;
+            let rows = ((rect[3] - 16.0) / ch).floor().max(4.0) as u16;
+            st.update_terminal_layout(cols, rows);
+        })
+        .on_key(move |st: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
+            handle_terminal_key(st, ev, tx, mobile)
+        })
+        .on_drag(
+            move |st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx| {
+                selection_drag(st, drag, tx, mobile);
+            },
+        )
+        .on_wheel(
+            move |st: &mut AppState, ev: rune::WheelEvent, _tx: &mut Tx| {
+                wheel_scroll(st, &ev, mobile)
+            },
+        );
+
+    let canvas_frame = col()
+        .key("term-frame")
+        .max_w(if s.settings.appearance.terminal_container {
+            960.0
+        } else {
+            f32::MAX
+        })
+        .self_center()
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .fill(c.surface)
+        .child(canvas);
+
+    col()
+        .key("term-pane")
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .w_full()
+        .h_full()
+        .fill(c.surface)
+        .child(header)
+        .children(shared_banner)
+        .children(search_open.then(|| search_bar(s, k)))
+        .child(canvas_frame)
+}
+
+/// The in-pane find bar (`FindBar`), matching the Vue pane's selection-preserving search.
+pub(crate) fn search_bar(s: &AppState, k: &Kit) -> El {
+    let search = &s.terminal_grid.ui.search;
+    let mut bar = FindBar::new(&search.edit)
+        .appearance(FindBarAppearance::Inline)
+        .width(None)
+        .control_size(ControlSize::Small)
+        .input_key("term-search-input")
+        .placeholder("Find in terminal")
+        .input_label("Find in terminal")
+        .label("Find in terminal")
+        .matches(search.active(), search.matches.len())
+        .autofocus()
+        .on_edit(|st: &mut AppState| &mut st.terminal_grid.ui.search.edit)
+        .on_change(|st: &mut AppState, _| st.terminal_grid.refresh_search())
+        .on_step(|st: &mut AppState, forward, _| st.terminal_grid.step_search(forward))
+        .on_close(|st: &mut AppState, _| st.terminal_grid.toggle_search(false));
+
+    let case_sensitive = search.case_sensitive;
+    bar = bar.option(
+        row()
+            .key("term-search-case")
+            .role("button")
+            .label("Match case")
+            .checked(case_sensitive)
+            .focusable(true)
+            .h(24.0)
+            .px(7.0)
+            .radius(r::SM)
+            .center_y()
+            .fill(if case_sensitive {
+                theme::c().row_active
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover_fill(theme::c().row_hover)
+            .on_press(move |st: &mut AppState| {
+                let next = !st.terminal_grid.ui.search.case_sensitive;
+                st.terminal_grid.set_search_case_sensitive(next);
+            })
+            .child(
+                text("Aa")
+                    .font(ty::caption_medium())
+                    .color(if case_sensitive {
+                        theme::c().primary
+                    } else {
+                        theme::c().text_muted
+                    })
+                    .single_line(),
+            ),
+    );
+
+    bar.build(k).key("term-search")
+}
+
+/// Canvas keyboard: copy, paste, find, then the VT encoder. Shared with the drawer. The
+/// find bar's own field handles Enter/Shift+Enter/Escape while it has focus.
+pub(crate) fn handle_terminal_key(
+    st: &mut AppState,
+    ev: &KeyEvent,
+    tx: &mut Tx,
+    _mobile: bool,
+) -> bool {
+    let plain_shift = !ev.mods.alt && !ev.mods.ctrl && !ev.mods.logo;
+    if ev.key == Key::Escape && st.terminal_grid.ui.search.open && ev.mods == rune::Mods::default()
+    {
+        st.terminal_grid.toggle_search(false);
+        tx.instant();
+        return true;
+    }
+
+    if is_key(ev, 'f') && ev.mods.cmd && !ev.mods.alt {
+        st.terminal_grid.toggle_search(true);
+        tx.focus("term-search-input", false);
+        tx.instant();
+        return true;
+    }
+
+    // Ctrl+Shift+C (Cmd+Shift+C on macOS) copies the selection instead of interrupting.
+    let copy_chord = (ev.mods.ctrl && ev.mods.shift && !ev.mods.alt)
+        || (ev.mods.cmd && !ev.mods.ctrl && ev.mods.shift && !ev.mods.alt);
+    if copy_chord && is_key(ev, 'c') {
+        if let Some(text) = st.take_terminal_selection() {
+            tx.copy(text);
+        }
+        tx.instant();
+        return true;
+    }
+
+    // Cmd+C on macOS copies; Ctrl+C stays the interrupt byte.
+    if ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && is_key(ev, 'c') {
+        if let Some(text) = st.take_terminal_selection() {
+            tx.copy(text);
+            tx.instant();
+            return true;
+        }
+    }
+
+    // Ctrl/Cmd+V and Shift+Insert paste plain text; an image paste falls back to the
+    // terminal's own paste key (`\x16`) exactly as Vue does.
+    let paste_chord = (is_key(ev, 'v') && (ev.mods.cmd || ev.mods.ctrl) && !ev.mods.alt)
+        || (ev.key == Key::Insert && ev.mods.shift && plain_shift);
+    if paste_chord {
+        if !st.terminal_controlling {
+            return true;
+        }
+        let subscription = st.terminal_subscribe_seq;
+        let pty = st.selected_pty_id.clone();
+        tx.read_clipboard(move |st: &mut AppState, content, tx| {
+            if !st.terminal_controlling
+                || st.terminal_subscribe_seq != subscription
+                || st.selected_pty_id != pty
+                || !(st.tab == crate::state::Tab::Terminal || st.shell.terminal_drawer_open)
+                || st.has_blocking_modal()
+            {
+                return;
+            }
+            let text = content.text();
+            if !text.is_empty() {
+                st.send_terminal_paste(text);
+            } else {
+                st.send_terminal_bytes("\u{16}");
+            }
+            tx.instant();
+        });
+        return true;
+    }
+
+    if let Some(seq) = encode_key_to_vt(ev) {
+        st.send_terminal_bytes(&seq);
+        true
+    } else {
+        false
+    }
+}
+
+fn is_key(ev: &KeyEvent, ch: char) -> bool {
+    match &ev.key {
+        Key::Command(c) => *c == ch,
+        Key::Text(t) => t.eq_ignore_ascii_case(&ch.to_string()),
+        _ => false,
+    }
+}
+
+/// Primary-button drag selects whole cells; release copies the selection, like Vue's
+/// `handleMouseUp` → `terminalSelect` → `selectionText` → clipboard path.
+pub(crate) fn selection_drag(st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx, mobile: bool) {
+    let Some(point) = st.terminal_cell_at(drag.x, drag.y, mobile) else {
+        if drag.phase == Phase::Up {
+            st.terminal_grid.collapse_empty_selection();
+        }
+        return;
+    };
+    match drag.phase {
+        Phase::Down => {
+            let anchor = st
+                .terminal_cell_at(drag.start_x, drag.start_y, mobile)
+                .unwrap_or(point);
+            st.terminal_grid.begin_selection(anchor.row, anchor.col);
+            if drag.dx.hypot(drag.dy) >= 4.0 && anchor != point {
+                st.terminal_grid.extend_selection(point.row, point.col);
+                tx.instant();
+            }
+        }
+        Phase::Move => {
+            if drag.dx.hypot(drag.dy) >= 4.0 {
+                st.terminal_grid.extend_selection(point.row, point.col);
+                tx.instant();
+            }
+        }
+        Phase::Up => {
+            st.terminal_grid.extend_selection(point.row, point.col);
+            if let Some(text) = st.take_terminal_selection() {
+                tx.copy(text);
+            } else {
+                st.terminal_grid.collapse_empty_selection();
+            }
+            tx.instant();
+        }
+    }
+}
+
+/// Wheel → line delta and cell, then the host's `wheel` op, which chooses scrollback or the
+/// program's mouse / alternate-screen scroll mode. Matches `handleWheel` in `TerminalPane.vue`.
+pub(crate) fn wheel_scroll(st: &mut AppState, ev: &rune::WheelEvent, mobile: bool) -> bool {
+    let (_, cell_h) = cell_metrics_pt(st.terminal_size(mobile));
+    if cell_h <= 0.0 {
+        return false;
+    }
+    let mut lines = (ev.dy / cell_h).trunc() as i64;
+    if lines == 0 && ev.dy.abs() >= 0.5 {
+        lines = if ev.dy > 0.0 { 1 } else { -1 };
+    }
+    if lines == 0 {
+        return false;
+    }
+    let (col, row) = st
+        .terminal_cell_at(ev.x, ev.y, mobile)
+        .map_or((0, 0), |p| (p.col, p.row));
+    // Rune reports content motion. The PTY expects the browser wheel delta.
+    st.send_terminal_wheel(-lines, col, row)
+}
+
+pub(crate) fn encode_key_to_vt(ev: &KeyEvent) -> Option<String> {
+    // AltGr arrives as text with Ctrl+Alt held on Windows and Linux; it must insert the
+    // character rather than turn into a control code.
+    if let Key::Text(t) = &ev.key
+        && ev.mods.ctrl
+        && ev.mods.alt
+    {
+        return Some(t.clone());
+    }
+
+    // Some hosts report a control chord as text; encode it like Vue's `controlKeyInput`.
+    if let Key::Text(t) = &ev.key
+        && ev.mods.ctrl
+        && !ev.mods.alt
+    {
+        let mut chars = t.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && let Some(control) = control_input(ch)
+        {
+            return Some(with_alt(ev, control));
+        }
+    }
+
+    if let Key::Command(c) = &ev.key {
+        if ev.mods.ctrl || ev.mods.cmd {
+            if let Some(control) = control_input(*c) {
+                return Some(with_alt(ev, control));
+            }
+        }
+        // A Command key without the control modifier still types its character.
+        if !ev.mods.ctrl && !ev.mods.cmd {
+            return Some(with_alt(ev, c.to_string()));
+        }
+    }
+
+    if let Some(navigation) = navigation_input(ev) {
+        return Some(with_alt(ev, navigation.to_owned()));
+    }
+
+    if let Key::Text(t) = &ev.key {
+        if ev.mods.alt && !ev.mods.ctrl && !ev.mods.cmd && !ev.mods.logo {
+            return Some(format!("\x1b{t}"));
+        }
+        return Some(t.clone());
+    }
+
+    if let Key::Function(n) = &ev.key {
+        return function_key_input(*n).map(str::to_owned);
+    }
+
+    None
+}
+
+fn control_input(c: char) -> Option<String> {
+    let key = c.to_ascii_lowercase();
+    if key.is_ascii_lowercase() {
+        return Some(((key as u8 - b'a' + 1) as char).to_string());
+    }
+    let byte = match c {
+        '[' => '\u{1b}',
+        '\\' => '\u{1c}',
+        ']' => '\u{1d}',
+        '^' => '\u{1e}',
+        '_' => '\u{1f}',
+        ' ' => '\0',
+        _ => return None,
+    };
+    Some(byte.to_string())
+}
+
+fn navigation_input(ev: &KeyEvent) -> Option<&'static str> {
+    let seq = match &ev.key {
+        Key::Enter => "\r",
+        Key::Backspace => "\x7f",
+        Key::Tab => {
+            if ev.mods.shift {
+                "\x1b[Z"
+            } else {
+                "\t"
+            }
+        }
+        Key::Escape => "\x1b",
+        Key::Up => {
+            if ev.mods.ctrl {
+                "\x1b[1;5A"
+            } else {
+                "\x1b[A"
+            }
+        }
+        Key::Down => {
+            if ev.mods.ctrl {
+                "\x1b[1;5B"
+            } else {
+                "\x1b[B"
+            }
+        }
+        Key::Right => {
+            if ev.mods.ctrl {
+                "\x1b[1;5C"
+            } else {
+                "\x1b[C"
+            }
+        }
+        Key::Left => {
+            if ev.mods.ctrl {
+                "\x1b[1;5D"
+            } else {
+                "\x1b[D"
+            }
+        }
+        Key::Home => "\x1b[H",
+        Key::End => "\x1b[F",
+        Key::Delete => "\x1b[3~",
+        Key::Insert => "\x1b[2~",
+        Key::PageUp => "\x1b[5~",
+        Key::PageDown => "\x1b[6~",
+        _ => return None,
+    };
+    Some(seq)
+}
+
+fn function_key_input(n: u8) -> Option<&'static str> {
+    Some(match n {
+        1 => "\x1bOP",
+        2 => "\x1bOQ",
+        3 => "\x1bOR",
+        4 => "\x1bOS",
+        5 => "\x1b[15~",
+        6 => "\x1b[17~",
+        7 => "\x1b[18~",
+        8 => "\x1b[19~",
+        9 => "\x1b[20~",
+        10 => "\x1b[21~",
+        11 => "\x1b[23~",
+        12 => "\x1b[24~",
+        _ => return None,
+    })
+}
+
+fn with_alt(ev: &KeyEvent, text: String) -> String {
+    if ev.mods.alt {
+        format!("\x1b{text}")
+    } else {
+        text
+    }
+}

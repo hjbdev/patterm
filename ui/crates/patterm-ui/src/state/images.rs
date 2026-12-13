@@ -1,0 +1,815 @@
+//! Images: project logos (`ProjectLogo.vue`) and bot pictures (`BotAvatar.vue`) from data
+//! URLs, plus the stored transcript images (`TranscriptImage.vue`, `transcriptImages.ts`)
+//! that arrive by hash and are read from `GET /api/transcript-images/{sha256}`. Every
+//! image decodes once through the shared, content-addressed `rune::ImageCache`.
+//!
+//! A transcript image never carries its bytes in a row: the row names a SHA-256, this module
+//! validates it, asks the server for `{ mime, data }`, and keeps only allow-listed raster
+//! formats. Agent-supplied SVG is refused here even though an HTML `<img>` would accept it:
+//! Rune would have to parse it, and no transcript surface needs vector images. Nothing is
+//! written to disk, nothing is executed, and a missing or pruned image is a quiet
+//! "No longer stored" tile rather than a broken frame.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+
+use patterm_protocol::conversation::Message;
+use rune::Image;
+use serde_json::Value;
+
+use super::{AppState, ConnState};
+use crate::net::NetCommand;
+
+/// The image types a project logo or bot picture may carry (`projects/logo.rs`,
+/// `app/Bots/BotAvatar.ts`).
+const MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/svg+xml"];
+
+/// Device pixels per point the images rasterise at: sharp on HiDPI, mipped down elsewhere.
+const IMAGE_SCALE: f32 = 2.0;
+
+/// Raster formats a stored transcript image may carry. The server already validates the
+/// upload; this is the client's own bound, so a compromised or paired host cannot hand the
+/// UI a format the decoder was not audited for. Deliberately excludes SVG and HTML.
+const TRANSCRIPT_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+
+/// Transcript images decode at a lightbox-sized budget; all smaller uses mipped down.
+const TRANSCRIPT_DECODE_PT: f32 = 1024.0;
+
+/// Base64 payload guard, so an enormous or hostile reply cannot exhaust memory before the
+/// decoder's own limits apply.
+const MAX_BASE64_LEN: usize = (10_usize * 1024 * 1024).div_ceil(3) * 4;
+
+/// A few conversations' worth of images stay decoded. `ImageCache` itself deduplicates by
+/// content; this bounds the request bookkeeping and handle set.
+const CACHE_LIMIT: usize = 64;
+
+/// Images a gallery may collect from one conversation.
+const GALLERY_LIMIT: usize = 40;
+
+impl AppState {
+    /// Decode a `data:` image URL into a cached image drawn up to `size_pt` square.
+    /// Returns `None` for anything that is not a supported image data URL; a pending
+    /// image paints nothing until its decoder wakes the app.
+    pub fn decode_data_url(&self, data_url: &str, size_pt: f32) -> Option<Image> {
+        let (mime, bytes) = parse_data_url(data_url)?;
+        let image = self.images.load_mime(bytes, &mime, size_pt, IMAGE_SCALE);
+        image.error().is_none().then_some(image)
+    }
+
+    /// Rasterise SVG markup the app builds itself, such as a bot's face.
+    pub fn svg_image(&self, svg: &str, size_pt: f32) -> Image {
+        self.images
+            .svg(svg.as_bytes().to_vec(), size_pt, IMAGE_SCALE)
+    }
+
+    /// The decoded handle for a stored transcript image, asking the server for it once.
+    ///
+    /// A view may call this on every frame: the first call sends `GET
+    /// /api/transcript-images/{sha256}`, later calls read the cache, and the reply wakes the
+    /// app so the tile paints. `None` while the image is loading, after it failed, or for a
+    /// hash that is not a SHA-256.
+    pub fn transcript_image(&self, sha256: &str, _name: Option<&str>) -> Option<Image> {
+        if !valid_sha256(sha256) {
+            return None;
+        }
+        if let Some(image) = self.media.ready(sha256) {
+            if image.error().is_none() {
+                return Some(image);
+            }
+            self.media.fail(sha256, "This image could not be decoded");
+            return None;
+        }
+        let live = self.conn == ConnState::Live;
+        if self.media.should_request(sha256, live) {
+            match (&self.net, self.conn) {
+                (Some(net), ConnState::Live) => {
+                    net.send(NetCommand::HttpGet {
+                        id: format!("media:{}:{sha256}", self.media.generation),
+                        path: format!("/api/transcript-images/{sha256}"),
+                    });
+                    self.media.mark_requested(sha256);
+                }
+                // Offline, or the offline demo: there is nothing to ask. Say so once.
+                _ => self.media.fail_offline(sha256),
+            }
+        }
+        None
+    }
+
+    /// How a stored transcript image stands: loading, ready, or no longer stored.
+    pub fn transcript_media_status(&self, sha256: &str) -> MediaStatus {
+        self.media.status(sha256)
+    }
+
+    /// Why a stored transcript image is unavailable, when it failed.
+    pub fn transcript_media_error(&self, sha256: &str) -> Option<String> {
+        self.media.error(sha256)
+    }
+
+    /// The image viewer, when it is open for `owner` (the agent process whose conversation
+    /// opened it). A viewer left over from another agent is treated as closed.
+    pub fn media_viewer(&self, owner: Option<&str>) -> Option<MediaViewer> {
+        self.media.viewer(owner)
+    }
+
+    /// Open the lightbox on `items[index]`, owned by the conversation now showing.
+    pub fn open_media_viewer(&self, items: Vec<MediaItem>, index: usize) {
+        let owner = self.active_agent_process_id().map(str::to_owned);
+        self.media.open(owner, items, index);
+    }
+
+    /// Close the lightbox.
+    pub fn close_media_viewer(&self) {
+        self.media.close();
+    }
+
+    /// Step the lightbox by `delta`, wrapping around its gallery.
+    pub fn step_media_viewer(&self, delta: isize) {
+        self.media.step(delta);
+    }
+
+    pub fn retry_media(&self, hash: &str) {
+        let mut inner = self.media.lock();
+        if inner
+            .entries
+            .get(hash)
+            .is_some_and(|entry| entry.status == MediaStatus::Failed)
+        {
+            inner.entries.remove(hash);
+        }
+    }
+
+    // A previous connection may finish a download after sign-out.
+    pub(super) fn media_response(
+        &self,
+        key: &str,
+        ok: bool,
+        result: Option<&Value>,
+        error: Option<&str>,
+    ) {
+        if let Some((generation, hash)) = key.split_once(':') {
+            if generation == self.media.generation {
+                self.on_media_reply(hash, ok, result, error);
+            }
+        }
+    }
+
+    fn on_media_reply(&self, sha256: &str, ok: bool, result: Option<&Value>, error: Option<&str>) {
+        if !valid_sha256(sha256) {
+            return;
+        }
+        if !ok {
+            self.media
+                .fail(sha256, error.unwrap_or("This image is no longer stored"));
+            return;
+        }
+        let Some((mime, data)) = parse_image_reply(result) else {
+            self.media.fail(sha256, "This image is no longer stored");
+            return;
+        };
+        if data.len() > MAX_BASE64_LEN {
+            self.media.fail(sha256, "This image is too large to show");
+            return;
+        }
+        let Some(bytes) = decode_base64(data.as_bytes()) else {
+            self.media.fail(sha256, "This image is no longer stored");
+            return;
+        };
+        if bytes.is_empty() {
+            self.media.fail(sha256, "This image is no longer stored");
+            return;
+        }
+        let image = self
+            .images
+            .load_mime(bytes, &mime, TRANSCRIPT_DECODE_PT, IMAGE_SCALE);
+        self.media.accept(sha256, image);
+    }
+}
+
+/// A stored image a transcript can show.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MediaItem {
+    pub sha256: String,
+    pub name: Option<String>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// The tool that returned this image, or None for a user attachment.
+    pub caption: Option<String>,
+}
+
+impl MediaItem {
+    pub fn new(
+        sha256: &str,
+        name: Option<String>,
+        width: Option<u32>,
+        height: Option<u32>,
+        caption: Option<String>,
+    ) -> Option<Self> {
+        valid_sha256(sha256).then(|| Self {
+            sha256: sha256.to_owned(),
+            name: name.filter(|n| !n.trim().is_empty()),
+            width,
+            height,
+            caption,
+        })
+    }
+}
+
+/// The stored images a conversation mentions, in transcript order: tool images first, then
+/// image attachments, each hash once. The viewer's gallery is this list.
+pub fn conversation_media(messages: &[Message]) -> Vec<MediaItem> {
+    let mut out: Vec<MediaItem> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    {
+        let mut push = |item: MediaItem| {
+            if out.len() >= GALLERY_LIMIT || !seen.insert(item.sha256.clone()) {
+                return;
+            }
+            out.push(item);
+        };
+        for message in messages {
+            if let Some(tool) = &message.tool {
+                for image in &tool.images {
+                    if let Some(item) = MediaItem::new(
+                        &image.sha256,
+                        image.name.clone(),
+                        image.width,
+                        image.height,
+                        Some(tool.name.clone()),
+                    ) {
+                        push(item);
+                    }
+                }
+            }
+            for attachment in &message.attachments {
+                let Some(sha256) = attachment.get("sha256").and_then(Value::as_str) else {
+                    continue;
+                };
+                let mime = attachment.get("mime").and_then(Value::as_str).unwrap_or("");
+                let kind = attachment.get("type").and_then(Value::as_str).unwrap_or("");
+                if !(mime.starts_with("image/") || matches!(kind, "image" | "localImage")) {
+                    continue;
+                }
+                if let Some(item) = MediaItem::new(
+                    sha256,
+                    attachment
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    attachment
+                        .get("width")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as u32),
+                    attachment
+                        .get("height")
+                        .and_then(Value::as_u64)
+                        .map(|v| v as u32),
+                    None,
+                ) {
+                    push(item);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A gallery as the lightbox shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MediaViewer {
+    pub items: Vec<MediaItem>,
+    pub index: usize,
+}
+
+/// The state of one stored image's read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MediaStatus {
+    /// Asked for, waiting on the server.
+    #[default]
+    Loading,
+    /// Decoded, or decoding: an `Image` handle exists.
+    Ready,
+    /// Gone, refused, or never obtainable here.
+    Failed,
+}
+
+/// Tracks which transcript images have been asked for and which decoded, plus the open
+/// lightbox. `ImageCache` owns the pixels; this owns only the request bookkeeping.
+pub struct MediaStore {
+    generation: String,
+    inner: Mutex<MediaInner>,
+}
+
+#[derive(Default)]
+struct MediaInner {
+    entries: HashMap<String, MediaEntry>,
+    viewer: Option<MediaViewer>,
+    viewer_owner: Option<String>,
+    tick: u64,
+}
+
+struct MediaEntry {
+    image: Option<Image>,
+    status: MediaStatus,
+    /// Why it failed, for the tile's tooltip.
+    error: Option<String>,
+    /// Failed only because this client was offline, so a later connection may retry.
+    offline: bool,
+    used: u64,
+}
+
+impl Default for MediaStore {
+    fn default() -> Self {
+        Self {
+            generation: super::uuid::new_v4(),
+            inner: Mutex::new(MediaInner::default()),
+        }
+    }
+}
+
+impl MediaStore {
+    fn lock(&self) -> std::sync::MutexGuard<'_, MediaInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn ready(&self, sha256: &str) -> Option<Image> {
+        let mut inner = self.lock();
+        let used = inner.next_tick();
+        let entry = inner.entries.get_mut(sha256)?;
+        if entry.status != MediaStatus::Ready {
+            return None;
+        }
+        entry.used = used;
+        entry.image.clone()
+    }
+
+    fn status(&self, sha256: &str) -> MediaStatus {
+        self.lock()
+            .entries
+            .get(sha256)
+            .map(|entry| entry.status)
+            .unwrap_or_default()
+    }
+
+    fn error(&self, sha256: &str) -> Option<String> {
+        self.lock()
+            .entries
+            .get(sha256)
+            .and_then(|entry| entry.error.clone())
+    }
+
+    fn should_request(&self, sha256: &str, online: bool) -> bool {
+        let mut inner = self.lock();
+        // Decode pressure should not grow with the number of images in a thread.
+        if online
+            && inner
+                .entries
+                .values()
+                .filter(|e| e.status == MediaStatus::Loading)
+                .take(2)
+                .count()
+                == 2
+        {
+            return false;
+        }
+        if !inner.entries.contains_key(sha256) {
+            return true;
+        }
+        let retry = inner
+            .entries
+            .get(sha256)
+            .is_some_and(|entry| online && entry.status == MediaStatus::Failed && entry.offline);
+        if retry {
+            inner.entries.remove(sha256);
+            return true;
+        }
+        false
+    }
+
+    fn mark_requested(&self, sha256: &str) {
+        let mut inner = self.lock();
+        if inner.entries.contains_key(sha256) {
+            return;
+        }
+        let used = inner.next_tick();
+        inner.entries.insert(
+            sha256.to_owned(),
+            MediaEntry {
+                image: None,
+                status: MediaStatus::Loading,
+                error: None,
+                offline: false,
+                used,
+            },
+        );
+        inner.trim();
+    }
+
+    fn fail(&self, sha256: &str, error: &str) {
+        self.settle(sha256, MediaStatus::Failed, Some(error.to_owned()), false);
+    }
+
+    fn fail_offline(&self, sha256: &str) {
+        self.settle(
+            sha256,
+            MediaStatus::Failed,
+            Some("Not available offline".to_owned()),
+            true,
+        );
+    }
+
+    fn settle(&self, sha256: &str, status: MediaStatus, error: Option<String>, offline: bool) {
+        let mut inner = self.lock();
+        let used = inner.next_tick();
+        let entry = inner
+            .entries
+            .entry(sha256.to_owned())
+            .or_insert(MediaEntry {
+                image: None,
+                status: MediaStatus::Loading,
+                error: None,
+                offline: false,
+                used,
+            });
+        entry.status = status;
+        entry.error = error;
+        entry.offline = offline;
+        entry.used = used;
+        inner.trim();
+    }
+
+    fn accept(&self, sha256: &str, image: Image) {
+        self.settle(sha256, MediaStatus::Ready, None, false);
+        if let Some(entry) = self.lock().entries.get_mut(sha256) {
+            entry.image = Some(image);
+        }
+    }
+
+    fn viewer(&self, owner: Option<&str>) -> Option<MediaViewer> {
+        let inner = self.lock();
+        if inner.viewer_owner.as_deref() != owner {
+            return None;
+        }
+        inner.viewer.clone()
+    }
+
+    fn open(&self, owner: Option<String>, items: Vec<MediaItem>, index: usize) {
+        let mut inner = self.lock();
+        if items.is_empty() {
+            inner.viewer = None;
+            inner.viewer_owner = None;
+            return;
+        }
+        let index = index.min(items.len() - 1);
+        inner.viewer = Some(MediaViewer { items, index });
+        inner.viewer_owner = owner;
+    }
+
+    fn close(&self) {
+        let mut inner = self.lock();
+        inner.viewer = None;
+        inner.viewer_owner = None;
+    }
+
+    fn step(&self, delta: isize) {
+        let mut inner = self.lock();
+        let Some(viewer) = &mut inner.viewer else {
+            return;
+        };
+        let count = viewer.items.len();
+        if count <= 1 {
+            return;
+        }
+        let next = viewer.index as isize + delta;
+        viewer.index = next.rem_euclid(count as isize) as usize;
+    }
+}
+
+impl MediaInner {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn trim(&mut self) {
+        if self.entries.len() <= CACHE_LIMIT {
+            return;
+        }
+        let keep: HashSet<String> = self
+            .viewer
+            .as_ref()
+            .map(|viewer| {
+                viewer
+                    .items
+                    .iter()
+                    .map(|item| item.sha256.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut by_use: Vec<(String, u64)> = self
+            .entries
+            .iter()
+            .filter(|(key, _)| !keep.contains(*key))
+            .map(|(key, entry)| (key.clone(), entry.used))
+            .collect();
+        by_use.sort_by_key(|(_, used)| *used);
+        for (key, _) in by_use {
+            if self.entries.len() <= CACHE_LIMIT {
+                break;
+            }
+            self.entries.remove(&key);
+        }
+    }
+}
+
+/// A stored image's SHA-256, exactly as Patterm stores it: lowercase hex, 64 digits.
+pub fn valid_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// `integrated_image`'s `{ mime, data }`, with the MIME allow-listed.
+fn parse_image_reply(result: Option<&Value>) -> Option<(String, String)> {
+    let result = result?;
+    let mime = result.get("mime")?.as_str()?.trim().to_ascii_lowercase();
+    if !TRANSCRIPT_MIMES.contains(&mime.as_str()) {
+        return None;
+    }
+    let data = result.get("data")?.as_str()?;
+    (!data.is_empty() && data.len() <= MAX_BASE64_LEN).then(|| (mime, data.to_owned()))
+}
+
+/// Split a `data:<mime>[;params][;base64],<payload>` URL into its MIME type and bytes.
+pub(crate) fn parse_data_url(url: &str) -> Option<(String, Vec<u8>)> {
+    let rest = url.trim().strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mut parts = meta.split(';');
+    let mime = parts.next()?.trim().to_ascii_lowercase();
+    if !MIMES.contains(&mime.as_str()) {
+        return None;
+    }
+    let base64 = parts.any(|p| p.trim().eq_ignore_ascii_case("base64"));
+    let bytes = if base64 {
+        decode_base64(&percent_decode(payload))?
+    } else {
+        percent_decode(payload)
+    };
+    (!bytes.is_empty()).then_some((mime, bytes))
+}
+
+/// Standard (and URL-safe) base64, ignoring whitespace and padding.
+fn decode_base64(input: &[u8]) -> Option<Vec<u8>> {
+    fn value(c: u8) -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        } as u32)
+    }
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &c in input {
+        if c.is_ascii_whitespace() || c == b'=' {
+            continue;
+        }
+        acc = (acc << 6) | value(c)?;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+            acc &= (1 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// `%XX` escapes to bytes; anything else passes through.
+fn percent_decode(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A 1×1 opaque red PNG.
+    const RED_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn base64_round_trips_known_text() {
+        assert_eq!(decode_base64(b"aGVsbG8gd29ybGQ=").unwrap(), b"hello world");
+        assert_eq!(decode_base64(b"YQ").unwrap(), b"a");
+        assert!(decode_base64(b"a*b").is_none());
+    }
+
+    #[test]
+    fn rejects_unsupported_or_malformed_urls() {
+        assert!(parse_data_url("https://example.com/logo.png").is_none());
+        assert!(parse_data_url("data:text/html;base64,PGI+").is_none());
+        assert!(parse_data_url("data:image/png;base64").is_none());
+    }
+
+    #[test]
+    fn decodes_png_and_svg_data_urls() {
+        let s = AppState::live();
+        let png = s.decode_data_url(RED_PNG, 32.0).expect("png");
+        assert_eq!(png.wait(), Ok([1, 1]));
+
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#123456"/></svg>"##;
+        let utf8 = format!(
+            "data:image/svg+xml;utf8,{}",
+            svg.replace('#', "%23").replace('"', "%22")
+        );
+        let img = s.decode_data_url(&utf8, 16.0).expect("utf8 svg");
+        assert!(img.wait().is_ok());
+
+        let b64 = format!(
+            "data:image/svg+xml;base64,{}",
+            encode_base64(svg.as_bytes())
+        );
+        let img = s.decode_data_url(&b64, 16.0).expect("base64 svg");
+        assert!(img.wait().is_ok());
+    }
+
+    fn encode_base64(bytes: &[u8]) -> String {
+        const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let v = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(A[(v >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    const IMAGE_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn png_payload() -> &'static str {
+        RED_PNG.rsplit_once(',').expect("payload").1
+    }
+
+    fn message_with_image(sha: &str) -> patterm_protocol::conversation::Message {
+        use patterm_protocol::conversation::{ImageRef, Message, MessageKind, Role, Tool};
+        let mut tool = Tool::new("Read");
+        tool.images.push(ImageRef {
+            sha256: sha.to_owned(),
+            mime: "image/png".into(),
+            size: 68,
+            name: Some("shot.png".into()),
+            width: Some(1),
+            height: Some(1),
+        });
+        let mut message = Message::new("m1", Role::Assistant, MessageKind::Tool, "");
+        message.tool = Some(tool);
+        message
+    }
+
+    #[test]
+    fn only_lowercase_sha256_names_are_stored_images() {
+        assert!(valid_sha256(IMAGE_SHA));
+        assert!(!valid_sha256("AAA"));
+        assert!(!valid_sha256(&"A".repeat(64)));
+        assert!(!valid_sha256(&"g".repeat(64)));
+        assert!(!valid_sha256("../etc/passwd"));
+    }
+
+    #[test]
+    fn stale_media_after_sign_out_is_ignored() {
+        let mut s = AppState::live();
+        let key = format!("{}:{IMAGE_SHA}", s.media.generation);
+        s.media = MediaStore::default();
+        s.media_response(&key, false, None, Some("expired"));
+        assert!(s.media.lock().entries.is_empty());
+    }
+
+    #[test]
+    fn media_reply_decodes_and_reports_a_stored_image() {
+        let s = AppState::live();
+        assert_eq!(s.transcript_media_status(IMAGE_SHA), MediaStatus::Loading);
+        s.on_media_reply(
+            IMAGE_SHA,
+            true,
+            Some(&json!({ "mime": "image/png", "data": png_payload() })),
+            None,
+        );
+        assert_eq!(s.transcript_media_status(IMAGE_SHA), MediaStatus::Ready);
+        let image = s
+            .transcript_image(IMAGE_SHA, Some("shot.png"))
+            .expect("ready");
+        assert_eq!(image.wait(), Ok([1, 1]));
+    }
+
+    #[test]
+    fn unsupported_or_hostile_media_replies_fail_closed() {
+        let s = AppState::live();
+        for (mime, data) in [
+            ("text/html", png_payload()),
+            ("image/svg+xml", "PHN2Zz48L3N2Zz4="),
+            ("image/png", "not base64 *"),
+        ] {
+            s.on_media_reply(
+                IMAGE_SHA,
+                true,
+                Some(&json!({ "mime": mime, "data": data })),
+                None,
+            );
+            assert_eq!(
+                s.transcript_media_status(IMAGE_SHA),
+                MediaStatus::Failed,
+                "{mime} must not decode"
+            );
+            assert!(s.transcript_media_error(IMAGE_SHA).is_some());
+        }
+        s.on_media_reply("not-a-hash", true, Some(&json!({})), None);
+        assert_eq!(
+            s.transcript_media_status("not-a-hash"),
+            MediaStatus::Loading,
+            "an invalid hash never enters the store"
+        );
+    }
+
+    #[test]
+    fn offline_images_retry_once_online() {
+        let s = AppState::live();
+        assert!(s.transcript_image(IMAGE_SHA, None).is_none());
+        assert_eq!(s.transcript_media_status(IMAGE_SHA), MediaStatus::Failed);
+        assert_eq!(
+            s.transcript_media_error(IMAGE_SHA).as_deref(),
+            Some("Not available offline")
+        );
+    }
+
+    #[test]
+    fn conversation_media_collects_tool_and_attachment_images_once() {
+        use patterm_protocol::conversation::{Message, MessageKind, Role};
+        let mut user = Message::new("u1", Role::User, MessageKind::Text, "look");
+        let mut attachment = serde_json::Map::new();
+        attachment.insert("sha256".into(), json!(IMAGE_SHA));
+        attachment.insert("mime".into(), json!("image/png"));
+        attachment.insert("name".into(), json!("attached.png"));
+        attachment.insert("type".into(), json!("image"));
+        user.attachments.push(attachment);
+        let messages = vec![message_with_image(IMAGE_SHA), user];
+        let items = conversation_media(&messages);
+        assert_eq!(items.len(), 1, "the attachment repeats the tool's hash");
+        assert_eq!(items[0].name.as_deref(), Some("shot.png"));
+        assert_eq!(items[0].caption.as_deref(), Some("Read"));
+    }
+
+    #[test]
+    fn viewer_steps_and_wraps_its_gallery() {
+        let s = AppState::live();
+        let items = vec![
+            MediaItem::new(IMAGE_SHA, Some("a.png".into()), None, None, None).unwrap(),
+            MediaItem::new(
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap(),
+        ];
+        s.open_media_viewer(items, 0);
+        assert_eq!(s.media_viewer(None).expect("open").index, 0);
+        s.step_media_viewer(-1);
+        assert_eq!(s.media_viewer(None).expect("open").index, 1);
+        s.step_media_viewer(1);
+        assert_eq!(s.media_viewer(None).expect("open").index, 0);
+        s.close_media_viewer();
+        assert!(s.media_viewer(None).is_none());
+    }
+}

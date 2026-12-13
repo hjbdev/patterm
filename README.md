@@ -43,6 +43,13 @@ worktrees, diffs and history stay in one window. The native CLIs do the work.
 - **Share secrets with care.** Agents can request credentials without putting
   their values in the conversation; see [agent secrets](docs/agent-secrets.md).
 
+## Try the Rune browser prerelease
+
+On a Linux server running [0.9.0-beta.1](https://github.com/hjbdev/patterm/releases/tag/v0.9.0-beta.1),
+open `/experimental/` in the same browser origin to try Rune. Return to `/`
+for Vue. Both interfaces act on your real sessions. The normal installer
+continues to select the latest stable release.
+
 ## Install
 
 On Linux x64 or arm64 with systemd:

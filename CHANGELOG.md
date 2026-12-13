@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0-beta.1] - 2026-12-13
+
+### Added
+
+- The Linux server includes an optional Rune browser interface at `/experimental/`. Open `/` to use Vue on the same installation.
+- Rune supports conversation and bot chat, the command palette, project and worktree actions, media browsing, terminal selection and search, settings and model presets. See `ui/parity/FEATURES.md` for current limits.
+- Isolated browser checks compare Vue and Rune with synthetic conversations, terminal events and network failures.
+
 ## [0.8.0] - 2026-12-13
 
 ### Added
