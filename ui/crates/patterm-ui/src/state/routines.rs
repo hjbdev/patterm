@@ -283,6 +283,10 @@ pub struct RoutinesUiState {
     /// The Reports filter: one automation's runs, or every automation's when `None`.
     pub selected_routine: Option<String>,
     pub selected_run: Option<String>,
+    /// A report fetched by id, such as from a notification for a run older than the cached
+    /// page (`openRequestedReport` in `RoutinesPage.vue`). Until it arrives nothing else is
+    /// selected, so a refreshed list never stands in for it.
+    pub awaiting_run: Option<String>,
     pub dialog_open: bool,
     pub draft: RoutineDraft,
     pub project_combo: ComboboxState,
@@ -306,6 +310,7 @@ impl RoutinesUiState {
             page: RoutinesPage::List,
             selected_routine: None,
             selected_run: None,
+            awaiting_run: None,
             dialog_open: false,
             draft: RoutineDraft::blank(None, now_secs()),
             project_combo: ComboboxState::default(),
@@ -370,6 +375,14 @@ impl RoutinesUiState {
         } else {
             self.routines.insert(0, record);
         }
+    }
+
+    /// The open report when a refreshed page of runs no longer holds it: an older run opened
+    /// by id stays open rather than giving way to the newest.
+    fn selected_outside(&self, fresh: &[AutomationRunRecord]) -> Option<AutomationRunRecord> {
+        self.selected_run_record()
+            .filter(|run| fresh.iter().all(|r| r.id != run.id))
+            .cloned()
     }
 
     fn push_run(&mut self, run: AutomationRunRecord) {
@@ -536,6 +549,7 @@ impl AppState {
     pub fn open_routines_list(&mut self) {
         self.routines.page = RoutinesPage::List;
         self.routines.selected_run = None;
+        self.routines.awaiting_run = None;
     }
 
     /// The toolbar's Reports toggle.
@@ -549,6 +563,7 @@ impl AppState {
     /// Opens an automation's run reports, or every automation's when `routine_id` is `None`.
     pub fn open_routine_log(&mut self, routine_id: Option<&str>) {
         self.routines.page = RoutinesPage::Log;
+        self.routines.awaiting_run = None;
         self.routines.selected_routine = routine_id.map(str::to_owned);
         self.routines.selected_run = self.routines.visible_runs().first().map(|r| r.id.clone());
         if let Some(id) = routine_id {
@@ -566,6 +581,7 @@ impl AppState {
     }
 
     pub fn select_routine_run(&mut self, run_id: &str) {
+        self.routines.awaiting_run = None;
         if self.routines.selected_run.as_deref() == Some(run_id) {
             self.routines.selected_run = None;
         } else {
@@ -1116,8 +1132,16 @@ impl AppState {
                     .filter(|_| ok)
                     .map(serde_json::from_value::<AutomationRuns>)
                 {
+                    let kept = self
+                        .routines
+                        .selected_routine
+                        .is_none()
+                        .then(|| self.routines.selected_outside(&runs.runs))
+                        .flatten();
                     self.routines.log = runs.runs;
+                    self.routines.log.extend(kept);
                     if self.routines.page == RoutinesPage::Log
+                        && self.routines.awaiting_run.is_none()
                         && self.routines.selected_routine.is_none()
                         && self.routines.selected_run_record().is_none()
                     {
@@ -1132,8 +1156,14 @@ impl AppState {
                         .filter(|_| ok)
                         .map(serde_json::from_value::<AutomationRuns>)
                     {
-                        self.routines.runs.insert(rid.to_owned(), runs.runs);
+                        let mut list = runs.runs;
+                        if self.routines.selected_routine.as_deref() == Some(rid) {
+                            let kept = self.routines.selected_outside(&list);
+                            list.extend(kept);
+                        }
+                        self.routines.runs.insert(rid.to_owned(), list);
                         if self.routines.page == RoutinesPage::Log
+                            && self.routines.awaiting_run.is_none()
                             && self.routines.selected_routine.as_deref() == Some(rid)
                             && self.routines.selected_run_record().is_none()
                         {

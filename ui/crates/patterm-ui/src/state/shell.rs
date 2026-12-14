@@ -135,11 +135,22 @@ impl NotificationItem {
     }
 }
 
+/// One run by id, on the paired host that owns it (`getAutomationRun(runId, host)`).
+fn notification_report_path(report: &str, host: Option<&str>) -> String {
+    let mut path = format!("/api/automation-runs/{}", super::url_encode_component(report));
+    if let Some(host) = host {
+        path.push_str(&format!("?host={}", super::url_encode_component(host)));
+    }
+    path
+}
+
 /// The pages a notification's `url` may open (`notification_url` in the server, host-qualified
 /// by the relay). Anything else opens nothing: a URL is never handed to the platform.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NotificationTarget {
     Routines {
+        /// The paired host the relay names for a run it qualified.
+        host: Option<String>,
         report: Option<String>,
         run: Option<String>,
         automation: Option<String>,
@@ -202,6 +213,7 @@ pub fn notification_target(url: &str) -> Option<NotificationTarget> {
     let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
     Some(match segments.as_slice() {
         ["routines"] => NotificationTarget::Routines {
+            host: param("host"),
             report: param("report"),
             run: param("run"),
             automation: param("automation"),
@@ -872,6 +884,10 @@ struct NotificationFeed {
     window_focus: Option<bool>,
     /// When the current focus loss was first seen, while it settles.
     blur_at: Option<f64>,
+    /// The report a notification opened by id, `(request, run id)`; a reply for any other
+    /// request is dropped.
+    report: Option<(u64, String)>,
+    report_fetch: u64,
     /// Read-on-view writes sent, so a repeat is observable.
     viewed_reads: u32,
     /// What the focused window showed when it was last marked read.
@@ -1954,6 +1970,10 @@ impl AppState {
         feed.state_dirty = false;
         feed.read_locally.clear();
         feed.read_all = None;
+        // A report fetch dies with the socket: say so rather than leave the page waiting.
+        if feed.report.take().is_some() && self.routines.awaiting_run.take().is_some() {
+            self.routines.error = Some("The report could not be loaded.".into());
+        }
         // Presence belongs to the socket: the next one hears it afresh.
         feed.presence = None;
         feed.blur_at = None;
@@ -2026,6 +2046,26 @@ impl AppState {
             .map(|r| (r.automation_id.clone(), r.id.clone()))
     }
 
+    /// Opens Reports on a run the client has not loaded, fetched by id from its host
+    /// (`getAutomationRun` in `RoutinesPage.vue`). Nothing is selected until it arrives, and
+    /// a failure says so: another report never stands in for it.
+    fn fetch_notification_report(&mut self, report: String, host: Option<&str>) {
+        self.open_routine_log(None);
+        self.routines.selected_run = None;
+        let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) else {
+            self.routines.error = Some("The report could not be loaded.".into());
+            return;
+        };
+        let feed = &mut self.shell.notif;
+        feed.report_fetch = feed.report_fetch.wrapping_add(1);
+        feed.report = Some((feed.report_fetch, report.clone()));
+        self.routines.awaiting_run = Some(report.clone());
+        net.send(NetCommand::HttpGet {
+            id: format!("notifications:report:{}", feed.report_fetch),
+            path: notification_report_path(&report, host),
+        });
+    }
+
     /// The routes `notification_url` makes, opened the way Rune shows them.
     pub fn open_notification_page(&mut self, target: NotificationTarget) {
         match target {
@@ -2092,19 +2132,21 @@ impl AppState {
                 self.open_settings(section);
             }
             NotificationTarget::Routines {
+                host,
                 report,
                 run,
                 automation,
             } => {
                 self.enter_mobile_detail();
                 self.open_tab(Tab::Routines);
+                self.shell.notif.report = None;
                 if let Some(report) = report {
-                    match self.notification_run(|r| r.id == report) {
+                    match self
+                        .notification_run(|r| r.id == report)
+                        .filter(|_| host.is_none())
+                    {
                         Some((automation, run)) => self.open_routine_run(&automation, &run),
-                        None => {
-                            self.open_routine_log(None);
-                            self.routines.selected_run = Some(report);
-                        }
+                        None => self.fetch_notification_report(report, host.as_deref()),
                     }
                 } else if let Some(run) = run {
                     match self.notification_run(|r| r.process_id.as_deref() == Some(run.as_str())) {
@@ -2864,6 +2906,36 @@ impl AppState {
                     self.shell.notif.viewed = None;
                 }
             }
+            "report" => {
+                let Some((_, report)) = self
+                    .shell
+                    .notif
+                    .report
+                    .take_if(|(fetch, _)| rest.parse().ok() == Some(*fetch))
+                else {
+                    return;
+                };
+                // The page moved on (another report, the list, a filter): leave it be.
+                if self.routines.awaiting_run.as_deref() != Some(report.as_str()) {
+                    return;
+                }
+                self.routines.awaiting_run = None;
+                match result
+                    .filter(|_| ok)
+                    .and_then(|v| serde_json::from_value::<AutomationRunRecord>(v.clone()).ok())
+                {
+                    Some(run) => {
+                        let (automation, id) = (run.automation_id.clone(), run.id.clone());
+                        let runs = self.routines.runs.entry(automation.clone()).or_default();
+                        if runs.iter().all(|r| r.id != id) {
+                            runs.push(run);
+                        }
+                        self.routines.error = None;
+                        self.open_routine_run(&automation, &id);
+                    }
+                    None => self.routines.error = Some("The report could not be loaded.".into()),
+                }
+            }
             // Presence and read-on-view are advisory: a failure is not retried.
             _ => {}
         }
@@ -3376,11 +3448,78 @@ mod project_tests {
         assert_eq!(state.shell.notif.presence, Some((true, true)), "reported again after reconnect");
         assert_eq!(state.shell.notif.viewed_reads, 2, "the page is read on the new socket");
 
-        // Only the server's own routes open anything.
         use NotificationTarget as T;
+        // A report older than the cached page is fetched by id on its host, and nothing
+        // stands in for it meanwhile: not the newest run, not after a refreshed list.
+        let run = |id: &str| {
+            json!({
+                "id": id, "automation_id": "auto_a", "scheduled_for": "2026-12-01T10:00:00Z",
+                "started_at": null, "reported_at": null, "finished_at": null, "duration_ms": null,
+                "status": "reported", "outcome": null, "output": null, "state_changed": false,
+                "report_status": null, "needs_you": false, "excerpt": null, "report": "old",
+                "live": false, "session_id": null, "process_id": null, "project_id": null,
+            })
+        };
+        let latest = json!({ "runs": [run("run_new")] });
+        state.on_routines_reply("routines:log", true, Some(latest.clone()), None);
+        state.open_notification_page(T::Routines {
+            host: Some("work".into()),
+            report: Some("run_old".into()),
+            run: None,
+            automation: None,
+        });
+        assert_eq!(
+            notification_report_path("run_old", Some("work")),
+            "/api/automation-runs/run_old?host=work"
+        );
+        assert_eq!(state.routines.awaiting_run.as_deref(), Some("run_old"));
+        assert_eq!(state.routines.selected_run, None, "no other report while it loads");
+        state.on_routines_reply("routines:log", true, Some(latest.clone()), None);
+        assert_eq!(state.routines.selected_run, None, "a refreshed list does not stand in");
+        let report = state.shell.notif.report_fetch;
+        state.apply_shell_rpc(&format!("notifications:report:{}", report - 1), true, Some(run("run_x")), None);
+        assert_eq!(state.routines.selected_run, None, "a stale request's reply is dropped");
+        state.apply_shell_rpc(&format!("notifications:report:{report}"), true, Some(run("run_old")), None);
+        assert_eq!(state.routines.selected_run.as_deref(), Some("run_old"));
+        assert_eq!(state.routines.selected_routine.as_deref(), Some("auto_a"));
+        state.on_routines_reply("routines:runs:auto_a", true, Some(latest.clone()), None);
+        assert_eq!(
+            state.routines.selected_run_record().map(|r| r.id.as_str()),
+            Some("run_old"),
+            "the automation's newest runs keep the opened report"
+        );
+        // A failure says so and selects nothing; a reply after the page moved on is ignored.
+        state.open_notification_page(T::Routines {
+            host: None,
+            report: Some("run_gone".into()),
+            run: None,
+            automation: None,
+        });
+        let report = state.shell.notif.report_fetch;
+        state.apply_shell_rpc(&format!("notifications:report:{report}"), false, None, Some("404".into()));
+        assert_eq!(state.routines.selected_run, None);
+        assert!(state.routines.error.is_some(), "the failure is shown");
+        state.open_notification_page(T::Routines {
+            host: None,
+            report: Some("run_late".into()),
+            run: None,
+            automation: None,
+        });
+        let report = state.shell.notif.report_fetch;
+        state.open_routines_list();
+        state.apply_shell_rpc(&format!("notifications:report:{report}"), true, Some(run("run_late")), None);
+        assert_eq!(state.routines.selected_run, None, "the list stays open");
+        assert_eq!(state.routines.page, crate::state::routines::RoutinesPage::List);
+
+        // Only the server's own routes open anything.
         assert_eq!(
             notification_target("/routines?host=work&report=run%3A7"),
-            Some(T::Routines { report: Some("run:7".into()), run: None, automation: None })
+            Some(T::Routines {
+                host: Some("work".into()),
+                report: Some("run:7".into()),
+                run: None,
+                automation: None,
+            })
         );
         assert_eq!(notification_target("/settings?tab=about"), Some(T::Settings(Some("about".into()))));
         assert_eq!(notification_target("/bots/work%3Aassistant"), Some(T::Bot("work:assistant".into())));
