@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Rune's Automations page has Vue's Host select. Choose a connected host that shares its agents to list, edit and delete its automations and read its run reports. Run now is offered for this host only. Notifications from that host open its page. Edits go only to the host shown in the dialog, and nothing is sent when it's offline.
+- Rune's Automations page has Vue's Host select. Choose a connected host that shares its agents to list, edit and delete its automations and read its run reports. Run now runs a connected host's automation on that host, from its own page only. Notifications from that host open its page. Edits go only to the host shown in the dialog, and nothing is sent when it's offline.
 - Rune's Settings › MCP servers can show and manage a connected host's servers, through the host picker as in Vue. Changes go only to the host the page or dialog was opened for, and never to this host instead.
 - Rune's Usage page has Vue's Host select, so you can read a connected host's usage. A host that goes offline stays selected and shows its error instead of this host's figures.
 - In Rune, open a local agent's browser before it has started, from **+** beside its context chips or the **⋯** sheet on a phone. Viewing it starts nothing; Chrome starts only when you open a page there as the agent's controller. A stopped browser isn't polled for frames; they resume once it runs.
