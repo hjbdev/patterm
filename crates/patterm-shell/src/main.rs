@@ -43,6 +43,10 @@ enum UserEvent {
         has_image: bool,
     },
     Title(String),
+    ClipboardImage {
+        id: u64,
+        image: desktop::ClipboardImage,
+    },
 }
 
 /// The release version from the install's `BUILD`, two levels above
@@ -203,6 +207,26 @@ fn main() -> Result<()> {
                 );
             }
             Event::UserEvent(UserEvent::Title(text)) => window.set_title(&text),
+            Event::UserEvent(UserEvent::Bridge(Message::ReadClipboardImage { id })) => {
+                let reply = clipboard.clone();
+                desktop::read_clipboard_image(move |image| {
+                    let _ = reply.send_event(UserEvent::ClipboardImage { id, image });
+                });
+            }
+            Event::UserEvent(UserEvent::ClipboardImage { id, image }) => {
+                let detail = match image {
+                    desktop::ClipboardImage::Image { mime, data } => serde_json::json!({
+                        "id": id,
+                        "mime": mime,
+                        "data": gtk::glib::base64_encode(&data).as_str(),
+                    }),
+                    desktop::ClipboardImage::TooLarge => {
+                        serde_json::json!({ "id": id, "tooLarge": true })
+                    }
+                    desktop::ClipboardImage::None => serde_json::json!({ "id": id }),
+                };
+                dispatch(&webview, "clipboard-image", detail);
+            }
             Event::UserEvent(UserEvent::Bridge(Message::Notify(notification))) => {
                 if notification.urgency == Urgency::High {
                     window.request_user_attention(Some(UserAttentionType::Critical));

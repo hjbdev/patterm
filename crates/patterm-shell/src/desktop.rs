@@ -14,6 +14,7 @@ pub enum Message {
     Badge { count: u32 },
     ReadClipboard { id: u64 },
     WriteClipboard { text: String },
+    ReadClipboardImage { id: u64 },
 }
 
 #[derive(Debug, Deserialize)]
@@ -87,6 +88,68 @@ pub fn read_clipboard(reply: impl FnOnce(String, bool) + 'static) {
             None => reply(String::new(), clipboard.wait_is_image_available()),
         }
     });
+}
+
+/// The largest clipboard image handed to the page. The server takes 10 MiB for
+/// anything but video, so a larger image could never upload.
+const MAX_CLIPBOARD_IMAGE: usize = 10 * 1024 * 1024;
+
+/// Image types the composer attaches as they are, most preferred first.
+const CLIPBOARD_IMAGE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+pub enum ClipboardImage {
+    Image { mime: &'static str, data: Vec<u8> },
+    TooLarge,
+    None,
+}
+
+// The bytes stay out of logs: only the type and size.
+impl std::fmt::Debug for ClipboardImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Image { mime, data } => write!(f, "Image({mime}, {} bytes)", data.len()),
+            Self::TooLarge => f.write_str("TooLarge"),
+            Self::None => f.write_str("None"),
+        }
+    }
+}
+
+/// The clipboard's image, as the owning application offers it: WebKitGTK gives a
+/// page's paste event nothing for an image-only clipboard. The bytes are never
+/// decoded here, and an image over the limit is refused by its length before
+/// it is copied out of GTK. `bridge.js` asks only during a trusted paste.
+pub fn read_clipboard_image(reply: impl FnOnce(ClipboardImage) + 'static) {
+    let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+    clipboard.request_contents(
+        &gtk::gdk::Atom::intern("TARGETS"),
+        move |clipboard, targets| {
+            let offered: Vec<String> = targets
+                .targets()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|atom| atom.name().to_string())
+                .collect();
+            let Some(mime) = CLIPBOARD_IMAGE_TYPES
+                .into_iter()
+                .find(|mime| offered.iter().any(|offer| offer == mime))
+            else {
+                return reply(ClipboardImage::None);
+            };
+            clipboard.request_contents(&gtk::gdk::Atom::intern(mime), move |_, contents| {
+                let length = usize::try_from(contents.length()).unwrap_or(0);
+                reply(if length == 0 {
+                    ClipboardImage::None
+                } else if length > MAX_CLIPBOARD_IMAGE {
+                    ClipboardImage::TooLarge
+                } else {
+                    ClipboardImage::Image {
+                        mime,
+                        data: contents.data(),
+                    }
+                });
+            });
+        },
+    );
 }
 
 /// Terminal copies arrive as server events, outside a key press, where

@@ -138,11 +138,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     palette::mount(s, kit, h, mobile, &mut layer);
     use crate::state::shell::Feedback;
     let notice = match &s.shell.feedback {
-        Some((Feedback::LinkCopied, _)) => Some("Link copied"),
-        Some((Feedback::Saved, _)) if s.tab == Tab::Settings => Some("Saved"),
+        Some((Feedback::LinkCopied, _)) => Some(("Link copied", &icons::CHECK)),
+        Some((Feedback::PasteTooLarge, _)) => {
+            Some(("That image is too large to paste", &icons::ALERT_TRIANGLE))
+        }
+        Some((Feedback::Saved, _)) if s.tab == Tab::Settings => Some(("Saved", &icons::CHECK)),
         _ => None,
     };
-    if let Some(label) = notice {
+    if let Some((label, glyph)) = notice {
         let c = theme::c();
         layer.push(motion::reveal(
             row().key(format!("feedback-{label}"))
@@ -150,7 +153,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .role("status").label(label).inert()
                 .radius(r::FULL).fill(c.popover).border(1.0, c.border)
                 .px(12.0).h(32.0).center_y().gap(6.0)
-                .child(icon(&icons::CHECK, 14.0).color(c.primary))
+                .child(icon(glyph, 14.0).color(c.primary))
                 .child(text(label).font(ty::compact()).color(c.primary)),
             -3.0,
         ));

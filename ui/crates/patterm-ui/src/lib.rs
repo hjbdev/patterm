@@ -9,6 +9,7 @@ pub mod figure;
 pub mod history;
 pub mod motion;
 pub mod net;
+pub mod shell_clipboard;
 pub mod state;
 pub mod terminal;
 pub mod theme;
@@ -404,6 +405,7 @@ fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
         families: rune_theme_opencode::FAMILIES,
         setup: Some(|s: &mut AppState, waker: Waker| {
             s.images = rune::ImageCache::new(waker.clone());
+            shell_clipboard::set_waker(waker.clone());
             s.figure.set_waker(waker);
         }),
         poll: Some(|s: &mut AppState, now: f64, tx: &mut Tx| s.poll(now, tx)),

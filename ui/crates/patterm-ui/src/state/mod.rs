@@ -172,6 +172,8 @@ pub struct AppState {
     warm: warm::Warm,
     pub startup: PhoneStartup,
     pub link_menu: Option<String>,
+    /// An image paste the desktop shell is reading for a composer (`shell_clipboard`).
+    pub shell_paste: Option<crate::shell_clipboard::Pending>,
     pub server_url: String,
     pub conn: ConnState,
     pub conn_detail: String,
@@ -343,6 +345,7 @@ impl AppState {
         Self {
             startup: PhoneStartup::default(),
             link_menu: None,
+            shell_paste: None,
             server_url: default_server_url(),
             conn: ConnState::Connecting,
             conn_detail: "Connecting...".into(),
@@ -624,6 +627,7 @@ impl AppState {
         Self {
             startup: PhoneStartup::default(),
             link_menu: None,
+            shell_paste: None,
             server_url: default_server_url(),
             conn: ConnState::Demo,
             conn_detail: "Offline Demo".into(),
@@ -772,6 +776,7 @@ impl AppState {
                 changed = true;
             }
         }
+        changed |= self.shell_paste_poll();
         if let Some((_, deadline)) = &mut self.shell.feedback {
             let until = *deadline.get_or_insert(now + 1.3);
             if now >= until {
