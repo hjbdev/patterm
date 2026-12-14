@@ -623,13 +623,21 @@ pub fn mention_match(name: &str, query: &str) -> Option<std::ops::Range<usize>> 
     if query.is_empty() {
         return None;
     }
-    let lower = name.to_lowercase();
-    // Lowercasing can change byte lengths; only highlight when it does not.
-    if lower.len() != name.len() {
-        return None;
+    // Lowercasing can change a character's byte length (`İ`, `ẞ`), which would shift every
+    // later offset; only highlight when each character keeps its length, so offsets into the
+    // folded name are offsets into `name`. Filtering still matches such names.
+    let mut lower = String::with_capacity(name.len());
+    for ch in name.chars() {
+        let start = lower.len();
+        lower.extend(ch.to_lowercase());
+        if lower.len() - start != ch.len_utf8() {
+            return None;
+        }
     }
-    let start = lower.find(&query.to_lowercase())?;
-    Some(start..start + query.len())
+    let query = query.to_lowercase();
+    let start = lower.find(&query)?;
+    let range = start..start + query.len();
+    name.get(range.clone()).map(|_| range)
 }
 
 /// `rankCommands` for mention rows: exact, prefix, word boundary, then any substring; shorter

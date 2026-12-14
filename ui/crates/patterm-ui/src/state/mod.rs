@@ -812,7 +812,7 @@ impl AppState {
         if self.startup.applied_layout.replace(phone) == Some(phone) {
             return;
         }
-        if phone && self.mobile_screen == MobileScreen::Home {
+        if self.passive_library() {
             self.release_library_agent();
         } else if self.conn == ConnState::Live
             && self.startup.ready
@@ -831,7 +831,8 @@ impl AppState {
             .phone
             .get()
             .unwrap_or(cfg!(target_os = "android"))
-            && self.mobile_screen == MobileScreen::Home
+            // The phone's Bots tab hides the agent thread as fully as the library does.
+            && (self.mobile_screen == MobileScreen::Home || self.tab == Tab::Bots)
     }
 
     fn release_library_agent(&mut self) {
@@ -2637,6 +2638,17 @@ mod tests {
         assert!(s.conversation.subscription.is_empty());
         assert_eq!(s.selected_session_id.as_ref(), Some(&session.id));
         s.select_session(&session.id);
+        // The phone's Bots tab hides the thread: release it, and keep rebinds from reclaiming it.
+        s.open_mobile_section(MobileSection::Bots);
+        assert!(s.subscribed_agent_process.is_none());
+        s.rebind_live_subscriptions();
+        assert!(s.subscribed_agent_process.is_none());
+        s.open_mobile_section(MobileSection::Threads);
+        s.select_session(&session.id);
+        assert_eq!(
+            s.subscribed_agent_process.as_ref(),
+            Some(&session.process_id)
+        );
         s.open_tab(Tab::ProjectPages);
         s.open_mobile_section(MobileSection::Projects);
         assert!(s.subscribed_agent_process.is_none());

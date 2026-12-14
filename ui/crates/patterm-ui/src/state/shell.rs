@@ -1548,6 +1548,10 @@ impl AppState {
                 let already = self.shell.mobile_section == section;
                 self.shell.mobile_section = section;
                 self.tab = Tab::Bots;
+                // Stop controlling the thread the Bots tab now hides.
+                if self.passive_library() && self.subscribed_agent_process.is_some() {
+                    self.release_library_agent();
+                }
                 self.ensure_bots_loaded();
                 if already || (self.bots.selected().is_none() && self.shell.active_bot().is_none()) {
                     self.shell.bot_picker_open = true;

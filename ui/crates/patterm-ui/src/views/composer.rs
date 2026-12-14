@@ -1554,6 +1554,17 @@ mod tests {
             crate::state::conversation::mention_match("cargo-check", "car"),
             Some(0..3)
         );
+        // Case folding that changes byte lengths only drops the highlight, never panics.
+        for query in ["i", "s", "stra", "e"] {
+            assert_eq!(
+                crate::state::conversation::mention_match("İstanbul / STRAẞE", query),
+                None
+            );
+        }
+        assert_eq!(
+            crate::state::conversation::mention_match("Ünïcode Bot", "BOT"),
+            Some(10..13)
+        );
 
         // `mentionLaunchers`: presets for installed harnesses, then the harnesses. A preset
         // name another preset shares (the demo's per-harness "Default") carries its harness.
