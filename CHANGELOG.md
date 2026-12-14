@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Tagged releases include a signed Android ARM64 APK (`patterm-<version>-android-arm64.apk`) and its checksum once release signing is set up. The APK's checksum is also in the signed manifest. Without the signing secrets a release still publishes, minus the APK, and the workflow warns about it. A development or unsigned APK is never attached.
+- Android version codes come from the release version (0.9.0-beta.3 is 900203), so each release upgrades over the previous one.
+
+### Changed
+
+- Release APKs use a dedicated release key. To install one, uninstall a development build (up to build 15) first. This erases the app's saved server, sign-in and encrypted previews. Nothing on the server is affected.
+
 ## [0.9.0-beta.2] - 2026-12-14
 
 ### Added

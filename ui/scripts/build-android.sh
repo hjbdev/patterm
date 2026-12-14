@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 # Build a sideloadable development APK. Never installs it or contacts a server.
+# UNSIGNED=1 stops after zipalign and writes patterm-<abi>-unsigned.apk for the
+# release workflow, which signs it with the release key. VERSION_NAME and
+# VERSION_CODE override the manifest's development values.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${ANDROID_HOME:?Set ANDROID_HOME to the Android SDK}"
@@ -19,6 +22,13 @@ cc="$bin/${target}26-clang"
 export "CC_$env_target=$cc" "CXX_$env_target=$cc++" "AR_$env_target=$bin/llvm-ar"
 export "CARGO_TARGET_${env_target^^}_LINKER=$cc"
 export CARGO_INCREMENTAL=0
+version_args=()
+if [[ -n "${VERSION_NAME:-}${VERSION_CODE:-}" ]]; then
+    [[ "${VERSION_CODE:-}" =~ ^[1-9][0-9]{0,9}$ && -n "${VERSION_NAME:-}" ]] \
+        || { echo "Set both VERSION_NAME and a positive VERSION_CODE" >&2; exit 1; }
+    version_args=(--version-name "$VERSION_NAME" --version-code "$VERSION_CODE" --replace-version)
+fi
+if command -v mbx >/dev/null 2>&1; then cargo=(mbx); else cargo=(cargo); fi
 
 out="$PWD/target/android"
 mkdir -p "$out"
@@ -27,7 +37,7 @@ trap 'rm -rf -- "$tmp"' EXIT
 mkdir -p "$tmp"/{dex,res/drawable-nodpi,assets}
 
 # Resolve the Kotlin host from the same locked git checkout as the Rust library.
-mbx build --locked --release --lib --target "$target" --message-format=json-render-diagnostics >"$tmp/build.json"
+"${cargo[@]}" build --locked --release --lib --target "$target" --message-format=json-render-diagnostics >"$tmp/build.json"
 artifact() {
     python3 - "$tmp/build.json" "$1" <<'PY'
 import json, sys
@@ -72,7 +82,7 @@ if [[ -d "$KOTLIN_HOME/license" ]]; then
 fi
 "$tools/aapt2" compile --dir "$tmp/res" -o "$tmp/res.zip"
 "$tools/aapt2" link -I "$platform" --manifest android/AndroidManifest.xml \
-    -A "$tmp/assets" -o "$tmp/app.apk" "$tmp/res.zip"
+    "${version_args[@]}" -A "$tmp/assets" -o "$tmp/app.apk" "$tmp/res.zip"
 python3 - "$tmp" "$abi" <<'PY'
 from pathlib import Path
 import sys, zipfile
@@ -83,6 +93,13 @@ with zipfile.ZipFile(root / 'app.apk', 'a', compression=zipfile.ZIP_DEFLATED) as
     apk.write(root / 'libpatterm_ui.so', f'lib/{sys.argv[2]}/libpatterm_ui.so')
 PY
 "$tools/zipalign" -P 16 -f 4 "$tmp/app.apk" "$tmp/aligned.apk"
+if [[ "${UNSIGNED:-}" == 1 ]]; then
+    apk="$out/patterm-$abi-unsigned.apk"
+    "$tools/zipalign" -c -P 16 4 "$tmp/aligned.apk"
+    mv "$tmp/aligned.apk" "$apk"
+    sha256sum "$apk"
+    exit 0
+fi
 # Keep the development identity across rebuilds. Never use a release key here.
 keys="${XDG_DATA_HOME:-$HOME/.local/share}/patterm-android-dev"
 mkdir -p -m 700 "$keys"

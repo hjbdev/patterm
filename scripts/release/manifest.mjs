@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // Writes the release manifest that install.sh and update checks read.
 // Usage: manifest.mjs <version> <commit> <package.sha256>...
-// Packages are the Linux tarballs and the Windows and macOS zips.
+// Packages are the Linux tarballs, the Windows and macOS zips and the Android APK.
+// Update checks only read linux-, macos- and windows- keys, so android-arm64 is
+// there to put the APK's checksum under the manifest signature.
 // The JSON is flat with one key per line, so install.sh can read it with sed.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,7 +23,7 @@ const manifest = {
 for (const file of checksums.sort()) {
   const [sha256, name] = fs.readFileSync(file, 'utf8').trim().split(/\s+/);
   const escaped = version.replaceAll('.', '\\.');
-  const platform = new RegExp(`^patterm-${escaped}-(?:(linux-(?:x64|arm64))\\.tar\\.gz|(macos-(?:x64|arm64)|windows-x64)\\.zip)$`).exec(path.basename(name ?? ''))?.slice(1).find(Boolean);
+  const platform = new RegExp(`^patterm-${escaped}-(?:(linux-(?:x64|arm64))\\.tar\\.gz|(macos-(?:x64|arm64)|windows-x64)\\.zip|(android-arm64)\\.apk)$`).exec(path.basename(name ?? ''))?.slice(1).find(Boolean);
   if (!platform || !/^[0-9a-f]{64}$/.test(sha256)) throw new Error(`Unexpected checksum file ${file}`);
   manifest[platform] = name;
   manifest[`${platform}-sha256`] = sha256;
