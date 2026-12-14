@@ -58,13 +58,21 @@ The release environment needs four secrets and one variable:
 
 If none of them are set, the release publishes without an APK. That holds even if the `android` job failed. The workflow emits a warning and says so in the job summary. Once signing is configured, the release fails closed. A missing APK fails it, and so do a partial configuration and any failed check. A signed APK that doesn't match `ANDROID_RELEASE_CERT_SHA256` also stops publishing. An unsigned or development-signed APK is never attached.
 
-Create the release key offline on a trusted machine, not in CI, and keep an encrypted backup outside GitHub. Every future update must be signed with this key. If it is lost, users have to uninstall and lose their local state again.
+Create the release key on a trusted machine, not in CI. Every future update must be signed with this key. If it is lost, users have to uninstall and lose their local state again.
+
+The root `justfile` keeps the key in Vaultwarden and nowhere else. It needs [just](https://just.systems), the Bitwarden CLI `bw` (pointed at your server with `bw config server`), `jq`, `keytool` from a JDK (on PATH or in `JAVA_HOME`) and `gh`. Running `just` lists the recipes and changes nothing.
 
 ```sh
-keytool -genkeypair -keystore patterm-release.p12 -storetype PKCS12 -alias patterm-release \
-    -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=Patterm Release"
-keytool -list -v -keystore patterm-release.p12 | grep SHA256:
+just android-key-create                  # or: just android-key-import path/to/existing.p12 [alias]
+just android-key-show                    # metadata only: alias, certificate SHA-256, size
+just android-release-upload              # asks you to type "upload" first
 ```
+
+`android-key-create` makes a PKCS#12 key (RSA 4096, alias `patterm-release`, a random 256-bit password), stores it, reads it back and checks it. `android-key-import` prompts for the keystore and key passwords and leaves the original file as it is. Both refuse if Vaultwarden already has the item, so they never replace a stored key. They also refuse the development key, and keystores too large for a Vaultwarden note (over 7,000 base64 characters; a 4096-bit key is about 5,700).
+
+Vaultwarden keeps everything in one login item, `Patterm Android release key` (override with `PATTERM_ANDROID_VAULT_ITEM`). The username is the alias and the password is the keystore password. A hidden `key-password` field holds the key password, a `cert-sha256` field the certificate, and the notes the keystore in base64. Every recipe stops if more than one item has that name. Nothing is kept locally: the keystore is decoded only into a private temporary directory, under `$XDG_RUNTIME_DIR` when it exists, and that directory is deleted on exit. Secrets reach `bw`, `gh` and `keytool` through stdin and per-command environment variables, never on a command line. A vault a recipe unlocked is locked again when it finishes.
+
+`android-release-upload` checks the stored key before it sends anything. The key must open with both passwords, match its `cert-sha256` and not be the development key. It refuses if the `release` environment already names a different certificate, or holds `ANDROID_RELEASE_*` secrets without the certificate variable. Replace a release key in GitHub by hand, and only deliberately. Otherwise it sets the four secrets from stdin and the variable. Re-running it with the same key is safe.
 
 ### Moving from a development build
 
