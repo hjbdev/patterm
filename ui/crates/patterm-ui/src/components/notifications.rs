@@ -3,7 +3,10 @@
 //! `NotificationHistory.vue` (Penpot Page 03).
 
 use patterm_protocol::notifications::{NotificationKind as RecordKind, NotificationUrgency};
-use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, spacer, text};
+use rune::{
+    Color, El, Icon, IntersectionEntry, IntersectionSpec, ScrollSpec, col, el, icon, row, spacer,
+    text,
+};
 
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::routines::parse_iso;
@@ -358,6 +361,21 @@ pub fn tray_list(s: &AppState, key: &str, prefix: &str) -> El {
         .scroll(ScrollSpec::default())
         .on_scroll_tail_gap_if(200.0, |st: &mut AppState, far| st.notifications_near_end(!far))
         .children(tray_items_prefixed(s, false, prefix))
+}
+
+/// The list's end marker (`sentinel` in `NotificationHistory.vue`): while older pages
+/// remain, it pages them in once it comes within `200px` of the `root` scroll viewport.
+pub fn tray_sentinel(s: &AppState, prefix: &str, root: &str) -> Option<El> {
+    s.shell.notifications_more().then(|| {
+        el().key(format!("{prefix}-sentinel")).w_full().h(1.0).on_intersection(
+            IntersectionSpec::new()
+                .root(root.to_owned())
+                .root_margin([200.0, 0.0, 200.0, 0.0]),
+            |st: &mut AppState, entry: IntersectionEntry, _tx: &mut rune::Tx| {
+                st.notifications_near_end(entry.is_intersecting);
+            },
+        )
+    })
 }
 
 /// One `TabsTrigger` (`h-6 px-2 text-xs`) in the All / Unread list.

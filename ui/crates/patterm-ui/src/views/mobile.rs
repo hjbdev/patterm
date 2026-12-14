@@ -2021,24 +2021,19 @@ fn bot_picker_sheet(s: &AppState, bottom_pad: f32) -> El {
     )
 }
 
-/// The phone sheet's list height: the sheet body's `max_h(440)` less the header row.
-const NOTIF_SHEET_LIST_H: f32 = 384.0;
-
-/// The phone's `NotificationHistory` drawer: All / Unread and Mark all read above the list,
-/// which pages older records in as it scrolls, as the desktop popover's does. Like Vue's
-/// fixed-height drawer, the list has a fixed height: a scroll viewport sizes from its
-/// parent, never its rows, so without one it collapses and its rows take no taps.
+/// The phone's `NotificationHistory` drawer: All / Unread and Mark all read above the rows.
+/// The rows sit in the sheet's own scroll (a scroll nested in it lays out with no height and
+/// takes no taps), and a sentinel at their end pages older records in as it nears view.
 fn notification_sheet(s: &AppState, bottom_pad: f32) -> El {
-    let header = components::notification_list_header(s, false).px(0.0);
-    let list = components::notification_list(s, "notif-sheet-list", "notif")
-        .grow(0.0)
-        .h(NOTIF_SHEET_LIST_H);
+    let mut body = vec![components::notification_list_header(s, false).px(0.0)];
+    body.extend(components::tray_items(s, true));
+    body.extend(components::notification_sentinel(s, "notif-sheet", "mobile-notifications-scroll"));
     components::bottom_sheet(
         "mobile-notifications",
         "Notifications",
         bottom_pad,
         |st: &mut AppState| st.shell.notification_tray_open = false,
-        [header, list],
+        body,
     )
 }
 
@@ -2264,8 +2259,8 @@ mod tests {
         for key in ["notif-tab-all", "notif-tab-unread", "notif-mark-all", "notif-notif_turn"] {
             assert!(find(&rt, key).is_some(), "{key} in the phone sheet");
         }
-        let list = find(&rt, "notif-sheet-list").expect("sheet list").target;
-        assert!((list[3] - super::NOTIF_SHEET_LIST_H).abs() < 0.5, "the list keeps its height: {list:?}");
+        let row = find(&rt, "notif-notif_turn").expect("row").target;
+        assert!(row[3] > 0.0, "the row is laid out: {row:?}");
         tap(&mut rt, "notif-notif_turn");
         assert!(!rt.state.shell.notification_tray_open, "opening a row closes the sheet, as in Vue");
         assert!(rt.state.shell.notifications.iter().all(|n| n.id != "notif_turn" || !n.unread()));
