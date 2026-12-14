@@ -17,7 +17,7 @@ use rune::{Color, El, LoopSpec, ScrollSpec, TextStyle, col, el, icon, row, space
 use rune_kit::{Kit, TextInput};
 
 use crate::components::forms;
-use crate::ds::{r, sz, ty};
+use crate::ds::{r, ty};
 use crate::motion;
 use crate::state::AppState;
 use crate::state::conversation::{
