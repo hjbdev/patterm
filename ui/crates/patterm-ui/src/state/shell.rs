@@ -407,6 +407,10 @@ pub struct ShellUiState {
     pub sidebar_mode: SidebarMode,
     /// The desktop sidebar is folded away to the rail.
     pub sidebar_collapsed: bool,
+    /// The docked sidebar's preferred width (see `state::sidebar_width`).
+    pub sidebar_width: f32,
+    /// A pointer is dragging the sidebar's edge.
+    pub sidebar_resizing: bool,
     /// The bottom terminal drawer inside the workspace card (`useTerminalDrawer`).
     pub terminal_drawer_open: bool,
     /// The workbench tab a standalone page (Settings, Usage, Routines) returns to.
@@ -456,6 +460,8 @@ impl ShellUiState {
             wake_error: None,
             sidebar_mode: SidebarMode::Projects,
             sidebar_collapsed: false,
+            sidebar_width: super::sidebar_width::stored(),
+            sidebar_resizing: false,
             terminal_drawer_open: false,
             last_workbench_tab: Tab::Conversation,
             pending_drawer_process: None,
@@ -585,6 +591,8 @@ impl ShellUiState {
             wake_error: None,
             sidebar_mode: SidebarMode::Projects,
             sidebar_collapsed: false,
+            sidebar_width: crate::ds::sz::SIDEBAR_W,
+            sidebar_resizing: false,
             terminal_drawer_open: false,
             last_workbench_tab: Tab::Conversation,
             pending_drawer_process: None,
@@ -617,6 +625,7 @@ impl ShellUiState {
         self.project_dialog_id.clear();
         self.waking.clear();
         self.wake_error = None;
+        self.sidebar_resizing = false;
         self.terminal_drawer_open = false;
         self.last_workbench_tab = Tab::Conversation;
         self.pending_drawer_process = None;

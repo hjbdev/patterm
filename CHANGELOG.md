@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Rune's desktop sidebar resizes again, as in Vue: drag its edge, use the arrow keys, Home and End, or double-click to reset. Dragging well past the minimum folds it to the rail. In the browser the width is remembered per device.
+
 ## [0.9.0-beta.2] - 2026-12-14
 
 ### Added

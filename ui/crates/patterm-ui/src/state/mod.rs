@@ -12,6 +12,7 @@ pub mod palette;
 pub mod routines;
 pub mod settings;
 pub mod shell;
+pub mod sidebar_width;
 pub mod task_drawer;
 pub mod terminal;
 pub mod types;

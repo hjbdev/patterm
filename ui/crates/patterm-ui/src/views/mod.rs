@@ -187,6 +187,7 @@ fn inset_page(root: El, cx: &mut Cx<AppState>) -> El {
 
 fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
     let c = theme::c();
+    let window_w = cx.window_size().0;
     let mut root = row()
         .key("root-desktop")
         .w_full()
@@ -194,7 +195,7 @@ fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<
         .fill(c.frame)
         .hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)
         .child(mode_rail(s))
-        .children((!s.shell.sidebar_collapsed).then(|| sidebar::view(s, k, layer)))
+        .children((!s.shell.sidebar_collapsed).then(|| sidebar::view(s, k, window_w, layer)))
         .child(
             col()
                 .key("desktop-main-wrap")
@@ -206,7 +207,8 @@ fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<
                 .pr(8.0)
                 .child(workspace_card(s, k, cx, false, layer)),
         )
-        .child(context_sidebar::view(s, k, cx));
+        .child(context_sidebar::view(s, k, cx))
+        .children((!s.shell.sidebar_collapsed).then(|| sidebar::resize_handle(s, window_w)));
     if s.shell.notification_tray_open {
         root = root.child(components::notification_panel(s));
     }
@@ -2194,6 +2196,60 @@ mod verification {
         rt.pointer_down(x + w * 0.5, y + h * 0.5);
         rt.pointer_up(x + w * 0.5, y + h * 0.5);
         settle(rt);
+    }
+
+    #[test]
+    fn sidebar_edge_drags_to_resize_within_bounds_and_snaps_to_rail() {
+        use crate::ds::sz;
+        let mut rt = demo_rt(1280.0, 800.0);
+        let width = |rt: &Runtime<AppState>| find_live(rt, "sidebar-panel").unwrap().rect[2];
+        let edge = |rt: &Runtime<AppState>| {
+            let [x, y, w, h] = find_live(rt, "sidebar-resize").expect("resize handle").target;
+            (x + w * 0.5, y + h * 0.5)
+        };
+        let drag = |rt: &mut Runtime<AppState>, dx: f32| {
+            let (x, y) = edge(rt);
+            rt.pointer_move(x, y);
+            settle(rt);
+            rt.pointer_down(x, y);
+            for i in 1..=4 {
+                rt.pointer_move(x + dx * i as f32 / 4.0, y);
+                settle(rt);
+            }
+            rt.pointer_up(x + dx, y);
+            settle(rt);
+        };
+        assert_eq!(width(&rt), sz::SIDEBAR_W);
+        let handle = find_live(&rt, "sidebar-resize").unwrap();
+        assert_eq!(handle.role, "separator");
+
+        drag(&mut rt, 80.0);
+        assert_eq!(width(&rt), sz::SIDEBAR_W + 80.0, "dragging right widens the sidebar");
+        drag(&mut rt, 400.0);
+        assert_eq!(width(&rt), sz::SIDEBAR_MAX_W, "the maximum holds");
+        drag(&mut rt, sz::SIDEBAR_MIN_W - sz::SIDEBAR_MAX_W - 40.0);
+        assert_eq!(width(&rt), sz::SIDEBAR_MIN_W, "the minimum holds short of the snap");
+        assert!(!rt.state.shell.sidebar_collapsed);
+
+        // The window keeps 720 pt of workspace: a narrower window shows less of the preference.
+        drag(&mut rt, 200.0);
+        rt.set_viewport((1000.0, 800.0), 1.0);
+        settle(&mut rt);
+        assert_eq!(width(&rt), 1000.0 - 720.0);
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        settle(&mut rt);
+        let before = width(&rt);
+
+        // Dragging well past the minimum folds to the rail and keeps the width for later.
+        drag(&mut rt, -(before - sz::SIDEBAR_MIN_W + 80.0));
+        assert!(rt.state.shell.sidebar_collapsed);
+        assert!(find_live(&rt, "sidebar-resize").is_none());
+        click(&mut rt, "rail-show-sidebar");
+        assert_eq!(width(&rt), before, "showing it again restores the width");
+
+        // Phones have no docked sidebar, so no handle.
+        let phone = demo_rt(390.0, 844.0);
+        assert!(find_live(&phone, "sidebar-resize").is_none());
     }
 
     #[test]
