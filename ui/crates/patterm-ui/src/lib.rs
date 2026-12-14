@@ -513,7 +513,6 @@ fn wire_live_network(handle: rune::AppHandle<AppState>) {
                     let reorders = match &ev {
                         NetEvent::RpcReply { id, .. } => id.starts_with("workbench:"),
                         NetEvent::ServerPush { kind, .. } => kind == "workbench-patch",
-                        NetEvent::Cached { .. } => true,
                         _ => false,
                     };
                     let before = reorders.then(|| crate::views::sidebar::agent_list_order(st));
