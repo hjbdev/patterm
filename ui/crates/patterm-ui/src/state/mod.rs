@@ -7,6 +7,7 @@ pub mod conversation;
 pub mod diff;
 pub mod browser;
 pub mod gallery;
+pub mod hosts;
 pub mod images;
 pub mod palette;
 pub mod routines;
@@ -203,6 +204,8 @@ pub struct AppState {
     pub settings: settings::SettingsUiState,
     pub routines: routines::RoutinesUiState,
     pub usage: usage::UsageUiState,
+    /// `/api/hosts` has been asked for a page's host picker (`state::hosts`).
+    pub(crate) hosts_requested: bool,
 
     pub messages: Vec<ChatRow>,
     pub expanded_rows: HashSet<String>,
@@ -372,6 +375,7 @@ impl AppState {
             settings: settings::SettingsUiState::live(),
             routines: routines::RoutinesUiState::live(),
             usage: usage::UsageUiState::live(),
+            hosts_requested: false,
             messages: Vec::new(),
             expanded_rows: HashSet::new(),
             conversation_status: "idle".into(),
@@ -653,6 +657,7 @@ impl AppState {
             settings: settings::SettingsUiState::demo(),
             routines: routines::RoutinesUiState::demo(),
             usage: usage::UsageUiState::demo(),
+            hosts_requested: false,
             messages,
             expanded_rows: HashSet::new(),
             conversation_status: "streaming".into(),
@@ -1783,6 +1788,7 @@ impl AppState {
     /// guaranteeing zero demo composer text, transcripts, notifications, bots, or context leak.
     fn clear_demo_state_for_live(&mut self) {
         self.live_hydrated = true;
+        self.hosts_requested = false;
         self.projects.clear();
         self.sessions.clear();
         self.processes.clear();
