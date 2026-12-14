@@ -175,9 +175,11 @@ export default async function test(app) {
     return false;
   };
 
+  // Rune's a11y mirror drops the composer's textbox while it is focused (its real text
+  // input serves it), so reuse the box measured before the first focus. The composer
+  // grows upward from a fixed bottom, so that centre stays inside the editor.
   async function retype(text) {
-    const at = await editor.boundingBox();
-    await page.mouse.click(at.x + at.width / 2, at.y + at.height / 2);
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
     await page.keyboard.press("ControlOrMeta+a");
     await page.keyboard.press("Backspace");
     await until(async () => (await draft()) === "", `${client}: draft cleared before typing`);
