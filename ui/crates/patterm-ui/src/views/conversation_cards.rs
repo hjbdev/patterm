@@ -2162,8 +2162,18 @@ fn task_row(s: &AppState, task: &Task) -> El {
         ),
         None => open.child(spacer()),
     };
-    // Vue `canOpen`: a button that opens the drawer, else a plain row.
+    // Vue `canOpen`: a button that opens the drawer, else a plain row. Without a Stop, the
+    // chevron belongs to the button, so a tap on it opens the task too.
     if can_open {
+        if !task.stoppable {
+            open = open.child(
+                icon(&icons::CHEVRON_RIGHT, 14.0)
+                    .key(format!("task-chev-{}", task.id))
+                    .color(c.text_muted)
+                    .group_opacity(0.0, 1.0)
+                    .a11y_hidden(),
+            );
+        }
         let open_id = task.id.clone();
         open = open
             .role("button")
@@ -2206,13 +2216,6 @@ fn task_row(s: &AppState, task: &Task) -> El {
                 format!("Stop {}", task.label)
             })
             .group_opacity(0.0, 1.0),
-        )
-    } else if can_open {
-        line.child(
-            icon(&icons::CHEVRON_RIGHT, 14.0)
-                .color(c.text_muted)
-                .group_opacity(0.0, 1.0)
-                .a11y_hidden(),
         )
     } else {
         line
@@ -3007,6 +3010,20 @@ mod tests {
             let row = rect(&rt, &format!("task-{id}"));
             assert!((row[3] - super::TASK_ROW_H).abs() < 0.5, "{id}: {row:?}");
         }
+
+        // A real tap on Stop stops the task without opening it.
+        let [x, y, w, h] = rect(&rt, "task-stop-task_demo_1");
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+        assert!(rt.state.conversation.task_open.is_none(), "Stop does not open its task");
+        assert_eq!(rt.state.conversation.tasks()[0].status, patterm_protocol::conversation::TaskStatus::Stopped);
+        // Without a Stop, a tap on the chevron glyph opens the task.
+        let [x, y, w, h] = rect(&rt, "task-chev-task_demo_3");
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+        assert_eq!(rt.state.conversation.task_open.as_deref(), Some("task_demo_3"));
     }
 
     #[test]
