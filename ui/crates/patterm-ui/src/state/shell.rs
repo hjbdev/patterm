@@ -231,6 +231,9 @@ enum ViewedTarget {
 
 const NOTIFICATION_PAGE: u32 = 30;
 const PRESENCE_HEARTBEAT_S: f64 = 30.0;
+/// A focus loss shorter than this (a menu, a dialog, a window switch and back) sends
+/// no presence; reads stop at once regardless.
+const BLUR_SETTLE_S: f64 = 1.0;
 
 /// A pending confirmation shown before anything is closed.
 #[derive(Clone, Debug)]
@@ -864,14 +867,21 @@ struct NotificationFeed {
     /// The last presence sent on this socket, and when.
     presence: Option<(bool, bool)>,
     presence_at: f64,
+    /// The window's focus as `App::on_focus` last reported it; `None` before the first
+    /// report.
+    window_focus: Option<bool>,
+    /// When the current focus loss was first seen, while it settles.
+    blur_at: Option<f64>,
+    /// Read-on-view writes sent, so a repeat is observable.
+    viewed_reads: u32,
     /// What the focused window showed when it was last marked read.
     viewed: Option<ViewedTarget>,
     /// What the window shows while it is visible and focused, for raised notifications.
     in_view: Option<ViewedTarget>,
 }
 
-/// Whether the window has the keyboard focus (`document.hasFocus()`). Natively Rune
-/// reports only visibility to `poll`, so a visible window counts as focused there.
+/// Before `App::on_focus` first reports: whether the page has the keyboard focus
+/// (`document.hasFocus()`); natively, a visible window counts as focused until then.
 #[cfg(target_arch = "wasm32")]
 fn window_focused() -> bool {
     use wasm_bindgen::JsCast;
@@ -1944,7 +1954,9 @@ impl AppState {
         feed.state_dirty = false;
         feed.read_locally.clear();
         feed.read_all = None;
+        // Presence belongs to the socket: the next one hears it afresh.
         feed.presence = None;
+        feed.blur_at = None;
         feed.viewed = None;
         feed.in_view = None;
     }
@@ -2150,16 +2162,52 @@ impl AppState {
         }
     }
 
-    /// Each frame's notification upkeep, called from `poll`: presence on change and every
-    /// 30 s while in view (`reportPresence`), and the focused page's notifications read
-    /// (`markViewedRead`). Sends nothing until the socket is live, and nothing twice.
-    pub fn notifications_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
-        if !self.notifications_live() {
-            return false;
+    /// `App::on_focus`: the native window gained or lost the keyboard focus. Reads of the
+    /// page in view stop at once on a loss; presence follows in `poll`.
+    pub fn notifications_on_focus(&mut self, focused: bool, tx: &mut rune::Tx) {
+        self.shell.notif.window_focus = Some(focused);
+        if focused {
+            self.shell.notif.blur_at = None;
+        } else {
+            self.shell.notif.in_view = None;
         }
-        let visible = tx.window_visible();
-        let focused = visible && window_focused();
-        let presence = (visible, focused);
+        tx.request_poll();
+    }
+
+    /// Each frame's notification upkeep, called from `poll`.
+    pub fn notifications_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        if let Some(delay) = self.notifications_attention(now, tx.window_visible()) {
+            tx.wake_after(std::time::Duration::from_secs_f64(delay.max(0.05)));
+        }
+        false
+    }
+
+    /// Presence on change and every 30 s while focused (`reportPresence`), and the focused
+    /// page's notifications read (`markViewedRead`). Hidden or unfocused, nothing is read
+    /// and no heartbeat is sent; a focus loss that ends within `BLUR_SETTLE_S` sends no
+    /// presence and reads nothing again on return. Sends nothing until the socket is live.
+    /// Returns when to look again.
+    fn notifications_attention(&mut self, now: f64, visible: bool) -> Option<f64> {
+        if !self.notifications_live() {
+            return None;
+        }
+        let focused = visible && self.shell.notif.window_focus.unwrap_or_else(window_focused);
+        let mut wake = None;
+        // A loss while visible, after reporting focus, waits to see if it lasts.
+        let settling = if focused {
+            self.shell.notif.blur_at = None;
+            false
+        } else {
+            let at = *self.shell.notif.blur_at.get_or_insert(now);
+            let settling = visible
+                && self.shell.notif.presence == Some((true, true))
+                && now - at < BLUR_SETTLE_S;
+            if settling {
+                wake = Some(at + BLUR_SETTLE_S - now);
+            }
+            settling
+        };
+        let presence = (visible, focused || settling);
         let due = focused && now - self.shell.notif.presence_at >= PRESENCE_HEARTBEAT_S;
         if self.shell.notif.presence != Some(presence) || due {
             self.shell.notif.presence = Some(presence);
@@ -2169,20 +2217,27 @@ impl AppState {
                 net.send(NetCommand::Rpc {
                     id: "notifications:presence".into(),
                     tool: "patterm:presence:update".into(),
-                    arguments: json!({ "visible": visible, "focused": focused, "route": route }),
+                    arguments: json!({ "visible": presence.0, "focused": presence.1, "route": route }),
                 });
             }
         }
-        if focused {
-            tx.wake_after(std::time::Duration::from_secs_f64(PRESENCE_HEARTBEAT_S));
+        if !focused {
+            self.shell.notif.in_view = None;
+            // A settled loss forgets the page, so coming back reads it again; a transient
+            // one keeps it, so nothing is read twice.
+            if !settling {
+                self.shell.notif.viewed = None;
+            }
+            return wake;
         }
-        let viewed = focused.then(|| self.viewed_target()).flatten();
+        let wake = Some(PRESENCE_HEARTBEAT_S);
+        let viewed = self.viewed_target();
         self.shell.notif.in_view = viewed.clone();
         if viewed == self.shell.notif.viewed {
-            return false;
+            return wake;
         }
         self.shell.notif.viewed = viewed.clone();
-        let Some(viewed) = viewed else { return false };
+        let Some(viewed) = viewed else { return wake };
         let (body, key) = match &viewed {
             ViewedTarget::Session(id) => (json!({ "session_id": id }), id),
             ViewedTarget::Process(id) => (json!({ "process_id": id }), id),
@@ -2204,8 +2259,9 @@ impl AppState {
         };
         // Nothing unread there: no write.
         if !unread && !counted {
-            return false;
+            return wake;
         }
+        self.shell.notif.viewed_reads += 1;
         let id = format!("notifications:viewed:{key}");
         if let Some(net) = &self.net {
             net.send(NetCommand::HttpPost {
@@ -2214,7 +2270,7 @@ impl AppState {
                 body: Some(body),
             });
         }
-        false
+        wake
     }
 
     /// Whether a raised notification is about what the focused window shows (`inView`).
@@ -3259,6 +3315,66 @@ mod project_tests {
             None,
         );
         assert!(state.shell.notifications.is_empty());
+
+        // Focus, not visibility, gates reads and heartbeats. A visible but unfocused window
+        // reads nothing; a blur shorter than BLUR_SETTLE_S sends no presence and reads
+        // nothing twice; a hidden window never reads; a reconnect reports afresh.
+        state.conn = ConnState::Live;
+        state.tab = Tab::Conversation;
+        state.selected_session_id = Some("sess_p".into());
+        state.shell.notif.unread = Some(vec![NotificationUnread {
+            process_id: Some("proc_p".into()),
+            project_id: Some("proj_p".into()),
+            count: 1,
+            urgency: NotificationUrgency::Normal,
+            snoozed: false,
+            preview: None,
+        }]);
+        state.sessions = AppState::demo()
+            .sessions
+            .into_iter()
+            .take(1)
+            .map(|mut s| {
+                s.id = "sess_p".into();
+                s.process_id = "proc_p".into();
+                s
+            })
+            .collect();
+        let mut tx = rune::Tx::default();
+        state.notifications_on_focus(false, &mut tx);
+        state.notifications_attention(100.0, true);
+        assert_eq!(state.shell.notif.presence, Some((true, false)), "visible, not focused");
+        assert_eq!(state.shell.notif.viewed_reads, 0, "unfocused reads nothing");
+        assert!(state.shell.notif.in_view.is_none());
+        state.notifications_on_focus(true, &mut tx);
+        state.notifications_attention(101.0, true);
+        assert_eq!(state.shell.notif.presence, Some((true, true)));
+        assert_eq!(state.shell.notif.viewed_reads, 1, "focus reads the page in view");
+        let sent = state.shell.notif.presence_at;
+        state.notifications_on_focus(false, &mut tx);
+        assert!(state.shell.notif.in_view.is_none(), "reads stop at once on a blur");
+        let settle = state.notifications_attention(101.2, true);
+        assert!(settle.is_some_and(|d| (d - BLUR_SETTLE_S).abs() < 1e-6), "{settle:?}");
+        state.notifications_attention(101.6, true);
+        state.notifications_on_focus(true, &mut tx);
+        state.notifications_attention(101.8, true);
+        assert_eq!(state.shell.notif.presence_at, sent, "a transient blur sends no presence");
+        assert_eq!(state.shell.notif.viewed_reads, 1, "nor reads the page again");
+        state.notifications_on_focus(false, &mut tx);
+        state.notifications_attention(110.0, true);
+        state.notifications_attention(111.5, true);
+        assert_eq!(state.shell.notif.presence, Some((true, false)), "a lasting blur is reported");
+        let away = state.shell.notif.presence_at;
+        state.notifications_attention(200.0, true);
+        assert_eq!(state.shell.notif.presence_at, away, "no heartbeat while unfocused");
+        state.notifications_on_focus(true, &mut tx);
+        state.notifications_attention(201.0, false);
+        assert_eq!(state.shell.notif.presence, Some((false, false)), "hidden is never focused");
+        assert_eq!(state.shell.notif.viewed_reads, 1, "hidden reads nothing");
+        state.notifications_on_disconnect();
+        state.notifications_attention(202.0, true);
+        assert_eq!(state.shell.notif.presence, Some((true, true)), "reported again after reconnect");
+        assert_eq!(state.shell.notif.viewed_reads, 2, "the page is read on the new socket");
 
         // Only the server's own routes open anything.
         use NotificationTarget as T;
