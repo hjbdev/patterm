@@ -33,6 +33,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Android can show a saved project summary while connecting. A saved session tries the authenticated socket first, skipping a separate session check when it succeeds.
 - Rune phone layouts keep the current page visible and read-only during reconnects.
 - Rune phone pages slide and fade into place, reversing on Back. Bottom tabs use a shorter transition and the navigation bar stays still.
+- In the Rune sidebar, a project's icon shrinks and dims slightly while its agent is working, so the spinner stands out.
 - Conversation images now appear with their tool calls instead of in a separate strip below the transcript.
 
 ### Fixed
@@ -43,6 +44,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rune keeps paired conversation control, project names and saved Android sessions current when replies arrive out of order. A lost connection cancels outstanding writes and workspace reads retry automatically.
 
 - On Android, Back now leaves a thread after the keyboard closes, even when the composer still has focus.
+- In Rune on desktop, pasting an image or file into a conversation or new-conversation composer attaches it as Attach does. Text still pastes as text.
+- Rune on desktop opens links in replies, including bare web addresses, in a new browser tab. Only web and email links open.
 
 ## [0.9.0-beta.1] - 2026-12-13
 
