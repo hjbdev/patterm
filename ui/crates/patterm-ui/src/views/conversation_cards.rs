@@ -2588,14 +2588,30 @@ mod tests {
 
     #[test]
     fn multiline_shell_commands_stay_inside_task_rows() {
-        for width in [390.0, 1280.0] {
+        let long = "x".repeat(400);
+        let commands = [
+            format!("bash -c 'echo first\r\n{}echo last'", "echo another line\n".repeat(43)),
+            // One unbreakable token, and the rarer line and paragraph separators.
+            format!("{long}/{long}"),
+            format!("printf 'a\tb'\u{2028}sleep 1\u{0085}done\u{000b}{long}"),
+        ];
+        for (width, command) in [320.0, 390.0, 1280.0]
+            .into_iter()
+            .flat_map(|w| commands.iter().map(move |c| (w, c.clone())))
+        {
             let mut conversation = ConversationUiState::demo_shell();
-            let command = format!("bash -c 'echo first\r\n{}echo last'", "echo another line\n".repeat(43));
             for task in &mut conversation.snapshot.as_mut().unwrap().tasks {
                 task.label = command.clone();
-                task.detail = Some("first\nsecond".into());
+                task.detail = Some(format!("first\nsecond {long}"));
             }
             let mut rt = open(conversation, (width, 844.0));
+            // Measure with the shipped fonts, not fallback metrics.
+            for &font in rune_theme_opencode::FONTS {
+                rt.add_font(font);
+            }
+            let (sans, mono) = rune_theme_opencode::FAMILIES;
+            rt.set_font_families(sans, mono);
+            settle(&mut rt);
             let check = |rt: &Runtime<AppState>, key: &str| {
                 let value = rt
                     .elements()
@@ -2604,7 +2620,9 @@ mod tests {
                     .and_then(|e| e.text)
                     .expect(key);
                 assert_eq!(value.lines().count(), 1, "{key} at {width}");
-                assert!(rect(rt, key)[3] <= 28.0, "{key} at {width}");
+                // One 16px or 20px line, inside the window.
+                let [x, _, w, h] = rect(rt, key);
+                assert!(h <= 20.5 && x + w <= width + 0.5, "{key} at {width}: {w}×{h}");
             };
             check(&rt, "conv-tasks-latest");
             rt.click("conv-tasks-hdr");
