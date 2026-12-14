@@ -1420,6 +1420,70 @@ mod tests {
             !browser.seen.iter().any(|(_, revision)| *revision == missed),
             "the event missed during the cut is never replayed"
         );
+
+        // A browser on the owning host takes the agent over. The viewer's
+        // next write is refused there: the viewer drops its stale control,
+        // tells its browser first, and names the agent. Nothing is replayed.
+        let (ws, _) = {
+            use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+            let mut request = format!("ws://127.0.0.1:{owner_port}/api/events")
+                .into_client_request()
+                .expect("request");
+            request
+                .headers_mut()
+                .insert("origin", shaped.parse().expect("header"));
+            tokio_tungstenite::connect_async(request)
+                .await
+                .expect("owner browser socket")
+        };
+        let mut local = Browser {
+            ws,
+            next: 0,
+            events: Vec::new(),
+            cache: None,
+            seen: Default::default(),
+        };
+        let raw = json!({ "process_id": "process_wire" });
+        let joined = local
+            .call(
+                "patterm:agent:subscribe",
+                json!({ "process_id": "process_wire", "subscribed": true }),
+            )
+            .await;
+        assert!(joined.get("error").is_none(), "{joined}");
+        let taken = local.call("patterm:terminal:take-control", raw).await;
+        assert!(taken.get("error").is_none(), "{taken}");
+        let before = Instant::now();
+        let image =
+            json!([{ "path": "/uploads/shot.png", "name": "shot.png", "mime": "image/png" }]);
+        let refused = browser
+            .call(
+                "patterm:agent:send",
+                json!({ "process_id": process, "message_id": "stale-1", "text": "stale prompt", "references": [], "attachments": image }),
+            )
+            .await;
+        assert_eq!(
+            refused["error"], "Take control of this agent first",
+            "{refused}"
+        );
+        browser
+            .event(before, |value| {
+                value["event"] == "terminal-control"
+                    && value["payload"]["processId"] == process
+                    && value["payload"]["controlling"] == false
+            })
+            .await;
+        assert!(
+            !viewer.sockets.controlled(process),
+            "no stale owner remains"
+        );
+        assert!(owner.sockets.controlled("process_wire"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            *fake.prompts.lock().expect("lock"),
+            ["held prompt"],
+            "the refused prompt never reached the agent"
+        );
         if samples > 0 {
             println!(
                 "PAIRED_WIRE {}",

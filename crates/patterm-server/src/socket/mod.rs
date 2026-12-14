@@ -182,6 +182,14 @@ enum Admission {
     Refused,
 }
 
+/// Control of a process as a relayed request left: see
+/// [`Sockets::refused_by_owner`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ControlFence {
+    revision: u64,
+    sample: Option<(u64, u64)>,
+}
+
 /// What [`Sockets::grant_remote`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RemoteGrant {
@@ -708,13 +716,56 @@ impl Sockets {
         Err(AppError::http(StatusCode::CONFLICT, subject.required()))
     }
 
+    /// Where control of a process stood when this host let a request
+    /// through to the paired host that runs it.
+    pub(crate) fn control_fence(&self, process_id: &str) -> ControlFence {
+        let control = lock(&self.0.control);
+        ControlFence {
+            revision: *self.0.control_rev.borrow(),
+            sample: control
+                .remote_samples
+                .get(process_id)
+                .map(|sample| (sample.generation, sample.latest)),
+        }
+    }
+
     /// The paired host that runs a process refused a request this host let
-    /// through: it no longer counts this host's control. Nobody here controls
-    /// the process now, and the caller is told so before the refusal arrives,
-    /// so it can offer Take control instead of a dead Send.
-    pub(crate) fn refused_by_owner(&self, client: ClientId, process_id: &str) {
-        self.revoke(process_id);
-        self.correct(client, process_id);
+    /// through: it no longer counts this host's control. If nothing about
+    /// control changed since `fence` and the link that carried the request
+    /// is still `current`, nobody here controls the process now. A refusal
+    /// that a takeover here, a newer grant or a new link overtook says
+    /// nothing about the new owner, and leaves it. The caller hears the
+    /// result before the refusal, so it can offer Take control instead of
+    /// a dead Send.
+    pub(crate) fn refused_by_owner(
+        &self,
+        client: ClientId,
+        process_id: &str,
+        fence: ControlFence,
+        current: impl FnOnce() -> bool,
+    ) {
+        let changes = {
+            let mut control = lock(&self.0.control);
+            let unchanged = control.owners.get(process_id) == Some(&client)
+                && *self.0.control_rev.borrow() == fence.revision
+                && control
+                    .remote_samples
+                    .get(process_id)
+                    .map(|sample| (sample.generation, sample.latest))
+                    == fence.sample;
+            if unchanged && current() {
+                control.owners.remove(process_id);
+                Some(control.changes(process_id))
+            } else {
+                None
+            }
+        };
+        if let Some(changes) = changes {
+            self.bump_control_rev();
+            self.deliver(changes);
+        } else if !self.controls(client, process_id) {
+            self.correct(client, process_id);
+        }
     }
 
     fn correct(&self, client: ClientId, process_id: &str) {
@@ -989,11 +1040,49 @@ mod tests {
             while inbox.messages.try_recv().is_ok() {}
         }
 
-        // The owning host refused a write this host let through.
         assert!(Controlled::is_refusal(TERMINAL_CONTROL_REQUIRED));
         assert!(Controlled::is_refusal(AGENT_CONTROL_REQUIRED));
         assert!(!Controlled::is_refusal("The link closed."));
-        viewer.refused_by_owner(local, id);
+        let drain = |inbox: &mut Inbox| {
+            let mut all = Vec::new();
+            while let Ok(Message::Text(msg)) = inbox.messages.try_recv() {
+                all.push(serde_json::from_str::<serde_json::Value>(&msg).unwrap());
+            }
+            all
+        };
+
+        // A refusal that a newer grant overtook leaves the owner alone.
+        let fence = viewer.control_fence(id);
+        let regrant = serde_json::json!({ "control_revision": 2, "controlling": true });
+        viewer.remote_conversation_control(id, 1, &regrant, Some(local), false, || true);
+        viewer.refused_by_owner(local, id, fence, || true);
+        assert!(viewer.controls(local, id), "a newer grant survives");
+        // So does one from a link that has since been replaced.
+        let fence = viewer.control_fence(id);
+        viewer.refused_by_owner(local, id, fence, || false);
+        assert!(viewer.controls(local, id), "a new link's control survives");
+        assert!(drain(&mut local_inbox).is_empty() && drain(&mut other_inbox).is_empty());
+        // And one that a takeover here overtook: the stale client is told
+        // it no longer controls, and the new owner hears nothing.
+        let fence = viewer.control_fence(id);
+        let taken = serde_json::json!({ "control_revision": 3, "controlling": true });
+        viewer.remote_conversation_control(id, 1, &taken, Some(other), true, || true);
+        drain(&mut local_inbox);
+        drain(&mut other_inbox);
+        viewer.refused_by_owner(local, id, fence, || true);
+        assert!(viewer.controls(other, id), "the takeover survives");
+        assert!(drain(&mut other_inbox).is_empty());
+        assert_eq!(drain(&mut local_inbox)[0]["payload"]["controlling"], false);
+        let back = serde_json::json!({ "control_revision": 4, "controlling": true });
+        viewer.remote_conversation_control(id, 1, &back, Some(local), true, || true);
+        assert!(viewer.controls(local, id));
+        drain(&mut local_inbox);
+        drain(&mut other_inbox);
+
+        // The owning host refused a write this host let through, and nothing
+        // changed since.
+        let fence = viewer.control_fence(id);
+        viewer.refused_by_owner(local, id, fence, || true);
         assert!(!viewer.controlled(id));
         for inbox in [&mut local_inbox, &mut other_inbox] {
             let mut last = None;

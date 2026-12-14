@@ -259,7 +259,10 @@ pub async fn socket(caller: &Caller, channel: &str, args: &Value) -> Option<Resu
         {
             return Some(Err(error.to_string()));
         }
-        gated = Some((process_id, subject));
+        // Fenced before the request leaves: a refusal that a newer owner or
+        // link overtakes must not end that owner's control.
+        let fence = caller.sockets.control_fence(process_id);
+        gated = Some((process_id, subject, fence, peers.generation(host_id)));
     }
     let view = match view(&app.db, name, host_id, &names.me).await {
         Ok(view) => view,
@@ -281,10 +284,15 @@ pub async fn socket(caller: &Caller, channel: &str, args: &Value) -> Option<Resu
     // this host's control of it lapsed there (another viewer took it, or the
     // link was replaced). Its own push may arrive late or not at all: stop
     // counting the control here now, so the caller offers Take control.
-    if let (Err(message), Some((process_id, subject))) = (&result, gated)
+    if let (Err(message), Some((process_id, subject, fence, generation))) = (&result, gated)
         && crate::socket::Controlled::is_refusal(message)
     {
-        caller.sockets.refused_by_owner(caller.client, process_id);
+        caller
+            .sockets
+            .refused_by_owner(caller.client, process_id, fence, || {
+                generation
+                    .is_some_and(|generation| super::current_name(peers, host_id, generation, name))
+            });
         return Some(Err(subject.required().to_owned()));
     }
     Some(result)
