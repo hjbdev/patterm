@@ -1,43 +1,62 @@
-## Patterm 0.9.0-beta.2
+## Patterm 0.9.0-beta.3
 
-The second Rune prerelease closes most of the everyday gaps with Vue. Rune
-now runs slash commands, answers bot approvals, shows background task output
-and can peek at an agent's managed browser. Vue still opens by default, and
-Windows and macOS packages continue to use Vue.
+The third Rune prerelease brings connected hosts into Rune. You can now pick a
+paired host on the Automations, Usage and MCP servers pages and work with its
+data there, as in Vue. It also fixes a run of Linux desktop annoyances and
+makes release updates on Linux much harder to get wrong. Vue still opens by
+default, and Windows and macOS packages continue to use Vue.
 
-### What's new since beta.1
+### What's new since beta.2
 
-- **Slash commands.** Rune runs native harness commands as Vue does,
-  including a `/resume` picker limited to the agent's harness and project. If
-  Rune can't tell whether a command arrived, it holds it until you send it
-  again or dismiss it. It never resends on its own.
-- **Bot approvals and forms.** Answer a bot's approvals, questions and choice
-  forms in its chat. Nothing is sent until the server confirms you have
-  control.
-- **Background tasks.** The task drawer shows command output, workflows and
-  their agents' transcripts, and refreshes while a task runs.
-- **Managed browser.** Peek at an agent's browser, switch tabs, click into the
-  page and answer help requests. Input is left-click only for now.
-- **Notifications.** The tray loads older notifications as you scroll, uses
-  the server's unread counts and opens the same pages as Vue, including a
-  routine's run report.
-- **Composer and replies.** Paste an image or file to attach it. Links in
-  replies, including bare web addresses, open in a new tab. `@` mentions
-  offer presets as well as agents, bots and processes. Conversation
-  appearance settings apply as they do in Vue.
-- **Motion.** The sidebar and phone thread list slide agents into place when
-  they reorder, and a project's icon dims slightly while its agent works.
+- **Connected hosts.** Automations, Usage and Settings › MCP servers have
+  Vue's host picker. Choose a paired host that shares its agents to list,
+  edit and delete its automations, read its run reports and usage, and manage
+  its MCP servers. Run now runs a host's automation on that host, from its
+  own page only. Changes go only to the host the page or dialog was opened
+  for, and nothing is sent while it's offline.
+- **Sidebar.** Drag the desktop sidebar's edge to resize it again, or use the
+  arrow keys, Home and End. Double-click resets it, and dragging well past
+  the minimum folds it to the rail.
+- **Agents.** A stopped agent keeps its live subagents nested under it and
+  shows a muted stopped mark. You can open a local agent's browser before
+  the agent has started; Chrome only starts when you open a page there.
+- **Composer.** The working comet runs at one steady speed all the way
+  round the border, and holds still under reduced motion.
 
-The server also changed. Paired hosts now send conversation windows as
-changes rather than whole windows, and a stale refusal from a paired host no
-longer takes control away from a newer owner. When you lose control of an
-agent, Send becomes Take control instead of failing with a terminal error.
+### Linux desktop app
+
+- Links open even without a GIO default browser, falling back to
+  `xdg-open`. When nothing can open a link, the app offers to copy it.
+- Pasting an image on its own, such as a screenshot, into a Rune composer
+  attaches it. Images over 10 MB are refused with a notice.
+- Rune pages are no longer held near 60 fps by WebKitGTK, so they can follow
+  faster displays where WebKitGTK allows it.
+- Scrolling behaves like a desktop app, without phone-style coasting or edge
+  bounce.
+- `patterm --version` prints the version instead of opening the app.
+
+### Safer Linux updates
+
+The release installer now reads `patterm.service` to find the running build,
+and checks the new server can use your `app.db` before it stops anything. It
+refuses data that a newer build or the TypeScript server migrated. A Rust
+build installed from a checkout moves into the release layout with
+`--update`, keeping its data, port and origin. Updates keep every line of
+`patterm.env` they don't manage and the service's own `HOME`, `SHELL` and
+`PATH`. The old build stays in place, its unit and settings are saved as
+`*.pre-release-backup`, and the installer puts them back itself if the update
+fails before the new server starts. It also refuses to run from inside
+`patterm.service`, so run it from an SSH session or another terminal outside
+Patterm.
 
 ### Android
 
-The Rune Android client is on `main` and can be built from source; see
-[`ui/android/README.md`](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.2/ui/android/README.md).
-This release does not include an APK.
+Tagged releases can now build and sign an Android ARM64 APK. This release
+has no APK because release signing isn't configured yet. The Rune Android
+client can still be built from source; see
+[`ui/android/README.md`](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.3/ui/android/README.md).
+When signed APKs arrive, they'll use a dedicated release key, so a development
+build will need uninstalling first.
 
 ### Try Rune
 
@@ -51,7 +70,7 @@ This release does not include an APK.
    projects and live sessions. Changes made in either interface are real.
 
 ```sh
-curl -fsSL https://github.com/hjbdev/patterm/releases/download/v0.9.0-beta.2/install.sh | bash -s -- --version 0.9.0-beta.2 --update
+curl -fsSL https://github.com/hjbdev/patterm/releases/download/v0.9.0-beta.3/install.sh | bash -s -- --version 0.9.0-beta.3 --update
 ```
 
 Switching interfaces does not downgrade the server. If you need the stable
@@ -63,8 +82,9 @@ still on the TypeScript server, follow the [stable migration instructions](https
 Terminal search covers visible cells. Use Vue for the full scrollback search,
 video playback, HTML figures and one-off launch overrides. Rune voice controls
 are for local browser calls and need browser permission and a secure context.
-Live calls and the managed browser have not been checked against real agents
-in this release pass.
+Live calls, the managed browser and connected-host pages have not been checked
+against real agents or paired hosts in this release pass, and the
+high-refresh change has not been checked on a physical high-refresh display.
 
-The [workflow audit](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.2/ui/parity/FEATURES.md)
+The [workflow audit](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.3/ui/parity/FEATURES.md)
 lists the checks and remaining differences.
