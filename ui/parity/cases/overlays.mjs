@@ -165,5 +165,95 @@ export default async function overlays({ client, backend, page, button, click, u
   }
   await until(async () => (await region.boundingBox())?.height > 100, "task shelf opened");
 
-  return { escape: true, inside: true, outside: true };
+  // The tray counts every unread record on the server, not just its first page,
+  // pages older records in by cursor as the list scrolls, and a row reads itself
+  // and opens the page its URL names.
+  const bell = button(/^Notifications/);
+  await until(() => button(/^Notifications, 45 unread$/).isVisible(), "server unread count");
+  const row = (i) => button(new RegExp("^Fixture notice " + String(i).padStart(2, "0")));
+  // Tray reads only: Vue's agent digests also list a project's notifications.
+  const pages = () => backend.requests
+    .filter((r) => r.method === "GET" && r.path === "/api/notifications")
+    .map((r) => new URL(r.url).searchParams)
+    .filter((q) => q.get("include_resolved") === "true");
+  await click(bell);
+  await until(() => row(0).isVisible(), "first notification page");
+  assert(pages().length && pages().every((q) => q.get("limit") === "30" && !q.has("project_id")));
+  const first = await row(0).boundingBox();
+  await page.mouse.move(first.x + first.width / 2, first.y + first.height / 2);
+  await until(async () => {
+    await page.mouse.wheel(0, 1200);
+    return pages().some((q) => q.get("cursor") === NOTICE_CURSOR);
+  }, "older page requested by cursor");
+  await until(async () => {
+    await page.mouse.wheel(0, 1200);
+    return row(44).isVisible();
+  }, "older page shown");
+  assert.equal(pages().filter((q) => q.get("cursor") === NOTICE_CURSOR).length, 1, "one request per page");
+
+  const subscribed = () => backend.messages.filter((m) =>
+    (m.channel ?? m.tool) === "patterm:agent:subscribe" && (m.args ?? m.arguments)?.process_id === "proc_waiting").length;
+  const opened = subscribed();
+  await click(row(44));
+  await until(async () => !(await button(/^Mark all read/).isVisible()), "opening a row closes the tray");
+  await until(() => backend.requests.some((r) => r.path === "/api/notifications/read"
+    && JSON.stringify(r.body?.ids) === JSON.stringify(["fx_44"])), "row read");
+  await until(() => subscribed() > opened, "row opens its agent");
+  assert(backend.messages.some((m) => (m.channel ?? m.tool) === "patterm:presence:update"), "presence reported");
+
+  await click(bell);
+  await click(button(/^Mark all read/));
+  await until(() => backend.requests.some((r) => r.path === "/api/notifications/read" && r.body?.all === true),
+    "mark all read");
+  await page.keyboard.press("Escape");
+
+  return { escape: true, inside: true, outside: true, tray: true };
 }
+
+// Synthetic notifications past one page: 45 unread on the server, listed 30 at a time.
+const NOTICE_CURSOR = "fixture-cursor-2";
+const notice = (i) => ({
+  id: "fx_" + i,
+  project_id: "proj_patterm",
+  process_id: "proc_waiting",
+  session_id: "sess_waiting",
+  source: "integrated",
+  kind: i % 3 ? "turn_finished" : "attention",
+  urgency: "normal",
+  delivery: "in_app",
+  held: false,
+  audience: "user",
+  routed_to_process_id: null,
+  title: "Fixture notice " + String(i).padStart(2, "0"),
+  body: "",
+  occurrences: 1,
+  created_at: "2026-12-10T12:00:00.000Z",
+  updated_at: "2026-12-10T12:00:00.000Z",
+  read_at: null,
+  resolved_at: null,
+  url: "/projects/proj_patterm/agents/sess_waiting",
+  project_name: "patterm-desktop",
+  process_name: "Auth Token Migration",
+});
+
+overlays.options = {
+  setup(backend) {
+    const base = backend.api;
+    backend.api = (req) => {
+      const query = new URL(req.url).searchParams;
+      // The tray's list; project digests (`project_id`) keep the shared fixture.
+      if (req.method === "GET" && req.path === "/api/notifications" && query.get("include_resolved") === "true") {
+        const later = query.get("cursor") === NOTICE_CURSOR;
+        const ids = later ? [30, 45] : [0, 30];
+        const items = Array.from({ length: ids[1] - ids[0] }, (_, k) => notice(ids[0] + k));
+        return { status: 200, json: { items, total: 45, next_cursor: later ? null : NOTICE_CURSOR } };
+      }
+      if (req.method === "GET" && req.path === "/api/notifications/state")
+        return { status: 200, json: { unread: [{
+          process_id: "proc_waiting", project_id: "proj_patterm", count: 45,
+          urgency: "normal", snoozed: false, preview: null,
+        }] } };
+      return base(req);
+    };
+  },
+};

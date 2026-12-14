@@ -241,7 +241,7 @@ pub fn view(
 
     // `IntegratedConversation.vue`: the task drawer covers the transcript and composer
     // (`absolute inset-0`), below the context header, and leaves them `inert` meanwhile.
-    let drawer = conversation_cards::task_drawer(s);
+    let drawer = super::task_drawer::view(s, k, mobile);
     let (transcript, composer_region) = if drawer.is_some() {
         (transcript.inert(), composer_region.inert())
     } else {
@@ -271,6 +271,9 @@ pub fn view(
 
     if let Some(viewer) = media_viewer(s, k, cx, mobile) {
         layer.push(viewer);
+    }
+    if let Some(peek) = super::browser::peek(s, k, cx, mobile, layer) {
+        layer.push(peek);
     }
 
     col()
@@ -591,6 +594,11 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
         strip = strip.child(chip(ContextPopover::Links, &icons::LINK_2, label, pinned, rows));
     }
 
+    // The agent's own browser, once it has one (`ContextHeader.vue`).
+    if let Some(browser) = super::browser::chip(s, mobile) {
+        strip = strip.child(browser);
+    }
+
     let servers = s.family_servers(&sess.id);
     if !servers.is_empty() {
         let label = if servers.len() == 1 {
@@ -852,7 +860,13 @@ fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) ->
             .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.close_context_popover();
-                if let Some(url) = &open_url {
+                // A server's page opens in the agent's own browser where it has one
+                // (`openServer` in `ContextList.vue`).
+                if let Some(url) = &open_url
+                    && st.active_agent_process_id().is_some_and(crate::state::browser::has_browser)
+                {
+                    st.open_browser_peek(Some(url.clone()));
+                } else if let Some(url) = &open_url {
                     let _ = tx.open_url_then(url, |_: &mut AppState, _res, _tx| {});
                 } else if let Some(pty) = &open_pty {
                     st.select_pty(pty);
@@ -1749,5 +1763,166 @@ mod tests {
         tap(&mut rt, "conv-more-close");
         assert!(find(&rt, "conv-more-context").is_none(), "choosing an action closes the sheet");
         assert!(rt.state.shell.confirm.is_some(), "Close agent asks first");
+    }
+
+    /// The managed browser: its chip appears once the agent's browser runs, with a dot
+    /// while the agent needs the user; it opens the peek with the request's Done and
+    /// Decline, and the close button and Escape dismiss it. A disconnected client sends
+    /// nothing: Done stays local and the peek never acts on its own.
+    #[test]
+    fn browser_chip_opens_a_peek_with_help_controls() {
+        use patterm_protocol::browser::{BrowserHelpRequest, BrowserState, BrowserTab, ChromeInstallState};
+        let seeded = || {
+        let mut app = AppState::demo();
+        app.tab = Tab::Conversation;
+        let process = app.active_agent_process_id().expect("demo agent").to_owned();
+        app.browser.watched = Some(process.clone());
+        app.browser.state = Some(BrowserState {
+            running: true,
+            headed: false,
+            version: Some("140".into()),
+            install: ChromeInstallState::Installed { version: "140".into() },
+            tabs: vec![
+                BrowserTab { target_id: "t1".into(), url: "https://example.test/".into(), title: "Example".into() },
+                BrowserTab { target_id: "t2".into(), url: "about:blank".into(), title: String::new() },
+            ],
+            active_target_id: Some("t1".into()),
+            help: Some(BrowserHelpRequest { reason: "Solve the CAPTCHA".into(), requested_at: "2026-12-14T10:00:00Z".into() }),
+        });
+        (app, process)
+        };
+        let (app, process) = seeded();
+        let mut rt = Runtime::new(app, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        assert!(find(&rt, "conv-chip-browser").is_some(), "running browser shows its chip");
+        assert!(find(&rt, "conv-chip-browser-help").is_some(), "help request marks the chip");
+        assert!(find(&rt, "browser-peek").is_none());
+
+        tap(&mut rt, "conv-chip-browser");
+        assert_eq!(rt.state.browser.process.as_deref(), Some(process.as_str()));
+        for key in ["browser-peek-panel", "browser-help", "browser-help-done", "browser-help-decline", "browser-tabs-trigger", "browser-open-external", "browser-placeholder"] {
+            assert!(find(&rt, key).is_some(), "{key}");
+        }
+        let panel = find(&rt, "browser-peek-panel").unwrap().target;
+        assert!(panel[0] + panel[2] <= 1280.5 && panel[2] <= 896.5, "{panel:?}");
+
+        tap(&mut rt, "browser-help-done");
+        assert!(!rt.state.browser.finishing, "nothing is sent without a live socket");
+        assert!(rt.state.browser.state.as_ref().unwrap().help.is_some(), "only the server clears help");
+
+        tap(&mut rt, "browser-close");
+        assert!(find(&rt, "browser-peek-panel").is_none());
+        assert!(rt.state.browser.process.is_none());
+
+        tap(&mut rt, "conv-chip-browser");
+        assert!(find(&rt, "browser-peek-panel").is_some());
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        settle(&mut rt);
+        assert!(find(&rt, "browser-peek-panel").is_none(), "Escape closes the peek");
+
+        // A phone fills the screen with it.
+        let (app, _) = seeded();
+        let mut rt = Runtime::new(app, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
+        rt.update(|s, _| {
+            s.mobile_screen = MobileScreen::Detail;
+            s.open_browser_peek(None);
+        });
+        settle(&mut rt);
+        let panel = find(&rt, "browser-peek-panel").expect("phone peek").target;
+        assert_eq!(panel[2], 390.0);
+    }
+
+    /// Input reaches the agent's page only once a frame is on screen. On a phone a tap is
+    /// one click and a swipe scrolls the page without clicking; a mouse press and release
+    /// is a click at the mapped page point (`PeekBrowser.vue`).
+    #[test]
+    fn browser_frame_takes_taps_swipes_and_clicks() {
+        use base64::Engine as _;
+        use rune::TouchPhase;
+        use serde_json::Value;
+        use patterm_protocol::browser::{BrowserState, ChromeInstallState};
+        let jpeg = base64::engine::general_purpose::STANDARD.decode(
+            "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAyAP/bAEMACBQUFxQXGxsbGxsbIB4gISEhICAgICEhISQkJCoqKiQkJCEhJCQoKCoqLi8uKysqKy8vMjIyPDw5OUZGSFZWZ//EAEwAAQEAAAAAAAAAAAAAAAAAAAAGAQEBAAAAAAAAAAAAAAAAAAAFBhABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIAAwAEAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AJsBRAX/2Q==",
+        ).unwrap();
+        let types = |log: &[(crate::state::browser::Control, Value)]| -> Vec<String> {
+            log.iter()
+                .map(|(_, args)| args.pointer("/input/type").and_then(Value::as_str).unwrap_or("").to_owned())
+                .collect()
+        };
+        for phone in [true, false] {
+            let mut app = AppState::demo();
+            app.tab = Tab::Conversation;
+            if phone {
+                app.mobile_screen = MobileScreen::Detail;
+            }
+            let process = app.active_agent_process_id().expect("demo agent").to_owned();
+            app.browser.watched = Some(process);
+            app.browser.state = Some(BrowserState {
+                running: true,
+                headed: false,
+                version: None,
+                install: ChromeInstallState::Absent,
+                tabs: vec![],
+                active_target_id: None,
+                help: None,
+            });
+            app.open_browser_peek(None);
+            // Nothing is sent before a frame shows.
+            app.conn = crate::state::ConnState::Live;
+            assert!(!app.browser_input(
+                patterm_protocol::browser::BrowserInput::Text { text: "x".into() },
+                false
+            ));
+            let image = app.images.load(jpeg.clone());
+            assert_eq!(image.wait().ok(), Some([16, 12]));
+            app.browser.frame = Some(image);
+            app.browser.frame_size = [1280, 960];
+            let size = if phone { (390.0, 844.0) } else { (1280.0, 800.0) };
+            let mut rt = Runtime::new(app, crate::views::view, size, Env::new(true, 1.0));
+            settle(&mut rt);
+            settle(&mut rt);
+            let [x, y, w, h] = find(&rt, "browser-frame").expect("frame").rect;
+            let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+            if phone {
+                rt.touch(1, TouchPhase::Started, cx, cy, 1.0);
+                rt.touch(1, TouchPhase::Ended, cx, cy, 1.05);
+                settle(&mut rt);
+                assert_eq!(types(&rt.state.browser.sent_log), ["mousePressed", "mouseReleased"], "a tap clicks");
+                let (_, press) = &rt.state.browser.sent_log[0];
+                let px = press.pointer("/input/x").and_then(Value::as_f64).unwrap();
+                assert!((px - 640.0).abs() <= 2.0, "tap maps to the page centre: {px}");
+                rt.state.browser.sent_log.clear();
+                rt.touch(2, TouchPhase::Started, cx, cy, 2.0);
+                for step in 1..=6 {
+                    rt.touch(2, TouchPhase::Moved, cx, cy - 10.0 * step as f32, 2.0 + 0.016 * step as f64);
+                    rt.frame(1.0 / 60.0);
+                }
+                rt.touch(2, TouchPhase::Ended, cx, cy - 60.0, 2.2);
+                settle(&mut rt);
+                let sent = types(&rt.state.browser.sent_log);
+                assert!(!sent.is_empty() && sent.iter().all(|t| t == "mouseWheel"), "a swipe only scrolls: {sent:?}");
+                let down = rt.state.browser.sent_log.iter()
+                    .filter_map(|(_, a)| a.pointer("/input/deltaY").and_then(Value::as_f64))
+                    .sum::<f64>();
+                assert!(down > 0.0, "swiping up scrolls the page down: {down}");
+            } else {
+                rt.pointer_down(cx, cy);
+                rt.pointer_up(cx, cy);
+                settle(&mut rt);
+                // A hovering mouse may also send moves; the click is a press then a release.
+                let sent: Vec<String> = types(&rt.state.browser.sent_log)
+                    .into_iter()
+                    .filter(|t| t != "mouseMoved")
+                    .collect();
+                assert_eq!(sent, ["mousePressed", "mouseReleased"]);
+            }
+            assert!(
+                rt.state.browser.sent_log.iter().all(|(control, args)| {
+                    *control == crate::state::browser::Control::Input
+                        && args["process_id"] == rt.state.active_agent_process_id().unwrap()
+                }),
+                "only input, for the shown agent"
+            );
+        }
     }
 }

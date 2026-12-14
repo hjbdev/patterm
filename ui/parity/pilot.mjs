@@ -198,3 +198,101 @@ earlier.options = {
     };
   },
 };
+
+// A bot's approval and choice form, answered only after an explicit Take control.
+export async function bot({ page, button, click, until, backend }) {
+  const sent = (channel) => backend.messages.filter((m) => m.channel === channel);
+  await click(button(/^Assistant/));
+  const take = button(/^Take control$/);
+  const deny = button(/^Deny$/);
+  await until(() => take.isVisible(), "observer banner");
+  await until(() => deny.isVisible(), "bot approval card");
+  assert(await button(/^Allow once$/).isVisible());
+  assert(!(await button(/^Always allow$/).isVisible()), "no persistent grant offered");
+  assert(await deny.isDisabled(), "an observer cannot answer");
+  assert.equal(sent("patterm:terminal:take-control").length, 0, "no automatic claim");
+  await click(take);
+  await until(async () => !(await take.isVisible()), "control taken");
+  assert.equal(sent("patterm:terminal:take-control").length, 1);
+  assert.equal(sent("patterm:terminal:take-control")[0].args.process_id, "proc_assistant");
+  await click(deny);
+  await until(() => sent("patterm:agent:permission").length, "denial sent");
+  const { process_id, request_id, reply } = sent("patterm:agent:permission")[0].args;
+  assert.deepEqual([process_id, request_id, reply], ["proc_assistant", "bot-permission", "reject"]);
+  await until(async () => !(await deny.isVisible()), "approval answered");
+  await click(page.getByRole("radio", { name: "Blue" }).first());
+  await click(button(/^Send answer$/));
+  await until(() => sent("patterm:agent:form").length, "form sent");
+  const form = sent("patterm:agent:form")[0].args;
+  assert.deepEqual(
+    [form.process_id, form.form_id, form.action, form.answer],
+    ["proc_assistant", "bot-form", "accept", { colour: "blue" }],
+  );
+  assert.equal(sent("patterm:agent:permission").length, 1, "one reply, never replayed");
+  assert.equal(sent("patterm:terminal:take-control").length, 1);
+  assert(!backend.messages.some((m) => /:(interrupt|restart)$/.test(m.channel)));
+  return { claimed: 1, denied: true, form: "blue" };
+}
+
+bot.options = {
+  setup(backend) {
+    const answered = new Set();
+    let controlling = false;
+    function withRequests(conversation) {
+      if (conversation.processId !== "proc_assistant") return conversation;
+      const snapshot = conversation.snapshot;
+      snapshot.permissions = answered.has("bot-permission") ? [] : [{
+        id: "bot-permission", action: "Run the fixture script", resources: ["fixture.sh"],
+        command: "sh fixture.sh", once: true, always: false,
+      }];
+      snapshot.forms = answered.has("bot-form") ? [] : [{
+        id: "bot-form", title: "Colour", declinable: true,
+        fields: [{
+          key: "colour", type: "string", title: "Colour", description: "Which colour should the bot use?",
+          required: true, custom: false, when: [],
+          options: [{ value: "red", label: "Red" }, { value: "blue", label: "Blue" }],
+        }],
+      }];
+      return conversation;
+    }
+    const original = backend.conversation;
+    backend.conversation = (id) => withRequests(original(id));
+    const api = backend.api;
+    backend.api = (r) => {
+      const response = api(r);
+      if (r.path === "/api/agents/proc_assistant/conversation") withRequests(response.json);
+      return response;
+    };
+    const ack = (ws, m, result) => ws.send(JSON.stringify({ id: m.id, ok: true, result }));
+    backend.intercept = (m, ws) => {
+      const args = m.args ?? m.arguments ?? {};
+      if (args.process_id !== "proc_assistant") return false;
+      switch (m.channel) {
+        case "patterm:agent:subscribe":
+          ack(ws, m, {
+            controlling: args.subscribed && controlling,
+            conversation: args.snapshot === false || !args.subscribed ? undefined : backend.conversation(args.process_id),
+          });
+          return true;
+        case "patterm:terminal:subscribe":
+          ack(ws, m, { ok: true, process_id: args.process_id, controlling: args.subscribed && controlling });
+          return true;
+        case "patterm:terminal:take-control":
+          controlling = true;
+          ws.send(JSON.stringify({ event: "terminal-control", payload: { processId: args.process_id, controlling: true } }));
+          ack(ws, m, { ok: true });
+          return true;
+        case "patterm:agent:permission":
+          answered.add(args.request_id);
+          ack(ws, m, { ok: true });
+          return true;
+        case "patterm:agent:form":
+          answered.add(args.form_id);
+          ack(ws, m, { ok: true });
+          return true;
+        default:
+          return false;
+      }
+    };
+  },
+};

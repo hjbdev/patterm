@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An ARM64 Android client build for connecting to an existing Patterm server over HTTPS. The APK contains the Rune UI only.
 - Hold a link on a phone to see its destination, copy its address or open it.
 
+- Rune runs slash commands like Vue, including a `/resume` picker scoped to the agent's harness and project. A command whose delivery is unknown is held until you send it again or dismiss it.
+- Rune answers bot approvals, questions and choice forms in the bot's chat. Nothing is sent until the server confirms you have control.
+- Rune's background task drawer shows command output, workflows and their agents' transcripts, and refreshes running tasks.
+- Rune can peek at an agent's managed browser, including frames, tabs, input and help requests. On a phone, a server terminal links to its preview page.
+
 ### Changed
 
 - Updated Rune to `116a53a`. Android starts preparing the renderer while the server chooser is open.
@@ -35,6 +40,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rune phone pages slide and fade into place, reversing on Back. Bottom tabs use a shorter transition and the navigation bar stays still.
 - In the Rune sidebar, a project's icon shrinks and dims slightly while its agent is working, so the spinner stands out.
 - Conversation images now appear with their tool calls instead of in a separate strip below the transcript.
+- Rune's notification tray loads older notifications as you scroll, shows unread counts from the server and marks notifications read only while the window has focus. Rows open the same pages as Vue, including a routine's run report.
+- Rune slides agents into their new places when a live update reorders the sidebar or phone thread list.
+- Native Rune builds decode JPEG, so browser frames show on desktop and Android. Frames larger than 4096 pixels a side are refused.
 
 ### Fixed
 

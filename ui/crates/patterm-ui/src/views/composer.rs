@@ -112,7 +112,7 @@ fn placeholder(s: &AppState, ended: bool) -> String {
     if s.mentionable() {
         parts.push("type @ for agents");
     }
-    if !s.conversation.commands().is_empty() {
+    if !s.composer_commands().is_empty() {
         parts.push("/ for commands");
     }
     parts.join(", ")
@@ -138,12 +138,34 @@ fn composer_card(
     let goal_mode = s.goal_mode() && !ended;
     let has_draft = !s.composer.text.trim().is_empty() || !s.conversation.attachments.is_empty();
     // `stoppable`: Stop replaces Send while the draft is empty or a send is still in flight.
-    let stoppable = !goal_mode && busy && controlling && (sending || !has_draft);
+    let held = s.conversation.restarting
+        || s.conversation.starting_new
+        || s.conversation.uncertain.is_some();
+    let stoppable = !goal_mode && busy && controlling && (sending || held || !has_draft);
+    // `recoveryCommand`: a stopped agent that can resume takes `/restart` or `/resume`.
+    let restartable = s.can_restart_agent();
+    let recovery_command = ended && restartable && {
+        let draft = s.composer.text.trim();
+        draft == "/restart"
+            || draft
+                .strip_prefix("/resume")
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    } && s.conversation.attachments.is_empty();
+    // Vue `pending`: `/new`, a restart or a send of unknown delivery holds the next send;
+    // a send in flight already counts as sending.
+    let pending = s.conversation.restarting
+        || s.conversation.starting_new
+        || s.conversation.uncertain.is_some();
     // `canSend`: a goal needs only text.
     let can_send = if goal_mode {
         controlling && !s.composer.text.trim().is_empty()
     } else {
-        controlling && !ended && !sending && has_draft && s.attachments_block_send().is_none()
+        controlling
+            && (!ended || recovery_command)
+            && !sending
+            && !pending
+            && has_draft
+            && s.attachments_block_send().is_none()
     };
     let selectors_disabled = !controlling || sending || ended;
 
@@ -167,7 +189,8 @@ fn composer_card(
         .auto_grow(2, 8)
         // `max-h-44`.
         .max_height(176.0)
-        .read_only(ended || !controlling)
+        // A stopped agent that can resume still takes `/restart` and `/resume`.
+        .read_only((ended && !restartable) || !controlling)
         // `ComposerMention`: each chip drawn the way the sent message shows it.
         .pill_style(move |token| {
             pills.get(token).copied().unwrap_or_else(|| {
@@ -397,6 +420,8 @@ fn composer_card(
     } else {
         let title = if goal_mode {
             "Set goal"
+        } else if pending {
+            "Resolve the pending delivery before sending again"
         } else if sending {
             "Sending"
         } else if let Some(blocked) = s.attachments_block_send() {
@@ -438,6 +463,7 @@ fn composer_card(
 
     mount_mention_popup(s, "conv-mentions", "conv-composer-anchor", MENU_W, k, layer);
     mount_slash_popup(s, k, layer);
+    mount_resume_picker(s, k, mobile, layer);
     if mobile && s.conversation.drawer.open {
         layer.push(super::control_drawer::view(s, k));
     }
@@ -1132,6 +1158,182 @@ fn mount_slash_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         |st: &mut AppState, i| st.conversation.slash_active = i,
         |st: &mut AppState, name, _| st.complete_slash(name),
         |st: &mut AppState| st.dismiss_slash(),
+        k,
+        layer,
+    );
+}
+
+/// `ResumeConversationDialog.vue`: `/resume`'s search over this harness's resumable
+/// conversations in the agent's project, on the agent's host.
+fn mount_resume_picker(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
+    let Some(picker) = s.conversation.resume.as_ref() else {
+        return;
+    };
+    let c = ds::c();
+    let label = crate::state::palette::harness_label(&picker.provider);
+    let input = TextArea::new(&picker.query)
+        .plain()
+        .placeholder(format!("Resume a {label} conversation\u{2026}"))
+        .label("Search conversations")
+        .width(None)
+        .auto_grow(1, 1)
+        .on_edit(|st: &mut AppState| {
+            &mut st
+                .conversation
+                .resume
+                .get_or_insert_with(Default::default)
+                .query
+        })
+        .on_change(|st: &mut AppState, _| st.resume_query_changed())
+        .on_key_preview(|st: &mut AppState, ev, _| {
+            let plain = !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo && !ev.mods.shift;
+            match ev.key {
+                rune::Key::Down if plain => {
+                    st.resume_move(1);
+                    true
+                }
+                rune::Key::Up if plain => {
+                    st.resume_move(-1);
+                    true
+                }
+                _ => false,
+            }
+        })
+        .on_submit(|st: &mut AppState, _| st.resume_pick_highlighted())
+        .build(ds::kit::composer_kit())
+        .key("resume-query")
+        .grow(1.0)
+        .min_w(0.0);
+    let search = row()
+        .key("resume-search-row")
+        .w_full()
+        .h(62.0)
+        .px(20.0)
+        .gap(12.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], c.border.alpha(0.70))
+        .child(icon(&icons::HISTORY, 16.0).color(c.text_muted))
+        .child(input);
+
+    let visible = picker.visible();
+    let mut list = col()
+        .key("resume-list")
+        .role("listbox")
+        .label("Conversations")
+        .w_full()
+        .h(350.0)
+        .padding(8.0)
+        .scroll(ScrollSpec::default());
+    if visible.is_empty() {
+        let message = if picker.loading {
+            "Loading conversations\u{2026}".to_owned()
+        } else if picker.searching() {
+            "No conversations match.".to_owned()
+        } else {
+            format!("No {label} conversations in this project yet.")
+        };
+        list = list.child(
+            text(message)
+                .key("resume-empty")
+                .padding(16.0)
+                .font(ty::body())
+                .color(c.text_muted)
+                .wrap(),
+        );
+    }
+    for (index, entry) in visible.iter().enumerate() {
+        let id = entry.id.clone();
+        let highlighted = index == picker.highlighted;
+        let mut body = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .child(
+                text(entry.label())
+                    .font(TextStyle::new(14.0, 500.0).lh(20.0))
+                    .color(c.primary)
+                    .w_full()
+                    .truncate(),
+            )
+            .child(
+                text(entry.describe())
+                    .font(ty::meta_11())
+                    .color(c.text_muted_80)
+                    .w_full()
+                    .truncate(),
+            );
+        if let Some(preview) = entry.matched.as_ref().and_then(|m| m.preview.clone()) {
+            let related = entry.matched.as_ref().and_then(|m| m.semantic) == Some(true);
+            body = body.child(
+                text(if related { format!("Related \u{b7} {preview}") } else { preview })
+                    .mt(2.0)
+                    .font(ty::caption())
+                    .color(c.text_muted)
+                    .w_full()
+                    .truncate(),
+            );
+        }
+        let mut item = row()
+            .key(format!("resume-row-{index}"))
+            .role("option")
+            .label(entry.label())
+            .w_full()
+            .min_h(44.0)
+            .px(8.0)
+            .py(8.0)
+            .gap(8.0)
+            .radius(r::SM)
+            .center_y()
+            .child(icon(icons::harness_icon(&entry.provider), 16.0).color(c.text_soft))
+            .child(body);
+        item = if highlighted {
+            item.fill(c.muted)
+        } else {
+            item.hover_fill(c.muted.alpha(0.5))
+        };
+        if !picker.busy {
+            item = item.on_press(move |st: &mut AppState| st.resume_pick(&id));
+        } else {
+            item = item.disabled(true);
+        }
+        list = list.child(item);
+    }
+    if picker.has_more && !picker.searching() {
+        list = list.child(
+            row()
+                .key("resume-more")
+                .role("button")
+                .focusable(true)
+                .label("Load more conversations")
+                .w_full()
+                .h(32.0)
+                .center()
+                .on_press(|st: &mut AppState| st.resume_load_more())
+                .child(text("Load more").font(ty::caption()).color(c.text_muted).single_line()),
+        );
+    }
+
+    let mut body = col().w_full().min_w(0.0).child(search).child(list);
+    if let Some(error) = &picker.error {
+        body = body.child(
+            text(error.clone())
+                .key("resume-error")
+                .role("alert")
+                .px(20.0)
+                .pb(12.0)
+                .font(ty::caption())
+                .color(c.danger)
+                .wrap(),
+        );
+    }
+    components::modal_dialog(
+        "resume-dialog",
+        "Resume a conversation",
+        None,
+        true,
+        if mobile { 366.0 } else { 672.0 },
+        body,
+        None,
+        |st: &mut AppState| st.close_resume(),
         k,
         layer,
     );

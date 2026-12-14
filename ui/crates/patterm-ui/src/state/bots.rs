@@ -10,13 +10,16 @@
 
 use std::collections::{HashMap, HashSet};
 
-use patterm_protocol::agents::{AgentConversation, ConversationEvents};
+use patterm_protocol::agents::{AgentConversation, ConversationEvents, FormChoice, PermissionChoice};
 use patterm_protocol::bots::{
     ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotMessage as WireMessage, BotMessageChannel,
     BotMessageRole, BotPresence, BotPresenceCategory, BotPurview, BotRelayState, BotState,
     default_assistant_look,
 };
-use patterm_protocol::conversation::{Change, DeliveryStatus, Message, MessageKind, Role};
+use patterm_protocol::conversation::{
+    Change, DeliveryStatus, FormConditionOp, FormField, FormFieldType, FormRequest, Message,
+    MessageKind, Permission, Question, QuestionOption, QuestionRequest, Role, Snapshot,
+};
 use patterm_protocol::harnesses::{
     FaceColor, FaceEyes, FaceFinish, FaceHat, FaceIdle, FaceMarking, FaceMouth, FaceShape,
     ProfileLook,
@@ -24,6 +27,7 @@ use patterm_protocol::harnesses::{
 use rune::TextEdit;
 use serde_json::Value;
 
+use super::conversation::{ConversationUiState, answer_key};
 use super::types::{BotItem, BotSessionEntry, ChatRow, ConnState};
 use super::{AppState, Tab, url_encode_component, uuid};
 use crate::net::NetCommand;
@@ -378,6 +382,362 @@ impl VoiceCall {
     }
 }
 
+/// `BotChat.vue`'s hold on the selected bot's process: whether this client controls it, and
+/// the approvals, questions and choice forms waiting on it. Answers being drafted live in
+/// `requests`, keyed `request:question` like the conversation's cards.
+#[derive(Default)]
+pub struct BotControl {
+    /// The process the flags and requests below belong to.
+    pub process_id: Option<String>,
+    /// The server has confirmed this client controls the process: only the controller
+    /// answers, sends, stops or restarts. Unknown, pending or refused all read as false.
+    pub controlling: bool,
+    /// Owner changes seen since the subscription went out (`controlEvents`), so a slow
+    /// subscription reply can't undo a newer one.
+    events: u64,
+    pub requests: ConversationUiState,
+    /// Replies in flight: RPC token to the request they answer.
+    replies: HashMap<String, String>,
+    reading: bool,
+    read_again: bool,
+}
+
+impl BotControl {
+    fn reset(&mut self, process_id: Option<String>) {
+        *self = Self {
+            process_id,
+            ..Self::default()
+        };
+    }
+
+    /// The socket dropped: control and replies in flight belonged to it. Nothing is resent;
+    /// the drafts stay for the user to answer again once control is confirmed.
+    fn revoke(&mut self) {
+        self.controlling = false;
+        self.events = 0;
+        self.replies.clear();
+        self.requests.responding.clear();
+        self.reading = false;
+        self.read_again = false;
+    }
+
+    fn holds(&self, process_id: &str) -> bool {
+        self.process_id.as_deref() == Some(process_id)
+    }
+
+    /// Vue shows one approval at a time, the oldest first.
+    pub fn permission(&self) -> Option<&Permission> {
+        self.requests.permissions().first()
+    }
+
+    pub fn questions(&self) -> &[QuestionRequest] {
+        self.requests.questions()
+    }
+
+    /// Forms Vue shows in a bot chat: those whose visible fields are all choices, each as a
+    /// question card (`formAsQuestions`).
+    pub fn choice_forms(&self) -> Vec<(&FormRequest, QuestionRequest)> {
+        self.requests
+            .forms()
+            .iter()
+            .filter_map(|form| form_questions(&self.requests, form).map(|q| (form, q)))
+            .collect()
+    }
+
+    fn find_form(&self, form_id: &str) -> Option<FormRequest> {
+        self.requests.forms().iter().find(|f| f.id == form_id).cloned()
+    }
+
+    pub fn is_responding(&self, key: &str) -> bool {
+        self.requests.is_responding(key)
+    }
+
+    fn apply_snapshot(&mut self, mut snapshot: Snapshot) {
+        // The chat never shows the transcript; the Work log keeps its own rows.
+        snapshot.messages = Vec::new();
+        for form in &snapshot.forms {
+            seed_form_defaults(&mut self.requests, form);
+        }
+        self.requests.snapshot = Some(snapshot);
+    }
+
+    /// Drop an answered request and the answers drafted for it.
+    fn forget(&mut self, key: &str) {
+        if let Some(snapshot) = &mut self.requests.snapshot {
+            snapshot.permissions.retain(|p| p.id != key);
+            snapshot.questions.retain(|q| q.id != key);
+            snapshot.forms.retain(|f| f.id != key);
+        }
+        let prefix = format!("{key}:");
+        self.requests.answers.retain(|k, _| !k.starts_with(&prefix));
+        self.requests.drafts.retain(|k, _| !k.starts_with(&prefix));
+        self.requests.question_other.retain(|k| !k.starts_with(&prefix));
+        self.requests.reject_notes.remove(key);
+        self.requests.question_step.remove(key);
+        self.requests.question_attempted.remove(key);
+        self.requests.form_errors.remove(key);
+    }
+}
+
+/// The option value a chosen label stands for (`formOptionValue`).
+fn option_value(field: &FormField, label: &str) -> String {
+    field
+        .options
+        .iter()
+        .find(|o| o.label == label)
+        .map(|o| o.value.clone())
+        .unwrap_or_else(|| label.to_owned())
+}
+
+/// A form field's current answer as Vue's `formAnswers` holds it: the chosen option's value
+/// or typed text, the chosen values for a multiselect, otherwise its default.
+fn form_raw(ui: &ConversationUiState, form: &FormRequest, field: &FormField) -> Value {
+    let key = answer_key(&form.id, &field.key);
+    let typed = ui.custom_text(&key);
+    let chosen = ui.answers.get(&key);
+    if field.kind == FormFieldType::Multiselect {
+        if chosen.is_none() && typed.is_empty() {
+            return field.default_value.clone().unwrap_or(Value::Null);
+        }
+        return Value::Array(
+            chosen
+                .into_iter()
+                .flatten()
+                .map(|label| Value::String(option_value(field, label)))
+                .collect(),
+        );
+    }
+    if !typed.is_empty() {
+        return Value::String(typed.to_owned());
+    }
+    match chosen.and_then(|c| c.first()) {
+        Some(label) => Value::String(option_value(field, label)),
+        None if chosen.is_some() => Value::Null,
+        None => field.default_value.clone().unwrap_or(Value::Null),
+    }
+}
+
+/// `conditionValue`: the referenced field's answer in its own type.
+fn condition_value(field: Option<&FormField>, raw: &Value) -> Value {
+    match field.map(|f| f.kind) {
+        Some(FormFieldType::Number | FormFieldType::Integer) => match raw {
+            Value::Number(_) => raw.clone(),
+            Value::String(s) if !s.trim().is_empty() => s
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .map(Value::Number)
+                .unwrap_or(Value::Null),
+            _ => Value::Null,
+        },
+        Some(FormFieldType::Boolean) => Value::Bool(raw == &Value::Bool(true)),
+        _ => match raw {
+            Value::String(_) | Value::Number(_) | Value::Bool(_) => raw.clone(),
+            _ => Value::Null,
+        },
+    }
+}
+
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// `formFieldVisible`.
+fn form_field_visible(ui: &ConversationUiState, form: &FormRequest, field: &FormField) -> bool {
+    field.when.iter().all(|condition| {
+        let source = form.fields.iter().find(|f| f.key == condition.key);
+        let raw = source.map(|s| form_raw(ui, form, s)).unwrap_or(Value::Null);
+        let matches = same_value(&condition_value(source, &raw), &condition.value);
+        match condition.op {
+            FormConditionOp::Eq => matches,
+            FormConditionOp::Neq => !matches,
+        }
+    })
+}
+
+/// `formAsQuestions`: a form whose visible fields are all choices, as a question request.
+pub fn form_questions(ui: &ConversationUiState, form: &FormRequest) -> Option<QuestionRequest> {
+    let fields: Vec<&FormField> = form
+        .fields
+        .iter()
+        .filter(|f| form_field_visible(ui, form, f))
+        .collect();
+    let choice = |f: &&FormField| {
+        matches!(f.kind, FormFieldType::String | FormFieldType::Multiselect) && !f.options.is_empty()
+    };
+    if fields.is_empty() || !fields.iter().all(choice) {
+        return None;
+    }
+    Some(QuestionRequest {
+        id: form.id.clone(),
+        questions: fields
+            .into_iter()
+            .map(|field| {
+                let description = field.description.clone().filter(|d| !d.is_empty());
+                Question {
+                    key: field.key.clone(),
+                    question: description
+                        .clone()
+                        .or_else(|| field.title.clone().filter(|t| !t.is_empty()))
+                        .unwrap_or_else(|| field.key.clone()),
+                    header: description.and(field.title.clone()),
+                    options: field
+                        .options
+                        .iter()
+                        .map(|o| QuestionOption {
+                            label: o.label.clone(),
+                            description: o.description.clone(),
+                        })
+                        .collect(),
+                    multiple: field.kind == FormFieldType::Multiselect,
+                    custom: field.custom,
+                    optional: (!(field.required || field.min_items.unwrap_or(0) > 0))
+                        .then_some(true),
+                }
+            })
+            .collect(),
+    })
+}
+
+/// Seed a form's defaults the first time it shows (`applyForms`).
+fn seed_form_defaults(ui: &mut ConversationUiState, form: &FormRequest) {
+    for field in &form.fields {
+        let Some(default) = &field.default_value else { continue };
+        let key = answer_key(&form.id, &field.key);
+        if ui.answers.contains_key(&key) || ui.drafts.contains_key(&key) {
+            continue;
+        }
+        let label = |value: &str| {
+            field
+                .options
+                .iter()
+                .find(|o| o.value == value)
+                .map(|o| o.label.clone())
+        };
+        match default {
+            Value::String(value) => match label(value) {
+                Some(label) => {
+                    ui.answers.insert(key, vec![label]);
+                }
+                None if !value.is_empty() => {
+                    ui.drafts.insert(key, TextEdit::new(value.as_str()));
+                }
+                None => {}
+            },
+            Value::Array(values) => {
+                let labels: Vec<String> = values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter_map(label)
+                    .collect();
+                ui.answers.insert(key, labels);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `buildFormAnswer`: the reply's typed answer map, or why it can't be sent yet.
+fn build_form_answer(
+    ui: &ConversationUiState,
+    form: &FormRequest,
+) -> Result<serde_json::Map<String, Value>, String> {
+    let mut answer = serde_json::Map::new();
+    for field in &form.fields {
+        if !form_field_visible(ui, form, field) || field.kind == FormFieldType::External {
+            continue;
+        }
+        let label = field.title.clone().unwrap_or_else(|| field.key.clone());
+        let raw = form_raw(ui, form, field);
+        match field.kind {
+            FormFieldType::Boolean => {
+                answer.insert(field.key.clone(), Value::Bool(raw == Value::Bool(true)));
+            }
+            FormFieldType::Number | FormFieldType::Integer => {
+                let value = match &raw {
+                    Value::Number(n) => n.as_f64(),
+                    Value::String(s) if !s.trim().is_empty() => {
+                        Some(s.trim().parse::<f64>().unwrap_or(f64::NAN))
+                    }
+                    _ => None,
+                };
+                let Some(value) = value else {
+                    if field.required {
+                        return Err(format!("Answer \"{label}\" before submitting."));
+                    }
+                    continue;
+                };
+                if !value.is_finite() {
+                    return Err(format!("\"{label}\" must be a number."));
+                }
+                if field.kind == FormFieldType::Integer && value.fract() != 0.0 {
+                    return Err(format!("\"{label}\" must be a whole number."));
+                }
+                if field.minimum.is_some_and(|min| value < min) {
+                    return Err(format!("\"{label}\" must be at least {}.", field.minimum.unwrap_or_default()));
+                }
+                if field.maximum.is_some_and(|max| value > max) {
+                    return Err(format!("\"{label}\" must be at most {}.", field.maximum.unwrap_or_default()));
+                }
+                let number = if field.kind == FormFieldType::Integer {
+                    Value::from(value as i64)
+                } else {
+                    serde_json::Number::from_f64(value).map(Value::Number).unwrap_or(Value::Null)
+                };
+                answer.insert(field.key.clone(), number);
+            }
+            FormFieldType::Multiselect => {
+                let mut values: Vec<String> = raw
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                let typed = ui.custom_text(&answer_key(&form.id, &field.key));
+                if !typed.is_empty() && !values.iter().any(|v| v == typed) {
+                    values.push(typed.to_owned());
+                }
+                if values.is_empty() {
+                    if field.required || field.min_items.unwrap_or(0) > 0 {
+                        return Err(format!("Answer \"{label}\" before submitting."));
+                    }
+                    continue;
+                }
+                if let Some(min) = field.min_items.filter(|min| values.len() < *min as usize) {
+                    return Err(format!("Choose at least {min} for \"{label}\"."));
+                }
+                if let Some(max) = field.max_items.filter(|max| values.len() > *max as usize) {
+                    return Err(format!("Choose at most {max} for \"{label}\"."));
+                }
+                answer.insert(field.key.clone(), Value::from(values));
+            }
+            FormFieldType::String | FormFieldType::External => {
+                let value = raw.as_str().map(str::trim).unwrap_or_default().to_owned();
+                if value.is_empty() {
+                    if field.required {
+                        return Err(format!("Answer \"{label}\" before submitting."));
+                    }
+                    continue;
+                }
+                if !field.options.is_empty()
+                    && !field.custom
+                    && !field.options.iter().any(|o| o.value == value)
+                {
+                    return Err(format!("Choose a listed value for \"{label}\"."));
+                }
+                answer.insert(field.key.clone(), Value::String(value));
+            }
+        }
+    }
+    Ok(answer)
+}
+
 /// Bots & Assistant state held on `AppState`.
 pub struct BotsState {
     pin_overrides: HashMap<String, bool>,
@@ -433,6 +793,10 @@ pub struct BotsState {
     pub work_log_loading: bool,
     pub work_log_error: Option<String>,
     pub(crate) subscribed_process: Option<String>,
+    /// Control of the subscribed bot process and the requests waiting on it.
+    pub control: BotControl,
+    /// Numbers each bot subscription, so a reply to an older one can't set control.
+    sub_seq: u64,
     loaded: bool,
     pub(crate) settings_in_flight: bool,
     states_in_flight: bool,
@@ -471,6 +835,8 @@ impl BotsState {
             work_log_loading: false,
             work_log_error: None,
             subscribed_process: None,
+            control: BotControl::default(),
+            sub_seq: 0,
             loaded: false,
             settings_in_flight: false,
             states_in_flight: false,
@@ -1057,6 +1423,7 @@ impl AppState {
         self.bots.relay_events.clear();
         self.bots.pending_states.clear();
         self.bots.subscribed_process = None;
+        self.bots.control.revoke();
         for page in self.bots.pages.values_mut() {
             page.loaded = false;
             page.loading = false;
@@ -1178,6 +1545,12 @@ impl AppState {
             }
             return;
         }
+        // `bot_restart` is a control operation: another client's bot isn't restarted from
+        // here, and control is never claimed on the user's behalf.
+        if bot.process_id.is_some() && !self.bot_controlling() {
+            self.bots.error = Some(format!("Take control of {} to restart it.", bot.name));
+            return;
+        }
         let Some(net) = self.net.clone() else { return };
         self.bots.busy = true;
         match bot.process_id.clone() {
@@ -1227,6 +1600,9 @@ impl AppState {
         let Some(bot) = self.bots.selected().cloned() else {
             return;
         };
+        if !self.bot_controlling() {
+            return;
+        }
         if self.conn == ConnState::Live {
             if let (Some(net), Some(process_id)) = (self.net.clone(), bot.process_id.clone()) {
                 net.send(NetCommand::Rpc {
@@ -1637,8 +2013,11 @@ impl AppState {
             });
         }
         self.bots.subscribed_process = Some(process_id.clone());
+        // Control and pending requests belong to the process; nothing carries over.
+        self.bots.control.reset(Some(process_id.clone()));
+        self.bots.sub_seq += 1;
         net.send(NetCommand::Rpc {
-            id: format!("bot_sub:{process_id}"),
+            id: format!("bot_sub:{}:{process_id}", self.bots.sub_seq),
             tool: "patterm:agent:subscribe".into(),
             arguments: serde_json::json!({
                 "process_id": process_id,
@@ -1693,6 +2072,9 @@ impl AppState {
         let Some(bot_id) = self.bots.selected_id() else {
             return;
         };
+        if self.bot_observing() {
+            return;
+        }
         let process_id = self.bots.selected().and_then(|bot| bot.process_id.clone());
         if self.conn == ConnState::Live && process_id.is_none() {
             self.bots.error = Some("This bot is not running".into());
@@ -1718,6 +2100,9 @@ impl AppState {
 
     /// Retry a failed send under the same client ID, so the server stores it once.
     pub fn retry_bot_message(&mut self, client_id: &str) {
+        if self.bot_observing() {
+            return;
+        }
         let Some((bot_id, text)) = self
             .bots
             .find_local_mut(client_id)
@@ -1972,7 +2357,32 @@ impl AppState {
             }
             return;
         }
-        // bot_sub / bot_unsub / bot_interrupt replies need no work.
+        if let Some((seq, process_id)) = id
+            .strip_prefix("bot_sub:")
+            .and_then(|rest| rest.split_once(':'))
+        {
+            if seq.parse().ok() == Some(self.bots.sub_seq) {
+                self.bot_subscribed(process_id, ok, result.as_ref());
+            }
+            return;
+        }
+        if let Some(process_id) = id.strip_prefix("bot_snap:") {
+            self.bot_snapshot_reply(process_id, ok, result);
+            return;
+        }
+        if let Some(token) = id.strip_prefix("bot_reply:") {
+            self.bot_interaction_reply(token, ok, error);
+            return;
+        }
+        if let Some(process_id) = id.strip_prefix("bot_claim:") {
+            // The server publishes the new owner before it acknowledges the claim, so only a
+            // refusal needs saying here.
+            if !ok && self.bots.control.holds(process_id) {
+                self.bots.error = Some(error.unwrap_or_else(|| "Could not take control".into()));
+            }
+            return;
+        }
+        // bot_unsub / bot_interrupt replies need no work.
     }
 
     /// Apply a pushed `assistant-event` (`BotEvent`). Returns true when it was one.
@@ -2022,6 +2432,23 @@ impl AppState {
 
     pub(crate) fn bots_on_conversation_events(&mut self, events: &ConversationEvents) {
         self.bots.apply_bot_events(events);
+        if !self.bots.control.holds(&events.process_id) {
+            return;
+        }
+        // `BotChat.vue` `applyStreamEvent`: pending requests changed, a turn settled, or
+        // events were missed; read the snapshot again.
+        let stale = events.resync
+            || events.events.iter().any(|ev| match &ev.change {
+                Change::Pending => true,
+                Change::Status { status, .. } => !matches!(
+                    status,
+                    DeliveryStatus::Working | DeliveryStatus::Permission | DeliveryStatus::Question
+                ),
+                _ => false,
+            });
+        if stale {
+            self.read_bot_requests();
+        }
     }
 
     pub(crate) fn bots_sync_sessions(&mut self, sessions: Vec<BotSessionEntry>) {
@@ -2046,6 +2473,307 @@ impl AppState {
             0,
         );
         rows.push(BotMessage::stored(reply));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Control, approvals, questions and choice forms (`BotChat.vue`)
+// ---------------------------------------------------------------------------
+
+impl AppState {
+    /// The selected bot's process, when its chat is live.
+    fn selected_bot_process(&self) -> Option<&str> {
+        self.bots.selected().and_then(|bot| bot.process_id.as_deref())
+    }
+
+    /// This client may answer, send to, stop or restart the selected bot (Vue `controlling`).
+    /// Offline, the demo always may.
+    pub fn bot_controlling(&self) -> bool {
+        match self.conn {
+            ConnState::Demo => true,
+            ConnState::Live => self.selected_bot_process().is_some_and(|process| {
+                self.bots.control.holds(process) && self.bots.control.controlling
+            }),
+            _ => false,
+        }
+    }
+
+    /// The selected bot runs but this client's control isn't confirmed: another client owns
+    /// it, the subscription is pending or failed, or the socket came back. The chat offers
+    /// Take control and every write waits (Vue's browser `!controlling`).
+    pub fn bot_observing(&self) -> bool {
+        self.conn == ConnState::Live
+            && self.selected_bot_process().is_some()
+            && !self.bot_controlling()
+    }
+
+    /// The selected bot's control and pending requests, once they belong to its process.
+    pub fn bot_requests(&self) -> Option<&BotControl> {
+        match self.conn {
+            ConnState::Demo => Some(&self.bots.control),
+            ConnState::Live => self
+                .selected_bot_process()
+                .filter(|process| self.bots.control.holds(process))
+                .map(|_| &self.bots.control),
+            _ => None,
+        }
+    }
+
+    /// An owner change for a process (`terminal-control`). Only the bot's own matters here.
+    pub(crate) fn bots_on_control_change(&mut self, process_id: &str, controlling: bool) {
+        let control = &mut self.bots.control;
+        if !control.holds(process_id) {
+            return;
+        }
+        control.events += 1;
+        control.controlling = controlling;
+    }
+
+    /// `Take control`: ask the server to make this client the bot's owner. The owner change
+    /// arrives as a `terminal-control` push; nothing is claimed or resent automatically.
+    pub fn take_bot_control(&mut self) {
+        if self.conn == ConnState::Demo {
+            self.bots.control.controlling = true;
+            return;
+        }
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let (Some(net), Some(process_id)) = (
+            self.net.clone(),
+            self.selected_bot_process().map(str::to_owned),
+        ) else {
+            return;
+        };
+        if !self.bots.control.holds(&process_id) {
+            return;
+        }
+        self.bots.error = None;
+        net.send(NetCommand::Rpc {
+            id: format!("bot_claim:{process_id}"),
+            tool: "patterm:terminal:take-control".into(),
+            arguments: serde_json::json!({ "process_id": process_id }),
+        });
+    }
+
+    /// The subscription reply says who controls the process; then read its pending requests.
+    fn bot_subscribed(&mut self, process_id: &str, ok: bool, result: Option<&Value>) {
+        if self.conn != ConnState::Live || !self.bots.control.holds(process_id) {
+            return;
+        }
+        let controlling = result
+            .filter(|_| ok)
+            .and_then(|value| value.get("controlling"))
+            .and_then(Value::as_bool);
+        let control = &mut self.bots.control;
+        // An owner change that landed while the reply was on its way is newer. A failed
+        // subscription leaves control unconfirmed, and Take control still offered.
+        if control.events == 0 {
+            control.controlling = controlling.unwrap_or(false);
+        }
+        self.read_bot_requests();
+    }
+
+    /// Read the bot process's snapshot for its approvals, questions and forms
+    /// (`refreshSnapshot`). A read already out is followed by one more.
+    fn read_bot_requests(&mut self) {
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let Some(net) = self.net.clone() else { return };
+        let Some(process_id) = self.bots.control.process_id.clone() else {
+            return;
+        };
+        if self.bots.control.reading {
+            self.bots.control.read_again = true;
+            return;
+        }
+        self.bots.control.reading = true;
+        net.send(NetCommand::HttpGet {
+            id: format!("bot_snap:{process_id}"),
+            path: format!(
+                "/api/agents/{}/conversation",
+                url_encode_component(&process_id)
+            ),
+        });
+    }
+
+    fn bot_snapshot_reply(&mut self, process_id: &str, ok: bool, result: Option<Value>) {
+        if !self.bots.control.holds(process_id) {
+            return;
+        }
+        self.bots.control.reading = false;
+        let conv = result
+            .filter(|_| ok)
+            .and_then(|v| serde_json::from_value::<AgentConversation>(v).ok())
+            .filter(|conv| conv.process_id == process_id);
+        if let Some(conv) = conv {
+            self.bots.control.apply_snapshot(conv.snapshot);
+        }
+        if std::mem::take(&mut self.bots.control.read_again) {
+            self.read_bot_requests();
+        }
+    }
+
+    /// Send one answer for the request `key`. Only the controller answers, once at a time.
+    fn send_bot_interaction(&mut self, key: &str, tool: &str, mut arguments: Value) -> bool {
+        if !self.bot_controlling() || self.bots.control.is_responding(key) {
+            return false;
+        }
+        if self.conn == ConnState::Demo {
+            self.bots.control.forget(key);
+            return true;
+        }
+        let (Some(net), Some(process_id)) = (
+            self.net.clone(),
+            self.selected_bot_process().map(str::to_owned),
+        ) else {
+            return false;
+        };
+        if let Some(object) = arguments.as_object_mut() {
+            object.insert("process_id".into(), Value::String(process_id));
+        }
+        let token = uuid::new_v4();
+        self.bots.error = None;
+        self.bots.control.requests.responding.insert(key.to_owned());
+        self.bots.control.replies.insert(token.clone(), key.to_owned());
+        net.send(NetCommand::Rpc {
+            id: format!("bot_reply:{token}"),
+            tool: tool.into(),
+            arguments,
+        });
+        true
+    }
+
+    /// A reply landed: an accepted answer's card goes, a refused one stays to try again.
+    /// Either way the snapshot is read again (`respond` then `refreshSnapshot`).
+    fn bot_interaction_reply(&mut self, token: &str, ok: bool, error: Option<String>) {
+        let Some(key) = self.bots.control.replies.remove(token) else {
+            return;
+        };
+        self.bots.control.requests.responding.remove(&key);
+        if ok {
+            self.bots.control.forget(&key);
+        } else {
+            self.bots.error = Some(error.unwrap_or_else(|| "Could not send reply".into()));
+        }
+        self.read_bot_requests();
+    }
+
+    /// `replyPermission`: Deny (with any feedback), Always allow or Allow once.
+    pub fn reply_bot_permission(&mut self, request_id: &str, choice: PermissionChoice) {
+        if self.bots.control.permission().is_none_or(|p| p.id != request_id) {
+            return;
+        }
+        let note = self
+            .bots
+            .control
+            .requests
+            .reject_notes
+            .get(request_id)
+            .map(|note| note.text.trim().to_owned())
+            .unwrap_or_default();
+        let mut arguments = serde_json::json!({ "request_id": request_id, "reply": choice });
+        if choice == PermissionChoice::Reject && !note.is_empty() {
+            arguments["message"] = Value::String(note);
+        }
+        self.send_bot_interaction(request_id, "patterm:agent:permission", arguments);
+    }
+
+    /// Show one question of a multi-question card.
+    pub fn bot_question_go(&mut self, request_id: &str, step: usize) {
+        self.bots
+            .control
+            .requests
+            .question_step
+            .insert(request_id.to_owned(), step);
+    }
+
+    /// The question card's Send: show the first unanswered question, or reply. A choice form
+    /// shown as questions submits as the form.
+    pub fn send_bot_question(&mut self, request: &QuestionRequest) {
+        let ui = &self.bots.control.requests;
+        let unanswered = request.questions.iter().position(|q| !ui.ready(request, q));
+        if let Some(index) = unanswered {
+            self.bot_question_go(&request.id, index);
+            self.bots
+                .control
+                .requests
+                .question_attempted
+                .insert(request.id.clone());
+            return;
+        }
+        self.bots.control.requests.question_attempted.remove(&request.id);
+        if let Some(form) = self.bots.control.find_form(&request.id) {
+            self.submit_bot_form(&form);
+            return;
+        }
+        if !self.bots.control.questions().iter().any(|q| q.id == request.id) {
+            return;
+        }
+        let answers = self.bots.control.requests.question_answers(request);
+        if let Some(question) = request
+            .questions
+            .iter()
+            .zip(&answers)
+            .find(|(q, a)| a.is_empty() && q.optional != Some(true))
+            .map(|(q, _)| q)
+        {
+            self.bots.error = Some(format!("Answer \"{}\" before replying.", question.question));
+            return;
+        }
+        self.send_bot_interaction(
+            &request.id,
+            "patterm:agent:question",
+            serde_json::json!({ "request_id": request.id, "answers": answers }),
+        );
+    }
+
+    /// Enter in a typed answer: the next question, or Send on the last.
+    pub fn bot_question_advance(&mut self, request: &QuestionRequest) {
+        let step = self.bots.control.requests.question_step(request);
+        if step + 1 >= request.questions.len() {
+            self.send_bot_question(request);
+        } else {
+            self.bot_question_go(&request.id, step + 1);
+        }
+    }
+
+    /// `replyForm`: accept with the typed answer, or say what is missing.
+    fn submit_bot_form(&mut self, form: &FormRequest) {
+        match build_form_answer(&self.bots.control.requests, form) {
+            Ok(answer) => {
+                self.bots.control.requests.form_errors.remove(&form.id);
+                self.send_bot_interaction(
+                    &form.id,
+                    "patterm:agent:form",
+                    serde_json::json!({
+                        "form_id": form.id,
+                        "action": FormChoice::Accept,
+                        "answer": answer,
+                    }),
+                );
+            }
+            Err(error) => {
+                self.bots
+                    .control
+                    .requests
+                    .form_errors
+                    .insert(form.id.clone(), error);
+            }
+        }
+    }
+
+    /// `declineForm`.
+    pub fn decline_bot_form(&mut self, form_id: &str) {
+        if self.bots.control.find_form(form_id).is_none() {
+            return;
+        }
+        self.send_bot_interaction(
+            form_id,
+            "patterm:agent:form",
+            serde_json::json!({ "form_id": form_id, "action": FormChoice::Decline, "answer": {} }),
+        );
     }
 }
 
@@ -3359,5 +4087,228 @@ mod tests {
         assert!(app.bots.voice.as_ref().unwrap().muted);
         app.toggle_bot_voice_mute();
         assert!(!app.bots.voice.as_ref().unwrap().muted);
+    }
+
+    fn requests_snapshot() -> Snapshot {
+        serde_json::from_value(serde_json::json!({
+            "revision": 1, "status": "permission", "messages": [], "tasks": [], "queue": [],
+            "controls": { "selectors": [], "commands": [] },
+            "permissions": [{
+                "id": "perm", "action": "Run fixture.sh", "resources": ["fixture.sh"],
+                "always": false, "feedback": true
+            }],
+            "questions": [{ "id": "q1", "questions": [{
+                "key": "k", "question": "Which one?", "multiple": false, "custom": true,
+                "options": [{ "label": "A" }, { "label": "B" }]
+            }] }],
+            "forms": [
+                { "id": "form1", "title": "Colour", "declinable": true, "fields": [
+                    { "key": "colour", "type": "string", "title": "Colour", "required": true,
+                      "custom": false, "when": [], "defaultValue": "blue",
+                      "options": [{ "value": "red", "label": "Red" }, { "value": "blue", "label": "Blue" }] },
+                    { "key": "shade", "type": "multiselect", "title": "Shade", "required": true,
+                      "custom": false, "when": [{ "key": "colour", "op": "eq", "value": "red" }],
+                      "options": [{ "value": "dark", "label": "Dark" }] }
+                ] },
+                { "id": "form2", "title": "Port", "fields": [
+                    { "key": "port", "type": "integer", "required": true, "options": [],
+                      "custom": false, "when": [] }
+                ] }
+            ]
+        }))
+        .expect("snapshot")
+    }
+
+    /// The demo app with the Assistant running as `proc_bot` on a live connection.
+    fn live_bot() -> AppState {
+        let mut app = AppState::demo();
+        app.conn = ConnState::Live;
+        app.bots.selected_bot_id = Some("assistant".into());
+        let bot = app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap();
+        bot.process_id = Some("proc_bot".into());
+        bot.enabled = true;
+        app.bots.control.reset(Some("proc_bot".into()));
+        app
+    }
+
+    #[test]
+    fn control_follows_the_owner_and_guards_writes_without_claiming() {
+        let mut app = live_bot();
+        assert!(
+            !app.bot_controlling() && app.bot_observing(),
+            "a pending subscription fails closed and offers Take control"
+        );
+        // An owner change while the subscription was out beats its reply.
+        app.bots_on_control_change("proc_bot", false);
+        app.bot_subscribed("proc_bot", true, Some(&serde_json::json!({ "controlling": true })));
+        assert!(app.bot_observing() && !app.bot_controlling());
+        app.bots_on_control_change("proc_other", true);
+        assert!(app.bot_observing(), "another process's owner doesn't matter");
+
+        app.bots.composer = TextEdit::new("hello");
+        app.send_bot_message();
+        assert_eq!(app.bots.composer.text, "hello", "an observer doesn't send");
+        app.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap().activity = "working".into();
+        app.interrupt_bot();
+        assert_eq!(app.bots.selected().unwrap().activity, "working", "nor stops");
+        app.restart_bot(false);
+        assert!(!app.bots.busy, "nor restarts");
+        assert!(app.bots.error.as_deref().is_some_and(|e| e.starts_with("Take control")));
+        app.take_bot_control();
+        assert!(app.bot_observing(), "control comes only from the server's owner change");
+
+        app.bots_on_control_change("proc_bot", true);
+        assert!(app.bot_controlling() && !app.bot_observing());
+        app.interrupt_bot();
+        assert_eq!(app.bots.selected().unwrap().activity, "idle", "the controller stops");
+    }
+
+    #[test]
+    fn a_subscription_reply_alone_sets_control() {
+        let mut app = live_bot();
+        app.bot_subscribed("proc_bot", true, Some(&serde_json::json!({ "controlling": true })));
+        assert!(app.bot_controlling());
+        let mut app = live_bot();
+        app.bot_subscribed("proc_bot", false, None);
+        assert!(
+            !app.bot_controlling() && app.bot_observing(),
+            "a failed subscription still offers Take control"
+        );
+        app.bots_on_control_change("proc_bot", true);
+        assert!(app.bot_controlling(), "and taking it works");
+        let mut app = live_bot();
+        app.bot_subscribed("proc_bot", true, Some(&serde_json::json!({})));
+        assert!(!app.bot_controlling(), "a reply that doesn't say is not control");
+    }
+
+    #[test]
+    fn nothing_is_written_before_control_is_confirmed() {
+        let mut app = live_bot();
+        app.bots.control.apply_snapshot(requests_snapshot());
+        let question = app.bots.control.questions()[0].clone();
+        app.bots
+            .control
+            .requests
+            .choose_question_option(&answer_key("q1", "k"), "A", false);
+        // Clicks queued while the subscription is out reach a client without control.
+        app.reply_bot_permission("perm", PermissionChoice::Once);
+        app.send_bot_question(&question);
+        let form = app.bots.control.choice_forms()[0].1.clone();
+        app.send_bot_question(&form);
+        app.decline_bot_form("form1");
+        let control = &app.bots.control;
+        assert!(control.replies.is_empty() && control.requests.responding.is_empty());
+        assert!(control.permission().is_some() && control.questions().len() == 1);
+        assert_eq!(control.choice_forms().len(), 1);
+        app.bots.composer = TextEdit::new("hello");
+        app.send_bot_message();
+        assert_eq!(app.bots.composer.text, "hello");
+        app.restart_bot(false);
+        assert!(!app.bots.busy);
+
+        // Confirmed, then the socket drops and comes back: control is gone until confirmed
+        // again, and a reply that was in flight is forgotten rather than resent.
+        app.bots_on_control_change("proc_bot", true);
+        assert!(app.bot_controlling());
+        app.bots.control.requests.responding.insert("perm".into());
+        app.bots.control.replies.insert("lost".into(), "perm".into());
+        app.conn = ConnState::Disconnected;
+        assert!(!app.bot_controlling());
+        app.conn = ConnState::Live;
+        app.bots_on_connected();
+        assert!(!app.bot_controlling() && app.bot_observing());
+        assert!(app.bots.control.replies.is_empty());
+        assert!(!app.bots.control.is_responding("perm"), "the card can be answered again");
+        app.bot_interaction_reply("lost", true, None);
+        assert!(app.bots.control.permission().is_some(), "a stale ack changes nothing");
+        app.reply_bot_permission("perm", PermissionChoice::Once);
+        assert!(app.bots.control.replies.is_empty(), "still no write before confirmation");
+
+        // Offline demo keeps working without a server.
+        let mut demo = AppState::demo();
+        demo.bots.control.apply_snapshot(requests_snapshot());
+        assert!(demo.bot_controlling() && !demo.bot_observing());
+        demo.reply_bot_permission("perm", PermissionChoice::Once);
+        assert!(demo.bots.control.permission().is_none());
+    }
+
+    #[test]
+    fn snapshots_show_one_approval_and_only_choice_forms() {
+        let mut app = live_bot();
+        let conv = serde_json::json!({
+            "processId": "proc_bot", "epoch": "e", "harness": "codex",
+            "snapshot": serde_json::to_value(requests_snapshot()).unwrap(),
+        });
+        app.bot_snapshot_reply("proc_other", true, Some(conv.clone()));
+        assert!(app.bots.control.requests.snapshot.is_none(), "another process's snapshot");
+        app.bot_snapshot_reply("proc_bot", true, Some(conv));
+        let control = app.bot_requests().unwrap();
+        assert_eq!(control.permission().map(|p| p.id.as_str()), Some("perm"));
+        assert_eq!(control.questions().len(), 1);
+        let forms = control.choice_forms();
+        assert_eq!(forms.len(), 1, "a typed field keeps a form out of the chat");
+        assert_eq!(forms[0].1.questions.len(), 1, "Shade waits for Red");
+        assert_eq!(
+            build_form_answer(&control.requests, forms[0].0).unwrap(),
+            serde_json::json!({ "colour": "blue" }).as_object().unwrap().clone(),
+            "the default is chosen"
+        );
+
+        let key = answer_key("form1", "colour");
+        app.bots.control.requests.choose_question_option(&key, "Red", false);
+        let control = &app.bots.control;
+        let forms = control.choice_forms();
+        let (form, request) = &forms[0];
+        assert_eq!(request.questions.len(), 2);
+        assert_eq!(
+            build_form_answer(&control.requests, form).unwrap_err(),
+            "Answer \"Shade\" before submitting."
+        );
+    }
+
+    #[test]
+    fn replies_go_once_and_a_refusal_keeps_the_card() {
+        let mut app = live_bot();
+        app.bots.control.apply_snapshot(requests_snapshot());
+        app.bots_on_control_change("proc_bot", true);
+        app.bots.control.requests.responding.insert("perm".into());
+        app.bots.control.replies.insert("t1".into(), "perm".into());
+        app.reply_bot_permission("perm", PermissionChoice::Reject);
+        assert_eq!(app.bots.control.replies.len(), 1, "a reply in flight isn't sent twice");
+
+        app.bot_interaction_reply("t1", false, Some("Refused".into()));
+        assert_eq!(app.bots.error.as_deref(), Some("Refused"));
+        assert!(app.bots.control.permission().is_some(), "the card stays to try again");
+        assert!(!app.bots.control.is_responding("perm"));
+        app.bot_interaction_reply("t1", true, None);
+        assert!(app.bots.control.permission().is_some(), "a reply is handled once");
+
+        app.bots.control.requests.reject_notes.insert("perm".into(), TextEdit::new("no"));
+        app.bots.control.replies.insert("t2".into(), "perm".into());
+        app.bot_interaction_reply("t2", true, None);
+        assert!(app.bots.control.permission().is_none());
+        assert!(app.bots.control.requests.reject_notes.is_empty());
+    }
+
+    #[test]
+    fn demo_answers_validate_then_clear_their_cards() {
+        let mut app = AppState::demo();
+        app.bots.control.apply_snapshot(requests_snapshot());
+        let request = app.bots.control.questions()[0].clone();
+        app.send_bot_question(&request);
+        assert!(app.bots.control.requests.question_attempted.contains("q1"));
+        assert_eq!(app.bots.control.questions().len(), 1, "unanswered stays");
+        app.bots
+            .control
+            .requests
+            .choose_question_option(&answer_key("q1", "k"), "B", false);
+        app.send_bot_question(&request);
+        assert!(app.bots.control.questions().is_empty());
+
+        app.reply_bot_permission("perm", PermissionChoice::Once);
+        assert!(app.bots.control.permission().is_none());
+        let (_, form) = app.bots.control.choice_forms().pop().map(|(f, q)| (f.clone(), q)).unwrap();
+        app.send_bot_question(&form);
+        assert!(app.bots.control.choice_forms().is_empty(), "the form submits as a form");
     }
 }

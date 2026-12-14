@@ -15,7 +15,9 @@ pub use chips::{
 };
 pub use modal::{confirm_dialog, modal_dialog};
 pub use notifications::{
-    bell_button, desktop_panel as notification_panel, tray_items, tray_items_prefixed,
+    bell_button, desktop_panel as notification_panel, list_header as notification_list_header,
+    tray_items, tray_items_prefixed, tray_list as notification_list,
+    tray_sentinel as notification_sentinel,
 };
 pub use overlay::{bottom_sheet, popover_card};
 pub use rows::{empty_state, section_label, session_subtitle};

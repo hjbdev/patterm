@@ -8,7 +8,8 @@
 use patterm_protocol::agents::LaunchAgent;
 use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::notifications::{
-    NotificationChange, NotificationPage, NotificationRecord, NotificationUrgency,
+    NotificationAudience, NotificationChange, NotificationKind, NotificationRecord,
+    NotificationState, NotificationUnread, NotificationUrgency,
 };
 use patterm_protocol::projects::{LogoCandidate, Project};
 use patterm_protocol::snooze::{ProjectSnoozed, ProjectWoke, SnoozeProject};
@@ -18,7 +19,10 @@ use serde_json::{Value, json};
 
 use std::collections::{HashMap, HashSet};
 
-use super::types::{BotEntry, ProjectEntry, SessionEntry, SidebarMode};
+use patterm_protocol::automations::AutomationRunRecord;
+
+use super::settings::SettingsSection;
+use super::types::{BotEntry, MobileScreen, ProjectEntry, SessionEntry, SidebarMode};
 use super::{AppState, ConnState, Tab};
 use crate::net::NetCommand;
 
@@ -64,9 +68,21 @@ pub struct NotificationItem {
     pub body: String,
     pub process_id: Option<String>,
     pub project_id: Option<String>,
+    pub session_id: Option<String>,
+    pub kind: NotificationKind,
     pub urgency: NotificationUrgency,
+    pub audience: NotificationAudience,
     pub read: bool,
+    /// Handled elsewhere (`resolved_at`): never unread, shown as `Handled`.
+    pub resolved: bool,
+    pub occurrences: i64,
     pub created_at: String,
+    /// The row's time (`relativeTime(updated_at)`): a repeat moves it.
+    pub updated_at: String,
+    /// The client page it opens, parsed by [`notification_target`]; never opened as a link.
+    pub url: String,
+    pub project_name: Option<String>,
+    pub process_name: Option<String>,
     pub host: Option<String>,
 }
 
@@ -78,13 +94,158 @@ impl NotificationItem {
             body: record.body.clone(),
             process_id: record.process_id.clone(),
             project_id: record.project_id.clone(),
+            session_id: record.session_id.clone(),
+            kind: record.kind,
             urgency: record.urgency,
+            audience: record.audience,
             read: record.read_at.is_some(),
+            resolved: record.resolved_at.is_some(),
+            occurrences: record.occurrences,
             created_at: record.created_at.clone(),
+            updated_at: record.updated_at.clone(),
+            url: record.url.clone(),
+            project_name: record.project_name.clone(),
+            process_name: record.process_name.clone(),
             host: record.host.clone(),
         }
     }
+
+    /// `unreadItem`: neither read nor handled.
+    pub fn unread(&self) -> bool {
+        !self.read && !self.resolved
+    }
+
+    /// `meta` in `NotificationHistory.vue`: origin, project, host, audience and handled.
+    pub fn meta(&self) -> String {
+        let origin = self
+            .process_name
+            .as_deref()
+            .filter(|name| *name != self.title);
+        [
+            origin,
+            self.project_name.as_deref(),
+            self.host.as_deref(),
+            (self.audience == NotificationAudience::Parent).then_some("Sent to its parent agent"),
+            self.resolved.then_some("Handled"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+    }
 }
+
+/// One run by id, on the paired host that owns it (`getAutomationRun(runId, host)`).
+fn notification_report_path(report: &str, host: Option<&str>) -> String {
+    let mut path = format!("/api/automation-runs/{}", super::url_encode_component(report));
+    if let Some(host) = host {
+        path.push_str(&format!("?host={}", super::url_encode_component(host)));
+    }
+    path
+}
+
+/// The pages a notification's `url` may open (`notification_url` in the server, host-qualified
+/// by the relay). Anything else opens nothing: a URL is never handed to the platform.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotificationTarget {
+    Routines {
+        /// The paired host the relay names for a run it qualified.
+        host: Option<String>,
+        report: Option<String>,
+        run: Option<String>,
+        automation: Option<String>,
+    },
+    Settings(Option<String>),
+    Bot(String),
+    Agent { project: String, session: String },
+    Process { project: String, process: String },
+    Project(String),
+    Projects,
+}
+
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                let hex = value.get(i + 1..i + 3)?;
+                out.push(u8::from_str_radix(hex, 16).ok()?);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parse a notification's app-relative `url` into a page Rune can open.
+pub fn notification_target(url: &str) -> Option<NotificationTarget> {
+    if !url.starts_with('/') || url.starts_with("//") || url.contains('\\') {
+        return None;
+    }
+    let (path, query) = url.split_once('?').unwrap_or((url, ""));
+    let path = path.split('#').next().unwrap_or(path);
+    let query = query.split('#').next().unwrap_or(query);
+    let param = |name: &str| {
+        query
+            .split('&')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, value)| percent_decode(value))
+            .filter(|value| !value.is_empty())
+    };
+    let segments: Option<Vec<String>> = path
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(percent_decode)
+        .collect();
+    let segments = segments?;
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    Some(match segments.as_slice() {
+        ["routines"] => NotificationTarget::Routines {
+            host: param("host"),
+            report: param("report"),
+            run: param("run"),
+            automation: param("automation"),
+        },
+        ["settings"] => NotificationTarget::Settings(param("tab")),
+        ["bots", bot] => NotificationTarget::Bot((*bot).to_owned()),
+        ["projects"] => NotificationTarget::Projects,
+        ["projects", project] => NotificationTarget::Project((*project).to_owned()),
+        ["projects", project, "agents", session] => NotificationTarget::Agent {
+            project: (*project).to_owned(),
+            session: (*session).to_owned(),
+        },
+        ["projects", project, "processes", process] => NotificationTarget::Process {
+            project: (*project).to_owned(),
+            process: (*process).to_owned(),
+        },
+        _ => return None,
+    })
+}
+
+/// What the focused window shows, for read-on-view (`markViewedRead`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ViewedTarget {
+    Session(String),
+    Process(String),
+}
+
+const NOTIFICATION_PAGE: u32 = 30;
+const PRESENCE_HEARTBEAT_S: f64 = 30.0;
+/// A focus loss shorter than this (a menu, a dialog, a window switch and back) sends
+/// no presence; reads stop at once regardless.
+const BLUR_SETTLE_S: f64 = 1.0;
 
 /// A pending confirmation shown before anything is closed.
 #[derive(Clone, Debug)]
@@ -193,18 +354,8 @@ impl ShellUiState {
 pub struct ShellUiState {
     pub notification_tray_open: bool,
     pub notifications: Vec<NotificationItem>,
-    /// The newest notification page this client asked for. A reply carrying an
-    /// older number is dropped, so two pages in flight cannot apply out of order.
-    notifications_fetch: u64,
-    notifications_pending: bool,
-    notifications_dirty: bool,
-    notifications_epoch: u64,
-    /// Ids this client marked read that the server has not confirmed yet. A page
-    /// that still says unread keeps them read; a page or push that confirms read
-    /// drops them. Pruned to the last page so it stays bounded.
-    notifications_read_locally: HashSet<String>,
-    /// Ids an in-flight mark-all read marked, for reverting it if the write fails.
-    notifications_read_all: Option<Vec<String>>,
+    /// Paging, unread counts, read writes and presence behind the tray.
+    notif: NotificationFeed,
     /// Desktop sidebar project switcher combobox state.
     pub project_combo: ComboboxState,
 
@@ -270,12 +421,7 @@ impl ShellUiState {
         Self {
             notification_tray_open: false,
             notifications: Vec::new(),
-            notifications_fetch: 0,
-            notifications_pending: false,
-            notifications_dirty: false,
-            notifications_epoch: 0,
-            notifications_read_locally: HashSet::new(),
-            notifications_read_all: None,
+            notif: NotificationFeed::default(),
             project_combo: ComboboxState::default(),
             mobile_section: MobileSection::Threads,
             mobile_position: Default::default(),
@@ -326,9 +472,18 @@ impl ShellUiState {
                     body: "Allow running `pnpm build`?".into(),
                     process_id: Some("agent_1".into()),
                     project_id: Some("proj_patterm".into()),
+                    session_id: None,
+                    kind: NotificationKind::Permission,
                     urgency: NotificationUrgency::High,
+                    audience: NotificationAudience::User,
                     read: false,
+                    resolved: false,
+                    occurrences: 1,
                     created_at: "just now".into(),
+                    updated_at: "just now".into(),
+                    url: "/projects/proj_patterm".into(),
+                    project_name: Some("patterm-desktop".into()),
+                    process_name: None,
                     host: None,
                 },
                 NotificationItem {
@@ -337,9 +492,18 @@ impl ShellUiState {
                     body: "Rune spike summary is ready.".into(),
                     process_id: Some("agent_1".into()),
                     project_id: Some("proj_patterm".into()),
+                    session_id: None,
+                    kind: NotificationKind::TurnFinished,
                     urgency: NotificationUrgency::Normal,
+                    audience: NotificationAudience::User,
                     read: false,
+                    resolved: false,
+                    occurrences: 1,
                     created_at: "2m".into(),
+                    updated_at: "2m".into(),
+                    url: "/projects/proj_patterm".into(),
+                    project_name: Some("patterm-desktop".into()),
+                    process_name: None,
                     host: None,
                 },
                 NotificationItem {
@@ -348,18 +512,22 @@ impl ShellUiState {
                     body: "cargo check exited 1.".into(),
                     process_id: Some("agent_2".into()),
                     project_id: Some("proj_patterm".into()),
+                    session_id: None,
+                    kind: NotificationKind::Failure,
                     urgency: NotificationUrgency::Normal,
+                    audience: NotificationAudience::User,
                     read: true,
+                    resolved: false,
+                    occurrences: 1,
                     created_at: "9m".into(),
+                    updated_at: "9m".into(),
+                    url: "/projects/proj_patterm".into(),
+                    project_name: Some("patterm-desktop".into()),
+                    process_name: None,
                     host: None,
                 },
             ],
-            notifications_fetch: 0,
-            notifications_pending: false,
-            notifications_dirty: false,
-            notifications_epoch: 0,
-            notifications_read_locally: HashSet::new(),
-            notifications_read_all: None,
+            notif: NotificationFeed::default(),
             project_combo: ComboboxState::default(),
             mobile_section: MobileSection::Threads,
             mobile_position: Default::default(),
@@ -427,8 +595,7 @@ impl ShellUiState {
     pub fn reset_for_live(&mut self) {
         self.notification_tray_open = false;
         self.notifications.clear();
-        self.notifications_read_locally.clear();
-        self.notifications_read_all = None;
+        self.notif = NotificationFeed::default();
         self.project_combo.close();
         self.bots.clear();
         self.last_bot_id = None;
@@ -455,35 +622,115 @@ impl ShellUiState {
         self.pending_drawer_process = None;
     }
 
+    /// Unread rows for a process (`unreadUrgency` keys): the server's counts once read,
+    /// otherwise the loaded list.
     pub fn unread_for(&self, process_id: &str) -> u32 {
-        self.notifications
-            .iter()
-            .filter(|n| !n.read && n.process_id.as_deref() == Some(process_id))
-            .count() as u32
+        match &self.notif.unread {
+            Some(rows) => rows
+                .iter()
+                .filter(|row| row.process_id.as_deref() == Some(process_id))
+                .map(|row| row.count.max(0) as u32)
+                .sum(),
+            None => self
+                .notifications
+                .iter()
+                .filter(|n| n.unread() && n.process_id.as_deref() == Some(process_id))
+                .count() as u32,
+        }
     }
 
+    /// The most urgent unread notification on a process, for its tab and row dots.
+    pub fn unread_urgency(&self, process_id: &str) -> Option<NotificationUrgency> {
+        match &self.notif.unread {
+            Some(rows) => rows
+                .iter()
+                .filter(|row| row.count > 0 && row.process_id.as_deref() == Some(process_id))
+                .map(|row| row.urgency)
+                .max(),
+            None => self
+                .notifications
+                .iter()
+                .filter(|n| n.unread() && n.process_id.as_deref() == Some(process_id))
+                .map(|n| n.urgency)
+                .max(),
+        }
+    }
+
+    /// `totalUnread`: every unread record on the server, snoozed projects' excepted. The
+    /// tray's list holds only the pages loaded so far, so it never sets the badge once
+    /// counts arrive.
     pub fn unread_total(&self) -> u32 {
-        self.notifications.iter().filter(|n| !n.read).count() as u32
+        match &self.notif.unread {
+            Some(rows) => rows
+                .iter()
+                .filter(|row| !row.snoozed)
+                .map(|row| row.count.max(0) as u32)
+                .sum(),
+            None => self.notifications.iter().filter(|n| n.unread()).count() as u32,
+        }
+    }
+
+    /// `anyUnread`: snoozed projects' records included, for Mark all read.
+    pub fn any_unread(&self) -> bool {
+        match &self.notif.unread {
+            Some(rows) => rows.iter().any(|row| row.count > 0),
+            None => self.notifications.iter().any(NotificationItem::unread),
+        }
     }
 
     pub fn highest_urgency(&self) -> Option<NotificationUrgency> {
-        self.notifications
-            .iter()
-            .filter(|n| !n.read)
-            .map(|n| n.urgency)
-            .max()
-    }
-
-    pub fn mark_all_read(&mut self) {
-        for item in &mut self.notifications {
-            item.read = true;
+        match &self.notif.unread {
+            Some(rows) => rows
+                .iter()
+                .filter(|row| !row.snoozed && row.count > 0)
+                .map(|row| row.urgency)
+                .max(),
+            None => self
+                .notifications
+                .iter()
+                .filter(|n| n.unread())
+                .map(|n| n.urgency)
+                .max(),
         }
     }
 
-    pub fn mark_read(&mut self, id: &str) {
-        if let Some(item) = self.notifications.iter_mut().find(|n| n.id == id) {
+    /// Whether older pages remain to load, one is loading, or the list failed.
+    pub fn notifications_more(&self) -> bool {
+        self.notif.more
+    }
+
+    pub fn notifications_loading(&self) -> bool {
+        self.notif.loading
+    }
+
+    pub fn notifications_error(&self) -> Option<&str> {
+        self.notif.error.as_deref()
+    }
+
+    /// Take one read off the server's counts until they are read again.
+    fn count_read(&mut self, item: &NotificationItem) {
+        let Some(rows) = &mut self.notif.unread else { return };
+        let row = rows.iter_mut().find(|row| match &item.process_id {
+            Some(pid) => row.process_id.as_deref() == Some(pid.as_str()),
+            None => row.process_id.is_none() && row.project_id == item.project_id,
+        });
+        if let Some(row) = row {
+            row.count -= 1;
+        }
+        rows.retain(|row| row.count > 0);
+    }
+
+    /// Reads and resolutions seen since the list started, applied to a page that may have
+    /// been fetched before them (`settle`). The Unread view drops what is no longer unread.
+    fn settle(&self, mut item: NotificationItem) -> Option<NotificationItem> {
+        if let Some(&resolved) = self.notif.marks.get(&item.id) {
+            item.read = true;
+            item.resolved |= resolved;
+        }
+        if self.notif.read_locally.contains(&item.id) {
             item.read = true;
         }
+        (!self.notif.unread_only || item.unread()).then_some(item)
     }
 
     pub fn active_bot(&self) -> Option<&BotEntry> {
@@ -508,66 +755,171 @@ impl ShellUiState {
         self.last_bot_id = Some(id.to_owned());
     }
 
-    pub fn apply_notification_page(&mut self, page: NotificationPage) {
-        let mut local = std::mem::take(&mut self.notifications_read_locally);
-        let mut items = Vec::with_capacity(page.items.len());
-        for record in &page.items {
-            let mut item = NotificationItem::from_record(record);
-            if record.read_at.is_some() {
-                // The server confirmed this read; the overlay is no longer needed.
-                local.remove(&item.id);
-            } else if local.contains(&item.id) {
-                // A page fetched before this read committed must not undo it.
-                item.read = true;
-            }
-            items.push(item);
-        }
-        // Keep the overlay bounded to ids the list still shows.
-        local.retain(|id| items.iter().any(|item| &item.id == id));
-        self.notifications_read_locally = local;
-        self.notifications = items;
+    /// Read a page's records one by one, so one record an older or newer host shapes
+    /// differently cannot hide the rest.
+    fn page_items(&self, value: &Value) -> (Vec<NotificationItem>, Option<String>) {
+        let items = value
+            .get("items")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| serde_json::from_value::<NotificationRecord>(v.clone()).ok())
+            .filter_map(|record| self.settle(NotificationItem::from_record(&record)))
+            .collect();
+        let cursor = value
+            .get("next_cursor")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned);
+        (items, cursor)
     }
 
-    /// Apply a `notifications-changed` change. Returns true when the tray
-    /// should refetch, which the caller does with the current connection.
+    /// An older page: append what the list does not show yet.
+    fn apply_notification_more(&mut self, value: &Value) {
+        let (items, cursor) = self.page_items(value);
+        for item in items {
+            if !self.notifications.iter().any(|n| n.id == item.id) {
+                self.notifications.push(item);
+            }
+        }
+        self.notif.more = cursor.is_some();
+        self.notif.cursor = cursor;
+    }
+
+    /// The newest page: new and repeated records move to the top, older pages stay.
+    fn apply_notification_head(&mut self, value: &Value) {
+        let (items, cursor) = self.page_items(value);
+        let old = std::mem::take(&mut self.notifications);
+        let fresh: HashSet<&str> = items.iter().map(|n| n.id.as_str()).collect();
+        let rest: Vec<NotificationItem> = old
+            .into_iter()
+            .filter(|n| !fresh.contains(n.id.as_str()))
+            .collect();
+        self.notifications = items;
+        self.notifications.extend(rest);
+        if self.notif.cursor.is_none() && self.notif.more {
+            self.notif.more = cursor.is_some();
+            self.notif.cursor = cursor;
+        }
+    }
+
+    fn resettle(&mut self) {
+        let items = std::mem::take(&mut self.notifications);
+        self.notifications = items.into_iter().filter_map(|n| self.settle(n)).collect();
+    }
+
+    /// Apply a `notifications-changed` change to the loaded list. Returns true when the list
+    /// must start again; the caller reads the unread counts again after every change.
     pub fn apply_notification_change(&mut self, change: NotificationChange) -> bool {
         match change {
             NotificationChange::Raised { notification }
             | NotificationChange::Updated { notification } => {
-                let mut item = NotificationItem::from_record(&notification);
-                if item.read {
-                    self.notifications_read_locally.remove(&item.id);
-                } else if self.notifications_read_locally.contains(&item.id) {
-                    // Older than this client's read; the read stands.
-                    item.read = true;
-                }
-                if let Some(existing) = self.notifications.iter_mut().find(|n| n.id == item.id) {
-                    *existing = item;
-                } else {
+                // A repeat can make a read record unread again; the server's copy is newer.
+                self.notif.marks.remove(&notification.id);
+                self.notif.read_locally.remove(&notification.id);
+                self.notifications.retain(|n| n.id != notification.id);
+                if let Some(item) = self.settle(NotificationItem::from_record(&notification)) {
                     self.notifications.insert(0, item);
                 }
                 false
             }
             NotificationChange::Read { ids } => {
-                for item in &mut self.notifications {
-                    if ids.contains(&item.id) {
-                        item.read = true;
-                    }
+                for id in ids {
+                    self.notif.read_locally.remove(&id);
+                    self.notif.marks.entry(id).or_insert(false);
                 }
-                // The server confirmed these; the optimistic overlay can go.
-                self.notifications_read_locally
-                    .retain(|id| !ids.contains(id));
+                self.resettle();
                 false
             }
             NotificationChange::Resolved { ids } => {
-                self.notifications.retain(|n| !ids.contains(&n.id));
-                self.notifications_read_locally
-                    .retain(|id| !ids.contains(id));
+                for id in ids {
+                    self.notif.read_locally.remove(&id);
+                    self.notif.marks.insert(id, true);
+                }
+                self.resettle();
                 false
             }
-            NotificationChange::Counts | NotificationChange::Reset => true,
+            NotificationChange::Counts => false,
+            NotificationChange::Reset => true,
         }
     }
+}
+
+/// The notification list's paging and writes (`NotificationHistory.vue`), unread counts
+/// (`useNotifications.ts`), and this client's presence.
+#[derive(Default)]
+struct NotificationFeed {
+    /// Starts again on a view switch, a reset and every reconnect; replies for an older
+    /// list are dropped.
+    generation: u64,
+    cursor: Option<String>,
+    /// Older pages remain. Starts true so the first page loads.
+    more: bool,
+    loading: bool,
+    error: Option<String>,
+    head_pending: bool,
+    head_dirty: bool,
+    /// The list's end is within reach of the viewport (`sentinelVisible`).
+    near_end: bool,
+    /// The Unread view's list, as last fetched.
+    unread_only: bool,
+    /// Ids read (false) or resolved (true) since the list started.
+    marks: HashMap<String, bool>,
+    /// Bumped on disconnect, so a write's late reply cannot revert a fresh list.
+    epoch: u64,
+    /// Ids this client marked read that the server has not confirmed yet.
+    read_locally: HashSet<String>,
+    /// Ids an in-flight mark-all read marked, for reverting it if the write fails.
+    read_all: Option<Vec<String>>,
+    /// `GET /api/notifications/state`, once read: badge, dots and Mark all read.
+    unread: Option<Vec<NotificationUnread>>,
+    state_fetch: u64,
+    state_pending: bool,
+    state_dirty: bool,
+    /// The last presence sent on this socket, and when.
+    presence: Option<(bool, bool)>,
+    presence_at: f64,
+    /// The window's focus as `App::on_focus` last reported it; `None` before the first
+    /// report.
+    window_focus: Option<bool>,
+    /// When the current focus loss was first seen, while it settles.
+    blur_at: Option<f64>,
+    /// The report a notification opened by id, `(request, run id)`; a reply for any other
+    /// request is dropped.
+    report: Option<(u64, String)>,
+    report_fetch: u64,
+    /// Read-on-view writes sent, so a repeat is observable.
+    viewed_reads: u32,
+    /// What the focused window showed when it was last marked read.
+    viewed: Option<ViewedTarget>,
+    /// What the window shows while it is visible and focused, for raised notifications.
+    in_view: Option<ViewedTarget>,
+}
+
+/// Before `App::on_focus` first reports: whether the page has the keyboard focus
+/// (`document.hasFocus()`); natively, a visible window counts as focused until then.
+#[cfg(target_arch = "wasm32")]
+fn window_focused() -> bool {
+    use wasm_bindgen::JsCast;
+    let Ok(document) = js_sys::Reflect::get(&js_sys::global(), &"document".into()) else {
+        return true;
+    };
+    let Ok(has_focus) = js_sys::Reflect::get(&document, &"hasFocus".into()) else {
+        return true;
+    };
+    let Ok(has_focus) = has_focus.dyn_into::<js_sys::Function>() else {
+        return true;
+    };
+    has_focus
+        .call0(&document)
+        .ok()
+        .and_then(|focused| focused.as_bool())
+        .unwrap_or(true)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn window_focused() -> bool {
+    true
 }
 
 /// Whether an agent row needs the user.
@@ -1406,92 +1758,245 @@ impl AppState {
         }
     }
 
+    fn notifications_live(&self) -> bool {
+        self.conn == ConnState::Live && self.net.is_some()
+    }
+
+    /// (Re)connected or reset: start the list again and read the unread counts. The old
+    /// rows stay until the first page replaces them.
     pub fn request_notifications(&mut self) {
-        if self.shell.notifications_pending {
-            self.shell.notifications_dirty = true;
+        self.restart_notifications(false);
+        self.refresh_notification_state();
+    }
+
+    /// `restart`: a new list for the current view. Replies for the old one are dropped.
+    fn restart_notifications(&mut self, clear: bool) {
+        let feed = &mut self.shell.notif;
+        feed.generation = feed.generation.wrapping_add(1);
+        feed.marks.clear();
+        feed.cursor = None;
+        feed.more = true;
+        feed.loading = false;
+        feed.error = None;
+        feed.head_pending = false;
+        feed.head_dirty = false;
+        feed.unread_only = self.nav.notifications_unread_only;
+        if clear {
+            self.shell.notifications.clear();
+        }
+        self.load_more_notifications();
+    }
+
+    /// The All / Unread tabs: the chosen view outlives the tray and starts the list again.
+    pub fn set_notifications_view(&mut self, unread_only: bool) {
+        if self.nav.notifications_unread_only == unread_only {
             return;
         }
-        self.shell.notifications_fetch = self.shell.notifications_fetch.wrapping_add(1);
-        let generation = self.shell.notifications_fetch;
-        self.shell.notifications_pending = self.conn == ConnState::Live && self.net.is_some();
-        if self.conn == ConnState::Live {
-            if let Some(net) = &self.net {
-                net.send(NetCommand::HttpGet {
-                    id: format!("notifications:{generation}"),
-                    path: "/api/notifications?limit=30".into(),
-                });
-            }
+        self.nav.notifications_unread_only = unread_only;
+        if self.notifications_live() {
+            self.restart_notifications(true);
         }
     }
 
-    /// Optimistically read one notification. A row that is already read is not
-    /// written again; it still opens its target. The optimistic mark is settled
-    /// by the reply, the `Read` push, or the next page.
+    fn notification_page_path(&self, cursor: Option<&str>) -> String {
+        let mut path = format!("/api/notifications?include_resolved=true&limit={NOTIFICATION_PAGE}");
+        if self.shell.notif.unread_only {
+            path.push_str("&unread_only=true");
+        }
+        if let Some(cursor) = cursor {
+            path.push_str("&cursor=");
+            path.push_str(&super::url_encode_component(cursor));
+        }
+        path
+    }
+
+    /// `loadMore`: the next older page, one at a time, while any remain.
+    pub fn load_more_notifications(&mut self) {
+        if self.shell.notif.loading || !self.shell.notif.more {
+            return;
+        }
+        if !self.notifications_live() {
+            // Offline the list is what it is; demo fixtures have no older pages.
+            self.shell.notif.more = false;
+            return;
+        }
+        let path = self.notification_page_path(self.shell.notif.cursor.as_deref());
+        self.shell.notif.loading = true;
+        self.shell.notif.error = None;
+        if let Some(net) = &self.net {
+            net.send(NetCommand::HttpGet {
+                id: format!("notifications:more:{}", self.shell.notif.generation),
+                path,
+            });
+        }
+    }
+
+    /// The list's end came within reach of its viewport (or left it).
+    pub fn notifications_near_end(&mut self, near: bool) -> bool {
+        let changed = self.shell.notif.near_end != near;
+        self.shell.notif.near_end = near;
+        if near && self.shell.notification_tray_open {
+            self.load_more_notifications();
+            return true;
+        }
+        changed
+    }
+
+    /// `refreshHead`: the newest page, one in flight, a second request coalesced after it.
+    fn refresh_notification_head(&mut self) {
+        if !self.notifications_live() {
+            return;
+        }
+        if self.shell.notif.head_pending {
+            self.shell.notif.head_dirty = true;
+            return;
+        }
+        self.shell.notif.head_pending = true;
+        let path = self.notification_page_path(None);
+        if let Some(net) = &self.net {
+            net.send(NetCommand::HttpGet {
+                id: format!("notifications:head:{}", self.shell.notif.generation),
+                path,
+            });
+        }
+    }
+
+    /// `GET /api/notifications/state`: one read in flight; changes meanwhile read again
+    /// after it, discarding the reply they made stale.
+    fn refresh_notification_state(&mut self) {
+        if !self.notifications_live() {
+            return;
+        }
+        if self.shell.notif.state_pending {
+            self.shell.notif.state_dirty = true;
+            return;
+        }
+        let feed = &mut self.shell.notif;
+        feed.state_fetch = feed.state_fetch.wrapping_add(1);
+        feed.state_pending = true;
+        let id = format!("notifications:state:{}", feed.state_fetch);
+        if let Some(net) = &self.net {
+            net.send(NetCommand::HttpGet {
+                id,
+                path: "/api/notifications/state".into(),
+            });
+        }
+    }
+
+    /// A read was written locally: a counts reply already in flight predates it.
+    fn notification_counts_stale(&mut self) {
+        if self.shell.notif.state_pending {
+            self.shell.notif.state_dirty = true;
+        }
+    }
+
+    /// Optimistically read one notification. A record that is already read or handled is
+    /// not written again. The write is never retried: a failure shows it unread again and
+    /// the server's counts settle the truth.
     pub fn read_notification(&mut self, id: &str) {
         let Some(item) = self.shell.notifications.iter_mut().find(|n| n.id == id) else {
             return;
         };
-        if item.read {
+        if !item.unread() {
             return;
         }
         item.read = true;
-        if self.conn != ConnState::Live {
+        let item = item.clone();
+        self.shell.count_read(&item);
+        if !self.notifications_live() {
             return;
         }
-        let Some(net) = &self.net else {
-            return;
-        };
-        self.shell.notifications_read_locally.insert(id.to_owned());
-        net.send(NetCommand::HttpPost {
-            id: format!("notification_read:{}:{id}", self.shell.notifications_epoch),
-            path: "/api/notifications/read".into(),
-            body: Some(json!({ "ids": [id] })),
-        });
+        self.notification_counts_stale();
+        self.shell.notif.read_locally.insert(id.to_owned());
+        if let Some(net) = &self.net {
+            net.send(NetCommand::HttpPost {
+                id: format!("notification_read:{}:{id}", self.shell.notif.epoch),
+                path: "/api/notifications/read".into(),
+                body: Some(json!({ "ids": [id] })),
+            });
+        }
     }
 
-    /// Optimistically read everything unread. A second press while the previous
-    /// write is unanswered is coalesced, and nothing is sent when all is read.
+    /// Optimistically read everything unread, the pages not loaded yet included. A second
+    /// press while the previous write is unanswered is coalesced, and nothing is sent when
+    /// nothing is unread.
     pub fn mark_all_notifications_read(&mut self) {
-        if self.shell.unread_total() == 0 || self.shell.notifications_read_all.is_some() {
+        if !self.shell.any_unread() || self.shell.notif.read_all.is_some() {
             return;
         }
         let ids: Vec<String> = self
             .shell
             .notifications
             .iter()
-            .filter(|n| !n.read)
+            .filter(|n| n.unread())
             .map(|n| n.id.clone())
             .collect();
-        self.shell.mark_all_read();
-        if self.conn != ConnState::Live {
+        for item in &mut self.shell.notifications {
+            if item.unread() {
+                item.read = true;
+            }
+        }
+        // `{ all: true }` reads every record, snoozed projects' and unloaded pages' too.
+        if let Some(rows) = &mut self.shell.notif.unread {
+            rows.clear();
+        }
+        if !self.notifications_live() {
             return;
         }
-        let Some(net) = &self.net else {
+        self.notification_counts_stale();
+        self.shell.notif.read_locally.extend(ids.iter().cloned());
+        self.shell.notif.read_all = Some(ids);
+        if let Some(net) = &self.net {
+            net.send(NetCommand::HttpPost {
+                id: format!("notification_read_all:{}", self.shell.notif.epoch),
+                path: "/api/notifications/read".into(),
+                body: Some(json!({ "all": true })),
+            });
+        }
+    }
+
+    /// Delivery is unknown once the socket drops: drop unconfirmed reads so the next page
+    /// is authoritative, release any unanswered mark-all, and send presence again on the
+    /// next socket. Nothing is replayed.
+    pub fn notifications_on_disconnect(&mut self) {
+        let feed = &mut self.shell.notif;
+        feed.generation = feed.generation.wrapping_add(1);
+        feed.epoch = feed.epoch.wrapping_add(1);
+        feed.state_fetch = feed.state_fetch.wrapping_add(1);
+        feed.loading = false;
+        feed.head_pending = false;
+        feed.head_dirty = false;
+        feed.state_pending = false;
+        feed.state_dirty = false;
+        feed.read_locally.clear();
+        feed.read_all = None;
+        // A report fetch dies with the socket: say so rather than leave the page waiting.
+        if feed.report.take().is_some() && self.routines.awaiting_run.take().is_some() {
+            self.routines.error = Some("The report could not be loaded.".into());
+        }
+        // Presence belongs to the socket: the next one hears it afresh.
+        feed.presence = None;
+        feed.blur_at = None;
+        feed.viewed = None;
+        feed.in_view = None;
+    }
+
+    /// A tray row: read it, close the tray and open its page (`open` in
+    /// `NotificationHistory.vue`).
+    pub fn open_notification(&mut self, id: &str) {
+        let Some(item) = self.shell.notifications.iter().find(|n| n.id == id).cloned() else {
             return;
         };
-        self.shell
-            .notifications_read_locally
-            .extend(ids.iter().cloned());
-        self.shell.notifications_read_all = Some(ids);
-        net.send(NetCommand::HttpPost {
-            id: format!("notification_read_all:{}", self.shell.notifications_epoch),
-            path: "/api/notifications/read".into(),
-            body: Some(json!({ "all": true })),
-        });
+        self.read_notification(id);
+        self.shell.notification_tray_open = false;
+        match notification_target(&item.url) {
+            Some(target) => self.open_notification_page(target),
+            // An unknown page opens its agent when it names one, and nothing else.
+            None => self.open_notification_target(item.process_id.as_deref()),
+        }
     }
 
-    /// Delivery is unknown once the socket drops: drop unconfirmed reads so the
-    /// next page is authoritative, and release any unanswered mark-all.
-    pub fn notifications_on_disconnect(&mut self) {
-        self.shell.notifications_fetch = self.shell.notifications_fetch.wrapping_add(1);
-        self.shell.notifications_epoch = self.shell.notifications_epoch.wrapping_add(1);
-        self.shell.notifications_pending = false;
-        self.shell.notifications_dirty = false;
-        self.shell.notifications_read_locally.clear();
-        self.shell.notifications_read_all = None;
-    }
-
-    /// Open a notification's target agent, when it names one.
+    /// Open the agent a process belongs to, when this client lists it.
     pub fn open_notification_target(&mut self, process_id: Option<&str>) {
         let Some(process_id) = process_id else {
             return;
@@ -1505,6 +2010,336 @@ impl AppState {
             self.shell.notification_tray_open = false;
             self.shell.mobile_section = MobileSection::Threads;
             self.select_session(&session_id);
+        }
+    }
+
+    fn open_notification_project(&mut self, project_id: &str) {
+        if !self.projects.iter().any(|p| p.id == project_id) {
+            return;
+        }
+        self.shell.mobile_section = MobileSection::Threads;
+        self.select_project(project_id);
+        if self.tab.is_standalone() {
+            self.open_tab(Tab::Conversation);
+        }
+        if self.startup.phone.get() == Some(true) {
+            self.open_mobile_home();
+        }
+    }
+
+    /// A routine run the client has loaded, from any list or an automation's `last_run`.
+    fn notification_run(
+        &self,
+        matches: impl Fn(&AutomationRunRecord) -> bool,
+    ) -> Option<AutomationRunRecord> {
+        self.routines
+            .log
+            .iter()
+            .chain(self.routines.runs.values().flatten())
+            .chain(
+                self.routines
+                    .routines
+                    .iter()
+                    .filter_map(|r| r.record.last_run.as_ref()),
+            )
+            .find(|r| matches(*r))
+            .cloned()
+    }
+
+    /// Opens Reports on a run already in hand. It joins its automation's list first, so
+    /// the page always holds it: a run known only as `last_run` never falls back to
+    /// the newest.
+    fn open_notification_run(&mut self, run: AutomationRunRecord) {
+        let (automation, id) = (run.automation_id.clone(), run.id.clone());
+        let runs = self.routines.runs.entry(automation.clone()).or_default();
+        if runs.iter().all(|r| r.id != id) {
+            runs.push(run);
+        }
+        self.open_routine_run(&automation, &id);
+    }
+
+    /// Opens Reports on a run the client has not loaded, fetched by id from its host
+    /// (`getAutomationRun` in `RoutinesPage.vue`). Nothing is selected until it arrives, and
+    /// a failure says so: another report never stands in for it.
+    fn fetch_notification_report(&mut self, report: String, host: Option<&str>) {
+        self.open_routine_log(None);
+        self.routines.selected_run = None;
+        let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) else {
+            self.routines.error = Some("The report could not be loaded.".into());
+            return;
+        };
+        let feed = &mut self.shell.notif;
+        feed.report_fetch = feed.report_fetch.wrapping_add(1);
+        feed.report = Some((feed.report_fetch, report.clone()));
+        self.routines.awaiting_run = Some(report.clone());
+        net.send(NetCommand::HttpGet {
+            id: format!("notifications:report:{}", feed.report_fetch),
+            path: notification_report_path(&report, host),
+        });
+    }
+
+    /// The routes `notification_url` makes, opened the way Rune shows them.
+    pub fn open_notification_page(&mut self, target: NotificationTarget) {
+        match target {
+            NotificationTarget::Agent { project, session } => {
+                if self.sessions.iter().any(|s| s.id == session) {
+                    self.shell.mobile_section = MobileSection::Threads;
+                    self.select_session(&session);
+                } else if let Some(bot) = self
+                    .bots
+                    .bots
+                    .iter()
+                    .find(|b| b.session_id.as_deref() == Some(session.as_str()))
+                    .map(|b| b.id.clone())
+                {
+                    self.open_bot(&bot);
+                } else {
+                    self.open_notification_project(&project);
+                }
+            }
+            NotificationTarget::Process { project, process } => {
+                if let Some(session) = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.process_id == process)
+                    .map(|s| s.id.clone())
+                {
+                    self.shell.mobile_section = MobileSection::Threads;
+                    self.select_session(&session);
+                } else if let Some((owner, pty)) = self
+                    .processes
+                    .iter()
+                    .find(|p| p.id == process || p.pty_process_id == process)
+                    .map(|p| (p.project_id.clone(), p.pty_process_id.clone()))
+                {
+                    if self.selected_project_id.as_deref() != Some(owner.as_str()) {
+                        self.select_project(&owner);
+                    }
+                    self.shell.mobile_section = MobileSection::Terminals;
+                    self.select_pty(&pty);
+                } else {
+                    self.open_notification_project(&project);
+                }
+            }
+            NotificationTarget::Project(project) => self.open_notification_project(&project),
+            // The desktop has no projects page: the tray just closes.
+            NotificationTarget::Projects => {
+                if self.startup.phone.get() == Some(true) {
+                    self.open_mobile_section(MobileSection::Projects);
+                }
+            }
+            NotificationTarget::Bot(bot) => {
+                if self.bots.bots.iter().any(|b| b.id == bot) {
+                    self.open_bot(&bot);
+                } else {
+                    self.open_mobile_section(MobileSection::Bots);
+                }
+            }
+            NotificationTarget::Settings(tab) => {
+                let section = tab
+                    .as_deref()
+                    .and_then(|slug| SettingsSection::ALL.into_iter().find(|s| s.slug() == slug))
+                    .unwrap_or(SettingsSection::LookAndFeel);
+                self.enter_mobile_detail();
+                self.open_settings(section);
+            }
+            NotificationTarget::Routines {
+                host,
+                report,
+                run,
+                automation,
+            } => {
+                self.enter_mobile_detail();
+                self.open_tab(Tab::Routines);
+                self.shell.notif.report = None;
+                if let Some(report) = report {
+                    match self
+                        .notification_run(|r| r.id == report)
+                        .filter(|_| host.is_none())
+                    {
+                        Some(run) => self.open_notification_run(run),
+                        None => self.fetch_notification_report(report, host.as_deref()),
+                    }
+                } else if let Some(run) = run {
+                    match self.notification_run(|r| r.process_id.as_deref() == Some(run.as_str())) {
+                        Some(run) => self.open_notification_run(run),
+                        None => self.open_routines_list(),
+                    }
+                } else if let Some(automation) = automation
+                    .filter(|id| self.routines.routines.iter().any(|r| r.record.id == *id))
+                {
+                    self.open_routine_log(Some(&automation));
+                } else {
+                    self.open_routines_list();
+                }
+            }
+        }
+        self.shell.notification_tray_open = false;
+    }
+
+    /// What the window shows that a notification can be about: an agent's conversation,
+    /// a process's terminal, or a bot's chat. A phone's thread list shows none.
+    fn viewed_target(&self) -> Option<ViewedTarget> {
+        if self.startup.phone.get() == Some(true) && self.mobile_screen != MobileScreen::Detail {
+            return None;
+        }
+        match self.tab {
+            Tab::Conversation => self.selected_session_id.clone().map(ViewedTarget::Session),
+            Tab::Terminal => {
+                let pty = self.selected_pty_id.as_deref()?;
+                self.processes
+                    .iter()
+                    .find(|p| p.pty_process_id == pty)
+                    .map(|p| ViewedTarget::Process(p.id.clone()))
+            }
+            Tab::Bots => {
+                let bot = self.bots.selected_bot_id.as_deref()?;
+                self.bots
+                    .bots
+                    .iter()
+                    .find(|b| b.id == bot)
+                    .and_then(|b| b.process_id.clone())
+                    .map(ViewedTarget::Process)
+            }
+            _ => None,
+        }
+    }
+
+    /// The page in view, in the client's route shape, for presence.
+    fn presence_route(&self) -> String {
+        let project = self.selected_project_id.as_deref().unwrap_or_default();
+        let enc = super::url_encode_component;
+        match self.viewed_target() {
+            Some(ViewedTarget::Session(id)) => format!("/projects/{}/agents/{}", enc(project), enc(&id)),
+            Some(ViewedTarget::Process(id)) => format!("/projects/{}/processes/{}", enc(project), enc(&id)),
+            None => "/".to_owned(),
+        }
+    }
+
+    /// `App::on_focus`: the native window gained or lost the keyboard focus. Reads of the
+    /// page in view stop at once on a loss; presence follows in `poll`.
+    pub fn notifications_on_focus(&mut self, focused: bool, tx: &mut rune::Tx) {
+        self.shell.notif.window_focus = Some(focused);
+        if focused {
+            self.shell.notif.blur_at = None;
+        } else {
+            self.shell.notif.in_view = None;
+        }
+        tx.request_poll();
+    }
+
+    /// Each frame's notification upkeep, called from `poll`.
+    pub fn notifications_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        if let Some(delay) = self.notifications_attention(now, tx.window_visible()) {
+            tx.wake_after(std::time::Duration::from_secs_f64(delay.max(0.05)));
+        }
+        false
+    }
+
+    /// Presence on change and every 30 s while focused (`reportPresence`), and the focused
+    /// page's notifications read (`markViewedRead`). Hidden or unfocused, nothing is read
+    /// and no heartbeat is sent; a focus loss that ends within `BLUR_SETTLE_S` sends no
+    /// presence and reads nothing again on return. Sends nothing until the socket is live.
+    /// Returns when to look again.
+    fn notifications_attention(&mut self, now: f64, visible: bool) -> Option<f64> {
+        if !self.notifications_live() {
+            return None;
+        }
+        let focused = visible && self.shell.notif.window_focus.unwrap_or_else(window_focused);
+        let mut wake = None;
+        // A loss while visible, after reporting focus, waits to see if it lasts.
+        let settling = if focused {
+            self.shell.notif.blur_at = None;
+            false
+        } else {
+            let at = *self.shell.notif.blur_at.get_or_insert(now);
+            let settling = visible
+                && self.shell.notif.presence == Some((true, true))
+                && now - at < BLUR_SETTLE_S;
+            if settling {
+                wake = Some(at + BLUR_SETTLE_S - now);
+            }
+            settling
+        };
+        let presence = (visible, focused || settling);
+        let due = focused && now - self.shell.notif.presence_at >= PRESENCE_HEARTBEAT_S;
+        if self.shell.notif.presence != Some(presence) || due {
+            self.shell.notif.presence = Some(presence);
+            self.shell.notif.presence_at = now;
+            let route = self.presence_route();
+            if let Some(net) = &self.net {
+                net.send(NetCommand::Rpc {
+                    id: "notifications:presence".into(),
+                    tool: "patterm:presence:update".into(),
+                    arguments: json!({ "visible": presence.0, "focused": presence.1, "route": route }),
+                });
+            }
+        }
+        if !focused {
+            self.shell.notif.in_view = None;
+            // A settled loss forgets the page, so coming back reads it again; a transient
+            // one keeps it, so nothing is read twice.
+            if !settling {
+                self.shell.notif.viewed = None;
+            }
+            return wake;
+        }
+        let wake = Some(PRESENCE_HEARTBEAT_S);
+        let viewed = self.viewed_target();
+        self.shell.notif.in_view = viewed.clone();
+        if viewed == self.shell.notif.viewed {
+            return wake;
+        }
+        self.shell.notif.viewed = viewed.clone();
+        let Some(viewed) = viewed else { return wake };
+        let (body, key) = match &viewed {
+            ViewedTarget::Session(id) => (json!({ "session_id": id }), id),
+            ViewedTarget::Process(id) => (json!({ "process_id": id }), id),
+        };
+        let unread = self.shell.notifications.iter().any(|n| {
+            n.unread()
+                && match &viewed {
+                    ViewedTarget::Session(id) => n.session_id.as_deref() == Some(id.as_str()),
+                    ViewedTarget::Process(id) => n.process_id.as_deref() == Some(id.as_str()),
+                }
+        });
+        let counted = match &viewed {
+            ViewedTarget::Process(id) => self.shell.unread_for(id) > 0,
+            ViewedTarget::Session(id) => self
+                .sessions
+                .iter()
+                .find(|s| &s.id == id)
+                .is_some_and(|s| self.shell.unread_for(&s.process_id) > 0),
+        };
+        // Nothing unread there: no write.
+        if !unread && !counted {
+            return wake;
+        }
+        self.shell.notif.viewed_reads += 1;
+        let id = format!("notifications:viewed:{key}");
+        if let Some(net) = &self.net {
+            net.send(NetCommand::HttpPost {
+                id,
+                path: "/api/notifications/read".into(),
+                body: Some(body),
+            });
+        }
+        wake
+    }
+
+    /// Whether a raised notification is about what the focused window shows (`inView`).
+    fn notification_in_view(&self, record: &NotificationRecord) -> bool {
+        match &self.shell.notif.in_view {
+            Some(ViewedTarget::Session(id)) => {
+                record.session_id.as_deref() == Some(id.as_str())
+                    || self
+                        .sessions
+                        .iter()
+                        .find(|s| &s.id == id)
+                        .is_some_and(|s| record.process_id.as_deref() == Some(s.process_id.as_str()))
+            }
+            Some(ViewedTarget::Process(id)) => record.process_id.as_deref() == Some(id.as_str()),
+            None => false,
         }
     }
 
@@ -1757,56 +2592,42 @@ impl AppState {
         }
         match id {
             "notifications" => {
-                // Only the newest page applies, so an older reply cannot undo a read.
-                if !tag.is_empty()
-                    && tag.parse::<u64>().ok() != Some(self.shell.notifications_fetch)
-                {
-                    return true;
-                }
-                self.shell.notifications_pending = false;
-                if std::mem::take(&mut self.shell.notifications_dirty) {
-                    self.request_notifications();
-                    return true;
-                }
-                if ok {
-                    if let Some(val) = result {
-                        if let Ok(page) = serde_json::from_value::<NotificationPage>(val) {
-                            self.shell.apply_notification_page(page);
-                        }
-                    }
-                }
+                self.on_notifications_reply(tag, ok, result.as_ref());
                 true
             }
             "notification_read" => {
-                // The optimistic mark did not commit (or delivery is unknown):
-                // show it unread again and let a fresh page settle the truth.
+                // The optimistic mark did not commit (or delivery is unknown): show it
+                // unread again. Either way the server's counts settle the truth.
                 let Some((epoch, tag)) = tag.split_once(':') else { return true };
-                if epoch.parse().ok() != Some(self.shell.notifications_epoch) { return true; }
-                if !ok && self.shell.notifications_read_locally.remove(tag) {
+                if epoch.parse().ok() != Some(self.shell.notif.epoch) {
+                    return true;
+                }
+                if !ok && self.shell.notif.read_locally.remove(tag) {
                     if let Some(item) = self.shell.notifications.iter_mut().find(|n| n.id == tag) {
                         item.read = false;
                     }
-                    self.request_notifications();
                 }
+                self.refresh_notification_state();
                 true
             }
             "notification_read_all" => {
-                if tag.parse().ok() != Some(self.shell.notifications_epoch) { return true; }
-                match self.shell.notifications_read_all.take() {
-                    Some(ids) if !ok => {
-                        // Revert only what this write marked; other reads stand.
-                        for id in ids {
-                            if !self.shell.notifications_read_locally.remove(&id) { continue; }
-                            if let Some(item) =
-                                self.shell.notifications.iter_mut().find(|n| n.id == id)
-                            {
-                                item.read = false;
-                            }
-                        }
-                        self.request_notifications();
-                    }
-                    _ => {}
+                if tag.parse().ok() != Some(self.shell.notif.epoch) {
+                    return true;
                 }
+                if let Some(ids) = self.shell.notif.read_all.take()
+                    && !ok
+                {
+                    // Revert only what this write marked; other reads stand.
+                    for id in ids {
+                        if !self.shell.notif.read_locally.remove(&id) {
+                            continue;
+                        }
+                        if let Some(item) = self.shell.notifications.iter_mut().find(|n| n.id == id) {
+                            item.read = false;
+                        }
+                    }
+                }
+                self.refresh_notification_state();
                 true
             }
             "launch_agent" => {
@@ -2038,16 +2859,123 @@ impl AppState {
         }
     }
 
+    /// Replies to the tray's reads: older pages, the newest page, unread counts, presence
+    /// and read-on-view. Replies for a list or socket that has since changed are dropped.
+    fn on_notifications_reply(&mut self, tag: &str, ok: bool, result: Option<&Value>) {
+        let (kind, rest) = tag.split_once(':').unwrap_or((tag, ""));
+        match kind {
+            "more" => {
+                if rest.parse().ok() != Some(self.shell.notif.generation) {
+                    return;
+                }
+                self.shell.notif.loading = false;
+                match result.filter(|_| ok) {
+                    Some(page) => {
+                        // A restarted list keeps its old rows until this first page lands.
+                        if self.shell.notif.cursor.is_none() {
+                            self.shell.notifications.clear();
+                        }
+                        self.shell.apply_notification_more(page);
+                    }
+                    None => {
+                        self.shell.notif.error = Some("Notifications could not be loaded.".into());
+                        self.shell.notif.more = false;
+                    }
+                }
+                // A short page can leave the list's end in view with more to fetch.
+                if self.shell.notif.near_end && self.shell.notification_tray_open {
+                    self.load_more_notifications();
+                }
+            }
+            "head" => {
+                if rest.parse().ok() != Some(self.shell.notif.generation) {
+                    return;
+                }
+                self.shell.notif.head_pending = false;
+                if let Some(page) = result.filter(|_| ok) {
+                    self.shell.apply_notification_head(page);
+                }
+                if std::mem::take(&mut self.shell.notif.head_dirty) {
+                    self.refresh_notification_head();
+                }
+            }
+            "state" => {
+                if rest.parse().ok() != Some(self.shell.notif.state_fetch) {
+                    return;
+                }
+                self.shell.notif.state_pending = false;
+                if std::mem::take(&mut self.shell.notif.state_dirty) {
+                    self.refresh_notification_state();
+                    return;
+                }
+                if let Some(state) = result
+                    .filter(|_| ok)
+                    .and_then(|v| serde_json::from_value::<NotificationState>(v.clone()).ok())
+                {
+                    self.shell.notif.unread = Some(state.unread);
+                    // Counts that arrive after the page came into view decide again
+                    // whether it has anything to read (`refresh().then(markViewedRead)`).
+                    self.shell.notif.viewed = None;
+                }
+            }
+            "report" => {
+                let Some((_, report)) = self
+                    .shell
+                    .notif
+                    .report
+                    .take_if(|(fetch, _)| rest.parse().ok() == Some(*fetch))
+                else {
+                    return;
+                };
+                // The page moved on (another report, the list, a filter): leave it be.
+                if self.routines.awaiting_run.as_deref() != Some(report.as_str()) {
+                    return;
+                }
+                self.routines.awaiting_run = None;
+                match result
+                    .filter(|_| ok)
+                    .and_then(|v| serde_json::from_value::<AutomationRunRecord>(v.clone()).ok())
+                {
+                    Some(run) => {
+                        self.routines.error = None;
+                        self.open_notification_run(run);
+                    }
+                    None => self.routines.error = Some("The report could not be loaded.".into()),
+                }
+            }
+            // Presence and read-on-view are advisory: a failure is not retried.
+            _ => {}
+        }
+    }
+
     /// Handle server pushes owned by the shell. Returns true when consumed.
     pub fn apply_shell_push(&mut self, kind: &str, payload: Value) -> bool {
         if kind != "notifications-changed" {
             return false;
         }
-        if let Ok(change) = serde_json::from_value::<NotificationChange>(payload) {
-            if self.shell.apply_notification_change(change) || self.shell.notifications_pending {
-                self.request_notifications();
+        match serde_json::from_value::<NotificationChange>(payload) {
+            Ok(change) => {
+                // A new record about the page in view is read at once (`inView`).
+                if let NotificationChange::Raised { notification } = &change
+                    && notification.read_at.is_none()
+                    && notification.resolved_at.is_none()
+                    && self.notification_in_view(notification)
+                    && let Some(net) = &self.net
+                {
+                    net.send(NetCommand::HttpPost {
+                        id: format!("notifications:viewed:{}", notification.id),
+                        path: "/api/notifications/read".into(),
+                        body: Some(json!({ "ids": [notification.id] })),
+                    });
+                }
+                if self.shell.apply_notification_change(change) {
+                    self.restart_notifications(false);
+                }
             }
+            // A change this client cannot read still means the list may be stale.
+            Err(_) => self.refresh_notification_head(),
         }
+        self.refresh_notification_state();
         true
     }
 }
@@ -2339,16 +3267,309 @@ mod project_tests {
 
     #[test]
     fn notification_burst_requests_just_one_trailing_page() {
-        let mut state = AppState::demo();
-        state.shell.notifications_pending = true;
-        let page = state.shell.notifications_fetch;
+        // A live client whose socket points at a closed loopback port: requests take
+        // their live path and never reach a server.
+        let mut state = AppState::live();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = ConnState::Live;
+        let record = |id: &str, process: &str, read: bool| {
+            let read_at = if read { json!("2026-12-14T10:01:00Z") } else { Value::Null };
+            let url = format!("/projects/proj_p/processes/{process}");
+            json!({
+                "id": id, "project_id": "proj_p", "process_id": process, "session_id": null,
+                "source": "integrated", "kind": "attention", "urgency": "normal",
+                "delivery": "all", "held": false, "audience": "user",
+                "routed_to_process_id": null, "title": id, "body": "", "occurrences": 1,
+                "created_at": "2026-12-14T10:00:00Z", "updated_at": "2026-12-14T10:00:00Z",
+                "read_at": read_at, "resolved_at": null, "url": url,
+                "project_name": "p", "process_name": null,
+            })
+        };
+
+        // Bursts of changes read the counts once, then once more after the reply.
+        state.request_notifications();
+        let fetch = state.shell.notif.state_fetch;
         for _ in 0..100 {
-            state.request_notifications();
+            state.apply_shell_push("notifications-changed", json!({ "type": "counts" }));
         }
-        assert_eq!(state.shell.notifications_fetch, page);
-        state.apply_shell_rpc(&format!("notifications:{page}"), false, None, None);
-        assert_eq!(state.shell.notifications_fetch, page + 1);
-        assert!(!state.shell.notifications_dirty);
+        assert_eq!(state.shell.notif.state_fetch, fetch);
+        assert!(state.shell.notif.state_dirty);
+        // The stale reply is dropped for the trailing read.
+        let counts = json!({ "unread": [
+            { "process_id": "proc_a", "project_id": "proj_p", "count": 45, "urgency": "normal", "snoozed": false, "preview": null },
+            { "process_id": "proc_b", "project_id": "proj_q", "count": 4, "urgency": "high", "snoozed": true, "preview": null },
+        ] });
+        state.apply_shell_rpc(&format!("notifications:state:{fetch}"), true, Some(counts.clone()), None);
+        assert!(state.shell.notif.unread.is_none());
+        assert_eq!(state.shell.notif.state_fetch, fetch + 1);
+        state.apply_shell_rpc(&format!("notifications:state:{}", fetch + 1), true, Some(counts), None);
+        // Server counts beyond the first page; a snoozed project stays out of the badge
+        // but keeps Mark all read and its tab dot.
+        assert_eq!(state.shell.unread_total(), 45);
+        assert_eq!(state.shell.highest_urgency(), Some(NotificationUrgency::Normal));
+        assert!(state.shell.any_unread());
+        assert_eq!(state.shell.unread_urgency("proc_b"), Some(NotificationUrgency::High));
+
+        // Cursor paging: an older list's reply is dropped, pages append without repeats.
+        let generation = state.shell.notif.generation;
+        assert!(state.shell.notif.loading);
+        let first: Vec<Value> = (0..30).map(|i| record(&format!("n{i}"), "proc_a", false)).collect();
+        state.apply_shell_rpc(
+            &format!("notifications:more:{}", generation.wrapping_sub(1)),
+            true,
+            Some(json!({ "items": [record("old", "proc_a", false)], "total": 1, "next_cursor": null })),
+            None,
+        );
+        assert!(state.shell.notifications.is_empty());
+        state.apply_shell_rpc(
+            &format!("notifications:more:{generation}"),
+            true,
+            Some(json!({ "items": first, "total": 45, "next_cursor": "c1" })),
+            None,
+        );
+        assert_eq!(state.shell.notifications.len(), 30);
+        assert!(state.shell.notifications_more());
+        state.shell.notification_tray_open = true;
+        state.notifications_near_end(true);
+        assert!(state.shell.notifications_loading());
+        let second: Vec<Value> = (29..45).map(|i| record(&format!("n{i}"), "proc_a", i == 44)).collect();
+        state.apply_shell_rpc(
+            &format!("notifications:more:{generation}"),
+            true,
+            Some(json!({ "items": second, "total": 45, "next_cursor": null })),
+            None,
+        );
+        assert_eq!(state.shell.notifications.len(), 45);
+        assert!(!state.shell.notifications_more());
+
+        // Reading one takes it off the server's count at once; another client's read and
+        // a resolution arrive live, and handled records stay listed but never unread.
+        state.read_notification("n0");
+        assert_eq!(state.shell.unread_total(), 44);
+        state.read_notification("n0");
+        assert_eq!(state.shell.unread_total(), 44, "a read record is not written again");
+        state.apply_shell_push("notifications-changed", json!({ "type": "read", "ids": ["n1"] }));
+        state.apply_shell_push("notifications-changed", json!({ "type": "resolved", "ids": ["n2"] }));
+        let item = |s: &AppState, id: &str| s.shell.notifications.iter().find(|n| n.id == id).cloned().unwrap();
+        assert!(!item(&state, "n1").unread());
+        assert!(item(&state, "n2").resolved);
+        assert!(item(&state, "n2").meta().ends_with("Handled"));
+        // A head page fetched before those reads cannot show them unread again.
+        state.refresh_notification_head();
+        let head: Vec<Value> = (0..3).map(|i| record(&format!("n{i}"), "proc_a", false)).collect();
+        state.apply_shell_rpc(
+            &format!("notifications:head:{generation}"),
+            true,
+            Some(json!({ "items": head, "total": 45, "next_cursor": "c1" })),
+            None,
+        );
+        assert!((0..3).all(|i| !item(&state, &format!("n{i}")).unread()));
+        assert_eq!(state.shell.notifications.len(), 45);
+        // A repeat makes a read record unread again and moves it to the top.
+        state.apply_shell_push(
+            "notifications-changed",
+            json!({ "type": "updated", "notification": record("n1", "proc_a", false) }),
+        );
+        assert_eq!(state.shell.notifications[0].id, "n1");
+        assert!(state.shell.notifications[0].unread());
+
+        // The Unread view starts the list again; switching back to it again is a no-op.
+        state.set_notifications_view(true);
+        assert!(state.shell.notifications.is_empty());
+        assert_eq!(state.shell.notif.generation, generation + 1);
+        state.set_notifications_view(true);
+        assert_eq!(state.shell.notif.generation, generation + 1);
+
+        // A disconnect drops in-flight replies and unconfirmed reads; nothing is replayed.
+        state.notifications_on_disconnect();
+        assert!(state.shell.notif.read_locally.is_empty());
+        assert!(state.shell.notif.presence.is_none());
+        state.apply_shell_rpc(
+            &format!("notifications:more:{}", generation + 1),
+            true,
+            Some(json!({ "items": [record("late", "proc_a", false)], "total": 1, "next_cursor": null })),
+            None,
+        );
+        assert!(state.shell.notifications.is_empty());
+
+        // Focus, not visibility, gates reads and heartbeats. A visible but unfocused window
+        // reads nothing; a blur shorter than BLUR_SETTLE_S sends no presence and reads
+        // nothing twice; a hidden window never reads; a reconnect reports afresh.
+        state.conn = ConnState::Live;
+        state.tab = Tab::Conversation;
+        state.selected_session_id = Some("sess_p".into());
+        state.shell.notif.unread = Some(vec![NotificationUnread {
+            process_id: Some("proc_p".into()),
+            project_id: Some("proj_p".into()),
+            count: 1,
+            urgency: NotificationUrgency::Normal,
+            snoozed: false,
+            preview: None,
+        }]);
+        state.sessions = AppState::demo()
+            .sessions
+            .into_iter()
+            .take(1)
+            .map(|mut s| {
+                s.id = "sess_p".into();
+                s.process_id = "proc_p".into();
+                s
+            })
+            .collect();
+        let mut tx = rune::Tx::default();
+        state.notifications_on_focus(false, &mut tx);
+        state.notifications_attention(100.0, true);
+        assert_eq!(state.shell.notif.presence, Some((true, false)), "visible, not focused");
+        assert_eq!(state.shell.notif.viewed_reads, 0, "unfocused reads nothing");
+        assert!(state.shell.notif.in_view.is_none());
+        state.notifications_on_focus(true, &mut tx);
+        state.notifications_attention(101.0, true);
+        assert_eq!(state.shell.notif.presence, Some((true, true)));
+        assert_eq!(state.shell.notif.viewed_reads, 1, "focus reads the page in view");
+        let sent = state.shell.notif.presence_at;
+        state.notifications_on_focus(false, &mut tx);
+        assert!(state.shell.notif.in_view.is_none(), "reads stop at once on a blur");
+        let settle = state.notifications_attention(101.2, true);
+        assert!(settle.is_some_and(|d| (d - BLUR_SETTLE_S).abs() < 1e-6), "{settle:?}");
+        state.notifications_attention(101.6, true);
+        state.notifications_on_focus(true, &mut tx);
+        state.notifications_attention(101.8, true);
+        assert_eq!(state.shell.notif.presence_at, sent, "a transient blur sends no presence");
+        assert_eq!(state.shell.notif.viewed_reads, 1, "nor reads the page again");
+        state.notifications_on_focus(false, &mut tx);
+        state.notifications_attention(110.0, true);
+        state.notifications_attention(111.5, true);
+        assert_eq!(state.shell.notif.presence, Some((true, false)), "a lasting blur is reported");
+        let away = state.shell.notif.presence_at;
+        state.notifications_attention(200.0, true);
+        assert_eq!(state.shell.notif.presence_at, away, "no heartbeat while unfocused");
+        state.notifications_on_focus(true, &mut tx);
+        state.notifications_attention(201.0, false);
+        assert_eq!(state.shell.notif.presence, Some((false, false)), "hidden is never focused");
+        assert_eq!(state.shell.notif.viewed_reads, 1, "hidden reads nothing");
+        state.notifications_on_disconnect();
+        state.notifications_attention(202.0, true);
+        assert_eq!(state.shell.notif.presence, Some((true, true)), "reported again after reconnect");
+        assert_eq!(state.shell.notif.viewed_reads, 2, "the page is read on the new socket");
+
+        use NotificationTarget as T;
+        // A report older than the cached page is fetched by id on its host, and nothing
+        // stands in for it meanwhile: not the newest run, not after a refreshed list.
+        let run = |id: &str| {
+            json!({
+                "id": id, "automation_id": "auto_a", "scheduled_for": "2026-12-01T10:00:00Z",
+                "started_at": null, "reported_at": null, "finished_at": null, "duration_ms": null,
+                "status": "reported", "outcome": null, "output": null, "state_changed": false,
+                "report_status": null, "needs_you": false, "excerpt": null, "report": "old",
+                "live": false, "session_id": null, "process_id": null, "project_id": null,
+            })
+        };
+        let latest = json!({ "runs": [run("run_new")] });
+        state.on_routines_reply("routines:log", true, Some(latest.clone()), None);
+        state.open_notification_page(T::Routines {
+            host: Some("work".into()),
+            report: Some("run_old".into()),
+            run: None,
+            automation: None,
+        });
+        assert_eq!(
+            notification_report_path("run_old", Some("work")),
+            "/api/automation-runs/run_old?host=work"
+        );
+        assert_eq!(state.routines.awaiting_run.as_deref(), Some("run_old"));
+        assert_eq!(state.routines.selected_run, None, "no other report while it loads");
+        state.on_routines_reply("routines:log", true, Some(latest.clone()), None);
+        assert_eq!(state.routines.selected_run, None, "a refreshed list does not stand in");
+        let report = state.shell.notif.report_fetch;
+        state.apply_shell_rpc(&format!("notifications:report:{}", report - 1), true, Some(run("run_x")), None);
+        assert_eq!(state.routines.selected_run, None, "a stale request's reply is dropped");
+        state.apply_shell_rpc(&format!("notifications:report:{report}"), true, Some(run("run_old")), None);
+        assert_eq!(state.routines.selected_run.as_deref(), Some("run_old"));
+        assert_eq!(state.routines.selected_routine.as_deref(), Some("auto_a"));
+        state.on_routines_reply("routines:runs:auto_a", true, Some(latest.clone()), None);
+        assert_eq!(
+            state.routines.selected_run_record().map(|r| r.id.as_str()),
+            Some("run_old"),
+            "the automation's newest runs keep the opened report"
+        );
+        // A failure says so and selects nothing; a reply after the page moved on is ignored.
+        state.open_notification_page(T::Routines {
+            host: None,
+            report: Some("run_gone".into()),
+            run: None,
+            automation: None,
+        });
+        let report = state.shell.notif.report_fetch;
+        state.apply_shell_rpc(&format!("notifications:report:{report}"), false, None, Some("404".into()));
+        assert_eq!(state.routines.selected_run, None);
+        assert!(state.routines.error.is_some(), "the failure is shown");
+        state.open_notification_page(T::Routines {
+            host: None,
+            report: Some("run_late".into()),
+            run: None,
+            automation: None,
+        });
+        let report = state.shell.notif.report_fetch;
+        state.open_routines_list();
+        state.apply_shell_rpc(&format!("notifications:report:{report}"), true, Some(run("run_late")), None);
+        assert_eq!(state.routines.selected_run, None, "the list stays open");
+        assert_eq!(state.routines.page, crate::state::routines::RoutinesPage::List);
+        // A run known only as an automation's `last_run`, with 30 newer runs filling the
+        // log, opens itself and stays open through both refreshes.
+        let mut routine = crate::state::routines::RoutinesUiState::demo().routines[0].clone();
+        let mut last: AutomationRunRecord = serde_json::from_value(run("run_last")).unwrap();
+        last.automation_id = routine.record.id.clone();
+        routine.record.last_run = Some(last);
+        let automation = routine.record.id.clone();
+        state.routines.routines = vec![routine];
+        state.routines.runs.clear();
+        state.on_routines_reply("routines:log", true, Some(latest.clone()), None);
+        let fetch = state.shell.notif.report_fetch;
+        state.open_notification_page(T::Routines {
+            host: None,
+            report: Some("run_last".into()),
+            run: None,
+            automation: None,
+        });
+        assert_eq!(state.shell.notif.report_fetch, fetch, "a run in hand needs no fetch");
+        assert_eq!(state.routines.selected_run_record().map(|r| r.id.as_str()), Some("run_last"));
+        assert_eq!(state.routines.selected_routine.as_deref(), Some(automation.as_str()));
+        state.on_routines_reply("routines:log", true, Some(latest.clone()), None);
+        state.on_routines_reply(&format!("routines:runs:{automation}"), true, Some(latest.clone()), None);
+        assert_eq!(
+            state.routines.selected_run_record().map(|r| r.id.as_str()),
+            Some("run_last"),
+            "never the newest in its place"
+        );
+
+        // Only the server's own routes open anything.
+        assert_eq!(
+            notification_target("/routines?host=work&report=run%3A7"),
+            Some(T::Routines {
+                host: Some("work".into()),
+                report: Some("run:7".into()),
+                run: None,
+                automation: None,
+            })
+        );
+        assert_eq!(notification_target("/settings?tab=about"), Some(T::Settings(Some("about".into()))));
+        assert_eq!(notification_target("/bots/work%3Aassistant"), Some(T::Bot("work:assistant".into())));
+        assert_eq!(
+            notification_target("/projects/p/agents/s"),
+            Some(T::Agent { project: "p".into(), session: "s".into() })
+        );
+        assert_eq!(
+            notification_target("/projects/p/processes/x"),
+            Some(T::Process { project: "p".into(), process: "x".into() })
+        );
+        assert_eq!(notification_target("/projects/p"), Some(T::Project("p".into())));
+        assert_eq!(notification_target("/projects"), Some(T::Projects));
+        for refused in ["https://example.test/", "//example.test/x", "javascript:alert(1)", "/logout", "/projects/%zz"] {
+            assert_eq!(notification_target(refused), None, "{refused}");
+        }
     }
 
     #[test]

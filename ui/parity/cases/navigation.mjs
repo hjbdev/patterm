@@ -136,9 +136,40 @@ export default async function navigation(app) {
   assert.equal(await projectName(), "popdog-web");
   assert.equal(await showsMarker("fresh-reload"), false, "previous project left the transcript");
 
+  // The agent asks for help in its managed browser. The reload reads the request, which
+  // opens the browser beside the conversation without acting in it.
+  backend.browserHelp = true;
   await page.reload({ waitUntil: "domcontentloaded" });
   await waitForMarker("proc_popdog");
   assert.equal(await projectName(), "popdog-web");
+
+  const browserCalls = () => backend.messages.filter(m => (m.channel ?? m.tool ?? "").startsWith("patterm:browser:"));
+  const helpLine = page.getByText(/Sign in to the fixture account/).first();
+  await until(() => visible(helpLine), "browser help request");
+  await until(() => backend.requests.some(r => r.path === "/api/browser/proc_popdog/frame"), "browser frame read");
+  await until(() => visible(page.getByLabel("The agent's browser").first()), "browser frame drawn");
+  assert.deepEqual(browserCalls(), [], "opening the browser sends nothing to it");
+  backend.intercept = async (m, ws) => {
+    if (!(m.channel ?? m.tool ?? "").startsWith("patterm:browser:")) return;
+    ws.send(JSON.stringify({ id: m.id, ok: true, result: { ok: true } }));
+    return true;
+  };
+  await click(button(/^Done$/));
+  await until(() => browserCalls().some(m => (m.channel ?? m.tool) === "patterm:browser:help-done"), "help done");
+  const calls = browserCalls();
+  const done = calls.filter(m => (m.channel ?? m.tool) === "patterm:browser:help-done");
+  assert.equal(done.length, 1);
+  assert.equal((done[0].args ?? done[0].arguments).process_id, "proc_popdog");
+  assert(calls.every(m => ["patterm:browser:help-done", "patterm:browser:input"].includes(m.channel ?? m.tool)),
+    "no navigation or tab change without the user");
+  backend.browserHelp = false;
+  // A sheet closes; a peek pinned beside the conversation has no close button.
+  const close = button(/^Close peek$/);
+  if (await visible(close)) {
+    await click(close);
+    await until(async () => !(await visible(close)), "browser peek closed");
+  }
+  backend.intercept = undefined;
 
   // Session thumbnails use this endpoint too. Only project-wide requests count.
   const path = "/api/projects/proj_popdog/media";
@@ -156,10 +187,24 @@ export default async function navigation(app) {
     await until(() => visible(page.getByText(empty, { exact: true }).first()), empty);
   }
 
-  return { media: true, project: "popdog-web", thread: "Creator Summary Pipeline", reloads: 2 };
+  return { media: true, browserHelp: true, project: "popdog-web", thread: "Creator Summary Pipeline", reloads: 2 };
 }
 
 const digest = "a".repeat(64);
+// A synthetic 16 × 12 JPEG. No real Chrome, CDP or page is involved.
+const frame = "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAyAP/bAEMACBQUFxQXGxsbGxsbIB4gISEhICAgICEhISQkJCoqKiQkJCEhJCQoKCoqLi8uKysqKy8vMjIyPDw5OUZGSFZWZ//EAEwAAQEAAAAAAAAAAAAAAAAAAAAGAQEBAAAAAAAAAAAAAAAAAAAFBhABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIAAwAEAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AJsBRAX/2Q==";
+const browserState = (help) => ({
+  running: true,
+  headed: false,
+  version: "140.0.0.0",
+  install: { status: "installed", version: "140.0.0.0" },
+  tabs: [
+    { targetId: "tab_fixture", url: "https://fixture.invalid/sign-in", title: "Fixture sign-in" },
+    { targetId: "tab_docs", url: "https://fixture.invalid/docs", title: "Fixture docs" },
+  ],
+  activeTargetId: "tab_fixture",
+  help: help ? { reason: "Sign in to the fixture account", requestedAt: "2026-12-14T10:00:00.000Z" } : null,
+});
 navigation.options = {
   setup(backend) {
     const conversation = backend.conversation;
@@ -176,6 +221,13 @@ navigation.options = {
       }
       if (request.path === path + "/" + digest) {
         return { json: { mime: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==" } };
+      }
+      if (request.path === "/api/browser/proc_popdog/state") return { json: browserState(backend.browserHelp) };
+      if (request.path === "/api/browser/proc_popdog/frame") {
+        const after = Number(new URL(request.url).searchParams.get("after") ?? 0);
+        if (after < 1) return { json: { seq: 1, data: frame, width: 1280, height: 960, targetId: "tab_fixture" } };
+        // Nothing newer: answer late, as the server's long poll does.
+        return new Promise(resolve => setTimeout(() => resolve({ json: { seq: after, data: null } }), 1500));
       }
       const response = api(request);
       if (!request.path.match(/^\/api\/agents\/[^/]+\/(?:conversation|preview)$/)) return response;

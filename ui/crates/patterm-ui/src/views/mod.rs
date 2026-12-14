@@ -1,6 +1,7 @@
 //! Responsive Patterm layout (`>= 640pt` desktop rail + sidebar + floating card; `< 640pt` phone F5 shell).
 
 pub mod bots;
+pub mod browser;
 pub mod composer;
 pub mod context_sidebar;
 pub mod control_drawer;
@@ -18,6 +19,7 @@ pub mod routines;
 pub mod settings;
 pub mod sidebar;
 pub mod sign_in;
+pub mod task_drawer;
 pub mod terminal;
 pub mod terminal_drawer;
 #[cfg(target_os = "android")]

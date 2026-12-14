@@ -870,8 +870,11 @@ pub fn view_options(
             .fill(Color::TRANSPARENT)
             .hover_fill(c.muted.alpha(0.60))
             .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+                // `SidebarList.vue` slides rows a new sort or grouping moves; anything else lands.
                 tx.instant();
+                let before = agent_list_order(st);
                 st.toggle_sidebar_view_option(option);
+                animate_agent_reorder(&before, st, tx);
             })
             .child(icon(glyph, 16.0).color(c.text_muted))
             .child(
@@ -1992,6 +1995,80 @@ fn day_heading(
         )
 }
 
+/// The rows of the agent lists (the desktop sidebar's `sb-sessions`, the phone's
+/// `m-thread-rows`) top to bottom: day headings, project sub-headings and families, by id.
+/// Compared across a change by [`animate_agent_reorder`]. The list's context comes first, so
+/// switching project, Threads or the phone's scope never reads as a reorder.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AgentListOrder {
+    context: (Option<String>, bool),
+    pub(crate) desktop: Vec<String>,
+    pub(crate) phone: Vec<String>,
+}
+
+fn list_rows(s: &AppState, scope: &[&SessionEntry], all: bool) -> Vec<String> {
+    let mut rows = Vec::new();
+    for section in s.sidebar_sections(scope, all) {
+        let Some(day) = section.day else {
+            rows.extend(section.roots().map(|x| format!("fam:{}", x.id)));
+            continue;
+        };
+        rows.push(format!("day:{}", day.id()));
+        if s.nav.sidebar.folded_days.contains(day.id()) {
+            continue;
+        }
+        for group in &section.groups {
+            if let Some(pid) = group.project_id.as_deref() {
+                rows.push(format!("proj:{}:{pid}", day.id()));
+            }
+            rows.extend(group.roots.iter().map(|x| format!("fam:{}", x.id)));
+        }
+    }
+    rows
+}
+
+pub(crate) fn agent_list_order(s: &AppState) -> AgentListOrder {
+    let desktop = list_rows(s, &s.sidebar_scope(), s.nav.sidebar.all_agents);
+    // `mobile::threads_section`: with no project open the phone lists every project's agents.
+    let phone = if s.nav.sidebar.all_agents || s.active_project().is_some() {
+        Vec::new()
+    } else {
+        let scope: Vec<&SessionEntry> =
+            s.sessions.iter().filter(|x| !s.project_snoozed(&x.project_id)).collect();
+        list_rows(s, &scope, true)
+    };
+    AgentListOrder {
+        context: (s.selected_project_id.clone(), s.nav.sidebar.all_agents),
+        desktop,
+        phone,
+    }
+}
+
+/// Whether rows both lists hold changed places relative to each other. Rows that only came
+/// or went don't count: growth carries those.
+fn rows_reordered(before: &[String], after: &[String]) -> bool {
+    let at: std::collections::HashMap<&str, usize> =
+        before.iter().enumerate().map(|(i, k)| (k.as_str(), i)).collect();
+    let kept: Vec<usize> = after.iter().filter_map(|k| at.get(k.as_str()).copied()).collect();
+    kept.windows(2).any(|w| w[0] > w[1])
+}
+
+/// `SidebarList.vue`'s `slideFrom` watch: when a change reorders the agent list in place,
+/// ask for an animated commit so its growth stack slides the rows (`sb-sessions`,
+/// `m-thread-rows`; Rune lands it at once under reduced motion). Live updates otherwise
+/// commit unprompted and the rows jump. Anything else, including a first load, a switch of
+/// list and rows that only come or go, leaves the commit as it was. Returns whether it asked.
+pub(crate) fn animate_agent_reorder(before: &AgentListOrder, s: &AppState, tx: &mut rune::Tx) -> bool {
+    let after = agent_list_order(s);
+    let reordered = before.context == after.context
+        && (rows_reordered(&before.desktop, &after.desktop)
+            || rows_reordered(&before.phone, &after.phone));
+    if reordered {
+        tx.animated();
+    }
+    reordered
+}
+
 /// The Agents list: project families, or All agents by day; "Needs you" narrows it to the
 /// families waiting on the user (leaving out snoozed ones), each with its tree.
 fn agents_list(s: &AppState) -> El {
@@ -2230,6 +2307,71 @@ mod tests {
             !rt.state.nav.sidebar.view_options_open,
             "Escape closes the menu"
         );
+    }
+
+    #[test]
+    fn a_live_reorder_slides_agent_rows_and_only_a_reorder_animates() {
+        use super::{agent_list_order, animate_agent_reorder};
+
+        let y = |rt: &Runtime<AppState>, id: &str| find(rt, &format!("sb-family-{id}")).unwrap().rect[1];
+        for reduced in [false, true] {
+            let mut state = AppState::demo();
+            state.tab = Tab::Conversation;
+            state.shell.sidebar_mode = SidebarMode::Projects;
+            state.nav.sidebar.all_agents = false;
+            state.nav.sidebar.sort_by_activity = true;
+            let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(false, 1.0));
+            settle(&mut rt);
+            let order = agent_list_order(&rt.state);
+            let roots: Vec<String> = order.desktop.iter().filter_map(|k| k.strip_prefix("fam:")).map(str::to_owned).collect();
+            assert!(roots.len() >= 3, "the demo project lists three families: {roots:?}");
+            let (top, last) = (roots[0].clone(), roots[roots.len() - 1].clone());
+            let (top0, last0) = (y(&rt, &top), y(&rt, &last));
+            let selected = rt.state.selected_session_id.clone();
+
+            // A live change that moves nothing (a retitle) leaves the commit unprompted.
+            rt.update(|s, tx| {
+                tx.instant();
+                let before = agent_list_order(s);
+                s.sessions.iter_mut().find(|x| x.id == top).unwrap().title.push_str(" (renamed)");
+                assert!(!animate_agent_reorder(&before, s, tx), "a retitle is no reorder");
+            });
+            rt.frame(1.0 / 120.0);
+            assert_eq!((y(&rt, &top), y(&rt, &last)), (top0, last0));
+
+            // The last family gets the newest activity and moves to the top, as a live
+            // `patterm:agent` update does; the hook turns its unprompted (instant) commit animated.
+            rt.set_system_reduced_motion(reduced);
+            rt.update(|s, tx| {
+                tx.instant();
+                let before = agent_list_order(s);
+                s.sessions.iter_mut().find(|x| x.id == last).unwrap().activity_at = Some("2999-01-01T00:00:00Z".into());
+                assert!(animate_agent_reorder(&before, s, tx), "the last family moves to the top");
+            });
+            let frames: Vec<(f32, f32)> = (0..90).map(|_| { rt.frame(1.0 / 120.0); (y(&rt, &last), y(&rt, &top)) }).collect();
+            let end = frames[89];
+            assert!((end.0 - top0).abs() < 0.01, "the moved family lands at the top: {end:?} from {top0}");
+            assert!(end.1 > end.0, "the old top lands below it: {end:?}");
+            assert_eq!(
+                agent_list_order(&rt.state).desktop.iter().filter_map(|k| k.strip_prefix("fam:")).next(),
+                Some(last.as_str()),
+            );
+            if reduced {
+                assert_eq!(frames[0], end, "reduced motion lands the reorder at once");
+            } else {
+                // The rows glide: the first frame sits between where they were and where they go,
+                // each frame heads one way, and nothing jumps.
+                let mid = frames[0];
+                assert!(mid.0 < last0 - 0.5 && mid.0 > end.0 + 0.5, "moved row mid-slide on the first frame: {mid:?}, {last0} → {}", end.0);
+                assert!(mid.1 > top0 + 0.01 && mid.1 < end.1 - 0.5, "passed row mid-slide on the first frame: {mid:?}, {top0} → {}", end.1);
+                let step = (last0 - end.0).abs() / 3.0;
+                for w in frames.windows(2) {
+                    assert!(w[1].0 <= w[0].0 + 0.01 && w[1].1 >= w[0].1 - 0.01, "one way: {frames:?}");
+                    assert!((w[1].0 - w[0].0).abs() <= step, "no jump: {frames:?}");
+                }
+            }
+            assert_eq!(rt.state.selected_session_id, selected, "the selection stays put");
+        }
     }
 }
 

@@ -5,12 +5,14 @@ pub mod chat_row;
 pub mod context;
 pub mod conversation;
 pub mod diff;
+pub mod browser;
 pub mod gallery;
 pub mod images;
 pub mod palette;
 pub mod routines;
 pub mod settings;
 pub mod shell;
+pub mod task_drawer;
 pub mod terminal;
 pub mod types;
 pub mod usage;
@@ -193,6 +195,7 @@ pub struct AppState {
 
     pub bots: BotsState,
     pub gallery: gallery::Gallery,
+    pub browser: browser::BrowserPeek,
     pub context: context::ContextState,
     /// Command palette, hero launcher, sidebar view toggles and ContextHeader popovers.
     pub nav: palette::NavUiState,
@@ -362,6 +365,7 @@ impl AppState {
             selected_worktree_id: None,
             bots: BotsState::live(),
             gallery: gallery::Gallery::default(),
+            browser: browser::BrowserPeek::default(),
             context: context::ContextState::live(),
             nav: palette::NavUiState::live(),
             settings: settings::SettingsUiState::live(),
@@ -642,6 +646,7 @@ impl AppState {
             selected_worktree_id: Some("wt_spike".into()),
             bots: BotsState::demo(),
             gallery: gallery::Gallery::default(),
+            browser: browser::BrowserPeek::default(),
             context: context::ContextState::demo("proj_patterm", "sess_rune_spike"),
             nav: palette::NavUiState::demo(),
             settings: settings::SettingsUiState::demo(),
@@ -745,6 +750,7 @@ impl AppState {
         #[cfg(any(target_arch = "wasm32", target_os = "android"))]
         if tx.window_visible() { self.warm_poll(tx); } else { self.warm.suspend(); }
         let mut changed = self.figure.poll(now, tx);
+        changed |= self.notifications_poll(now, tx);
         #[cfg(target_os = "android")]
         self.checkpoint_poll(now, tx);
         if self.workbench_retrying() && !self.workbench_fetch_in_flight {
@@ -781,7 +787,9 @@ impl AppState {
             self.end_bot_voice();
             changed = true;
         }
+        changed |= self.browser_poll(now, tx);
         changed |= self.bots_poll(now, tx);
+        changed |= self.task_drawer_poll(now, tx);
         if let Some(delay) = self.pending_reconnect_after_s.take() {
             let deadline = now + delay;
             self.pending_reconnect_at = Some(deadline);
@@ -1296,6 +1304,7 @@ impl AppState {
                 self.shell.waking.clear();
                 self.shell.wake_error = None;
                 self.gallery = gallery::Gallery::default();
+                self.browser_on_disconnect();
                 self.media = images::MediaStore::default();
                 self.conversation.older = Default::default();
                 self.mark_delivery_interrupted();
@@ -1344,6 +1353,7 @@ impl AppState {
                     _ => {}
                 }
                 self.request_notifications();
+                self.browser_on_connected();
             }
             NetEvent::Disconnected { reason } => {
                 if self.conn == ConnState::AuthRequired { return; }
@@ -1365,6 +1375,7 @@ impl AppState {
                 self.shell.waking.clear();
                 self.shell.wake_error = None;
                 self.gallery = gallery::Gallery::default();
+                self.browser_on_disconnect();
                 self.media = images::MediaStore::default();
                 self.conversation.older = Default::default();
                 self.mark_delivery_interrupted();
@@ -1424,6 +1435,10 @@ impl AppState {
                 }
                 if let Some(request) = id.strip_prefix("older:") {
                     self.older_reply(request, result.filter(|_| ok), error);
+                    return;
+                }
+                if let Some(key) = id.strip_prefix("task_output:") {
+                    self.task_output_reply(key, result.filter(|_| ok), error);
                     return;
                 }
                 if let Some(key) = id.strip_prefix("conv:") {
@@ -1500,6 +1515,10 @@ impl AppState {
                         self.conn = ConnState::AuthRequired;
                         self.auth_error = Some(error.unwrap_or_else(|| "Sign-in failed".into()));
                     }
+                    return;
+                }
+                if id.starts_with("browser:") {
+                    self.browser_on_net_reply(&id, ok, result, error);
                     return;
                 }
                 if id.starts_with("settings:") {
@@ -1603,6 +1622,16 @@ impl AppState {
                     self.apply_shell_rpc(&id, ok, result, error);
                     return;
                 }
+                if id.starts_with("agent_command:")
+                    || id.starts_with("agent_new:")
+                    || id.starts_with("agent_restart")
+                    || id == "opencode_restart"
+                    || id.starts_with("resume_pick:")
+                    || id.starts_with("resume_go:")
+                {
+                    self.on_agent_workflow_reply(&id, ok, result, error);
+                    return;
+                }
                 if !ok {
                     if id.starts_with("diff:") {
                         self.diff_loading = false;
@@ -1697,6 +1726,7 @@ impl AppState {
                             self.conversation.control_seen = true;
                             self.conversation.observing = !ctrl.controlling;
                         }
+                        self.bots_on_control_change(&ctrl.process_id, ctrl.controlling);
                     }
                 }
                 "terminal-lifecycle" => {
@@ -1720,6 +1750,7 @@ impl AppState {
                     self.routines_on_data_changed(&payload);
                     self.settings_on_data_changed(&payload);
                     self.bots_on_data_changed(&payload);
+                    self.browser_on_data_changed(&payload);
                 }
                 _ => {}
             },
@@ -1772,6 +1803,7 @@ impl AppState {
         self.drafts.clear();
         self.supplemental_files.clear();
         self.bots.reset_for_live();
+        self.browser = browser::BrowserPeek::default();
         self.context.reset_for_live();
         self.settings.reset_for_live();
         self.routines.reset_for_live();

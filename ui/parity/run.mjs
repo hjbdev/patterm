@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { open, shutdown } from "./driver.mjs";
-import { tray, tasks, arrival, voice, permission, waiting, earlier } from "./pilot.mjs";
+import { tray, tasks, arrival, voice, permission, waiting, earlier, bot } from "./pilot.mjs";
 
-const cases = { tray, tasks, arrival, voice, permission, waiting, earlier };
+const cases = { tray, tasks, arrival, voice, permission, waiting, earlier, bot };
 const selected = process.argv.slice(2);
 const defaults = [
   ...Object.keys(cases),

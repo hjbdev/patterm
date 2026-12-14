@@ -507,7 +507,19 @@ fn wire_live_network(handle: rune::AppHandle<AppState>) {
             url,
             std::sync::Arc::new(move |ev| {
                 h.update(move |st, tx| {
+                    // Agent lists slide only when a workbench sync reorders them. Other
+                    // events (streamed text, frames, replies) never compute the order.
+                    use crate::net::NetEvent;
+                    let reorders = match &ev {
+                        NetEvent::RpcReply { id, .. } => id.starts_with("workbench:"),
+                        NetEvent::ServerPush { kind, .. } => kind == "workbench-patch",
+                        _ => false,
+                    };
+                    let before = reorders.then(|| crate::views::sidebar::agent_list_order(st));
                     st.on_net_event(ev, tx);
+                    if let Some(before) = before {
+                        crate::views::sidebar::animate_agent_reorder(&before, st, tx);
+                    }
                 });
             }),
         );
@@ -530,7 +542,9 @@ pub fn run_native() {
     } else {
         AppState::live
     };
-    let app = App::new(app_spec(init)).compositor(TerminalCompositor::new());
+    let app = App::new(app_spec(init))
+        .compositor(TerminalCompositor::new())
+        .on_focus(|s: &mut AppState, focused, tx| s.notifications_on_focus(focused, tx));
     let handle = app.handle();
     #[cfg(target_os = "android")]
     android::start_reader(handle.clone());
@@ -553,6 +567,7 @@ pub fn run_native() {
 pub fn start() {
     let app = App::new(app_spec(AppState::live))
         .compositor(TerminalCompositor::new())
+        .on_focus(|s: &mut AppState, focused, tx| s.notifications_on_focus(focused, tx))
         .full_viewport();
     let handle = app.handle();
     let pop_handle = handle.clone();

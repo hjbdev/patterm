@@ -23,20 +23,25 @@ export async function open(client, options = {}) {
     // A Rune phone page slides for up to 240 ms while the accessibility
     // mirror already exposes its final target. Measure after that transition.
     if (client === "rune" && options.width < 640) await page.waitForTimeout(250);
-    // Re-check the hit target as the menu or composer animates into place.
-    let previous;
+    // Re-check the hit target as the menu or composer animates into place. Rune's
+    // accessibility mirror coalesces updates (250 ms cadence, up to about 1 s while
+    // anything animates), so an unchanged box there is only settled after it has
+    // held for longer than one flush. Vue's DOM boxes are current every frame.
+    const hold = client === "rune" ? 600 : 0;
+    let previous, since;
     const box = await until(
       async () => {
         await page.waitForFunction(
           () => new Promise((resolve) => requestAnimationFrame(() => resolve(true))),
         );
         const current = await locator.boundingBox();
-        const stable =
+        const same =
           current &&
           previous &&
           ["x", "y", "width", "height"].every((k) => Math.abs(current[k] - previous[k]) < 0.5);
+        if (!same) since = Date.now();
         previous = current;
-        return stable && current;
+        return same && Date.now() - since >= hold && current;
       },
       "stable hit target " + locator,
       4000,

@@ -367,7 +367,7 @@ fn handle_back(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.tab == Tab::Conversation && s.conversation.task_open.is_some() {
         tx.instant();
-        s.close_task();
+        s.task_drawer_back();
         return true;
     }
     if s.tab == Tab::Terminal && s.terminal_grid.ui.search.open {
@@ -2021,35 +2021,19 @@ fn bot_picker_sheet(s: &AppState, bottom_pad: f32) -> El {
     )
 }
 
+/// The phone's `NotificationHistory` drawer: All / Unread and Mark all read above the rows.
+/// The rows sit in the sheet's own scroll (a scroll nested in it lays out with no height and
+/// takes no taps), and a sentinel at their end pages older records in as it nears view.
 fn notification_sheet(s: &AppState, bottom_pad: f32) -> El {
-    let c = theme::c();
-    let mut items = components::tray_items(s, true);
-    items.push(
-        row()
-            .key("notif-sheet-read-all")
-            .role("button")
-            .label("Mark all read")
-            .w_full()
-            .min_h(40.0)
-            .px(10.0)
-            .radius(8.0)
-            .center_y()
-            .hover_fill(c.row_hover)
-            .on_press(|st: &mut AppState| st.mark_all_notifications_read())
-            .child(
-                text("Mark all read")
-                    .font(TextStyle::new(12.5, 520.0).lh(16.0))
-                    .color(c.text_muted)
-                    .single_line(),
-            ),
-    );
-
+    let mut body = vec![components::notification_list_header(s, false).px(0.0)];
+    body.extend(components::tray_items(s, true));
+    body.extend(components::notification_sentinel(s, "notif-sheet", "mobile-notifications-scroll"));
     components::bottom_sheet(
         "mobile-notifications",
         "Notifications",
         bottom_pad,
         |st: &mut AppState| st.shell.notification_tray_open = false,
-        items,
+        body,
     )
 }
 
@@ -2267,6 +2251,19 @@ mod tests {
         }
         let [_, _, _, tab_h] = find(&rt, "mobile-nav-Projects").expect("projects tab").target;
         assert_eq!(tab_h, crate::ds::sz::PHONE_TAB_BAR_H, "tabs press across the whole bar");
+
+        // The bell's sheet carries the desktop list's views and Mark all read, and a row
+        // opens its page and closes the sheet.
+        let mut rt = rt;
+        tap(&mut rt, "rail-bell");
+        for key in ["notif-tab-all", "notif-tab-unread", "notif-mark-all", "notif-notif_turn"] {
+            assert!(find(&rt, key).is_some(), "{key} in the phone sheet");
+        }
+        let row = find(&rt, "notif-notif_turn").expect("row").target;
+        assert!(row[3] > 0.0, "the row is laid out: {row:?}");
+        tap(&mut rt, "notif-notif_turn");
+        assert!(!rt.state.shell.notification_tray_open, "opening a row closes the sheet, as in Vue");
+        assert!(rt.state.shell.notifications.iter().all(|n| n.id != "notif_turn" || !n.unread()));
     }
 
     #[test]
@@ -2296,5 +2293,41 @@ mod tests {
             find(&rt, "m-day-today").is_none(),
             "Group by day off flattens the list"
         );
+    }
+
+    #[test]
+    fn a_live_reorder_slides_phone_thread_rows() {
+        use crate::views::sidebar::{agent_list_order, animate_agent_reorder};
+
+        let y = |rt: &Runtime<AppState>, id: &str| find(rt, &format!("m-family-{id}")).unwrap().rect[1];
+        for reduced in [false, true] {
+            let mut rt = threads();
+            rt.state.nav.sidebar.group_by_day = false;
+            rt.state.nav.sidebar.sort_by_activity = true;
+            settle(&mut rt);
+            let roots: Vec<String> = agent_list_order(&rt.state).desktop.iter()
+                .filter_map(|k| k.strip_prefix("fam:")).map(str::to_owned).collect();
+            assert!(roots.len() >= 3, "{roots:?}");
+            let (top, last) = (roots[0].clone(), roots[roots.len() - 1].clone());
+            let (top0, last0) = (y(&rt, &top), y(&rt, &last));
+            rt.set_system_reduced_motion(reduced);
+            rt.update(|s, tx| {
+                tx.instant();
+                let before = agent_list_order(s);
+                s.sessions.iter_mut().find(|x| x.id == last).unwrap().activity_at = Some("2999-01-01T00:00:00Z".into());
+                assert!(animate_agent_reorder(&before, s, tx));
+            });
+            let frames: Vec<(f32, f32)> = (0..90).map(|_| { rt.frame(1.0 / 120.0); (y(&rt, &last), y(&rt, &top)) }).collect();
+            let end = frames[89];
+            assert!((end.0 - top0).abs() < 0.01 && end.1 > end.0, "{end:?} from {top0}");
+            if reduced {
+                assert_eq!(frames[0], end, "reduced motion lands the reorder at once");
+            } else {
+                let mid = frames[0];
+                assert!(mid.0 < last0 - 0.5 && mid.0 > end.0 + 0.5, "moved row mid-slide: {mid:?}");
+                assert!(mid.1 > top0 + 0.01 && mid.1 < end.1 - 0.5, "passed row mid-slide: {mid:?}");
+                assert!(frames.windows(2).all(|w| w[1].0 <= w[0].0 + 0.01 && w[1].1 >= w[0].1 - 0.01), "one way: {frames:?}");
+            }
+        }
     }
 }

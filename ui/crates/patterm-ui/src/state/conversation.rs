@@ -109,6 +109,8 @@ impl AppState {
                 || !ui.attachments.is_empty()
                 || !ui.optimistic.is_empty()
                 || !ui.pending_interactions.is_empty()
+                || ui.command.is_some()
+                || ui.uncertain.is_some()
                 || ui.goal_mode
             {
                 // Don't retain the transcript, control snapshot or interaction cards.
@@ -127,6 +129,7 @@ impl AppState {
                         sent_attachments: std::mem::take(&mut ui.sent_attachments),
                         optimistic: std::mem::take(&mut ui.optimistic),
                         uncertain: ui.uncertain.take(),
+                        command: ui.command.take(),
                         pending_interactions: std::mem::take(&mut ui.pending_interactions),
                         goal_mode: ui.goal_mode,
                         goal_mode_session: ui.goal_mode_session.take(),
@@ -302,6 +305,11 @@ pub struct ConversationUiState {
     pub task_shelf_open: bool,
     /// The background task whose drawer is open (`IntegratedTaskDrawer.vue`).
     pub task_open: Option<String>,
+    /// The open drawer's output, drill trail and reads in flight (`state::task_drawer`).
+    pub task_drawer: super::task_drawer::TaskDrawer,
+    /// The harness reads background task output (`capabilities.features.taskOutput`);
+    /// `None` before a conversation names it.
+    pub(crate) task_output: Option<bool>,
     /// Another client controls this agent: the composer offers Take control (Vue `!controlling`).
     pub observing: bool,
     /// A permission, question or form was answered in this thread. The phone's
@@ -319,6 +327,16 @@ pub struct ConversationUiState {
     pub restarting: bool,
     /// Why the last resume failed (Vue `recoveryError`).
     pub recovery_error: Option<String>,
+    /// The last failure was OpenCode's shared server running an older version than its
+    /// CLI, so recovery offers to restart that server (Vue `restartNeedsServer`).
+    pub restart_needs_server: bool,
+    /// A native slash command waiting for the agent's answer (Vue `submission` for a
+    /// command). Its draft stays in the editor until the agent accepts it.
+    pub command: Option<CommandSend>,
+    /// `/new` is starting a fresh conversation (Vue `startingNew`).
+    pub starting_new: bool,
+    /// `/resume`'s picker (`ResumeConversationDialog.vue`), open for this agent only.
+    pub resume: Option<ResumePicker>,
     /// The recovery block's Details disclosure.
     pub recovery_details_open: bool,
     /// A prompt whose delivery the host could not confirm (Vue `submission.state === 'uncertain'`).
@@ -387,7 +405,144 @@ pub struct UncertainSend {
     pub message_id: String,
     pub text: String,
     pub message: String,
+    /// A native command's name and arguments: Send again repeats the command, not a prompt.
+    pub command: Option<(String, String)>,
 }
+
+/// A native slash command on its way to the agent (`patterm:agent:command`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandSend {
+    /// Correlates the reply, which may arrive after the owner switched threads.
+    pub token: String,
+    pub name: String,
+    pub text: String,
+    /// The draft as sent, so acceptance clears it only if it is unchanged.
+    pub raw: String,
+}
+
+/// `/resume`'s picker: this harness's resumable conversations in the agent's project,
+/// on the agent's host (`ResumeConversationDialog.vue`).
+#[derive(Clone, Default)]
+pub struct ResumePicker {
+    pub query: TextEdit,
+    /// The agent the picker was opened from.
+    pub process_id: String,
+    /// The project to read history from, on the agent's host. `None` when the project
+    /// is not linked to that host.
+    pub history_project: Option<String>,
+    /// An empty or ended tab the resumed conversation replaces, on the same host only.
+    pub replace_process_id: Option<String>,
+    pub provider: String,
+    /// The agent had stopped, so its own conversation is offered too.
+    pub current_ended: bool,
+    pub results: Vec<ResumeEntry>,
+    pub has_more: bool,
+    pub loading: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub highlighted: usize,
+    /// Only the newest read may land (Vue `loadToken`).
+    pub seq: u64,
+}
+
+/// A resumable conversation, as `GET /api/projects/{id}/history` and `/history/search`
+/// return it.
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResumeEntry {
+    pub id: String,
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub provider_conversation_id: Option<String>,
+    #[serde(default)]
+    pub process_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub imported_at: Option<String>,
+    #[serde(default)]
+    pub session_closed_at: Option<String>,
+    #[serde(default)]
+    pub message_count: i64,
+    #[serde(default, rename = "match")]
+    pub matched: Option<ResumeMatch>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct ResumeMatch {
+    #[serde(default)]
+    pub preview: Option<String>,
+    #[serde(default)]
+    pub semantic: Option<bool>,
+}
+
+#[derive(Default, serde::Deserialize)]
+struct ResumeList {
+    #[serde(default)]
+    conversations: Vec<ResumeEntry>,
+}
+
+impl ResumeEntry {
+    /// `conversation.title || conversation.providerConversationId || 'Untitled conversation'`.
+    pub fn label(&self) -> String {
+        self.title
+            .clone()
+            .filter(|title| !title.is_empty())
+            .or_else(|| self.provider_conversation_id.clone().filter(|id| !id.is_empty()))
+            .unwrap_or_else(|| "Untitled conversation".into())
+    }
+
+    /// `describe`: last activity or closing, whichever placed the row, then the count
+    /// and directory.
+    pub fn describe(&self) -> String {
+        let count = format!(
+            "{} {}",
+            self.message_count,
+            if self.message_count == 1 { "message" } else { "messages" }
+        );
+        let active = self
+            .updated_at
+            .as_deref()
+            .or(self.imported_at.as_deref())
+            .unwrap_or("");
+        let when = match self.session_closed_at.as_deref() {
+            Some(closed) if closed > active => {
+                format!("closed {}", super::context::short_time(closed))
+            }
+            _ => super::context::short_time(active),
+        };
+        [when, count, self.cwd.clone().unwrap_or_default()]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
+    }
+}
+
+impl ResumePicker {
+    pub fn searching(&self) -> bool {
+        !self.query.text.trim().is_empty()
+    }
+
+    /// `visible`: a live agent's own conversation is already open; a stopped one's can be
+    /// recovered.
+    pub fn visible(&self) -> Vec<&ResumeEntry> {
+        self.results
+            .iter()
+            .filter(|entry| {
+                self.current_ended || entry.process_id.as_deref() != Some(self.process_id.as_str())
+            })
+            .collect()
+    }
+}
+
+const RESUME_PAGE: usize = 50;
+const RESUME_SEARCH_LIMIT: usize = 30;
 
 /// Kind of entity offered in the inline `@` mention popup, in the menu's group order
 /// (`IntegratedComposer.vue:24-107`): Agents, Bots, Processes, New agents.
@@ -857,7 +1012,7 @@ impl ConversationUiState {
 
     /// A prompt send is in flight (Vue `sending`).
     pub fn sending(&self) -> bool {
-        self.optimistic.values().any(Option::is_none)
+        self.optimistic.values().any(Option::is_none) || self.command.is_some()
     }
 
     pub fn is_responding(&self, key: &str) -> bool {
@@ -1449,6 +1604,34 @@ impl AppState {
         if raw.is_empty() && self.conversation.attachments.is_empty() {
             return;
         }
+        // Vue `pending`: a send in flight or of unknown delivery, a restart or `/new` holds
+        // the next send, so a repeated Enter cannot run anything twice. The uncertain card
+        // offers the explicit way on.
+        if self.conversation.sending()
+            || self.conversation.uncertain.is_some()
+            || self.conversation.restarting
+            || self.conversation.starting_new
+        {
+            return;
+        }
+        // `sendRequest`: a known `/name` runs as a command; any other text is a prompt.
+        if let Some((name, text)) = self.slash_command(&raw) {
+            // `recoveryCommand`: a stopped agent takes `/restart` alone.
+            if self.conversation_ended() && name == "restart" && !text.is_empty() {
+                return;
+            }
+            if is_patterm_command(&name) {
+                self.composer = TextEdit::new("");
+                self.run_patterm_command(&name, &text);
+            } else {
+                self.send_native_command(name, text, raw);
+            }
+            return;
+        }
+        // A stopped agent takes only `/restart` and `/resume`.
+        if self.conversation_ended() {
+            return;
+        }
         // Like Vue's `canSend`: uploads must finish, and failed or remote files come off first.
         if self.attachments_block_send().is_some() {
             return;
@@ -1598,6 +1781,7 @@ impl AppState {
                     message_id: message_id.to_owned(),
                     text,
                     message: "The agent did not confirm it received this prompt.".into(),
+                    command: None,
                 });
             }
         }
@@ -1850,8 +2034,9 @@ impl AppState {
         }
         self.conversation.recovery_error = None;
         let project_id = self.active_session().map(|s| s.project_id.clone());
+        let origin = self.selected_session_id.clone().unwrap_or_default();
         let sent = self.agent_rpc(
-            "agent_restart".into(),
+            format!("agent_restart:{origin}"),
             "patterm:agent:restart",
             serde_json::json!({ "project_id": project_id }),
         );
@@ -2061,6 +2246,19 @@ impl AppState {
         }
     }
 
+    /// Delivery uncertain → Dismiss, for a command only: the owner checked the transcript
+    /// and keeps the draft without resending. A prompt's echo or delivery record settles it.
+    pub fn dismiss_uncertain_command(&mut self) {
+        if self
+            .conversation
+            .uncertain
+            .as_ref()
+            .is_some_and(|uncertain| uncertain.command.is_some())
+        {
+            self.conversation.uncertain = None;
+        }
+    }
+
     /// Delivery uncertain → Send again: a new message, which can run the prompt twice.
     pub fn send_uncertain_again(&mut self) {
         if !self.conversation_controlling() {
@@ -2069,6 +2267,11 @@ impl AppState {
         let Some(uncertain) = self.conversation.uncertain.take() else {
             return;
         };
+        // Repeating a command is the owner's explicit choice, under a new token.
+        if let Some((name, text)) = uncertain.command {
+            self.send_native_command(name, text, uncertain.text);
+            return;
+        }
         let attachments = self
             .conversation
             .sent_attachments
@@ -2107,11 +2310,12 @@ impl AppState {
     }
 
     pub fn open_task(&mut self, task_id: &str) {
-        self.conversation.task_open = Some(task_id.to_owned());
+        self.task_drawer_open(task_id);
     }
 
     pub fn close_task(&mut self) {
         self.conversation.task_open = None;
+        self.conversation.task_drawer = Default::default();
     }
 
     pub fn update_queue(&mut self, message_id: &str, action: QueueAction) {
@@ -2250,6 +2454,7 @@ impl AppState {
         }
         #[cfg(target_arch = "wasm32")]
         self.save_current_preview(&conv);
+        self.conversation.task_output = conv.capabilities.as_ref().map(|c| c.features.task_output);
         let older = &mut self.conversation.older;
         if self.conversation.epoch.as_ref() != Some(&conv.epoch) {
             *older = OlderRows::default();
@@ -2921,6 +3126,70 @@ impl ConversationUiState {
     }
 }
 
+/// Patterm's own commands (`agentConversation.ts` `PATTERM_COMMANDS`). They run in the
+/// client and never reach the agent.
+pub const PATTERM_COMMANDS: [(&str, &str); 3] = [
+    ("new", "Start a new conversation with the same agent"),
+    ("resume", "Resume a previous conversation"),
+    (
+        "restart",
+        "Restart the agent and resume this conversation, picking up MCP and settings changes",
+    ),
+];
+
+/// What a stopped agent offers (`IntegratedConversation.vue` `composerControls`).
+pub const ENDED_COMMANDS: [(&str, &str); 2] = [
+    ("restart", "Resume this conversation in a new process"),
+    ("resume", "Resume a saved conversation"),
+];
+
+pub fn is_patterm_command(name: &str) -> bool {
+    PATTERM_COMMANDS.iter().any(|(own, _)| *own == name)
+}
+
+/// A failed command whose reply does not say the agent refused it, so it is held as
+/// uncertain rather than offered to Enter again:
+/// - this client's socket was lost (`Connection lost…`);
+/// - a server fault, shown only as "Server Error", such as a harness host that timed
+///   out after the command was written, here or on a paired host;
+/// - a paired host's link closed or did not answer in time (`PeerError::message`).
+///
+/// A refusal (a 4xx message, a busy agent, a host that is not connected) stays a
+/// refusal: nothing reached the agent, so the draft can be edited and sent.
+pub fn command_failure_ambiguous(error: &str) -> bool {
+    error.starts_with("Connection lost")
+        || error == "Server Error"
+        || error == "The link closed."
+        || error.ends_with(" did not answer in time.")
+        || error.starts_with("The agent may have received this")
+}
+
+/// `isOpenCodeVersionMismatch` (`OpenCodeServiceErrors.ts`).
+pub fn is_opencode_version_mismatch(message: &str) -> bool {
+    message.contains("OpenCode server version mismatch")
+}
+
+/// `conversationFailure`: the recovery block's title and detail for a failure.
+pub fn conversation_failure(message: &str) -> (&'static str, &'static str) {
+    if is_opencode_version_mismatch(message) {
+        return (
+            "OpenCode needs a server update",
+            "The installed CLI and shared server versions differ. Your conversation is saved. Wait for other OpenCode turns to finish and try again, or explicitly restart the shared server below.",
+        );
+    }
+    let lower = message.to_lowercase();
+    if lower.contains("cloudflare") && (lower.contains("403") || lower.contains("attention required")) {
+        return (
+            "Cloudflare blocked the provider request",
+            "The provider did not accept the request. This does not necessarily mean your login expired. You can try your message again, or restart the agent to reconnect. Restarting cannot bypass Cloudflare.",
+        );
+    }
+    (
+        "The agent could not complete this action",
+        "Your conversation is still here. Check the details below before trying again.",
+    )
+}
+
 /// The harness's demo slash commands.
 pub fn demo_commands() -> Vec<NativeCommand> {
     [
@@ -3038,8 +3307,9 @@ impl AppState {
     /// The slash query while the command menu should show: the harness has commands and
     /// the owner has not dismissed this query with Escape.
     pub fn active_slash_query(&self) -> Option<String> {
-        // A goal is plain text, without mentions or commands.
-        if self.conversation.commands().is_empty() || self.goal_mode() {
+        // A goal is plain text, without mentions or commands. Agents without commands
+        // send `/text` as a prompt.
+        if self.goal_mode() || self.composer_commands().is_empty() {
             return None;
         }
         let query = self.composer_slash_query()?;
@@ -3049,14 +3319,29 @@ impl AppState {
 
     pub fn slash_candidates(&self) -> Vec<NativeCommand> {
         match self.active_slash_query() {
-            Some(query) => rank_commands(self.conversation.commands(), &query),
+            Some(query) => rank_commands(&self.composer_commands(), &query),
             None => Vec::new(),
         }
     }
 
-    /// Native commands go to the harness as text: the draft becomes `/name ` with the caret
-    /// at its end, which also closes the menu.
+    /// `chooseCommand`. Native commands complete in the draft as `/name ` with the caret at
+    /// its end, which also closes the menu, so arguments can follow. Patterm's own commands
+    /// run at once and clear the draft. A stopped agent takes only `/restart` and `/resume`.
     pub fn complete_slash(&mut self, name: &str) {
+        if self.conversation_ended()
+            && (!self.can_restart_agent()
+                || !self.conversation_controlling()
+                || !matches!(name, "restart" | "resume"))
+        {
+            return;
+        }
+        if is_patterm_command(name) {
+            self.composer = TextEdit::new("");
+            self.conversation.slash_active = 0;
+            self.conversation.slash_dismissed_query = None;
+            self.run_patterm_command(name, "");
+            return;
+        }
         // Edit in place (select all, then insert) so the field keeps focus and undo.
         self.composer.anchor = 0;
         self.composer.focus = self.composer.text.len();
@@ -3069,6 +3354,533 @@ impl AppState {
     pub fn dismiss_slash(&mut self) {
         self.conversation.slash_dismissed_query = self.composer_slash_query();
         self.conversation.slash_active = 0;
+    }
+
+    /// Whether this agent can be resumed or restarted here (Vue `canRestart`).
+    pub fn can_restart_agent(&self) -> bool {
+        self.active_session().is_some()
+    }
+
+    /// The commands the composer offers (Vue `composerControls.commands`): Patterm's own
+    /// first, then the harness's, which cannot shadow them. A stopped agent offers only
+    /// `/restart` and `/resume`, and only when it can be resumed here.
+    pub fn composer_commands(&self) -> Vec<NativeCommand> {
+        if self.conversation_ended() {
+            if !self.can_restart_agent() {
+                return Vec::new();
+            }
+            return ENDED_COMMANDS
+                .iter()
+                .map(|(name, description)| NativeCommand {
+                    name: (*name).into(),
+                    description: Some((*description).into()),
+                })
+                .collect();
+        }
+        // Like `agentControls`, Patterm's commands arrive with the snapshot's controls.
+        if self.conversation.snapshot.is_none() {
+            return Vec::new();
+        }
+        PATTERM_COMMANDS
+            .iter()
+            .map(|(name, description)| NativeCommand {
+                name: (*name).into(),
+                description: Some((*description).into()),
+            })
+            .chain(
+                self.conversation
+                    .commands()
+                    .iter()
+                    .filter(|command| !is_patterm_command(&command.name))
+                    .cloned(),
+            )
+            .collect()
+    }
+
+    /// `slashCommand`: the whole draft is `/name` or `/name arguments`, `name` is one of the
+    /// composer's commands, and nothing is attached. Arguments keep their text exactly,
+    /// newlines included. Anything else is a prompt.
+    pub fn slash_command(&self, raw: &str) -> Option<(String, String)> {
+        if !self.conversation.attachments.is_empty() {
+            return None;
+        }
+        let rest = raw.strip_prefix('/')?;
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let name = &rest[..end];
+        if name.is_empty() {
+            return None;
+        }
+        let text = rest[end..].trim_start();
+        self.composer_commands()
+            .iter()
+            .any(|command| command.name == name)
+            .then(|| (name.to_owned(), text.to_owned()))
+    }
+
+    /// `runPattermCommand`: `/new`, `/restart` and `/resume` run in the client.
+    pub fn run_patterm_command(&mut self, name: &str, text: &str) {
+        if self.conversation_ended()
+            && (!self.can_restart_agent() || !matches!(name, "restart" | "resume"))
+        {
+            return;
+        }
+        match name {
+            "new" => self.start_new_session(),
+            "restart" => self.restart_agent(),
+            "resume" => self.open_resume(text.trim()),
+            _ => {}
+        }
+    }
+
+    /// `/new` (`startNewSession`): a fresh conversation with the same harness, model and
+    /// directory. The server replaces this agent when it is idle.
+    fn start_new_session(&mut self) {
+        if self.conversation.starting_new {
+            return;
+        }
+        let Some(project_id) = self.active_session().map(|s| s.project_id.clone()) else {
+            return;
+        };
+        self.conversation.recovery_error = None;
+        let origin = self.selected_session_id.clone().unwrap_or_default();
+        if self.agent_rpc(
+            format!("agent_new:{origin}"),
+            "patterm:agent:new",
+            serde_json::json!({ "project_id": project_id }),
+        ) {
+            self.conversation.starting_new = true;
+        }
+    }
+
+    /// `/resume [query]`: the picker of this harness's resumable conversations in this
+    /// project, on the agent's host.
+    fn open_resume(&mut self, query: &str) {
+        let Some(session) = self.active_session() else { return };
+        let (process_id, project_id, provider) = (
+            session.process_id.clone(),
+            session.project_id.clone(),
+            session.harness.clone(),
+        );
+        let history_project = self.resume_history_project(&project_id, &process_id);
+        let host = |id: &str| id.split_once(':').map(|(host, _)| host.to_owned());
+        // Never replace a tab on another host, or a local tab for a remote project.
+        let replace_process_id = history_project
+            .as_deref()
+            .filter(|project| host(project) == host(&process_id))
+            .map(|_| process_id.clone());
+        let mut query = TextEdit::new(query);
+        query.set_selection(query.text.len(), query.text.len());
+        self.conversation.resume = Some(ResumePicker {
+            query,
+            process_id,
+            history_project,
+            replace_process_id,
+            provider,
+            current_ended: self.conversation_ended(),
+            ..ResumePicker::default()
+        });
+        self.resume_reload();
+    }
+
+    /// `historyProjectId`: a qualified project reads its own host; a remote tab reads the
+    /// project linked on its host; a local tab stays local.
+    fn resume_history_project(&self, project_id: &str, process_id: &str) -> Option<String> {
+        if project_id.contains(':') {
+            return Some(project_id.to_owned());
+        }
+        let Some((host, _)) = process_id.split_once(':') else {
+            return Some(project_id.to_owned());
+        };
+        self.held_workbench
+            .as_ref()?
+            .snapshot
+            .projects
+            .iter()
+            .find(|pw| pw.project.project.id == project_id)?
+            .project
+            .remotes
+            .iter()
+            .find(|remote| remote.host == host)
+            .map(|remote| remote.project_id.clone())
+    }
+
+    pub fn close_resume(&mut self) {
+        self.conversation.resume = None;
+    }
+
+    /// The query changed: read again from the top. Replies to older reads are dropped.
+    pub fn resume_query_changed(&mut self) {
+        if let Some(picker) = &mut self.conversation.resume {
+            picker.highlighted = 0;
+        }
+        self.resume_reload();
+    }
+
+    /// `reload`: recent conversations, or the server's search across the whole history.
+    fn resume_reload(&mut self) {
+        let live = self.conn == ConnState::Live;
+        let net = self.net.clone();
+        let Some(picker) = &mut self.conversation.resume else { return };
+        picker.seq += 1;
+        picker.error = None;
+        let Some(project) = picker.history_project.clone() else {
+            picker.loading = false;
+            picker.results.clear();
+            picker.has_more = false;
+            picker.error = Some("This project is not linked to the agent\u{2019}s host.".into());
+            return;
+        };
+        let (Some(net), true) = (net, live) else {
+            // Offline there is no history to read.
+            picker.loading = false;
+            picker.results.clear();
+            picker.has_more = false;
+            return;
+        };
+        picker.loading = true;
+        let base = format!("/api/projects/{}/history", url_encode_component(&project));
+        let provider = url_encode_component(&picker.provider);
+        let text = picker.query.text.trim().to_owned();
+        let (id, path) = if text.is_empty() {
+            (
+                format!("resume_pick:{}:0", picker.seq),
+                format!("{base}?provider={provider}&resumable=true&limit={RESUME_PAGE}&offset=0"),
+            )
+        } else {
+            (
+                format!("resume_pick:{}:search", picker.seq),
+                format!(
+                    "{base}/search?query={}&provider={provider}&resumable=true&limit={RESUME_SEARCH_LIMIT}",
+                    url_encode_component(&text)
+                ),
+            )
+        };
+        net.send(NetCommand::HttpGet { id, path });
+    }
+
+    /// `loadMore`: the next page of recent conversations. Search returns one page.
+    pub fn resume_load_more(&mut self) {
+        let net = self.net.clone();
+        let live = self.conn == ConnState::Live;
+        let Some(picker) = &mut self.conversation.resume else { return };
+        if picker.searching() || !picker.has_more || picker.loading || !live {
+            return;
+        }
+        let (Some(net), Some(project)) = (net, picker.history_project.clone()) else {
+            return;
+        };
+        picker.seq += 1;
+        picker.loading = true;
+        let offset = picker.results.len();
+        net.send(NetCommand::HttpGet {
+            id: format!("resume_pick:{}:{offset}", picker.seq),
+            path: format!(
+                "/api/projects/{}/history?provider={}&resumable=true&limit={RESUME_PAGE}&offset={offset}",
+                url_encode_component(&project),
+                url_encode_component(&picker.provider)
+            ),
+        });
+    }
+
+    /// `move`: Up and Down wrap; nearing the end reads the next page.
+    pub fn resume_move(&mut self, delta: isize) {
+        let Some(picker) = &mut self.conversation.resume else { return };
+        let count = picker.visible().len();
+        if count == 0 {
+            return;
+        }
+        picker.highlighted = (picker.highlighted as isize + delta).rem_euclid(count as isize) as usize;
+        if picker.highlighted + 3 >= count {
+            self.resume_load_more();
+        }
+    }
+
+    /// `resume`: continue the conversation as a live agent, replacing this tab when it is
+    /// on the same host. Rust servers cannot read a stopped agent's native identity yet,
+    /// so, like Vue against them, a stopped agent's own conversation resumes from history.
+    pub fn resume_pick(&mut self, conversation_id: &str) {
+        let net = self.net.clone();
+        let live = self.conn == ConnState::Live;
+        let controlling = self.conversation_controlling();
+        let Some(picker) = &mut self.conversation.resume else { return };
+        if picker.busy || !controlling {
+            return;
+        }
+        let Some(project) = picker.history_project.clone() else {
+            picker.error = Some("This project is not linked to the agent\u{2019}s host.".into());
+            return;
+        };
+        let (Some(net), true) = (net, live) else { return };
+        picker.busy = true;
+        picker.error = None;
+        let mut body = serde_json::json!({ "conversation_id": conversation_id, "project_id": project });
+        if let Some(replace) = &picker.replace_process_id {
+            body["replace_process_id"] = Value::String(replace.clone());
+        }
+        net.send(NetCommand::HttpPost {
+            id: format!("resume_go:{}", picker.process_id),
+            path: "/api/history/resume".into(),
+            body: Some(body),
+        });
+    }
+
+    /// Enter resumes the highlighted conversation.
+    pub fn resume_pick_highlighted(&mut self) {
+        let id = self.conversation.resume.as_ref().and_then(|picker| {
+            picker.visible().get(picker.highlighted).map(|entry| entry.id.clone())
+        });
+        if let Some(id) = id {
+            self.resume_pick(&id);
+        }
+    }
+
+    fn on_resume_reply(&mut self, id: &str, ok: bool, result: Option<Value>, error: String) {
+        if let Some(origin) = id.strip_prefix("resume_go:") {
+            let Some(picker) = self
+                .conversation
+                .resume
+                .as_mut()
+                .filter(|picker| picker.process_id == origin)
+            else {
+                return;
+            };
+            picker.busy = false;
+            if !ok {
+                picker.error = Some(error);
+                return;
+            }
+            self.conversation.resume = None;
+            if let Some(session) = result
+                .as_ref()
+                .and_then(|value| value.get("session_id"))
+                .and_then(Value::as_str)
+            {
+                self.open_launched(session.to_owned());
+            }
+            return;
+        }
+        let Some(rest) = id.strip_prefix("resume_pick:") else { return };
+        let Some((seq, offset)) = rest.split_once(':') else { return };
+        let Some(picker) = &mut self.conversation.resume else { return };
+        // A newer read, or a closed picker, supersedes this one.
+        if seq.parse::<u64>().ok() != Some(picker.seq) {
+            return;
+        }
+        picker.loading = false;
+        if !ok {
+            if offset != "search" && offset != "0" {
+                picker.error = Some(error);
+            } else {
+                picker.results.clear();
+                picker.has_more = false;
+                picker.error = Some(error);
+            }
+            return;
+        }
+        let page = result
+            .and_then(|value| serde_json::from_value::<ResumeList>(value).ok())
+            .unwrap_or_default()
+            .conversations;
+        match offset {
+            "search" => {
+                picker.results = page;
+                picker.has_more = false;
+            }
+            "0" => {
+                picker.has_more = page.len() == RESUME_PAGE;
+                picker.results = page;
+            }
+            _ => {
+                picker.has_more = page.len() == RESUME_PAGE;
+                let known: HashSet<String> =
+                    picker.results.iter().map(|entry| entry.id.clone()).collect();
+                picker
+                    .results
+                    .extend(page.into_iter().filter(|entry| !known.contains(&entry.id)));
+            }
+        }
+        let count = picker.visible().len();
+        picker.highlighted = picker.highlighted.min(count.saturating_sub(1));
+    }
+
+    /// A native command goes to the harness as `patterm:agent:command`, never as a prompt.
+    /// No transcript row appears; the draft stays until the agent accepts the command.
+    fn send_native_command(&mut self, name: String, text: String, raw: String) {
+        if self.conn == ConnState::Demo {
+            // Offline there is no harness to run it.
+            self.composer = TextEdit::new("");
+            return;
+        }
+        self.conversation.recovery_error = None;
+        let token = uuid::new_v4();
+        if self.agent_rpc(
+            format!("agent_command:{token}"),
+            "patterm:agent:command",
+            serde_json::json!({ "name": name, "text": text }),
+        ) {
+            self.conversation.command = Some(CommandSend { token, name, text, raw });
+        }
+    }
+
+    /// `/compact`, `/new` and `/restart` replies, and the OpenCode server restart.
+    pub(crate) fn on_agent_workflow_reply(
+        &mut self,
+        id: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        // No reason at all says nothing about whether the agent took it.
+        let unexplained = error.is_none();
+        let error = error.unwrap_or_else(|| "The agent did not answer".into());
+        if id.starts_with("resume_pick:") || id.starts_with("resume_go:") {
+            self.on_resume_reply(id, ok, result, error);
+            return;
+        }
+        if let Some(token) = id.strip_prefix("agent_command:") {
+            // A host that could not confirm the command answers `delivery: uncertain`.
+            let uncertain = result
+                .as_ref()
+                .filter(|value| value.get("delivery").and_then(Value::as_str) == Some("uncertain"))
+                .map(|value| {
+                    value
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Delivery could not be confirmed.")
+                        .to_owned()
+                });
+            match uncertain {
+                Some(message) => self.on_command_reply(token, false, message, true),
+                None => {
+                    let ambiguous = !ok && (unexplained || command_failure_ambiguous(&error));
+                    self.on_command_reply(token, ok, error, ambiguous)
+                }
+            }
+            return;
+        }
+        let session_id = result
+            .as_ref()
+            .and_then(|value| value.get("session_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(origin) = id.strip_prefix("agent_new:") {
+            // Leaving the thread already reset its state; Vue's unmounted pane ignores it too.
+            if self.selected_session_id.as_deref() != Some(origin) {
+                return;
+            }
+            self.conversation.starting_new = false;
+            if !ok {
+                self.conversation.recovery_error = Some(error);
+            } else if let Some(session) = session_id {
+                self.open_launched(session);
+            }
+            return;
+        }
+        if let Some(origin) = id.strip_prefix("agent_restart") {
+            let origin = origin.strip_prefix(':').unwrap_or_default();
+            if self.selected_session_id.as_deref() != Some(origin) {
+                return;
+            }
+            self.conversation.restarting = false;
+            if ok {
+                self.conversation.restart_needs_server = false;
+                if let Some(session) = session_id {
+                    self.open_launched(session);
+                }
+            } else {
+                self.conversation.restart_needs_server = is_opencode_version_mismatch(&error);
+                self.conversation.recovery_error = Some(error);
+            }
+            return;
+        }
+        if id == "opencode_restart" {
+            self.conversation.restarting = false;
+            if ok {
+                self.restart_agent();
+            } else {
+                self.conversation.recovery_error = Some(error);
+            }
+        }
+    }
+
+    fn on_command_reply(&mut self, token: &str, ok: bool, error: String, uncertain: bool) {
+        let here = self
+            .conversation
+            .command
+            .as_ref()
+            .is_some_and(|command| command.token == token);
+        let (ui, editor) = if here {
+            (&mut self.conversation, &mut self.composer)
+        } else {
+            let Some(draft) = self.drafts.values_mut().find(|draft| {
+                draft.ui.command.as_ref().is_some_and(|command| command.token == token)
+            }) else {
+                return;
+            };
+            (&mut draft.ui, &mut draft.editor)
+        };
+        let Some(command) = ui.command.take() else {
+            return;
+        };
+        if ok {
+            // `consumeDraft`: only the draft as sent is cleared, not newer typing.
+            if ui.attachments.is_empty() && outgoing_text(editor) == command.raw {
+                *editor = TextEdit::new("");
+            }
+            // Commands such as `/fast` change what the pickers show.
+            if here {
+                self.refresh_conversation();
+            }
+            return;
+        }
+        // A lost reply may follow acceptance: never resend it, let the owner decide.
+        if uncertain {
+            ui.uncertain = Some(UncertainSend {
+                message_id: format!("command:{}", command.token),
+                text: command.raw,
+                message: error,
+                command: Some((command.name, command.text)),
+            });
+        } else if here {
+            ui.restart_needs_server = is_opencode_version_mismatch(&error);
+            ui.recovery_error = Some(error);
+        }
+    }
+
+    /// `onLaunched`: open the agent a `/new` or a restart started.
+    fn open_launched(&mut self, session: String) {
+        if self.selected_session_id.as_deref() == Some(session.as_str()) {
+            return;
+        }
+        self.switch_session(Some(session));
+        self.tab = super::types::Tab::Conversation;
+    }
+
+    /// `recoverOpenCode`: restart this machine's shared OpenCode server, then resume. A
+    /// paired host's server is restarted on that host, never from here.
+    pub fn recover_opencode(&mut self) {
+        if self.conversation.restarting
+            || !self.conversation.restart_needs_server
+            || !self.can_restart_agent()
+            || !self.agent_is_local()
+            || self.conn != ConnState::Live
+        {
+            return;
+        }
+        let Some(net) = &self.net else { return };
+        net.send(NetCommand::HttpPost {
+            id: "opencode_restart".into(),
+            path: "/api/harnesses/opencode/restart".into(),
+            body: None,
+        });
+        self.conversation.recovery_error = None;
+        self.conversation.restarting = true;
+    }
+
+    /// The agent runs on this machine, not a paired host (`host:process`).
+    pub fn agent_is_local(&self) -> bool {
+        self.active_agent_process_id()
+            .is_some_and(|process| !process.contains(':'))
     }
 
     /// `TextArea::on_key_preview` for the `/` menu: Up/Down, Tab/Enter complete, Escape closes.
@@ -3984,6 +4796,213 @@ mod upload_tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn slash_commands_route_like_vue_and_keep_their_draft_until_accepted() {
+        let mut app = AppState::demo();
+        app.conversation = ConversationUiState::demo_shell();
+        let names: Vec<String> = app.composer_commands().into_iter().map(|c| c.name).collect();
+        assert_eq!(&names[..3], ["new", "resume", "restart"], "Patterm's commands lead");
+        assert!(names.contains(&"compact".to_owned()));
+
+        // Only a known name, alone or with arguments, is a command; arguments stay literal.
+        assert_eq!(
+            app.slash_command("/compact keep the\n  test notes"),
+            Some(("compact".into(), "keep the\n  test notes".into()))
+        );
+        assert_eq!(app.slash_command("/compact"), Some(("compact".into(), String::new())));
+        assert_eq!(app.slash_command("/compacted now"), None, "unknown names are prompts");
+        assert_eq!(app.slash_command("please /compact"), None);
+        app.conversation.attachments.push(chip("a.txt", None));
+        assert_eq!(app.slash_command("/compact"), None, "attachments make it a prompt");
+        app.conversation.attachments.clear();
+
+        // A native command in flight holds Send and keeps its draft; acceptance clears it
+        // only while it is unchanged, and nothing joins the transcript.
+        let rows = app.messages.len();
+        app.composer = TextEdit::new("/compact now");
+        app.conversation.command = Some(CommandSend {
+            token: "t1".into(),
+            name: "compact".into(),
+            text: "now".into(),
+            raw: "/compact now".into(),
+        });
+        assert!(app.conversation.sending());
+        app.send_chat_message();
+        assert_eq!(app.composer.text, "/compact now", "a pending command blocks the next send");
+        app.on_agent_workflow_reply("agent_command:t1", true, None, None);
+        assert!(app.conversation.command.is_none());
+        assert_eq!(app.composer.text, "");
+        assert_eq!(app.messages.len(), rows);
+
+        // A rejection keeps the draft and shows why; a lost reply is uncertain, never resent.
+        app.composer = TextEdit::new("/compact");
+        app.conversation.command = Some(CommandSend {
+            token: "t2".into(),
+            name: "compact".into(),
+            text: String::new(),
+            raw: "/compact".into(),
+        });
+        app.on_agent_workflow_reply("agent_command:t2", false, None, Some("OpenCode server version mismatch: 1 != 2".into()));
+        assert_eq!(app.composer.text, "/compact");
+        assert!(app.conversation.restart_needs_server);
+        assert!(app.conversation.recovery_error.is_some());
+        app.conversation.command = Some(CommandSend {
+            token: "t3".into(),
+            name: "compact".into(),
+            text: String::new(),
+            raw: "/compact".into(),
+        });
+        app.on_agent_workflow_reply(
+            "agent_command:t3",
+            false,
+            None,
+            Some("Connection lost. Delivery unknown. Check before retrying.".into()),
+        );
+        assert!(app.conversation.uncertain.is_some());
+        // A server fault, local or relayed, or a paired link that closed or timed out, is
+        // no refusal either.
+        for (token, error) in [
+            ("t3a", Some("Server Error")),
+            ("t3b", None),
+            ("t3d", Some("The link closed.")),
+            ("t3e", Some("workstation did not answer in time.")),
+        ] {
+            app.conversation.uncertain = None;
+            app.conversation.recovery_error = None;
+            app.conversation.command = Some(CommandSend {
+                token: token.into(),
+                name: "compact".into(),
+                text: String::new(),
+                raw: "/compact".into(),
+            });
+            app.on_agent_workflow_reply(
+                &format!("agent_command:{token}"),
+                false,
+                None,
+                error.map(str::to_owned),
+            );
+            assert!(app.conversation.uncertain.is_some(), "{error:?} leaves delivery unknown");
+            assert!(app.conversation.recovery_error.is_none());
+        }
+        // A definitive refusal leaves nothing pending: the draft stays to edit and send.
+        for (token, error) in [
+            ("t3f", "workstation is not connected."),
+            ("t3g", "The agent is running a compaction turn and cannot take this yet; try again when it ends."),
+        ] {
+            app.conversation.uncertain = None;
+            app.conversation.recovery_error = None;
+            app.composer = TextEdit::new("/compact");
+            app.conversation.command = Some(CommandSend {
+                token: token.into(),
+                name: "compact".into(),
+                text: String::new(),
+                raw: "/compact".into(),
+            });
+            app.on_agent_workflow_reply(&format!("agent_command:{token}"), false, None, Some(error.into()));
+            assert!(app.conversation.uncertain.is_none(), "{error} is a refusal");
+            assert!(!app.conversation.sending(), "{error} frees Send");
+            assert_eq!(app.conversation.recovery_error.as_deref(), Some(error));
+            assert_eq!(app.composer.text, "/compact");
+        }
+        // An explicit uncertain outcome, should a host answer with one, is held too.
+        app.conversation.uncertain = None;
+        app.conversation.command = Some(CommandSend {
+            token: "t3c".into(),
+            name: "compact".into(),
+            text: String::new(),
+            raw: "/compact".into(),
+        });
+        app.on_agent_workflow_reply(
+            "agent_command:t3c",
+            true,
+            Some(serde_json::json!({ "delivery": "uncertain", "error": "may have" })),
+            None,
+        );
+        let uncertain = app.conversation.uncertain.clone().expect("uncertain");
+        assert_eq!(uncertain.command, Some(("compact".into(), String::new())));
+        assert!(app.conversation.command.is_none());
+        // Unknown delivery holds Enter, so nothing runs twice by accident; Dismiss is the
+        // explicit way on and keeps the draft.
+        app.composer = TextEdit::new("/compact");
+        app.send_chat_message();
+        assert!(app.conversation.command.is_none() && app.conversation.uncertain.is_some());
+        assert_eq!(app.composer.text, "/compact");
+        app.dismiss_uncertain_command();
+        assert!(app.conversation.uncertain.is_none());
+        assert_eq!(app.composer.text, "/compact");
+
+        // A reply that arrives after the owner moved on settles the right thread.
+        let a = app.selected_session_id.clone().unwrap();
+        let b = app.sessions.iter().find(|s| s.id != a).unwrap().id.clone();
+        app.conversation.command = Some(CommandSend {
+            token: "t4".into(),
+            name: "compact".into(),
+            text: String::new(),
+            raw: "/compact".into(),
+        });
+        app.select_session(&b);
+        app.composer = TextEdit::new("other draft");
+        app.on_agent_workflow_reply("agent_command:t4", true, None, None);
+        assert_eq!(app.composer.text, "other draft");
+        app.select_session(&a);
+        assert!(app.conversation.command.is_none());
+        assert_eq!(app.composer.text, "");
+
+        // `/resume` opens a picker scoped to this agent's harness and project, on its
+        // host, and replaces this tab. Only the newest read lands.
+        app.run_patterm_command("resume", " parity ");
+        let picker = app.conversation.resume.as_ref().expect("resume picker");
+        let session = app.active_session().unwrap();
+        assert_eq!(picker.query.text, "parity");
+        assert_eq!(picker.provider, session.harness);
+        assert_eq!(picker.history_project.as_deref(), Some(session.project_id.as_str()));
+        assert_eq!(picker.replace_process_id.as_deref(), Some(session.process_id.as_str()));
+        let own = session.process_id.clone();
+        let seq = picker.seq;
+        let page = |ids: &[(&str, Option<&str>)]| {
+            serde_json::json!({ "conversations": ids.iter().map(|(id, process)| {
+                serde_json::json!({ "id": id, "provider": "claude", "processId": process, "messageCount": 1 })
+            }).collect::<Vec<_>>() })
+        };
+        app.conversation.resume.as_mut().unwrap().seq += 1;
+        app.on_agent_workflow_reply(
+            &format!("resume_pick:{seq}:search"),
+            true,
+            Some(page(&[("stale", None)])),
+            None,
+        );
+        assert!(app.conversation.resume.as_ref().unwrap().results.is_empty(), "stale read dropped");
+        app.on_agent_workflow_reply(
+            &format!("resume_pick:{}:search", seq + 1),
+            true,
+            Some(page(&[("mine", Some(own.as_str())), ("other", Some("proc_x"))])),
+            None,
+        );
+        let ids: Vec<&str> = app
+            .conversation
+            .resume
+            .as_ref()
+            .unwrap()
+            .visible()
+            .iter()
+            .map(|entry| entry.id.as_str())
+            .collect();
+        assert_eq!(ids, ["other"], "a live agent's own conversation is already open");
+        app.close_resume();
+
+        // A stopped agent offers only /restart and /resume, and sends nothing else.
+        let session = app.selected_session_id.clone().unwrap();
+        app.sessions.iter_mut().find(|s| s.id == session).unwrap().status = "exited".into();
+        let names: Vec<String> = app.composer_commands().into_iter().map(|c| c.name).collect();
+        assert_eq!(names, ["restart", "resume"]);
+        assert_eq!(app.slash_command("/compact"), None);
+        let rows = app.messages.len();
+        app.composer = TextEdit::new("hello");
+        app.send_chat_message();
+        assert_eq!(app.messages.len(), rows, "a stopped agent takes no prompt");
+        assert_eq!(app.composer.text, "hello");
     }
 
     #[test]

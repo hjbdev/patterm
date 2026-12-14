@@ -237,6 +237,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .h_full()
         .fill(c.surface)
         .child(header)
+        .children(super::browser::phone_server_card(s, mobile))
         .children(shared_banner)
         .children(search_open.then(|| search_bar(s, k)))
         .child(canvas_frame);

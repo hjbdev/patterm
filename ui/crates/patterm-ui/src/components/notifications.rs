@@ -2,8 +2,11 @@
 //! tabs, `divide-border/40`), and the shared tray list matching `NotificationTray.vue` and
 //! `NotificationHistory.vue` (Penpot Page 03).
 
-use patterm_protocol::notifications::NotificationUrgency;
-use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row, spacer, text};
+use patterm_protocol::notifications::{NotificationKind as RecordKind, NotificationUrgency};
+use rune::{
+    Color, El, Icon, IntersectionEntry, IntersectionSpec, ScrollSpec, col, el, icon, row, spacer,
+    text,
+};
 
 use crate::ds::{self, icons, r, sz, ty};
 use crate::state::routines::parse_iso;
@@ -96,34 +99,35 @@ static BELL_OFF: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.268 21a2 2 0 0 0 3.464 0"/><path d="M17 17H4a1 1 0 0 1-.74-1.673C4.59 13.956 6 12.499 6 8a6 6 0 0 1 .258-1.742"/><path d="m2 2 20 20"/><path d="M8.668 3.01A6 6 0 0 1 18 8c0 2.687.77 4.653 1.707 6.05"/></g>"#,
 };
 
-/// What a notification is about (`kind` in `NotificationHistory.vue`).
+/// Lucide `message-square`, for agent requests and messages.
+static MESSAGE_SQUARE: Icon = Icon {
+    name: "message-square",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 17a2 2 0 0 1-2 2H6.828a2 2 0 0 0-1.414.586l-2.202 2.202A.71.71 0 0 1 2 21.286V5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2z"/></g>"#,
+};
+
+/// What a notification is about, as its icon shows it (`kindIcon` in `NotificationHistory.vue`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotificationKind {
     Failure,
     Permission,
     Finished,
     Bell,
+    Message,
 }
 
-/// The tray's records carry no `kind`, so it is read from what the server sends:
-/// failures by their title, permission requests by their high urgency, then finished turns.
+/// The record's own `kind`.
 pub fn notification_kind(item: &NotificationItem) -> NotificationKind {
-    let title = item.title.to_lowercase();
-    if ["fail", "error", "crash"].iter().any(|w| title.contains(w)) {
-        NotificationKind::Failure
-    } else if item.urgency == NotificationUrgency::High {
-        NotificationKind::Permission
-    } else if ["finish", "complete", "done", "report"]
-        .iter()
-        .any(|w| title.contains(w))
-    {
-        NotificationKind::Finished
-    } else {
-        NotificationKind::Bell
+    match item.kind {
+        RecordKind::Permission => NotificationKind::Permission,
+        RecordKind::Failure => NotificationKind::Failure,
+        RecordKind::TurnFinished => NotificationKind::Finished,
+        RecordKind::Bell => NotificationKind::Bell,
+        RecordKind::Attention | RecordKind::Message => NotificationKind::Message,
     }
 }
 
-/// `kindIcon` and `kindTone`: a read record's icon fades to muted.
+/// `kindIcon` and `kindTone`: a read or handled record's icon fades to muted.
 fn kind_glyph(item: &NotificationItem) -> (&'static Icon, Color) {
     let c = ds::c();
     let kind = notification_kind(item);
@@ -132,8 +136,9 @@ fn kind_glyph(item: &NotificationItem) -> (&'static Icon, Color) {
         NotificationKind::Permission => &SHIELD_ALERT,
         NotificationKind::Finished => &icons::CIRCLE_CHECK,
         NotificationKind::Bell => &icons::BELL,
+        NotificationKind::Message => &MESSAGE_SQUARE,
     };
-    let tone = if item.read {
+    let tone = if !item.unread() {
         c.text_muted.alpha(0.6)
     } else if kind == NotificationKind::Failure {
         c.danger
@@ -147,10 +152,10 @@ fn kind_glyph(item: &NotificationItem) -> (&'static Icon, Color) {
 
 fn item_row(item: &NotificationItem, now: i64, prefix: &str, with_top_divider: bool) -> El {
     let c = ds::c();
-    let read = item.read;
+    let read = !item.unread();
     let id = item.id.clone();
-    let process_id = item.process_id.clone();
     let urgency = item.urgency;
+    let meta = item.meta();
     let (glyph, tone) = kind_glyph(item);
 
     let mut r_el = row()
@@ -168,8 +173,7 @@ fn item_row(item: &NotificationItem, now: i64, prefix: &str, with_top_divider: b
         .press_fill(c.muted)
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
-            st.read_notification(&id);
-            st.open_notification_target(process_id.as_deref());
+            st.open_notification(&id);
         })
         .child(
             col().pt(2.0).child(
@@ -198,10 +202,16 @@ fn item_row(item: &NotificationItem, now: i64, prefix: &str, with_top_divider: b
                                 .truncate(),
                         )
                         .children(item.host.as_deref().map(host_badge))
+                        .children((item.occurrences > 1).then(|| {
+                            text(format!("×{}", item.occurrences))
+                                .font(ty::micro())
+                                .color(c.text_muted)
+                                .single_line()
+                        }))
                         // `ml-auto`: the time sits at the row's right edge.
                         .child(spacer())
                         .child(
-                            text(time_label(&item.created_at, now))
+                            text(time_label(&item.updated_at, now))
                                 .key(format!("{prefix}-time-{}", item.id))
                                 .font(ty::micro())
                                 .color(c.text_muted)
@@ -214,6 +224,15 @@ fn item_row(item: &NotificationItem, now: i64, prefix: &str, with_top_divider: b
                         .color(c.text_muted)
                         .max_lines(2)
                         .wrap()
+                }))
+                .children((!meta.is_empty()).then(|| {
+                    text(meta)
+                        .key(format!("{prefix}-meta-{}", item.id))
+                        .font(ty::micro())
+                        .color(c.text_muted.alpha(0.7))
+                        .mt(2.0)
+                        .min_w(0.0)
+                        .truncate()
                 })),
         )
         .children((!read).then(|| {
@@ -246,18 +265,50 @@ pub fn tray_items(s: &AppState, compact: bool) -> Vec<El> {
     tray_items_prefixed(s, compact, "notif")
 }
 
-/// Tray rows with a key prefix, so two copies mounted at once never share keys.
-pub fn tray_items_prefixed(s: &AppState, compact: bool, prefix: &str) -> Vec<El> {
+/// A muted status line under the list: loading, or how long records are kept.
+fn list_note(key: String, label: &str, loading: bool) -> El {
+    let c = ds::c();
+    row()
+        .key(key)
+        .w_full()
+        .py(12.0)
+        .gap(8.0)
+        .center()
+        .children(loading.then(|| icon(&icons::LOADER_CIRCLE, 14.0).color(c.text_muted)))
+        .child(
+            text(label.to_owned())
+                .font(if loading { ty::phone_tab(false) } else { ty::micro() })
+                .color(if loading { c.text_muted } else { c.text_muted.alpha(0.6) })
+                .single_line(),
+        )
+}
+
+/// Tray rows with a key prefix, so two copies mounted at once never share keys. Every
+/// loaded page shows; older pages load as the list's end comes into view.
+pub fn tray_items_prefixed(s: &AppState, _compact: bool, prefix: &str) -> Vec<El> {
+    let c = ds::c();
     let unread_only = s.nav.notifications_unread_only;
+    if let Some(error) = s.shell.notifications_error() {
+        return vec![
+            text(error.to_owned())
+                .key(format!("{prefix}-error"))
+                .role("alert")
+                .font(ty::caption())
+                .color(c.danger)
+                .w_full()
+                .px(16.0)
+                .py(24.0)
+                .wrap(),
+        ];
+    }
     let items: Vec<&NotificationItem> = s
         .shell
         .notifications
         .iter()
-        .filter(|n| !unread_only || !n.read)
-        .take(if compact { 12 } else { 30 })
+        .filter(|n| !unread_only || n.unread())
         .collect();
-    if items.is_empty() {
-        let c = ds::c();
+    let loading = s.shell.notifications_loading();
+    if items.is_empty() && !s.shell.notifications_more() {
         return vec![
             col()
                 .key(format!("{prefix}-empty"))
@@ -282,11 +333,49 @@ pub fn tray_items_prefixed(s: &AppState, compact: bool, prefix: &str) -> Vec<El>
         ];
     }
     let now = s.usage.now();
-    items
-        .into_iter()
+    let mut rows: Vec<El> = items
+        .iter()
         .enumerate()
         .map(|(i, item)| item_row(item, now, prefix, i > 0))
-        .collect()
+        .collect();
+    if loading {
+        rows.push(list_note(format!("{prefix}-loading"), "Loading…", true));
+    } else if !items.is_empty() && !s.shell.notifications_more() && !unread_only {
+        rows.push(list_note(
+            format!("{prefix}-kept"),
+            "Notifications are kept for 30 days after they are read.",
+            false,
+        ));
+    }
+    rows
+}
+
+/// The list's scroll viewport: pages older records in within `200px` of its end
+/// (`IntersectionObserver` with `rootMargin: 200px`).
+pub fn tray_list(s: &AppState, key: &str, prefix: &str) -> El {
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::default())
+        .on_scroll_tail_gap_if(200.0, |st: &mut AppState, far| st.notifications_near_end(!far))
+        .children(tray_items_prefixed(s, false, prefix))
+}
+
+/// The list's end marker (`sentinel` in `NotificationHistory.vue`): while older pages
+/// remain, it pages them in once it comes within `200px` of the `root` scroll viewport.
+pub fn tray_sentinel(s: &AppState, prefix: &str, root: &str) -> Option<El> {
+    s.shell.notifications_more().then(|| {
+        el().key(format!("{prefix}-sentinel")).w_full().h(1.0).on_intersection(
+            IntersectionSpec::new()
+                .root(root.to_owned())
+                .root_margin([200.0, 0.0, 200.0, 0.0]),
+            |st: &mut AppState, entry: IntersectionEntry, _tx: &mut rune::Tx| {
+                st.notifications_near_end(entry.is_intersecting);
+            },
+        )
+    })
 }
 
 /// One `TabsTrigger` (`h-6 px-2 text-xs`) in the All / Unread list.
@@ -309,7 +398,7 @@ fn view_tab(key: &str, label: &str, active: bool, unread_only: bool) -> El {
         })
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
-            st.nav.notifications_unread_only = unread_only;
+            st.set_notifications_view(unread_only);
         })
         .child(
             text(label.to_owned())
@@ -328,7 +417,7 @@ fn view_tab(key: &str, label: &str, active: bool, unread_only: bool) -> El {
 pub fn list_header(s: &AppState, show_title: bool) -> El {
     let c = ds::c();
     let unread_only = s.nav.notifications_unread_only;
-    let any_unread = s.shell.unread_total() > 0;
+    let any_unread = s.shell.any_unread();
     let tabs = row()
         .key("notif-tabs")
         .role("tablist")
@@ -394,14 +483,7 @@ const BELL_BOTTOM_INSET: f32 = 8.0 + 3.0 * 36.0 + 3.0 * 4.0;
 /// rail bell with its bottom edge level with the bell's.
 pub fn desktop_panel(s: &AppState) -> El {
     let c = ds::c();
-    let list = col()
-        .key("notif-panel-list")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .border_sides([1.0, 0.0, 0.0, 0.0], c.border_60)
-        .scroll(ScrollSpec::default())
-        .children(tray_items(s, false));
+    let list = tray_list(s, "notif-panel-list", "notif").border_sides([1.0, 0.0, 0.0, 0.0], c.border_60);
 
     col()
         .key("notif-panel-slot")
@@ -531,6 +613,29 @@ mod tests {
                 .iter()
                 .any(|e| !e.exiting && e.text.as_deref() == Some("You're all caught up."))
         );
+
+        // A row opens the page its URL names and closes the tray; an unknown URL opens
+        // nothing but the agent the record names.
+        rt.update(|s, _| {
+            s.set_notifications_view(false);
+            s.shell.notifications[1].url = "/settings?tab=about".into();
+            s.open_notification("notif_turn");
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.tab, crate::state::Tab::Settings);
+        assert_eq!(
+            rt.state.settings.section,
+            crate::state::settings::SettingsSection::About
+        );
+        assert!(!rt.state.shell.notification_tray_open);
+        rt.update(|s, _| {
+            s.shell.notification_tray_open = true;
+            s.shell.notifications[2].url = "https://example.test/x".into();
+            s.open_notification("notif_fail");
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.tab, crate::state::Tab::Conversation);
+        assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_protocol"));
     }
 
     #[test]
