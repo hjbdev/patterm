@@ -2958,31 +2958,83 @@ mod tests {
             ]
         }))
         .expect("snapshot");
-        // Tall enough that the feed doesn't scroll, so each card's target is where a click
-        // lands; a chat that overflows 800px pushes the approval out of reach.
+        // Scroll the chat until `key` sits inside it and nothing covers it, then tap it, as a
+        // user at this window size must.
+        fn tap_in_view(rt: &mut Runtime<AppState>, key: &str, size: &str) {
+            let find = |rt: &Runtime<AppState>, key: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            };
+            for _ in 0..120 {
+                let feed = find(rt, "bot-transcript-scroll").expect("feed").target;
+                let el = find(rt, key).unwrap_or_else(|| panic!("{size}: {key} not mounted"));
+                let [x, y, w, h] = el.target;
+                let (top, bottom) = (feed[1], feed[1] + feed[3]);
+                if y >= top && y + h <= bottom {
+                    let (px, py) = (x + w * 0.5, y + h * 0.5);
+                    let hit = rt
+                        .element_at(px, py)
+                        .unwrap_or_else(|| panic!("{size}: nothing at {key}"));
+                    assert!(
+                        hit.path().starts_with(el.path.as_str()),
+                        "{size}: {key} is covered by {:?}",
+                        hit.key()
+                    );
+                    rt.pointer_move(px, py);
+                    settle(rt);
+                    rt.pointer_down(px, py);
+                    rt.pointer_up(px, py);
+                    settle(rt);
+                    return;
+                }
+                // A positive wheel delta scrolls back toward earlier rows.
+                let dy = if y < top { 40.0 } else { -40.0 };
+                rt.wheel(feed[0] + feed[2] * 0.5, top + feed[3] * 0.5, dy);
+                settle(rt);
+            }
+            panic!("{size}: {key} can't be scrolled into view");
+        }
+
+        // Every card is reachable and answerable at a desktop window and a 390×844 phone,
+        // with the demo chat's history above them.
+        for (size, (w, h), mobile) in [("desktop", (1280.0, 800.0), false), ("phone", (390.0, 844.0), true)] {
+            let mut state = AppState::demo();
+            state.tab = Tab::Bots;
+            state.bots.selected_bot_id = Some("assistant".into());
+            state.bots.picker_open = false;
+            if mobile {
+                state.shell.mobile_section = crate::state::shell::MobileSection::Bots;
+            }
+            state.bots.control.requests.snapshot = Some(snapshot.clone());
+            let mut rt = Runtime::new(state, crate::views::view, (w, h), Env::new(true, 1.0));
+            rt.set_wheel_glide(false);
+            settle(&mut rt);
+            assert!(live_key(&rt, "bot-permission-perm"), "{size}");
+            assert!(live_key(&rt, "bot-permission-once-perm"), "{size}");
+            assert!(!live_key(&rt, "bot-permission-always-perm"), "{size}: no rule offered");
+            assert!(live_key(&rt, "bot-question-q1"), "{size}");
+            assert!(live_key(&rt, "bot-question-choice"), "{size}: a choice form reads as a question");
+            assert!(!live_key(&rt, "bot-question-typed"), "{size}: a typed form stays out");
+            assert!(!live_key(&rt, "bot-control-banner"), "{size}");
+
+            tap_in_view(&mut rt, "bot-permission-deny-perm", size);
+            assert!(!live_key(&rt, "bot-permission-perm"), "{size}: denied offline");
+            tap_in_view(&mut rt, "bot-qopt-q1-k-A", size);
+            tap_in_view(&mut rt, "bot-question-send-q1", size);
+            assert!(!live_key(&rt, "bot-question-q1"), "{size}: question answered");
+            tap_in_view(&mut rt, "bot-qopt-choice-c-Red", size);
+            tap_in_view(&mut rt, "bot-question-send-choice", size);
+            assert!(!live_key(&rt, "bot-question-choice"), "{size}: form submitted");
+        }
+
+        // An observer at a desktop window sees Take control and can't answer or stop.
         let mut state = AppState::demo();
         state.tab = Tab::Bots;
         state.bots.selected_bot_id = Some("assistant".into());
         state.bots.control.requests.snapshot = Some(snapshot);
-        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 3200.0), Env::new(true, 1.0));
-        settle(&mut rt);
-        let deny = rt
-            .elements()
-            .into_iter()
-            .find(|e| e.key.as_deref() == Some("bot-permission-deny-perm"))
-            .expect("Deny");
-        assert!(deny.target[1] >= 0.0 && deny.target[1] + deny.target[3] <= 3200.0, "Deny in view");
-        assert!(live_key(&rt, "bot-permission-perm"));
-        assert!(live_key(&rt, "bot-permission-once-perm"));
-        assert!(!live_key(&rt, "bot-permission-always-perm"), "no rule offered");
-        assert!(live_key(&rt, "bot-question-q1"));
-        assert!(live_key(&rt, "bot-question-choice"), "a choice form reads as a question");
-        assert!(!live_key(&rt, "bot-question-typed"), "a typed form stays out of the chat");
-        assert!(!live_key(&rt, "bot-control-banner"));
-
-        click(&mut rt, "bot-permission-deny-perm");
-        assert!(!live_key(&rt, "bot-permission-perm"), "answered offline");
-
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.set_wheel_glide(false);
         rt.update(|s, _| {
             s.conn = ConnState::Live;
             let bot = s.bots.bots.iter_mut().find(|b| b.id == "assistant").unwrap();
@@ -2996,11 +3048,13 @@ mod tests {
         assert!(live_key(&rt, "bot-control-banner"));
         assert!(live_key(&rt, "bot-take-control"));
         assert!(!live_key(&rt, "bot-stop-btn"), "only the controller stops a turn");
-        click(&mut rt, "bot-qopt-q1-k-A");
+        tap_in_view(&mut rt, "bot-qopt-q1-k-A", "observer");
+        tap_in_view(&mut rt, "bot-permission-deny-perm", "observer");
         assert!(
             !rt.state.bots.control.requests.chosen("q1:k", "A"),
             "an observer can't answer"
         );
+        assert!(live_key(&rt, "bot-permission-perm"), "nor deny");
         rt.update(|s, _| s.bots_on_control_change("proc_bot", true));
         settle(&mut rt);
         assert!(!live_key(&rt, "bot-control-banner"));
