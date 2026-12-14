@@ -760,8 +760,13 @@ async fn http_send(
 }
 
 /// Reads a picked file on a blocking worker, then posts its bytes.
-async fn http_upload(shared: &SharedHttp, id: String, path: String, file: rune::FileHandle) {
-    let bytes = match tokio::task::spawn_blocking(move || file.read_bytes()).await {
+async fn http_upload(shared: &SharedHttp, id: String, path: String, file: super::UploadFile) {
+    let read = move || match file {
+        super::UploadFile::Handle(file) => file.read_bytes(),
+        // Only a browser page lists these.
+        super::UploadFile::Web(_) => Err(std::io::Error::other("not a native file")),
+    };
+    let bytes = match tokio::task::spawn_blocking(read).await {
         Ok(Ok(bytes)) => bytes,
         Ok(Err(err)) => {
             (shared.sink)(NetEvent::RpcReply {
@@ -1132,7 +1137,10 @@ mod tests {
                     NetCommand::HttpUpload {
                         id: "upload".into(),
                         path: "/upload".into(),
-                        file: rune::FileHandle::from_bytes("tiny", vec![42]),
+                        file: crate::net::UploadFile::Handle(rune::FileHandle::from_bytes(
+                            "tiny",
+                            vec![42],
+                        )),
                     },
                 ));
                 assert!(futures_util::poll!(writes.next()).is_pending());

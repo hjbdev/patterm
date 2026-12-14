@@ -154,6 +154,7 @@ fn composer_card(
     // Vue `IntegratedComposer.vue:386`: `min-h-14 max-h-44 px-4 pt-3 pb-1 text-sm leading-5`.
     // Build with `composer_kit()` (`14/20`, `padding: 0`) and apply `px(16) pt(12) pb(4)` directly
     // on the `textbox_container` so padding isn't doubled and clicking anywhere in the inset focuses.
+    let attach_disabled = !controlling || ended || goal_mode;
     let editor = TextArea::new(&s.composer)
         .plain()
         .placeholder(placeholder(s, ended))
@@ -182,6 +183,10 @@ fn composer_card(
                 || st.handle_composer_goal_key(ev)
         })
         .on_submit(|st: &mut AppState, _| st.send_chat_message())
+        // Pasted files attach as Attach adds them, under the same conditions.
+        .on_input_paste(move |st: &mut AppState, content, _| {
+            !attach_disabled && st.paste_attachments(content)
+        })
         .build(ds::kit::composer_kit())
         .px(16.0)
         .pt(12.0)
@@ -302,7 +307,6 @@ fn composer_card(
         );
     }
 
-    let attach_disabled = !controlling || ended || goal_mode;
     let mut attach = row()
         .key("conv-attach-btn")
         .role("button")
@@ -1347,6 +1351,39 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.composer.text, "ship it");
         assert_eq!(rt.state.conversation.attachments.len(), 4);
+
+        // Pasting an image attaches it once and inserts no text; text still pastes as text.
+        let png = rune::ClipboardImage::from_rgba(1, 1, &[255, 0, 0, 255]).expect("png");
+        rt.paste_content(rune::ClipboardContent::new("").with_image(png));
+        settle(&mut rt);
+        assert_eq!(rt.state.composer.text, "ship it");
+        assert_eq!(rt.state.conversation.attachments.len(), 5);
+        let pasted = rt.state.conversation.attachments.last().unwrap();
+        assert_eq!((pasted.name.as_str(), pasted.mime.as_str()), ("image.png", "image/png"));
+        assert_eq!(
+            pasted.status,
+            crate::state::conversation::AttachmentStatus::Ready,
+            "demo uploads settle locally"
+        );
+        rt.paste(" now");
+        settle(&mut rt);
+        assert_eq!(rt.state.composer.text, "ship it now");
+        assert_eq!(rt.state.conversation.attachments.len(), 5);
+        // A native file paste attaches each file by path.
+        rt.paste_content(
+            rune::ClipboardContent::new("notes.txt").with_files([std::path::PathBuf::from("/tmp/notes.txt")]),
+        );
+        settle(&mut rt);
+        assert_eq!(rt.state.composer.text, "ship it now");
+        assert_eq!(rt.state.conversation.attachments.last().unwrap().name, "notes.txt");
+        assert_eq!(rt.state.conversation.attachments.len(), 6);
+        // Without control the composer takes no files.
+        rt.update(|s, _| s.conversation.observing = true);
+        settle(&mut rt);
+        let png = rune::ClipboardImage::from_rgba(1, 1, &[0, 0, 0, 255]).expect("png");
+        rt.paste_content(rune::ClipboardContent::new("").with_image(png));
+        settle(&mut rt);
+        assert_eq!(rt.state.conversation.attachments.len(), 6);
     }
 
     fn rect(rt: &Runtime<AppState>, key: &str) -> [f32; 4] {

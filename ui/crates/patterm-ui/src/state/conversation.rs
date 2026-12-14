@@ -3172,7 +3172,7 @@ pub struct ComposerAttachment {
     /// The agent process the upload was stored for.
     pub route: Option<String>,
     /// Kept so a failed upload can be retried.
-    pub file: Option<FileHandle>,
+    pub file: Option<crate::net::UploadFile>,
 }
 
 impl ComposerAttachment {
@@ -3334,13 +3334,49 @@ impl AppState {
     }
 
     pub fn add_attachment(&mut self, file: FileHandle) {
-        let id = uuid::new_v4();
         let name = file.name().to_owned();
         let size = file.size();
-        let mime = file
-            .mime()
+        let mime = file.mime().map(str::to_owned);
+        self.add_upload(name, mime, size, crate::net::UploadFile::Handle(file));
+    }
+
+    /// `onPaste`: files on the clipboard become attachments, as Attach makes them, and the
+    /// paste inserts no text. Returns false for a text-only paste, which the field inserts.
+    /// A browser lists a pasted image both as a file and as an image, so files win.
+    pub fn paste_attachments(&mut self, content: &rune::ClipboardContent) -> bool {
+        let web = content.web_files();
+        if !web.is_empty() {
+            for file in web {
+                let mime = Some(file.mime().to_owned());
+                let upload = crate::net::UploadFile::Web(file.clone());
+                self.add_upload(file.name().to_owned(), mime, Some(file.size()), upload);
+            }
+            return true;
+        }
+        if !content.files().is_empty() {
+            for path in content.files() {
+                self.add_attachment(FileHandle::from_path(path.clone()));
+            }
+            return true;
+        }
+        if let Some(image) = content.image() {
+            let file = FileHandle::from_bytes("image.png", image.png().to_vec()).with_mime("image/png");
+            self.add_attachment(file);
+            return true;
+        }
+        false
+    }
+
+    fn add_upload(
+        &mut self,
+        name: String,
+        mime: Option<String>,
+        size: Option<u64>,
+        file: crate::net::UploadFile,
+    ) {
+        let id = uuid::new_v4();
+        let mime = mime
             .filter(|mime| !mime.is_empty())
-            .map(str::to_owned)
             .unwrap_or_else(|| attachment_mime(&name));
         let too_large = attachment_too_large(size);
         let route = self.upload_route().map(str::to_owned);

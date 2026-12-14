@@ -39,7 +39,7 @@ pub enum NetCommand {
     HttpUpload {
         id: String,
         path: String,
-        file: rune::FileHandle,
+        file: UploadFile,
     },
     HttpPut {
         id: String,
@@ -111,6 +111,14 @@ pub enum NetEvent {
 }
 
 pub type EventSink = Arc<dyn Fn(NetEvent) + Send + Sync>;
+
+/// A file to upload: a handle from a picker or a native paste, or a file a browser paste
+/// listed, which only the page can read.
+#[derive(Clone, Debug)]
+pub enum UploadFile {
+    Handle(rune::FileHandle),
+    Web(rune::WebFile),
+}
 
 fn reject_pending(pending: &mut HashMap<u64, String>, sink: &EventSink) {
     for (_, id) in pending.drain() {
