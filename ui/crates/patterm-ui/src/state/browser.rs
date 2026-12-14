@@ -86,8 +86,12 @@ pub fn jpeg_size(bytes: &[u8]) -> Option<[u32; 2]> {
 fn frame_fits([width, height]: [u32; 2]) -> bool {
     (1..=MAX_FRAME_SIDE).contains(&width) && (1..=MAX_FRAME_SIDE).contains(&height)
 }
-/// Pause before reading again after a failed or empty read of a stopped browser.
+/// Pause before reading again after a failed read of a running browser.
 const RETRY_S: f64 = 1.0;
+/// Pause after an empty read of a running browser. The server holds a read until a
+/// frame arrives, so this only bounds the rate if it answers at once, such as while the
+/// state still says running after Chrome went away.
+const EMPTY_GAP_S: f64 = 0.25;
 /// Text pasted into the page at once, in UTF-16 units as the server counts.
 const MAX_PASTE_UNITS: usize = 10_000;
 
@@ -393,7 +397,7 @@ impl AppState {
         }
         self.browser.open_url = url;
         self.browser_watch();
-        self.request_browser_frame();
+        self.frames_start();
         self.flush_browser_open_url();
     }
 
@@ -626,7 +630,7 @@ impl AppState {
     /// The socket is back: read the state and resume the stream.
     pub(crate) fn browser_on_connected(&mut self) {
         self.browser_watch();
-        self.request_browser_frame();
+        self.frames_start();
     }
 
     /// Timers and decoded frames. Returns whether the view needs a new frame.
@@ -710,8 +714,34 @@ impl AppState {
                 self.open_browser_peek(None);
             }
         }
+        self.frames_resume();
         if self.browser.state_dirty {
             self.browser_watch();
+        }
+    }
+
+    /// Whether the open peek's browser runs, by its last state.
+    fn browser_running(&self) -> bool {
+        self.browser.process.is_some()
+            && self.browser.watched == self.browser.process
+            && self.browser.state.as_ref().is_some_and(|s| s.running)
+    }
+
+    /// Read a first frame unless the last state says the browser is stopped; its next
+    /// state resumes the stream if it runs.
+    fn frames_start(&mut self) {
+        let stopped = self.browser.watched == self.browser.process
+            && self.browser.state.as_ref().is_some_and(|s| !s.running);
+        if !stopped {
+            self.request_browser_frame();
+        }
+    }
+
+    /// Start reading frames again once the open peek's browser runs, unless a read or
+    /// its pause is already pending.
+    fn frames_resume(&mut self) {
+        if self.browser_running() {
+            self.request_browser_frame();
         }
     }
 
@@ -724,7 +754,10 @@ impl AppState {
             .filter(|_| ok)
             .and_then(|value| serde_json::from_value::<BrowserFrame>(value).ok());
         let Some(frame) = frame else {
-            self.browser.frame_retry_after = Some(RETRY_S);
+            // A stopped browser waits for its state to say it runs (`frames_resume`).
+            if self.browser_running() {
+                self.browser.frame_retry_after = Some(RETRY_S);
+            }
             return;
         };
         if frame
@@ -736,11 +769,12 @@ impl AppState {
             return;
         }
         let Some(data) = frame.data else {
-            if !self.browser.state.as_ref().is_some_and(|s| s.running) {
-                self.browser.frame = None;
-                self.browser.frame_retry_after = Some(RETRY_S);
+            // Without Chrome the server answers at once: read nothing more until the
+            // state says it runs, after the user opens a page or the agent starts it.
+            if self.browser_running() {
+                self.browser.frame_retry_after = Some(EMPTY_GAP_S);
             } else {
-                self.request_browser_frame();
+                self.browser.frame = None;
             }
             return;
         };
@@ -795,6 +829,8 @@ impl AppState {
         self.browser.finishing = false;
         if ok {
             self.browser.error = None;
+            // A page opened in a running browser shows without waiting for the state.
+            self.frames_resume();
             self.browser_send_next();
             return;
         }
@@ -1214,6 +1250,45 @@ mod tests {
         app.open_browser_peek(None);
         assert!(!app.browser_send(Control::Navigate, json!({ "url": "https://a.test" }), false));
         assert!(app.browser.queue.is_empty());
+    }
+
+    /// A stopped browser answers frame reads at once with nothing: the peek stops
+    /// reading rather than polling, and a running one pauses briefly between empty
+    /// reads so a stale running state cannot spin. Failed reads of a stopped browser
+    /// wait for its state too.
+    #[test]
+    fn stopped_browsers_are_not_polled_for_frames() {
+        let mut app = AppState::demo();
+        app.tab = Tab::Conversation;
+        let process = app.active_agent_process_id().expect("demo agent").to_owned();
+        app.browser.watched = Some(process.clone());
+        let mut stopped = state_json(None);
+        stopped["running"] = json!(false);
+        app.browser.state = serde_json::from_value(stopped).ok();
+        app.open_browser_peek(None);
+        let epoch = app.browser.epoch;
+        let empty = |app: &mut AppState, ok: bool| {
+            app.browser.frame_in_flight = true;
+            app.browser_on_net_reply(
+                &format!("browser:frame:{epoch}:{process}"),
+                ok,
+                ok.then(|| json!({ "seq": 0, "data": null })),
+                None,
+            );
+        };
+        for ok in [true, false] {
+            empty(&mut app, ok);
+            assert!(!app.browser.frame_in_flight);
+            assert_eq!(app.browser.frame_retry_after, None, "stopped, ok={ok}: no poll");
+            assert_eq!(app.browser.frame_retry_at, None);
+        }
+
+        app.browser.state = serde_json::from_value(state_json(None)).ok();
+        empty(&mut app, true);
+        assert_eq!(app.browser.frame_retry_after, Some(EMPTY_GAP_S), "running: a short pause");
+        app.browser.frame_retry_after = None;
+        empty(&mut app, false);
+        assert_eq!(app.browser.frame_retry_after, Some(RETRY_S), "running, failed: back off");
     }
 
     #[test]
