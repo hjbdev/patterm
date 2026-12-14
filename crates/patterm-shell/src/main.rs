@@ -6,6 +6,7 @@ compile_error!("patterm-shell supports Linux only until after cutover (PLAN.md, 
 
 mod config;
 mod desktop;
+mod frame_rate;
 
 use anyhow::{Context, Result};
 use gtk::gio;
@@ -182,6 +183,7 @@ fn main() -> Result<()> {
                 .context("the window has no content box")?,
         )
         .context("could not create the web view")?;
+    frame_rate::follow_rune(&webview);
     let clipboard = proxy.clone();
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
