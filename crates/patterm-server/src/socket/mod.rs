@@ -31,6 +31,47 @@ use crate::util::lock;
 pub use connection::serve;
 pub use operations::{Access, Caller, Lane, Operations};
 
+/// What a controller-gated request writes to, for the refusal's wording.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Controlled {
+    /// An Integrated agent's conversation, here or on a paired host.
+    Agent,
+    /// A PTY: a shell, command process or TUI agent.
+    Terminal,
+}
+
+/// The refusals the control gate gives. A paired host on an older version
+/// says "terminal" for agents too.
+pub const AGENT_CONTROL_REQUIRED: &str = "Take control of this agent first";
+pub const TERMINAL_CONTROL_REQUIRED: &str = "Take control of this terminal first";
+
+impl Controlled {
+    /// Agent requests, and any request for a process that is an Integrated
+    /// agent here or a paired host's conversation, are about an agent.
+    pub fn of(app: &App, channel: &str, process_id: &str) -> Self {
+        if channel.starts_with("patterm:agent:")
+            || app.agents.session_of(process_id).is_some()
+            || crate::relay::conversations::is(&app.peers, process_id)
+        {
+            Self::Agent
+        } else {
+            Self::Terminal
+        }
+    }
+
+    pub fn required(self) -> &'static str {
+        match self {
+            Self::Agent => AGENT_CONTROL_REQUIRED,
+            Self::Terminal => TERMINAL_CONTROL_REQUIRED,
+        }
+    }
+
+    /// Whether a paired host's refusal says this host's control lapsed.
+    pub fn is_refusal(message: &str) -> bool {
+        message == AGENT_CONTROL_REQUIRED || message == TERMINAL_CONTROL_REQUIRED
+    }
+}
+
 /// Open sockets, as many as the TypeScript server allowed.
 const MAX_CLIENTS: usize = 32;
 /// Bytes waiting for one client before it counts as too slow.
@@ -579,7 +620,11 @@ impl Sockets {
                     AppError::http(StatusCode::UNPROCESSABLE_ENTITY, "process_id is required")
                 })?
                 .to_owned();
-            self.check_control(client, &process_id)?;
+            self.check_control(
+                client,
+                &process_id,
+                Controlled::of(app, channel, &process_id),
+            )?;
         }
         let caller = Caller {
             app: app.clone(),
@@ -649,11 +694,30 @@ impl Sockets {
 
     /// The control gate. A client that doesn't control the process is told
     /// so, which corrects a stale view, and refused.
-    pub(crate) fn check_control(&self, client: ClientId, process_id: &str) -> AppResult<()> {
+    pub(crate) fn check_control(
+        &self,
+        client: ClientId,
+        process_id: &str,
+        subject: Controlled,
+    ) -> AppResult<()> {
         let control = lock(&self.0.control);
         if control.owners.get(process_id) == Some(&client) {
             return Ok(());
         }
+        self.correct(client, process_id);
+        Err(AppError::http(StatusCode::CONFLICT, subject.required()))
+    }
+
+    /// The paired host that runs a process refused a request this host let
+    /// through: it no longer counts this host's control. Nobody here controls
+    /// the process now, and the caller is told so before the refusal arrives,
+    /// so it can offer Take control instead of a dead Send.
+    pub(crate) fn refused_by_owner(&self, client: ClientId, process_id: &str) {
+        self.revoke(process_id);
+        self.correct(client, process_id);
+    }
+
+    fn correct(&self, client: ClientId, process_id: &str) {
         self.send(
             client,
             &ServerEvent::TerminalControl(ControlChange {
@@ -661,10 +725,6 @@ impl Sockets {
                 controlling: false,
             }),
         );
-        Err(AppError::http(
-            StatusCode::CONFLICT,
-            "Take control of this terminal first",
-        ))
     }
 
     /// Opens a browser socket only while the password generation the upgrade
@@ -915,6 +975,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_paired_hosts_refusal_ends_control_here_and_corrects_every_viewer() {
+        let viewer = Sockets::new(Operations::default());
+        let (local, mut local_inbox) = viewer.open(false);
+        let (other, mut other_inbox) = viewer.open(false);
+        let id = "remote:process_1";
+        viewer.subscribe_remote(local, id, || true).unwrap();
+        viewer.subscribe_remote(other, id, || true).unwrap();
+        let granted = serde_json::json!({ "control_revision": 1, "controlling": true });
+        viewer.remote_conversation_control(id, 1, &granted, Some(local), false, || true);
+        assert!(viewer.check_control(local, id, Controlled::Agent).is_ok());
+        for inbox in [&mut local_inbox, &mut other_inbox] {
+            while inbox.messages.try_recv().is_ok() {}
+        }
+
+        // The owning host refused a write this host let through.
+        assert!(Controlled::is_refusal(TERMINAL_CONTROL_REQUIRED));
+        assert!(Controlled::is_refusal(AGENT_CONTROL_REQUIRED));
+        assert!(!Controlled::is_refusal("The link closed."));
+        viewer.refused_by_owner(local, id);
+        assert!(!viewer.controlled(id));
+        for inbox in [&mut local_inbox, &mut other_inbox] {
+            let mut last = None;
+            while let Ok(Message::Text(msg)) = inbox.messages.try_recv() {
+                last = Some(serde_json::from_str::<serde_json::Value>(&msg).unwrap());
+            }
+            let last = last.expect("a control correction");
+            assert_eq!(last["event"], "terminal-control");
+            assert_eq!(last["payload"]["controlling"], false);
+        }
+        let refused = viewer
+            .check_control(local, id, Controlled::Agent)
+            .unwrap_err();
+        assert_eq!(refused.to_string(), AGENT_CONTROL_REQUIRED);
+        let refused = viewer.check_control(local, "process_2", Controlled::Terminal);
+        assert_eq!(refused.unwrap_err().to_string(), TERMINAL_CONTROL_REQUIRED);
+    }
+
+    #[test]
     fn delayed_window_cannot_reverse_a_paired_control_transfer() {
         let owner = Sockets::new(Operations::default());
         let viewer = Sockets::new(Operations::default());
@@ -933,13 +1031,13 @@ mod tests {
         for msg in [&push, &window] {
             viewer.remote_conversation_control(id, 1, msg, Some(local), false, || true);
         }
-        assert!(viewer.check_control(local, id).is_err());
+        assert!(viewer.check_control(local, id, Controlled::Agent).is_err());
         owner.take_control(peer, "process_1").unwrap();
         owner.stamp_control(peer, "process_1", &mut window);
         for msg in [&window, &push] {
             viewer.remote_conversation_control(id, 1, msg, Some(local), false, || true);
         }
-        assert!(viewer.check_control(local, id).is_ok());
+        assert!(viewer.check_control(local, id, Controlled::Agent).is_ok());
         let delayed = lock(&viewer.0.control).changes(id);
         let (second, _second) = viewer.open(false);
         viewer.subscribe_remote(second, id, || true).unwrap();
@@ -947,9 +1045,9 @@ mod tests {
         owner.stamp_control(peer, "process_1", &mut push);
         viewer.remote_conversation_control(id, 1, &push, None, false, || true);
         viewer.remote_conversation_control(id, 1, &window, Some(second), true, || true);
-        assert!(viewer.check_control(second, id).is_ok());
+        assert!(viewer.check_control(second, id, Controlled::Agent).is_ok());
         viewer.remote_conversation_control(id, 1, &window, Some(local), true, || true);
-        assert!(viewer.check_control(local, id).is_err());
+        assert!(viewer.check_control(local, id, Controlled::Agent).is_err());
         viewer.deliver(delayed);
         let mut last = None;
         while let Ok(Message::Text(msg)) = inbox.messages.try_recv() {

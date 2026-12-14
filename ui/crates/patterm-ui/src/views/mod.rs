@@ -1583,6 +1583,123 @@ mod verification {
             );
             assert!(s.conversation_controlling());
         });
+
+        // Two clients on one agent. The browser takes control and sends an
+        // image; this desktop's view is stale and still offers Send.
+        let push = |rt: &mut Runtime<AppState>, controlling: bool| {
+            rt.update(move |s, tx| {
+                let id = s.active_agent_process_id().unwrap().to_owned();
+                s.on_net_event(
+                    NetEvent::ServerPush {
+                        kind: "terminal-control".into(),
+                        payload: serde_json::json!({"processId":id,"controlling":controlling}),
+                    },
+                    tx,
+                );
+            });
+            settle(rt);
+        };
+        let live = |rt: &mut Runtime<AppState>| {
+            rt.update(|s, _| {
+                s.attach_net(crate::net::NetClient::connect(
+                    "http://127.0.0.1:9".into(),
+                    std::sync::Arc::new(|_| {}),
+                ));
+                s.conn = crate::state::ConnState::Live;
+            });
+        };
+        let mut browser = demo_rt(1280.0, 800.0);
+        live(&mut browser);
+        push(&mut browser, true);
+        live(&mut rt);
+        push(&mut rt, true);
+        rt.update(|s, _| {
+            let route = s.active_agent_process_id().map(str::to_owned);
+            s.composer = TextEdit::new("what about this screenshot?");
+            s.conversation.attachments = vec![crate::state::conversation::ComposerAttachment {
+                id: "att_1".into(),
+                name: "shot.png".into(),
+                mime: "image/png".into(),
+                size: Some(1),
+                status: crate::state::conversation::AttachmentStatus::Ready,
+                path: Some("/uploads/shot.png".into()),
+                route,
+                file: None,
+            }];
+        });
+        settle(&mut rt);
+        assert!(
+            find_live(&rt, "conv-take-control").is_none(),
+            "the stale view offers Send"
+        );
+        rt.click("conv-send-btn");
+        settle(&mut rt);
+        let sent = rt.state.messages.last().unwrap().id.clone();
+        assert_eq!(rt.state.conversation.send_failure(&sent), None, "in flight");
+
+        // The server corrects this client before refusing the prompt.
+        push(&mut rt, false);
+        let refused = sent.clone();
+        rt.update(move |s, tx| {
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: format!("agent_send:{refused}"),
+                    ok: false,
+                    result: None,
+                    error: Some("Take control of this agent first".into()),
+                },
+                tx,
+            );
+        });
+        settle(&mut rt);
+        assert!(
+            find_live(&rt, "conv-take-control").is_some(),
+            "the denied client can take over"
+        );
+        assert!(find_live(&rt, "conv-send-btn").is_none());
+        let failed = format!("send-failed-{sent}");
+        let shown = rt
+            .elements()
+            .into_iter()
+            .any(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.ends_with(&failed)));
+        assert!(shown, "the refused prompt stays visible with Retry");
+        let kept = |s: &AppState| {
+            let row = s
+                .messages
+                .iter()
+                .find(|row| row.id == sent)
+                .map(|row| row.text.clone());
+            (row, s.conversation.sent_attachments.get(&sent).cloned())
+        };
+        let (text, files) = kept(&rt.state);
+        assert_eq!(text.as_deref(), Some("what about this screenshot?"));
+        assert_eq!(files.unwrap()[0]["path"], "/uploads/shot.png");
+
+        // Taking control is explicit and waits for the server. Neither the
+        // claim nor the grant replays the refused prompt.
+        rt.click("conv-take-control");
+        settle(&mut rt);
+        assert!(!rt.state.conversation_controlling());
+        push(&mut rt, true);
+        push(&mut browser, false);
+        assert!(rt.state.conversation_controlling());
+        assert!(find_live(&rt, "conv-send-btn").is_some());
+        assert_eq!(
+            rt.state.conversation.send_failure(&sent),
+            Some("Take control of this agent first"),
+            "not resent automatically"
+        );
+        assert!(
+            find_live(&browser, "conv-take-control").is_some(),
+            "the old owner observes"
+        );
+        assert!(!browser.state.conversation_controlling());
+
+        // Retry resends the same prompt with its image, once asked.
+        rt.update(|s, _| s.retry_send(&sent.clone()));
+        assert_eq!(rt.state.conversation.send_failure(&sent), None);
+        let (_, files) = kept(&rt.state);
+        assert_eq!(files.unwrap()[0]["name"], "shot.png");
     }
 
     #[test]

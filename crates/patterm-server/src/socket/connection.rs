@@ -249,8 +249,10 @@ impl Connection {
             }
             let result = async {
                 if operation.access == Access::Controller {
+                    let process_id = process_id.as_deref().unwrap_or_default();
+                    let subject = super::Controlled::of(&app, &request.channel, process_id);
                     sockets
-                        .check_control(client, process_id.as_deref().unwrap_or_default())
+                        .check_control(client, process_id, subject)
                         .map_err(Failed::Here)?;
                 }
                 let caller = Caller {

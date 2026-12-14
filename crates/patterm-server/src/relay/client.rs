@@ -247,13 +247,19 @@ pub async fn socket(caller: &Caller, channel: &str, args: &Value) -> Option<Resu
         caller.sockets.operation(channel),
         Some((_, crate::socket::Access::Controller))
     ) || channel == "patterm:voice:start";
+    let mut gated = None;
     if needs_control {
         let Some(process_id) = args["process_id"].as_str() else {
             return Some(Err("process_id is required".to_owned()));
         };
-        if let Err(error) = caller.sockets.check_control(caller.client, process_id) {
+        let subject = crate::socket::Controlled::of(app, channel, process_id);
+        if let Err(error) = caller
+            .sockets
+            .check_control(caller.client, process_id, subject)
+        {
             return Some(Err(error.to_string()));
         }
+        gated = Some((process_id, subject));
     }
     let view = match view(&app.db, name, host_id, &names.me).await {
         Ok(view) => view,
@@ -265,12 +271,23 @@ pub async fn socket(caller: &Caller, channel: &str, args: &Value) -> Option<Resu
         name,
         view: &view,
     };
-    Some(match channel {
+    let result = match channel {
         "patterm:agent:subscribe" => relay.conversation(caller, args).await,
         "patterm:terminal:subscribe" => relay.subscribe(caller, args).await,
         "patterm:terminal:take-control" => relay.take_control(caller, args).await,
         _ => relay.send(channel, args.clone()).await,
-    })
+    };
+    // The host that runs the process refused what this host let through, so
+    // this host's control of it lapsed there (another viewer took it, or the
+    // link was replaced). Its own push may arrive late or not at all: stop
+    // counting the control here now, so the caller offers Take control.
+    if let (Err(message), Some((process_id, subject))) = (&result, gated)
+        && crate::socket::Controlled::is_refusal(message)
+    {
+        caller.sockets.refused_by_owner(caller.client, process_id);
+        return Some(Err(subject.required().to_owned()));
+    }
+    Some(result)
 }
 
 struct Relay<'a> {
@@ -702,7 +719,7 @@ impl Relay<'_> {
             );
             caller
                 .sockets
-                .check_control(caller.client, &process_id)
+                .check_control(caller.client, &process_id, crate::socket::Controlled::Agent)
                 .map_err(|error| error.to_string())?;
             return Ok(json!({"ok":true}));
         }

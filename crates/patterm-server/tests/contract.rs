@@ -1752,6 +1752,17 @@ async fn the_socket_keeps_its_lanes_gate_and_bounds() {
             }
         },
     );
+    // An agent write, counted so a refused one is never replayed.
+    static AGENT_SENDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    operations.add(
+        "patterm:agent:send",
+        Lane::Interruptible,
+        Access::Controller,
+        async |_: Caller, args: serde_json::Value| -> AppResult<serde_json::Value> {
+            AGENT_SENDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(json!({ "attachments": args["attachments"].clone() }))
+        },
+    );
     let server = server_with(port, None, Some(operations)).await;
     let app = &server.app;
     let router = app.clone().into_router();
@@ -1824,6 +1835,43 @@ async fn the_socket_keeps_its_lanes_gate_and_bounds() {
     let lost = json!({ "event": "terminal-control", "payload": { "processId": "process_1", "controlling": false } });
     assert!(a.events.contains(&lost), "{:?}", a.events);
     assert!(b.events.contains(&lost), "the gate corrects a stale client");
+
+    // An agent's refusal names the agent, and still corrects the stale
+    // client first so it can offer Take control. Taking over is explicit,
+    // and the refused prompt with its attachment is not replayed.
+    a.events.clear();
+    b.events.clear();
+    let image = json!([{ "path": "/uploads/shot.png", "name": "shot.png", "mime": "image/png" }]);
+    let prompt = p(json!({ "message_id": "m1", "text": "look", "attachments": image }));
+    let refused = a.call("patterm:agent:send", prompt.clone()).await;
+    assert_eq!(refused["error"], "Take control of this agent first");
+    assert!(a.events.contains(&lost), "{:?}", a.events);
+    assert_eq!(AGENT_SENDS.load(std::sync::atomic::Ordering::SeqCst), 0);
+    a.call("take", p(json!({}))).await;
+    let gained = json!({ "event": "terminal-control", "payload": { "processId": "process_1", "controlling": true } });
+    assert!(a.events.contains(&gained), "{:?}", a.events);
+    b.call("read", p(json!({}))).await;
+    assert!(
+        b.events.contains(&lost),
+        "the old owner sees it is observing"
+    );
+    assert_eq!(
+        AGENT_SENDS.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "taking control does not replay the refused prompt"
+    );
+    let sent = a.call("patterm:agent:send", prompt).await;
+    assert_eq!(sent["result"]["attachments"], image, "{sent:?}");
+    assert_eq!(AGENT_SENDS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        b.call("patterm:agent:send", p(json!({}))).await["error"],
+        "Take control of this agent first"
+    );
+    b.call("take", p(json!({}))).await;
+    a.call("read", p(json!({}))).await;
+    assert!(a.events.contains(&lost), "{:?}", a.events);
+    a.events.clear();
+    b.events.clear();
 
     // Stop overtakes its Send, and the Send waits for it.
     let send = b.send("send", p(json!({ "ms": 500 }))).await;
