@@ -36,6 +36,8 @@ MAX_KEYSTORE_BASE64=7000
 here="$(cd "$(dirname "$0")" && pwd)"
 DEVELOPMENT_CERT_SHA256="$(sed -n 's/^DEVELOPMENT_CERT_SHA256=//p' "$here/sign-android.sh")"
 [[ "$DEVELOPMENT_CERT_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo 'Cannot read the development certificate from sign-android.sh' >&2; exit 1; }
+PACKAGE="$(sed -n 's/^PACKAGE=//p' "$here/sign-android.sh")"
+[[ "$PACKAGE" =~ ^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$ ]] || { echo 'Cannot read the package name from sign-android.sh' >&2; exit 1; }
 
 fail() { echo "error: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || fail "$1 is not installed"; }
@@ -107,15 +109,23 @@ fingerprint() { # keystore alias
 # address, URL or host name, hides a value in hex or has an unnamed attribute,
 # and any extension beyond the key identifiers, basic constraints and key
 # usages: the others (alternative names, access locations, CRL points,
-# policies) can hold addresses and URLs.
+# policies) can hold addresses and URLs. A name that wraps onto another line or
+# has quotes, escapes or control characters is refused too, and the only host
+# name allowed is the app's own package name, exactly.
 # keytool's own key, CN=Patterm Release, passes. Never prints what it found.
 check_public_cert() { # keystore alias
-  local dump names oid
+  local dump names hosts oid
   dump="$(keytool -list -v -keystore "$1" -alias "$2" -storepass:env KS_PASS 2>/dev/null)" \
     || fail 'Could not read the certificate chain'
-  names="$(sed -n 's/^\(Owner\|Issuer\): //p' <<<"$dump")"
+  # Every line from Owner up to Serial number, so a name keytool wraps is seen whole.
+  names="$(awk '/^Owner: /{n=1} /^Serial number: /{n=0} n' <<<"$dump")"
   [[ -n "$names" ]] || fail 'Could not read the certificate names'
-  if grep -qiE '@|://|emailaddress|1\.2\.840\.113549\.1\.9\.1|=#|(^|[ ,])OID\.|[a-z0-9-]\.[a-z]{2,}' <<<"$names"; then
+  if grep -qvE '^(Owner|Issuer): ' <<<"$names" || grep -qE '["\\]|[[:cntrl:]]' <<<"$names"; then
+    fail 'The certificate has a name over several lines, or with quotes, escapes or control characters. Use a key named like CN=Patterm Release.'
+  fi
+  hosts="$(sed -E "s/(^|[^A-Za-z0-9.-])${PACKAGE//./\\.}($|[^A-Za-z0-9.-])/\1\2/g" <<<"$names")"
+  if grep -qiE '@|://|emailaddress|1\.2\.840\.113549\.1\.9\.1|=#|(^|[ ,])OID\.' <<<"$names" \
+    || grep -qiE '[a-z0-9-]\.[a-z]{2,}' <<<"$hosts"; then
     fail 'The certificate names an email address, URL or host, and every APK would publish it. Use a key named like CN=Patterm Release.'
   fi
   while read -r oid; do
