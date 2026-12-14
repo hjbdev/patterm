@@ -793,6 +793,7 @@ impl AppState {
             self.end_bot_voice();
             changed = true;
         }
+        changed |= self.settings_left_behind();
         changed |= self.browser_poll(now, tx);
         changed |= self.bots_poll(now, tx);
         changed |= self.task_drawer_poll(now, tx);

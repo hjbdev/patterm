@@ -1425,6 +1425,35 @@ fn mcp_read_command(scope: &HostScope) -> NetCommand {
     }
 }
 
+/// A server as Settings keeps it: without env values, headers or the OAuth client secret,
+/// which `GET /api/mcp-servers` returns in the clear and no Settings view shows. A save that
+/// needs them reads them fresh ([`AppState::settings_toggle_mcp`]) and doesn't keep them.
+fn redact_mcp(mut server: McpServerView) -> McpServerView {
+    match &mut server.transport {
+        McpTransport::Stdio { env, .. } => env.clear(),
+        McpTransport::Http {
+            headers,
+            oauth_client_secret,
+            ..
+        } => {
+            headers.clear();
+            *oauth_client_secret = None;
+        }
+    }
+    server
+}
+
+/// A freshly read server saved back with only `enabled` changed.
+fn toggled_save(server: McpServerView, enabled: bool) -> SaveMcpServer {
+    SaveMcpServer {
+        id: Some(server.id),
+        name: server.name,
+        enabled,
+        delivery: server.delivery,
+        transport: save_transport(&server.transport),
+    }
+}
+
 fn save_transport(transport: &McpTransport) -> SaveMcpTransport {
     match transport.clone() {
         McpTransport::Stdio { command, args, env } => {
@@ -1543,6 +1572,16 @@ impl AppState {
             self.settings_drop_host_data();
             self.settings.loaded = false;
         }
+    }
+
+    /// Some navigation sets `tab` without `open_tab`; each poll drops a paired host's MCP
+    /// servers and dialogs once Settings isn't showing, whatever moved away from it.
+    pub(crate) fn settings_left_behind(&mut self) -> bool {
+        if self.tab == Tab::Settings || self.settings.host.selected().is_none() {
+            return false;
+        }
+        self.settings_on_leave();
+        true
     }
 
     /// Open Settings on a page.
@@ -1743,6 +1782,18 @@ impl AppState {
             }
             kind
         };
+        if let Some(rest) = kind.strip_prefix("mcp_toggle:") {
+            let (flag, server) = rest.split_once(':').unwrap_or(("", rest));
+            if !ok {
+                self.settings.error =
+                    Some(error.unwrap_or_else(|| "Settings request failed".into()));
+                self.settings_read_mcp();
+                return;
+            }
+            let list = result.and_then(|v| serde_json::from_value::<McpServerList>(v).ok());
+            self.settings_finish_toggle(flag == "1", server, list);
+            return;
+        }
         if let Some(server) = kind.strip_prefix("mcp_test:") {
             // A failed test shows on its row, never as the page's error.
             let parsed = result
@@ -1872,11 +1923,12 @@ impl AppState {
             }
             "mcp" => {
                 if let Ok(list) = serde_json::from_value::<McpServerList>(val) {
-                    st.mcp_servers = list.servers;
+                    st.mcp_servers = list.servers.into_iter().map(redact_mcp).collect();
                 }
             }
             "mcp_save" => {
                 if let Ok(view) = serde_json::from_value::<McpServerView>(val) {
+                    let view = redact_mcp(view);
                     if let Some(slot) = st.mcp_servers.iter_mut().find(|s| s.id == view.id) {
                         *slot = view;
                     } else {
@@ -2779,25 +2831,51 @@ impl AppState {
 
     // ── MCP servers ────────────────────────────────────────────────────────
 
+    /// Turn a server on or off. Saving replaces the whole record, secrets included, and
+    /// Settings doesn't keep them, so the save waits on a fresh read of the pinned host's
+    /// servers (`settings:mcp_toggle:{0|1}:{id}`) and sends that record back with only
+    /// `enabled` changed: never stale or blank secrets.
     pub fn settings_toggle_mcp(&mut self, id: &str) {
-        if !self.settings.mcp_servers.iter().any(|s| s.id == id) {
+        let Some(enabled) = self
+            .settings
+            .mcp_servers
+            .iter()
+            .find(|s| s.id == id)
+            .map(|s| !s.enabled)
+        else {
             return;
-        }
+        };
         let pin = self.settings.host.pin();
         let Some(path) = self.settings_mcp_write_path(&pin, "/api/mcp-servers") else {
             return;
         };
-        let Some(server) = self.settings.mcp_servers.iter_mut().find(|s| s.id == id) else {
+        if let Some(server) = self.settings.mcp_servers.iter_mut().find(|s| s.id == id) {
+            server.enabled = enabled;
+        }
+        let flag = u8::from(enabled);
+        self.settings_send(NetCommand::HttpGet {
+            id: self
+                .settings
+                .host
+                .fence(&format!("settings:mcp_toggle:{flag}:{id}")),
+            path,
+        });
+    }
+
+    /// The fresh read behind a toggle: save the server as read, with `enabled` set. The reply
+    /// was admitted, so the page still shows the host the toggle was pressed on.
+    fn settings_finish_toggle(&mut self, enabled: bool, id: &str, list: Option<McpServerList>) {
+        let Some(server) = list.and_then(|l| l.servers.into_iter().find(|s| s.id == id)) else {
+            self.settings.error = Some("That server is gone; nothing was changed.".into());
+            self.settings_read_mcp();
             return;
         };
-        server.enabled = !server.enabled;
-        let save = SaveMcpServer {
-            id: Some(server.id.clone()),
-            name: server.name.clone(),
-            enabled: server.enabled,
-            delivery: server.delivery,
-            transport: save_transport(&server.transport),
+        let pin = self.settings.host.pin();
+        let Some(path) = self.settings_mcp_write_path(&pin, "/api/mcp-servers") else {
+            self.settings_read_mcp();
+            return;
         };
+        let save = toggled_save(server, enabled);
         self.settings_send(NetCommand::HttpPost {
             id: self.settings.host.fence("settings:mcp_save"),
             path,
@@ -3168,6 +3246,22 @@ mod tests {
         s.open_tab(Tab::Conversation);
         assert_eq!(s.settings.host.selected(), None);
         assert!(s.settings.mcp_servers.is_empty() && !s.settings.loaded);
+
+        // So does navigation that sets the tab directly, at the next poll; the editor goes too.
+        s.tab = Tab::Settings;
+        s.settings_choose_host(Some("mac-studio".into()));
+        s.settings_on_net_reply("settings:mcp#h3", true, Some(list("mac_srv")), None);
+        s.settings_add_mcp();
+        assert!(!s.settings.mcp_servers.is_empty());
+        assert!(
+            !s.settings_left_behind(),
+            "nothing to drop while Settings shows"
+        );
+        s.tab = Tab::Conversation;
+        assert!(s.settings_left_behind());
+        assert_eq!(s.settings.host.selected(), None);
+        assert!(s.settings.mcp_servers.is_empty() && s.settings.mcp_editor.is_none());
+        assert!(!s.settings_left_behind());
     }
 
     #[test]
@@ -3238,6 +3332,79 @@ mod tests {
         s.settings.mcp_servers = vec![server("local_srv")];
         s.settings_toggle_mcp("local_srv");
         assert!(!s.settings.mcp_servers[0].enabled);
+    }
+
+    #[test]
+    fn mcp_secrets_are_not_kept_and_a_toggle_saves_the_fresh_record() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        let secret = |id: &str| {
+            demo_mcp(
+                id,
+                id,
+                true,
+                McpDelivery::Codemode,
+                McpTransport::Http {
+                    url: "https://example.invalid/mcp".into(),
+                    headers: BTreeMap::from([(
+                        "Authorization".into(),
+                        "Bearer sk-secret-value".into(),
+                    )]),
+                    auth: McpAuth::Oauth,
+                    oauth_client_id: Some("client".into()),
+                    oauth_client_secret: Some("shh-client-secret".into()),
+                    oauth_scopes: None,
+                },
+            )
+        };
+        let list = serde_json::to_value(McpServerList {
+            servers: vec![secret("http_srv"), {
+                let mut stdio = test_server("stdio_srv");
+                if let McpTransport::Stdio { env, .. } = &mut stdio.transport {
+                    env.insert("TOKEN".into(), "sk-secret-value".into());
+                }
+                stdio
+            }],
+            patterm_override_count: 0,
+            redirect: patterm_protocol::mcp_servers::McpRedirect::Origin,
+        })
+        .unwrap();
+        s.settings_on_net_reply("settings:mcp#h0", true, Some(list.clone()), None);
+        let kept = serde_json::to_string(&s.settings.mcp_servers).unwrap();
+        assert!(
+            !kept.contains("sk-secret") && !kept.contains("shh-client"),
+            "{kept}"
+        );
+        assert_eq!(s.settings.mcp_servers.len(), 2);
+        s.settings_on_net_reply(
+            "settings:mcp_save#h0",
+            true,
+            Some(serde_json::to_value(secret("http_srv")).unwrap()),
+            None,
+        );
+        let kept = serde_json::to_string(&s.settings.mcp_servers).unwrap();
+        assert!(!kept.contains("shh-client"), "{kept}");
+
+        // A toggle shows at once; its save carries the freshly read record, secrets intact.
+        s.settings_toggle_mcp("http_srv");
+        assert!(!s.settings.mcp_servers[0].enabled);
+        let save = toggled_save(secret("http_srv"), false);
+        assert!(!save.enabled && save.id.as_deref() == Some("http_srv"));
+        match save.transport {
+            SaveMcpTransport::Http {
+                headers,
+                oauth_client_secret,
+                ..
+            } => {
+                assert_eq!(headers["Authorization"], "Bearer sk-secret-value");
+                assert_eq!(oauth_client_secret.as_deref(), Some("shh-client-secret"));
+            }
+            other => panic!("expected HTTP, got {other:?}"),
+        }
+        // The fresh read is fenced like every MCP reply, and a vanished server saves nothing.
+        s.settings_on_net_reply("settings:mcp_toggle:0:gone#h0", true, Some(list), None);
+        let error = s.settings.error.as_deref().unwrap_or_default();
+        assert!(error.contains("gone"), "{error}");
     }
 
     fn test_server(id: &str) -> McpServerView {
