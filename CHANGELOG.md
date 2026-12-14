@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0-beta.3] - 2026-12-14
+
 ### Added
 
 - Rune's Automations page has Vue's Host select. Choose a connected host that shares its agents to list, edit and delete its automations and read its run reports. Run now runs a connected host's automation on that host, from its own page only. Notifications from that host open its page. Edits go only to the host shown in the dialog, and nothing is sent when it's offline.
