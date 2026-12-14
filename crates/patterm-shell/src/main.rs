@@ -103,6 +103,7 @@ fn main() -> Result<()> {
     let token = format!("{:032x}", rand::random::<u128>());
     let bridge = proxy.clone();
     let title = proxy.clone();
+    let links_parent = window.gtk_window().clone();
     let webview = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(config.server_url.as_str())
         .with_background_color(BACKGROUND)
@@ -120,8 +121,8 @@ fn main() -> Result<()> {
             }
             allowed
         })
-        .with_new_window_req_handler(|url, _features| {
-            desktop::open_in_browser(&url);
+        .with_new_window_req_handler(move |url, _features| {
+            desktop::open_in_browser(&url, &links_parent);
             NewWindowResponse::Deny
         })
         // Assistant voice needs the microphone. Navigation above keeps every
@@ -186,10 +187,6 @@ fn main() -> Result<()> {
             }
             Event::UserEvent(UserEvent::Bridge(Message::WriteClipboard { text })) => {
                 desktop::write_clipboard(&text)
-            }
-            // A link clicked in the Rune client (bridge.js).
-            Event::UserEvent(UserEvent::Bridge(Message::OpenUrl { url })) => {
-                desktop::open_in_browser(&url)
             }
             Event::UserEvent(UserEvent::Bridge(Message::ReadClipboard { id })) => {
                 let reply = clipboard.clone();

@@ -14,7 +14,6 @@ pub enum Message {
     Badge { count: u32 },
     ReadClipboard { id: u64 },
     WriteClipboard { text: String },
-    OpenUrl { url: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,17 +98,72 @@ pub fn write_clipboard(text: &str) {
 
 /// Opens a web or mail link with the desktop's default handler. GIO launches
 /// it directly, never through a shell, and the display's launch context lets
-/// the compositor raise the browser.
-pub fn open_in_browser(url: &str) {
+/// the compositor raise the browser. GIO only reads the `mimeapps.list`
+/// defaults, which many window-manager sessions never set, so `xdg-open`
+/// (what native Rune uses, with `$BROWSER` and its own fallbacks) gets the
+/// link next, as a single argument. When neither can open it, the window says
+/// so and offers the link to copy.
+pub fn open_in_browser(url: &str, parent: &gtk::ApplicationWindow) {
     let Some(url) = external_link(url) else {
         tracing::info!("refused to open a link that is not web or mail");
         return;
     };
     tracing::info!("opening a link in the system browser");
     let context = gtk::gdk::Display::default().and_then(|display| display.app_launch_context());
-    if let Err(error) = gio::AppInfo::launch_default_for_uri(url.as_str(), context.as_ref()) {
-        tracing::warn!(%error, "could not open the link");
-    }
+    let Err(error) = gio::AppInfo::launch_default_for_uri(url.as_str(), context.as_ref()) else {
+        return;
+    };
+    tracing::info!(%error, "no default handler opened the link; trying xdg-open");
+    // `external_link` gives a scheme first, so the argument never reads as an option.
+    let opener = gio::Subprocess::newv(
+        &[
+            std::ffi::OsStr::new("xdg-open"),
+            std::ffi::OsStr::new(url.as_str()),
+        ],
+        gio::SubprocessFlags::STDOUT_SILENCE | gio::SubprocessFlags::STDERR_SILENCE,
+    );
+    let opener = match opener {
+        Ok(opener) => opener,
+        Err(error) => {
+            tracing::warn!(%error, "could not open the link");
+            link_failed(url.as_str(), parent);
+            return;
+        }
+    };
+    let parent = parent.clone();
+    opener.wait_check_async(gio::Cancellable::NONE, move |result| {
+        if let Err(error) = result {
+            tracing::warn!(%error, "could not open the link");
+            link_failed(url.as_str(), &parent);
+        }
+    });
+}
+
+fn link_failed(url: &str, parent: &gtk::ApplicationWindow) {
+    let mail = url.starts_with("mailto:");
+    let dialog = gtk::MessageDialog::new(
+        Some(parent),
+        gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+        gtk::MessageType::Warning,
+        gtk::ButtonsType::None,
+        "Couldn't open the link",
+    );
+    dialog.set_secondary_text(Some(&format!(
+        "No app is set to open {} links, or it didn't start. Copy the link to open it yourself, or set a default {} in your system settings.\n\n{url}",
+        if mail { "mail" } else { "web" },
+        if mail { "mail app" } else { "web browser" },
+    )));
+    dialog.add_button("Close", gtk::ResponseType::Close);
+    dialog.add_button("Copy link", gtk::ResponseType::Accept);
+    dialog.set_default_response(gtk::ResponseType::Accept);
+    let url = url.to_owned();
+    dialog.connect_response(move |dialog, response| {
+        if response == gtk::ResponseType::Accept {
+            write_clipboard(&url);
+        }
+        dialog.close();
+    });
+    dialog.show();
 }
 
 /// The link, normalised, when it is `http:` or `https:` with a host, or
