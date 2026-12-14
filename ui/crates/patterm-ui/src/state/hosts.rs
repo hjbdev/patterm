@@ -61,6 +61,12 @@ impl HostScope {
         true
     }
 
+    /// Keep the host but stop admitting replies to requests sent before now: after a
+    /// reconnect, a reply still owed from the old connection must not land.
+    pub fn refence(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     /// `path` on the chosen host: `?host=<name>` appended, as Vue's `on()`.
     pub fn path(&self, path: &str) -> String {
         on_host(path, self.selected())
