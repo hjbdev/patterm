@@ -41,6 +41,7 @@ use rune_kit::{ComboboxOption, ComboboxState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::hosts::{HostList, HostPin, HostScope};
 use super::{AppState, ConnState, Tab, url_encode_component, uuid};
 use crate::net::NetCommand;
 
@@ -199,6 +200,13 @@ impl SettingsSection {
         }
     }
 
+    /// Whether the page shows the host chosen in Settings' host picker. While a paired host is
+    /// chosen, only these pages are offered (Vue hides `remote: false` pages; a page Rune has not
+    /// wired to the host yet would show, and write, this host's records under its name).
+    pub fn follows_host(self) -> bool {
+        matches!(self, Self::McpServers)
+    }
+
     /// Whether every search term appears in the page's title, group or keywords.
     pub fn matches(self, query: &str) -> bool {
         let hay = format!("{} {} {}", self.label(), self.group(), self.keywords()).to_lowercase();
@@ -218,6 +226,14 @@ pub fn visible_sections(query: &str) -> Vec<SettingsSection> {
     SettingsSection::ALL
         .into_iter()
         .filter(|s| s.matches(query))
+        .collect()
+}
+
+/// [`visible_sections`] for the host Settings shows: on a paired host, only pages that follow it.
+pub fn sections_for_host(query: &str, remote: bool) -> Vec<SettingsSection> {
+    visible_sections(query)
+        .into_iter()
+        .filter(|s| !remote || s.follows_host())
         .collect()
 }
 
@@ -355,6 +371,8 @@ pub struct McpEditor {
     pub target: TextEdit,
     pub delivery: McpDelivery,
     pub error: Option<String>,
+    /// The host the dialog was opened for; its save goes there or nowhere.
+    pub pin: HostPin,
 }
 
 /// A destructive action waiting on the owner's confirmation.
@@ -362,7 +380,7 @@ pub struct McpEditor {
 pub enum SettingsConfirm {
     DeletePreset { id: String, name: String },
     Unpair { host_id: String, name: String },
-    RemoveMcp { id: String, name: String },
+    RemoveMcp { id: String, name: String, pin: HostPin },
 }
 
 /// `GET`/`PUT /api/settings/bots`: the list and the revision the next save sends back.
@@ -563,6 +581,9 @@ pub struct SettingsUiState {
     pub models_refreshing: bool,
     models_loaded: bool,
 
+    /// The host whose settings are shown (`SettingsPage.vue`'s Host select); see `state::hosts`.
+    pub host: HostScope,
+
     // MCP servers
     pub mcp_servers: Vec<McpServerView>,
     pub mcp_editor: Option<McpEditor>,
@@ -635,6 +656,7 @@ impl SettingsUiState {
             catalog: HarnessModelCatalog::default(),
             models_refreshing: false,
             models_loaded: false,
+            host: HostScope::default(),
             mcp_servers: Vec::new(),
             mcp_editor: None,
             mcp_tests: HashMap::new(),
@@ -1377,12 +1399,29 @@ fn set_source_level(n: &mut NotificationSettings, key: &str, level: DeliveryLeve
     *slot = level;
 }
 
-/// The request a server's Test sends; its reply comes back as `settings:mcp_test:{id}`.
-fn mcp_test_command(id: &str) -> NetCommand {
+/// The request a server's Test sends to `path` (from [`AppState::host_write_path`]); its reply
+/// comes back as `settings:mcp_test:{id}`, fenced to the host choice.
+fn mcp_test_command(scope: &HostScope, id: &str, path: String) -> NetCommand {
     NetCommand::HttpPost {
-        id: format!("settings:mcp_test:{id}"),
-        path: format!("/api/mcp-servers/{}/test", url_encode_component(id)),
+        id: scope.fence(&format!("settings:mcp_test:{id}")),
+        path,
         body: Some(json!({})),
+    }
+}
+
+/// `/api/mcp-servers/{id}/test` for a server.
+fn mcp_test_path(id: &str) -> String {
+    format!("/api/mcp-servers/{}/test", url_encode_component(id))
+}
+
+/// The MCP server list of the host Settings shows (`useMcpServers(host)`), fenced to that
+/// choice so a reply from an earlier host never lands. The reply carries server env, headers
+/// and OAuth settings: it is held only in `mcp_servers`, never logged or saved, and is dropped
+/// when the host changes or Settings is left.
+fn mcp_read_command(scope: &HostScope) -> NetCommand {
+    NetCommand::HttpGet {
+        id: scope.fence("settings:mcp"),
+        path: scope.path("/api/mcp-servers"),
     }
 }
 
@@ -1442,8 +1481,75 @@ impl AppState {
         });
     }
 
+    fn settings_read_mcp(&self) {
+        self.settings_send(mcp_read_command(&self.settings.host));
+    }
+
+    /// Where an MCP write opened for `pin` goes, or `None` after refusing it: the page moved to
+    /// another host since, or the pinned paired host (or this connection) is down. A refused
+    /// write never falls back to this host and leaves what the page shows untouched.
+    fn settings_mcp_write_path(&mut self, pin: &HostPin, path: &str) -> Option<String> {
+        let remote_down = pin.host.is_some() && !self.settings_live();
+        let target = self
+            .host_write_path(HostList::Connected, &self.settings.host, pin, path)
+            .filter(|_| !remote_down);
+        if target.is_none() {
+            self.settings.error = Some(match pin.host.as_deref() {
+                Some(h) if self.settings.host.holds(pin) => {
+                    format!("{h} isn't connected, so nothing was changed.")
+                }
+                _ => "Settings moved to another host, so nothing was changed.".into(),
+            });
+        }
+        target
+    }
+
+    /// Choose the host Settings shows (`SettingsPage.vue` `selectHost`). A change drops the
+    /// previous host's MCP servers and test results, closes MCP dialogs pinned to it, clears the
+    /// search and leaves a page that doesn't follow the host, then reads the new host's servers.
+    pub fn settings_choose_host(&mut self, host: Option<String>) {
+        if !self.settings.host.select(host) {
+            return;
+        }
+        self.settings_drop_host_data();
+        let remote = self.settings.host.selected().is_some();
+        if remote {
+            self.settings.search = TextEdit::new("");
+            if !self.settings.section.follows_host() {
+                self.settings.section = SettingsSection::McpServers;
+            }
+            self.ensure_hosts_loaded();
+        }
+        self.settings_read_mcp();
+    }
+
+    /// Forget what the chosen host's pages hold, MCP secrets included, and close their dialogs.
+    fn settings_drop_host_data(&mut self) {
+        let st = &mut self.settings;
+        st.mcp_servers.clear();
+        st.mcp_tests.clear();
+        st.mcp_editor = None;
+        if matches!(st.confirm, Some(SettingsConfirm::RemoveMcp { .. })) {
+            st.confirm = None;
+        }
+        st.error = None;
+    }
+
+    /// Leaving Settings returns it to this host, as Vue's page does when unmounted, and drops a
+    /// paired host's MCP servers; the next visit reads this host's settings again.
+    pub(crate) fn settings_on_leave(&mut self) {
+        if self.settings.host.selected().is_some() {
+            self.settings.host.select(None);
+            self.settings_drop_host_data();
+            self.settings.loaded = false;
+        }
+    }
+
     /// Open Settings on a page.
     pub fn open_settings(&mut self, section: SettingsSection) {
+        if !section.follows_host() {
+            self.settings_choose_host(None);
+        }
         self.settings.section = section;
         self.settings.mobile_list_open = false;
         self.open_tab(Tab::Settings);
@@ -1497,7 +1603,7 @@ impl AppState {
         self.settings_get("harnesses", "/api/harnesses");
         self.settings_get("presets", "/api/settings/harness-presets");
         self.settings_get("models", "/api/harnesses/models");
-        self.settings_get("mcp", "/api/mcp-servers");
+        self.settings_read_mcp();
         self.settings_get("hosts", "/api/hosts");
         self.settings_get("notifications", "/api/settings/notifications");
         self.settings_get("auto_summaries", "/api/settings/auto-summaries");
@@ -1507,6 +1613,12 @@ impl AppState {
 
     /// A new connection reads settings again.
     pub(crate) fn settings_on_connected(&mut self) {
+        // Nothing sent before the drop may land. A paired host's page also forgets its servers
+        // (and their secrets) and closes its MCP dialogs, so nothing typed before replays.
+        self.settings.host.refence();
+        if self.settings.host.selected().is_some() {
+            self.settings_drop_host_data();
+        }
         self.settings.loaded = false;
         self.settings.appearance_loaded = false;
         self.settings.appearance_saving = false;
@@ -1579,8 +1691,9 @@ impl AppState {
             self.settings_get("idle_compaction", "/api/settings/idle-compaction");
             self.settings_get("remote", "/api/access/remote");
         }
-        if mcp_changed {
-            self.settings_get("mcp", "/api/mcp-servers");
+        // This host's change event says nothing about a paired host's servers.
+        if mcp_changed && self.settings.host.selected().is_none() {
+            self.settings_read_mcp();
         }
     }
 
@@ -1592,6 +1705,18 @@ impl AppState {
         error: Option<String>,
     ) {
         let kind = id.strip_prefix("settings:").unwrap_or(id);
+        // MCP requests are fenced to the host choice; drop a reply from before a host change
+        // or reconnect, and any unfenced MCP reply.
+        let kind = if kind.contains("#h") {
+            match self.settings.host.admit(kind) {
+                Some(base) => base,
+                None => return,
+            }
+        } else if kind.starts_with("mcp") {
+            return;
+        } else {
+            kind
+        };
         let mut reload = false;
         let kind = if let Some((op @ ("appearance" | "appearance_save"), generation)) =
             kind.split_once(':')
@@ -1655,7 +1780,7 @@ impl AppState {
                 }
                 "bots_save" => self.settings_get("bots", "/api/settings/bots"),
                 "presets_save" => self.settings_get("presets", "/api/settings/harness-presets"),
-                "mcp_save" | "mcp_delete" => self.settings_get("mcp", "/api/mcp-servers"),
+                "mcp_save" | "mcp_delete" => self.settings_read_mcp(),
                 "unpair" => self.settings_get("hosts", "/api/hosts"),
                 "appearance_save" => self.read_appearance(),
                 "notifications_save" => {
@@ -1672,7 +1797,7 @@ impl AppState {
             return;
         }
         if kind == "mcp_delete" {
-            self.settings_get("mcp", "/api/mcp-servers");
+            self.settings_read_mcp();
             return;
         }
         if ok && kind.ends_with("_save") && self.tab == super::Tab::Settings {
@@ -2655,6 +2780,13 @@ impl AppState {
     // ── MCP servers ────────────────────────────────────────────────────────
 
     pub fn settings_toggle_mcp(&mut self, id: &str) {
+        if !self.settings.mcp_servers.iter().any(|s| s.id == id) {
+            return;
+        }
+        let pin = self.settings.host.pin();
+        let Some(path) = self.settings_mcp_write_path(&pin, "/api/mcp-servers") else {
+            return;
+        };
         let Some(server) = self.settings.mcp_servers.iter_mut().find(|s| s.id == id) else {
             return;
         };
@@ -2667,8 +2799,8 @@ impl AppState {
             transport: save_transport(&server.transport),
         };
         self.settings_send(NetCommand::HttpPost {
-            id: "settings:mcp_save".into(),
-            path: "/api/mcp-servers".into(),
+            id: self.settings.host.fence("settings:mcp_save"),
+            path,
             body: serde_json::to_value(save).ok(),
         });
     }
@@ -2707,10 +2839,14 @@ impl AppState {
                 .insert(id.to_owned(), McpTestState::Done(result));
             return;
         }
+        let pin = self.settings.host.pin();
+        let Some(path) = self.settings_mcp_write_path(&pin, &mcp_test_path(id)) else {
+            return;
+        };
         self.settings
             .mcp_tests
             .insert(id.to_owned(), McpTestState::Running);
-        self.settings_send(mcp_test_command(id));
+        self.settings_send(mcp_test_command(&self.settings.host, id, path));
     }
 
     pub fn settings_add_mcp(&mut self) {
@@ -2720,6 +2856,7 @@ impl AppState {
             target: TextEdit::new(""),
             delivery: McpDelivery::Codemode,
             error: None,
+            pin: self.settings.host.pin(),
         });
     }
 
@@ -2791,6 +2928,11 @@ impl AppState {
             }
         };
         let delivery = ed.delivery;
+        let pin = ed.pin.clone();
+        let Some(path) = self.settings_mcp_write_path(&pin, "/api/mcp-servers") else {
+            self.settings.mcp_editor = None;
+            return;
+        };
         self.settings.mcp_editor = None;
         let pending_id = if self.settings_live() {
             format!("pending_{}", uuid::new_v4())
@@ -2816,8 +2958,8 @@ impl AppState {
             transport,
         };
         self.settings_send(NetCommand::HttpPost {
-            id: "settings:mcp_save".into(),
-            path: "/api/mcp-servers".into(),
+            id: self.settings.host.fence("settings:mcp_save"),
+            path,
             body: serde_json::to_value(save).ok(),
         });
     }
@@ -2844,11 +2986,15 @@ impl AppState {
                     path: format!("/api/hosts/peers/{}", url_encode_component(&host_id)),
                 });
             }
-            Some(SettingsConfirm::RemoveMcp { id, .. }) => {
+            Some(SettingsConfirm::RemoveMcp { id, pin, .. }) => {
+                let path = format!("/api/mcp-servers/{}", url_encode_component(&id));
+                let Some(path) = self.settings_mcp_write_path(&pin, &path) else {
+                    return;
+                };
                 self.settings.mcp_servers.retain(|s| s.id != id);
                 self.settings_send(NetCommand::HttpDelete {
-                    id: "settings:mcp_delete".into(),
-                    path: format!("/api/mcp-servers/{}", url_encode_component(&id)),
+                    id: self.settings.host.fence("settings:mcp_delete"),
+                    path,
                 });
             }
             None => {}
@@ -2900,9 +3046,10 @@ mod tests {
 
     #[test]
     fn mcp_test_posts_to_the_server_and_shows_tools_or_the_error() {
-        match mcp_test_command("mcp linear") {
+        let here = HostScope::default();
+        match mcp_test_command(&here, "mcp linear", mcp_test_path("mcp linear")) {
             NetCommand::HttpPost { id, path, body } => {
-                assert_eq!(id, "settings:mcp_test:mcp linear");
+                assert_eq!(id, "settings:mcp_test:mcp linear#h0");
                 assert_eq!(path, "/api/mcp-servers/mcp%20linear/test");
                 assert_eq!(body, Some(json!({})));
             }
@@ -2922,7 +3069,7 @@ mod tests {
         );
 
         s.settings_on_net_reply(
-            "settings:mcp_test:mcp_linear",
+            "settings:mcp_test:mcp_linear#h0",
             true,
             Some(json!({ "ok": true, "tools": ["list_issues", "get_issue"], "error": null })),
             None,
@@ -2932,7 +3079,7 @@ mod tests {
         assert_eq!(done.title().as_deref(), Some("list_issues, get_issue"));
 
         s.settings_on_net_reply(
-            "settings:mcp_test:mcp_fs",
+            "settings:mcp_test:mcp_fs#h0",
             true,
             Some(json!({ "ok": false, "tools": [], "error": "spawn npx ENOENT" })),
             None,
@@ -2944,7 +3091,7 @@ mod tests {
 
         // A failed request marks only its row, never the page.
         s.settings_on_net_reply(
-            "settings:mcp_test:mcp_sentry",
+            "settings:mcp_test:mcp_sentry#h0",
             false,
             None,
             Some("HTTP 502".into()),
@@ -2963,6 +3110,158 @@ mod tests {
             .summary(),
             Some((true, "OK · 1 tool".into()))
         );
+    }
+
+    #[test]
+    fn mcp_servers_follow_the_chosen_host_and_drop_stale_replies() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        let list = test_server_list;
+
+        // This host: no ?host=, and the read is fenced to the first generation.
+        match mcp_read_command(&s.settings.host) {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(id, "settings:mcp#h0");
+                assert_eq!(path, "/api/mcp-servers");
+            }
+            other => panic!("expected a GET, got {other:?}"),
+        }
+
+        // Choosing a paired host drops this host's servers, tests and MCP dialogs, clears the
+        // search and leaves a page that doesn't follow the host.
+        s.settings_on_net_reply("settings:mcp#h0", true, Some(list("local_srv")), None);
+        assert_eq!(s.settings.mcp_servers.len(), 1);
+        s.settings
+            .mcp_tests
+            .insert("local_srv".into(), McpTestState::Running);
+        s.settings_add_mcp();
+        s.settings.section = SettingsSection::Appearance;
+        s.settings.search = TextEdit::new("font");
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.mcp_servers.is_empty() && s.settings.mcp_tests.is_empty());
+        assert!(s.settings.mcp_editor.is_none());
+        assert_eq!(s.settings.section, SettingsSection::McpServers);
+        assert!(s.settings.search.text.is_empty());
+        match mcp_read_command(&s.settings.host) {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(id, "settings:mcp#h1");
+                assert_eq!(path, "/api/mcp-servers?host=mac-studio");
+            }
+            other => panic!("expected a GET, got {other:?}"),
+        }
+        assert_eq!(
+            sections_for_host("", true),
+            vec![SettingsSection::McpServers]
+        );
+        assert_eq!(sections_for_host("", false), SettingsSection::ALL.to_vec());
+
+        // A late reply for this host, fenced or not, never lands on the paired host's page.
+        s.settings_on_net_reply("settings:mcp#h0", true, Some(list("local_srv")), None);
+        s.settings_on_net_reply("settings:mcp", true, Some(list("local_srv")), None);
+        s.settings_on_net_reply("settings:mcp_test:local_srv#h0", true, None, None);
+        assert!(s.settings.mcp_servers.is_empty() && s.settings.mcp_tests.is_empty());
+        s.settings_on_net_reply("settings:mcp#h1", true, Some(list("mac_srv")), None);
+        assert_eq!(s.settings.mcp_servers[0].id, "mac_srv");
+
+        // Leaving Settings returns it to this host and forgets the paired host's servers.
+        s.open_tab(Tab::Conversation);
+        assert_eq!(s.settings.host.selected(), None);
+        assert!(s.settings.mcp_servers.is_empty() && !s.settings.loaded);
+    }
+
+    #[test]
+    fn mcp_writes_go_only_to_the_pinned_connected_host() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        let server = test_server;
+
+        // A dialog pinned before a host change refuses its write; nothing changes locally.
+        s.settings.mcp_servers = vec![server("local_srv")];
+        s.settings_ask(SettingsConfirm::RemoveMcp {
+            id: "local_srv".into(),
+            name: "local".into(),
+            pin: s.settings.host.pin(),
+        });
+        let stale = s.settings.confirm.clone();
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(
+            s.settings.confirm.is_none(),
+            "a host change closes the dialog"
+        );
+        s.settings.mcp_servers = vec![server("mac_srv")];
+        s.settings.confirm = stale;
+        s.settings_run_confirm();
+        assert_eq!(s.settings.mcp_servers.len(), 1);
+        let error = s.settings.error.as_deref().unwrap_or_default();
+        assert!(error.contains("another host"), "{error}");
+
+        // An editor opened for mac-studio and saved after the host changed adds nothing.
+        s.settings.error = None;
+        s.settings_add_mcp();
+        let editor = s.settings.mcp_editor.take();
+        s.settings_choose_host(None);
+        s.settings.mcp_editor = editor;
+        if let Some(ed) = s.settings.mcp_editor.as_mut() {
+            ed.name = TextEdit::new("late");
+            ed.target = TextEdit::new("https://example.invalid/mcp");
+        }
+        s.settings_apply_mcp_editor();
+        assert!(s.settings.mcp_servers.is_empty() && s.settings.mcp_editor.is_none());
+        assert!(s.settings.error.is_some());
+
+        // An offline paired host refuses toggle and Test rather than falling back to this host.
+        s.settings_choose_host(Some("travel-laptop".into()));
+        s.settings.mcp_servers = vec![server("laptop_srv")];
+        s.settings_toggle_mcp("laptop_srv");
+        assert!(
+            s.settings.mcp_servers[0].enabled,
+            "the toggle is not applied"
+        );
+        s.settings_test_mcp("laptop_srv");
+        assert!(s.settings.mcp_tests.is_empty());
+        let error = s.settings.error.as_deref().unwrap_or_default();
+        assert!(error.contains("travel-laptop isn't connected"), "{error}");
+
+        // A reconnect keeps the host but voids replies from before it, forgets the host's
+        // servers and closes its MCP dialogs.
+        let before = s.settings.host.fence("settings:mcp");
+        s.settings_add_mcp();
+        s.settings_on_connected();
+        assert_eq!(s.settings.host.selected(), Some("travel-laptop"));
+        assert!(s.settings.mcp_servers.is_empty() && s.settings.mcp_editor.is_none());
+        s.settings_on_net_reply(&before, true, Some(test_server_list("old")), None);
+        assert!(s.settings.mcp_servers.is_empty());
+
+        // This host still writes as before.
+        s.settings_choose_host(None);
+        s.settings.mcp_servers = vec![server("local_srv")];
+        s.settings_toggle_mcp("local_srv");
+        assert!(!s.settings.mcp_servers[0].enabled);
+    }
+
+    fn test_server(id: &str) -> McpServerView {
+        demo_mcp(
+            id,
+            id,
+            true,
+            McpDelivery::Codemode,
+            McpTransport::Stdio {
+                command: "true".into(),
+                args: Vec::new(),
+                env: BTreeMap::new(),
+            },
+        )
+    }
+
+    fn test_server_list(id: &str) -> Value {
+        use patterm_protocol::mcp_servers::McpRedirect;
+        serde_json::to_value(McpServerList {
+            servers: vec![test_server(id)],
+            patterm_override_count: 0,
+            redirect: McpRedirect::Origin,
+        })
+        .unwrap()
     }
 
     #[test]

@@ -965,6 +965,10 @@ impl AppState {
             // One terminal surface at a time: the full page replaces the drawer.
             self.shell.terminal_drawer_open = false;
         }
+        if (self.tab == Tab::Settings) != (tab == Tab::Settings) {
+            // Settings opens on this host; a paired host's MCP servers don't outlive the page.
+            self.settings_on_leave();
+        }
         self.tab = tab;
         self.sync_gallery();
         self.shell.notification_tray_open = false;

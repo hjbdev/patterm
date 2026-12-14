@@ -22,12 +22,13 @@ use crate::ds::{self, faces, icons, r, status_label_palette, sz, ty};
 use patterm_protocol::auto_summaries::{SUMMARY_INTERVALS, SummaryProvider};
 use rune::{Key, KeyEvent, Tx};
 
+use crate::state::hosts::HostList;
 use crate::state::settings::{
     BotScope, CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, CUSTOM_MODEL, IDLE_COMPACTION_HARNESSES,
     LICENCE_TEXT, McpKind, McpTestState, NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm,
     SettingsSection, TERMINAL_FONTS, UI_FONTS, bounded_value, harness_label, idle_compaction_on,
-    idle_minutes_for, patterm_version, purview_label, remote_mode_label, source_level,
-    tailscale_url, visible_sections, wire_name,
+    idle_minutes_for, patterm_version, purview_label, remote_mode_label, sections_for_host,
+    source_level, tailscale_url, wire_name,
 };
 use crate::state::{AppState, ConnState, StatusLabelEntry};
 
@@ -109,7 +110,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                         .pb(40.0)
                         .gap(PAGE_GAP)
                         .items_start()
-                        .child(nav_rail(s, k))
+                        .child(nav_rail(s, k, layer))
                         .child(
                             col()
                                 .key("settings-content")
@@ -135,7 +136,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
         .h_full()
         .fill(c.surface)
         .on_key_preview(slash_focuses_search)
-        .children(mobile.then(|| header(s, true)))
+        .children(mobile.then(|| header(s, true, k, layer)))
         .child(body)
 }
 
@@ -155,7 +156,7 @@ fn slash_focuses_search(st: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
 /// Every matching page stacked, or a no-results note (`SettingsPage.vue` search mode).
 fn search_results(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
     let c = ds::c();
-    let hits = visible_sections(&s.settings.search.text);
+    let hits = shown_sections(s);
     if hits.is_empty() {
         return col()
             .key("settings-search-empty")
@@ -239,7 +240,31 @@ fn search_field(s: &AppState, k: &Kit) -> El {
     field.build(k).key("settings-search").w_full()
 }
 
-fn header(s: &AppState, mobile: bool) -> El {
+/// The rail's pages for the search and the chosen host: a paired host offers only the pages
+/// that follow it.
+fn shown_sections(s: &AppState) -> Vec<SettingsSection> {
+    sections_for_host(
+        &s.settings.search.text,
+        s.settings.host.selected().is_some(),
+    )
+}
+
+/// `SettingsPage.vue`'s Host select: This host, each connected paired host, and the chosen
+/// host marked offline. `None` without paired hosts.
+fn settings_host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
+    components::host_picker(
+        "settings-host",
+        s,
+        HostList::Connected,
+        &s.settings.host,
+        |st: &mut AppState| &mut st.settings.host,
+        |st: &mut AppState, host, _: &mut Tx| st.settings_choose_host(host),
+        k,
+        layer,
+    )
+}
+
+fn header(s: &AppState, mobile: bool, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = ds::c();
     let in_page = mobile && !s.settings.mobile_list_open;
     let mut bar = row()
@@ -283,6 +308,7 @@ fn header(s: &AppState, mobile: bool) -> El {
             .min_w(0.0)
             .truncate(),
     )
+    .children(settings_host_picker(s, k, layer))
     .children(conn_hint(s).map(|hint| {
         text(hint)
             .font(ty::caption())
@@ -301,12 +327,12 @@ fn conn_hint(s: &AppState) -> Option<&'static str> {
 
 // ── Navigation ────────────────────────────────────────────────────────────
 
-fn nav_rail(s: &AppState, k: &Kit) -> El {
+fn nav_rail(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = ds::c();
     // `sm:gap-0`: items sit flush; group headings carry the spacing.
     let mut list = col().w_full().gap(0.0);
     let mut last_group = "";
-    for section in visible_sections(&s.settings.search.text) {
+    for section in shown_sections(s) {
         if section.group() != last_group {
             let first = last_group.is_empty();
             last_group = section.group();
@@ -334,6 +360,7 @@ fn nav_rail(s: &AppState, k: &Kit) -> El {
         .fill(c.surface)
         .border_sides([0.0, 1.0, 0.0, 0.0], Color::WHITE.alpha(0.05))
         .sticky_top(0.0)
+        .children(settings_host_picker(s, k, layer))
         .child(search_field(s, k))
         .child(list)
 }
@@ -453,7 +480,7 @@ fn mobile_list(s: &AppState, k: &Kit) -> El {
             .pb(4.0)
             .child(search_field(s, k)),
     );
-    let sections = visible_sections(&s.settings.search.text);
+    let sections = shown_sections(s);
     if sections.is_empty() {
         list = list.child(
             text(format!(
@@ -1821,9 +1848,11 @@ fn mcp_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                     )
                     .key(format!("settings-mcp-test-{}", srv.id)),
                     forms::xs_ghost_danger_button("Remove", move |st: &mut AppState| {
+                        let pin = st.settings.host.pin();
                         st.settings_ask(SettingsConfirm::RemoveMcp {
                             id: rm_id.clone(),
                             name: rm_name.clone(),
+                            pin,
                         })
                     }),
                 ],
@@ -3145,7 +3174,11 @@ fn mcp_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         .children(error_line(&ed.error));
     components::modal_dialog(
         "mcp-dialog",
-        "Add MCP server",
+        // The host it saves to stays in view: the dialog is pinned to it.
+        match ed.pin.host.as_deref() {
+            Some(host) => format!("Add MCP server to {host}"),
+            None => "Add MCP server".to_owned(),
+        },
         Some("Headers, environment and sign-in can be set once it is saved.".into()),
         true,
         dialog_width(mobile),
@@ -3177,8 +3210,11 @@ fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             "Its agents stop showing here, and project links between the hosts are removed on both.".to_owned(),
             "Unpair",
         ),
-        SettingsConfirm::RemoveMcp { name, .. } => (
-            format!("Remove {name}?"),
+        SettingsConfirm::RemoveMcp { name, pin, .. } => (
+            match pin.host.as_deref() {
+                Some(host) => format!("Remove {name} from {host}?"),
+                None => format!("Remove {name}?"),
+            },
             "Agents launched from now on can't reach it. Its saved sign-in and tool permissions are deleted.".to_owned(),
             "Remove",
         ),
