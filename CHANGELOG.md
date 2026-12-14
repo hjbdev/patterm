@@ -10,6 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Links clicked in the Linux desktop app open even when no default browser is set for GIO, as on many window-manager setups: the app falls back to `xdg-open`, which also reads `$BROWSER`. Mail links open in your mail app. When nothing can open a link, the app says so and offers to copy it instead of failing silently.
+- The Linux release installer now reads `patterm.service` to find the build that is running. A Rust build installed from a checkout moves into the release layout with `--update`, keeping its data, port and origin; a stale TypeScript `current` link or a missing `.patterm-rust` marker no longer makes it look like a TypeScript install, and `--migrate` refuses instead of importing Rust data as TypeScript. Before anything is stopped, the installer checks that the running server, data directory and port match the unit and settings. It refuses a build newer than the release, including pre-releases. It leaves the old build in place, saves its unit and settings as `*.pre-release-backup`, and puts everything back if the update fails before the new server starts.
+- Release updates keep the `HOME`, `SHELL` and `PATH` that `patterm.service` was installed with, instead of taking them from whichever shell or agent ran the installer. The installer also refuses to run inside `patterm.service`, which it has to stop.
+- `patterm --version` prints the version instead of opening the desktop app, from the release launcher, the source launcher and the desktop shell itself.
+- The installers replace the `patterm` launcher link and desktop entry by renaming over them, never by writing through to the file they pointed at.
 
 ## [0.9.0-beta.2] - 2026-12-14
 

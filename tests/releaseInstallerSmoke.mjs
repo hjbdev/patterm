@@ -256,102 +256,118 @@ test('the release installer verifies, swaps versions, updates the service, and u
   }
 });
 
+// A signed Rust release, its rendered installer and fakes for systemd, curl
+// and minisign, all under root. Nothing touches the real services or network.
+function rustReleaseKit(root) {
+  const key = signer();
+  const releases = path.join(root, 'releases');
+  const home = path.join(root, 'home');
+  const share = path.join(root, 'share');
+  const configHome = path.join(root, 'config');
+  const bin = path.join(root, 'bin');
+  const calls = path.join(root, 'calls');
+  fs.mkdirSync(bin, { recursive: true });
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(share, { recursive: true });
+  const executable = (file, script) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `#!/bin/bash\n${script}\n`, { mode: 0o755 }); };
+  executable(path.join(bin, 'systemctl'), 'echo "systemctl $*" >> "$CALLS"\ncase "$2" in is-active) exit "${ACTIVE:-3}" ;; is-failed) exit "${FAILED:-1}" ;; cat) exit 0 ;; show) echo "${MAIN_PID:-}" ;; esac\nexit 0');
+  executable(path.join(bin, 'curl'), 'echo "curl $*" >> "$CALLS"\ncase "$*" in *file://*) exec /usr/bin/curl "$@" ;; esac\n[[ -z "${HEALTH_FAIL:-}" ]] || exit 1\nexit 0');
+  executable(path.join(bin, 'minisign'), `echo "minisign $*" >> "$CALLS"\nwhile (( $# )); do case "$1" in -P) key="$2"; shift ;; -m) file="$2"; shift ;; -x) sig="$2"; shift ;; esac; shift; done\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve('scripts/release/verify-minisign.mjs'))} "$key" "$file" "$sig" >/dev/null`);
+  const keyFile = path.join(root, 'minisign.pub');
+  fs.writeFileSync(keyFile, `untrusted comment: test\n${key.publicKey}\n`);
+  const installer = path.join(root, 'install-rust.sh');
+  fs.writeFileSync(installer, execFileSync('scripts/release/render-installer.sh', ['example/patterm', keyFile, 'scripts/release/install-rust.sh']));
+  assert.doesNotMatch(fs.readFileSync(installer, 'utf8'), /@PATTERM_REPO@|@MINISIGN_PUBLIC_KEY@/);
+
+  // A stand-in for the real server: it checks the same signed inputs and
+  // writes the same service files, without touching systemd or the network.
+  const server = `#!/bin/bash
+set -e
+case "$1" in
+verify-release)
+  while (( $# )); do case "$1" in --manifest) manifest="$2"; shift ;; --signature) signature="$2"; shift ;; --sha256) sha="$2"; shift ;; --archive) archive="$2"; shift ;; --version) version="$2"; shift ;; --platform) platform="$2"; shift ;; --arch) arch="$2"; shift ;; --public-key) key="$2"; shift ;; esac; shift; done
+  [[ "$(basename "$archive")" == "patterm-$version-$platform-$arch.tar.gz" ]] || { echo "bad name" >&2; exit 1; }
+  [[ "$(sha256sum "$archive" | cut -d' ' -f1)" == "$sha" ]] || { echo "bad sha" >&2; exit 1; }
+  ${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve('scripts/release/verify-minisign.mjs'))} "$(tail -n 1 "$key")" "$manifest" "$signature" >/dev/null
+  ;;
+install-service)
+  port="8787"
+  origin="http://127.0.0.1:8787"
+  data="\${PATTERM_DATA_DIR:-$HOME/.local/share/patterm-server}"
+  while (( $# )); do case "$1" in --output-dir) out="$2"; shift ;; --data-dir) data="$2"; shift ;; --port) port="$2"; shift ;; --public-origin) origin="$2"; shift ;; esac; shift; done
+  if [[ -n "\${INSTALL_SERVICE_FAIL:-}" ]]; then echo "synthetic install-service failure" >&2; exit 1; fi
+  # Like default_app_root: the install root, named through current when it is the release current names.
+  root="$(dirname "$(dirname "$(dirname "$0")")")"
+  if [[ "$(basename "$(dirname "$root")")" == versions && "$(realpath -e "$(dirname "$(dirname "$root")")/current" 2>/dev/null)" == "$(realpath -e "$root")" ]]; then
+    root="$(dirname "$(dirname "$root")")/current"
+  fi
+  mkdir -p "$out"
+  printf '[Service]\\nWorkingDirectory=%s\\nEnvironmentFile=%s/patterm.env\\nExecStart="%s/target/release/patterm-server"\\n' "$root" "$out" "$root" > "$out/patterm.service"
+  printf 'HOME="%s"\\nSHELL="%s"\\nPATH="%s"\\nPATTERM_PORT="%s"\\nPATTERM_PUBLIC_ORIGIN="%s"\\nPATTERM_DATA_DIR="%s"\\n' "$HOME" "\${SHELL:-}" "$PATH" "$port" "$origin" "$data" > "$out/patterm.env"
+  ;;
+import)
+  echo "import $*" >> "$CALLS"
+  echo "import-env PATTERM_DATA_DIR=\${PATTERM_DATA_DIR:-}" >> "$CALLS"
+  if [[ -n "\${IMPORT_FAIL:-}" ]]; then echo "synthetic import failure" >&2; exit 1; fi
+  src="$2"; dst="$3"
+  mkdir -p "$dst"
+  printf 'rust-migrated' > "$dst/app.db"
+  mv "$src" "\${src}.ts-backup-20261207-120000"
+  mv "$dst" "$src"
+  ;;
+*) echo "unexpected server command: $*" >&2; exit 1 ;;
+esac
+`;
+  const release = (version) => {
+    const directory = path.join(releases, version);
+    const name = `patterm-${version}-linux-${arch}`;
+    const stage = path.join(root, 'stage', name);
+    for (const [file, contents] of [
+      ['BUILD', `version=${version}\ncommit=${'a'.repeat(40)}\n`],
+      ['scripts/patterm.sh', '#!/bin/bash\nexit 0\n'],
+      ['scripts/install-release.sh', fs.readFileSync(installer)],
+      ['scripts/minisign.pub', fs.readFileSync(keyFile)],
+      ['target/release/patterm-server', server],
+      ['target/release/patterm-host', '#!/bin/bash\nexit 0\n'],
+      ['target/release/patterm-shell', '#!/bin/bash\nexit 0\n'],
+      ['target/release/patterm-mcp', '#!/bin/bash\nexit 0\n']
+    ]) {
+      fs.mkdirSync(path.dirname(path.join(stage, file)), { recursive: true });
+      fs.writeFileSync(path.join(stage, file), contents, { mode: file.startsWith('target/release/') || file === 'scripts/patterm.sh' ? 0o755 : 0o644 });
+    }
+    fs.mkdirSync(directory, { recursive: true });
+    execFileSync('tar', ['-czf', path.join(directory, `${name}.tar.gz`), '-C', path.dirname(stage), name]);
+    fs.rmSync(path.dirname(stage), { recursive: true });
+    const tarball = path.join(directory, `${name}.tar.gz`);
+    const sha = crypto.createHash('sha256').update(fs.readFileSync(tarball)).digest('hex');
+    fs.writeFileSync(`${tarball}.sha256`, `${sha}  ${name}.tar.gz\n`);
+    const manifest = { version, prerelease: false, commit: 'a'.repeat(40), published_at: '2026-10-14T00:00:00Z', [`linux-${arch}`]: `${name}.tar.gz`, [`linux-${arch}-sha256`]: sha };
+    const body = `${JSON.stringify(manifest, null, 2)}\n`;
+    fs.writeFileSync(path.join(directory, 'manifest.json'), body);
+    fs.writeFileSync(path.join(directory, 'manifest.json.minisig'), key.sign(Buffer.from(body), `patterm ${version}`));
+    return { directory, tarball, sha, manifest: path.join(directory, 'manifest.json'), signature: path.join(directory, 'manifest.json.minisig') };
+  };
+  const runInstaller = async (releaseUrl, args = [], extra = {}) => {
+    fs.writeFileSync(calls, '');
+    const result = await run('bash', [installer, ...args], {
+      PATH: `${bin}:/usr/bin:/bin`, HOME: home, XDG_DATA_HOME: share, XDG_CONFIG_HOME: configHome,
+      CALLS: calls, TEST_ROOT: root, PATTERM_RELEASE_URL: releaseUrl, ...extra
+    });
+    return { ...result, calls: fs.readFileSync(calls, 'utf8') };
+  };
+  return { release, runInstaller, calls, installer, bin };
+}
+
 test('the Rust installer verifies, switches, updates in place, and refuses unsafe recovery', { skip: linuxOnly || !arch }, async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-rust-release-'));
   try {
-    const key = signer();
+    const { release, runInstaller, calls } = rustReleaseKit(root);
     const releases = path.join(root, 'releases');
-    const home = path.join(root, 'home');
     const share = path.join(root, 'share');
+    const home = path.join(root, 'home');
     const configHome = path.join(root, 'config');
-    const bin = path.join(root, 'bin');
-    const calls = path.join(root, 'calls');
-    fs.mkdirSync(bin, { recursive: true });
-    fs.mkdirSync(home, { recursive: true });
-    fs.mkdirSync(share, { recursive: true });
-    const executable = (file, script) => { fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, `#!/bin/bash\n${script}\n`, { mode: 0o755 }); };
-    executable(path.join(bin, 'systemctl'), 'echo "systemctl $*" >> "$CALLS"\ncase "$2" in is-active) exit "${ACTIVE:-3}" ;; is-failed) exit "${FAILED:-1}" ;; cat) exit 0 ;; esac\nexit 0');
-    executable(path.join(bin, 'curl'), 'echo "curl $*" >> "$CALLS"\ncase "$*" in *file://*) exec /usr/bin/curl "$@" ;; esac\n[[ -z "${HEALTH_FAIL:-}" ]] || exit 1\nexit 0');
-    executable(path.join(bin, 'minisign'), `echo "minisign $*" >> "$CALLS"\nwhile (( $# )); do case "$1" in -P) key="$2"; shift ;; -m) file="$2"; shift ;; -x) sig="$2"; shift ;; esac; shift; done\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve('scripts/release/verify-minisign.mjs'))} "$key" "$file" "$sig" >/dev/null`);
-    const keyFile = path.join(root, 'minisign.pub');
-    fs.writeFileSync(keyFile, `untrusted comment: test\n${key.publicKey}\n`);
-    const installer = path.join(root, 'install-rust.sh');
-    fs.writeFileSync(installer, execFileSync('scripts/release/render-installer.sh', ['example/patterm', keyFile, 'scripts/release/install-rust.sh']));
-    assert.doesNotMatch(fs.readFileSync(installer, 'utf8'), /@PATTERM_REPO@|@MINISIGN_PUBLIC_KEY@/);
-
-    // A stand-in for the real server: it checks the same signed inputs and
-    // writes the same service files, without touching systemd or the network.
-    const server = `#!/bin/bash
-set -e
-case "$1" in
-  verify-release)
-    while (( $# )); do case "$1" in --manifest) manifest="$2"; shift ;; --signature) signature="$2"; shift ;; --sha256) sha="$2"; shift ;; --archive) archive="$2"; shift ;; --version) version="$2"; shift ;; --platform) platform="$2"; shift ;; --arch) arch="$2"; shift ;; --public-key) key="$2"; shift ;; esac; shift; done
-    [[ "$(basename "$archive")" == "patterm-$version-$platform-$arch.tar.gz" ]] || { echo "bad name" >&2; exit 1; }
-    [[ "$(sha256sum "$archive" | cut -d' ' -f1)" == "$sha" ]] || { echo "bad sha" >&2; exit 1; }
-    ${JSON.stringify(process.execPath)} ${JSON.stringify(path.resolve('scripts/release/verify-minisign.mjs'))} "$(tail -n 1 "$key")" "$manifest" "$signature" >/dev/null
-    ;;
-  install-service)
-    port="8787"
-    origin="http://127.0.0.1:8787"
-    data="\${PATTERM_DATA_DIR:-$HOME/.local/share/patterm-server}"
-    while (( $# )); do case "$1" in --output-dir) out="$2"; shift ;; --data-dir) data="$2"; shift ;; --port) port="$2"; shift ;; --public-origin) origin="$2"; shift ;; esac; shift; done
-    mkdir -p "$out"
-    printf '[Service]\\nExecStart=%s/target/release/patterm-server\\nEnvironmentFile=%s/patterm.env\\n' "$PWD" "$out" > "$out/patterm.service"
-    printf 'PATTERM_PORT="%s"\\nPATTERM_PUBLIC_ORIGIN="%s"\\nPATTERM_DATA_DIR="%s"\\n' "$port" "$origin" "$data" > "$out/patterm.env"
-    ;;
-  import)
-    echo "import $*" >> "$CALLS"
-    echo "import-env PATTERM_DATA_DIR=\${PATTERM_DATA_DIR:-}" >> "$CALLS"
-    if [[ -n "\${IMPORT_FAIL:-}" ]]; then echo "synthetic import failure" >&2; exit 1; fi
-    src="$2"; dst="$3"
-    mkdir -p "$dst"
-    printf 'rust-migrated' > "$dst/app.db"
-    mv "$src" "\${src}.ts-backup-20261207-120000"
-    mv "$dst" "$src"
-    ;;
-  *) echo "unexpected server command: $*" >&2; exit 1 ;;
-esac
-`;
-    const release = (version) => {
-      const directory = path.join(releases, version);
-      const name = `patterm-${version}-linux-${arch}`;
-      const stage = path.join(root, 'stage', name);
-      for (const [file, contents] of [
-        ['BUILD', `version=${version}\ncommit=${'a'.repeat(40)}\n`],
-        ['scripts/patterm.sh', '#!/bin/bash\nexit 0\n'],
-        ['scripts/install-release.sh', fs.readFileSync(installer)],
-        ['scripts/minisign.pub', fs.readFileSync(keyFile)],
-        ['target/release/patterm-server', server],
-        ['target/release/patterm-host', '#!/bin/bash\nexit 0\n'],
-        ['target/release/patterm-shell', '#!/bin/bash\nexit 0\n'],
-        ['target/release/patterm-mcp', '#!/bin/bash\nexit 0\n']
-      ]) {
-        fs.mkdirSync(path.dirname(path.join(stage, file)), { recursive: true });
-        fs.writeFileSync(path.join(stage, file), contents, { mode: file.startsWith('target/release/') || file === 'scripts/patterm.sh' ? 0o755 : 0o644 });
-      }
-      fs.mkdirSync(directory, { recursive: true });
-      execFileSync('tar', ['-czf', path.join(directory, `${name}.tar.gz`), '-C', path.dirname(stage), name]);
-      fs.rmSync(path.dirname(stage), { recursive: true });
-      const tarball = path.join(directory, `${name}.tar.gz`);
-      const sha = crypto.createHash('sha256').update(fs.readFileSync(tarball)).digest('hex');
-      fs.writeFileSync(`${tarball}.sha256`, `${sha}  ${name}.tar.gz\n`);
-      const manifest = { version, prerelease: false, commit: 'a'.repeat(40), published_at: '2026-10-14T00:00:00Z', [`linux-${arch}`]: `${name}.tar.gz`, [`linux-${arch}-sha256`]: sha };
-      const body = `${JSON.stringify(manifest, null, 2)}\n`;
-      fs.writeFileSync(path.join(directory, 'manifest.json'), body);
-      fs.writeFileSync(path.join(directory, 'manifest.json.minisig'), key.sign(Buffer.from(body), `patterm ${version}`));
-      return { directory, tarball, sha, manifest: path.join(directory, 'manifest.json'), signature: path.join(directory, 'manifest.json.minisig') };
-    };
-    const runInstaller = async (releaseUrl, args = [], extra = {}) => {
-      fs.writeFileSync(calls, '');
-      const result = await run('bash', [installer, ...args], {
-        PATH: `${bin}:/usr/bin:/bin`, HOME: home, XDG_DATA_HOME: share, XDG_CONFIG_HOME: configHome,
-        CALLS: calls, TEST_ROOT: root, PATTERM_RELEASE_URL: releaseUrl, ...extra
-      });
-      return { ...result, calls: fs.readFileSync(calls, 'utf8') };
-    };
     const current = () => fs.readlinkSync(path.join(share, 'patterm/current'));
     const versions = () => fs.readdirSync(path.join(share, 'patterm/versions')).filter((name) => !name.startsWith('.')).sort();
-
     release('1.2.0');
 
     // A TypeScript install and unconverted TypeScript data are refused before
@@ -501,6 +517,198 @@ esac
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('the Rust installer adopts a source-built Rust install without touching its data or the old build', { skip: linuxOnly || !arch }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-rust-adopt-'));
+  const children = [];
+  t.after(() => { for (const child of children) child.kill(); fs.rmSync(root, { recursive: true, force: true }); });
+  const { release, runInstaller } = rustReleaseKit(root);
+  const releases = path.join(root, 'releases');
+  const sleep = execFileSync('bash', ['-c', 'command -v sleep'], { encoding: 'utf8' }).trim();
+  release('0.9.0-beta.2');
+  const url = (version) => `file://${path.join(releases, version)}`;
+
+  // One synthetic machine per scenario, shaped like a ./install.sh build:
+  // patterm.service runs <share>/<name>/target/release/patterm-server.
+  let machines = 0;
+  const machine = ({ name = 'patterm-desktop', version = '0.7.0', marker = true, staleTs = false, servicePath = '/opt/service-only/bin:/usr/bin:/bin' } = {}) => {
+    const base = path.join(root, `machine-${++machines}`);
+    const home = path.join(base, 'home');
+    const share = path.join(base, 'share');
+    const config = path.join(base, 'config');
+    const source = path.join(share, name);
+    const data = path.join(base, 'data dir');
+    const envFile = path.join(config, 'patterm/patterm.env');
+    const unitFile = path.join(config, 'systemd/user/patterm.service');
+    const launcher = path.join(home, '.local/bin/patterm');
+    const server = path.join(source, 'target/release/patterm-server');
+    fs.mkdirSync(path.dirname(server), { recursive: true });
+    // A copy of sleep, so the live process's /proc exe is this build's server.
+    fs.copyFileSync(sleep, server);
+    fs.chmodSync(server, 0o755);
+    fs.mkdirSync(path.join(source, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(source, 'scripts/patterm.sh'), '#!/bin/bash\necho source-launcher\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(source, 'BUILD'), version === null ? 'commit=unknown\n' : `version=${version}\ncommit=${'b'.repeat(40)}\ndirty=true\n`);
+    fs.mkdirSync(data, { recursive: true });
+    fs.writeFileSync(path.join(data, 'app.db'), 'rust-data');
+    fs.writeFileSync(path.join(data, 'history.db'), 'rust-history');
+    if (marker) fs.writeFileSync(path.join(data, '.patterm-rust'), 'rust-release\n');
+    fs.mkdirSync(path.dirname(envFile), { recursive: true });
+    fs.writeFileSync(envFile, `HOME="${home}"\nSHELL="/bin/bash"\nPATH="${servicePath}"\nPATTERM_DATA_DIR="${data}"\nPATTERM_PORT="9911"\nPATTERM_PUBLIC_ORIGIN="https://box.example.ts.net"\n`);
+    fs.writeFileSync(`${envFile}.ts-backup`, 'typescript-era settings');
+    fs.mkdirSync(path.dirname(unitFile), { recursive: true });
+    fs.writeFileSync(unitFile, `[Service]\nType=exec\nWorkingDirectory=${source}\nEnvironmentFile=${envFile}\nExecStart="${server}"\n`);
+    fs.mkdirSync(path.dirname(launcher), { recursive: true });
+    fs.symlinkSync(path.join(source, 'scripts/patterm.sh'), launcher);
+    if (staleTs) {
+      fs.mkdirSync(path.join(share, 'patterm/versions/0.4.0/dist/server/server'), { recursive: true });
+      fs.writeFileSync(path.join(share, 'patterm/versions/0.4.0/dist/server/server/main.js'), 'typescript');
+      fs.symlinkSync('versions/0.4.0', path.join(share, 'patterm/current'));
+    }
+    // The running service: this build's server, optionally holding app.db open.
+    const live = async ({ dataDir = data, port = '9911', holdDb = true } = {}) => {
+      const child = spawn('bash', ['-c', `${holdDb ? 'exec 3<"$DB"; ' : ''}exec "$SERVER" 300`], {
+        env: { DB: path.join(data, 'app.db'), SERVER: server, PATTERM_DATA_DIR: dataDir, PATTERM_PORT: port }, stdio: 'ignore'
+      });
+      children.push(child);
+      await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+      // Wait for bash to exec into the server.
+      for (let i = 0; i < 100 && fs.readlinkSync(`/proc/${child.pid}/exe`) !== fs.realpathSync(server); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+      return child;
+    };
+    const install = (args, extra = {}) => runInstaller(url('0.9.0-beta.2'), args, { HOME: home, XDG_DATA_HOME: share, XDG_CONFIG_HOME: config, ...extra });
+    const snapshot = () => ({
+      unit: fs.readFileSync(unitFile, 'utf8'),
+      env: fs.readFileSync(envFile, 'utf8'),
+      launcher: fs.readlinkSync(launcher),
+      current: fs.existsSync(path.join(share, 'patterm/current')) ? fs.readlinkSync(path.join(share, 'patterm/current')) : null,
+      data: fs.readdirSync(data).sort().map((file) => [file, fs.readFileSync(path.join(data, file), 'utf8')]),
+      source: fs.readFileSync(path.join(source, 'scripts/patterm.sh'), 'utf8') + fs.readFileSync(path.join(source, 'BUILD'), 'utf8')
+    });
+    return { home, share, config, source, data, envFile, unitFile, launcher, server, live, install, snapshot };
+  };
+  const refused = async (box, args, extra, pattern) => {
+    const before = box.snapshot();
+    const result = await box.install(args, extra);
+    assert.notEqual(result.status, 0, result.stdout);
+    assert.match(result.stderr, pattern);
+    assert.doesNotMatch(result.calls, /stop patterm\.service|import/, 'nothing was stopped or imported');
+    assert.deepEqual(box.snapshot(), before, 'the unit, settings, launcher, current, data and old build are unchanged');
+    assert.equal(fs.existsSync(path.join(box.share, 'patterm/versions/0.9.0-beta.2')), false);
+    return result;
+  };
+
+  // The reported mixed state: the unit runs the Rust build, a stale
+  // TypeScript current is left over, and the Rust data has no marker.
+  const mixed = machine({ name: 'patterm-rune', marker: false, staleTs: true });
+  let child = await mixed.live();
+  const active = { ACTIVE: '0', MAIN_PID: String(child.pid) };
+  await refused(mixed, ['--version', '0.9.0-beta.2'], active, /--update/);
+  await refused(mixed, ['--version', '0.9.0-beta.2', '--migrate'], active, /already runs a Rust server.*--update instead of --migrate/);
+  await refused(mixed, ['--update'], { ACTIVE: '0' }, /cannot identify the running patterm\.service process/);
+  await refused(mixed, ['--update'], { ACTIVE: '0', MAIN_PID: String(process.pid) }, /running patterm\.service is not .*patterm-rune/);
+  child.kill();
+  child = await mixed.live({ dataDir: path.join(root, 'some other data') });
+  await refused(mixed, ['--update'], { ACTIVE: '0', MAIN_PID: String(child.pid) }, /running service uses .*some other data.*names/);
+  child.kill();
+  child = await mixed.live({ port: '8787' });
+  await refused(mixed, ['--update'], { ACTIVE: '0', MAIN_PID: String(child.pid) }, /listens on 8787/);
+  child.kill();
+  // Without the server holding app.db, nothing proves the data is Rust; a
+  // healthy HTTP answer on the port is not taken as proof.
+  child = await mixed.live({ holdDb: false });
+  await refused(mixed, ['--update'], { ACTIVE: '0', MAIN_PID: String(child.pid) }, /cannot confirm it is Rust data/);
+  await refused(mixed, ['--update'], {}, /cannot confirm it is Rust data/);
+  child.kill();
+  child = await mixed.live();
+  const live = { ACTIVE: '0', MAIN_PID: String(child.pid) };
+
+  // A failure after the service stopped, before the new server started,
+  // puts everything back and restarts the old build.
+  const before = mixed.snapshot();
+  let result = await mixed.install(['--update'], { ...live, INSTALL_SERVICE_FAIL: '1' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /synthetic install-service failure/);
+  assert.match(result.calls, /stop patterm\.service[\s\S]*start patterm\.service/);
+  const after = mixed.snapshot();
+  assert.deepEqual({ ...after, data: undefined }, { ...before, data: undefined }, 'unit, settings, launcher, current and old build are restored');
+  assert.deepEqual(after.data.filter(([file]) => file !== '.patterm-rust'), before.data, 'the databases are untouched');
+
+  // The rerun completes the move into the release layout.
+  result = await mixed.install(['--update'], live);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.calls, /^minisign -q -V -P /m, 'the release is checked with the installer key');
+  assert.match(result.calls, /stop patterm\.service[\s\S]*start patterm\.service/);
+  assert.equal(fs.readlinkSync(path.join(mixed.share, 'patterm/current')), 'versions/0.9.0-beta.2');
+  assert.equal(fs.readFileSync(path.join(mixed.share, 'patterm/previous'), 'utf8').trim(), mixed.source);
+  assert.ok(fs.existsSync(path.join(mixed.share, 'patterm/versions/0.4.0/dist/server/server/main.js')), 'the stale TypeScript version is left alone');
+  assert.equal(mixed.snapshot().source, before.source, 'the old build is untouched');
+  assert.deepEqual(mixed.snapshot().data, [...before.data, ['.patterm-rust', 'rust-release\n']].sort(), 'the data is kept and marked');
+  const unit = fs.readFileSync(mixed.unitFile, 'utf8');
+  assert.match(unit, new RegExp(`ExecStart="${mixed.share.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/patterm/current/target/release/patterm-server"`));
+  const env = fs.readFileSync(mixed.envFile, 'utf8');
+  for (const line of [`PATTERM_DATA_DIR="${mixed.data}"`, 'PATTERM_PORT="9911"', 'PATTERM_PUBLIC_ORIGIN="https://box.example.ts.net"', 'PATH="/opt/service-only/bin:/usr/bin:/bin"', `HOME="${mixed.home}"`]) {
+    assert.ok(env.includes(`${line}\n`), `${line} in\n${env}`);
+  }
+  assert.equal(fs.readFileSync(`${mixed.envFile}.ts-backup`, 'utf8'), 'typescript-era settings', 'the TypeScript backup is not overwritten');
+  assert.equal(fs.readFileSync(`${mixed.unitFile}.pre-release-backup`, 'utf8'), before.unit);
+  assert.equal(fs.readFileSync(`${mixed.envFile}.pre-release-backup`, 'utf8'), before.env);
+  assert.equal(fs.statSync(`${mixed.envFile}.pre-release-backup`).mode & 0o777, 0o600);
+  assert.equal(fs.readlinkSync(mixed.launcher), path.join(mixed.share, 'patterm/current/scripts/patterm.sh'));
+  assert.equal(fs.readFileSync(path.join(mixed.source, 'scripts/patterm.sh'), 'utf8'), '#!/bin/bash\necho source-launcher\n', 'the old launcher was not written through');
+  assert.match(result.stdout, /untouched in .*patterm-rune/);
+  // Once on the release layout, the same version is not reinstalled.
+  result = await mixed.install(['--update'], live);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /already current/);
+  assert.doesNotMatch(result.calls, /stop patterm\.service/);
+  child.kill();
+
+  // The devbox shape: no release layout at all and a marked data directory.
+  // Pre-release ordering decides the downgrade guard.
+  for (const [version, ok] of [['0.9.0-beta.3', false], ['0.9.0', false], ['0.9.0-beta.10', false], ['0.9.0-alpha.9', true], ['0.8.9', true], ['0.9.0-beta.2', true]]) {
+    const box = machine({ version });
+    child = await box.live();
+    const env = { ACTIVE: '0', MAIN_PID: String(child.pid) };
+    if (ok) {
+      result = await box.install(['--update'], env);
+      assert.equal(result.status, 0, `${version}: ${result.stderr}`);
+      assert.equal(fs.readlinkSync(path.join(box.share, 'patterm/current')), 'versions/0.9.0-beta.2');
+    } else {
+      await refused(box, ['--update'], env, new RegExp(`${version.replace(/\./g, '\\.')} is newer than 0\\.9\\.0-beta\\.2`));
+    }
+    child.kill();
+  }
+  const unversioned = machine({ version: null });
+  await refused(unversioned, ['--update'], {}, /names no version/);
+
+  // A stopped service with marked data moves over without being started.
+  const stopped = machine();
+  result = await stopped.install(['--update']);
+  assert.equal(result.status, 0, result.stderr);
+  assert.doesNotMatch(result.calls, /stop patterm\.service|start patterm\.service/);
+  assert.equal(fs.readlinkSync(path.join(stopped.share, 'patterm/current')), 'versions/0.9.0-beta.2');
+
+  // A settings file the installer would not read, or a drop-in that could
+  // change the command, leaves too much doubt.
+  const elsewhere = machine();
+  fs.writeFileSync(elsewhere.unitFile, fs.readFileSync(elsewhere.unitFile, 'utf8').replace(/EnvironmentFile=.*/, 'EnvironmentFile=/etc/patterm.env'));
+  await refused(elsewhere, ['--update'], {}, /reads its settings from \/etc\/patterm\.env/);
+  const dropIn = machine();
+  fs.mkdirSync(`${dropIn.unitFile}.d`);
+  await refused(dropIn, ['--update'], {}, /patterm\.service\.d may change/);
+
+  // A failed first start of the new version keeps it and points at the way
+  // back, never restarting the old build over possibly migrated data.
+  const unhealthy = machine();
+  child = await unhealthy.live();
+  result = await unhealthy.install(['--update'], { ACTIVE: '0', MAIN_PID: String(child.pid), FAILED: '0', HEALTH_FAIL: '1' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /new version is kept[\s\S]*pre-release-backup/);
+  assert.equal((result.calls.match(/start patterm\.service/g) ?? []).length, 1, 'the old build is not restarted');
+  assert.equal(fs.readlinkSync(path.join(unhealthy.share, 'patterm/current')), 'versions/0.9.0-beta.2');
+  child.kill();
 });
 
 test('the Rust packager stages an installer and no bundled runtime', { skip: linuxOnly || arch !== 'x64' }, () => {

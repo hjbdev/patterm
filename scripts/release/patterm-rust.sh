@@ -23,8 +23,9 @@ case "${1:-}" in
     printf 'Patterm background service started.\nStatus: systemctl --user status patterm.service\nLogs: journalctl --user -u patterm.service -f\nStop the web service: systemctl --user stop patterm.service\nUse Quit in Patterm to stop all agents and terminals.\n'
     exit 0
     ;;
-  --version)
-    sed -n 's/^version=//p' "$APP_DIR/BUILD" 2>/dev/null || true
+  --version|-V)
+    version="$(sed -n 's/^version=//p' "$APP_DIR/BUILD" 2>/dev/null || true)"
+    printf '%s\n' "${version:-unknown}"
     exit 0
     ;;
   --help|-h)

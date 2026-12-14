@@ -43,6 +43,16 @@ test('launcher dispatches GUI and headless launches without restarting services'
     result = run(['--help']);
     assert.equal(result.status, 0);
     assert.equal(result.calls, '');
+    // --version prints and never opens a window, from a release or a checkout.
+    fs.writeFileSync(path.join(root, 'BUILD'), 'version=1.2.3-beta.4\ncommit=abc\n');
+    result = run(['--version']);
+    assert.deepEqual([result.status, result.stdout, result.calls], [0, '1.2.3-beta.4\n', '']);
+    fs.rmSync(path.join(root, 'BUILD'));
+    fs.writeFileSync(path.join(root, 'package.json'), '{"version":"2.0.0-rc.1"}');
+    stub('bin/node', `exec ${JSON.stringify(process.execPath)} "$@"`);
+    result = run(['--version']);
+    assert.deepEqual([result.status, result.stdout, result.calls], [0, '2.0.0-rc.1\n', '']);
+    stub('bin/node', 'echo "node $*" >> "$CALLS"');
     result = run(['--disable-gpu']);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.calls, `electron ${root}/dist/main/desktop/main/main.js --disable-gpu\n`);
@@ -56,6 +66,32 @@ test('launcher dispatches GUI and headless launches without restarting services'
     result = run([]);
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.calls, `bundled-electron ${root}/dist/main/desktop/main/main.js\n`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the Rust launcher prints its version without opening the desktop shell', { skip: linuxOnly }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-rust-launcher-'));
+  try {
+    fs.mkdirSync(path.join(root, 'scripts'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'target/release'), { recursive: true });
+    fs.copyFileSync('scripts/release/patterm-rust.sh', path.join(root, 'scripts/patterm.sh'));
+    const opened = path.join(root, 'opened');
+    fs.writeFileSync(path.join(root, 'target/release/patterm-shell'), `#!/bin/bash\ntouch ${JSON.stringify(opened)}\n`, { mode: 0o755 });
+    // Reached through a symlink, as ~/.local/bin/patterm is.
+    fs.symlinkSync(path.join(root, 'scripts/patterm.sh'), path.join(root, 'patterm'));
+    const run = (args) => spawnSync('bash', [path.join(root, 'patterm'), ...args], { encoding: 'utf8' });
+    fs.writeFileSync(path.join(root, 'BUILD'), 'version=0.9.0-beta.2\ncommit=abc\n');
+    for (const flag of ['--version', '-V']) {
+      const result = run([flag]);
+      assert.deepEqual([result.status, result.stdout], [0, '0.9.0-beta.2\n'], result.stderr);
+    }
+    fs.writeFileSync(path.join(root, 'BUILD'), 'commit=abc\n');
+    assert.equal(run(['--version']).stdout, 'unknown\n');
+    assert.equal(fs.existsSync(opened), false, 'the desktop shell never started');
+    assert.equal(run([]).status, 0);
+    assert.equal(fs.existsSync(opened), true, 'no options opens the desktop shell');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

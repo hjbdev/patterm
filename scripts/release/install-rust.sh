@@ -8,7 +8,9 @@
 # `patterm-server install-service`. An update or in-app install verifies the
 # exact package bytes with the installed `patterm-server verify-release`
 # before stopping patterm.service. Terminal and agent hosts are independent
-# transient units, so they keep running across the switch.
+# transient units, so they keep running across the switch. The live install
+# is the one patterm.service runs: a Rust build outside $PATTERM_HOME, such
+# as one from ./install.sh, moves into it with --update and is left in place.
 #
 # Usage: install-rust.sh [--version VERSION] [--update] [--migrate]
 #                        [--secrets-key FILE] [--reserve-gib N]
@@ -30,7 +32,7 @@ CURRENT="$PATTERM_HOME/current"
 HEALTH_TIMEOUT=600
 
 usage() {
-  printf 'Usage: install-rust.sh [--version VERSION] [--update] [--migrate [--secrets-key FILE] [--reserve-gib N]]\n\n--version      Install this version, such as 1.2.0, instead of the latest stable release.\n--update       Replace the running Rust service and restart it.\n--migrate      Migrate an existing TypeScript install and data directory to the Rust release.\n--secrets-key  Plain secrets.key exported from an Electron desktop install (with --migrate).\n--reserve-gib  Free disk reserve in GiB kept during data migration (with --migrate).\n' >&2
+  printf 'Usage: install-rust.sh [--version VERSION] [--update] [--migrate [--secrets-key FILE] [--reserve-gib N]]\n\n--version      Install this version, such as 1.2.0, instead of the latest stable release.\n--update       Replace the running Rust service and restart it, including a Rust build installed from a checkout.\n--migrate      Migrate an existing TypeScript install and data directory to the Rust release.\n--secrets-key  Plain secrets.key exported from an Electron desktop install (with --migrate).\n--reserve-gib  Free disk reserve in GiB kept during data migration (with --migrate).\n' >&2
 }
 
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -76,6 +78,41 @@ version_lt() {
 env_file_value() {
   [[ -f "$ENV_DIR/patterm.env" ]] || return 0
   sed -n "s/^$1=\"\(.*\)\"$/\1/p" "$ENV_DIR/patterm.env" 2>/dev/null | tail -n 1 | sed 's/\\\(.\)/\1/g'
+}
+
+# Directives of the installed unit, unescaped as install-service escapes them.
+# ExecStart's first token is the program; a quoted one escapes \ and ".
+unit_directive() {
+  [[ -f "$UNIT_DIR/patterm.service" ]] || return 0
+  sed -n "s/^$1=//p" "$UNIT_DIR/patterm.service" | tail -n 1
+}
+unit_server() {
+  local value
+  value="$(unit_directive ExecStart)"
+  value="$(printf '%s' "$value" | sed -E 's/^[-@:+!]+//')"
+  if [[ "$value" == \"* ]]; then
+    value="$(printf '%s' "$value" | sed -E 's/^"((\\.|[^"\\])*)".*$/\1/; s/\\(.)/\1/g')"
+  else
+    value="${value%%[[:space:]]*}"
+  fi
+  printf '%s' "${value//%%/%}"
+}
+unit_environment_file() {
+  local value
+  value="$(unit_directive EnvironmentFile)"
+  value="$(printf '%s' "${value#-}" | sed -E 's/\\(.)/\1/g')"
+  printf '%s' "${value//%%/%}"
+}
+
+same_path() {
+  [[ "$1" == "$2" ]] && return 0
+  local a b
+  a="$(realpath -e -- "$1" 2>/dev/null)" && b="$(realpath -e -- "$2" 2>/dev/null)" && [[ "$a" == "$b" ]]
+}
+
+# One variable from a running process's environment, empty when unset.
+process_env() {
+  tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | sed -n "s/^$2=//p" | tail -n 1
 }
 
 # Whether any of this user's processes runs from, works in, or names the
@@ -166,20 +203,93 @@ PORT="$(env_file_value PATTERM_PORT)"
 ORIGIN="$(env_file_value PATTERM_PUBLIC_ORIGIN)"
 DATA_DIR="$(env_file_value PATTERM_DATA_DIR)"
 DATA_DIR="${DATA_DIR:-${PATTERM_DATA_DIR:-$HOME/.local/share/patterm-server}}"
+SERVICE_HOME="$(env_file_value HOME)"
+SERVICE_SHELL="$(env_file_value SHELL)"
+SERVICE_PATH="$(env_file_value PATH)"
+
+# Stopping the service would kill an installer started from inside it.
+if $SERVICE_ACTIVE && grep -q '/patterm\.service$' /proc/self/cgroup 2>/dev/null; then
+  fail 'this installer is running inside patterm.service, which it has to stop; run it from a terminal outside Patterm, such as an SSH session'
+fi
 
 # A Rust release replaces only a Rust install and Rust data unless --migrate
 # is passed to run the verified M8 cutover exchange before switching units.
+# The service unit names the install that is live: $CURRENT and the data
+# marker can be stale, so they never outweigh it.
 CURRENT_IS_RUST=false
 [[ -x "$CURRENT/target/release/patterm-server" ]] && CURRENT_IS_RUST=true
-HAS_TS_INSTALL=false
-[[ -e "$CURRENT" && $CURRENT_IS_RUST == false ]] && HAS_TS_INSTALL=true
+UNIT_FILE="$UNIT_DIR/patterm.service"
 HAS_TS_UNIT=false
-if [[ -f "$UNIT_DIR/patterm.service" ]] && ! grep -q 'target/release/patterm-server' "$UNIT_DIR/patterm.service"; then
-  HAS_TS_UNIT=true
+SOURCE_ROOT=""
+if [[ -f "$UNIT_FILE" ]]; then
+  UNIT_SERVER="$(unit_server)"
+  if [[ "$UNIT_SERVER" == /*/target/release/patterm-server ]]; then
+    UNIT_ROOT="${UNIT_SERVER%/target/release/patterm-server}"
+    same_path "$UNIT_ROOT" "$CURRENT" || SOURCE_ROOT="$UNIT_ROOT"
+  else
+    HAS_TS_UNIT=true
+  fi
 fi
+ADOPTING=false
+[[ -n "$SOURCE_ROOT" ]] && ADOPTING=true
+HAS_TS_INSTALL=false
+[[ -e "$CURRENT" && $CURRENT_IS_RUST == false ]] && ! $ADOPTING && HAS_TS_INSTALL=true
 HAS_TS_DATA=false
-if [[ -f "$DATA_DIR/app.db" && $CURRENT_IS_RUST == false && ! -f "$DATA_DIR/.patterm-rust" ]]; then
+if [[ -f "$DATA_DIR/app.db" && $CURRENT_IS_RUST == false && ! -f "$DATA_DIR/.patterm-rust" ]] && ! $ADOPTING; then
   HAS_TS_DATA=true
+fi
+
+# A Rust install outside the release layout, such as one built by
+# ./install.sh, moves into $PATTERM_HOME/versions. Its directory, data and
+# settings stay; anything that leaves doubt about which server or data
+# directory is live stops the install before it changes anything.
+if $ADOPTING; then
+  [[ -x "$SOURCE_ROOT/target/release/patterm-server" ]] \
+    || fail "patterm.service runs $SOURCE_ROOT/target/release/patterm-server, which is missing; repair or remove that unit before installing"
+  if $MIGRATE; then
+    fail "patterm.service already runs a Rust server from $SOURCE_ROOT, so its data is not TypeScript data; rerun with --update instead of --migrate"
+  fi
+  if $CURRENT_IS_RUST; then
+    fail "patterm.service runs $SOURCE_ROOT, but $CURRENT names another Rust release; point the unit at one of them before installing"
+  fi
+  if [[ -e "$CURRENT" && ! -L "$CURRENT" ]]; then
+    fail "$CURRENT is not a symlink; move it aside before installing"
+  fi
+  case "$(realpath -m -- "$SOURCE_ROOT")/" in
+    "$(realpath -m -- "$PATTERM_HOME")/"*) fail "patterm.service runs $SOURCE_ROOT, which $CURRENT does not name; point $CURRENT at it or reinstall that release before updating" ;;
+  esac
+  $UPDATE || fail "patterm.service runs a Rust install outside the release layout, in $SOURCE_ROOT; rerun with --update to move it to $PATTERM_HOME (that directory and your data are kept)"
+  [[ ! -e "$UNIT_DIR/patterm.service.d" ]] \
+    || fail "$UNIT_DIR/patterm.service.d may change what the service runs; remove or merge it before updating"
+  UNIT_ENV_FILE="$(unit_environment_file)"
+  same_path "$UNIT_ENV_FILE" "$ENV_DIR/patterm.env" \
+    || fail "patterm.service reads its settings from ${UNIT_ENV_FILE:-nowhere}, not $ENV_DIR/patterm.env, so the installer cannot tell which data directory it uses"
+  LIVE_PID=""
+  if $SERVICE_ACTIVE; then
+    LIVE_PID="$(systemctl --user show patterm.service -p MainPID --value 2>/dev/null || true)"
+    [[ "$LIVE_PID" =~ ^[1-9][0-9]*$ && -r "/proc/$LIVE_PID/environ" ]] \
+      || fail 'cannot identify the running patterm.service process; stop or restart it before updating'
+    [[ "$(readlink "/proc/$LIVE_PID/exe" 2>/dev/null)" == "$(realpath -e -- "$SOURCE_ROOT/target/release/patterm-server")" ]] \
+      || fail "the running patterm.service is not $SOURCE_ROOT/target/release/patterm-server; restart it (systemctl --user daemon-reload && systemctl --user restart patterm.service) before updating"
+    LIVE_DATA="$(process_env "$LIVE_PID" PATTERM_DATA_DIR)"
+    same_path "${LIVE_DATA:-$HOME/.local/share/patterm-server}" "$DATA_DIR" \
+      || fail "the running service uses ${LIVE_DATA:-the default data directory}, but $ENV_DIR/patterm.env names $DATA_DIR; restart the service so they agree before updating"
+    LIVE_PORT="$(process_env "$LIVE_PID" PATTERM_PORT)"
+    [[ "${LIVE_PORT:-8787}" == "${PORT:-8787}" ]] \
+      || fail "the running service listens on ${LIVE_PORT:-8787}, but $ENV_DIR/patterm.env names ${PORT:-8787}; restart the service so they agree before updating"
+  fi
+  if [[ -f "$DATA_DIR/app.db" && ! -f "$DATA_DIR/.patterm-rust" ]]; then
+    # A Rust server refuses a TypeScript database, so one that has this exact
+    # app.db open is proof enough. Nothing else counts.
+    DB_OPEN=false
+    if [[ -n "$LIVE_PID" ]]; then
+      DB_REAL="$(realpath -e -- "$DATA_DIR/app.db")"
+      for fd in "/proc/$LIVE_PID/fd/"*; do
+        [[ "$(readlink "$fd" 2>/dev/null)" == "$DB_REAL" ]] && { DB_OPEN=true; break; }
+      done
+    fi
+    $DB_OPEN || fail "$DATA_DIR has no .patterm-rust marker and the running Rust server does not have its app.db open, so the installer cannot confirm it is Rust data; start patterm.service from $SOURCE_ROOT and rerun"
+  fi
 fi
 
 if ! $MIGRATE; then
@@ -228,6 +338,7 @@ cleanup() {
           done
           systemctl --user daemon-reload >/dev/null 2>&1 || true
         fi
+        restore_launcher
       fi
       if $SERVICE_STOPPED && ! $APP_STARTED; then
         systemctl --user start patterm.service >/dev/null 2>&1 || true
@@ -258,17 +369,55 @@ render_service() {
   [[ -z "$ORIGIN" ]] || args+=(--public-origin "$ORIGIN")
   [[ -z "$DATA_DIR" ]] || args+=(--data-dir "$DATA_DIR")
   mkdir -p "$ENV_DIR" "$UNIT_DIR"
-  "$CURRENT/target/release/patterm-server" install-service "${args[@]}" >/dev/null
+  # The service keeps the HOME, SHELL and PATH it was installed with, not
+  # whatever shell or agent happens to run this update.
+  HOME="${SERVICE_HOME:-$HOME}" SHELL="${SERVICE_SHELL:-${SHELL:-}}" PATH="${SERVICE_PATH:-$PATH}" \
+    "$CURRENT/target/release/patterm-server" install-service "${args[@]}" >/dev/null
   [[ -f "$ENV_DIR/patterm.env" ]] || fail 'the service renderer wrote no environment file'
   install -m 0644 "$ENV_DIR/patterm.service" "$UNIT_DIR/patterm.service"
   rm -f "$ENV_DIR/patterm.service"
 }
 
+# The launcher and desktop entry are replaced by renaming over them, never by
+# writing through a link to whatever they pointed at before.
+backup_launcher() {
+  mkdir -p "$DOWNLOADS/launcher-backup"
+  if [[ -L "$BIN_DIR/patterm" ]]; then
+    readlink "$BIN_DIR/patterm" > "$DOWNLOADS/launcher-backup/link"
+  elif [[ -e "$BIN_DIR/patterm" ]]; then
+    cp -p "$BIN_DIR/patterm" "$DOWNLOADS/launcher-backup/file"
+  fi
+  if [[ -L "$APPLICATIONS_DIR/patterm.desktop" || -e "$APPLICATIONS_DIR/patterm.desktop" ]]; then
+    cp -P -p "$APPLICATIONS_DIR/patterm.desktop" "$DOWNLOADS/launcher-backup/patterm.desktop"
+  fi
+}
+
+restore_launcher() {
+  local backup="$DOWNLOADS/launcher-backup"
+  [[ -d "$backup" ]] || return 0
+  if [[ -f "$backup/link" ]]; then
+    ln -sfn "$(cat "$backup/link")" "$BIN_DIR/patterm.new" && mv -T "$BIN_DIR/patterm.new" "$BIN_DIR/patterm"
+  elif [[ -f "$backup/file" ]]; then
+    cp -p "$backup/file" "$BIN_DIR/patterm.new" && mv -T "$BIN_DIR/patterm.new" "$BIN_DIR/patterm"
+  else
+    rm -f "$BIN_DIR/patterm"
+  fi
+  if [[ -L "$backup/patterm.desktop" || -e "$backup/patterm.desktop" ]]; then
+    cp -P -p "$backup/patterm.desktop" "$APPLICATIONS_DIR/patterm.desktop.new" \
+      && mv -T "$APPLICATIONS_DIR/patterm.desktop.new" "$APPLICATIONS_DIR/patterm.desktop"
+  else
+    rm -f "$APPLICATIONS_DIR/patterm.desktop"
+  fi
+}
+
 install_launcher() {
   [[ -x "$CURRENT/scripts/patterm.sh" ]] || fail 'the release has no scripts/patterm.sh launcher'
   mkdir -p "$BIN_DIR" "$APPLICATIONS_DIR"
-  ln -sfn "$CURRENT/scripts/patterm.sh" "$BIN_DIR/patterm"
-  cat > "$APPLICATIONS_DIR/patterm.desktop" <<EOF
+  backup_launcher
+  ln -sfn "$CURRENT/scripts/patterm.sh" "$BIN_DIR/patterm.new"
+  mv -T "$BIN_DIR/patterm.new" "$BIN_DIR/patterm"
+  rm -f "$APPLICATIONS_DIR/patterm.desktop.new"
+  cat > "$APPLICATIONS_DIR/patterm.desktop.new" <<EOF
 [Desktop Entry]
 Name=Patterm
 Comment=Project agent workbench
@@ -278,7 +427,8 @@ Terminal=false
 Categories=Development;Utility;
 StartupWMClass=patterm-desktop
 EOF
-  chmod 0644 "$APPLICATIONS_DIR/patterm.desktop"
+  chmod 0644 "$APPLICATIONS_DIR/patterm.desktop.new"
+  mv -T "$APPLICATIONS_DIR/patterm.desktop.new" "$APPLICATIONS_DIR/patterm.desktop"
   if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$APPLICATIONS_DIR" >/dev/null 2>&1 || true
   fi
@@ -295,6 +445,8 @@ wait_healthy() {
       printf 'error: patterm.service is not healthy at %s. Check: journalctl --user -u patterm.service -n 100\n' "$health" >&2
       if $DATA_MIGRATED; then
         printf 'The migrated Rust data in %s is kept. Do not start the old TypeScript server against it; to roll back, stop patterm.service, restore the .ts-backup-* directory beside %s, and restore %s/patterm.service.ts-backup and %s/patterm.env.ts-backup.\n' "$DATA_DIR" "$DATA_DIR" "$UNIT_DIR" "$ENV_DIR" >&2
+      elif $ADOPTING; then
+        printf 'The new version is kept because it may have migrated the databases. Do not start %s against them as they are. To go back, stop patterm.service, restore the backups/pre-migration-* set in %s that this start made (if it made none, no schema migration ran), then restore %s/patterm.service.pre-release-backup and %s/patterm.env.pre-release-backup, which run %s.\n' "$SOURCE_ROOT" "$DATA_DIR" "$UNIT_DIR" "$ENV_DIR" "$SOURCE_ROOT" >&2
       elif [[ -n "$PREVIOUS_TARGET" ]]; then
         printf 'The new version is kept because it may have migrated the databases. To recover, restore the pre-upgrade backup set, then point %s at %s.\n' "$CURRENT" "$PREVIOUS_TARGET" >&2
       else
@@ -356,19 +508,31 @@ fi
 
 INSTALLED_VERSION=""
 [[ -f "$CURRENT/BUILD" ]] && INSTALLED_VERSION="$(sed -n 's/^version=//p' "$CURRENT/BUILD")"
+if $ADOPTING; then
+  # A newer build may have migrated the databases past this release, so its
+  # version must be known before anything is replaced.
+  INSTALLED_VERSION="$(sed -n 's/^version=//p' "$SOURCE_ROOT/BUILD" 2>/dev/null | head -n 1)"
+  [[ "$INSTALLED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
+    || fail "$SOURCE_ROOT/BUILD names no version, so the installer cannot tell whether $RELEASE_VERSION is older than the running build"
+fi
 if [[ -n "$INSTALLED_VERSION" ]] && ! { $MIGRATE && ! $CURRENT_IS_RUST; } && version_lt "$RELEASE_VERSION" "$INSTALLED_VERSION"; then
   fail "Patterm $INSTALLED_VERSION is newer than $RELEASE_VERSION. Restore that release's matching pre-upgrade backup set before running it."
 fi
 
 CURRENT_SERVER="$CURRENT/target/release/patterm-server"
+CURRENT_KEY="$CURRENT/scripts/minisign.pub"
+if $ADOPTING; then
+  CURRENT_SERVER="$SOURCE_ROOT/target/release/patterm-server"
+  CURRENT_KEY="$SOURCE_ROOT/scripts/minisign.pub"
+fi
 if ! $IN_APP; then download "$(basename "$ARCHIVE")"; fi
-if [[ -x "$CURRENT_SERVER" && -f "$CURRENT/scripts/minisign.pub" ]]; then
+if [[ -x "$CURRENT_SERVER" && -f "$CURRENT_KEY" ]]; then
   # The installed release's own key and verifier decide what it may replace
   # itself with. In-app packages were already staged by this same server.
   [[ -f "$ARCHIVE" ]] || fail "$ARCHIVE is missing"
   "$CURRENT_SERVER" verify-release --manifest "$MANIFEST_FILE" --signature "$SIGNATURE_FILE" \
     --sha256 "$EXPECTED_SHA256" --archive "$ARCHIVE" --version "$RELEASE_VERSION" \
-    --platform linux --arch "$ARCH" --public-key "$CURRENT/scripts/minisign.pub" >/dev/null \
+    --platform linux --arch "$ARCH" --public-key "$CURRENT_KEY" >/dev/null \
     || fail 'the release package does not verify against the installed key'
 elif $IN_APP; then
   fail 'this install cannot verify an in-app update; update it with install-rust.sh --update'
@@ -411,6 +575,11 @@ mkdir -p "$DOWNLOADS/service-backup"
 for file in "$ENV_DIR/patterm.env" "$UNIT_DIR/patterm.service"; do
   [[ ! -f "$file" ]] || cp -p "$file" "$DOWNLOADS/service-backup/"
 done
+if $ADOPTING; then
+  # Kept after the install: they are the way back to the build in $SOURCE_ROOT.
+  [[ ! -f "$ENV_DIR/patterm.env" ]] || install -m 0600 "$ENV_DIR/patterm.env" "$ENV_DIR/patterm.env.pre-release-backup"
+  install -m 0600 "$UNIT_DIR/patterm.service" "$UNIT_DIR/patterm.service.pre-release-backup"
+fi
 if $SERVICE_ACTIVE; then
   systemctl --user stop patterm.service
   SERVICE_STOPPED=true
@@ -432,7 +601,11 @@ if $MIGRATE && $HAS_TS_DATA; then
   DATA_MIGRATED=true
 fi
 
-if [[ -n "$PREVIOUS_TARGET" ]]; then write_previous "$PREVIOUS_TARGET"; fi
+if $ADOPTING; then
+  write_previous "$SOURCE_ROOT"
+elif [[ -n "$PREVIOUS_TARGET" ]]; then
+  write_previous "$PREVIOUS_TARGET"
+fi
 if [[ ! -f "$DATA_DIR/.patterm-rust" ]]; then
   (umask 077; mkdir -p "$DATA_DIR"; printf 'rust-release\n' > "$DATA_DIR/.patterm-rust")
 fi
@@ -454,7 +627,9 @@ if $IN_APP; then
   rm -f "$ARCHIVE" "$MANIFEST_FILE" "$SIGNATURE_FILE"
   rmdir "$(dirname "$ARCHIVE")" 2>/dev/null || true
 fi
-remove_unused_versions
+# Versions left beside a Rust install outside the release layout are not this
+# installer's to remove.
+$ADOPTING || remove_unused_versions
 
 if $SERVICE_STOPPED; then
   printf 'Patterm %s is installed in %s and running.\n' "$RELEASE_VERSION" "$TARGET"
@@ -467,4 +642,7 @@ else
 fi
 if $DATA_MIGRATED; then
   printf 'Your untouched TypeScript data backup is saved as %s.ts-backup-* — remove it once you have verified the Rust install.\n' "$DATA_DIR"
+fi
+if $ADOPTING; then
+  printf 'The build you updated from is untouched in %s, and its service files are saved as %s/patterm.service.pre-release-backup and %s/patterm.env.pre-release-backup. Do not run that build against the data again once this version has migrated it; remove them once you have verified this release.\n' "$SOURCE_ROOT" "$UNIT_DIR" "$ENV_DIR"
 fi

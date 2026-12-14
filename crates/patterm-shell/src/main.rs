@@ -45,7 +45,34 @@ enum UserEvent {
     Title(String),
 }
 
+/// The release version from the install's `BUILD`, two levels above
+/// `target/release/patterm-shell`.
+fn installed_version() -> Option<String> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let build = std::fs::read_to_string(exe.ancestors().nth(3)?.join("BUILD")).ok()?;
+    build
+        .lines()
+        .find_map(|line| line.strip_prefix("version="))
+        .map(str::to_owned)
+}
+
 fn main() -> Result<()> {
+    // Informational flags never open or focus a window, whichever launcher
+    // passed them on.
+    match std::env::args().nth(1).as_deref() {
+        Some("--version" | "-V") => {
+            println!(
+                "{}",
+                installed_version().unwrap_or_else(|| "unknown".to_owned())
+            );
+            return Ok(());
+        }
+        Some("--help" | "-h") => {
+            println!("Usage: patterm-shell [--version]\n\nOpens the Patterm desktop window.");
+            return Ok(());
+        }
+        _ => {}
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
