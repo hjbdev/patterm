@@ -305,6 +305,12 @@ install-service)
   printf '[Service]\\nWorkingDirectory=%s\\nEnvironmentFile=%s/patterm.env\\nExecStart="%s/target/release/patterm-server"\\n' "$root" "$out" "$root" > "$out/patterm.service"
   printf 'HOME="%s"\\nSHELL="%s"\\nPATH="%s"\\nPATTERM_PORT="%s"\\nPATTERM_PUBLIC_ORIGIN="%s"\\nPATTERM_DATA_DIR="%s"\\n' "$HOME" "\${SHELL:-}" "$PATH" "$port" "$origin" "$data" > "$out/patterm.env"
   ;;
+migrate:status)
+  echo "migrate-status PATTERM_DATA_DIR=\${PATTERM_DATA_DIR:-}" >> "$CALLS"
+  if [[ -n "\${SCHEMA_NEWER:-}" ]]; then echo "app.db was migrated by a newer Patterm (unknown migrations: 20991231000000_future)" >&2; exit 1; fi
+  echo "ran      20261207000001_bot_chat_and_automations"
+  [[ -z "\${SCHEMA_PENDING:-}" ]] || echo "pending  20261215000000_next"
+  ;;
 import)
   echo "import $*" >> "$CALLS"
   echo "import-env PATTERM_DATA_DIR=\${PATTERM_DATA_DIR:-}" >> "$CALLS"
@@ -555,12 +561,15 @@ test('the Rust installer adopts a source-built Rust install without touching its
     fs.writeFileSync(path.join(data, 'history.db'), 'rust-history');
     if (marker) fs.writeFileSync(path.join(data, '.patterm-rust'), 'rust-release\n');
     fs.mkdirSync(path.dirname(envFile), { recursive: true });
-    fs.writeFileSync(envFile, `HOME="${home}"\nSHELL="/bin/bash"\nPATH="${servicePath}"\nPATTERM_DATA_DIR="${data}"\nPATTERM_PORT="9911"\nPATTERM_PUBLIC_ORIGIN="https://box.example.ts.net"\n`);
+    fs.writeFileSync(envFile, `# kept by hand\nHOME="${home}"\nSHELL="/bin/bash"\nPATH="${servicePath}"\nPATTERM_DATA_DIR="${data}"\nPATTERM_PORT="9911"\nPATTERM_PUBLIC_ORIGIN="https://box.example.ts.net"\nRUST_LOG="info,patterm_server=debug"\nPATTERM_EXTRA="a \\"b\\" \\$c"\n`);
     fs.writeFileSync(`${envFile}.ts-backup`, 'typescript-era settings');
     fs.mkdirSync(path.dirname(unitFile), { recursive: true });
     fs.writeFileSync(unitFile, `[Service]\nType=exec\nWorkingDirectory=${source}\nEnvironmentFile=${envFile}\nExecStart="${server}"\n`);
     fs.mkdirSync(path.dirname(launcher), { recursive: true });
     fs.symlinkSync(path.join(source, 'scripts/patterm.sh'), launcher);
+    const desktop = path.join(share, 'applications/patterm.desktop');
+    fs.mkdirSync(path.dirname(desktop), { recursive: true });
+    fs.writeFileSync(desktop, `[Desktop Entry]\nName=Patterm (source)\nExec=${launcher}\n`);
     if (staleTs) {
       fs.mkdirSync(path.join(share, 'patterm/versions/0.4.0/dist/server/server'), { recursive: true });
       fs.writeFileSync(path.join(share, 'patterm/versions/0.4.0/dist/server/server/main.js'), 'typescript');
@@ -582,11 +591,12 @@ test('the Rust installer adopts a source-built Rust install without touching its
       unit: fs.readFileSync(unitFile, 'utf8'),
       env: fs.readFileSync(envFile, 'utf8'),
       launcher: fs.readlinkSync(launcher),
+      desktop: fs.readFileSync(desktop, 'utf8'),
       current: fs.existsSync(path.join(share, 'patterm/current')) ? fs.readlinkSync(path.join(share, 'patterm/current')) : null,
       data: fs.readdirSync(data).sort().map((file) => [file, fs.readFileSync(path.join(data, file), 'utf8')]),
       source: fs.readFileSync(path.join(source, 'scripts/patterm.sh'), 'utf8') + fs.readFileSync(path.join(source, 'BUILD'), 'utf8')
     });
-    return { home, share, config, source, data, envFile, unitFile, launcher, server, live, install, snapshot };
+    return { home, share, config, source, data, envFile, unitFile, launcher, desktop, server, live, install, snapshot };
   };
   const refused = async (box, args, extra, pattern) => {
     const before = box.snapshot();
@@ -623,6 +633,12 @@ test('the Rust installer adopts a source-built Rust install without touching its
   child.kill();
   child = await mixed.live();
   const live = { ACTIVE: '0', MAIN_PID: String(child.pid) };
+  // Data a newer build migrated is refused by the verified release itself,
+  // before anything stops; the BUILD version alone is not trusted for that.
+  await refused(mixed, ['--update'], { ...live, SCHEMA_NEWER: '1' }, /cannot use the data in .*unknown migrations: 20991231000000_future/);
+  fs.mkdirSync(path.join(mixed.home, '.local/bin/patterm.new'));
+  await refused(mixed, ['--update'], live, /patterm\.new is a directory/);
+  fs.rmdirSync(path.join(mixed.home, '.local/bin/patterm.new'));
 
   // A failure after the service stopped, before the new server started,
   // puts everything back and restarts the old build.
@@ -648,7 +664,13 @@ test('the Rust installer adopts a source-built Rust install without touching its
   const unit = fs.readFileSync(mixed.unitFile, 'utf8');
   assert.match(unit, new RegExp(`ExecStart="${mixed.share.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/patterm/current/target/release/patterm-server"`));
   const env = fs.readFileSync(mixed.envFile, 'utf8');
-  for (const line of [`PATTERM_DATA_DIR="${mixed.data}"`, 'PATTERM_PORT="9911"', 'PATTERM_PUBLIC_ORIGIN="https://box.example.ts.net"', 'PATH="/opt/service-only/bin:/usr/bin:/bin"', `HOME="${mixed.home}"`]) {
+  assert.equal(env, before.env, 'unchanged settings, comments and extra variables stay byte for byte');
+  assert.equal(fs.statSync(mixed.envFile).mode & 0o777, 0o600);
+  assert.ok(result.calls.includes(`migrate-status PATTERM_DATA_DIR=${mixed.data}\n`), result.calls);
+  assert.equal(fs.readFileSync(path.join(mixed.config, 'patterm/patterm-launcher.pre-release-backup'), 'utf8').trim(), path.join(mixed.source, 'scripts/patterm.sh'));
+  assert.equal(fs.readFileSync(path.join(mixed.config, 'patterm/patterm.desktop.pre-release-backup'), 'utf8'), before.desktop);
+  assert.match(result.stdout, /To go back to .*patterm-rune:[\s\S]*ln -sfnT .*patterm-rune\/scripts\/patterm\.sh .*patterm\.new && mv -T [\s\S]*patterm\.desktop\.pre-release-backup[\s\S]*systemctl --user start patterm\.service/);
+  for (const line of [`PATTERM_DATA_DIR="${mixed.data}"`, 'PATTERM_PORT="9911"', 'PATTERM_PUBLIC_ORIGIN="https://box.example.ts.net"', 'PATH="/opt/service-only/bin:/usr/bin:/bin"', `HOME="${mixed.home}"`, 'RUST_LOG="info,patterm_server=debug"', 'PATTERM_EXTRA="a \\"b\\" \\$c"']) {
     assert.ok(env.includes(`${line}\n`), `${line} in\n${env}`);
   }
   assert.equal(fs.readFileSync(`${mixed.envFile}.ts-backup`, 'utf8'), 'typescript-era settings', 'the TypeScript backup is not overwritten');
@@ -685,8 +707,9 @@ test('the Rust installer adopts a source-built Rust install without touching its
 
   // A stopped service with marked data moves over without being started.
   const stopped = machine();
-  result = await stopped.install(['--update']);
+  result = await stopped.install(['--update'], { SCHEMA_PENDING: '1' });
   assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /will apply 1 database migration/);
   assert.doesNotMatch(result.calls, /stop patterm\.service|start patterm\.service/);
   assert.equal(fs.readlinkSync(path.join(stopped.share, 'patterm/current')), 'versions/0.9.0-beta.2');
 

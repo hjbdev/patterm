@@ -323,6 +323,8 @@ TARGET=""
 RELEASE_VERSION=""
 cleanup() {
   local status=$?
+  # Every restore step runs even if an earlier one fails.
+  set +e
   if (( status != 0 )); then
     if $DATA_MIGRATED; then
       if ! $APP_STARTED; then
@@ -354,13 +356,38 @@ cleanup() {
 trap cleanup EXIT
 
 swap_current() {
-  ln -sfn "$1" "$PATTERM_HOME/current.new"
+  ln -sfnT "$1" "$PATTERM_HOME/current.new"
   mv -T "$PATTERM_HOME/current.new" "$CURRENT"
 }
 
 write_previous() {
   printf '%s\n' "$1" > "$PATTERM_HOME/previous.new"
   mv -T "$PATTERM_HOME/previous.new" "$PATTERM_HOME/previous"
+}
+
+# install-service writes only the six settings it manages. Keep the previous
+# file's every other line (comments and other variables) byte for byte, in
+# place, and put each managed line where it was, so an unchanged setting
+# leaves the file identical. Managed settings it lacked are appended.
+merge_environment() {
+  local previous="$1" rendered="$2"
+  [[ -f "$previous" ]] || return 0
+  awk -v rendered="$rendered" '
+    BEGIN {
+      managed = "^(HOME|SHELL|PATH|PATTERM_DATA_DIR|PATTERM_PORT|PATTERM_PUBLIC_ORIGIN)="
+      while ((getline line < rendered) > 0) {
+        if (line ~ managed) { key = substr(line, 1, index(line, "=") - 1); value[key] = line; order[++count] = key }
+      }
+    }
+    $0 ~ managed {
+      key = substr($0, 1, index($0, "=") - 1)
+      if (key in value) { print value[key]; seen[key] = 1; next }
+    }
+    { print }
+    END { for (i = 1; i <= count; i++) if (!(order[i] in seen)) print value[order[i]] }
+  ' "$previous" > "$rendered.merged" || fail 'could not merge the previous service settings'
+  chmod 0600 "$rendered.merged"
+  mv -T "$rendered.merged" "$rendered"
 }
 
 render_service() {
@@ -374,6 +401,7 @@ render_service() {
   HOME="${SERVICE_HOME:-$HOME}" SHELL="${SERVICE_SHELL:-${SHELL:-}}" PATH="${SERVICE_PATH:-$PATH}" \
     "$CURRENT/target/release/patterm-server" install-service "${args[@]}" >/dev/null
   [[ -f "$ENV_DIR/patterm.env" ]] || fail 'the service renderer wrote no environment file'
+  merge_environment "$DOWNLOADS/service-backup/patterm.env" "$ENV_DIR/patterm.env"
   install -m 0644 "$ENV_DIR/patterm.service" "$UNIT_DIR/patterm.service"
   rm -f "$ENV_DIR/patterm.service"
 }
@@ -396,7 +424,7 @@ restore_launcher() {
   local backup="$DOWNLOADS/launcher-backup"
   [[ -d "$backup" ]] || return 0
   if [[ -f "$backup/link" ]]; then
-    ln -sfn "$(cat "$backup/link")" "$BIN_DIR/patterm.new" && mv -T "$BIN_DIR/patterm.new" "$BIN_DIR/patterm"
+    ln -sfnT "$(cat "$backup/link")" "$BIN_DIR/patterm.new" && mv -T "$BIN_DIR/patterm.new" "$BIN_DIR/patterm"
   elif [[ -f "$backup/file" ]]; then
     cp -p "$backup/file" "$BIN_DIR/patterm.new" && mv -T "$BIN_DIR/patterm.new" "$BIN_DIR/patterm"
   else
@@ -414,7 +442,7 @@ install_launcher() {
   [[ -x "$CURRENT/scripts/patterm.sh" ]] || fail 'the release has no scripts/patterm.sh launcher'
   mkdir -p "$BIN_DIR" "$APPLICATIONS_DIR"
   backup_launcher
-  ln -sfn "$CURRENT/scripts/patterm.sh" "$BIN_DIR/patterm.new"
+  ln -sfnT "$CURRENT/scripts/patterm.sh" "$BIN_DIR/patterm.new"
   mv -T "$BIN_DIR/patterm.new" "$BIN_DIR/patterm"
   rm -f "$APPLICATIONS_DIR/patterm.desktop.new"
   cat > "$APPLICATIONS_DIR/patterm.desktop.new" <<EOF
@@ -434,6 +462,25 @@ EOF
   fi
 }
 
+# The way back to an adopted build, as commands to run. It is safe only while
+# the data has no migration that build lacks; it refuses such data at start.
+adoption_rollback() {
+  local q
+  printf 'To go back to %s:\n' "$SOURCE_ROOT"
+  printf '  systemctl --user stop patterm.service\n'
+  printf '  # If this release added migrations, first restore the backups/pre-migration-* set it made in %s.\n' "$DATA_DIR"
+  printf '  install -m 0644 %q %q\n' "$UNIT_DIR/patterm.service.pre-release-backup" "$UNIT_DIR/patterm.service"
+  [[ ! -f "$ENV_DIR/patterm.env.pre-release-backup" ]] \
+    || printf '  install -m 0600 %q %q\n' "$ENV_DIR/patterm.env.pre-release-backup" "$ENV_DIR/patterm.env"
+  if [[ -f "$ENV_DIR/patterm-launcher.pre-release-backup" ]]; then
+    q="$(cat "$ENV_DIR/patterm-launcher.pre-release-backup")"
+    printf '  ln -sfnT %q %q && mv -T %q %q\n' "$q" "$BIN_DIR/patterm.new" "$BIN_DIR/patterm.new" "$BIN_DIR/patterm"
+  fi
+  [[ ! -f "$ENV_DIR/patterm.desktop.pre-release-backup" ]] \
+    || printf '  install -m 0644 %q %q\n' "$ENV_DIR/patterm.desktop.pre-release-backup" "$APPLICATIONS_DIR/patterm.desktop"
+  printf '  systemctl --user daemon-reload && systemctl --user start patterm.service\n'
+}
+
 health_url() { printf 'http://127.0.0.1:%s/health' "${PORT:-8787}"; }
 
 wait_healthy() {
@@ -446,7 +493,8 @@ wait_healthy() {
       if $DATA_MIGRATED; then
         printf 'The migrated Rust data in %s is kept. Do not start the old TypeScript server against it; to roll back, stop patterm.service, restore the .ts-backup-* directory beside %s, and restore %s/patterm.service.ts-backup and %s/patterm.env.ts-backup.\n' "$DATA_DIR" "$DATA_DIR" "$UNIT_DIR" "$ENV_DIR" >&2
       elif $ADOPTING; then
-        printf 'The new version is kept because it may have migrated the databases. Do not start %s against them as they are. To go back, stop patterm.service, restore the backups/pre-migration-* set in %s that this start made (if it made none, no schema migration ran), then restore %s/patterm.service.pre-release-backup and %s/patterm.env.pre-release-backup, which run %s.\n' "$SOURCE_ROOT" "$DATA_DIR" "$UNIT_DIR" "$ENV_DIR" "$SOURCE_ROOT" >&2
+        printf 'The new version is kept because it may have migrated the databases.\n' >&2
+        adoption_rollback >&2
       elif [[ -n "$PREVIOUS_TARGET" ]]; then
         printf 'The new version is kept because it may have migrated the databases. To recover, restore the pre-upgrade backup set, then point %s at %s.\n' "$CURRENT" "$PREVIOUS_TARGET" >&2
       else
@@ -561,6 +609,23 @@ NEW="$STAGING/patterm-$RELEASE_VERSION-linux-$ARCH"
   --public-key "$NEW/scripts/minisign.pub" >/dev/null \
   || fail 'the unpacked release does not verify'
 
+# The verified release reads app.db's applied migrations without writing or
+# locking anything, and refuses one that a newer build migrated. That would
+# fail its start after the stop, with nothing to switch back to. history.db
+# has no such read-only check; its own migrator refuses an unknown migration
+# at start before writing.
+if ! $MIGRATE && [[ -f "$DATA_DIR/app.db" ]]; then
+  SCHEMA="$(PATTERM_DATA_DIR="$DATA_DIR" "$NEW/target/release/patterm-server" migrate:status 2>&1)" \
+    || fail "Patterm $RELEASE_VERSION cannot use the data in $DATA_DIR, so nothing was stopped or replaced: $SCHEMA"
+  PENDING="$(printf '%s\n' "$SCHEMA" | grep -c '^pending ' || true)"
+  if (( PENDING > 0 )); then
+    printf 'Patterm %s will apply %s database migration(s) to %s when it starts, after saving a backups/pre-migration-* set.\n' "$RELEASE_VERSION" "$PENDING" "$DATA_DIR"
+  fi
+fi
+for staged in "$PATTERM_HOME/current.new" "$BIN_DIR/patterm.new" "$APPLICATIONS_DIR/patterm.desktop.new"; do
+  [[ ! -d "$staged" || -L "$staged" ]] || fail "$staged is a directory; move it aside before installing"
+done
+
 TARGET="$PATTERM_HOME/versions/$RELEASE_VERSION"
 PREVIOUS_TARGET=""
 [[ -L "$CURRENT" ]] && PREVIOUS_TARGET="$(readlink "$CURRENT")"
@@ -579,6 +644,14 @@ if $ADOPTING; then
   # Kept after the install: they are the way back to the build in $SOURCE_ROOT.
   [[ ! -f "$ENV_DIR/patterm.env" ]] || install -m 0600 "$ENV_DIR/patterm.env" "$ENV_DIR/patterm.env.pre-release-backup"
   install -m 0600 "$UNIT_DIR/patterm.service" "$UNIT_DIR/patterm.service.pre-release-backup"
+  rm -f "$ENV_DIR/patterm-launcher.pre-release-backup" "$ENV_DIR/patterm.desktop.pre-release-backup"
+  if [[ -L "$BIN_DIR/patterm" ]]; then
+    readlink "$BIN_DIR/patterm" > "$ENV_DIR/patterm-launcher.pre-release-backup"
+  elif [[ -f "$BIN_DIR/patterm" ]]; then
+    fail "$BIN_DIR/patterm is a file, not a link; move it aside before installing"
+  fi
+  [[ ! -f "$APPLICATIONS_DIR/patterm.desktop" ]] \
+    || install -m 0600 "$APPLICATIONS_DIR/patterm.desktop" "$ENV_DIR/patterm.desktop.pre-release-backup"
 fi
 if $SERVICE_ACTIVE; then
   systemctl --user stop patterm.service
@@ -644,5 +717,6 @@ if $DATA_MIGRATED; then
   printf 'Your untouched TypeScript data backup is saved as %s.ts-backup-* — remove it once you have verified the Rust install.\n' "$DATA_DIR"
 fi
 if $ADOPTING; then
-  printf 'The build you updated from is untouched in %s, and its service files are saved as %s/patterm.service.pre-release-backup and %s/patterm.env.pre-release-backup. Do not run that build against the data again once this version has migrated it; remove them once you have verified this release.\n' "$SOURCE_ROOT" "$UNIT_DIR" "$ENV_DIR"
+  printf 'The build you updated from is untouched in %s. Remove it and the *.pre-release-backup files once you have verified this release.\n' "$SOURCE_ROOT"
+  adoption_rollback
 fi
