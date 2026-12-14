@@ -1347,6 +1347,72 @@ mod verification {
         ], 4));
         assert!(rt.state.sessions.is_empty(), "{:?}", ids(&rt.state));
         assert!(find_live(&rt, "sess-fam-p").is_none());
+
+        // The same through incremental `workbench-patch` pushes, not only full reads.
+        read(&mut rt, tree(vec![
+            session("p", None, "running", None, "working"),
+            session("c", Some("p"), "running", None, "working"),
+            session("r", None, "running", None, "working"),
+            session("k", Some("r"), "running", None, "working"),
+        ], 5));
+        let patch = |rt: &mut Runtime<AppState>, from: u64, sessions: serde_json::Value| {
+            rt.update(|s, tx| {
+                s.on_net_event(
+                    NetEvent::ServerPush {
+                        kind: "workbench-patch".into(),
+                        payload: serde_json::json!({
+                            "epoch": "e1", "from": from, "to": from + 1,
+                            "changes": {"projects": {"change": [
+                                {"id": "proj_tree", "projectSessions": sessions}
+                            ]}}
+                        }),
+                    },
+                    tx,
+                );
+            });
+            settle(rt);
+        };
+        let roots = |s: &AppState| {
+            let scope: Vec<&crate::state::SessionEntry> = s.sessions.iter().collect();
+            let mut roots: Vec<String> =
+                AppState::family_roots(&scope).iter().map(|x| x.id.clone()).collect();
+            roots.sort();
+            roots
+        };
+        assert_eq!(roots(&rt.state), ["p", "r"]);
+        // Both parents stop; their subagents keep running.
+        patch(&mut rt, 5, serde_json::json!({"upsert": [
+            {"item": session("p", None, "exited", old, "idle"), "after": null},
+            {"item": session("r", None, "exited", old, "idle"), "after": "c"},
+        ]}));
+        assert_eq!(ids(&rt.state), ["c", "k", "p", "r"]);
+        assert_eq!(roots(&rt.state), ["p", "r"], "live subagents stay under their stopped parents");
+        assert!(
+            rt.state.sessions.iter().filter(|x| x.id == "p" || x.id == "r").all(|x| x.status == "exited"),
+            "the patch applied"
+        );
+        if find_live(&rt, "sess-fam-p")
+            .and_then(|t| t.label.clone())
+            .is_some_and(|l| l.starts_with("Show"))
+        {
+            click(&mut rt, "sess-fam-p");
+        }
+        assert_eq!(
+            find_live(&rt, "sess-fam-p").and_then(|t| t.label.clone()).as_deref(),
+            Some("Hide 1 subagent")
+        );
+        let row_x = |key: &str| find_live(&rt, key).unwrap_or_else(|| panic!("{key}")).target[0];
+        assert!(row_x("sess-c") > row_x("sess-p"), "c is indented under its stopped parent");
+        // A later patch closes p and removes r: only then do their subagents become roots.
+        patch(&mut rt, 6, serde_json::json!({
+            "remove": ["r"],
+            "upsert": [{"item": session("p", None, "closed", old, "idle"), "after": null}],
+        }));
+        assert_eq!(ids(&rt.state), ["c", "k"]);
+        assert_eq!(roots(&rt.state), ["c", "k"]);
+        assert!(find_live(&rt, "sess-fam-p").is_none());
+        let row_x = |key: &str| find_live(&rt, key).unwrap_or_else(|| panic!("{key}")).target[0];
+        assert!((row_x("sess-c") - row_x("sess-k")).abs() < 0.5, "c is now a root row like k");
     }
 
     #[test]
