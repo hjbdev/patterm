@@ -54,21 +54,6 @@ export default async function conversation({ page, click, until, visible, backen
     6000,
   );
 
-  // Stored image bytes come exclusively from the intercepted fixture.
-  const media = await (async () => {
-    const tile = page
-      .getByRole("button", { name: /^View (image|.+\.(png|jpe?g|gif|webp))$/i })
-      .first();
-    await until(() => tile.isVisible(), "image tile");
-    await click(tile);
-    const dialog = page.getByRole("dialog").last();
-    await until(() => visible(dialog), "image viewer");
-    const close = page.getByRole("button", { name: /^Close( image viewer)?$/ }).last();
-    await click(close);
-    await until(async () => !(await visible(dialog)), "image viewer closes");
-    return { present: true, opened: true, closed: true };
-  })();
-
   // Background task drawer: a workflow, drilling into one of its agents (a
   // paged transcript), breadcrumbs back, then a running shell's tail refresh.
   const tasks = await (async () => {
@@ -105,6 +90,21 @@ export default async function conversation({ page, click, until, visible, backen
     await click(page.getByRole("button", { name: "Back to conversation" }).first());
     await until(async () => !(await visible(dialog)), "drawer closes again");
     return { workflow: true, drilled: true, older, crumb: true, tail: true, since };
+  })();
+
+  // Stored image bytes come exclusively from the intercepted fixture.
+  const media = await (async () => {
+    const tile = page
+      .getByRole("button", { name: /^View (image|.+\.(png|jpe?g|gif|webp))$/i })
+      .first();
+    await until(() => tile.isVisible(), "image tile");
+    await click(tile);
+    const dialog = page.getByRole("dialog").last();
+    await until(() => visible(dialog), "image viewer");
+    const close = page.getByRole("button", { name: /^Close( image viewer)?$/ }).last();
+    await click(close);
+    await until(async () => !(await visible(dialog)), "image viewer closes");
+    return { present: true, opened: true, closed: true };
   })();
 
   return {
