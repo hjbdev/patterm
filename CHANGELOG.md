@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Rune's Usage page has Vue's Host select, so you can read a connected host's usage. A host that goes offline stays selected and shows its error instead of this host's figures.
 - In Rune, open a local agent's browser before it has started, from **+** beside its context chips or the **⋯** sheet on a phone. Viewing it starts nothing; Chrome starts only when you open a page there as the agent's controller. A stopped browser isn't polled for frames; they resume once it runs.
 
 ### Fixed

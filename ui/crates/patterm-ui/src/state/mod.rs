@@ -1402,6 +1402,8 @@ impl AppState {
                 // Native HTTP jobs die with the socket. Release their loading
                 // gates before Connected asks the visible panes to rebind.
                 self.usage.loading = false;
+                // Replies still owed by the old connection never reach the usage page.
+                self.usage.host.refence();
                 self.routines.loading = false;
                 self.bots.loading = false;
                 self.bots.work_log_loading = false;

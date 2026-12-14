@@ -221,12 +221,16 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
     let c = theme::c();
     let content = match s.tab {
         Tab::Settings => settings::view(s, k, cx, false, layer),
-        Tab::Usage => usage::view(s, k, false),
+        Tab::Usage => usage::view(s, k, false, layer),
         _ => routines::view(s, k, false),
     };
     let (title, subtitle, header_actions) = match s.tab {
         Tab::Settings => (s.tab.standalone_title(), None, Vec::new()),
-        Tab::Usage => (s.tab.standalone_title(), usage::header_subtitle(s), Vec::new()),
+        Tab::Usage => (
+            s.tab.standalone_title(),
+            usage::header_subtitle(s),
+            usage::host_picker(s, k, layer).into_iter().collect(),
+        ),
         _ => (
             routines::header_title(s),
             routines::header_subtitle(s),
@@ -607,7 +611,7 @@ pub(crate) fn workspace_card(
         Tab::NewConversation => new_conversation::view(s, k, mobile, layer),
         Tab::Settings => settings::view(s, k, cx, mobile, layer),
         Tab::Routines => routines::view(s, k, mobile),
-        Tab::Usage => usage::view(s, k, mobile),
+        Tab::Usage => usage::view(s, k, mobile, layer),
     };
     let drawer = !mobile && s.shell.terminal_drawer_open && s.tab != Tab::Terminal;
     let card = col()
