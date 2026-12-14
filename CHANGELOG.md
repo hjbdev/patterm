@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0-beta.2] - 2026-12-14
+
 ### Added
 
 - Rune’s command palette can launch an agent with a preset and worktree, resume a saved conversation, set a timer and open process and worktree actions with Tab or a tap.
