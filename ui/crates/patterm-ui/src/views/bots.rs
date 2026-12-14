@@ -101,7 +101,7 @@ fn stamp_text() -> TextStyle {
     TextStyle::new(11.0, 400.0).lh(16.0)
 }
 
-pub fn view(s: &AppState, k: &Kit, _cx: &mut Cx<AppState>, mobile: bool) -> El {
+pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> El {
     let c = ds::c();
     // `workspace_card` hands this view no overlay layer, so the actions menu builds its own
     // and mounts it last in the page, where anchored overlays draw above the feed.
@@ -117,6 +117,9 @@ pub fn view(s: &AppState, k: &Kit, _cx: &mut Cx<AppState>, mobile: bool) -> El {
     let work_log = selected
         .filter(|bot| !show_picker && s.bots.work_log_open && bot.process_id.is_some())
         .map(|bot| work_log_drawer(s, k, bot, mobile));
+    if let Some(peek) = crate::views::browser::peek(s, k, cx, mobile, &mut layer) {
+        layer.push(peek);
+    }
 
     col()
         .key(if mobile {
@@ -534,6 +537,8 @@ fn header(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut Vec<El
                 ),
         )
         .children(s.bot_waiting_helper(bot).then(waiting_helper_chip))
+        // The bot's own browser, once it runs (`BotPage.vue`); a dot while it needs the user.
+        .children(crate::views::browser::chip(s, mobile))
         .children(voice_button(s, bot))
         .child(actions_menu(s, k, bot, layer));
 
