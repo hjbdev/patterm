@@ -2294,4 +2294,40 @@ mod tests {
             "Group by day off flattens the list"
         );
     }
+
+    #[test]
+    fn a_live_reorder_slides_phone_thread_rows() {
+        use crate::views::sidebar::{agent_list_order, animate_agent_reorder};
+
+        let y = |rt: &Runtime<AppState>, id: &str| find(rt, &format!("m-family-{id}")).unwrap().rect[1];
+        for reduced in [false, true] {
+            let mut rt = threads();
+            rt.state.nav.sidebar.group_by_day = false;
+            rt.state.nav.sidebar.sort_by_activity = true;
+            settle(&mut rt);
+            let roots: Vec<String> = agent_list_order(&rt.state).desktop.iter()
+                .filter_map(|k| k.strip_prefix("fam:")).map(str::to_owned).collect();
+            assert!(roots.len() >= 3, "{roots:?}");
+            let (top, last) = (roots[0].clone(), roots[roots.len() - 1].clone());
+            let (top0, last0) = (y(&rt, &top), y(&rt, &last));
+            rt.set_system_reduced_motion(reduced);
+            rt.update(|s, tx| {
+                tx.instant();
+                let before = agent_list_order(s);
+                s.sessions.iter_mut().find(|x| x.id == last).unwrap().activity_at = Some("2999-01-01T00:00:00Z".into());
+                assert!(animate_agent_reorder(&before, s, tx));
+            });
+            let frames: Vec<(f32, f32)> = (0..90).map(|_| { rt.frame(1.0 / 120.0); (y(&rt, &last), y(&rt, &top)) }).collect();
+            let end = frames[89];
+            assert!((end.0 - top0).abs() < 0.01 && end.1 > end.0, "{end:?} from {top0}");
+            if reduced {
+                assert_eq!(frames[0], end, "reduced motion lands the reorder at once");
+            } else {
+                let mid = frames[0];
+                assert!(mid.0 < last0 - 0.5 && mid.0 > end.0 + 0.5, "moved row mid-slide: {mid:?}");
+                assert!(mid.1 > top0 + 0.01 && mid.1 < end.1 - 0.5, "passed row mid-slide: {mid:?}");
+                assert!(frames.windows(2).all(|w| w[1].0 <= w[0].0 + 0.01 && w[1].1 >= w[0].1 - 0.01), "one way: {frames:?}");
+            }
+        }
+    }
 }
