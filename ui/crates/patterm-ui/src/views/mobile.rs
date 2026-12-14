@@ -636,8 +636,8 @@ fn phone_card(key: &'static str, body: El) -> El {
 /// asking to close as `closing`.
 fn row_activity(sess: &SessionEntry) -> &str {
     if crate::state::conversation::session_ended(&sess.status) {
-        // `sessionAttention`: a stopped member, kept for its subagents, reads as failed.
-        "error"
+        // `sessionPulse`: a stopped member, kept for its subagents, shows `DEAD_MARK`.
+        "dead"
     } else if session_waiting(sess) {
         if sess.activity == "permission" { "permission" } else { "question" }
     } else if sess.close_request.is_some() {

@@ -3082,6 +3082,11 @@ mod verification {
     #[test]
     fn threads_sidebar_replaces_idle_ring_with_project_logo_like_vue() {
         let mut rt = demo_rt(1280.0, 800.0);
+        // The demo's sess_mobile has exited; an idle root here is a live, idle agent.
+        rt.update(|s, _| {
+            s.sessions.iter_mut().find(|x| x.id == "sess_mobile").unwrap().status = "running".into();
+        });
+        settle(&mut rt);
         // Projects mode: leading status ring/mark, no project logo on rows.
         assert!(find_live(&rt, "sess-lead-status-sess_protocol").is_some());
         assert!(find_live(&rt, "sess-lead-logo-sess_protocol").is_none());
@@ -3167,6 +3172,18 @@ mod verification {
         assert!(find_live(&rt, "sess-lead-status-sess_review").is_some());
         assert!(find_live(&rt, "sess-lead-logo-sess_review").is_none());
         assert!(find_live(&rt, "sess-proj-sess_review").is_none());
+
+        // A stopped root (`sessionPulse` `dead`) holds the status column with `DEAD_MARK`,
+        // as Vue's `countInRing` does: no project logo in the leading slot.
+        rt.update(|s, _| {
+            let row = s.sessions.iter_mut().find(|x| x.id == "sess_mobile").unwrap();
+            row.status = "exited".into();
+            row.activity = "idle".into();
+        });
+        settle(&mut rt);
+        assert!(find_live(&rt, "sess-lead-status-sess_mobile").is_some());
+        assert!(find_live(&rt, "sess-lead-logo-sess_mobile").is_none());
+        assert!(find_live(&rt, "sess-proj-sess_mobile").is_some());
     }
 
     // ── Prod parity pass 2, slice C ────────────────────────────────────────

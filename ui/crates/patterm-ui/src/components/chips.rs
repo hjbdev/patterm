@@ -11,6 +11,7 @@ use crate::state::AppState;
 /// - Permission/question: warning `?` glyph (`#F6A823`)
 /// - Error: destructive `×` glyph (`#F87171`)
 /// - Closing: primary `✓` glyph (`#FAFAFA`)
+/// - Dead (a stopped agent kept for its subagents): muted circle-slash (`DEAD_MARK`)
 /// - Idle: monochrome 16px hollow ring (`#D4D4D8 @ 22%`): a 14px circle with a 1.25px stroke,
 ///   as `StatusRing.vue`'s mask draws it.
 ///
@@ -24,6 +25,7 @@ pub fn status_dot(activity: &str) -> El {
         "permission" | "question" => icon(&icons::QUESTION_MARK, 16.0).color(p.warning),
         "error" => icon(&icons::CLOSE, 16.0).color(p.danger),
         "closing" => icon(&icons::CHECK, 14.0).color(p.primary),
+        "dead" => icon(&icons::CIRCLE_SLASH, 16.0).color(p.text_muted),
         _ => el()
             .w(IDLE_RING_D)
             .h(IDLE_RING_D)
