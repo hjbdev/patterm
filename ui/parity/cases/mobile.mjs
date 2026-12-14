@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 
-export default async function mobile({ client, button, click, until }) {
+export default async function mobile({ client, button, click, until, backend, resize }) {
   const thread = button(/^(Has a question )?Auth Token Migration/);
   const projects = button(/^Back to Projects$/);
   const back = button(/^Back to (home|agents.*)$/);
@@ -37,6 +37,15 @@ export default async function mobile({ client, button, click, until }) {
   await click(project);
   await until(async () => (await thread.isVisible()) && (await projects.isVisible()), "reopen library");
   if (client === "rune") {
+    const membership = () => backend.messages.filter(m => m.channel === "patterm:agent:subscribe" && m.args.process_id !== "proc_assistant").map(m => m.args);
+    assert.deepEqual(membership().map(m => m.subscribed), [true, false]);
+    const before = membership().length;
+    await resize({ width: 1100, height: 844 });
+    await until(() => membership()[before]?.subscribed, "desktop binds the selected conversation");
+    await resize({ width: 390, height: 844 });
+    await until(() => membership()[before + 1]?.subscribed === false, "phone library releases control");
+    assert.equal(membership()[before + 1].process_id, membership()[before].process_id);
+    await until(() => button(/^Project actions$/).isVisible(), "phone library restored");
     await click(button(/^Project actions$/));
     await click(button(/^Snooze…/));
     await until(() => button(/^For 1 hour/).isVisible(), "phone snooze presets");

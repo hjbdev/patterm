@@ -15,7 +15,7 @@ use rune::{
     Color, Cx, El, GrowthSpec, Icon, Key, KeyEvent, LoopSpec, ScrollSpec, SurfaceFit, TextStyle,
     Transition, Tx, col, el, icon, row, text,
 };
-use rune_kit::{Kit, Loader, Markdown, MarkdownStyle, Placement, TextArea, glyphs};
+use rune_kit::{Kit, Loader, MarkdownStyle, Placement, TextArea, glyphs};
 
 use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 use crate::ds::{self, r, sz, ty};
@@ -243,7 +243,7 @@ fn bot_picker_row(s: &AppState, bot: &BotItem) -> El {
         })
         .hover_fill(if selected { c.row_active } else { c.row_hover })
         .press_fill(c.row_active)
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.select_bot(&id);
         })
@@ -463,7 +463,7 @@ fn chat_pane(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut Vec
     // The call pane replaces the feed while voice is open, as `AssistantVoice`
     // stands in for `BotChat`; the chat's draft stays in state underneath.
     if let Some(call) = s.bot_voice().filter(|call| call.bot_id == bot.id) {
-        return pane.child(voice_pane(s, bot, call, mobile));
+        return pane.child(motion::reveal(voice_pane(s, bot, call, mobile), 0.0));
     }
     if !live {
         pane = pane.child(stopped_bar(s, bot));
@@ -539,8 +539,7 @@ fn header(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut Vec<El
 /// `Open waiting helper`: `h-7 text-xs text-warning` ghost button.
 fn waiting_helper_chip() -> El {
     let c = ds::c();
-    row()
-        .key("bot-waiting-helper")
+    motion::reveal(row().key("bot-waiting-helper"), 3.0)
         .role("button")
         .label("Open waiting helper")
         .focusable(true)
@@ -551,7 +550,7 @@ fn waiting_helper_chip() -> El {
         .fill(Color::TRANSPARENT)
         .hover_fill(c.chip_hover)
         .press_scale(0.97)
-        .on_press_tx(|st: &mut AppState, tx| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.open_bot_waiting_helper();
         })
@@ -592,7 +591,7 @@ fn voice_button(s: &AppState, bot: &BotItem) -> Option<El> {
             button
                 .hover_fill(c.muted)
                 .press_scale(0.95)
-                .on_press_tx(|st: &mut AppState, tx| {
+                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.toggle_bot_voice();
                 });
@@ -624,7 +623,7 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
         .fill(c.muted)
         .hover_fill(c.muted_hover)
         .press_scale(0.97)
-        .on_press_tx(|st: &mut AppState, tx| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.retry_bot_voice();
         })
@@ -646,14 +645,13 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
         .px(24.0)
         .pb(16.0)
         .gap(8.0)
-        .child(
-            text(phase.label())
-                .key("bot-voice-status")
+        .child(col().key("bot-voice-status").child(
+            motion::reveal(text(phase.label()).key(format!("voice-{}", phase.label())), 0.0)
                 .role("status")
                 .font(ty::body())
                 .color(c.primary)
                 .single_line(),
-        )
+        ))
         .child(
             text(phase.hint())
                 .key("bot-voice-hint")
@@ -712,7 +710,7 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
         mute =
             mute.hover_fill(c.chip_hover)
                 .press_scale(0.97)
-                .on_press_tx(|st: &mut AppState, tx| {
+                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.toggle_bot_voice_mute();
                 });
@@ -732,7 +730,7 @@ fn voice_pane(s: &AppState, bot: &BotItem, call: &VoiceCall, mobile: bool) -> El
         .fill(c.muted)
         .hover_fill(c.muted_hover)
         .press_scale(0.97)
-        .on_press_tx(|st: &mut AppState, tx| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.end_bot_voice();
         })
@@ -781,7 +779,7 @@ fn back_to_picker() -> El {
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
         .press_scale(0.95)
-        .on_press_tx(|st: &mut AppState, tx| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.show_bot_picker();
         })
@@ -806,7 +804,7 @@ fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, layer: &mut Vec<El>) -> El
         .fill(if open { c.muted } else { Color::TRANSPARENT })
         .hover_fill(c.muted)
         .press_scale(0.95)
-        .on_press_tx(|st: &mut AppState, tx| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.toggle_bot_menu();
         })
@@ -854,7 +852,7 @@ fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, layer: &mut Vec<El>) -> El
                     .role("menuitemcheckbox")
                     .checked(focus_on)
                     .children(focus_on.then(|| icon(&icons::CHECK, 16.0).color(c.text_muted)))
-                    .on_press_tx(|st: &mut AppState, tx| {
+                    .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                         tx.instant();
                         st.toggle_bot_focus();
                     }),
@@ -864,11 +862,11 @@ fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, layer: &mut Vec<El>) -> El
     let mut restart = item("bot-menu-restart", "Restart".into(), !busy);
     let mut fresh = item("bot-menu-new", "New conversation".into(), !busy);
     if !busy {
-        restart = restart.on_press_tx(|st: &mut AppState, tx| {
+        restart = restart.on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.restart_bot(false);
         });
-        fresh = fresh.on_press_tx(|st: &mut AppState, tx| {
+        fresh = fresh.on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.restart_bot(true);
         });
@@ -876,7 +874,7 @@ fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, layer: &mut Vec<El>) -> El
     let has_process = bot.process_id.is_some();
     let mut work_log = item("bot-menu-work-log", "Work log".into(), has_process);
     if has_process {
-        work_log = work_log.on_press_tx(|st: &mut AppState, tx| {
+        work_log = work_log.on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.open_bot_work_log();
         });
@@ -887,8 +885,8 @@ fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, layer: &mut Vec<El>) -> El
         .child(separator("bot-menu-sep"))
         .child(work_log)
         .child(
-            item("bot-menu-context", "Session context".into(), true).on_press_tx(
-                |st: &mut AppState, tx| {
+            item("bot-menu-context", "Session context".into(), true).on_press(
+                |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.open_bot_context();
                 },
@@ -908,14 +906,14 @@ fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, layer: &mut Vec<El>) -> El
                     .into(),
                     true,
                 )
-                .on_press_tx(|st: &mut AppState, tx| {
+                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.toggle_selected_bot_pinned();
                 }),
             )
             .child(
-                item("bot-menu-settings", "Bot settings".into(), true).on_press_tx(
-                    |st: &mut AppState, tx| {
+                item("bot-menu-settings", "Bot settings".into(), true).on_press(
+                    |st: &mut AppState, tx: &mut rune::Tx| {
                         tx.instant();
                         st.open_bot_settings();
                     },
@@ -966,7 +964,7 @@ fn stopped_bar(s: &AppState, bot: &BotItem) -> El {
     if !busy {
         button = button
             .press_scale(0.96)
-            .on_press_tx(|st: &mut AppState, tx| {
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.restart_bot(false);
             });
@@ -1028,7 +1026,7 @@ fn start_state(s: &AppState, bot: &BotItem) -> El {
                 .fill(c.primary)
                 .hover_brightness(0.92)
                 .press_scale(0.96)
-                .on_press_tx(|st: &mut AppState, tx| {
+                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.restart_bot(false);
                 })
@@ -1166,14 +1164,22 @@ fn feed(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
     } else {
         column = column.children(
             rows.iter()
-                .map(|row| feed_row(&messages[row.index], row, &md_style, mobile)),
+                .map(|row| {
+                    let message = &messages[row.index];
+                    let el = feed_row(message, row, &md_style, mobile);
+                    if s.bots.arrival.as_deref() == Some(message.key()) {
+                        motion::reveal(el, 5.0)
+                    } else {
+                        el
+                    }
+                }),
         );
     }
     if let Some(presence) = presence {
-        column = column.child(typing_indicator(
+        column = column.child(motion::reveal(typing_indicator(
             presence.emoji.as_deref(),
             presence.label.as_deref(),
-        ));
+        ), 3.0));
     }
 
     col()
@@ -1233,7 +1239,7 @@ fn load_older_button(loading: bool) -> El {
     if !loading {
         button = button
             .press_scale(0.96)
-            .on_press_tx(|st: &mut AppState, tx| {
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.load_older_bot_messages();
             });
@@ -1401,7 +1407,7 @@ fn feed_row(m: &BotMessage, row_info: &FeedRow, md: &MarkdownStyle, mobile: bool
             ])
             .fill(c.composer_bg)
             .child(
-                Markdown::new(&m.message.text)
+                crate::components::overlay::markdown(&m.message.text, mobile)
                     .selectable(true)
                     .scroll_wide(true)
                     .wrap_anywhere(true)
@@ -1464,6 +1470,7 @@ fn user_side(m: &BotMessage, row_info: &FeedRow, mobile: bool) -> El {
             big,
         ])
         .fill(c.bot_user_bubble)
+        .opacity_motion(motion::POPOVER_ENTER)
         .opacity(if failed { 0.60 } else { 1.0 })
         .children(attachment_chips(m))
         .children((!m.message.text.is_empty()).then(|| {
@@ -1512,7 +1519,7 @@ fn user_side(m: &BotMessage, row_info: &FeedRow, mobile: bool) -> El {
                         .fill(Color::TRANSPARENT)
                         .hover_fill(c.muted)
                         .press_scale(0.96)
-                        .on_press_tx(move |st: &mut AppState, tx| {
+                        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                             tx.instant();
                             st.retry_bot_message(&id);
                         })
@@ -1621,10 +1628,14 @@ fn work_log_drawer(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
         &md_style,
         mobile,
         TranscriptHooks {
+            copied_key: s.shell.copied_key(),
             media: None,
             key_prefix: "bot-",
             show_working_dot: false,
             bot_bubbles: false,
+            tool_names: s.settings.appearance.conversation_tool_names,
+            breakout: patterm_protocol::settings::ConversationBreakout::Off,
+            prose_width: None,
             on_toggle_expand: AppState::toggle_bot_work_log_row,
             on_retry_send: |_, _| {},
         },
@@ -1669,7 +1680,7 @@ fn work_log_drawer(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
                 .fill(Color::TRANSPARENT)
                 .hover_fill(c.muted)
                 .press_scale(0.96)
-                .on_press_tx(|st: &mut AppState, tx| {
+                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.close_bot_work_log();
                 })
@@ -1789,7 +1800,7 @@ fn composer(s: &AppState, bot: &BotItem, mobile: bool, live: bool) -> El {
         .child(icon(&icons::PLUS, 20.0).color(c.text_muted));
 
     if live {
-        attach = attach.on_press_tx(|st: &mut AppState, tx| st.pick_attachments(tx));
+        attach = attach.on_press(|st: &mut AppState, tx: &mut rune::Tx| st.pick_attachments(tx));
     }
     let action = if stop {
         row()
@@ -1805,7 +1816,7 @@ fn composer(s: &AppState, bot: &BotItem, mobile: bool, live: bool) -> El {
             .fill(c.muted)
             .hover_fill(c.muted_hover)
             .press_scale(0.96)
-            .on_press_tx(|st: &mut AppState, tx| {
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.interrupt_bot();
             })
@@ -1824,8 +1835,8 @@ fn composer(s: &AppState, bot: &BotItem, mobile: bool, live: bool) -> El {
             .opacity(if can_send { 1.0 } else { 0.5 })
             .child(icon(&icons::ARROW_UP, 16.0).color(c.primary_fg));
         if can_send {
-            send = send.hover_brightness(0.92).press_scale(0.96).on_press_tx(
-                |st: &mut AppState, tx| {
+            send = send.hover_brightness(0.92).press_scale(0.96).on_press(
+                |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.send_bot_message();
                 },

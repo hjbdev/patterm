@@ -36,6 +36,22 @@ export async function launch(
   // Route handlers fulfil all fixture traffic even when Chromium is offline.
   // Never allow a missed route or an unexpected popup to contact a real service.
   await context.setOffline(true);
+  if (client === "rune" && process.env.RUNE_PROFILE === "1") {
+    await context.addInitScript(() => {
+      const schedule = window.requestAnimationFrame.bind(window);
+      window.requestAnimationFrame = (callback) => schedule((timestamp) => {
+        const sample = window.switchTimings;
+        const start = performance.now();
+        try {
+          callback(timestamp);
+        } finally {
+          if (sample && !sample.accessible && sample.frames.length < 16) {
+            sample.frames.push([Math.round(start - sample.start), Math.round(performance.now() - start)]);
+          }
+        }
+      });
+    });
+  }
   // WebRTC can bypass request routing. Deny capture before any app script,
   // and count attempts so the voice error path is observable on both clients.
   await context.addInitScript(() => {

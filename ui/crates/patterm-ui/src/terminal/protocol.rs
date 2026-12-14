@@ -260,7 +260,7 @@ impl TerminalGrid {
         put(5, 4, green, DEFAULT_BG, FLAG_BOLD, "Compiling");
         put(5, 14, DEFAULT_FG, DEFAULT_BG, 0, "patterm-protocol v0.1.0");
         put(6, 4, green, DEFAULT_BG, FLAG_BOLD, "Compiling");
-        put(6, 14, DEFAULT_FG, DEFAULT_BG, 0, "patterm-ui v0.1.0 (rune rev 8b7cfb19)");
+        put(6, 14, DEFAULT_FG, DEFAULT_BG, 0, "patterm-ui v0.1.0 (rune rev 116a53ac)");
         put(7, 5, green, DEFAULT_BG, FLAG_BOLD, "Finished");
         put(7, 14, DEFAULT_FG, DEFAULT_BG, 0, "`test` profile [unoptimized + debuginfo] in 4.18s");
         put(8, 6, blue, DEFAULT_BG, FLAG_BOLD, "Running");

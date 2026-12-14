@@ -42,6 +42,8 @@ impl AppState {
     fn remember_transcript(&mut self) {
         let Some(session) = self.selected_session_id.as_ref() else { return };
         let Some(process) = self.conversation.snapshot_owner.take() else { return };
+        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+        self.warm.visited(session);
         self.previews.retain(|p| p.session != *session);
         if self.conn != ConnState::Live
             || !self.conversation.optimistic.is_empty()
@@ -50,6 +52,10 @@ impl AppState {
         {
             return;
         }
+        // A tail is display-only but still reads as transcript: never carry a
+        // prompt the agent accepted or held before the server echoed it.
+        let server = self.conversation.server_rows();
+        self.messages.retain(|r| server.contains(r.id.as_str()));
         // Move at most four short tails. Skip large tool dumps instead of
         // retaining their payloads in the browser after leaving a thread.
         let mut budget = 256 * 1024usize;
@@ -91,6 +97,9 @@ impl AppState {
         if self.selected_session_id == next {
             return;
         }
+        // Leaving a thread keeps what streamed since the last checkpoint.
+        #[cfg(target_os = "android")]
+        self.checkpoint();
         self.close_media_viewer();
         self.remember_transcript();
         self.unsubscribe_agent();
@@ -287,6 +296,9 @@ pub struct ConversationUiState {
     pub close_feedback: TextEdit,
     /// Send outcomes by message id: `None` while in flight, `Some(error)` once it failed.
     pub optimistic: HashMap<String, Option<String>>,
+    /// Rows a live stream wrote since the last snapshot. With the snapshot's
+    /// own rows these are everything the server sent; see [`Self::server_rows`].
+    pub(super) streamed: HashSet<String>,
     pub task_shelf_open: bool,
     /// The background task whose drawer is open (`IntegratedTaskDrawer.vue`).
     pub task_open: Option<String>,
@@ -350,6 +362,25 @@ pub struct ConversationUiState {
     pub notify_dismissed: HashSet<String>,
 }
 
+impl ConversationUiState {
+    /// Forget a read whose reply can no longer arrive, such as one lost with its socket.
+    /// Ids of rows the server sent. A prompt the agent accepted or held stays
+    /// client-only, and out of every saved preview, until its echo arrives.
+    pub(super) fn server_rows(&self) -> HashSet<&str> {
+        self.snapshot
+            .iter()
+            .flat_map(|s| s.messages.iter().map(|m| m.id.as_str()))
+            .chain(self.streamed.iter().map(String::as_str))
+            .collect()
+    }
+
+    pub(super) fn reset_read(&mut self) {
+        self.reading = false;
+        self.refresh_again = false;
+        self.buffered.clear();
+    }
+}
+
 /// A prompt the host could not confirm it delivered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UncertainSend {
@@ -365,6 +396,8 @@ pub enum MentionKind {
     Agent(String),
     Bot(String),
     Process,
+    /// A saved preset, on this harness, that the agent can be asked to launch.
+    Preset(String),
     /// A harness the agent can be asked to launch.
     Launcher(String),
 }
@@ -376,22 +409,212 @@ impl MentionKind {
             MentionKind::Agent(_) => 0,
             MentionKind::Bot(_) => 1,
             MentionKind::Process => 2,
-            MentionKind::Launcher(_) => 3,
+            MentionKind::Preset(_) | MentionKind::Launcher(_) => 3,
         }
     }
+}
+
+/// Which editor an `@` menu serves: an agent's composer, or the new-conversation hero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MentionTarget {
+    Composer,
+    Hero,
+}
+
+/// `launchToken`: `[patterm_preset:name]` or `[patterm_harness:claude]`, which asks the agent
+/// to spawn_agent with that preset or harness.
+pub fn launch_token(kind: &str, value: &str) -> String {
+    format!("[patterm_{kind}:{value}]")
+}
+
+/// `outgoingText`: the text as sent, each mention pill replaced by its token (an agent's or
+/// process's ID, or a launch token), trimmed.
+pub fn outgoing_text(edit: &TextEdit) -> String {
+    let mut pills: Vec<(std::ops::Range<usize>, &str)> = edit.pills().collect();
+    pills.sort_by_key(|(range, _)| range.start);
+    let mut out = String::with_capacity(edit.text.len());
+    let mut last = 0;
+    for (range, token) in pills {
+        if range.start < last {
+            continue;
+        }
+        out.push_str(&edit.text[last..range.start]);
+        out.push_str(token);
+        last = range.end;
+    }
+    out.push_str(&edit.text[last..]);
+    out.trim().to_owned()
+}
+
+/// The `@` query `edit`'s caret sits in, lowercased, when there is one.
+fn mention_query_in(edit: &TextEdit) -> Option<String> {
+    let text = &edit.text;
+    let caret = edit.focus.min(text.len());
+    if !text.is_char_boundary(caret) {
+        return None;
+    }
+    let token = text[..caret].rsplit(char::is_whitespace).next().unwrap_or("");
+    let query = token.strip_prefix('@')?;
+    query
+        .chars()
+        .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '/' | '.' | ':'))
+        .then(|| query.to_lowercase())
+}
+
+/// Replace the typed `@query` in `edit` with a pill for `label` carrying `token`, and continue
+/// typing after it.
+fn complete_mention_in(edit: &mut TextEdit, token: &str, label: &str) {
+    let caret = edit.focus.min(edit.text.len());
+    if !edit.text.is_char_boundary(caret) {
+        return;
+    }
+    let head = &edit.text[..caret];
+    let typed = head.rsplit(char::is_whitespace).next().unwrap_or("");
+    if typed.starts_with('@') {
+        let start = caret - typed.len();
+        edit.replace_with_pill(start..caret, token, label);
+    } else {
+        if !edit.text.is_empty() && !edit.text.ends_with(' ') {
+            edit.insert(" ");
+        }
+        edit.insert_pill(token, label);
+    }
+    edit.insert(" ");
+    edit.anchor = edit.focus;
+}
+
+/// `launchPart`: a harness token shows its label; a preset shows its name, and the harness
+/// a shared name was qualified with.
+fn launch_chip(kind: &str, value: &str) -> MentionChip {
+    use patterm_protocol::harnesses::HarnessId;
+    let parse = |id: &str| HarnessId::ALL.into_iter().find(|h| h.as_str() == id);
+    let (name, harness) = if kind == "harness" {
+        (parse(value).map_or_else(|| value.to_owned(), |h| harness_label(h).to_owned()), Some(value.to_owned()))
+    } else {
+        match value.split_once('/').and_then(|(h, name)| parse(h).map(|h| (h, name))) {
+            Some((h, name)) => (name.to_owned(), Some(h.as_str().to_owned())),
+            None => (value.to_owned(), None),
+        }
+    };
+    MentionChip { name, tone: ChipTone::Launch, harness, agent: true }
+}
+
+/// A token `splitProcessMentions` finds in message text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MentionToken<'a> {
+    /// A process ID, perhaps host-qualified such as `beta:process_7`.
+    Process(&'a str),
+    /// `[patterm_preset:…]` or `[patterm_harness:…]`.
+    Launch { kind: &'a str, value: &'a str },
+}
+
+/// `\w` as JavaScript reads it without the `u` flag.
+fn js_word(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// The launch token at the start of `rest`, as its byte length, kind and value.
+fn launch_at(rest: &str) -> Option<(usize, &str, &str)> {
+    let kind = ["preset", "harness"]
+        .into_iter()
+        .find(|kind| rest.strip_prefix("[patterm_").is_some_and(|r| r.starts_with(kind) && r[kind.len()..].starts_with(':')))?;
+    let head = "[patterm_".len() + kind.len() + 1;
+    let close = rest[head..].find([']', '\n'])?;
+    (close > 0 && rest[head + close..].starts_with(']'))
+        .then(|| (head + close + 1, kind, &rest[head..head + close]))
+}
+
+/// The process ID at the start of `rest` (`(host:)?process_\d+\b`), as its byte length.
+fn process_at(rest: &str) -> Option<usize> {
+    let unqualified = |r: &str| -> Option<usize> {
+        let digits = r.strip_prefix("process_")?;
+        let n = digits.bytes().take_while(u8::is_ascii_digit).count();
+        (n > 0 && !digits[n..].chars().next().is_some_and(js_word)).then_some("process_".len() + n)
+    };
+    let host = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        .count();
+    if (1..=32).contains(&host)
+        && rest[host..].starts_with(':')
+        && !rest.starts_with('-')
+        && !rest[..host].ends_with('-')
+        && let Some(len) = unqualified(&rest[host + 1..])
+    {
+        return Some(host + 1 + len);
+    }
+    unqualified(rest)
+}
+
+/// `splitProcessMentions`: the process IDs and launch tokens in `text`, in order, with their
+/// byte ranges. A process ID needs a non-word, non-hyphen character (or nothing) before it.
+pub fn find_mention_tokens(text: &str) -> Vec<(std::ops::Range<usize>, MentionToken<'_>)> {
+    let mut found = Vec::new();
+    let mut prev: Option<char> = None;
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if let Some((len, kind, value)) = launch_at(rest) {
+            found.push((i..i + len, MentionToken::Launch { kind, value }));
+            prev = text[..i + len].chars().next_back();
+            i += len;
+            continue;
+        }
+        if !prev.is_some_and(|ch| js_word(ch) || ch == '-')
+            && let Some(len) = process_at(rest)
+        {
+            found.push((i..i + len, MentionToken::Process(&text[i..i + len])));
+            prev = text[..i + len].chars().next_back();
+            i += len;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap_or(' ');
+        prev = Some(ch);
+        i += ch.len_utf8();
+    }
+    found
+}
+
+/// How a mention chip is drawn (`MentionChip.vue`): purple while it runs, grey once it has
+/// ended, orange for a preset or harness to launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipTone {
+    Live,
+    Ended,
+    Launch,
+}
+
+/// What a mention token shows as: its name, tone and leading icon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionChip {
+    pub name: String,
+    pub tone: ChipTone,
+    /// The harness whose icon leads the chip; `None` with `agent` false draws a terminal.
+    pub harness: Option<String>,
+    /// An agent or bot, as opposed to a process such as a shell.
+    pub agent: bool,
+}
+
+/// Message text with each resolved token replaced by its chip's name, and where the chips are.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MentionDisplay {
+    pub text: String,
+    pub chips: Vec<(std::ops::Range<usize>, MentionChip)>,
 }
 
 /// One candidate row in the inline `@` mention popup.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MentionCandidate {
     pub id: String,
-    /// The label inserted into the pill, including its leading `@`.
+    /// The pill's label: the name, as Vue's chip shows it.
     pub label: String,
     /// The name the row shows and matches against.
     pub name: String,
     /// The right-aligned muted note: parent agent, owner, `Bot` or `New agent`.
     pub detail: Option<String>,
     pub kind: MentionKind,
+    /// What the pill sends (`outgoingText`): a process ID or a launch token.
+    pub token: String,
 }
 
 /// The indices of `name` that match `query` (case-insensitive, first occurrence), for the
@@ -400,13 +623,24 @@ pub fn mention_match(name: &str, query: &str) -> Option<std::ops::Range<usize>> 
     if query.is_empty() {
         return None;
     }
+    // Fold the whole name as `rank_mentions` does, so a final `Σ` becomes `ς` there too.
+    // Lowercasing can change a character's byte length or count (`İ`, `ẞ`), which would shift
+    // every later offset; only highlight when each folded character keeps its original's
+    // length, so offsets into the folded name are offsets into `name`. Filtering still
+    // matches such names.
     let lower = name.to_lowercase();
-    // Lowercasing can change byte lengths; only highlight when it does not.
-    if lower.len() != name.len() {
+    let mut folded = lower.chars();
+    let aligned = name
+        .chars()
+        .all(|ch| folded.next().is_some_and(|f| f.len_utf8() == ch.len_utf8()))
+        && folded.next().is_none();
+    if !aligned {
         return None;
     }
-    let start = lower.find(&query.to_lowercase())?;
-    Some(start..start + query.len())
+    let query = query.to_lowercase();
+    let start = lower.find(&query)?;
+    let range = start..start + query.len();
+    name.get(range.clone()).map(|_| range)
 }
 
 /// `rankCommands` for mention rows: exact, prefix, word boundary, then any substring; shorter
@@ -832,45 +1066,36 @@ impl AppState {
         self.composer.focus = caret;
     }
 
-    /// The `@` query the composer's caret sits in, lowercased, when there is one.
-    pub fn composer_mention_query(&self) -> Option<String> {
-        let text = &self.composer.text;
-        let caret = self.composer.focus.min(text.len());
-        if !text.is_char_boundary(caret) {
-            return None;
+    /// The editor whose `@` menu is on screen: the hero on the new-conversation page, else the
+    /// agent's composer.
+    pub fn mention_target(&self) -> MentionTarget {
+        if self.tab == super::Tab::NewConversation && !self.shell.new_agent_open {
+            MentionTarget::Hero
+        } else {
+            MentionTarget::Composer
         }
-        let token = text[..caret]
-            .rsplit(char::is_whitespace)
-            .next()
-            .unwrap_or("");
-        let query = token.strip_prefix('@')?;
-        query
-            .chars()
-            .all(|ch| ch.is_alphanumeric() || matches!(ch, '-' | '_' | '/' | '.' | ':'))
-            .then(|| query.to_lowercase())
     }
 
-    /// Replace the typed `@query` with a mention pill for `label`, and continue typing after it.
-    pub fn complete_mention(&mut self, id: &str, label: &str) {
-        let text = &self.composer.text;
-        let caret = self.composer.focus.min(text.len());
-        if !text.is_char_boundary(caret) {
-            return;
+    fn mention_editor(&self) -> &TextEdit {
+        match self.mention_target() {
+            MentionTarget::Composer => &self.composer,
+            MentionTarget::Hero => &self.shell.launch_prompt,
         }
-        let head = &text[..caret];
-        let token = head.rsplit(char::is_whitespace).next().unwrap_or("");
-        if token.starts_with('@') {
-            let start = caret - token.len();
-            self.composer.replace_with_pill(start..caret, id, label);
-        } else {
-            let needs_space = !text.is_empty() && !text.ends_with(' ');
-            if needs_space {
-                self.composer.insert(" ");
-            }
-            self.composer.insert_pill(id, label);
-        }
-        self.composer.insert(" ");
-        self.composer.anchor = self.composer.focus;
+    }
+
+    /// The `@` query the composer's caret sits in, lowercased, when there is one.
+    pub fn composer_mention_query(&self) -> Option<String> {
+        mention_query_in(self.mention_editor())
+    }
+
+    /// Replace the typed `@query` with a mention pill for `label` that sends `token`, and
+    /// continue typing after it.
+    pub fn complete_mention(&mut self, token: &str, label: &str) {
+        let edit = match self.mention_target() {
+            MentionTarget::Composer => &mut self.composer,
+            MentionTarget::Hero => &mut self.shell.launch_prompt,
+        };
+        complete_mention_in(edit, token, label);
         self.conversation.mention_active = 0;
         self.conversation.mention_dismissed_query = None;
     }
@@ -878,7 +1103,7 @@ impl AppState {
     /// The active `@` mention query when the popup should be shown (returns `None` when the
     /// user explicitly dismissed the popup for the current query via Escape or outside press).
     pub fn active_mention_query(&self) -> Option<String> {
-        if self.goal_mode() {
+        if self.mention_target() == MentionTarget::Composer && self.goal_mode() {
             return None;
         }
         let query = self.composer_mention_query()?;
@@ -910,13 +1135,78 @@ impl AppState {
         self.conversation.mention_active = 0;
     }
 
+    /// `mentionLaunchers`: presets for the installed harnesses, in their saved order, then the
+    /// harnesses. A preset name that another preset shares (any harness, any case) is sent as
+    /// `harness/name`, since spawn_agent needs the harness to tell them apart.
+    fn mention_launchers(&self) -> Vec<MentionCandidate> {
+        let installed = self.launch_harnesses();
+        let presets = &self.settings.presets.presets;
+        let shared = |index: usize, name: &str| {
+            let name = name.to_lowercase();
+            presets
+                .iter()
+                .enumerate()
+                .any(|(other, preset)| other != index && preset.name.to_lowercase() == name)
+        };
+        let mut rows: Vec<MentionCandidate> = presets
+            .iter()
+            .enumerate()
+            .filter(|(_, preset)| installed.contains(&preset.harness))
+            .map(|(index, preset)| {
+                let harness = preset.harness.as_str();
+                let value = if shared(index, &preset.name) {
+                    format!("{harness}/{}", preset.name)
+                } else {
+                    preset.name.clone()
+                };
+                MentionCandidate {
+                    id: format!("preset:{}", preset.id),
+                    label: preset.name.clone(),
+                    name: preset.name.clone(),
+                    detail: Some(format!("{} preset", harness_label(preset.harness))),
+                    kind: MentionKind::Preset(harness.into()),
+                    token: launch_token("preset", &value),
+                }
+            })
+            .collect();
+        rows.extend(installed.into_iter().map(|harness| MentionCandidate {
+            id: format!("launch:{}", harness.as_str()),
+            label: harness_label(harness).into(),
+            name: harness_label(harness).into(),
+            detail: Some("New agent".into()),
+            kind: MentionKind::Launcher(harness.as_str().into()),
+            token: launch_token("harness", harness.as_str()),
+        }));
+        rows
+    }
+
+    /// The project the `@` menu draws agents and processes from: the hero's launch target, or
+    /// the selected project.
+    fn mention_project(&self) -> Option<&str> {
+        match self.mention_target() {
+            MentionTarget::Hero => self
+                .active_project()
+                .map(|p| p.id.as_str())
+                .or(self.selected_project_id.as_deref()),
+            MentionTarget::Composer => self.selected_project_id.as_deref(),
+        }
+    }
+
+    /// The agent being messaged, which the menu leaves out; the hero messages no one yet.
+    fn mention_self(&self) -> Option<&str> {
+        match self.mention_target() {
+            MentionTarget::Hero => None,
+            MentionTarget::Composer => self.active_agent_process_id(),
+        }
+    }
+
     /// Filtered mention candidates for the current project and composer `@query`.
     pub fn mention_candidates(&self) -> Vec<MentionCandidate> {
         let Some(query) = self.active_mention_query() else {
             return Vec::new();
         };
-        let project = self.selected_project_id.as_deref();
-        let own = self.active_agent_process_id();
+        let project = self.mention_project();
+        let own = self.mention_self();
         let title_of = |session_id: &str| {
             self.sessions
                 .iter()
@@ -929,15 +1219,23 @@ impl AppState {
             .sessions
             .iter()
             .filter(|sess| project.is_none_or(|id| sess.project_id == id))
-            .filter(|sess| Some(sess.process_id.as_str()) != own && !session_ended(&sess.status))
+            .filter(|sess| {
+                !sess.process_id.is_empty()
+                    && Some(sess.process_id.as_str()) != own
+                    && !session_ended(&sess.status)
+            })
             .map(|session| {
-                let slug = mention_slug(&session.title);
                 MentionCandidate {
                     id: format!("agent:{}", session.id),
-                    label: format!("@{slug}"),
+                    label: if session.title.trim().is_empty() {
+                        session.harness.clone()
+                    } else {
+                        session.title.clone()
+                    },
                     name: session.title.clone(),
                     detail: session.parent_id.as_deref().and_then(title_of),
                     kind: MentionKind::Agent(session.harness.clone()),
+                    token: session.process_id.clone(),
                 }
             })
             .collect();
@@ -946,13 +1244,17 @@ impl AppState {
             .bots
             .bots
             .iter()
-            .filter(|bot| bot.enabled && bot.process_id.is_some() && !bot.remote)
-            .map(|bot| MentionCandidate {
-                id: format!("bot:{}", bot.id),
-                label: format!("@{}", mention_slug(&bot.name)),
-                name: bot.name.clone(),
-                detail: Some("Bot".into()),
-                kind: MentionKind::Bot(bot.harness.clone()),
+            .filter(|bot| bot.enabled && !bot.remote)
+            .filter_map(|bot| {
+                let process_id = bot.process_id.as_deref().filter(|id| Some(*id) != own)?;
+                Some(MentionCandidate {
+                    id: format!("bot:{}", bot.id),
+                    label: bot.name.clone(),
+                    name: bot.name.clone(),
+                    detail: Some("Bot".into()),
+                    kind: MentionKind::Bot(bot.harness.clone()),
+                    token: process_id.to_owned(),
+                })
             })
             .collect();
         let processes: Vec<MentionCandidate> = self
@@ -961,7 +1263,7 @@ impl AppState {
             .filter(|p| project.is_none_or(|id| p.project_id == id))
             .map(|process| MentionCandidate {
                 id: format!("proc:{}", process.id),
-                label: format!("@{}", process.name),
+                label: process.name.clone(),
                 name: process.name.clone(),
                 detail: process.owner_process_id.as_deref().and_then(|owner| {
                     self.sessions
@@ -970,32 +1272,106 @@ impl AppState {
                         .map(|s| s.title.clone())
                 }),
                 kind: MentionKind::Process,
-            })
-            .collect();
-        let launchers: Vec<MentionCandidate> = self
-            .launch_harnesses()
-            .into_iter()
-            .map(|harness| MentionCandidate {
-                id: format!("launch:{}", harness.as_str()),
-                label: format!("@{}", harness_label(harness)),
-                name: harness_label(harness).into(),
-                detail: Some("New agent".into()),
-                kind: MentionKind::Launcher(harness.as_str().into()),
+                token: process.id.clone(),
             })
             .collect();
 
         let mut entries = rank_mentions(agents, &query);
         entries.extend(rank_mentions(bots, &query));
         entries.extend(rank_mentions(processes, &query));
-        entries.extend(rank_mentions(launchers, &query));
+        entries.extend(rank_mentions(self.mention_launchers(), &query));
         entries
+    }
+
+    /// Each pill in `edit`, by token, styled the way its message chip will be.
+    pub fn pill_styles(&self, edit: &TextEdit) -> HashMap<String, rune::PillStyle> {
+        edit.pills()
+            .filter_map(|(_, token)| {
+                let chip = self.mention_chip(token)?;
+                Some((token.to_owned(), crate::components::transcript::mention_pill_style(&chip)))
+            })
+            .collect()
+    }
+
+    /// `ProcessMention` / `launchPart`: what a pill or message token shows as. Process IDs that
+    /// name nothing known stay plain text (`None`); an unqualified ID in a paired host's
+    /// conversation names that host's agent.
+    pub fn mention_chip(&self, token: &str) -> Option<MentionChip> {
+        match find_mention_tokens(token).as_slice() {
+            [(range, MentionToken::Launch { kind, value })] if range.len() == token.len() => {
+                Some(launch_chip(kind, value))
+            }
+            // A composer pill already names its process, whatever its ID looks like.
+            _ => self.process_chip(token),
+        }
+    }
+
+    fn process_chip(&self, id: &str) -> Option<MentionChip> {
+        let qualified = (!id.contains(':'))
+            .then(|| self.active_session().and_then(|s| s.host.as_deref()))
+            .flatten()
+            .map(|host| format!("{host}:{id}"));
+        let id = qualified.as_deref().unwrap_or(id);
+        let mut sessions = self.sessions.iter().filter(|s| s.process_id == id);
+        let first = sessions.clone().next();
+        if let Some(session) = sessions.find(|s| !session_ended(&s.status)).or(first) {
+            let name = if session.title.trim().is_empty() {
+                session.harness.clone()
+            } else {
+                session.title.clone()
+            };
+            return Some(MentionChip {
+                name,
+                tone: if session_ended(&session.status) { ChipTone::Ended } else { ChipTone::Live },
+                harness: Some(session.harness.clone()),
+                agent: true,
+            });
+        }
+        if let Some(bot) = self.bots.bots.iter().find(|b| b.process_id.as_deref() == Some(id)) {
+            return Some(MentionChip {
+                name: bot.name.clone(),
+                tone: ChipTone::Live,
+                harness: Some(bot.harness.clone()),
+                agent: true,
+            });
+        }
+        let process = self.processes.iter().find(|p| p.id == id)?;
+        Some(MentionChip {
+            name: process.name.clone(),
+            tone: if process.status == "running" { ChipTone::Live } else { ChipTone::Ended },
+            harness: None,
+            agent: false,
+        })
+    }
+
+    /// Message text as a transcript shows it (`MentionPart`): each known process ID and every
+    /// launch token becomes its chip's name, the text around it untouched.
+    pub fn mention_display(&self, text: &str) -> MentionDisplay {
+        let mut out = MentionDisplay { text: String::with_capacity(text.len()), chips: Vec::new() };
+        let mut last = 0;
+        for (range, token) in find_mention_tokens(text) {
+            let chip = match token {
+                MentionToken::Launch { kind, value } => Some(launch_chip(kind, value)),
+                MentionToken::Process(id) => self.process_chip(id),
+            };
+            let Some(chip) = chip.filter(|chip| !chip.name.is_empty()) else {
+                continue;
+            };
+            out.text.push_str(&text[last..range.start]);
+            let start = out.text.len();
+            out.text.push_str(&chip.name);
+            out.chips.push((start..out.text.len(), chip));
+            last = range.end;
+        }
+        out.text.push_str(&text[last..]);
+        out
     }
 
     /// Whether `@` offers anything at all (Vue `mentionable`); without it `@` is plain text and
     /// the placeholder leaves it out.
     pub fn mentionable(&self) -> bool {
-        let project = self.selected_project_id.as_deref();
-        let own = self.active_agent_process_id();
+        let project = self.mention_project();
+        let own = self.mention_self();
         self.sessions.iter().any(|sess| {
             project.is_none_or(|id| sess.project_id == id)
                 && Some(sess.process_id.as_str()) != own
@@ -1022,7 +1398,8 @@ impl AppState {
             else {
                 return false;
             };
-            self.complete_mention(&entry.id, &entry.label);
+            let (token, label) = (entry.token.clone(), entry.label.clone());
+            self.complete_mention(&token, &label);
             return true;
         }
         match NavPolicy::search_list(false).decode(ev, 6) {
@@ -1048,7 +1425,8 @@ impl AppState {
                 else {
                     return false;
                 };
-                self.complete_mention(&entry.id, &entry.label);
+                let (token, label) = (entry.token.clone(), entry.label.clone());
+                self.complete_mention(&token, &label);
                 true
             }
             _ => false,
@@ -1066,7 +1444,8 @@ impl AppState {
             self.submit_goal();
             return;
         }
-        let raw = self.composer.text.trim().to_owned();
+        // Pills go out as their tokens, process IDs or launch tokens (`outgoingText`).
+        let raw = outgoing_text(&self.composer);
         if raw.is_empty() && self.conversation.attachments.is_empty() {
             return;
         }
@@ -1786,7 +2165,7 @@ impl AppState {
         self.conversation.close_all_pickers();
     }
 
-    fn unsubscribe_agent(&mut self) {
+    pub(super) fn unsubscribe_agent(&mut self) {
         if self.conn == ConnState::Live
             && let Some(previous) = self.subscribed_agent_process.take()
             && let Some(net) = &self.net
@@ -1800,22 +2179,39 @@ impl AppState {
     }
 
     pub(crate) fn fetch_and_subscribe_agent(&mut self, net: NetClient, proc_id: &str) {
-        if self.subscribed_agent_process.as_deref() == Some(proc_id) {
+        if self.passive_library() || self.subscribed_agent_process.as_deref() == Some(proc_id) {
             return;
         }
         #[cfg(target_arch = "wasm32")]
         self.restore_tab_preview(proc_id);
+        #[cfg(target_os = "android")]
+        self.read_cached_thread(proc_id);
         self.check_unconfirmed(proc_id);
         // Session switches already reset the transcript. A reconnect keeps unresolved sends.
         self.conversation_loading = true;
         self.conversation_error = None;
         self.unsubscribe_agent();
         self.subscribed_agent_process = Some(proc_id.to_owned());
+        if self
+            .conversation
+            .snapshot_owner
+            .as_deref()
+            .is_some_and(|owner| owner != proc_id)
+        {
+            // The session now runs another process, such as after a restart while offline.
+            // Its old transcript and revision must not gate or seed the new one.
+            let ui = &mut self.conversation;
+            ui.snapshot = None;
+            ui.snapshot_owner = None;
+            ui.epoch = None;
+            ui.older = OlderRows::default();
+            self.messages.retain(|row| ui.optimistic.contains_key(&row.id));
+        }
         // Subscribe first so a delta cannot fall between the snapshot and the subscription.
         // snapshot=false keeps sleeping agents asleep, including on legacy servers.
-        // On reconnect keep an already loaded window and unresolved prompts intact.
-        let sync = (self.conversation.snapshot.is_none() && self.conversation.optimistic.is_empty())
-            .then(|| self.wire.token(proc_id));
+        // A reconnect syncs against the last immutable base too. `apply_conversation` keeps
+        // unresolved prompts and refuses a window older than the one already shown.
+        let sync = self.wire.token(proc_id);
         self.conversation_read = self.conversation_read.wrapping_add(1);
         let ui = &mut self.conversation;
         ui.subscription = format!("{}:{proc_id}", self.conversation_read);
@@ -1848,6 +2244,8 @@ impl AppState {
                 .as_ref()
                 .is_some_and(|s| s.revision > conv.snapshot.revision)
         {
+            // The newer window already on screen is the answer this read was for.
+            self.conversation_loading = false;
             return;
         }
         #[cfg(target_arch = "wasm32")]
@@ -1929,6 +2327,9 @@ impl AppState {
         self.hide_agy_timer_tails();
 
         self.conversation.snapshot = Some(conv.snapshot);
+        self.conversation.streamed.clear();
+        #[cfg(target_os = "android")]
+        self.mark_checkpoint();
     }
 
     pub(crate) fn apply_conversation_events(&mut self, events: ConversationEvents) {
@@ -1977,6 +2378,7 @@ impl AppState {
                     }
                     self.conversation.track_notify(&message);
                     let row = chat_row_from_message(*message, false);
+                    self.conversation.streamed.insert(row.id.clone());
                     if let Some(existing) = self.messages.iter_mut().find(|r| r.id == row.id) {
                         *existing = row;
                     } else {
@@ -1989,6 +2391,7 @@ impl AppState {
                     message_kind,
                     ..
                 } => {
+                    self.conversation.streamed.insert(id.clone());
                     if let Some(existing) = self.messages.iter_mut().find(|r| r.id == id) {
                         existing.text.push_str(&delta);
                         existing.streaming = true;
@@ -2020,6 +2423,8 @@ impl AppState {
             }
         }
         self.hide_agy_timer_tails();
+        #[cfg(target_os = "android")]
+        self.mark_checkpoint();
 
         // Pending requests, the queue, the goal and tasks changed: read a fresh snapshot.
         if needs_snapshot {
@@ -2041,19 +2446,6 @@ impl AppState {
 
 fn status_key(status: DeliveryStatus) -> String {
     format!("{status:?}").to_lowercase()
-}
-
-/// A mention label from a session title: lowercase, spaces to hyphens, no punctuation.
-fn mention_slug(title: &str) -> String {
-    let mut out = String::with_capacity(title.len());
-    for ch in title.chars() {
-        if ch.is_alphanumeric() {
-            out.extend(ch.to_lowercase());
-        } else if !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    out.trim_matches('-').to_owned()
 }
 
 fn chat_row_from_message(m: Message, streaming: bool) -> ChatRow {
@@ -2783,7 +3175,7 @@ pub struct ComposerAttachment {
     /// The agent process the upload was stored for.
     pub route: Option<String>,
     /// Kept so a failed upload can be retried.
-    pub file: Option<FileHandle>,
+    pub file: Option<crate::net::UploadFile>,
 }
 
 impl ComposerAttachment {
@@ -2945,13 +3337,49 @@ impl AppState {
     }
 
     pub fn add_attachment(&mut self, file: FileHandle) {
-        let id = uuid::new_v4();
         let name = file.name().to_owned();
         let size = file.size();
-        let mime = file
-            .mime()
+        let mime = file.mime().map(str::to_owned);
+        self.add_upload(name, mime, size, crate::net::UploadFile::Handle(file));
+    }
+
+    /// `onPaste`: files on the clipboard become attachments, as Attach makes them, and the
+    /// paste inserts no text. Returns false for a text-only paste, which the field inserts.
+    /// A browser lists a pasted image both as a file and as an image, so files win.
+    pub fn paste_attachments(&mut self, content: &rune::ClipboardContent) -> bool {
+        let web = content.web_files();
+        if !web.is_empty() {
+            for file in web {
+                let mime = Some(file.mime().to_owned());
+                let upload = crate::net::UploadFile::Web(file.clone());
+                self.add_upload(file.name().to_owned(), mime, Some(file.size()), upload);
+            }
+            return true;
+        }
+        if !content.files().is_empty() {
+            for path in content.files() {
+                self.add_attachment(FileHandle::from_path(path.clone()));
+            }
+            return true;
+        }
+        if let Some(image) = content.image() {
+            let file = FileHandle::from_bytes("image.png", image.png().to_vec()).with_mime("image/png");
+            self.add_attachment(file);
+            return true;
+        }
+        false
+    }
+
+    fn add_upload(
+        &mut self,
+        name: String,
+        mime: Option<String>,
+        size: Option<u64>,
+        file: crate::net::UploadFile,
+    ) {
+        let id = uuid::new_v4();
+        let mime = mime
             .filter(|mime| !mime.is_empty())
-            .map(str::to_owned)
             .unwrap_or_else(|| attachment_mime(&name));
         let too_large = attachment_too_large(size);
         let route = self.upload_route().map(str::to_owned);

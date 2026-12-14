@@ -1135,7 +1135,7 @@ fn choice_segmented(
                 } else {
                     Color::TRANSPARENT
                 })
-                .on_press_tx(move |st: &mut AppState, tx| {
+                .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     pick(st, i);
                 })
@@ -1326,11 +1326,11 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             fit,
         ));
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
     {
         sizes = sizes.child(settings_row(
             "Prefetch conversations",
-            Some("Read ahead on hover or keyboard focus. Never also clears this tab’s saved text previews.".into()),
+            Some(if cfg!(target_os = "android") { "Automatic reads ahead on unmetered connections. Never disables read-ahead. Recently opened threads still keep an encrypted preview for up to 24 hours." } else { "Read ahead on focus or when idle. Never also clears this tab’s saved text previews." }.into()),
             forms::segmented(
                 &["Automatic", "Always", "Never"],
                 None,

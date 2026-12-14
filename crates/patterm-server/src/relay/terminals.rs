@@ -38,7 +38,7 @@ type Gate = tokio::sync::Mutex<()>;
 pub(super) type SubscriptionGates = HashMap<(String, String), Weak<Gate>>;
 
 /// Serialises subscribe, reconnect and deferred last-viewer checks for the
-/// same terminal even when the host changes its name.
+/// same terminal or conversation even when the host changes its name.
 pub(super) fn subscription_gate(peers: &Peers, host_id: &str, process_id: &str) -> Arc<Gate> {
     let mut gates = crate::util::lock(&peers.relay().subscription_gates);
     gates.retain(|_, gate| gate.strong_count() > 0);

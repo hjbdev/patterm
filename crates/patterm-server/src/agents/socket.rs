@@ -294,6 +294,7 @@ async fn subscribe(caller: Caller, request: AgentSubscribe) -> AppResult<AgentSu
     let controlling = caller
         .sockets
         .subscribe(caller.client, &request.process_id)?;
+    drop(caller.membership);
     if request.snapshot != Some(true) && request.sync.is_none() {
         return Ok(AgentSubscribed {
             sync: None,

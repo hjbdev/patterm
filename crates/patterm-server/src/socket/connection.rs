@@ -59,6 +59,7 @@ pub async fn serve(
         load: Arc::default(),
         lane,
         tasks: JoinSet::new(),
+        memberships: Default::default(),
     };
     let ended = connection.pump(&mut socket, &mut inbox).await;
     drop(inbox);
@@ -87,6 +88,8 @@ struct Connection {
     load: Arc<Load>,
     lane: mpsc::UnboundedSender<Job>,
     tasks: JoinSet<()>,
+    // One tail per outstanding membership change, bounded by MAX_PENDING.
+    memberships: std::collections::HashMap<String, watch::Receiver<()>>,
 }
 
 #[derive(Default)]
@@ -193,7 +196,26 @@ impl Connection {
         }
         let lane = operation.lane;
         let id = request.id;
-        let job = self.job(operation, request, process_id.clone(), pending);
+        // Register before spawning so a quick Back cannot run before its
+        // subscribe. Different threads and local transcript reads still overlap.
+        let mut previous = None;
+        let mut membership = None;
+        if request.channel == "patterm:agent:subscribe"
+            && let Some(key) = &process_id
+        {
+            self.memberships
+                .retain(|_, tail| tail.has_changed().is_ok());
+            let (done, tail) = watch::channel(());
+            previous = self.memberships.insert(key.clone(), tail);
+            membership = Some(done);
+        }
+        let mut job = self.job(operation, request, process_id.clone(), pending, membership);
+        if let Some(mut previous) = previous {
+            job = Box::pin(async move {
+                let _ = previous.changed().await;
+                job.await;
+            });
+        }
         if lane == Lane::Unordered && !self.sockets.stopping() {
             job.await;
         } else {
@@ -208,6 +230,7 @@ impl Connection {
         request: SocketRequest,
         process_id: Option<String>,
         pending: Pending,
+        membership: Option<watch::Sender<()>>,
     ) -> Job {
         let (app, client, sockets, load) = (
             self.app.clone(),
@@ -226,14 +249,17 @@ impl Connection {
             }
             let result = async {
                 if operation.access == Access::Controller {
+                    let process_id = process_id.as_deref().unwrap_or_default();
+                    let subject = super::Controlled::of(&app, &request.channel, process_id);
                     sockets
-                        .check_control(client, process_id.as_deref().unwrap_or_default())
+                        .check_control(client, process_id, subject)
                         .map_err(Failed::Here)?;
                 }
                 let caller = Caller {
                     app: app.clone(),
                     client,
                     sockets: sockets.clone(),
+                    membership,
                 };
                 // A paired host's process runs there (`relay`), in this lane.
                 match crate::relay::socket(&caller, &request.channel, &request.args).await {

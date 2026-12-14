@@ -1009,7 +1009,7 @@ export function api(req) {
   if (p.match(/^\/api\/bots\/[^/]+\/focus$/))
     return json({ enabled: false, since: null, pending: 0, allowed: true });
 
-  const convMatch = p.match(/^\/api\/agents\/([^/]+)\/conversation$/);
+  const convMatch = p.match(/^\/api\/agents\/([^/]+)\/(?:conversation|preview)$/);
   if (convMatch) {
     const procId = decodeURIComponent(convMatch[1]);
     return json(

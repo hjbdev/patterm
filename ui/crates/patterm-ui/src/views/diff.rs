@@ -665,7 +665,7 @@ fn tree_file_row(file: &DiffFile, depth: usize, selected: bool) -> El {
         .center_y()
         .fill(if selected { c.row_active } else { Color::TRANSPARENT })
         .hover_fill(if selected { c.row_active } else { c.muted.alpha(0.40) })
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.diff_select(&path);
         })

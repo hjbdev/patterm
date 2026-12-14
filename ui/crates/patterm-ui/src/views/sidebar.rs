@@ -70,7 +70,7 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let active_proj = s.selected_project_id.as_deref();
     let active_project = s.active_project();
     let proj_name = active_project
-        .map(|p| p.name.clone())
+        .map(|p| s.display_project_name(p).to_owned())
         .unwrap_or_else(|| "Choose a project".into());
     let proj_host = active_project.and_then(|p| p.host.clone());
     let proj_snoozed = active_proj
@@ -82,7 +82,8 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .projects
         .iter()
         .map(|p| {
-            let mut opt = ComboboxOption::new(p.id.clone(), p.name.clone());
+            let mut opt =
+                ComboboxOption::new(p.id.clone(), s.display_project_name(p).to_owned());
             if let Some(host) = &p.host {
                 opt = opt.detail(format!("on {host}"));
             }
@@ -165,15 +166,15 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .key("sb-proj-footer")
         .w_full()
         .gap(1.0)
-        .child(menu_row("sb-proj-new", &icons::PLUS, "New project…").on_press_tx(
-            |st: &mut AppState, tx| {
+        .child(menu_row("sb-proj-new", &icons::PLUS, "New project…").on_press(
+            |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.shell.project_combo.close();
                 st.open_new_project();
             },
         ))
-        .child(menu_row("sb-proj-all", &icons::FOLDERS, "All projects").on_press_tx(
-            |st: &mut AppState, tx| {
+        .child(menu_row("sb-proj-all", &icons::FOLDERS, "All projects").on_press(
+            |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.shell.project_combo.close();
                 st.choose_sidebar_mode(SidebarMode::Threads);
@@ -236,15 +237,15 @@ fn project_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 &icons::MESSAGE_SQUARE_PLUS,
                 "New conversation",
             )
-            .on_press_tx(|st: &mut AppState, tx| {
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.project_menu_open = false;
                 st.open_new_conversation();
             }),
         )
         .child(
-            item("sb-pm-new-term", &icons::SQUARE_TERMINAL, "New terminal").on_press_tx(
-                |st: &mut AppState, tx| {
+            item("sb-pm-new-term", &icons::SQUARE_TERMINAL, "New terminal").on_press(
+                |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.project_menu_open = false;
                     st.spawn_drawer_terminal();
@@ -252,8 +253,8 @@ fn project_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             ),
         )
         .child(
-            item("sb-pm-context", &icons::PANEL_RIGHT, "Session context").on_press_tx(
-                |st: &mut AppState, tx| {
+            item("sb-pm-context", &icons::PANEL_RIGHT, "Session context").on_press(
+                |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.project_menu_open = false;
                     st.context.sidebar_open = true;
@@ -464,7 +465,7 @@ fn logo_dialog(
                 .center()
                 .radius(r::MD)
                 .hover_fill(c.row_hover)
-                .on_press_tx(|st: &mut AppState, tx| st.pick_project_logo(tx))
+                .on_press(|st: &mut AppState, tx: &mut rune::Tx| st.pick_project_logo(tx))
                 .child(text("Upload image…").font(ty::ui_row()).color(c.primary)),
         );
     }
@@ -708,7 +709,7 @@ fn page_links(s: &AppState) -> El {
             .fill(if current { c.primary.alpha(0.10) } else { c.primary.alpha(0.035) })
             .hover_fill(if current { c.primary.alpha(0.10) } else { c.primary.alpha(0.07) })
             .press_scale(0.97)
-            .on_press_tx(move |st: &mut AppState, tx| {
+            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.context.page = page;
                 st.open_tab(Tab::ProjectPages);
@@ -769,7 +770,7 @@ fn threads_header(s: &AppState, k: &Kit, layer: &mut Vec<El>, title: &str) -> El
         .fill(if pressed { c.amber_badge.alpha(0.15) } else { Color::TRANSPARENT })
         .hover_fill(if pressed { c.amber_badge.alpha(0.20) } else { c.chip_bg })
         .press_scale(0.97)
-        .on_press_tx(|st: &mut AppState, tx| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.toggle_only_waiting();
         })
@@ -834,7 +835,7 @@ pub fn view_options(
             Color::TRANSPARENT
         })
         .hover_fill(c.muted.alpha(0.5))
-        .on_press_tx(|st: &mut AppState, tx| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.toggle_sidebar_view_options();
         })
@@ -868,7 +869,7 @@ pub fn view_options(
             .center_y()
             .fill(Color::TRANSPARENT)
             .hover_fill(c.muted.alpha(0.60))
-            .on_press_tx(move |st: &mut AppState, tx| {
+            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.toggle_sidebar_view_option(option);
             })
@@ -940,7 +941,9 @@ pub fn view_options(
 fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usize) -> El {
     let c = theme::c();
     let project = s.projects.iter().find(|p| p.id == project_id);
-    let name = project.map_or_else(|| project_id.to_owned(), |p| p.name.clone());
+    let name = project.map_or_else(|| project_id.to_owned(), |p| {
+        s.display_project_name(p).to_owned()
+    });
     row()
         .key(format!("sb-day-{}-project-{project_id}", day.id()))
         .label(format!("{name}, {count} agents"))
@@ -1047,7 +1050,7 @@ fn bots_list(s: &AppState) -> El {
             .items_start()
             .fill(row_rest(selected))
             .hover_fill(row_hover(selected))
-            .on_press_tx(move |st: &mut AppState, tx| {
+            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.open_tab(Tab::Bots);
                 st.select_bot(&id);
@@ -1094,7 +1097,7 @@ fn bots_list(s: &AppState) -> El {
                                     .group_opacity(if pinned { 1.0 } else { 0.0 }, 1.0)
                                     .fill(Color::TRANSPARENT)
                                     .hover_fill(c.chip_hover)
-                                    .on_press_tx(move |st: &mut AppState, tx| {
+                                    .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                                         tx.instant();
                                         st.set_bot_pinned(&pin_id, !pinned);
                                     })
@@ -1144,7 +1147,7 @@ fn footer(s: &AppState) -> El {
                 .center_y()
                 .fill(if open { c.primary.alpha(0.10) } else { Color::TRANSPARENT })
                 .hover_fill(if open { c.primary.alpha(0.10) } else { c.muted.alpha(0.50) })
-                .on_press_tx(|st: &mut AppState, tx| {
+                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.toggle_terminal_drawer();
                 })
@@ -1194,7 +1197,7 @@ fn ghost_btn(
         .hover_fill(c.chip_bg)
         .press_fill(c.chip_hover)
         .press_scale(0.95)
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             on_press(st);
         })
@@ -1353,8 +1356,8 @@ fn member_toggle(
         .center()
         .fill(Color::TRANSPARENT)
         .hover_fill(c.chip_hover)
-        .on_press_tx(move |st: &mut AppState, tx| {
-            tx.instant();
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+            tx.animated();
             st.toggle_family(&toggle_id);
         })
         .child(
@@ -1442,7 +1445,7 @@ fn family(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry) -> El {
     if !folded {
         block = block.children(member_tree(s, scope, sess, 1, path.as_deref()));
     }
-    block
+    crate::motion::apply_accordion(block)
 }
 
 /// `SidebarNode.vue`: the members below `parent`, indented on the tree line up to
@@ -1568,7 +1571,7 @@ fn member_row(
             let id = id.clone();
             move |st: &mut AppState, focused, tx| st.thread_intent(&id, focused, tx)
         })
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.select_session(&id);
         })
@@ -1662,7 +1665,7 @@ fn server_badge(s: &AppState, sess: &SessionEntry) -> Option<El> {
             .center_y()
             .fill(Color::TRANSPARENT)
             .hover_fill(c.chip_hover)
-            .on_press_tx(move |st: &mut AppState, tx| {
+            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 let full_page = st.tab == Tab::Terminal;
                 if st.selected_project_id.as_deref() != Some(project.as_str()) {
@@ -1744,7 +1747,16 @@ fn session_row(
             .w(14.0)
             .h(14.0)
             .center()
-            .child(components::project_logo(s, p, 14.0))
+            .child(
+                // Under the comet the mark shrinks and dims a little, and springs back when
+                // the agents settle. Only the mark moves: the slot and its hit area stay 14px.
+                components::project_logo(s, p, 14.0)
+                    .key(format!("sess-lead-mark-{}", sess.id))
+                    .scale(if working { 0.88 } else { 1.0 })
+                    .scale_motion(crate::motion::INDICATOR)
+                    .opacity(if working { 0.7 } else { 1.0 })
+                    .opacity_motion(crate::motion::INDICATOR),
+            )
             .children(working.then(|| {
                 // `SidebarFamily.vue:29,214-222`: 16px StatusRing scaled 1.375× (22px)
                 // orbiting the 14px project logo (`(14 - 22) / 2 = -4px`).
@@ -1858,7 +1870,7 @@ fn session_row(
             let id = id.clone();
             move |st: &mut AppState, focused, tx| st.thread_intent(&id, focused, tx)
         })
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.select_session(&id);
         })
@@ -1907,7 +1919,7 @@ fn close_row_button(
         .hover_fill(c.chip_hover)
         .press_fill(c.chip_active)
         .press_scale(0.92)
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             on_press(st);
         })
@@ -1943,8 +1955,8 @@ fn day_heading(
         .center_y()
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.5))
-        .on_press_tx(move |st: &mut AppState, tx| {
-            tx.instant();
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+            tx.animated();
             st.toggle_day(day);
         })
         .child(
@@ -1987,7 +1999,9 @@ fn agents_list(s: &AppState) -> El {
     let view = &s.nav.sidebar;
     let scope = s.sidebar_scope();
 
-    let mut list = col().key("sb-sessions").w_full().gap(2.0);
+    let mut list = col().key("sb-sessions")
+        .animated_changes().growth(rune::GrowthSpec::default())
+        .w_full().gap(2.0);
     if view.all_agents {
         list = list.children(snoozed_projects(s));
     }
@@ -2259,16 +2273,16 @@ pub(super) fn project_actions(s: &AppState, mobile: bool) -> El {
     let snoozed = s.project_snoozed(&project_id);
     let mut body = col().w_full().gap(1.);
     let rename_id = project_id.clone();
-    body = body.child(item("sb-pm-rename", &icons::PENCIL, "Rename…").on_press_tx(
-        move |st: &mut AppState, tx| {
+    body = body.child(item("sb-pm-rename", &icons::PENCIL, "Rename…").on_press(
+        move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.open_project_rename(&rename_id);
         },
     ));
     let logo_id = project_id.clone();
     body = body.child(
-        item("sb-pm-logo", &icons::IMAGE, "Change logo…").on_press_tx(
-            move |st: &mut AppState, tx| {
+        item("sb-pm-logo", &icons::IMAGE, "Change logo…").on_press(
+            move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.open_project_logo(&logo_id);
             },
@@ -2276,8 +2290,8 @@ pub(super) fn project_actions(s: &AppState, mobile: bool) -> El {
     );
     if snoozed {
         let wake_id = project_id.clone();
-        body = body.child(item("sb-pm-wake", &icons::ROTATE_CW, "Wake").on_press_tx(
-            move |st: &mut AppState, tx| {
+        body = body.child(item("sb-pm-wake", &icons::ROTATE_CW, "Wake").on_press(
+            move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.project_menu_open = false;
                 st.wake_project(&wake_id);
@@ -2285,8 +2299,8 @@ pub(super) fn project_actions(s: &AppState, mobile: bool) -> El {
         ));
     } else {
         let snooze_id = project_id.clone();
-        body = body.child(item("sb-pm-snooze", &icons::MOON, "Snooze…").on_press_tx(
-            move |st: &mut AppState, tx| {
+        body = body.child(item("sb-pm-snooze", &icons::MOON, "Snooze…").on_press(
+            move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.open_project_snooze(&snooze_id);
             },
@@ -2303,8 +2317,8 @@ pub(super) fn project_actions(s: &AppState, mobile: bool) -> El {
                     .fill(c.border_shell),
             )
             .child(
-                item("sb-pm-remove", &icons::TRASH_2, "Remove…").on_press_tx(
-                    move |st: &mut AppState, tx| {
+                item("sb-pm-remove", &icons::TRASH_2, "Remove…").on_press(
+                    move |st: &mut AppState, tx: &mut rune::Tx| {
                         tx.instant();
                         st.open_project_remove(&remove_id);
                     },

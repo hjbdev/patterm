@@ -1,9 +1,9 @@
 //! `NewConversation.vue` hero launcher (Penpot Page 05 §4): the `HarnessFan` above a
-//! `rounded-[26px]` hero composer card, with `LaunchTargetPickers` (preset · project ·
+//! `rounded-[26px]` hero composer card, with `LaunchTargetPickers` (profile · model · thinking · project ·
 //! worktree) centred beneath it, separated by `·` at 50%.
 
 use patterm_protocol::harnesses::HarnessId;
-use rune::{Color, El, ScrollSpec, col, icon, row, spacer, text};
+use rune::{Color, El, PillStyle, ScrollSpec, col, el, icon, row, spacer, text};
 use rune_kit::{ComboboxOption, Kit, Placement, TextArea};
 
 use crate::components::{self, forms};
@@ -57,7 +57,10 @@ fn fan_item(harness: HarnessId, current: bool, open: bool) -> El {
             .radius(r::XL)
             .center()
             .children(open.then(|| fan_name(harness, true, open)))
-            .child(icon(glyph, 40.0).color(c.primary));
+            .child(icon(glyph, 40.0).color(c.primary)
+                .key(format!("hero-selected-{}", harness.as_str()))
+                .animated_changes().matched(format!("launch-{}", harness.as_str()))
+                .matched_motion(crate::motion::INDICATOR));
     }
     col()
         .key(format!("hero-fan-{}", harness.as_str()))
@@ -79,12 +82,15 @@ fn fan_item(harness: HarnessId, current: bool, open: bool) -> El {
                 .hover_fill(c.muted)
                 .press_fill(c.muted)
                 .press_scale(0.94)
-                .on_press_tx(move |st: &mut AppState, tx| {
-                    tx.instant();
+                .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+                    tx.animated();
                     st.choose_launch_harness(harness);
                 })
                 .child(
                     icon(glyph, 20.0)
+                        .key(format!("hero-choice-{}", harness.as_str()))
+                        .animated_changes().matched(format!("launch-{}", harness.as_str()))
+                        .matched_motion(crate::motion::INDICATOR)
                         .color(c.text_muted.alpha(0.70))
                         .group_color(c.primary),
                 ),
@@ -164,6 +170,8 @@ fn picker_trigger(label: String, lead: Option<El>, open: bool) -> El {
         .role("button")
         .focusable(true)
         .label(label.clone())
+        .animated_changes()
+        .motion(crate::motion::ACCORDION)
         .h(sz::BTN_SM)
         .min_w(0.0)
         .max_w(224.0)
@@ -177,7 +185,7 @@ fn picker_trigger(label: String, lead: Option<El>, open: bool) -> El {
         .press_fill(c.muted)
         .children(lead)
         .child(
-            text(label)
+            crate::motion::reveal(text(label.clone()).key(format!("choice-{label}")), 0.0)
                 .font(ty::compact())
                 .color(if open { c.primary } else { c.text_muted })
                 .group_color(c.primary)
@@ -201,11 +209,10 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
     let menu_w = if mobile { 300.0 } else { 256.0 };
     let mut items: Vec<El> = Vec::new();
 
-    // Model — `NewConversation.vue` `modelSelector`: the selected profile, and
-    // every profile the launch menu offers for this CLI, default first.
-    let presets = s.launch_profiles(s.shell.launch_harness);
+    let harness = s.shell.launch_harness;
+    let presets = s.launch_profiles(harness);
+    let current = s.shell.launch_preset.min(presets.len() - 1);
     if presets.len() > 1 {
-        let current = s.shell.launch_preset.min(presets.len() - 1);
         let options: Vec<ComboboxOption> = presets
             .iter()
             .enumerate()
@@ -217,23 +224,101 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
         let label = presets[current].name.clone();
         let open = s.nav.launcher.preset_combo.is_open();
         items.push(components::searchable_select(
-            "hero-model",
+            "hero-profile",
             &s.nav.launcher.preset_combo,
             &options,
             |st: &mut AppState| &mut st.nav.launcher.preset_combo,
             Some(&current.to_string()),
-            "Model",
-            "Search model…",
+            "Profile",
+            "Search profiles…",
             menu_w,
             Placement::Bottom,
             Some(picker_trigger(label, None, open)),
             None,
             |st: &mut AppState, v, _| {
+                st.nav.launcher.overrides = None;
                 st.shell.launch_preset = v.parse().unwrap_or(0);
             },
             k,
             layer,
         ));
+    }
+
+    // Keep the profile's model selectable even if it is a custom ID outside the catalogue.
+    let profile = &presets[current];
+    let selection = s.launch_selection();
+    let model = selection.model.as_deref();
+    let launcher = &s.nav.launcher;
+    let mut options = Vec::new();
+    if profile.model.is_none() {
+        options.push(ComboboxOption::new("", "Default model"));
+    }
+    for entry in s.settings.models_for(harness) {
+        let mut option = ComboboxOption::new(&entry.id, &entry.label);
+        if let Some(provider) = &entry.provider {
+            option = option.detail(provider);
+        }
+        options.push(option);
+    }
+    for id in profile.model.iter().chain(selection.model.iter()) {
+        if !options.iter().any(|o| &o.id == id) {
+            options.push(ComboboxOption::new(id, id));
+        }
+    }
+    let label = model.map_or_else(|| "Default model".into(), |_| s.settings.model_display(harness, model));
+    items.push(components::searchable_select(
+        "hero-model",
+        &launcher.model_combo,
+        &options,
+        |st: &mut AppState| &mut st.nav.launcher.model_combo,
+        Some(model.unwrap_or_default()),
+        "Model",
+        "Search models…",
+        menu_w,
+        Placement::Bottom,
+        Some(picker_trigger(label, None, launcher.model_combo.is_open())),
+        None,
+        |st: &mut AppState, id, _| st.choose_launch_model(id),
+        k,
+        layer,
+    ));
+
+    if let Some(id) = model {
+        let mut levels = s.settings.reasoning_levels(harness, Some(id));
+        if let Some(level) = &selection.reasoning && !levels.contains(level) {
+            levels.push(level.clone());
+        }
+        if !levels.is_empty() {
+            let current = selection.reasoning.as_deref().unwrap_or_default();
+            let mut options = vec![ComboboxOption::new("", "Default thinking")];
+            let mut label = "Default thinking".to_owned();
+            for level in levels {
+                let mut name = level.clone();
+                if let Some(first) = name.get_mut(..1) {
+                    first.make_ascii_uppercase();
+                }
+                if level == current {
+                    label.clone_from(&name);
+                }
+                options.push(ComboboxOption::new(level, name));
+            }
+            items.push(components::searchable_select(
+                "hero-thinking",
+                &launcher.reasoning_combo,
+                &options,
+                |st: &mut AppState| &mut st.nav.launcher.reasoning_combo,
+                Some(current),
+                "Thinking",
+                "Search thinking levels…",
+                menu_w,
+                Placement::Bottom,
+                Some(picker_trigger(label, None, launcher.reasoning_combo.is_open())),
+                None,
+                |st: &mut AppState, level, _| st.choose_launch_reasoning(level),
+                k,
+                layer,
+            ));
+        }
     }
 
     // Project — leads with its logo; `showProjectPicker` hides it with only one target.
@@ -242,7 +327,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             .projects
             .iter()
             .map(|p| {
-                let mut o = ComboboxOption::new(p.id.clone(), p.name.clone());
+                let mut o = ComboboxOption::new(p.id.clone(), s.display_project_name(p).to_owned());
                 if let Some(host) = &p.host {
                     o = o.detail(format!("on {host}"));
                 }
@@ -261,7 +346,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             menu_w,
             Placement::Bottom,
             Some(picker_trigger(
-                project.name.clone(),
+                s.display_project_name(project).to_owned(),
                 Some(components::project_logo(s, project, 13.0)),
                 open,
             )),
@@ -393,6 +478,8 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             && !s.shell.launch_pending
             && s.attachments_block_send().is_none();
         let placeholder = format!("What should {} work on?", harness_label(current.as_str()));
+        let (mention_bg, mention_fg) = (c.mention_bg, c.mention_fg);
+        let pills = s.pill_styles(&s.shell.launch_prompt);
         // Vue `IntegratedComposer.vue:383`: `px-1 py-1 text-[15px] leading-6 min-h-6`.
         let editor = TextArea::new(&s.shell.launch_prompt)
             .plain()
@@ -400,8 +487,20 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .label(placeholder)
             .width(None)
             .auto_grow(1, 7)
+            .pill_style(move |token| {
+                pills.get(token).copied().unwrap_or_else(|| {
+                    PillStyle::new().bg(mention_bg).fg(mention_fg).radius(r::MD).pad_x(6.0).margin_x(1.0)
+                })
+            })
             .on_edit(|st: &mut AppState| &mut st.shell.launch_prompt)
+            // `@` offers agents, bots, processes and presets here too (`NewConversation.vue`).
+            .on_change(|st: &mut AppState, _| st.on_composer_changed())
+            .on_input_selection(|st: &mut AppState, _| st.on_composer_changed())
+            .on_key_preview(|st: &mut AppState, ev, _| st.handle_composer_mention_key(ev))
             .on_submit(|st: &mut AppState, _| st.launch_from_hero())
+            .on_input_paste(|st: &mut AppState, content, _| {
+                !st.shell.launch_pending && st.paste_attachments(content)
+            })
             .build(ds::kit::hero_composer_kit())
             .key("hero-input")
             .px(4.0)
@@ -418,7 +517,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             can_send,
         );
         if can_send {
-            send = send.on_press_tx(|st: &mut AppState, tx| {
+            send = send.on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.launch_from_hero();
             });
@@ -443,7 +542,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                     false,
                     !s.shell.launch_pending,
                 )
-                .on_press_tx(|st: &mut AppState, tx| {
+                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                     if !st.shell.launch_pending {
                         st.pick_attachments(tx);
                     }
@@ -467,6 +566,8 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                 s.attachments_block_send()
                     .map(|why| text(why).color(c.danger).wrap()),
             )
+            // The `@` menu anchors here, spanning the card (`inset-x-2 bottom-full mb-2`).
+            .child(el().key("hero-composer-anchor").w_full().h(0.0).px(8.0).a11y_hidden())
             .child(card)
             .children(
                 s.shell
@@ -475,6 +576,14 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                     .map(|err| text(err).font(ty::caption()).color(c.danger).pt(8.0).wrap()),
             )
             .child(target_pickers(s, k, mobile, layer));
+        super::composer::mount_mention_popup(
+            s,
+            "hero-mentions",
+            "hero-composer-anchor",
+            HERO_MAX_W - 2.0 * 16.0 - 2.0 * 8.0,
+            k,
+            layer,
+        );
     }
 
     let mut pane = col()

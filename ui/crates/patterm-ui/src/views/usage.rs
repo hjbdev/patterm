@@ -205,7 +205,7 @@ fn pill(
         .center()
         .fill(fill)
         .hover_fill(if active { fill } else { c.row_hover })
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             on(st);
         })

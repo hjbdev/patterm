@@ -410,11 +410,21 @@ async fn http_upload(
     state: Rc<RefCell<WebState>>,
     id: String,
     path: String,
-    file: rune::FileHandle,
+    file: super::UploadFile,
 ) {
     let server_url = state.borrow().server_url.clone();
     let sink = state.borrow().sink.clone();
-    let bytes = match file.read().await {
+    let read = match file {
+        super::UploadFile::Handle(file) => file.read().await,
+        super::UploadFile::Web(file) => {
+            let max = usize::try_from(crate::state::conversation::MAX_ATTACHMENT_BYTES)
+                .unwrap_or(usize::MAX);
+            file.read(max)
+                .await
+                .ok_or_else(|| std::io::Error::other("the browser could not read it"))
+        }
+    };
+    let bytes = match read {
         Ok(bytes) => bytes,
         Err(err) => {
             (sink)(NetEvent::RpcReply {

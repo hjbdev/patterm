@@ -16,7 +16,7 @@ This checklist tracks observable workflows. A passing scenario covers the named 
 | Usage, routines, routine log | usage, routines | Partial. Inspect filters, schedule editing, history and separate log route. |
 | Launch, new conversation | launch, new_conversation | Partial. Check target, provider, preset and model choices. |
 | Agent | conversation, composer, conversation_cards | Partial. Verify approvals, queue, interrupt, streamed controls, tools, figures and keyboard navigation. |
-| Global palette, tray, mobile navigation | palette, shell, mobile | Partial. Check keyboard shortcuts, focus return and single-press dismissal. |
+| Global palette, tray, mobile navigation | palette, shell, mobile | Partial. Nested launch choices, saved conversations, timer entry, settings, process and worktree actions, confirmation and Back are covered by the native palette suite. See remaining gaps below. |
 | Sign-in, reconnect and paired hosts | sign_in, net, wire | Partial. Only fixture recovery, delivery and local state tested. |
 | Browser-only and native integrations | net, terminal | Intentional differences include local path selection, native windows and control ownership. Verify per platform. |
 
@@ -61,3 +61,10 @@ The reviewed build passed 292 Rust tests. All 15 cases passed in both Vue and Ru
 - Kept the 2 MiB stack setting. Building from the UI directory picks up its Cargo configuration. The initial stack pointer was 2,097,152 in both the raw module and the wasm-bindgen output.
 - Kept HTTP contract coverage for the redirect, separate Vue root, session injection, missing assets, WASM type, empty 304 response and same-size asset replacement.
 - Out of scope for this beta are a permanent Rune build on every pull request and updating the dormant manual release-rust workflow. The local build covers the PR and the tag workflow builds Rune for both Linux packages. The manual workflow does not package Rune.
+
+
+## Rune command palette
+
+The server supplies commands for the current context. Tab or the actions button opens a process or worktree menu. Escape backs out one level. A destructive command requires confirmation. Saved conversations come from the loaded project history, limited to 20 entries.
+
+Remaining Vue differences include workspace content search, quitting the server, assistant and bulk agent restarts, managing existing timers, per-agent action menus, the integrated new conversation command, project snooze and visibility controls, bot filters and the Agents page. Search ranking, aliases, recent commands, page affinity, section limits and scroll reset when typing also differ. Launch from a blank new conversation needs a first message.

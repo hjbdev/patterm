@@ -7,6 +7,48 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Rune’s command palette can launch an agent with a preset and worktree, resume a saved conversation, set a timer and open process and worktree actions with Tab or a tap.
+
+- Android shows saved local conversations read-only while connecting, including on devices where the old option was off. Forgetting the server removes the encrypted previews.
+- Android also keeps encrypted previews of paired hosts' conversations, stored under each host's permanent ID. Renaming a host keeps them; another host that takes the name never sees them. Confirmed text, including streamed replies, is saved at most every two seconds and whenever you leave the conversation or the app goes to the background. Unsent prompts are never saved.
+- Rune can read ahead on idle connections. Android checks Data Saver and skips metered networks in Automatic mode.
+
+- In Rune, choose a model and thinking level before starting a conversation. Your saved profile and Codex speed stay intact.
+- An ARM64 Android client build for connecting to an existing Patterm server over HTTPS. The APK contains the Rune UI only.
+- Hold a link on a phone to see its destination, copy its address or open it.
+
+### Changed
+
+- Updated Rune to `116a53a`. Android starts preparing the renderer while the server chooser is open.
+
+- Rune shows cached threads without fading the old transcript over them. Mobile page transitions and live message animations remain.
+- Rune resumes the workbench from its previous version, prioritises the open conversation and can receive incremental updates from paired hosts.
+- Paired hosts send a conversation window as changes against the one the viewing host already holds, instead of the whole window on every switch. A host from before this sends whole windows as before.
+- Project renames and notification reads appear immediately and reconcile with the server. Bot pin choices survive refreshes within the session.
+
+- Rune animates harness and model changes, sidebar disclosures, tab selection, new messages, approvals and image previews. Copy and save actions give brief confirmation.
+- Android 14 and later preview the thread list during a Back gesture from a conversation, terminal or blank composer. On Android 11 and later, the composer follows the keyboard's position.
+- Android can show a saved project summary while connecting. A saved session tries the authenticated socket first, skipping a separate session check when it succeeds.
+- Rune phone layouts keep the current page visible and read-only during reconnects.
+- Rune phone pages slide and fade into place, reversing on Back. Bottom tabs use a shorter transition and the navigation bar stays still.
+- In the Rune sidebar, a project's icon shrinks and dims slightly while its agent is working, so the spinner stands out.
+- Conversation images now appear with their tool calls instead of in a separate strip below the transcript.
+
+### Fixed
+
+- Rune applies the conversation appearance settings as Vue does. Wide tables and media lets top-level tables and tool images extend past the reading column. Tool names labels skills and MCP tools in collapsed groups. Text size also scales tool rows, tool output and your messages. Collapsed tool groups show their images.
+- An agent you no longer control now shows Take control instead of refusing Send with a terminal error, including when the agent runs on a paired host that another viewer took over. Refusals for agents say "Take control of this agent first". Terminal refusals keep their wording, and the refused prompt keeps its text and attachments for Retry.
+- Rune's `@` menu offers presets as well as agents, bots, processes and harnesses, in both the conversation and new-conversation composers. Mentions are sent as the process IDs and launch tokens Vue sends, and sent messages and agent replies show them as named pills.
+- Rune shows saved conversation previews formatted from the first frame instead of flashing raw Markdown while the live transcript loads.
+- In Rune, pinned messages glide with Background tasks. Phone conversations keep the bottom tabs, and vertical swipes on short threads no longer select text. Android includes the final movement of a fast flick before release.
+- Rune keeps paired conversation control, project names and saved Android sessions current when replies arrive out of order. A lost connection cancels outstanding writes and workspace reads retry automatically.
+
+- On Android, Back now leaves a thread after the keyboard closes, even when the composer still has focus.
+- In Rune on desktop, pasting an image or file into a conversation or new-conversation composer attaches it as Attach does. Text still pastes as text.
+- Rune on desktop opens links in replies, including bare web addresses, in a new browser tab. Only web and email links open.
+
 ## [0.9.0-beta.1] - 2026-12-13
 
 ### Added

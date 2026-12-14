@@ -23,6 +23,13 @@ const overrides = {
   spirv: { license: 'Apache-2.0', file: 'rspirv.LICENSE' },
   profiling: { license: 'MIT', file: 'profiling.LICENSE' },
   taffy: { license: 'MIT', file: 'taffy.LICENSE' },
+  accesskit_android: { license: 'MIT', file: 'accesskit.LICENSE' },
+  accesskit_consumer: { license: 'MIT', file: 'accesskit.LICENSE' },
+  ndk: { license: 'MIT', file: 'ndk.LICENSE' },
+  'ndk-sys': { license: 'MIT', file: 'ndk.LICENSE' },
+  'ndk-context': { license: 'MIT', file: 'ndk.LICENSE' },
+  'jni@0.22.4': { license: 'MIT', file: 'jni-0.22.LICENSE' },
+  cesu8: { license: 'MIT', file: 'cesu8.LICENSE' },
   accesskit: { license: 'MIT', file: 'accesskit.LICENSE' },
   '@radix-icons/vue': { license: 'MIT', file: 'radix-icons-vue.LICENSE' },
   '@vue/devtools-api': { license: 'MIT', file: 'vue-devtools-api.LICENSE' },
@@ -308,6 +315,7 @@ function crates() {
   // The Linux prerelease also distributes the separate browser WASM workspace.
   const builds = platforms.map(platform => [platform, 'Cargo.toml']);
   builds.push(['wasm32-unknown-unknown', 'ui/Cargo.toml']);
+  builds.push(['aarch64-linux-android', 'ui/Cargo.toml']);
   for (const [platform, manifest] of builds) {
     const args = ['metadata', '--format-version', '1', '--locked', '--manifest-path', path.join(root, manifest), '--filter-platform', platform];
     const metadata = JSON.parse(execFileSync('cargo', args, { env: cargoEnv, encoding: 'utf8', maxBuffer: 64 << 20 }));
@@ -348,7 +356,7 @@ function readText(file) {
 
 const problems = [];
 function resolve(pkg, ecosystem) {
-  const override = overrides[pkg.name];
+  const override = overrides[`${pkg.name}@${pkg.version}`] ?? overrides[pkg.name];
   const license = override?.license ?? pkg.license;
   const texts = pkg.rune ? [readText(path.join(overridesDir, 'rune.LICENSE'))]
     : override ? [readText(path.join(overridesDir, override.file))] : licenceTexts(pkg.dir);
@@ -429,6 +437,7 @@ const byName = (a, b) => compareText(a.name, b.name) || compareVersion(a.version
 const packages = [
   ...npmPackages().map((pkg) => resolve(pkg, 'npm')),
   ...crates().map((pkg) => resolve(pkg, 'Rust crate')),
+  bundled({ name: 'Kotlin standard library', version: '2.2.21', license: 'Apache-2.0', files: ['kotlin.LICENSE', 'kotlin.NOTICE'] }, 'Android runtime'),
   ...copied.map((entry) => bundled(entry, 'copied source')),
   bundled({ name: 'Rune Inter and IBM Plex Mono', license: 'OFL-1.1', files: ['rune-Inter.LICENSE', 'rune-IBMPlexMono.LICENSE'] }, 'font'),
   ...fonts.map((entry) => bundled(entry, 'font')),

@@ -1,6 +1,8 @@
 //! Spring-animated popovers and mobile bottom sheets tuned 1:1 to Penpot Page 03.
 
-use rune::{Color, El, ScrollSpec, col, el, row, text};
+use crate::state::AppState;
+use crate::theme::icons;
+use rune::{Color, El, Link, PointerPress, ScrollSpec, Span, Tx, col, el, icon, row, text};
 
 use crate::ds::{self, r, ty};
 use crate::motion;
@@ -101,4 +103,122 @@ pub fn bottom_sheet<S: 'static>(
             .child(el().grow(1.0).w_full().on_press(on_close))
             .child(sheet),
     )
+}
+
+/// Links open in the default browser on every platform; without a handler Rune draws them as
+/// inert text. Rune routes a stationary touch hold to the link's secondary press, cancelling
+/// the tap, so phones also get the copy and open sheet. Larger non-Android windows keep the
+/// standard desktop context menu.
+pub fn markdown(source: &str, mobile: bool) -> rune_kit::Markdown {
+    let md = rune_kit::Markdown::new(source);
+    // Handlers disable Rune's full Markdown cache. Keep it for ordinary text.
+    if !(source.contains([':', '[', '<']) || source.contains("www.")) {
+        return md;
+    }
+    let md = md.on_link_tx(open_link);
+    if mobile || cfg!(target_os = "android") {
+        md.on_link_secondary(show_link)
+    } else {
+        md
+    }
+}
+
+/// User messages stay plain text. Mark standalone web addresses without parsing Markdown.
+pub fn message_text(body: &str, mobile: bool) -> El {
+    let mut label = text(body.to_owned());
+    if !body.contains("://") {
+        return label;
+    }
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    for part in body.split_inclusive(char::is_whitespace) {
+        let start = offset;
+        offset += part.len();
+        let url = part.trim_end().trim_end_matches([',', '.', ';', '!']);
+        if url.starts_with("https://") || url.starts_with("http://") {
+            let end = start + url.len();
+            label = label.link(Link::new(start..end, url.to_owned()));
+            spans.push(Span::new(start, end).underline(ds::c().primary));
+        }
+    }
+    if spans.is_empty() {
+        return label;
+    }
+    let label = label.spans(spans).on_link(open_link);
+    if mobile || cfg!(target_os = "android") {
+        label.on_link_secondary(show_link)
+    } else {
+        label
+    }
+}
+
+fn open_link(_: &mut AppState, url: &str, tx: &mut Tx) {
+    // Rune refuses anything but HTTP(S) and mail links, and opens them in a new tab without
+    // an opener or referrer on the web, or in the default browser natively.
+    let _ = tx.open_url(url);
+}
+
+fn show_link(st: &mut AppState, url: &str, _: PointerPress, _: &mut Tx) {
+    st.link_menu = Some(url.to_owned());
+}
+
+pub fn link_hold(target: El, url: &str, mobile: bool) -> El {
+    if !mobile && !cfg!(target_os = "android") {
+        return target;
+    }
+    let url = url.to_owned();
+    target.on_secondary_press(move |st: &mut AppState, press, tx| show_link(st, &url, press, tx))
+}
+
+pub fn link_sheet(url: &str, bottom: f32) -> El {
+    let c = ds::c();
+    let close = |st: &mut AppState| st.link_menu = None;
+    let action = |key: &'static str, title: &'static str, glyph: &'static rune::Icon| {
+        row()
+            .key(key)
+            .role("button")
+            .label(title)
+            .focusable(true)
+            .h(48.0)
+            .w_full()
+            .px(10.0)
+            .gap(12.0)
+            .center_y()
+            .radius(r::MD)
+            .press_fill(c.row_active)
+            .child(icon(glyph, 18.0).color(c.text_muted))
+            .child(text(title).color(c.primary))
+    };
+    let mut items = vec![
+        text(url.to_owned())
+            .font(ty::body())
+            .color(c.text_muted)
+            .wrap_anywhere()
+            .max_lines(3),
+        action("link-copy", "Copy link", &icons::COPY)
+            .autofocus()
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+                if let Some(url) = st.link_menu.take() {
+                    st.shell.feedback = Some((crate::state::shell::Feedback::LinkCopied, None));
+                    tx.copy(url);
+                }
+            }),
+    ];
+    if url.split_once(':').is_some_and(|(scheme, _)| {
+        ["https", "http", "mailto"]
+            .iter()
+            .any(|s| scheme.eq_ignore_ascii_case(s))
+    }) {
+        items.push(
+            action("link-open", "Open link", &icons::ARROW_UP_RIGHT).on_press(
+                |st: &mut AppState, tx: &mut rune::Tx| {
+                    if let Some(url) = st.link_menu.take() {
+                        open_link(st, &url, tx);
+                    }
+                },
+            ),
+        );
+    }
+    items.push(action("link-cancel", "Cancel", &icons::CHEVRON_DOWN).on_press(close));
+    bottom_sheet("link-actions", "Link", bottom, close, items).modal(false, close)
 }

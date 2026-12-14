@@ -1675,6 +1675,9 @@ impl AppState {
             self.settings_get("mcp", "/api/mcp-servers");
             return;
         }
+        if ok && kind.ends_with("_save") && self.tab == super::Tab::Settings {
+            self.shell.feedback = Some((super::shell::Feedback::Saved, None));
+        }
         let val = result.unwrap_or(Value::Null);
         let st = &mut self.settings;
         match kind {
@@ -1817,6 +1820,19 @@ impl AppState {
             ConversationWidth::Default => crate::ds::sz::CONVERSATION_MAX_W,
             ConversationWidth::Wide => 1040.0,
             ConversationWidth::Full => f32::MAX,
+        }
+    }
+
+    /// The column wide tables and media may span (`resolveConversationBreakoutMaxWidth`), or
+    /// `None` when they keep to the reading column: breakout is off or the column is full.
+    pub fn conversation_breakout_width(&self) -> Option<f32> {
+        let a = &self.settings.appearance;
+        match (a.conversation_breakout, a.conversation_width) {
+            (ConversationBreakout::Off, _) | (_, ConversationWidth::Full) => None,
+            (ConversationBreakout::Full, _) => Some(f32::MAX),
+            (ConversationBreakout::Wider, ConversationWidth::Narrow) => Some(1000.0),
+            (ConversationBreakout::Wider, ConversationWidth::Wide) => Some(1360.0),
+            (ConversationBreakout::Wider, ConversationWidth::Default) => Some(1120.0),
         }
     }
 
@@ -2288,16 +2304,50 @@ impl AppState {
     /// keeps the index across harness switches, so this clamps safely while
     /// `launch_profiles` is still empty and late catalogue replies arrive.
     pub fn launch_selection(&self) -> LaunchSelection {
-        let harness = self.shell.launch_harness;
-        let profile = self
-            .settings
-            .selected_launch_profile(harness, self.shell.launch_preset);
+        let mut profile = self.settings.selected_launch_profile(
+            self.shell.launch_harness, self.shell.launch_preset,
+        );
+        if self.tab == super::Tab::NewConversation && !self.shell.new_agent_open
+            && let Some(chosen) = &self.nav.launcher.overrides
+            && chosen.harness == profile.harness && chosen.id == profile.id
+        {
+            profile.model.clone_from(&chosen.model);
+            profile.reasoning.clone_from(&chosen.reasoning);
+        }
         LaunchSelection {
             preset_id: profile.id,
             model: profile.model,
             reasoning: profile.reasoning,
             service_tier: profile.service_tier,
         }
+    }
+
+    /// One conversation only. The saved profile still supplies its identity and speed.
+    pub fn choose_launch_model(&mut self, id: &str) {
+        let harness = self.shell.launch_harness;
+        let mut chosen = self.settings.selected_launch_profile(harness, self.shell.launch_preset);
+        if id.is_empty() || chosen.model.as_deref() == Some(id) {
+            self.nav.launcher.overrides = None;
+            return;
+        }
+        let Some(model) = self.settings.models_for(harness).iter().find(|m| m.id == id) else {
+            return;
+        };
+        chosen.model = Some(model.id.clone());
+        chosen.reasoning = self.launch_selection().reasoning;
+        if chosen.reasoning.as_ref().is_some_and(|r| !model.reasoning.contains(r)) {
+            chosen.reasoning.clone_from(&model.default_reasoning);
+        }
+        self.nav.launcher.overrides = Some(chosen);
+    }
+
+    pub fn choose_launch_reasoning(&mut self, level: &str) {
+        let mut chosen = self.settings.selected_launch_profile(
+            self.shell.launch_harness, self.shell.launch_preset,
+        );
+        chosen.model = self.launch_selection().model;
+        chosen.reasoning = (!level.is_empty()).then(|| level.to_owned());
+        self.nav.launcher.overrides = Some(chosen);
     }
 
     fn settings_save_presets(&mut self) {
@@ -3410,6 +3460,22 @@ mod tests {
             Some("low"),
             "the payload carries the preset's reasoning"
         );
+    }
+
+    #[test]
+    fn model_choice_without_a_profile_can_return_to_cli_default() {
+        let mut s = AppState::demo();
+        s.settings.presets.presets.clear();
+        s.open_new_conversation();
+        s.choose_launch_harness(HarnessId::Codex);
+        s.choose_launch_model("gpt-5.4-mini");
+        assert_eq!(s.launch_selection().model.as_deref(), Some("gpt-5.4-mini"));
+        assert!(s.launch_selection().preset_id.is_none());
+        s.choose_launch_model("");
+        assert_eq!(s.launch_selection(), super::LaunchSelection::default());
+        s.choose_launch_model("gpt-5.4");
+        s.choose_launch_harness(HarnessId::Claude);
+        assert_eq!(s.launch_selection(), super::LaunchSelection::default());
     }
 
     #[test]

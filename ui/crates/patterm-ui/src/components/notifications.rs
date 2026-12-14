@@ -48,7 +48,7 @@ pub fn bell_button(s: &AppState) -> El {
         })
         .hover_fill(if open { c.rail_active } else { c.chip_bg })
         .press_fill(if open { c.rail_active } else { c.chip_hover })
-        .on_press_tx(|st: &mut AppState, tx| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.shell.notification_tray_open = true;
         })
@@ -166,7 +166,7 @@ fn item_row(item: &NotificationItem, now: i64, prefix: &str, with_top_divider: b
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.5))
         .press_fill(c.muted)
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.read_notification(&id);
             st.open_notification_target(process_id.as_deref());
@@ -307,7 +307,7 @@ fn view_tab(key: &str, label: &str, active: bool, unread_only: bool) -> El {
         } else {
             Color::TRANSPARENT
         })
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.nav.notifications_unread_only = unread_only;
         })
@@ -361,7 +361,7 @@ pub fn list_header(s: &AppState, show_title: bool) -> El {
         mark =
             mark.hover_fill(c.row_hover)
                 .press_scale(0.97)
-                .on_press_tx(|st: &mut AppState, tx| {
+                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.mark_all_notifications_read();
                 });

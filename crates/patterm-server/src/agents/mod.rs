@@ -25,6 +25,7 @@ pub mod resume;
 pub mod socket;
 pub mod start;
 mod sync;
+pub(crate) use sync::{PeerWindow, rebuild as rebuild_peer_window};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
@@ -62,6 +63,8 @@ struct Followed {
 #[derive(Debug, Default)]
 pub struct Agents {
     receipts: sync::Receipts,
+    /// Receipts for the windows paired hosts last received.
+    peer_receipts: sync::Receipts,
     /// Followed sessions, by the server's session ID.
     sessions: Mutex<HashMap<String, Followed>>,
     /// Session IDs by process ID.

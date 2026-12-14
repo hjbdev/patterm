@@ -15,9 +15,13 @@ pub mod terminal;
 pub mod types;
 pub mod usage;
 pub mod uuid;
+#[cfg(any(target_arch = "wasm32", target_os = "android"))]
+mod warm;
 mod wire;
 #[cfg(target_arch = "wasm32")]
 mod preview;
+#[cfg(target_os = "android")]
+mod cached;
 pub mod workbench;
 
 use std::collections::{HashMap, HashSet};
@@ -46,7 +50,126 @@ pub use self::types::{
 use self::conversation::ConversationUiState;
 use self::workbench::{HeldWorkbench, PatchOutcome};
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SavedThread {
+    pub project: String,
+    pub title: String,
+    pub project_id: String,
+    pub session: String,
+    pub process: String,
+    /// A paired host's permanent id. Its `session` and `process` are that
+    /// host's own ids, never the name-qualified ones this host shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+}
+
+impl SavedThread {
+    fn valid(&self) -> bool {
+        self.key().is_some()
+            && !self.project_id.is_empty()
+            && self.project_id.len() <= 320
+            && (self.peer.is_some() || !self.project_id.contains(':'))
+    }
+
+    fn peer(&self) -> Option<patterm_sync::cache::Peer<'_>> {
+        self.peer.as_deref().map(|id| (id, ""))
+    }
+
+    pub(crate) fn key(&self) -> Option<String> {
+        patterm_sync::cache::thread_key(self.peer(), &self.project_id, &self.session, &self.process)
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn identity(&self) -> Option<String> {
+        patterm_sync::cache::identity(self.peer(), &self.process)
+    }
+}
+
+/// Plain text a saved preview may hold. Optimistic prompts are filtered by the caller.
+#[cfg(any(target_os = "android", test))]
+fn plain_row(row: &ChatRow) -> bool {
+    use patterm_protocol::conversation::{MessageKind, Role};
+    row.kind == MessageKind::Text
+        && matches!(row.role, Role::User | Role::Assistant)
+        && row.tool_name.is_none()
+        && row.attachments.is_empty()
+        && row.parent_id.is_none()
+}
+
+#[cfg(any(target_os = "android", test))]
+impl AppState {
+    /// `Some(None)` for this host's session, the peer for a paired host's, and
+    /// `None` when the workbench gave no permanent id for its host.
+    fn peer_of<'a>(&'a self, s: &'a SessionEntry) -> Option<Option<patterm_sync::cache::Peer<'a>>> {
+        match s.host.as_deref() {
+            None => Some(None),
+            Some(name) => Some(Some((self.peers.get(name)?.as_str(), name))),
+        }
+    }
+
+    /// The thread's cache key and stored process identity.
+    fn thread_ids(&self, s: &SessionEntry) -> Option<(String, String)> {
+        use patterm_sync::cache;
+        let peer = self.peer_of(s)?;
+        Some((
+            cache::thread_key(peer, &s.project_id, &s.id, &s.process_id)?,
+            cache::identity(peer, &s.process_id)?,
+        ))
+    }
+
+    /// The open thread's key and confirmed plain text, streamed deltas included.
+    /// Only rows the server sent for this process count: a prompt the agent
+    /// accepted or held is still the client's own until its echo arrives.
+    fn checkpoint_rows(&self) -> Option<(String, String)> {
+        let s = self.active_session()?;
+        if self.conversation.snapshot_owner.as_deref() != Some(s.process_id.as_str()) {
+            return None;
+        }
+        let (key, identity) = self.thread_ids(s)?;
+        let optimistic = &self.conversation.optimistic;
+        let server = self.conversation.server_rows();
+        let rows = self
+            .messages
+            .iter()
+            .rev()
+            .filter(|r| {
+                plain_row(r) && server.contains(r.id.as_str()) && !optimistic.contains_key(&r.id)
+            })
+            .map(|r| (r.id.as_str(), r.role, r.text.as_str()));
+        Some((key, patterm_sync::cache::encode_rows(&identity, rows)?))
+    }
+}
+
+#[derive(Default)]
+pub struct PhoneStartup {
+    pub phone: std::cell::Cell<Option<bool>>,
+    applied_layout: Option<bool>,
+    pub threads: Vec<SavedThread>,
+    pub opened: Option<SavedThread>,
+    pub excerpt: Vec<(bool, String)>,
+    #[cfg(target_os = "android")]
+    reader: Option<std::sync::mpsc::SyncSender<SavedThread>>,
+    #[cfg(target_os = "android")]
+    revoked: bool,
+    #[cfg(target_os = "android")]
+    generation: u64,
+    #[cfg(target_os = "android")]
+    prefetch: usize,
+    #[cfg(target_os = "android")]
+    location: Option<(String, Option<(String, String)>)>,
+    #[cfg(target_os = "android")]
+    checkpoint: cached::Checkpoint,
+    pub projects: Vec<(String, usize)>,
+    pub ready: bool,
+    pub licences: bool,
+}
+
 pub struct AppState {
+    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+    warm: warm::Warm,
+    pub startup: PhoneStartup,
+    pub link_menu: Option<String>,
     pub server_url: String,
     pub conn: ConnState,
     pub conn_detail: String,
@@ -90,6 +213,9 @@ pub struct AppState {
     #[cfg(target_arch = "wasm32")]
     intent: preview::Intent,
     wire: wire::Windows,
+    /// Paired hosts' permanent ids by the name the workbench shows them by.
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    peers: HashMap<String, String>,
     drafts: HashMap<String, conversation::SessionDraft>,
     supplemental_files: HashMap<conversation::UploadOwner, Vec<conversation::ComposerAttachment>>,
     pub password: TextEdit,
@@ -127,24 +253,100 @@ pub struct AppState {
     workbench_generation: u64,
     workbench_fetch_in_flight: bool,
     workbench_fetch_dirty: bool,
+    /// The in-flight read ignores the held epoch and version.
+    workbench_fetch_full: bool,
+    /// A reconnect still has to resubscribe terminals and conversations, even when the
+    /// catch-up read finds nothing new.
+    workbench_rebind: bool,
+    workbench_failures: u8,
+    retry_at: Option<f64>,
     live_hydrated: bool,
 }
 
 /// A small SVG data URL standing in for a project's uploaded logo in the offline demo.
 const DEMO_RUNE_LOGO: &str = "data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='5' fill='%237c3aed'/%3E%3Cpath d='M7 18V6h6a3.5 3.5 0 0 1 0 7H7m6 0 4 5' fill='none' stroke='white' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E";
 
+impl PhoneStartup {
+    pub fn close_saved(&mut self) {
+        self.opened = None;
+        self.excerpt.clear();
+    }
+
+    pub fn open_saved(&mut self, thread: &SavedThread) {
+        if self.ready || !thread.valid() || !self.threads.contains(thread) {
+            return;
+        }
+        self.close_saved();
+        self.opened = Some(thread.clone());
+        #[cfg(target_os = "android")]
+        if let Some(reader) = &self.reader {
+            let _ = reader.try_send(thread.clone());
+        }
+    }
+}
+
 impl AppState {
+    // Only an explicit tap may carry navigation across the first live snapshot.
+    #[cfg(any(target_os = "android", test))]
+    fn restore_opened_thread(&mut self) -> bool {
+        let Some(thread) = self.startup.opened.take() else {
+            return false;
+        };
+        self.startup.excerpt.clear();
+        if !thread.valid() {
+            return false;
+        }
+        let live = self.sessions.iter().find(|s| {
+            if conversation::session_ended(&s.status) {
+                return false;
+            }
+            match (&thread.peer, s.host.as_deref()) {
+                (None, None) => {
+                    s.id == thread.session
+                        && s.project_id == thread.project_id
+                        && s.process_id == thread.process
+                        && self
+                            .projects
+                            .iter()
+                            .any(|p| p.id == thread.project_id && p.host.is_none())
+                }
+                // The permanent id must match; the name only strips qualification.
+                (Some(peer), Some(name)) => {
+                    use patterm_sync::cache::unqualify;
+                    self.peers.get(name) == Some(peer)
+                        && unqualify(&s.id, name) == Some(thread.session.as_str())
+                        && unqualify(&s.process_id, name) == Some(thread.process.as_str())
+                        && self.projects.iter().any(|p| p.id == s.project_id)
+                }
+                _ => false,
+            }
+        });
+        let Some((project, session)) = live.map(|s| (s.project_id.clone(), s.id.clone())) else {
+            return false;
+        };
+        self.selected_project_id = Some(project);
+        self.shell.mobile_section = MobileSection::Threads;
+        self.switch_session(Some(session));
+        self.tab = Tab::Conversation;
+        self.enter_mobile_detail();
+        true
+    }
+
     /// Clean empty state for live desktop/browser startup: zero demo messages, composer text,
     /// bots, notifications, diffs, or context fixtures are ever constructed in live mode.
     pub fn live() -> Self {
         let mut diff_state = DiffState::new(Vec::new());
         diff_state.set_mode(DiffMode::Split);
         Self {
+            startup: PhoneStartup::default(),
+            link_menu: None,
             server_url: default_server_url(),
             conn: ConnState::Connecting,
             conn_detail: "Connecting...".into(),
             auth_error: None,
             tab: Tab::Conversation,
+            #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+            warm: warm::Warm::default(),
             location_ready: false,
             mobile_screen: MobileScreen::Home,
             drawer_open: false,
@@ -206,9 +408,14 @@ impl AppState {
             subscribed_pty_process: None,
             diff_loaded_for: None,
             held_workbench: None,
+            peers: HashMap::new(),
             workbench_generation: 0,
             workbench_fetch_in_flight: false,
             workbench_fetch_dirty: false,
+            workbench_fetch_full: false,
+            workbench_rebind: false,
+            workbench_failures: 0,
+            retry_at: None,
             live_hydrated: true,
         }
     }
@@ -411,11 +618,15 @@ impl AppState {
         let messages = build_demo_messages();
 
         Self {
+            startup: PhoneStartup::default(),
+            link_menu: None,
             server_url: default_server_url(),
             conn: ConnState::Demo,
             conn_detail: "Offline Demo".into(),
             auth_error: None,
             tab: Tab::Conversation,
+            #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+            warm: warm::Warm::default(),
             location_ready: false,
             mobile_screen: MobileScreen::Home,
             drawer_open: false,
@@ -482,9 +693,14 @@ impl AppState {
             subscribed_pty_process: None,
             diff_loaded_for: None,
             held_workbench: None,
+            peers: HashMap::new(),
             workbench_generation: 0,
             workbench_fetch_in_flight: false,
             workbench_fetch_dirty: false,
+            workbench_fetch_full: false,
+            workbench_rebind: false,
+            workbench_failures: 0,
+            retry_at: None,
             live_hydrated: false,
         }
     }
@@ -511,7 +727,7 @@ impl AppState {
     }
 
     pub(super) fn can_mutate(&self) -> bool {
-        matches!(self.conn, ConnState::Live | ConnState::Demo)
+        matches!(self.conn, ConnState::Live | ConnState::Demo) && !self.workbench_retrying()
     }
 
     pub fn reconnecting(&self) -> bool {
@@ -526,7 +742,39 @@ impl AppState {
     pub fn poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
         #[cfg(target_arch = "wasm32")]
         self.poll_intent(tx);
+        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+        if tx.window_visible() { self.warm_poll(tx); } else { self.warm.suspend(); }
         let mut changed = self.figure.poll(now, tx);
+        #[cfg(target_os = "android")]
+        self.checkpoint_poll(now, tx);
+        if self.workbench_retrying() && !self.workbench_fetch_in_flight {
+            let delay = 2_u32.pow(u32::from(self.workbench_failures.min(6) - 1)) as f64;
+            let at = *self.retry_at.get_or_insert(now + delay);
+            if now >= at {
+                self.retry_at = None;
+                self.request_workbench_sync(true);
+            } else {
+                tx.wake_after(std::time::Duration::from_secs_f64(at - now));
+            }
+        }
+        self.apply_layout_change();
+        #[cfg(target_os = "android")]
+        {
+            let progress = crate::android::back_progress();
+            if self.shell.back_progress != progress {
+                self.shell.back_progress = progress;
+                changed = true;
+            }
+        }
+        if let Some((_, deadline)) = &mut self.shell.feedback {
+            let until = *deadline.get_or_insert(now + 1.3);
+            if now >= until {
+                self.shell.feedback = None;
+                changed = true;
+            } else {
+                tx.wake_after(std::time::Duration::from_secs_f64(until - now));
+            }
+        }
         if let Some(call) = self.bot_voice()
             && (self.tab != Tab::Bots || self.bots.selected_bot_id.as_deref() != Some(&call.bot_id))
         {
@@ -557,9 +805,61 @@ impl AppState {
         changed
     }
 
-    pub fn open_mobile_home(&mut self) {
-        self.end_bot_voice();
+    fn apply_layout_change(&mut self) {
+        let Some(phone) = self.startup.phone.get() else {
+            return;
+        };
+        if self.startup.applied_layout.replace(phone) == Some(phone) {
+            return;
+        }
+        if self.passive_library() {
+            self.release_library_agent();
+        } else if self.conn == ConnState::Live
+            && self.startup.ready
+            && self.tab == Tab::Conversation
+            && let (Some(net), Some(id)) = (
+                self.net.clone(),
+                self.active_agent_process_id().map(str::to_owned),
+            )
+        {
+            self.fetch_and_subscribe_agent(net, &id);
+        }
+    }
+
+    fn passive_library(&self) -> bool {
+        self.startup
+            .phone
+            .get()
+            .unwrap_or(cfg!(target_os = "android"))
+            // The phone's Bots tab hides the agent thread as fully as the library does.
+            && (self.mobile_screen == MobileScreen::Home || self.tab == Tab::Bots)
+    }
+
+    fn release_library_agent(&mut self) {
+        #[cfg(target_os = "android")]
+        self.checkpoint();
+        self.unsubscribe_agent();
+        self.conversation.subscription.clear();
+        self.conversation_read = self.conversation_read.wrapping_add(1);
+        self.conversation.reset_read();
+        self.conversation.observing = true;
+        self.conversation_loading = false;
+    }
+
+    pub(crate) fn show_mobile_library(&mut self) {
         self.mobile_screen = MobileScreen::Home;
+        if self.passive_library() && self.subscribed_agent_process.is_some() {
+            self.release_library_agent();
+        }
+    }
+
+    pub fn open_mobile_home(&mut self) {
+        // The editor unmounts before Rune can write its blur back to the draft.
+        self.composer.focused = false;
+        self.end_bot_voice();
+        self.show_mobile_library();
+        #[cfg(target_os = "android")]
+        self.save_location();
         self.drawer_open = false;
         self.project_menu_open = false;
         if self.shell.mobile_section != MobileSection::Context {
@@ -577,6 +877,10 @@ impl AppState {
                 .iter()
                 .any(|s| s.id == *id && s.project_id == location.project)
         });
+        self.mobile_screen = location.screen;
+        if self.passive_library() {
+            self.release_library_agent();
+        }
         self.tab = Tab::Conversation;
         if self.selected_project_id.as_ref() == Some(&location.project) {
             self.switch_session(session);
@@ -585,7 +889,7 @@ impl AppState {
             self.bind_project(&location.project, session);
         }
         self.shell.mobile_section = location.section;
-        self.mobile_screen = location.screen;
+
         self.nav.sidebar.all_agents = location.all;
         self.context.page = location.page;
         if let Some(id) = location
@@ -623,7 +927,7 @@ impl AppState {
         } else if self.project_menu_open {
             self.project_menu_open = false;
         } else if self.mobile_screen == MobileScreen::Detail {
-            self.mobile_screen = MobileScreen::Home;
+            self.show_mobile_library();
             self.drawer_open = false;
             self.project_menu_open = false;
             if self.shell.mobile_section != MobileSection::Context {
@@ -677,8 +981,8 @@ impl AppState {
     }
 
     pub fn open_mobile_tab(&mut self, tab: Tab) {
-        self.open_tab(tab);
         self.enter_mobile_detail();
+        self.open_tab(tab);
         self.drawer_open = false;
         self.project_menu_open = false;
     }
@@ -696,6 +1000,8 @@ impl AppState {
             .find(|s| s.project_id == project_id)
             .map(|s| s.id.clone());
         self.bind_project(project_id, session);
+        #[cfg(target_os = "android")]
+        self.save_location();
     }
 
     fn bind_project(&mut self, project_id: &str, session: Option<String>) {
@@ -767,6 +1073,7 @@ impl AppState {
         else {
             return;
         };
+        self.enter_mobile_detail();
         if self.selected_project_id.as_ref() != Some(&project) {
             self.bind_project(&project, Some(session_id.to_owned()));
         } else {
@@ -775,7 +1082,8 @@ impl AppState {
         // The conversation header shows worktree/link/todo/scratchpad chips at rest, so load
         // the session context whether or not the sidebar is open (`ContextHeader.vue:161-171`).
         self.ensure_session_context_loaded();
-        self.enter_mobile_detail();
+        #[cfg(target_os = "android")]
+        self.save_location();
     }
 
     fn bind_session(&mut self, session_id: &str) {
@@ -903,20 +1211,23 @@ impl AppState {
             .unwrap_or(0)
     }
 
+    pub fn workbench_retrying(&self) -> bool {
+        self.conn == ConnState::Live && self.workbench_failures > 0
+    }
+
     fn request_workbench_sync(&mut self, force_full: bool) {
         if self.workbench_fetch_in_flight {
             self.workbench_fetch_dirty = true;
             return;
         }
         let Some(net) = &self.net else { return };
-        let path = if force_full {
-            "/api/workbench".to_owned()
-        } else {
-            self.held_workbench
-                .as_ref()
-                .map(HeldWorkbench::catchup_path)
-                .unwrap_or_else(|| "/api/workbench".to_owned())
-        };
+        let catchup = self
+            .held_workbench
+            .as_ref()
+            .filter(|_| !force_full)
+            .map(HeldWorkbench::catchup_path);
+        self.workbench_fetch_full = catchup.is_none();
+        let path = catchup.unwrap_or_else(|| "/api/workbench".to_owned());
         self.workbench_generation = self.workbench_generation.wrapping_add(1);
         self.workbench_fetch_in_flight = true;
         self.workbench_fetch_dirty = false;
@@ -928,7 +1239,58 @@ impl AppState {
 
     pub fn on_net_event(&mut self, ev: NetEvent, tx: &mut rune::Tx) {
         match ev {
+            #[cfg(target_os = "android")]
+            NetEvent::ProjectPreview(rows) => {
+                if !self.startup.ready && matches!(self.conn, ConnState::Connecting | ConnState::Disconnected) {
+                    self.startup.projects = rows;
+                }
+            }
+            #[cfg(target_os = "android")]
+            NetEvent::SavedLibrary { threads, reader } => {
+                if !self.startup.ready && !self.startup.revoked {
+                    self.startup.threads = threads;
+                    self.startup.reader = Some(reader);
+                }
+            }
+            #[cfg(target_os = "android")]
+            NetEvent::SavedExcerpt(thread, rows) => {
+                if self.startup.reader.is_some() && self.startup.opened.as_ref() == Some(&thread) {
+                    self.startup.excerpt = rows;
+                }
+            }
+            #[cfg(target_os = "android")]
+            NetEvent::CacheReady(generation) => {
+                if self.conn == ConnState::Live {
+                    self.checkpoints_lost();
+                    self.startup.generation = generation;
+                    self.startup.prefetch = crate::android::prefetch(-1);
+                    if !self.startup.ready {
+                        self.cache_request("location".into(), None);
+                        if self.startup.reader.is_none() {
+                            self.cache_request("workspace-v2".into(), None);
+                        }
+                    }
+                }
+            }
+            #[cfg(target_os = "android")]
+            NetEvent::Cached { generation, key, json } => self.apply_cached(generation, key, json),
+            #[cfg(target_os = "android")]
+            NetEvent::CacheSaved { seq, ok } => self.checkpoint_settled(seq, ok),
             NetEvent::AuthRequired { detail } => {
+                self.link_menu = None;
+                self.startup = PhoneStartup::default();
+                #[cfg(target_os = "android")]
+                {
+                    self.startup.revoked = true;
+                }
+                self.held_workbench = None;
+                self.workbench_failures = 0;
+                self.retry_at = None;
+                self.workbench_rebind = false;
+                self.location_ready = false;
+                self.notifications_on_disconnect();
+                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+                { self.warm = Default::default(); }
                 self.end_bot_voice();
                 self.close_project_action();
                 self.shell.waking.clear();
@@ -951,6 +1313,7 @@ impl AppState {
                 };
             }
             NetEvent::Connected => {
+                self.startup.licences = false;
                 self.conn = ConnState::Live;
                 self.conn_detail = "Connected".into();
                 self.auth_error = None;
@@ -967,6 +1330,10 @@ impl AppState {
                 self.terminal_controlling = false;
                 self.conversation.observing = true;
                 self.context_invalidate();
+                self.workbench_failures = 0;
+                self.retry_at = None;
+                self.workbench_rebind = true;
+                self.request_workbench_sync(false);
                 self.settings_on_connected();
                 self.bots_on_connected();
                 self.routines.loaded = false;
@@ -976,11 +1343,23 @@ impl AppState {
                     Tab::Usage => self.ensure_usage_loaded(),
                     _ => {}
                 }
-                // A "current" reply carries no snapshot, so it cannot rebuild socket subscriptions.
-                self.request_workbench_sync(true);
                 self.request_notifications();
             }
             NetEvent::Disconnected { reason } => {
+                if self.conn == ConnState::AuthRequired { return; }
+                self.notifications_on_disconnect();
+                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+                self.warm.suspend();
+                self.link_menu = None;
+                #[cfg(target_os = "android")]
+                {
+                    self.startup.generation = 0;
+                    self.startup.location = None;
+                    if self.startup.reader.is_none() {
+                        self.startup.threads.clear();
+                        self.startup.close_saved();
+                    }
+                }
                 self.end_bot_voice();
                 self.close_project_action();
                 self.shell.waking.clear();
@@ -998,6 +1377,22 @@ impl AppState {
                 self.subscribed_pty_process = None;
                 self.workbench_fetch_in_flight = false;
                 self.workbench_fetch_dirty = false;
+                self.workbench_failures = 0;
+                self.retry_at = None;
+                self.workbench_rebind = false;
+                // The socket took any in-flight read with it; a stuck read would park refreshes.
+                self.conversation.reset_read();
+                // Native HTTP jobs die with the socket. Release their loading
+                // gates before Connected asks the visible panes to rebind.
+                self.usage.loading = false;
+                self.routines.loading = false;
+                self.bots.loading = false;
+                self.bots.work_log_loading = false;
+                self.diff_loading = false;
+                self.nav.palette.loading = false;
+                self.context.history_loading = false;
+                self.context.history_rows_loading = false;
+                self.context.session_loading = false;
                 #[cfg(target_arch = "wasm32")]
                 {
                     self.intent = preview::Intent::default();
@@ -1013,6 +1408,11 @@ impl AppState {
                 result,
                 error,
             } => {
+                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+                if id.starts_with("preview:warm:") {
+                    self.warm_reply(&id, result.filter(|_| ok));
+                    return;
+                }
                 #[cfg(target_arch = "wasm32")]
                 if id.starts_with("preview:") {
                     self.complete_intent(&id, result.filter(|_| ok));
@@ -1122,29 +1522,48 @@ impl AppState {
                         return;
                     }
                     self.workbench_fetch_in_flight = false;
-                    let mut force_resync = false;
-                    if ok {
-                        if let Some(val) = result {
-                            if let Ok(read) = serde_json::from_value::<WorkbenchRead>(val) {
-                                let (changed, needs_resync) =
-                                    workbench::apply_read(&mut self.held_workbench, read);
-                                if changed {
-                                    self.sync_from_held_workbench();
-                                }
-                                force_resync = needs_resync;
-                            }
+                    let full = std::mem::take(&mut self.workbench_fetch_full);
+                    let read = result
+                        .filter(|_| ok)
+                        .and_then(|val| serde_json::from_value::<WorkbenchRead>(val).ok());
+                    let Some(read) = read else {
+                        if !full {
+                            // A failed catch-up falls back to one full read.
+                            self.request_workbench_sync(true);
+                            return;
                         }
+                        self.workbench_failures = self.workbench_failures.saturating_add(1);
+                        return;
+                    };
+                    let (changed, needs_resync) =
+                        workbench::apply_read(&mut self.held_workbench, read);
+                    if needs_resync {
+                        if !full {
+                            self.request_workbench_sync(true);
+                        } else {
+                            self.workbench_failures = self.workbench_failures.saturating_add(1);
+                        }
+                        return;
                     }
-                    if force_resync && self.conn == ConnState::Live {
-                        self.held_workbench = None;
-                        self.request_workbench_sync(true);
-                    } else if self.workbench_fetch_dirty && self.conn == ConnState::Live {
+                    self.workbench_failures = 0;
+                    self.retry_at = None;
+                    if changed {
+                        self.sync_from_held_workbench();
+                    }
+                    self.finish_workbench_rebind();
+                    if self.workbench_fetch_dirty && self.conn == ConnState::Live {
                         self.request_workbench_sync(false);
                     }
                     return;
                 }
-                if id == palette::PALETTE_LIST_ID || id == palette::PALETTE_RUN_ID {
+                if id.starts_with(palette::PALETTE_LIST_ID) || id == palette::PALETTE_RUN_ID {
                     self.palette_on_reply(&id, ok, result, error);
+                    // A server copy action completes after the initiating key or tap.
+                    if id == palette::PALETTE_RUN_ID && ok
+                        && let Some(text) = self.nav.palette.pending_copy.take()
+                    {
+                        tx.copy(text);
+                    }
                     return;
                 }
                 if id == "launch_agent" {
@@ -1178,6 +1597,8 @@ impl AppState {
                         | "close_process"
                         | "spawn_terminal"
                 ) || id.starts_with("project_")
+                    || id.starts_with("notifications:")
+                    || id.starts_with("notification_read:") || id.starts_with("notification_read_all:")
                 {
                     self.apply_shell_rpc(&id, ok, result, error);
                     return;
@@ -1315,7 +1736,8 @@ impl AppState {
 
     /// True when a modal dialog or confirmation overlay is currently open.
     pub(crate) fn has_blocking_modal(&self) -> bool {
-        self.shell.new_project_open
+        self.link_menu.is_some()
+            || self.shell.new_project_open
             || self.shell.project_action.is_some()
             || self.shell.wake_error.is_some()
             || self.shell.new_agent_open
@@ -1361,6 +1783,23 @@ impl AppState {
         self.diff_review = diff::DiffReview::default();
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn project_preview(&self) -> Vec<(String, usize)> {
+        let mut counts = std::collections::HashMap::new();
+        for session in &self.sessions {
+            *counts.entry(&session.project_id).or_insert(0usize) += 1;
+        }
+        self.projects.iter().take(20).map(|p| {
+            (p.name.chars().take(80).collect(), counts.get(&p.id).copied().unwrap_or(0))
+        }).collect()
+    }
+
+    pub fn starting(&self) -> bool {
+        cfg!(target_os = "android") && !self.startup.ready
+            && (self.conn == ConnState::Connecting
+                || (self.conn == ConnState::Live && self.workbench_fetch_in_flight))
+    }
+
     fn sync_from_held_workbench(&mut self) {
         if self.held_workbench.is_none() {
             return;
@@ -1375,6 +1814,7 @@ impl AppState {
 
         let (projects, sessions, processes, worktrees) =
             workbench::project_snapshot(&held.snapshot);
+        self.peers = workbench::peer_ids(&held.snapshot);
         let bot_sessions = workbench::project_bot_sessions(&held.snapshot);
         let shell_bots = workbench::project_bots(&held.snapshot);
         self.shell.project_snoozes = held
@@ -1388,6 +1828,29 @@ impl AppState {
             .collect();
         self.projects = projects;
         self.sessions = sessions;
+        #[cfg(target_os = "android")]
+        if self.conn == ConnState::Live { self.save_workspace(); }
+        #[cfg(target_os = "android")]
+        if self.conn == ConnState::Live && let Some(net) = &self.net {
+            let rows = self.project_preview();
+            if !self.startup.ready || rows != self.startup.projects {
+                if let Ok(json) = serde_json::to_string(&rows) {
+                    net.send(NetCommand::SavePreview(self.startup.generation, json));
+                }
+                self.startup.projects = rows;
+            }
+        }
+        #[cfg(target_os = "android")]
+        if !self.startup.ready {
+            self.startup.reader = None;
+            if self.restore_opened_thread() {
+                self.startup.location = None;
+                self.save_location();
+            } else {
+                self.restore_cached_location();
+            }
+        }
+        self.startup.ready = true;
         self.processes = processes;
         self.worktrees = worktrees;
         self.bots_sync_sessions(bot_sessions);
@@ -1479,8 +1942,26 @@ impl AppState {
                 self.bind_drawer_pty(&pty);
             }
         }
+        self.rebind_live_subscriptions();
+    }
+
+    /// Resubscribe a reconnect that found no workbench change to apply.
+    fn finish_workbench_rebind(&mut self) {
+        if self.workbench_rebind && self.conn == ConnState::Live {
+            self.rebind_live_subscriptions();
+        }
+    }
+
+    /// (Re)open the socket subscriptions and keyed reads the current selection depends on.
+    /// Each call is a no-op for anything already bound on this connection.
+    fn rebind_live_subscriptions(&mut self) {
+        self.workbench_rebind = false;
         if let Some(net) = self.net.clone() {
-            if let Some(proc_id) = self.active_agent_process_id().map(str::to_owned) {
+            // The phone library has no visible agent. Restoring a saved
+            // selection must never silently claim a thread on another device.
+            if !self.passive_library()
+                && let Some(proc_id) = self.active_agent_process_id().map(str::to_owned)
+            {
                 self.fetch_and_subscribe_agent(net, &proc_id);
             }
             if self.tab == Tab::Terminal || self.shell.terminal_drawer_open {
@@ -1500,7 +1981,9 @@ impl AppState {
         }
         // Hydrate the header's session chips for the active conversation; keyed, so repeat
         // workbench syncs do not refetch.
-        if self.tab == Tab::Conversation && self.selected_session_id.is_some() {
+        if self.tab == Tab::Conversation && self.selected_session_id.is_some()
+            && !self.passive_library()
+        {
             self.ensure_session_context_loaded();
         }
     }
@@ -1593,6 +2076,51 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_catchup_resyncs_on_gaps_and_foreign_epochs() {
+        let held = || Some(HeldWorkbench {
+            epoch: "a".into(),
+            version: 5,
+            snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
+                projects: Vec::new(),
+                harnesses: Vec::new(),
+                sidebar_state: Default::default(),
+                terminal_available: true,
+            },
+        });
+        let mut current = held();
+        let bad: WorkbenchPatch = serde_json::from_value(serde_json::json!({
+            "epoch":"a","from":5,"to":6,"changes":{"terminalAvailable":false,"sidebarState":7}
+        })).unwrap();
+        assert_eq!(workbench::apply_patch(&mut current, bad), PatchOutcome::NeedsResync);
+        let unchanged = current.unwrap();
+        assert_eq!(unchanged.version, 5);
+        assert!(unchanged.snapshot.terminal_available);
+        let read = |v: serde_json::Value| serde_json::from_value::<WorkbenchRead>(v).unwrap();
+        let patch = |from: u64, to: u64| serde_json::json!({
+            "epoch": "a", "from": from, "to": to, "changes": {"terminalAvailable": false}
+        });
+        let cases = [
+            (serde_json::json!({"epoch":"a","version":5,"current":true}), (false, false)),
+            // A push can move the held version past a slower reply.
+            (serde_json::json!({"epoch":"a","version":4,"current":true}), (false, false)),
+            (serde_json::json!({"epoch":"a","version":6,"current":true}), (false, true)),
+            (serde_json::json!({"epoch":"b","version":5,"current":true}), (false, true)),
+            (serde_json::json!({"epoch":"a","version":6,"patches":[patch(5, 6)]}), (true, false)),
+            (serde_json::json!({"epoch":"a","version":7,"patches":[patch(5, 6)]}), (true, true)),
+            (serde_json::json!({"epoch":"a","version":7,"patches":[patch(6, 7)]}), (false, true)),
+            (serde_json::json!({"epoch":"b","version":1,"patches":[]}), (false, true)),
+        ];
+        for (reply, expected) in cases {
+            let mut current = held();
+            assert_eq!(workbench::apply_read(&mut current, read(reply.clone())), expected, "{reply}");
+        }
+        assert_eq!(
+            workbench::apply_read(&mut None, read(serde_json::json!({"epoch":"a","version":5,"current":true}))),
+            (false, true)
+        );
+    }
+
+    #[test]
     fn live_state_starts_without_session_context() {
         let app = AppState::live();
         assert!(app.context.session_key.is_none());
@@ -1638,6 +2166,15 @@ mod tests {
             capabilities: None,
             snapshot,
         };
+        let saved = patterm_sync::cache::encode(&conv).unwrap();
+        let text = patterm_sync::cache::decode(&saved, &conv.process_id).unwrap();
+        assert_eq!(text.len(), 40);
+        assert_eq!(text[39].text, "old 39");
+        assert!(patterm_sync::cache::decode(&saved, "other").is_none());
+        assert!(patterm_sync::cache::decode("corrupt", &conv.process_id).is_none());
+        let mut remote = conv.clone();
+        remote.process_id = "paired:process_1".into();
+        assert!(patterm_sync::cache::encode(&remote).is_none());
         app.apply_conversation(conv.clone());
         app.switch_session(None);
         app.switch_session(Some(session.id.clone()));
@@ -1659,6 +2196,139 @@ mod tests {
         app.apply_conversation(conv);
         assert_eq!(app.transcript_rows().len(), 1);
         assert_eq!(app.transcript_rows()[0].text, "fresh");
+
+        // The saved tail's first frame is already formatted, before the live read replaces
+        // it: never a flash of raw Markdown. Code keeps its characters literally.
+        let md = "# Saved plan\n\nShip **bold work** and keep `**literal**` as typed.\n\n```sh\necho *.rs\n```\n";
+        let id = app.active_session().unwrap().id.clone();
+        let mut snapshot = ConversationUiState::demo_interactive().snapshot.unwrap();
+        snapshot.messages =
+            vec![patterm_protocol::conversation::Message::new("md", Role::Assistant, MessageKind::Text, md)];
+        app.apply_conversation(AgentConversation {
+            process_id: app.active_session().unwrap().process_id.clone(),
+            epoch: "origin".into(),
+            harness: "codex".into(),
+            capabilities: None,
+            snapshot,
+        });
+        app.switch_session(None);
+        app.switch_session(Some(id));
+        app.conversation_loading = true;
+        app.tab = Tab::Conversation;
+        app.mobile_screen = MobileScreen::Detail;
+        assert!(app.messages.is_empty());
+        assert_eq!(app.transcript_rows()[0].text, md, "the saved tail is on screen");
+        let mut rt = rune::Runtime::new(app, crate::views::view, (1280.0, 900.0), rune::Env::new(true, 1.0));
+        rt.frame(0.0);
+        let shown: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| !e.exiting)
+            .filter_map(|e| e.text)
+            .map(|t| t.replace(['\u{2066}', '\u{2069}', '\u{202f}'], ""))
+            .collect();
+        assert!(rt.state.messages.is_empty(), "still the preview, not the live read");
+        assert!(shown.iter().any(|t| t == "Saved plan"), "a heading, not `# …`: {shown:?}");
+        assert!(shown.iter().any(|t| t == "Ship bold work and keep **literal** as typed."), "{shown:?}");
+        assert!(shown.iter().any(|t| t.contains("echo *.rs")), "the fence shows its code");
+        assert!(!shown.iter().any(|t| t.contains("# Saved") || t.contains("**bold") || t.contains("```")));
+    }
+
+    #[test]
+    fn saved_tap_requires_exact_live_identity_and_back_cancels() {
+        let mut app = AppState::demo();
+        app.mobile_screen = MobileScreen::Home;
+        let s = app.active_session().unwrap().clone();
+        let thread = SavedThread {
+            project: "project".into(),
+            title: "title".into(),
+            session: s.id.clone(),
+            process: s.process_id.clone(),
+            project_id: s.project_id.clone(),
+            peer: None,
+        };
+        app.startup.threads.push(thread.clone());
+        assert!(!app.restore_opened_thread());
+        app.startup.open_saved(&thread);
+        assert!(app.startup.opened.is_some());
+        app.startup.close_saved();
+        assert!(!app.restore_opened_thread());
+        for i in 0..3 {
+            let mut stale = thread.clone();
+            match i {
+                0 => stale.process.push_str("_old"),
+                1 => stale.session.push_str("_old"),
+                _ => stale.project_id.push_str("_old"),
+            }
+            app.startup.threads.push(stale.clone());
+            app.startup.open_saved(&stale);
+            assert!(!app.restore_opened_thread());
+        }
+        assert!(app.mobile_screen == MobileScreen::Home);
+        app.startup.open_saved(&thread);
+        assert!(app.restore_opened_thread());
+        assert!(app.mobile_screen == MobileScreen::Detail);
+
+        // A peer's name maps to its permanent id only while no other id claims the name.
+        let first = "host_00000000-0000-4000-8000-000000000001";
+        let second = "host_00000000-0000-4000-8000-000000000002";
+        let project = |id: &str, host: Option<&str>, host_id: Option<&str>, remotes: serde_json::Value| {
+            serde_json::json!({
+                "project": {"id": id, "name": "P", "path": "/", "kind": "workspace", "host": host,
+                    "contextRevision": 0, "hostId": host_id, "remotes": remotes},
+                "processes": [], "worktrees": [], "timers": []
+            })
+        };
+        let snapshot = patterm_protocol::workbench::WorkbenchSnapshot {
+            projects: serde_json::from_value(serde_json::json!([
+                project("box:p", Some("box"), Some(first), serde_json::json!([])),
+                project("twin:p", Some("twin"), Some(first), serde_json::json!([])),
+                project("local", None, None, serde_json::json!([
+                    {"host": "twin", "hostId": second, "projectId": "twin:q", "contextRevision": 0}
+                ])),
+                project("old:p", Some("old"), None, serde_json::json!([])),
+            ]))
+            .unwrap(),
+            harnesses: Vec::new(),
+            sidebar_state: Default::default(),
+            terminal_available: true,
+        };
+        let ids = workbench::peer_ids(&snapshot);
+        assert_eq!(ids.get("box").map(String::as_str), Some(first));
+        assert!(!ids.contains_key("twin"), "a name claimed by two hosts keeps nothing");
+        assert!(!ids.contains_key("old"), "no permanent id, no mapping");
+
+        // A paired host's saved thread opens only for the same permanent id, under any name.
+        let index = app.sessions.iter().position(|x| x.id == s.id).unwrap();
+        app.switch_session(None);
+        let live = &mut app.sessions[index];
+        live.host = Some("desk".into());
+        live.id = format!("desk:{}", s.id);
+        live.process_id = format!("desk:{}", s.process_id);
+        app.peers = HashMap::from([("desk".into(), first.into())]);
+        let remote = SavedThread {
+            project: "project · box".into(),
+            title: "title".into(),
+            session: s.id.clone(),
+            process: s.process_id.clone(),
+            project_id: s.project_id.clone(),
+            peer: Some(first.into()),
+        };
+        let reused = SavedThread { peer: Some(second.into()), ..remote.clone() };
+        let named = SavedThread { session: format!("desk:{}", s.id), ..remote.clone() };
+        assert!(remote.key().is_some() && remote.key() != reused.key());
+        assert!(named.key().is_none(), "a name-qualified id is never a saved identity");
+        assert!(remote.key() != thread.key(), "local and remote keys never meet");
+        app.startup.threads = vec![remote.clone(), reused.clone()];
+        app.startup.open_saved(&reused);
+        assert!(!app.restore_opened_thread(), "the name was reused by another host");
+        app.peers.clear();
+        app.startup.open_saved(&remote);
+        assert!(!app.restore_opened_thread(), "an unmapped name cannot vouch for a host");
+        app.peers = HashMap::from([("desk".into(), first.into())]);
+        app.startup.open_saved(&remote);
+        assert!(app.restore_opened_thread(), "saved as box, the same host renamed desk");
+        assert_eq!(app.selected_session_id, Some(format!("desk:{}", s.id)));
     }
 
     #[test]
@@ -1688,6 +2358,234 @@ mod tests {
         assert_eq!(app.messages.last().unwrap().text, "once");
         app.apply_conversation(conversation);
         assert_eq!(app.messages.last().unwrap().text, "once");
+
+        // A checkpoint holds confirmed text, streamed deltas included, never an unsent prompt.
+        app.messages.push(ChatRow {
+            id: "pending".into(),
+            role: Role::User,
+            kind: MessageKind::Text,
+            text: "unsent".into(),
+            ..ChatRow::default()
+        });
+        app.conversation.optimistic.insert("pending".into(), None);
+        let s = app.active_session().unwrap().clone();
+        let (key, json) = app.checkpoint_rows().unwrap();
+        let local = serde_json::to_string(&("thread", &s.project_id, &s.id, &process)).unwrap();
+        assert_eq!(key, local, "local keys are unchanged");
+        let rows = patterm_sync::cache::decode(&json, &process).unwrap();
+        assert_eq!(rows.last().unwrap().text, "once");
+        assert!(rows.iter().all(|m| m.id != "pending" && m.text != "unsent"));
+
+        // Accepted and held prompts leave the optimistic set but stay the client's own
+        // until the server echoes them: no checkpoint or leave preview may hold one.
+        use patterm_protocol::conversation::Message;
+        app.conn = ConnState::Live;
+        app.conversation.optimistic.clear();
+        for (id, outcome) in [("sent-a", "accepted"), ("sent-h", "held")] {
+            app.messages.push(ChatRow {
+                id: id.into(),
+                role: Role::User,
+                kind: MessageKind::Text,
+                text: format!("{outcome} prompt"),
+                ..ChatRow::default()
+            });
+            app.conversation.optimistic.insert(id.into(), None);
+            app.on_agent_send_reply(id, Some(&serde_json::json!({ "delivery": outcome })));
+            assert!(app.conversation.optimistic.is_empty(), "{outcome} confirms delivery");
+            assert!(app.messages.iter().any(|r| r.id == id), "{outcome} stays on screen");
+        }
+        let saved = |app: &AppState| {
+            patterm_sync::cache::decode(&app.checkpoint_rows().unwrap().1, &process)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.text)
+                .collect::<Vec<_>>()
+        };
+        let before = saved(&app);
+        assert!(before.contains(&"once".to_owned()));
+        assert!(!before.iter().any(|t| t.ends_with(" prompt") || t == "unsent"), "{before:?}");
+        // The accepted prompt's echo streams in; the held one arrives with a snapshot.
+        let echo = |id: &str, client: &str, text: &str| {
+            let mut m = Message::new(id, Role::User, MessageKind::Text, text);
+            m.client_message_id = Some(client.into());
+            m
+        };
+        let next = app.conversation.snapshot.as_ref().unwrap().revision + 1;
+        let replace: patterm_protocol::agents::ConversationEvents = serde_json::from_value(serde_json::json!({
+            "processId": process, "epoch": "origin", "resync": false,
+            "events": [{"revision": next, "kind": "replace",
+                "message": echo("native-a", "sent-a", "accepted prompt")}]
+        })).unwrap();
+        app.apply_conversation_events(replace);
+        assert!(!app.messages.iter().any(|r| r.id == "sent-a"));
+        let after = saved(&app);
+        assert!(after.contains(&"accepted prompt".to_owned()), "the echo is the server's: {after:?}");
+        assert!(!after.contains(&"held prompt".to_owned()), "still unechoed: {after:?}");
+        let mut snapshot = ConversationUiState::demo_interactive().snapshot.unwrap();
+        snapshot.revision = next + 1;
+        snapshot.messages = vec![
+            Message::new("row", Role::Assistant, MessageKind::Text, "once"),
+            echo("native-a", "sent-a", "accepted prompt"),
+            echo("native-h", "sent-h", "held prompt"),
+        ];
+        let echoed = AgentConversation {
+            process_id: process.clone(),
+            epoch: "origin".into(),
+            harness: "codex".into(),
+            capabilities: None,
+            snapshot,
+        };
+        app.apply_conversation(echoed.clone());
+        assert_eq!(saved(&app), ["once", "accepted prompt", "held prompt"]);
+        // Leaving keeps a display-only tail in memory, under the same rule.
+        app.messages.push(ChatRow {
+            id: "sent-b".into(),
+            role: Role::User,
+            kind: MessageKind::Text,
+            text: "late prompt".into(),
+            ..ChatRow::default()
+        });
+        app.conversation.optimistic.insert("sent-b".into(), None);
+        app.on_agent_send_reply("sent-b", Some(&serde_json::json!({ "delivery": "held" })));
+        app.switch_session(None);
+        let tail: Vec<_> = app.previews.last().unwrap().rows.iter().map(|r| r.text.as_str()).collect();
+        assert_eq!(tail, ["once", "accepted prompt", "held prompt"]);
+        app.switch_session(Some(s.id.clone()));
+        app.apply_conversation(echoed);
+
+        // A paired host's thread is stored under its permanent id, never its name.
+        let first = "host_00000000-0000-4000-8000-000000000001";
+        let second = "host_00000000-0000-4000-8000-000000000002";
+        let index = app.sessions.iter().position(|x| x.id == s.id).unwrap();
+        let name_as = |app: &mut AppState, name: &str| {
+            let live = &mut app.sessions[index];
+            live.host = Some(name.into());
+            live.id = format!("{name}:{}", s.id);
+            live.process_id = format!("{name}:{process}");
+            app.selected_session_id = Some(live.id.clone());
+            app.conversation.snapshot_owner = Some(live.process_id.clone());
+        };
+        name_as(&mut app, "box");
+        assert!(app.checkpoint_rows().is_none(), "no permanent id, nothing stored");
+        app.peers = HashMap::from([("box".into(), first.into())]);
+        let (remote_key, remote_json) = app.checkpoint_rows().unwrap();
+        assert_ne!(remote_key, key);
+        name_as(&mut app, "desk");
+        app.peers = HashMap::from([("desk".into(), first.into())]);
+        assert_eq!(
+            app.checkpoint_rows().unwrap(),
+            (remote_key.clone(), remote_json.clone()),
+            "a renamed host keeps its key and rows"
+        );
+        app.peers = HashMap::from([("desk".into(), second.into())]);
+        assert_ne!(app.checkpoint_rows().unwrap().0, remote_key, "a reused name is another host");
+        let identity = |peer| {
+            patterm_sync::cache::identity(Some((peer, "desk")), &format!("desk:{process}")).unwrap()
+        };
+        assert!(patterm_sync::cache::decode(&remote_json, &identity(first)).is_some());
+        assert!(patterm_sync::cache::decode(&remote_json, &identity(second)).is_none());
+        assert!(patterm_sync::cache::decode(&remote_json, &process).is_none());
+        assert!(patterm_sync::cache::identity(None, &format!("desk:{process}")).is_none());
+        assert!(patterm_sync::cache::identity(Some(("desk", "desk")), &process).is_none());
+        app.conversation.snapshot_owner = Some("another".into());
+        assert!(app.checkpoint_rows().is_none(), "only this process's own rows count");
+
+        // Under queue pressure a checkpoint is saved only once the store confirms it, a
+        // dropped or superseded send is never taken as saved, and every write that lands
+        // carries the newest text for its key, in the order it was sent.
+        use patterm_sync::cache::Ledger;
+        let mut ledger = Ledger::default();
+        let (queue, worker) = std::sync::mpsc::sync_channel::<(u64, String, String)>(2);
+        let mut newest = HashMap::new();
+        let mut disk: HashMap<String, String> = HashMap::new();
+        let mut order: HashMap<String, usize> = HashMap::new();
+        let rank = |json: &str| json.split(':').next().unwrap().parse::<usize>().unwrap();
+        let mut land = |disk: &mut HashMap<String, String>, key: String, json: String| {
+            let previous = order.insert(key.clone(), rank(&json)).unwrap_or(0);
+            assert!(rank(&json) >= previous, "{key} went back from {previous} to {json}");
+            disk.insert(key, json);
+        };
+        for round in 1..=6 {
+            for k in 0..3 {
+                let (key, json) = (format!("k{k}"), format!("{round}:{k}"));
+                newest.insert(key.clone(), json.clone());
+                assert!(ledger.stage(key, json));
+            }
+            for (seq, key, json) in ledger.take() {
+                if queue.try_send((seq, key, json)).is_err() {
+                    ledger.settled(seq, false);
+                }
+            }
+            // A slow worker commits one write per round.
+            if let Ok((seq, key, json)) = worker.try_recv() {
+                land(&mut disk, key, json);
+                ledger.settled(seq, true);
+            }
+            if round == 3 {
+                // The socket goes, with its queue and every answer it owed.
+                while worker.try_recv().is_ok() {}
+                ledger.lost();
+            }
+        }
+        for _ in 0..8 {
+            for (seq, key, json) in ledger.take() {
+                if queue.try_send((seq, key, json)).is_err() {
+                    ledger.settled(seq, false);
+                }
+            }
+            while let Ok((seq, key, json)) = worker.try_recv() {
+                land(&mut disk, key, json);
+                ledger.settled(seq, true);
+            }
+        }
+        assert!(!ledger.ready());
+        assert_eq!(disk, newest, "every key ends on its newest text");
+        assert!(!ledger.stage("k0".into(), newest["k0"].clone()), "saved text is not sent again");
+        // A write the store keeps refusing is given up after a bounded number of sends.
+        assert!(ledger.stage("k0".into(), "7:0".into()));
+        let mut sends = 0;
+        while let Some((seq, ..)) = ledger.take().pop() {
+            sends += 1;
+            ledger.settled(seq, false);
+        }
+        assert_eq!(sends, usize::from(Ledger::ATTEMPTS));
+        assert!(ledger.stage("k0".into(), "7:0".into()), "given up is not saved");
+
+        // A, B, A: returning to saved text after a different checkpoint writes it again,
+        // whether B is in flight, evicted or lost, and a late answer for B changes nothing.
+        let mut ledger = Ledger::default();
+        let send = |ledger: &mut Ledger| {
+            ledger.take().into_iter().map(|(seq, _, json)| (seq, json)).collect::<Vec<_>>()
+        };
+        ledger.stage("t".into(), "A".into());
+        let [(a, _)] = send(&mut ledger)[..] else { panic!() };
+        ledger.settled(a, true);
+        assert!(!ledger.stage("t".into(), "A".into()));
+        ledger.stage("t".into(), "B".into());
+        let [(b, _)] = send(&mut ledger)[..] else { panic!() };
+        assert!(ledger.stage("t".into(), "A".into()), "B is in flight: A must be written again");
+        let [(again, ref json)] = send(&mut ledger)[..] else { panic!() };
+        assert_eq!(json, "A");
+        ledger.settled(b, true);
+        assert!(!ledger.ready(), "a delayed answer for B neither saves nor resends anything");
+        assert!(!ledger.stage("t".into(), "A".into()), "A is still in flight");
+        ledger.settled(again, true);
+        assert!(!ledger.stage("t".into(), "A".into()), "A confirmed after B");
+        ledger.stage("t".into(), "B".into());
+        for k in 0..4 {
+            ledger.stage(format!("other{k}"), "x".into());
+        }
+        assert!(ledger.stage("t".into(), "A".into()), "B was evicted, but disk may hold it");
+        let mut ledger = Ledger::default();
+        ledger.stage("t".into(), "A".into());
+        let [(a, _)] = send(&mut ledger)[..] else { panic!() };
+        ledger.settled(a, true);
+        ledger.stage("t".into(), "B".into());
+        send(&mut ledger);
+        ledger.lost();
+        assert!(ledger.stage("t".into(), "A".into()), "B's answer was lost with the socket");
+        let [(_, ref json)] = send(&mut ledger)[..] else { panic!() };
+        assert_eq!(json, "A");
     }
 
     #[test]
@@ -1714,6 +2612,53 @@ mod tests {
         assert!(app.bots.composer.text.is_empty());
         app.select_bot("assistant");
         assert_eq!(app.bots.composer.text, "unsent for assistant");
+    }
+
+    #[test]
+    fn library_selection_is_passive_and_tablet_layout_binds_only_once() {
+        let mut s = AppState::demo();
+        s.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        s.conn = ConnState::Live;
+        s.startup.ready = true;
+        s.startup.phone.set(Some(true));
+        s.apply_layout_change();
+        let session = s.sessions[0].clone();
+        s.select_project(&session.project_id);
+        assert!(s.subscribed_agent_process.is_none());
+        s.select_session(&session.id);
+        assert_eq!(
+            s.subscribed_agent_process.as_ref(),
+            Some(&session.process_id)
+        );
+        s.open_mobile_home();
+        assert!(s.subscribed_agent_process.is_none());
+        assert!(s.conversation.subscription.is_empty());
+        assert_eq!(s.selected_session_id.as_ref(), Some(&session.id));
+        s.select_session(&session.id);
+        // The phone's Bots tab hides the thread: release it, and keep rebinds from reclaiming it.
+        s.open_mobile_section(MobileSection::Bots);
+        assert!(s.subscribed_agent_process.is_none());
+        s.rebind_live_subscriptions();
+        assert!(s.subscribed_agent_process.is_none());
+        s.open_mobile_section(MobileSection::Threads);
+        s.select_session(&session.id);
+        assert_eq!(
+            s.subscribed_agent_process.as_ref(),
+            Some(&session.process_id)
+        );
+        s.open_tab(Tab::ProjectPages);
+        s.open_mobile_section(MobileSection::Projects);
+        assert!(s.subscribed_agent_process.is_none());
+        s.tab = Tab::Conversation;
+        s.startup.phone.set(Some(false));
+        s.apply_layout_change();
+        assert!(s.subscribed_agent_process.take().is_some());
+        // A failed subscribe clears the process. It must not be retried on each frame.
+        s.apply_layout_change();
+        assert!(s.subscribed_agent_process.is_none());
     }
 
     #[test]

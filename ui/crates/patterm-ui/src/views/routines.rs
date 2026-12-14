@@ -591,7 +591,7 @@ fn routine_row(s: &AppState, a: &AutomationRecord, k: &Kit, mobile: bool) -> El 
         .fill(Color::TRANSPARENT)
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.open_edit_routine(&open_id);
         });

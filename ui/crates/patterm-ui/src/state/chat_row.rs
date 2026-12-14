@@ -523,6 +523,7 @@ fn apply_tool(row: &mut ChatRow, tool: &Tool) {
     };
 
     row.tool_name = Some(tool.name.clone());
+    row.tool_images = super::images::tool_media(tool).collect();
     row.tool_family = Some(family);
     // The tool's own title wins, as `ConversationToolRow.vue` reads `tool.title`.
     row.title = Some(title);

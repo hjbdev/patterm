@@ -38,13 +38,13 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
     }
     let perms = s.conversation.permissions();
     if let Some(first_perm) = perms.first() {
-        out.push(permission_card(s, k, first_perm, perms.len(), mobile));
+        out.push(crate::motion::reveal(permission_card(s, k, first_perm, perms.len(), mobile), 5.0));
     }
     for request in s.conversation.questions() {
-        out.push(question_card(s, k, request, mobile));
+        out.push(crate::motion::reveal(question_card(s, k, request, mobile), 5.0));
     }
     for form in s.conversation.forms() {
-        out.push(form_card(s, k, form));
+        out.push(crate::motion::reveal(form_card(s, k, form), 5.0));
     }
     if !ended {
         if let Some(card) = snooze_card(s) {
@@ -61,6 +61,8 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
         out.push(
             text("Reconnecting to the native agent…")
                 .key("conv-reconnecting")
+                .transition(rune::Transition::opacity())
+                .enter_in_instant()
                 .role("status")
                 .w_full()
                 .font(ty::caption())
@@ -297,7 +299,7 @@ fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
                 .mt(12.0)
                 .gap(4.0)
                 .center_y()
-                .on_press_tx(|st: &mut AppState, tx| {
+                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.conversation.recovery_details_open = !st.conversation.recovery_details_open;
                 })
@@ -487,7 +489,7 @@ fn permission_card(
             );
         }
         if let Some(plan) = &permission.plan {
-            // Vue `:70`: the plan as rendered Markdown, headings at the card's text size.
+            // Vue `:70`: the plan as rendered headings at the card's text size.
             let md_style = theme::patterm_markdown_style(k);
             body.push(
                 col()
@@ -504,7 +506,7 @@ fn permission_card(
                     .scroll(ScrollSpec::default())
                     .child(
                         col().w_full().min_w(0.0).px(12.0).py(8.0).child(
-                            rune_kit::Markdown::new(plan)
+                            crate::components::overlay::markdown(plan, mobile)
                                 .selectable(true)
                                 .wrap_anywhere(true)
                                 .render(&md_style),
@@ -852,7 +854,8 @@ fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool)
         .questions
         .get(step)
         .is_some_and(|q| !s.conversation.ready(request, q));
-    let grow = |el: El| if mobile { el.grow(1.0) } else { el };
+    // `flex-1` is `flex: 1 1 0%`: the buttons share the row whatever their labels' widths.
+    let grow = |el: El| if mobile { el.grow(1.0).flex_basis(0.0) } else { el };
     let mut footer = row()
         .key(format!("question-footer-{}", request.id))
         .w_full()
@@ -870,7 +873,8 @@ fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool)
                 .single_line(),
         );
     }
-    if !mobile || step > 0 {
+    // Vue's footer is `justify-end`; on a phone its `flex-1` buttons take the whole row.
+    if !mobile {
         footer = footer.child(spacer());
     }
     if step > 0 {
@@ -1212,7 +1216,7 @@ pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
         );
     if !request.message.is_empty() {
         panel = panel.child(
-            rune_kit::Markdown::new(&request.message)
+            crate::components::overlay::markdown(&request.message, cfg!(target_os = "android"))
                 .selectable(true)
                 .wrap_anywhere(true)
                 .render(&md_style),
@@ -1507,7 +1511,7 @@ fn form_select(s: &AppState, field: &FormField, key: &str) -> El {
             .center_y()
             .fill(Color::TRANSPARENT)
             .hover_fill(c.muted.alpha(0.40))
-            .on_press_tx(move |st: &mut AppState, tx| {
+            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 let open = st.conversation.form_select_open.as_deref() == Some(toggle.as_str());
                 st.conversation.form_select_open = (!open).then(|| toggle.clone());
@@ -1556,7 +1560,7 @@ fn form_select(s: &AppState, field: &FormField, key: &str) -> El {
                         .center_y()
                         .fill(Color::TRANSPARENT)
                         .hover_fill(c.muted.alpha(0.60))
-                        .on_press_tx(move |st: &mut AppState, tx| {
+                        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                             tx.instant();
                             st.conversation.choose_only(&choose_key, &value);
                             st.conversation.form_select_open = None;
@@ -1968,7 +1972,9 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
         .center_y()
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.40))
-        .on_press(|st: &mut AppState| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+            // Pinned rows ride the moving bottom edge in both directions.
+            tx.follow_edge();
             st.conversation.task_shelf_open = !st.conversation.task_shelf_open;
         })
         .child(task_status_icon(summary))
@@ -2084,7 +2090,7 @@ fn task_row(s: &AppState, task: &Task) -> El {
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.40))
         .hover_group()
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.open_task(&open_id);
         })
@@ -2169,7 +2175,7 @@ pub fn task_drawer(s: &AppState) -> Option<El> {
         .fill(Color::TRANSPARENT)
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
-        .on_press_tx(|st: &mut AppState, tx| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.close_task();
         })
@@ -2584,14 +2590,30 @@ mod tests {
 
     #[test]
     fn multiline_shell_commands_stay_inside_task_rows() {
-        for width in [390.0, 1280.0] {
+        let long = "x".repeat(400);
+        let commands = [
+            format!("bash -c 'echo first\r\n{}echo last'", "echo another line\n".repeat(43)),
+            // One unbreakable token, and the rarer line and paragraph separators.
+            format!("{long}/{long}"),
+            format!("printf 'a\tb'\u{2028}sleep 1\u{0085}done\u{000b}{long}"),
+        ];
+        for (width, command) in [320.0, 390.0, 1280.0]
+            .into_iter()
+            .flat_map(|w| commands.iter().map(move |c| (w, c.clone())))
+        {
             let mut conversation = ConversationUiState::demo_shell();
-            let command = format!("bash -c 'echo first\r\n{}echo last'", "echo another line\n".repeat(43));
             for task in &mut conversation.snapshot.as_mut().unwrap().tasks {
                 task.label = command.clone();
-                task.detail = Some("first\nsecond".into());
+                task.detail = Some(format!("first\nsecond {long}"));
             }
             let mut rt = open(conversation, (width, 844.0));
+            // Measure with the shipped fonts, not fallback metrics.
+            for &font in rune_theme_opencode::FONTS {
+                rt.add_font(font);
+            }
+            let (sans, mono) = rune_theme_opencode::FAMILIES;
+            rt.set_font_families(sans, mono);
+            settle(&mut rt);
             let check = |rt: &Runtime<AppState>, key: &str| {
                 let value = rt
                     .elements()
@@ -2600,7 +2622,9 @@ mod tests {
                     .and_then(|e| e.text)
                     .expect(key);
                 assert_eq!(value.lines().count(), 1, "{key} at {width}");
-                assert!(rect(rt, key)[3] <= 28.0, "{key} at {width}");
+                // One 16px or 20px line, inside the window.
+                let [x, _, w, h] = rect(rt, key);
+                assert!(h <= 20.5 && x + w <= width + 0.5, "{key} at {width}: {w}×{h}");
             };
             check(&rt, "conv-tasks-latest");
             rt.click("conv-tasks-hdr");
@@ -2866,6 +2890,13 @@ mod tests {
     #[test]
     fn phone_question_buttons_are_h_12_and_fill_the_row() {
         let mut rt = open(fresh_questions(), (390.0, 1800.0));
+        // Fonts are process-wide, so measure with the shipped ones whatever ran first.
+        for &font in rune_theme_opencode::FONTS {
+            rt.add_font(font);
+        }
+        let (sans, mono) = rune_theme_opencode::FAMILIES;
+        rt.set_font_families(sans, mono);
+        settle(&mut rt);
         let next = rect(&rt, &format!("question-next-{Q}"));
         assert!((next[3] - super::PHONE_BUTTON_H).abs() < 0.5, "{next:?}");
         assert!(next[2] > 200.0, "flex-1 on a phone: {next:?}");
@@ -2875,6 +2906,7 @@ mod tests {
         let send = rect(&rt, &format!("question-send-{Q}"));
         assert!((back[3] - super::PHONE_BUTTON_H).abs() < 0.5);
         assert!((send[3] - super::PHONE_BUTTON_H).abs() < 0.5);
-        assert!((back[2] - send[2]).abs() < 0.5, "Back and Send split the row");
+        assert!((back[2] - send[2]).abs() < 0.5, "Back and Send split the row: {back:?} {send:?}");
+        assert!((back[2] + 8.0 + send[2] - next[2]).abs() < 0.5, "and fill the row Next filled: {back:?} {send:?} {next:?}");
     }
 }

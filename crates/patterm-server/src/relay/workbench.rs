@@ -427,7 +427,7 @@ pub async fn merge(app: &App, mut snapshot: WorkbenchSnapshot) -> AppResult<Work
                 .iter()
                 .find(|(_, remote)| remote == remote_id)
                 .map(|(local, _)| local.clone());
-            let qualified = qualify_project(&view, project.clone());
+            let qualified = qualify_project(&view, host_id, project.clone());
             match linked {
                 Some(local_id) => {
                     let Some(local) = snapshot
@@ -439,6 +439,7 @@ pub async fn merge(app: &App, mut snapshot: WorkbenchSnapshot) -> AppResult<Work
                     };
                     local.project.remotes.push(RemoteProject {
                         host: name.clone(),
+                        host_id: Some(host_id.clone()),
                         project_id: qualified.project.project.id.clone(),
                         context_revision: qualified.project.context_revision,
                     });
@@ -479,10 +480,12 @@ fn qualify_opt(view: &View, id: &mut Option<String>) {
 }
 
 /// One of the peer's projects with its IDs as this host shows them.
-fn qualify_project(view: &View, mut project: ProjectWorkbench) -> ProjectWorkbench {
+fn qualify_project(view: &View, host_id: &str, mut project: ProjectWorkbench) -> ProjectWorkbench {
     project.project.project.id = format!("{}:{}", view.peer, project.project.project.id);
     project.project.project.host = Some(view.peer.clone());
     project.project.remotes.clear();
+    // Only the authenticated link names the peer, never what it sent.
+    project.project.host_id = Some(host_id.to_owned());
     for process in &mut project.processes {
         process.id = view.qualify_id(&process.id);
         qualify_opt(view, &mut process.parent_process_id);

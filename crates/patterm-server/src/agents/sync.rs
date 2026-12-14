@@ -82,6 +82,279 @@ pub(super) fn older(
     })
 }
 
+/// The tailed window within the receipt bounds, or `None` when the client
+/// should read it over HTTP instead.
+fn bounded(mut conversation: AgentConversation) -> AppResult<Option<AgentConversation>> {
+    tail(&mut conversation);
+    let fits = conversation.snapshot.messages.len() <= MAX_ROWS
+        && serde_json::to_vec(&conversation)?.len() <= MAX_BYTES;
+    Ok(fits.then_some(conversation))
+}
+
+impl super::Agents {
+    /// The window a paired host's receipts start from: this host's tail,
+    /// with its own history cursor, uncompressed so the other host can
+    /// qualify every ID before it bundles. It never wakes a sleeping agent.
+    pub(crate) async fn paired_window(
+        &self,
+        app: &crate::app::App,
+        process_id: &str,
+    ) -> AppResult<Option<AgentConversation>> {
+        bounded(self.conversation(app, process_id).await?)
+    }
+
+    /// A speculative look at a local agent's recent rows, such as before the
+    /// user opens it. Unlike [`conversation`](Self::conversation) it counts
+    /// as no use: it neither touches nor wakes the agent, takes no control,
+    /// records no snapshot limits and reads no archive. A sleeping agent
+    /// shows what it held when it hibernated. A window over the receipt
+    /// bounds, or an agent that isn't running here, is an error.
+    pub(crate) async fn preview(
+        &self,
+        app: &crate::app::App,
+        process_id: &str,
+    ) -> AppResult<AgentConversation> {
+        let session_id = self.live(process_id)?;
+        let subscribed = match self.hibernated_snapshot(process_id) {
+            Some(asleep) => asleep,
+            None => app
+                .harnesses
+                .snapshot(&session_id)
+                .await
+                .map_err(super::host_error)?,
+        };
+        use patterm_protocol::conversation::{Message, MessageKind, Role, Snapshot};
+        // This read is never a subscription base. Avoid fetching approvals,
+        // queue data or archives, and keep large tool output off the link.
+        let source = subscribed.snapshot;
+        let mut messages: Vec<_> = source
+            .messages
+            .into_iter()
+            .rev()
+            .filter(|m| {
+                m.kind == MessageKind::Text
+                    && matches!(m.role, Role::User | Role::Assistant)
+                    && m.tool.is_none()
+                    && m.parent_id.is_none()
+                    && m.attachments.is_empty()
+                    && m.id.len() <= 512
+                    && !m.text.is_empty()
+                    && m.text.len() <= 16384
+            })
+            .take(12)
+            .map(|m| Message::new(m.id, m.role, MessageKind::Text, m.text))
+            .collect();
+        messages.reverse();
+        bounded(AgentConversation {
+            process_id: process_id.to_owned(),
+            epoch: subscribed.epoch,
+            harness: self.harness_of(process_id).unwrap_or_default(),
+            capabilities: None,
+            snapshot: Snapshot {
+                revision: source.revision,
+                status: source.status,
+                messages,
+                status_detail: None,
+                permissions: vec![],
+                questions: vec![],
+                forms: vec![],
+                usage: None,
+                history_cursor: None,
+                tasks: vec![],
+                queue: vec![],
+                goal: None,
+                controls: Default::default(),
+                last_turn_boundary_at: None,
+                mcp_failures: vec![],
+                history_unavailable: None,
+            },
+        })?
+        .ok_or_else(|| {
+            crate::error::AppError::http(
+                axum::http::StatusCode::CONFLICT,
+                "This conversation is too large to preview",
+            )
+        })
+    }
+
+    /// [`paired_window`](Self::paired_window) bundled against the window
+    /// the paired host last received, `base` being its receipt or empty.
+    /// Paired hosts have their own receipts, so browsers never evict them.
+    /// `None` without a window; a window the bundle can't carry goes whole,
+    /// without a receipt.
+    pub(crate) async fn paired_window_since(
+        &self,
+        app: &crate::app::App,
+        process_id: &str,
+        base: &str,
+    ) -> AppResult<Option<(Option<AgentConversation>, Option<ConversationSync>)>> {
+        let Some(window) = self.paired_window(app, process_id).await? else {
+            return Ok(None);
+        };
+        let bundled = self
+            .peer_receipts
+            .bundle(window.clone(), base, false, true)?;
+        Ok(Some(match bundled.sync {
+            Some(sync) => (bundled.conversation, Some(sync)),
+            None => (Some(window), None),
+        }))
+    }
+
+    /// Bundles a paired host's window, already qualified, against this
+    /// host's receipts. Qualified process IDs keep them apart from local ones.
+    pub(crate) fn bundle_paired(
+        &self,
+        conversation: AgentConversation,
+        prior: &str,
+        controlling: bool,
+        text_deltas: bool,
+    ) -> AppResult<AgentSubscribed> {
+        self.receipts
+            .bundle(conversation, prior, controlling, text_deltas)
+    }
+}
+
+/// A paired host's raw window as this host last rebuilt it, under the
+/// receipt the owning host gave it.
+#[derive(Clone, Debug)]
+pub(crate) struct PeerWindow {
+    pub token: String,
+    pub window: Arc<AgentConversation>,
+    pub bytes: usize,
+}
+
+/// How many bytes `value` encodes to, without keeping them.
+fn encoded_len(value: &impl serde::Serialize) -> AppResult<usize> {
+    struct Count(usize);
+    impl Write for Count {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    serde_json::to_writer(&mut count, value)?;
+    Ok(count.0)
+}
+
+fn token_of(conversation: &AgentConversation) -> AppResult<(String, usize)> {
+    let encoded = serde_json::to_vec(conversation)?;
+    Ok((hex::encode(Sha256::digest(&encoded)), encoded.len()))
+}
+
+/// Rebuilds a paired host's raw window from its bundled reply and the base
+/// this host holds, before any ID is qualified. A delta must rebuild to
+/// exactly the window its receipt names. A whole window is returned with
+/// a receipt only when this host's encoding of it hashes the same, so a
+/// host on another protocol version is never sent deltas against a window
+/// this host can't reproduce.
+pub(crate) fn rebuild(
+    base: Option<&PeerWindow>,
+    compact: Option<AgentConversation>,
+    sync: &ConversationSync,
+) -> AppResult<(Arc<AgentConversation>, Option<PeerWindow>)> {
+    let refused =
+        |reason: &str| crate::error::AppError::internal(anyhow::anyhow!("paired window: {reason}"));
+    if sync.bytes as usize > MAX_BYTES {
+        return Err(refused("too large"));
+    }
+    let base = match sync.base.as_deref() {
+        Some(token) => Some(
+            base.filter(|base| base.token == token)
+                .ok_or_else(|| refused("unknown base"))?,
+        ),
+        None => None,
+    };
+    let compact = match (&sync.gzip, compact) {
+        (Some(gzip), None) => {
+            if gzip.len() > MAX_BYTES * 4 / 3 + 4 {
+                return Err(refused("too large"));
+            }
+            let compressed = STANDARD.decode(gzip).map_err(|_| refused("not base64"))?;
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(
+                    flate2::read::GzDecoder::new(compressed.as_slice()),
+                    MAX_BYTES as u64 + 1,
+                ),
+                &mut raw,
+            )
+            .map_err(crate::error::AppError::internal)?;
+            if raw.len() > MAX_BYTES {
+                return Err(refused("too large"));
+            }
+            Some(serde_json::from_slice(&raw)?)
+        }
+        (Some(_), Some(_)) => return Err(refused("two payloads")),
+        (None, compact) => compact,
+    };
+    let Some(mut window) = compact else {
+        // Unchanged: the base is the window.
+        return match base {
+            Some(base) if base.token == sync.token => Ok((base.window.clone(), Some(base.clone()))),
+            _ => Err(refused("no payload")),
+        };
+    };
+    let delta = !sync.reuse.is_empty() || !sync.prefixes.is_empty();
+    if delta {
+        let base = base.ok_or_else(|| refused("delta without base"))?;
+        let old = &base.window.snapshot.messages;
+        // Every copy is charged before it is made, so a reply that names
+        // the same large row many times is refused before it allocates.
+        let mut budget = encoded_len(&window)?;
+        let mut charge = |bytes: usize| match budget.checked_add(bytes) {
+            Some(total) if total <= MAX_BYTES => {
+                budget = total;
+                Ok(())
+            }
+            _ => Err(refused("too large")),
+        };
+        let rows = &mut window.snapshot.messages;
+        if sync.prefixes.len() > rows.len() {
+            return Err(refused("too many prefixes"));
+        }
+        let mut prefixed = std::collections::HashSet::new();
+        for &[row, src] in &sync.prefixes {
+            if !prefixed.insert(row) {
+                return Err(refused("prefix repeated"));
+            }
+            let (Some(row), Some(src)) = (rows.get_mut(row as usize), old.get(src as usize)) else {
+                return Err(refused("prefix out of range"));
+            };
+            charge(src.text.len())?;
+            row.text.insert_str(0, &src.text);
+        }
+        for &[dest, src, count] in &sync.reuse {
+            let (dest, src, count) = (dest as usize, src as usize, count as usize);
+            let Some(run) = src.checked_add(count).and_then(|end| old.get(src..end)) else {
+                return Err(refused("run out of range"));
+            };
+            if dest > rows.len() || rows.len().saturating_add(count) > MAX_ROWS {
+                return Err(refused("run out of range"));
+            }
+            for row in run {
+                charge(encoded_len(row)? + 1)?;
+            }
+            rows.splice(dest..dest, run.iter().cloned());
+        }
+    }
+    let (token, bytes) = token_of(&window)?;
+    let matches = token == sync.token && bytes <= MAX_BYTES;
+    if delta && !matches {
+        return Err(refused("rebuilt window differs"));
+    }
+    let window = Arc::new(window);
+    let receipt = matches.then(|| PeerWindow {
+        token,
+        window: window.clone(),
+        bytes,
+    });
+    Ok((window, receipt))
+}
+
 impl Receipts {
     pub(super) fn bundle(
         &self,
@@ -391,6 +664,174 @@ mod tests {
                 .prefixes
                 .is_empty()
         );
+    }
+
+    // The owning host bounds the window with its own cursor; the viewing
+    // host qualifies it before its receipts see it, so tokens, reuse runs
+    // and text prefixes all cover qualified rows.
+    #[test]
+    fn paired_windows_are_bounded_then_bundled_qualified() {
+        let mut conv = thread(&(0..100).collect::<Vec<_>>());
+        conv.snapshot.messages[99].text = "✓".repeat(200);
+        let window = bounded(conv.clone()).expect("bounded").expect("fits");
+        assert_eq!(window.snapshot.messages.len(), TAIL);
+        let cursor = window.snapshot.history_cursor.clone().expect("cursor");
+        assert!(cursor.starts_with(PREFIX));
+        let view = crate::relay::ids::View {
+            peer: "workstation".into(),
+            me: "laptop".into(),
+            links: Vec::new(),
+        };
+        let qualify = |conv: &AgentConversation| -> AgentConversation {
+            serde_json::from_value(view.qualify(serde_json::to_value(conv).expect("encode")))
+                .expect("qualified")
+        };
+        let qualified = qualify(&window);
+        assert_eq!(qualified.process_id, "workstation:p");
+        assert_eq!(
+            qualified.snapshot.history_cursor.as_deref(),
+            Some(cursor.as_str()),
+            "the owning host's cursor crosses untouched"
+        );
+        let store = Receipts::default();
+        let first = store
+            .bundle(qualified.clone(), "", true, true)
+            .expect("cold");
+        let token = first.sync.expect("receipt").token;
+        assert_eq!(
+            first.conversation.expect("window").snapshot.messages.len(),
+            TAIL,
+            "an already bounded window is not cut again"
+        );
+        conv.snapshot.messages[99].text.push_str(" next");
+        let next = qualify(&bounded(conv).expect("bounded").expect("fits"));
+        let delta = store.bundle(next, &token, true, true).expect("delta");
+        let sync = delta.sync.expect("patch");
+        assert_eq!(sync.base.as_deref(), Some(token.as_str()));
+        assert_eq!(sync.reuse, [[0, 0, (TAIL - 1) as u32]]);
+        assert_eq!(sync.prefixes, [[0, (TAIL - 1) as u32]]);
+        let delta = delta.conversation.expect("changed row");
+        assert_eq!(delta.process_id, "workstation:p");
+        assert_eq!(delta.snapshot.messages[0].text, " next");
+        let mut huge = thread(&[1]);
+        huge.snapshot.messages[0].text = "a".repeat(MAX_BYTES);
+        assert!(bounded(huge).expect("bounded").is_none());
+    }
+
+    // The owning host's receipts give the viewing host only what changed;
+    // the viewing host rebuilds the exact raw window, or refuses it.
+    #[test]
+    fn peer_window_deltas_rebuild_exactly_and_refuse_stale_bases() {
+        let owner = Receipts::default();
+        let mut conv = thread(&(0..60).collect::<Vec<_>>());
+        for row in &mut conv.snapshot.messages {
+            row.text = format!("{} {}", row.id, "transcript ✓ ".repeat(30));
+        }
+        let window = bounded(conv.clone()).expect("bounded").expect("fits");
+        // First read: whole, with a receipt the viewer can reproduce.
+        let cold = owner.bundle(window.clone(), "", false, true).expect("cold");
+        let sync = cold.sync.expect("receipt");
+        assert!(sync.base.is_none());
+        let (rebuilt, receipt) = rebuild(None, cold.conversation, &sync).expect("whole");
+        assert_eq!(rebuilt.snapshot, window.snapshot);
+        let base = receipt.expect("reproducible");
+        assert_eq!(base.token, sync.token);
+        // Unchanged: no payload, the base is the window.
+        let same = owner
+            .bundle(window.clone(), &base.token, false, true)
+            .expect("same");
+        let ack = same.sync.expect("ack");
+        assert!(same.conversation.is_none() && ack.gzip.is_none());
+        let (rebuilt, _) = rebuild(Some(&base), None, &ack).expect("unchanged");
+        assert_eq!(rebuilt.snapshot, window.snapshot);
+        // A streamed suffix and a new row travel as a prefix and new rows.
+        conv.snapshot.messages[59].text.push_str(" streamed");
+        conv.snapshot.messages.push(Message::new(
+            "60",
+            Role::Assistant,
+            MessageKind::Text,
+            "new",
+        ));
+        let next = bounded(conv.clone()).expect("bounded").expect("fits");
+        let delta = owner
+            .bundle(next.clone(), &base.token, false, true)
+            .expect("delta");
+        let sync = delta.sync.clone().expect("patch");
+        assert_eq!(sync.base.as_deref(), Some(base.token.as_str()));
+        assert_eq!(sync.prefixes, [[0, (TAIL - 1) as u32]]);
+        let compact = delta.conversation.clone().expect("changed rows");
+        assert_eq!(compact.snapshot.messages.len(), 2);
+        let (rebuilt, receipt) = rebuild(Some(&base), Some(compact.clone()), &sync).expect("delta");
+        assert_eq!(rebuilt.snapshot, next.snapshot);
+        assert_eq!(receipt.expect("next base").token, sync.token);
+        // A base this host no longer holds, or holds differently, is refused.
+        assert!(rebuild(None, Some(compact.clone()), &sync).is_err());
+        let mut altered = (*base.window).clone();
+        altered.snapshot.messages[5].text.push('!');
+        let forged = PeerWindow {
+            window: Arc::new(altered),
+            ..base.clone()
+        };
+        assert!(rebuild(Some(&forged), Some(compact.clone()), &sync).is_err());
+        let mut bad = sync.clone();
+        bad.reuse = vec![[0, 0, 999]];
+        assert!(rebuild(Some(&base), Some(compact.clone()), &bad).is_err());
+        // Repeated references are charged before they are copied: a run
+        // or prefix naming one large base row again and again is refused
+        // however few rows it adds.
+        let mut large = (*base.window).clone();
+        large.snapshot.messages[0].text = "x".repeat(MAX_BYTES / 4);
+        let large = PeerWindow {
+            window: Arc::new(large),
+            ..base.clone()
+        };
+        let mut repeated = sync.clone();
+        repeated.reuse = vec![[0, 0, 1]; 5];
+        assert!(rebuild(Some(&large), Some(compact.clone()), &repeated).is_err());
+        let mut repeated = sync.clone();
+        repeated.reuse = Vec::new();
+        repeated.prefixes = vec![[0, 0], [0, 0]];
+        assert!(rebuild(Some(&large), Some(compact.clone()), &repeated).is_err());
+        repeated.prefixes = vec![[0, 0]; 3];
+        assert!(rebuild(Some(&base), Some(compact.clone()), &repeated).is_err());
+        repeated.prefixes = vec![[0, 0], [1, 0]];
+        let mut two = compact.clone();
+        two.snapshot.messages.push(two.snapshot.messages[0].clone());
+        two.snapshot.messages[1].text = "y".repeat(MAX_BYTES / 2);
+        assert!(rebuild(Some(&large), Some(two), &repeated).is_err());
+        let mut overflow = sync.clone();
+        overflow.reuse = vec![[0, u32::MAX, u32::MAX]];
+        assert!(rebuild(Some(&base), Some(compact), &overflow).is_err());
+        // A base the owning host has forgotten gets the whole window.
+        let stale = owner
+            .bundle(next.clone(), "forgotten", false, true)
+            .expect("stale");
+        let sync = stale.sync.expect("receipt");
+        assert!(sync.base.is_none());
+        let (rebuilt, _) = rebuild(Some(&base), stale.conversation, &sync).expect("whole");
+        assert_eq!(rebuilt.snapshot, next.snapshot);
+        // A host on another protocol version: the window is used, never kept.
+        let mut skewed = sync.clone();
+        skewed.token = "0".repeat(64);
+        let whole = owner.bundle(next.clone(), "", false, true).expect("whole");
+        let (rebuilt, receipt) = match whole.sync.expect("receipt").gzip {
+            Some(gzip) => rebuild(
+                None,
+                None,
+                &ConversationSync {
+                    gzip: Some(gzip),
+                    ..skewed
+                },
+            ),
+            None => rebuild(None, whole.conversation, &skewed),
+        }
+        .expect("whole");
+        assert_eq!(rebuilt.snapshot, next.snapshot);
+        assert!(receipt.is_none());
+        // Gzip payloads are bounded before they are inflated.
+        let mut huge = sync.clone();
+        huge.bytes = (MAX_BYTES + 1) as u32;
+        assert!(rebuild(None, Some(next), &huge).is_err());
     }
 
     #[test]

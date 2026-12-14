@@ -120,6 +120,10 @@ fn store(s: &SessionEntry, conv: &AgentConversation) {
 }
 
 impl AppState {
+    pub(super) fn can_warm(&self) -> bool {
+        allowed(true) && self.intent.reading.is_none() && self.intent.pending.is_none()
+    }
+
     pub(crate) fn prefetch_choice(&self) -> usize {
         preference_index()
     }
@@ -241,7 +245,7 @@ impl AppState {
         net.send(NetCommand::HttpGet {
             id: request,
             path: format!(
-                "/api/agents/{}/conversation",
+                "/api/agents/{}/preview",
                 url_encode_component(&s.process_id)
             ),
         });
