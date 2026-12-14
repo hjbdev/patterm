@@ -736,6 +736,21 @@ mod tests {
         s.on_usage_reply(&s.usage.host.fence("usage:30"), true, Some(summary), None);
         assert!(s.usage.summary.is_some(), "the current host's reply lands");
 
+        // The hosts list binds the name to its host_id; re-reading the same host keeps pins.
+        s.hosts_requested = true;
+        s.hosts_on_reply();
+        assert!(!s.hosts_requested, "the next page entry reads the hosts again");
+        assert!(s.usage.host.holds(&pin));
+        // Another host re-paired under the same name voids old pins and owed replies.
+        s.settings.hosts.as_mut().unwrap().peers[0].host_id = "host_new_mac".into();
+        let owed = s.usage.host.fence("usage:30");
+        s.hosts_on_reply();
+        assert!(!s.usage.host.holds(&pin), "an old dialog's pin no longer holds");
+        assert!(s.host_write_path(HostList::Connected, &s.usage.host, &pin, "/x").is_none());
+        assert!(s.usage.host.admit(&owed).is_none());
+        assert_eq!(s.usage.host.selected(), Some("mac-studio"), "the page keeps its host by name");
+        let pin = s.usage.host.pin();
+
         // Offline: the host stays chosen and writes are refused, never sent to this host.
         s.settings.hosts.as_mut().unwrap().peers[0].link.state =
             patterm_protocol::hosts::PeerLinkState::Offline;

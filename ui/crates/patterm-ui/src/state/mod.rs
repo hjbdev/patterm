@@ -1411,6 +1411,8 @@ impl AppState {
                 self.usage.loading = false;
                 // Replies still owed by the old connection never reach the usage page.
                 self.usage.host.refence();
+                // The hosts read died with the socket; the next page entry reads them again.
+                self.hosts_requested = false;
                 self.routines.loading = false;
                 self.bots.loading = false;
                 self.bots.work_log_loading = false;
@@ -1537,7 +1539,11 @@ impl AppState {
                     return;
                 }
                 if id.starts_with("settings:") {
+                    let hosts = matches!(id.as_str(), "settings:hosts" | "settings:unpair");
                     self.settings_on_net_reply(&id, ok, result, error);
+                    if hosts {
+                        self.hosts_on_reply();
+                    }
                     return;
                 }
                 if id.starts_with("bot_") || id.starts_with("voice_") {
@@ -1764,6 +1770,7 @@ impl AppState {
                     }
                     self.routines_on_data_changed(&payload);
                     self.settings_on_data_changed(&payload);
+                    self.hosts_on_data_changed(&payload);
                     self.bots_on_data_changed(&payload);
                     self.browser_on_data_changed(&payload);
                 }

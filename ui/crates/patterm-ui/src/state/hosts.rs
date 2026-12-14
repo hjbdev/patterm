@@ -11,7 +11,7 @@
 //! still current and that host is connected ([`AppState::host_write_path`]). Nothing here adds
 //! a relay route: requests go to the same paths Vue uses, which the server's allowlist relays.
 
-use patterm_protocol::hosts::PeerLinkState;
+use patterm_protocol::hosts::{PeerHost, PeerLinkState};
 use rune_kit::{SelectOption, SelectState};
 
 use super::{AppState, ConnState, url_encode_component};
@@ -35,6 +35,9 @@ pub struct HostScope {
     generation: u32,
     /// Bumped by host changes and reconnects; reply fences hold to it.
     epoch: u32,
+    /// The chosen host's stable `host_id`, once `/api/hosts` has named it. Another paired
+    /// host taking the same name later is not the host a dialog was opened for.
+    bound_id: Option<String>,
     /// The page's host picker.
     pub picker: SelectState,
 }
@@ -60,9 +63,36 @@ impl HostScope {
             return false;
         }
         self.selected = host;
+        self.bound_id = None;
         self.generation = self.generation.wrapping_add(1);
         self.epoch = self.epoch.wrapping_add(1);
         true
+    }
+
+    /// Bind the chosen name to the `host_id` the server lists for it. When the name now
+    /// belongs to a different host (unpaired and re-paired under the same name), void every
+    /// pin and owed reply as a host change would; the page keeps its selection by name.
+    /// Returns `true` when it voided them.
+    pub fn observe(&mut self, peers: &[PeerHost]) -> bool {
+        let Some(name) = self.selected.as_deref() else {
+            return false;
+        };
+        let Some(id) = peers.iter().find(|p| p.name == name).map(|p| &p.host_id) else {
+            return false;
+        };
+        match &self.bound_id {
+            Some(bound) if bound == id => false,
+            None => {
+                self.bound_id = Some(id.clone());
+                false
+            }
+            Some(_) => {
+                self.bound_id = Some(id.clone());
+                self.generation = self.generation.wrapping_add(1);
+                self.epoch = self.epoch.wrapping_add(1);
+                true
+            }
+        }
     }
 
     /// Keep the host but stop admitting replies to requests sent before now: after a
@@ -117,9 +147,11 @@ pub fn host_from_value(value: &str) -> Option<String> {
 }
 
 impl AppState {
-    /// Read the paired hosts once, for pages that offer a host picker.
+    /// Read the paired hosts again, for a page that offers a host picker: on entering it, on
+    /// a reconnect and on the `settings` topic, as Vue's `loadHosts`. Link states change, so a
+    /// page never relies on a list read earlier. One read at a time.
     pub fn ensure_hosts_loaded(&mut self) {
-        if self.conn != ConnState::Live || self.settings.hosts.is_some() || self.hosts_requested {
+        if self.conn != ConnState::Live || self.hosts_requested {
             return;
         }
         if let Some(net) = &self.net {
@@ -128,6 +160,30 @@ impl AppState {
                 id: "settings:hosts".into(),
                 path: "/api/hosts".into(),
             });
+        }
+    }
+
+    /// The `/api/hosts` reply has arrived (or failed): allow the next read, and bind each
+    /// page's chosen host to its `host_id`, voiding pins if the name now names another host.
+    pub(crate) fn hosts_on_reply(&mut self) {
+        self.hosts_requested = false;
+        let Some(peers) = self.settings.hosts.as_ref().map(|h| h.peers.clone()) else {
+            return;
+        };
+        for scope in [&mut self.usage.host, &mut self.routines.host, &mut self.settings.host] {
+            scope.observe(&peers);
+        }
+    }
+
+    /// A `settings` change (pairing, renames, link changes): pages showing a host picker
+    /// read the hosts again. Settings reads them itself.
+    pub(crate) fn hosts_on_data_changed(&mut self, payload: &serde_json::Value) {
+        let settings = payload
+            .get("topics")
+            .and_then(|t| t.as_array())
+            .is_some_and(|t| t.iter().any(|t| t == "settings"));
+        if settings && matches!(self.tab, super::Tab::Usage | super::Tab::Routines) {
+            self.ensure_hosts_loaded();
         }
     }
 
