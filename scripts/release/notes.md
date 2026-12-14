@@ -1,62 +1,40 @@
-## Patterm 0.9.0-beta.3
+## Patterm 0.9.0-beta.4
 
-The third Rune prerelease brings connected hosts into Rune. You can now pick a
-paired host on the Automations, Usage and MCP servers pages and work with its
-data there, as in Vue. It also fixes a run of Linux desktop annoyances and
-makes release updates on Linux much harder to get wrong. Vue still opens by
-default, and Windows and macOS packages continue to use Vue.
-
-### What's new since beta.2
-
-- **Connected hosts.** Automations, Usage and Settings › MCP servers have
-  Vue's host picker. Choose a paired host that shares its agents to list,
-  edit and delete its automations, read its run reports and usage, and manage
-  its MCP servers. Run now runs a host's automation on that host, from its
-  own page only. Changes go only to the host the page or dialog was opened
-  for, and nothing is sent while it's offline.
-- **Sidebar.** Drag the desktop sidebar's edge to resize it again, or use the
-  arrow keys, Home and End. Double-click resets it, and dragging well past
-  the minimum folds it to the rail.
-- **Agents.** A stopped agent keeps its live subagents nested under it and
-  shows a muted stopped mark. You can open a local agent's browser before
-  the agent has started; Chrome only starts when you open a page there.
-- **Composer.** The working comet runs at one steady speed all the way
-  round the border, and holds still under reduced motion.
-
-### Linux desktop app
-
-- Links open even without a GIO default browser, falling back to
-  `xdg-open`. When nothing can open a link, the app offers to copy it.
-- Pasting an image on its own, such as a screenshot, into a Rune composer
-  attaches it. Images over 10 MB are refused with a notice.
-- Rune pages are no longer held near 60 fps by WebKitGTK, so they can follow
-  faster displays where WebKitGTK allows it.
-- Scrolling behaves like a desktop app, without phone-style coasting or edge
-  bounce.
-- `patterm --version` prints the version instead of opening the app.
-
-### Safer Linux updates
-
-The release installer now reads `patterm.service` to find the running build,
-and checks the new server can use your `app.db` before it stops anything. It
-refuses data that a newer build or the TypeScript server migrated. A Rust
-build installed from a checkout moves into the release layout with
-`--update`, keeping its data, port and origin. Updates keep every line of
-`patterm.env` they don't manage and the service's own `HOME`, `SHELL` and
-`PATH`. The old build stays in place, its unit and settings are saved as
-`*.pre-release-backup`, and the installer puts them back itself if the update
-fails before the new server starts. It also refuses to run from inside
-`patterm.service`, so run it from an SSH session or another terminal outside
-Patterm.
+This prerelease is the first to include a signed Android APK. Download
+`patterm-0.9.0-beta.4-android-arm64.apk` below to run the Rune Android client
+on a 64-bit ARM phone or tablet with Android 8.0 or later. Nothing else in the
+app has changed since
+[beta.3](https://github.com/hjbdev/patterm/releases/tag/v0.9.0-beta.3), and Vue
+still opens by default on the desktop and in the browser.
 
 ### Android
 
-Tagged releases can now build and sign an Android ARM64 APK. This release
-has no APK because release signing isn't configured yet. The Rune Android
-client can still be built from source; see
-[`ui/android/README.md`](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.3/ui/android/README.md).
-When signed APKs arrive, they'll use a dedicated release key, so a development
-build will need uninstalling first.
+- **Signed with a release key.** The APK is signed with Patterm's dedicated
+  Android release key. Every future release will be signed with the same key,
+  so later APKs install over this one and keep your data. Its checksum is in
+  the minisigned `manifest.json` and beside the APK as a `.sha256` file.
+- **Uninstall a development build first, once.** If you sideloaded a
+  development build (version code 15 or earlier), Android won't install this
+  APK over it because the signing key changed. Uninstall the development build
+  first. That deletes what the app saved on the device: the server address,
+  your sign-in, the encrypted project and conversation previews, and local
+  settings. Afterwards, connect to your server again and sign in.
+- **Your server is not affected.** Uninstalling only clears the phone. Your
+  server, its projects, sessions and anything running there carry on as
+  before.
+
+The app connects to an existing Patterm server over HTTPS with a publicly
+trusted certificate, such as a Tailscale Serve hostname. See
+[`ui/android/README.md`](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.4/ui/android/README.md)
+for connecting, what the app stores and its current limits.
+
+### Maintainers
+
+`just android-key-create`, `just android-key-import` and
+`just android-release-upload` set up the Android release key once, keep it
+out of the repository and copy it to the GitHub release environment after
+checking that its certificate names no address or host. See
+[Release signing](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.4/ui/android/README.md#release-signing).
 
 ### Try Rune
 
@@ -70,7 +48,7 @@ build will need uninstalling first.
    projects and live sessions. Changes made in either interface are real.
 
 ```sh
-curl -fsSL https://github.com/hjbdev/patterm/releases/download/v0.9.0-beta.3/install.sh | bash -s -- --version 0.9.0-beta.3 --update
+curl -fsSL https://github.com/hjbdev/patterm/releases/download/v0.9.0-beta.4/install.sh | bash -s -- --version 0.9.0-beta.4 --update
 ```
 
 Switching interfaces does not downgrade the server. If you need the stable
@@ -79,12 +57,11 @@ still on the TypeScript server, follow the [stable migration instructions](https
 
 ### Known limits
 
-Terminal search covers visible cells. Use Vue for the full scrollback search,
-video playback, HTML figures and one-off launch overrides. Rune voice controls
-are for local browser calls and need browser permission and a secure context.
-Live calls, the managed browser and connected-host pages have not been checked
-against real agents or paired hosts in this release pass, and the
-high-refresh change has not been checked on a physical high-refresh display.
+The Android app has not yet been checked on a physical ARM64 device with a
+live server, so treat it as a preview. Terminal search covers visible cells.
+Use Vue for the full scrollback search, video playback, HTML figures and
+one-off launch overrides. Rune voice controls are for local browser calls and
+need browser permission and a secure context.
 
-The [workflow audit](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.3/ui/parity/FEATURES.md)
+The [workflow audit](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.4/ui/parity/FEATURES.md)
 lists the checks and remaining differences.
