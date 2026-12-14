@@ -530,7 +530,9 @@ pub fn run_native() {
     } else {
         AppState::live
     };
-    let app = App::new(app_spec(init)).compositor(TerminalCompositor::new());
+    let app = App::new(app_spec(init))
+        .compositor(TerminalCompositor::new())
+        .on_focus(|s: &mut AppState, focused, tx| s.notifications_on_focus(focused, tx));
     let handle = app.handle();
     #[cfg(target_os = "android")]
     android::start_reader(handle.clone());
@@ -553,6 +555,7 @@ pub fn run_native() {
 pub fn start() {
     let app = App::new(app_spec(AppState::live))
         .compositor(TerminalCompositor::new())
+        .on_focus(|s: &mut AppState, focused, tx| s.notifications_on_focus(focused, tx))
         .full_viewport();
     let handle = app.handle();
     let pop_handle = handle.clone();
