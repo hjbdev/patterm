@@ -2021,13 +2021,18 @@ fn bot_picker_sheet(s: &AppState, bottom_pad: f32) -> El {
     )
 }
 
+/// The phone sheet's list height: the sheet body's `max_h(440)` less the header row.
+const NOTIF_SHEET_LIST_H: f32 = 384.0;
+
 /// The phone's `NotificationHistory` drawer: All / Unread and Mark all read above the list,
-/// which pages older records in as it scrolls, as the desktop popover's does.
+/// which pages older records in as it scrolls, as the desktop popover's does. Like Vue's
+/// fixed-height drawer, the list has a fixed height: a scroll viewport sizes from its
+/// parent, never its rows, so without one it collapses and its rows take no taps.
 fn notification_sheet(s: &AppState, bottom_pad: f32) -> El {
     let header = components::notification_list_header(s, false).px(0.0);
     let list = components::notification_list(s, "notif-sheet-list", "notif")
         .grow(0.0)
-        .max_h(384.0);
+        .h(NOTIF_SHEET_LIST_H);
     components::bottom_sheet(
         "mobile-notifications",
         "Notifications",
@@ -2259,8 +2264,10 @@ mod tests {
         for key in ["notif-tab-all", "notif-tab-unread", "notif-mark-all", "notif-notif_turn"] {
             assert!(find(&rt, key).is_some(), "{key} in the phone sheet");
         }
+        let list = find(&rt, "notif-sheet-list").expect("sheet list").target;
+        assert!((list[3] - super::NOTIF_SHEET_LIST_H).abs() < 0.5, "the list keeps its height: {list:?}");
         tap(&mut rt, "notif-notif_turn");
-        assert!(!rt.state.shell.notification_tray_open);
+        assert!(!rt.state.shell.notification_tray_open, "opening a row closes the sheet, as in Vue");
         assert!(rt.state.shell.notifications.iter().all(|n| n.id != "notif_turn" || !n.unread()));
     }
 
