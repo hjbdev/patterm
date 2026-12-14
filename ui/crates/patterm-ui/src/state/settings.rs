@@ -3214,7 +3214,7 @@ mod tests {
             .mcp_tests
             .insert("local_srv".into(), McpTestState::Running);
         s.settings_add_mcp();
-        s.settings.section = SettingsSection::Appearance;
+        s.settings.section = SettingsSection::LookAndFeel;
         s.settings.search = TextEdit::new("font");
         s.settings_choose_host(Some("mac-studio".into()));
         assert!(s.settings.mcp_servers.is_empty() && s.settings.mcp_tests.is_empty());
