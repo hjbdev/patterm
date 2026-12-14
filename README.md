@@ -66,6 +66,17 @@ Patterm before running the one-time TypeScript-to-Rust migration:
 curl -fsSL https://github.com/hjbdev/patterm/releases/latest/download/install.sh | bash -s -- --migrate
 ```
 
+A Rust build installed from a checkout with `./install.sh` moves to the
+release layout with `--update`, not `--migrate`. The installer finds it from
+`patterm.service`. It keeps the data directory and settings, leaves the old
+build where it is, and saves the old unit and settings as
+`*.pre-release-backup` beside them. Run it from a terminal outside Patterm,
+such as an SSH session, because it restarts `patterm.service`:
+
+```sh
+curl -fsSL https://github.com/hjbdev/patterm/releases/latest/download/install.sh | bash -s -- --update
+```
+
 Keep the `.ts-backup-*` directory beside your Patterm data until you have
 verified the migrated install. See the [migration notes](https://github.com/hjbdev/patterm/blob/v0.7.0/scripts/release/notes.md#upgrading-on-linux)
 for disk space, wrapped secrets and paired hosts.

@@ -4179,7 +4179,44 @@ impl AppState {
             self.add_attachment(file);
             return true;
         }
+        // WebKitGTK hands a page an empty paste for an image-only clipboard, so the desktop
+        // shell reads the image instead. Anywhere else this asks nothing.
+        if content.is_empty()
+            && let Some(seq) = crate::shell_clipboard::request()
+        {
+            self.shell_paste = Some(crate::shell_clipboard::Pending {
+                seq,
+                tab: self.tab,
+                route: self.upload_route().map(str::to_owned),
+            });
+            return true;
+        }
         false
+    }
+
+    /// Attaches the image the desktop shell read for the latest empty paste, if that composer is
+    /// still the one showing; a newer paste, or a move to another agent or tab, drops it.
+    pub fn shell_paste_poll(&mut self) -> bool {
+        let mut changed = false;
+        for (seq, pasted) in crate::shell_clipboard::drain() {
+            let Some(pending) = self.shell_paste.take_if(|pending| pending.seq == seq) else {
+                continue;
+            };
+            if pending.tab != self.tab || pending.route.as_deref() != self.upload_route() {
+                continue;
+            }
+            match pasted {
+                crate::shell_clipboard::Pasted::Image { mime, bytes } => {
+                    let name = crate::shell_clipboard::file_name(&mime);
+                    self.add_attachment(FileHandle::from_bytes(name, bytes).with_mime(mime));
+                }
+                crate::shell_clipboard::Pasted::TooLarge => {
+                    self.shell.feedback = Some((super::shell::Feedback::PasteTooLarge, None));
+                }
+            }
+            changed = true;
+        }
+        changed
     }
 
     fn add_upload(

@@ -339,6 +339,8 @@ pub enum Feedback {
     Copied(String),
     LinkCopied,
     Saved,
+    /// A pasted image over the desktop shell's limit (`shell_clipboard`).
+    PasteTooLarge,
 }
 
 impl ShellUiState {
