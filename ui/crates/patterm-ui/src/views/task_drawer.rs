@@ -777,7 +777,8 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
                     on_retry_send: |_, _| {},
                 },
             );
-            // `auto-load-older`: the earlier-output row loads as it scrolls into view.
+            // Vue's `auto-load-older` waits for a user scroll near the top, so a short page
+            // offers this button instead and nothing loads on sight.
             let earlier = drawer.older_cursor.as_ref().map(|_| {
                 let label = if drawer.loading_older() {
                     "Loading earlier messages…"
@@ -796,11 +797,6 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
                     .radius(r::MD)
                     .center()
                     .hover_fill(c.row_hover)
-                    .on_visible(|st: &mut AppState, visible, _| {
-                        if visible && st.conversation.task_drawer.older_error.is_none() {
-                            st.task_drawer_load_older();
-                        }
-                    })
                     .on_press(|st: &mut AppState| st.task_drawer_load_older())
                     .child(muted(label))
             });

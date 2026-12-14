@@ -85,7 +85,9 @@ export default async function conversation({ page, click, until, visible, backen
     await click(page.getByRole("button", { name: /Reviewer/ }).first());
     await until(() => visible(page.getByRole("button", { name: "Back to previous task" })), "drilled Back");
     await until(() => seen("Subagent newest reply"), "agent transcript page");
-    // The earlier page loads on its own as it scrolls into view.
+    // Vue loads older pages on its own only after the reader scrolls; a short page
+    // offers the button instead.
+    await click(dialog.getByRole("button", { name: "Load earlier messages" }).first());
     await until(() => seen("Subagent first prompt"), "earlier transcript page");
     const older = outputReads("wf_agent_1").some((r) => new URL(r.url).searchParams.get("cursor") === "1");
 
