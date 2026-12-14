@@ -2937,7 +2937,7 @@ mod tests {
 
     #[test]
     fn requests_answer_in_the_chat_and_an_observer_is_offered_take_control() {
-        let snapshot = serde_json::from_value(serde_json::json!({
+        let snapshot: patterm_protocol::conversation::Snapshot = serde_json::from_value(serde_json::json!({
             "revision": 1, "status": "permission", "messages": [], "tasks": [], "queue": [],
             "controls": { "selectors": [], "commands": [] },
             "permissions": [{ "id": "perm", "action": "Run fixture.sh", "resources": [], "always": false }],
