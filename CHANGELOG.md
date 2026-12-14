@@ -16,7 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Rune keeps a stopped agent's live subagents nested under it, as the web client does, instead of listing them as separate agents; only a closed or missing parent makes them top-level.
+- The Rune composer's working comet now runs at one steady speed all the way round the border, corners included, at every composer size, and holds still under reduced motion.
+- Rune desktop on Linux scrolls like a desktop app again: mouse-wheel notches move at once, and touchpad scrolling follows your fingers without phone-style coasting or edge bounce.
+- Rune keeps a stopped agent's live subagents nested under it, as the web client does, instead of listing them as separate agents; only a closed or missing parent makes them top-level. The stopped parent shows a muted stopped mark, as in Vue.
 - Rune's desktop sidebar resizes again, as in Vue: drag its edge, use the arrow keys, Home and End, or double-click to reset. Dragging well past the minimum folds it to the rail. In the browser the width is remembered per device.
 
 ## [0.9.0-beta.2] - 2026-12-14
