@@ -1831,4 +1831,98 @@ mod tests {
         let panel = find(&rt, "browser-peek-panel").expect("phone peek").target;
         assert_eq!(panel[2], 390.0);
     }
+
+    /// Input reaches the agent's page only once a frame is on screen. On a phone a tap is
+    /// one click and a swipe scrolls the page without clicking; a mouse press and release
+    /// is a click at the mapped page point (`PeekBrowser.vue`).
+    #[test]
+    fn browser_frame_takes_taps_swipes_and_clicks() {
+        use base64::Engine as _;
+        use rune::TouchPhase;
+        use serde_json::Value;
+        use patterm_protocol::browser::{BrowserState, ChromeInstallState};
+        let jpeg = base64::engine::general_purpose::STANDARD.decode(
+            "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAyAP/bAEMACBQUFxQXGxsbGxsbIB4gISEhICAgICEhISQkJCoqKiQkJCEhJCQoKCoqLi8uKysqKy8vMjIyPDw5OUZGSFZWZ//EAEwAAQEAAAAAAAAAAAAAAAAAAAAGAQEBAAAAAAAAAAAAAAAAAAAFBhABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIAAwAEAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AJsBRAX/2Q==",
+        ).unwrap();
+        let types = |log: &[(crate::state::browser::Control, Value)]| -> Vec<String> {
+            log.iter()
+                .map(|(_, args)| args.pointer("/input/type").and_then(Value::as_str).unwrap_or("").to_owned())
+                .collect()
+        };
+        for phone in [true, false] {
+            let mut app = AppState::demo();
+            app.tab = Tab::Conversation;
+            if phone {
+                app.mobile_screen = MobileScreen::Detail;
+            }
+            let process = app.active_agent_process_id().expect("demo agent").to_owned();
+            app.browser.watched = Some(process);
+            app.browser.state = Some(BrowserState {
+                running: true,
+                headed: false,
+                version: None,
+                install: ChromeInstallState::Absent,
+                tabs: vec![],
+                active_target_id: None,
+                help: None,
+            });
+            app.open_browser_peek(None);
+            // Nothing is sent before a frame shows.
+            app.conn = crate::state::ConnState::Live;
+            assert!(!app.browser_input(
+                patterm_protocol::browser::BrowserInput::Text { text: "x".into() },
+                false
+            ));
+            let image = app.images.load(jpeg.clone());
+            assert_eq!(image.wait().ok(), Some([16, 12]));
+            app.browser.frame = Some(image);
+            app.browser.frame_size = [1280, 960];
+            let size = if phone { (390.0, 844.0) } else { (1280.0, 800.0) };
+            let mut rt = Runtime::new(app, crate::views::view, size, Env::new(true, 1.0));
+            settle(&mut rt);
+            settle(&mut rt);
+            let [x, y, w, h] = find(&rt, "browser-frame").expect("frame").rect;
+            let (cx, cy) = (x + w * 0.5, y + h * 0.5);
+            if phone {
+                rt.touch(1, TouchPhase::Started, cx, cy, 1.0);
+                rt.touch(1, TouchPhase::Ended, cx, cy, 1.05);
+                settle(&mut rt);
+                assert_eq!(types(&rt.state.browser.sent_log), ["mousePressed", "mouseReleased"], "a tap clicks");
+                let (_, press) = &rt.state.browser.sent_log[0];
+                let px = press.pointer("/input/x").and_then(Value::as_f64).unwrap();
+                assert!((px - 640.0).abs() <= 2.0, "tap maps to the page centre: {px}");
+                rt.state.browser.sent_log.clear();
+                rt.touch(2, TouchPhase::Started, cx, cy, 2.0);
+                for step in 1..=6 {
+                    rt.touch(2, TouchPhase::Moved, cx, cy - 10.0 * step as f32, 2.0 + 0.016 * step as f64);
+                    rt.frame(1.0 / 60.0);
+                }
+                rt.touch(2, TouchPhase::Ended, cx, cy - 60.0, 2.2);
+                settle(&mut rt);
+                let sent = types(&rt.state.browser.sent_log);
+                assert!(!sent.is_empty() && sent.iter().all(|t| t == "mouseWheel"), "a swipe only scrolls: {sent:?}");
+                let down = rt.state.browser.sent_log.iter()
+                    .filter_map(|(_, a)| a.pointer("/input/deltaY").and_then(Value::as_f64))
+                    .sum::<f64>();
+                assert!(down > 0.0, "swiping up scrolls the page down: {down}");
+            } else {
+                rt.pointer_down(cx, cy);
+                rt.pointer_up(cx, cy);
+                settle(&mut rt);
+                // A hovering mouse may also send moves; the click is a press then a release.
+                let sent: Vec<String> = types(&rt.state.browser.sent_log)
+                    .into_iter()
+                    .filter(|t| t != "mouseMoved")
+                    .collect();
+                assert_eq!(sent, ["mousePressed", "mouseReleased"]);
+            }
+            assert!(
+                rt.state.browser.sent_log.iter().all(|(control, args)| {
+                    *control == crate::state::browser::Control::Input
+                        && args["process_id"] == rt.state.active_agent_process_id().unwrap()
+                }),
+                "only input, for the shown agent"
+            );
+        }
+    }
 }

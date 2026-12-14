@@ -11,7 +11,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Placement, SelectOption,
 use crate::components;
 use crate::ds::{r, ty};
 use crate::state::AppState;
-use crate::state::browser::{has_browser, placeholder, short_url};
+use crate::state::browser::{placeholder, short_url};
 use crate::theme::{self, icons};
 
 pub static GLOBE: Icon = Icon {
@@ -30,7 +30,7 @@ pub static EXTERNAL_LINK: Icon = Icon {
 /// agent's browser runs, with a dot while it needs the user.
 pub fn chip(s: &AppState, mobile: bool) -> Option<El> {
     let state = s.browser_state()?;
-    if !state.running || !s.active_agent_process_id().is_some_and(has_browser) {
+    if !state.running {
         return None;
     }
     let open = s.browser.is_open();
@@ -64,6 +64,93 @@ pub fn chip(s: &AppState, mobile: bool) -> Option<El> {
     Some(trigger)
 }
 
+/// A server opened on a phone (`PhoneServerCard.vue`): its page, which opens in the
+/// browser of the agent that started it, beside that agent; then that agent. The
+/// terminal below is its log, and the terminal header keeps its own controls.
+pub fn phone_server_card(s: &AppState, mobile: bool) -> Option<El> {
+    if !mobile {
+        return None;
+    }
+    let card = s.browser.card.as_ref()?;
+    let c = theme::c();
+    let button = |key: &'static str, label: String| {
+        row()
+            .key(key)
+            .role("button")
+            .focusable(true)
+            .label(label)
+            .w_full()
+            .min_w(0.0)
+            .min_h(44.0)
+            .px(12.0)
+            .gap(10.0)
+            .radius(r::LG)
+            .center_y()
+            .fill(Color::WHITE.alpha(0.04))
+            .hover_fill(Color::WHITE.alpha(0.08))
+            .press_scale(0.98)
+    };
+    let page = card.url.as_ref().filter(|_| card.browser).map(|url| {
+        let address = url
+            .split_once("://")
+            .map_or(url.as_str(), |(_, rest)| rest)
+            .trim_end_matches('/')
+            .to_owned();
+        button(
+            "browser-card-page",
+            format!("Open {address} in the agent's browser"),
+        )
+        .on_press(|st: &mut AppState, tx: &mut Tx| {
+            tx.instant();
+            st.open_server_card_page();
+        })
+        .child(icon(&GLOBE, 16.0).color(c.text_muted))
+        .child(
+            text(address)
+                .font(ty::mono_sm())
+                .color(c.primary)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+    });
+    let owner = card.owner_session.clone();
+    let started_by = button(
+        "browser-card-owner",
+        format!("Started by {}", card.owner_label),
+    )
+    .on_press(move |st: &mut AppState, tx: &mut Tx| {
+        tx.instant();
+        st.select_session(&owner);
+    })
+    .child(
+        text("Started by")
+            .font(ty::body())
+            .color(c.text_muted)
+            .single_line(),
+    )
+    .child(
+        text(card.owner_label.clone())
+            .font(ty::body())
+            .color(c.primary)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    )
+    .child(icon(&icons::CHEVRON_RIGHT, 16.0).color(c.text_muted));
+    Some(
+        col()
+            .key("browser-card")
+            .w_full()
+            .px(12.0)
+            .pt(4.0)
+            .pb(12.0)
+            .gap(10.0)
+            .children(page)
+            .child(started_by),
+    )
+}
+
 /// The peek, mounted into the root layer while it is open.
 pub fn peek(
     s: &AppState,
@@ -72,7 +159,8 @@ pub fn peek(
     mobile: bool,
     layer: &mut Vec<El>,
 ) -> Option<El> {
-    if !s.browser.is_open() {
+    // Only beside the agent or bot it belongs to, such as not under a phone's bot picker.
+    if !s.browser.is_open() || s.browser.process != s.browser_owner() {
         return None;
     }
     let c = theme::c();
@@ -184,7 +272,7 @@ pub fn peek(
             .child(
                 text(format!("Needs you: {}", help.reason))
                     .font(ty::body())
-                    .color(c.text_base)
+                    .color(c.primary)
                     .grow(1.0)
                     .min_w(0.0)
                     .wrap(),
@@ -214,7 +302,8 @@ pub fn peek(
                     pointer_drag(st, drag, tx)
                 })
                 .on_pointer_move_local(|st: &mut AppState, ev: rune::PointerEvent, _tx: &mut Tx| {
-                    if !ev.pressing {
+                    // Touches scroll or tap through the drag handler; only a hovering mouse moves.
+                    if !ev.pressing && !ev.touch() {
                         let (x, y) = st.browser_point(ev.x, ev.y, ev.w, ev.h);
                         st.browser_input(
                             mouse(MouseEventType::Moved, x, y, MouseButton::None, None),
@@ -374,11 +463,16 @@ fn pointer_drag(st: &mut AppState, drag: &mut rune::Drag, tx: &mut Tx) {
                 st.browser.last_drag = [drag.x, drag.y];
             }
             Phase::Move => {
-                let [lx, ly] = st.browser.last_drag;
-                let (dx, dy) = (lx - drag.x, ly - drag.y);
                 if !st.browser.touch_scrolling && drag.dx.hypot(drag.dy) < 8.0 {
                     return;
                 }
+                // The first scroll step measures from where the finger went down.
+                let [lx, ly] = if st.browser.touch_scrolling {
+                    st.browser.last_drag
+                } else {
+                    [drag.start_x, drag.start_y]
+                };
+                let (dx, dy) = (lx - drag.x, ly - drag.y);
                 st.browser.touch_scrolling = true;
                 st.browser.last_drag = [drag.x, drag.y];
                 let mut input = mouse(MouseEventType::Wheel, x, y, MouseButton::None, None);

@@ -20,7 +20,7 @@ use base64::Engine as _;
 use patterm_protocol::browser::{
     BrowserFrame, BrowserInput, BrowserState, BrowserTab, ChromeInstallState,
 };
-use rune::{Image, TextEdit};
+use rune::{Image, ImageLimits, TextEdit};
 use rune_kit::SelectState;
 use serde_json::{Value, json};
 
@@ -32,6 +32,60 @@ const MAX_PENDING: usize = 24;
 const MAX_DROPPABLE: usize = 6;
 /// A frame larger than this is refused before decoding.
 const MAX_FRAME_BASE64: usize = (8 * 1024 * 1024 / 3) * 4;
+/// The largest side a screencast frame may have, in pixels, checked from its header
+/// before any decoding and again by the decoder.
+const MAX_FRAME_SIDE: u32 = 4096;
+/// The page area a frame may claim, in CSS pixels, for mapping input.
+const MAX_PAGE_SIDE: u32 = 8192;
+/// Decoder bounds for a frame: no mips, and at most 64 MiB of pixels.
+const FRAME_LIMITS: ImageLimits = ImageLimits::new()
+    .with_max_side(MAX_FRAME_SIDE)
+    .with_max_pixels(MAX_FRAME_SIDE as u64 * MAX_FRAME_SIDE as u64)
+    .with_max_alloc(64 * 1024 * 1024)
+    .with_mips(false);
+
+/// A baseline or progressive JPEG's size from its start-of-frame header, or `None` for
+/// anything that is not a well-formed JPEG up to that header. Nothing is decoded.
+pub fn jpeg_size(bytes: &[u8]) -> Option<[u32; 2]> {
+    if !bytes.starts_with(&[0xff, 0xd8]) {
+        return None;
+    }
+    let mut at = 2;
+    loop {
+        if *bytes.get(at)? != 0xff {
+            return None;
+        }
+        // Markers may be padded with any number of 0xff fill bytes.
+        while *bytes.get(at + 1)? == 0xff {
+            at += 1;
+        }
+        let marker = *bytes.get(at + 1)?;
+        at += 2;
+        match marker {
+            0x01 | 0xd0..=0xd7 => continue,
+            // End of image or start of scan before a frame header: malformed.
+            0xd9 | 0xda | 0x00 => return None,
+            _ => {}
+        }
+        let len = u16::from_be_bytes([*bytes.get(at)?, *bytes.get(at + 1)?]) as usize;
+        if len < 2 {
+            return None;
+        }
+        let sof = matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc);
+        if sof {
+            let header = bytes.get(at + 2..at + 7)?;
+            let height = u16::from_be_bytes([header[1], header[2]]) as u32;
+            let width = u16::from_be_bytes([header[3], header[4]]) as u32;
+            return Some([width, height]);
+        }
+        at = at.checked_add(len)?;
+    }
+}
+
+/// Whether a frame's header is within the bounds the peek decodes.
+fn frame_fits([width, height]: [u32; 2]) -> bool {
+    (1..=MAX_FRAME_SIDE).contains(&width) && (1..=MAX_FRAME_SIDE).contains(&height)
+}
 /// Pause before reading again after a failed or empty read of a stopped browser.
 const RETRY_S: f64 = 1.0;
 /// Text pasted into the page at once, in UTF-16 units as the server counts.
@@ -107,6 +161,44 @@ pub struct BrowserPeek {
     pub last_drag: [f32; 2],
     /// The area the frame fits into, in layout points.
     pub stage: [f32; 2],
+    /// A peek asked for before its agent was showing, such as a server's page opened
+    /// from the phone's server card: the agent's session and the page (`queuePeek`).
+    queued: Option<(String, String)>,
+    /// The phone's server card for the selected server terminal.
+    pub card: Option<ServerCard>,
+    card_reads: u64,
+    /// Every control call the client would send, for inline tests without a socket.
+    #[cfg(test)]
+    pub sent_log: Vec<(Control, Value)>,
+}
+
+/// A server opened on a phone (`PhoneServerCard.vue`): the agent that started it and,
+/// once its preview link is read, the page that opens in that agent's browser.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ServerCard {
+    pub pty: String,
+    pub owner_session: String,
+    pub owner_label: String,
+    /// The server's port, which pairs it with the owner's preview link.
+    pub port: Option<String>,
+    /// The owner can show the page in its own browser.
+    pub browser: bool,
+    pub url: Option<String>,
+}
+
+/// A URL's explicit port, as `new URL(url).port` gives it (`linkPort`).
+pub fn link_port(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let (host, port) = authority.rsplit_once(':')?;
+    (!host.is_empty()
+        && !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && !port.contains(']'))
+    .then_some(port)
 }
 
 /// Agents on a paired host keep their browsers there (`hasBrowser`).
@@ -220,17 +312,25 @@ impl BrowserPeek {
 }
 
 impl AppState {
-    /// The agent whose browser the conversation can show: the selected local agent.
-    fn browser_owner(&self) -> Option<String> {
-        self.active_agent_process_id()
-            .filter(|id| has_browser(id))
-            .map(str::to_owned)
+    /// The process whose browser the page can show: the selected local agent in a
+    /// conversation, or the selected bot with its chat open (`BotPage.vue`).
+    pub fn browser_owner(&self) -> Option<String> {
+        let process = match self.tab {
+            Tab::Conversation => self.active_agent_process_id(),
+            // A phone shows the bot picker in place of the chat while it is open.
+            Tab::Bots if !(self.bots.picker_open && self.startup.phone.get() == Some(true)) => self
+                .bots
+                .selected()
+                .and_then(|bot| bot.process_id.as_deref()),
+            _ => None,
+        };
+        process.filter(|id| has_browser(id)).map(str::to_owned)
     }
 
-    /// The selected agent's browser state, for its chip.
+    /// The shown agent's or bot's browser state, for its chip.
     pub fn browser_state(&self) -> Option<&BrowserState> {
-        let owner = self.active_agent_process_id()?;
-        (self.browser.watched.as_deref() == Some(owner))
+        let owner = self.browser_owner()?;
+        (self.browser.watched.as_deref() == Some(owner.as_str()))
             .then_some(self.browser.state.as_ref())
             .flatten()
     }
@@ -266,11 +366,7 @@ impl AppState {
     pub(crate) fn browser_follow(&mut self) -> bool {
         let owner = self.browser_owner();
         let mut changed = false;
-        // The peek lives in the conversation; leaving it stops the stream.
-        if self.browser.process.is_some() && self.tab != Tab::Conversation {
-            self.close_browser_peek();
-            changed = true;
-        }
+        // The peek lives beside its agent or bot; leaving them stops the stream.
         if self.browser.process.is_some() && self.browser.process != owner {
             self.close_browser_peek();
             changed = true;
@@ -286,7 +382,123 @@ impl AppState {
             self.browser_watch();
             changed = true;
         }
+        // A peek queued for an agent opens when that agent's conversation shows,
+        // and is forgotten if another agent shows first.
+        if self.tab == Tab::Conversation
+            && let Some(selected) = self.selected_session_id.clone()
+            && let Some((session, url)) = self.browser.queued.take()
+            && session == selected
+            && owner.is_some()
+        {
+            self.open_browser_peek(Some(url));
+            changed = true;
+        }
         changed
+    }
+
+    /// The phone server card's page: open it beside the agent that started the server
+    /// (`openPage` in `PhoneServerCard.vue`). Only the user's tap calls this.
+    pub fn open_server_card_page(&mut self) {
+        let Some(card) = self.browser.card.clone() else {
+            return;
+        };
+        let Some(url) = card.url.filter(|_| card.browser) else {
+            return;
+        };
+        self.browser.queued = Some((card.owner_session.clone(), url));
+        self.select_session(&card.owner_session);
+    }
+
+    /// Follow the selected server terminal on a phone and read its owner's preview
+    /// links once. Returns whether the card changed.
+    fn browser_card_sync(&mut self) -> bool {
+        let phone = self.startup.phone.get() == Some(true);
+        let next = phone
+            .then_some(())
+            .filter(|_| self.tab == Tab::Terminal)
+            .and_then(|_| self.selected_pty_id.as_deref())
+            .and_then(|pty| {
+                let process = self.processes.iter().find(|p| p.pty_process_id == pty)?;
+                let owner = process.owner_process_id.as_deref()?;
+                let session = self
+                    .sessions
+                    .iter()
+                    .find(|s| s.process_id == owner && s.project_id == process.project_id)?;
+                Some(ServerCard {
+                    pty: pty.to_owned(),
+                    owner_session: session.id.clone(),
+                    owner_label: if session.title.is_empty() {
+                        session.harness.clone()
+                    } else {
+                        session.title.clone()
+                    },
+                    port: crate::state::palette::command_port(&process.command).map(str::to_owned),
+                    browser: has_browser(owner),
+                    url: None,
+                })
+            });
+        let same = match (&self.browser.card, &next) {
+            (Some(a), Some(b)) => a.pty == b.pty && a.owner_session == b.owner_session,
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return false;
+        }
+        self.browser.card_reads = self.browser.card_reads.wrapping_add(1);
+        self.browser.card = next;
+        self.read_server_card();
+        true
+    }
+
+    fn read_server_card(&mut self) {
+        let Some(card) = &self.browser.card else {
+            return;
+        };
+        if self.conn != ConnState::Live || !card.browser || card.port.is_none() {
+            return;
+        }
+        let Some(project) = self
+            .sessions
+            .iter()
+            .find(|s| s.id == card.owner_session)
+            .map(|s| s.project_id.clone())
+        else {
+            return;
+        };
+        let Some(net) = &self.net else {
+            return;
+        };
+        net.send(NetCommand::HttpPost {
+            id: format!("browser:card:{}:{}", self.browser.card_reads, card.pty),
+            path: format!(
+                "/api/projects/{}/context/session_context",
+                url_encode_component(&project)
+            ),
+            body: Some(json!({ "session_id": card.owner_session, "limit": 100 })),
+        });
+    }
+
+    fn browser_card_reply(&mut self, serial: u64, pty: &str, ok: bool, result: Option<Value>) {
+        if serial != self.browser.card_reads {
+            return;
+        }
+        let Some(card) = self.browser.card.as_mut().filter(|card| card.pty == pty) else {
+            return;
+        };
+        let context = result.filter(|_| ok).and_then(|value| {
+            serde_json::from_value::<patterm_protocol::context::SessionContext>(value).ok()
+        });
+        let Some(context) = context.filter(|c| c.session_id == card.owner_session) else {
+            return;
+        };
+        card.url = context
+            .references
+            .items
+            .iter()
+            .filter(|link| link.resource_type == "preview")
+            .find(|link| link_port(&link.url) == card.port.as_deref())
+            .map(|link| link.url.clone());
     }
 
     /// Read the watched agent's browser state, coalescing reads already in flight.
@@ -375,6 +587,7 @@ impl AppState {
     /// Timers and decoded frames. Returns whether the view needs a new frame.
     pub(crate) fn browser_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
         let mut changed = self.browser_follow();
+        changed |= self.browser_card_sync();
         if let Some(delay) = self.browser.frame_retry_after.take() {
             self.browser.frame_retry_at = Some(now + delay);
         }
@@ -388,9 +601,9 @@ impl AppState {
         }
         if let Some((image, _)) = &self.browser.incoming {
             if let Some(error) = image.error() {
-                // Native builds without a JPEG decoder land here: stop streaming.
+                // A frame the decoder refused: stop streaming rather than retry it.
                 self.browser.frame_error = Some(format!(
-                    "This build cannot show the browser's frames ({error})."
+                    "Patterm cannot show this browser's frames ({error})."
                 ));
                 self.browser.incoming = None;
                 changed = true;
@@ -429,6 +642,7 @@ impl AppState {
             "state" => self.browser_state_reply(serial, process, ok, result),
             "frame" => self.browser_frame_reply(serial, process, ok, result),
             "control" => self.browser_control_reply(serial, process, ok, error),
+            "card" => self.browser_card_reply(serial, process, ok, result),
             _ => {}
         }
     }
@@ -468,7 +682,15 @@ impl AppState {
             self.browser.frame_retry_after = Some(RETRY_S);
             return;
         };
-        let Some(data) = frame.data.filter(|data| data.len() <= MAX_FRAME_BASE64) else {
+        if frame
+            .data
+            .as_ref()
+            .is_some_and(|data| data.len() > MAX_FRAME_BASE64)
+        {
+            self.browser_frame_refused("too large");
+            return;
+        }
+        let Some(data) = frame.data else {
             if !self.browser.state.as_ref().is_some_and(|s| s.running) {
                 self.browser.frame = None;
                 self.browser.frame_retry_after = Some(RETRY_S);
@@ -483,17 +705,34 @@ impl AppState {
             return;
         }
         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) else {
-            self.browser.frame_retry_after = Some(RETRY_S);
+            self.browser_frame_refused("not base64");
             return;
         };
+        // Only a JPEG whose header is in bounds reaches the decoder, which checks again.
+        let Some(pixels) = jpeg_size(&bytes) else {
+            self.browser_frame_refused("not a JPEG");
+            return;
+        };
+        if !frame_fits(pixels) {
+            self.browser_frame_refused("too large");
+            return;
+        }
         self.browser.seq = frame.seq;
         let size = [
-            frame.width.unwrap_or(1).max(1),
-            frame.height.unwrap_or(1).max(1),
+            frame.width.unwrap_or(pixels[0]).clamp(1, MAX_PAGE_SIDE),
+            frame.height.unwrap_or(pixels[1]).clamp(1, MAX_PAGE_SIDE),
         ];
-        let image = self.images.load_mime(bytes, "image/jpeg", 0.0, 1.0);
+        let image = self.images.load_with_limits(bytes, FRAME_LIMITS);
         // The next read waits until this frame decodes (`browser_poll`).
         self.browser.incoming = Some((image, size));
+    }
+
+    /// A frame the peek will not decode stops the stream until the peek opens again.
+    fn browser_frame_refused(&mut self, why: &str) {
+        self.browser.incoming = None;
+        self.browser.frame_error = Some(format!(
+            "Patterm cannot show this browser's frames ({why})."
+        ));
     }
 
     fn browser_control_reply(
@@ -571,14 +810,18 @@ impl AppState {
         let Some(next) = self.browser.queue.pop_front() else {
             return;
         };
-        let Some(net) = &self.net else {
-            self.browser.queue.clear();
-            return;
-        };
         let mut arguments = next.arguments;
         if let Some(object) = arguments.as_object_mut() {
             object.insert("process_id".into(), Value::String(process.clone()));
         }
+        #[cfg(test)]
+        self.browser
+            .sent_log
+            .push((next.control, arguments.clone()));
+        let Some(net) = &self.net else {
+            self.browser.queue.clear();
+            return;
+        };
         // Each call has its own serial, never reused, so a late reply cannot settle a newer one.
         self.browser.sent = self.browser.sent.wrapping_add(1);
         let serial = self.browser.sent;
@@ -615,7 +858,11 @@ impl AppState {
     }
 
     /// One input event for the watched tab.
+    /// Input goes only to a page the user can see: never before a frame is on screen.
     pub fn browser_input(&mut self, input: BrowserInput, droppable: bool) -> bool {
+        if self.browser.frame.is_none() {
+            return false;
+        }
         let Ok(input) = serde_json::to_value(input) else {
             return false;
         };
@@ -708,6 +955,98 @@ mod tests {
         assert_eq!(placeholder(Some(&state)), "Waiting for the page…");
     }
 
+    /// The parity fixture's synthetic 16 × 12 JPEG.
+    const FIXTURE_JPEG: &str = "/9j/4AAQSkZJRgABAgAAAQABAAD//gAPTGF2YzYzLjEuMTAyAP/bAEMACBQUFxQXGxsbGxsbIB4gISEhICAgICEhISQkJCoqKiQkJCEhJCQoKCoqLi8uKysqKy8vMjIyPDw5OUZGSFZWZ//EAEwAAQEAAAAAAAAAAAAAAAAAAAAGAQEBAAAAAAAAAAAAAAAAAAAFBhABAAAAAAAAAAAAAAAAAAAAABEBAAAAAAAAAAAAAAAAAAAAAP/AABEIAAwAEAMBIgACEQADEQD/2gAMAwEAAhEDEQA/AJsBRAX/2Q==";
+
+    fn fixture_bytes() -> Vec<u8> {
+        base64::engine::general_purpose::STANDARD
+            .decode(FIXTURE_JPEG)
+            .unwrap()
+    }
+
+    /// The fixture with its start-of-frame header claiming `width` × `height`.
+    fn resized(width: u16, height: u16) -> Vec<u8> {
+        let mut bytes = fixture_bytes();
+        let sof = bytes
+            .windows(2)
+            .position(|w| w == [0xff, 0xc0])
+            .expect("SOF0");
+        bytes[sof + 5..sof + 7].copy_from_slice(&height.to_be_bytes());
+        bytes[sof + 7..sof + 9].copy_from_slice(&width.to_be_bytes());
+        bytes
+    }
+
+    #[test]
+    fn frame_headers_are_read_and_bounded_before_decoding() {
+        assert_eq!(jpeg_size(&fixture_bytes()), Some([16, 12]));
+        assert!(frame_fits([16, 12]));
+        assert_eq!(jpeg_size(&resized(5000, 10)), Some([5000, 10]));
+        assert!(!frame_fits([5000, 10]));
+        assert!(!frame_fits([0, 10]));
+        // Not a JPEG, truncated, or a scan before any frame header.
+        assert_eq!(jpeg_size(b"\x89PNG\r\n\x1a\n"), None);
+        assert_eq!(jpeg_size(&fixture_bytes()[..40]), None);
+        assert_eq!(jpeg_size(&[0xff, 0xd8, 0xff, 0xda, 0x00, 0x02]), None);
+        assert_eq!(jpeg_size(&[0xff, 0xd8, 0xff, 0xe0, 0x00, 0x00]), None);
+        assert_eq!(jpeg_size(&[]), None);
+    }
+
+    /// Native builds decode the screencast's JPEGs within the frame limits; the decoder
+    /// refuses a header past them even if one got through.
+    #[test]
+    fn native_frames_decode_within_limits() {
+        let app = AppState::demo();
+        let image = app.images.load_with_limits(fixture_bytes(), FRAME_LIMITS);
+        assert_eq!(image.wait().ok(), Some([16, 12]));
+        let oversized = app.images.load_with_limits(resized(5000, 10), FRAME_LIMITS);
+        assert!(oversized.wait().is_err(), "the decoder bounds the side too");
+    }
+
+    /// Malformed, oversized and non-JPEG frames stop the stream with a message
+    /// instead of reaching the decoder or retrying in a loop.
+    #[test]
+    fn refused_frames_stop_the_stream() {
+        let engine = base64::engine::general_purpose::STANDARD;
+        let cases = [
+            ("not base64", json!("%%%")),
+            (
+                "not a JPEG",
+                json!(engine.encode(b"<svg xmlns='http://www.w3.org/2000/svg'/>")),
+            ),
+            ("too large", json!(engine.encode(resized(4097, 12)))),
+            ("too large", json!("A".repeat(MAX_FRAME_BASE64 + 4))),
+        ];
+        for (why, data) in cases {
+            let mut app = AppState::demo();
+            app.tab = Tab::Conversation;
+            let process = app
+                .active_agent_process_id()
+                .expect("demo agent")
+                .to_owned();
+            app.open_browser_peek(None);
+            let epoch = app.browser.epoch;
+            app.browser_on_net_reply(
+                &format!("browser:frame:{epoch}:{process}"),
+                true,
+                Some(json!({ "seq": 1, "data": data })),
+                None,
+            );
+            assert!(app.browser.incoming.is_none(), "{why}");
+            assert_eq!(app.browser.seq, 0, "{why}");
+            assert!(
+                app.browser
+                    .frame_error
+                    .as_deref()
+                    .is_some_and(|e| e.contains(why)),
+                "{why}"
+            );
+            assert!(
+                app.browser.frame_retry_after.is_none(),
+                "{why}: no retry loop"
+            );
+        }
+    }
+
     fn state_json(help_at: Option<&str>) -> Value {
         json!({
             "running": true, "headed": false, "version": "140",
@@ -787,7 +1126,8 @@ mod tests {
         // Frames from an older stream epoch, or no newer than the one shown, are dropped.
         let epoch = app.browser.epoch;
         app.browser.seq = 9;
-        let frame = |seq: u64| json!({ "seq": seq, "data": "AAAA", "width": 800, "height": 600 });
+        let frame =
+            |seq: u64| json!({ "seq": seq, "data": FIXTURE_JPEG, "width": 800, "height": 600 });
         app.browser_on_net_reply(
             &format!("browser:frame:{}:{process}", epoch.wrapping_sub(1)),
             true,
@@ -829,5 +1169,114 @@ mod tests {
         app.open_browser_peek(None);
         assert!(!app.browser_send(Control::Navigate, json!({ "url": "https://a.test" }), false));
         assert!(app.browser.queue.is_empty());
+    }
+
+    #[test]
+    fn link_ports_match_url_port() {
+        assert_eq!(link_port("http://localhost:5173/app"), Some("5173"));
+        assert_eq!(link_port("http://[::1]:8080"), Some("8080"));
+        assert_eq!(link_port("https://example.test/"), None);
+        assert_eq!(link_port("http://[::1]"), None);
+        assert_eq!(link_port("not a url"), None);
+    }
+
+    /// The selected bot's chat owns its browser; other pages own none, which closes the peek.
+    #[test]
+    fn bots_own_their_browser_and_other_pages_close_it() {
+        let mut app = AppState::demo();
+        app.tab = Tab::Bots;
+        let bot = app
+            .bots
+            .selected()
+            .and_then(|bot| bot.process_id.clone())
+            .filter(|id| has_browser(id));
+        assert_eq!(app.browser_owner(), bot);
+        app.tab = Tab::Conversation;
+        let agent = app.browser_owner().expect("demo agent");
+        app.open_browser_peek(None);
+        assert_eq!(app.browser.process.as_deref(), Some(agent.as_str()));
+        app.tab = Tab::Terminal;
+        assert!(app.browser_owner().is_none());
+        app.browser_follow();
+        assert!(
+            app.browser.process.is_none(),
+            "leaving the agent closes the peek"
+        );
+    }
+
+    /// A phone's server card pairs the server with its owner's preview link by port, and
+    /// its tap opens that page beside the owner, once that agent shows.
+    #[test]
+    fn phone_server_card_opens_the_page_beside_its_agent() {
+        let mut app = AppState::demo();
+        app.startup.phone.set(Some(true));
+        let owner = app
+            .processes
+            .iter()
+            .find(|p| p.pty_process_id == "pty_1")
+            .and_then(|p| p.owner_process_id.clone())
+            .expect("demo server owner");
+        let session = app
+            .sessions
+            .iter()
+            .find(|s| s.process_id == owner)
+            .map(|s| s.id.clone())
+            .expect("owner session");
+        for process in &mut app.processes {
+            if process.pty_process_id == "pty_1" {
+                process.command = "pnpm dev --port 5173".into();
+            }
+        }
+        app.tab = Tab::Terminal;
+        app.selected_pty_id = Some("pty_1".into());
+        assert!(app.browser_card_sync());
+        let card = app.browser.card.clone().expect("card");
+        assert_eq!(card.owner_session, session);
+        assert_eq!(card.port.as_deref(), Some("5173"));
+        assert!(card.browser && card.url.is_none());
+        let link = |url: &str, kind: &str| {
+            json!({ "id": url, "project_id": "p", "url": url, "provider": "generic", "resource_type": kind,
+                "external_id": null, "identifier": null, "title": null, "revision": 1,
+                "created_at": "t", "updated_at": "t" })
+        };
+        let empty = json!({ "items": [], "total": 0 });
+        let context = json!({
+            "session_id": session, "todos": empty, "scratchpads": empty, "worktrees": empty,
+            "references": { "items": [link("https://docs.test/", "generic"), link("http://localhost:9999/", "preview"),
+                link("http://localhost:5173/", "preview")], "total": 3 },
+        });
+        let reads = app.browser.card_reads;
+        app.browser_on_net_reply(
+            &format!("browser:card:{}:pty_1", reads.wrapping_sub(1)),
+            true,
+            Some(context.clone()),
+            None,
+        );
+        assert!(
+            app.browser.card.as_ref().unwrap().url.is_none(),
+            "an older read is dropped"
+        );
+        app.browser_on_net_reply(
+            &format!("browser:card:{reads}:pty_1"),
+            true,
+            Some(context),
+            None,
+        );
+        assert_eq!(
+            app.browser.card.as_ref().unwrap().url.as_deref(),
+            Some("http://localhost:5173/")
+        );
+
+        app.open_server_card_page();
+        assert_eq!(app.tab, Tab::Conversation);
+        assert_eq!(app.selected_session_id.as_deref(), Some(session.as_str()));
+        app.browser_follow();
+        assert_eq!(app.browser.process.as_deref(), Some(owner.as_str()));
+        assert_eq!(
+            app.browser.open_url.as_deref(),
+            Some("http://localhost:5173/"),
+            "opens once live"
+        );
+        assert!(app.browser.queued.is_none());
     }
 }
