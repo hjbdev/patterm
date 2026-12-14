@@ -1,0 +1,833 @@
+//! An agent's managed browser, watched and steered from the conversation
+//! (`PeekBrowser.vue`, `lib/browser.ts`).
+//!
+//! The peek belongs to one agent process. Its state comes from
+//! `GET /api/browser/{process_id}/state`, read again on every `browser` change
+//! topic. Frames are long-polled one at a time from `/frame?after=seq`, so a slow
+//! connection gets fewer frames rather than a backlog. Only the newest decoded
+//! frame is kept; nothing is written to disk.
+//!
+//! Acting in the browser changes what every viewer sees, so it goes over the
+//! socket as the agent's controller (`patterm:browser:*`), one call at a time, and
+//! only on the user's own gesture. Closing the peek, switching agents, losing
+//! the socket or any failed call drops what has not been sent rather than
+//! sending it late. Nothing here acts in the browser on its own: an agent's
+//! request for help only opens the peek.
+
+use std::collections::{HashSet, VecDeque};
+
+use base64::Engine as _;
+use patterm_protocol::browser::{
+    BrowserFrame, BrowserInput, BrowserState, BrowserTab, ChromeInstallState,
+};
+use rune::{Image, TextEdit};
+use rune_kit::SelectState;
+use serde_json::{Value, json};
+
+use super::{AppState, ConnState, Tab, url_encode_component};
+use crate::net::NetCommand;
+
+/// Calls that may wait to be sent; pointer moves and scrolling give way first.
+const MAX_PENDING: usize = 24;
+const MAX_DROPPABLE: usize = 6;
+/// A frame larger than this is refused before decoding.
+const MAX_FRAME_BASE64: usize = (8 * 1024 * 1024 / 3) * 4;
+/// Pause before reading again after a failed or empty read of a stopped browser.
+const RETRY_S: f64 = 1.0;
+/// Text pasted into the page at once, in UTF-16 units as the server counts.
+const MAX_PASTE_UNITS: usize = 10_000;
+
+/// The socket channels for acting in the browser (`CONTROL_CHANNELS` in `lib/browser.ts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Control {
+    Input,
+    Navigate,
+    SelectTab,
+    HelpDone,
+    HelpDecline,
+}
+
+impl Control {
+    pub fn channel(self) -> &'static str {
+        match self {
+            Self::Input => "patterm:browser:input",
+            Self::Navigate => "patterm:browser:navigate",
+            Self::SelectTab => "patterm:browser:select-tab",
+            Self::HelpDone => "patterm:browser:help-done",
+            Self::HelpDecline => "patterm:browser:help-decline",
+        }
+    }
+}
+
+struct Queued {
+    control: Control,
+    arguments: Value,
+    droppable: bool,
+}
+
+/// The peek's state. `process` names the agent it shows; every request carries
+/// the epoch it was made in, and a reply from an older epoch or another
+/// process is dropped.
+#[derive(Default)]
+pub struct BrowserPeek {
+    /// The agent process whose browser the peek shows, while open.
+    pub process: Option<String>,
+    /// The agent process the state below belongs to, open or not, for the chip.
+    pub watched: Option<String>,
+    pub state: Option<BrowserState>,
+    /// A page to open once the peek is showing, such as a server's preview.
+    pub open_url: Option<String>,
+    pub address: TextEdit,
+    /// The address last copied from the active tab, so typing is not overwritten.
+    synced_address: String,
+    pub tabs_select: SelectState,
+    pub error: Option<String>,
+    pub finishing: bool,
+    /// The decoded frame on screen and its page size in CSS pixels.
+    pub frame: Option<Image>,
+    pub frame_size: [u32; 2],
+    /// A frame still decoding; it replaces `frame` once ready.
+    incoming: Option<(Image, [u32; 2])>,
+    pub frame_error: Option<String>,
+    seq: u64,
+    epoch: u64,
+    state_reads: u64,
+    state_in_flight: bool,
+    state_dirty: bool,
+    frame_in_flight: bool,
+    frame_retry_at: Option<f64>,
+    frame_retry_after: Option<f64>,
+    queue: VecDeque<Queued>,
+    sending: Option<u64>,
+    sent: u64,
+    /// Help requests that already opened the peek, as `process:requestedAt`.
+    shown_help: HashSet<String>,
+    /// The touch drag in progress scrolls rather than clicks.
+    pub touch_scrolling: bool,
+    pub last_drag: [f32; 2],
+    /// The area the frame fits into, in layout points.
+    pub stage: [f32; 2],
+}
+
+/// Agents on a paired host keep their browsers there (`hasBrowser`).
+pub fn has_browser(process_id: &str) -> bool {
+    !process_id.is_empty() && !process_id.contains(':')
+}
+
+/// What the user typed, as the page to open: an address without a scheme opens over
+/// https, or http for loopback (`go()` in `PeekBrowser.vue`).
+pub fn normalise_address(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let scheme = value.split_once("://").is_some_and(|(scheme, _)| {
+        let mut chars = scheme.chars();
+        chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
+    });
+    if scheme {
+        return Some(value.to_owned());
+    }
+    let local =
+        value.starts_with("localhost") || value.starts_with("127.") || value.starts_with("[::1]");
+    Some(format!(
+        "{}://{value}",
+        if local { "http" } else { "https" }
+    ))
+}
+
+/// A tab's address without its scheme or trailing slash (`shortUrl`).
+pub fn short_url(url: &str) -> &str {
+    let url = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    url.strip_suffix('/').unwrap_or(url)
+}
+
+/// The line shown in place of a frame (`placeholder` in `PeekBrowser.vue`).
+pub fn placeholder(state: Option<&BrowserState>) -> String {
+    let running = state.is_some_and(|s| s.running);
+    match state.map(|s| &s.install) {
+        Some(ChromeInstallState::Downloading { version, received_bytes, total_bytes }) => {
+            let percent = if *total_bytes > 0 { received_bytes.saturating_mul(100) / total_bytes } else { 0 };
+            format!("Downloading Chrome {version}… {percent}%")
+        }
+        Some(ChromeInstallState::Extracting { version }) => format!("Installing Chrome {version}…"),
+        Some(ChromeInstallState::Error { error }) if !running => {
+            format!("Chrome could not be installed: {error}")
+        }
+        _ if running => "Waiting for the page…".into(),
+        _ => "This agent has no browser open. Enter an address to open one, or the agent opens it with browser_open.".into(),
+    }
+}
+
+impl BrowserPeek {
+    pub fn is_open(&self) -> bool {
+        self.process.is_some()
+    }
+
+    pub fn active_tab(&self) -> Option<&BrowserTab> {
+        let state = self.state.as_ref()?;
+        let active = state.active_target_id.as_deref()?;
+        state.tabs.iter().find(|tab| tab.target_id == active)
+    }
+
+    /// The active tab's address when it is a web page, for opening elsewhere.
+    pub fn page_url(&self) -> Option<&str> {
+        let url = self.active_tab()?.url.as_str();
+        (url.starts_with("http://") || url.starts_with("https://")).then_some(url)
+    }
+
+    /// Whether a frame is on screen.
+    pub fn showing(&self) -> bool {
+        self.frame.is_some()
+    }
+
+    /// Drop everything tied to the current agent or epoch.
+    fn reset_stream(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.queue.clear();
+        self.sending = None;
+        self.frame = None;
+        self.incoming = None;
+        self.frame_error = None;
+        self.frame_size = [1, 1];
+        self.seq = 0;
+        self.frame_in_flight = false;
+        self.frame_retry_at = None;
+        self.frame_retry_after = None;
+        self.finishing = false;
+        self.touch_scrolling = false;
+    }
+
+    /// Copy the active tab's address into the field unless the user has typed in it.
+    fn sync_address(&mut self) {
+        let url = self
+            .active_tab()
+            .map(|tab| tab.url.clone())
+            .filter(|url| url != "about:blank")
+            .unwrap_or_default();
+        if url == self.synced_address {
+            return;
+        }
+        if self.address.text == self.synced_address {
+            self.address = TextEdit::new(url.clone());
+        }
+        self.synced_address = url;
+    }
+}
+
+impl AppState {
+    /// The agent whose browser the conversation can show: the selected local agent.
+    fn browser_owner(&self) -> Option<String> {
+        self.active_agent_process_id()
+            .filter(|id| has_browser(id))
+            .map(str::to_owned)
+    }
+
+    /// The selected agent's browser state, for its chip.
+    pub fn browser_state(&self) -> Option<&BrowserState> {
+        let owner = self.active_agent_process_id()?;
+        (self.browser.watched.as_deref() == Some(owner))
+            .then_some(self.browser.state.as_ref())
+            .flatten()
+    }
+
+    /// Open the peek on the selected agent's browser, optionally on `url`
+    /// (a server's page, from the user's own click).
+    pub fn open_browser_peek(&mut self, url: Option<String>) {
+        let Some(owner) = self.browser_owner() else {
+            return;
+        };
+        if self.browser.process.as_deref() != Some(&owner) {
+            self.browser.reset_stream();
+            self.browser.error = None;
+            self.browser.process = Some(owner);
+        }
+        self.browser.open_url = url;
+        self.browser_watch();
+        self.request_browser_frame();
+        self.flush_browser_open_url();
+    }
+
+    /// Close the peek. Input not yet sent is dropped; the stream stops.
+    pub fn close_browser_peek(&mut self) {
+        if self.browser.process.take().is_some() {
+            self.browser.reset_stream();
+            self.browser.error = None;
+            self.browser.open_url = None;
+        }
+    }
+
+    /// Follow the selected agent: a switch closes the peek and reads the new
+    /// agent's state for its chip. Returns whether anything changed.
+    pub(crate) fn browser_follow(&mut self) -> bool {
+        let owner = self.browser_owner();
+        let mut changed = false;
+        // The peek lives in the conversation; leaving it stops the stream.
+        if self.browser.process.is_some() && self.tab != Tab::Conversation {
+            self.close_browser_peek();
+            changed = true;
+        }
+        if self.browser.process.is_some() && self.browser.process != owner {
+            self.close_browser_peek();
+            changed = true;
+        }
+        if self.browser.watched != owner {
+            self.browser.watched = owner;
+            self.browser.state = None;
+            self.browser.state_dirty = false;
+            self.browser.state_reads = self.browser.state_reads.wrapping_add(1);
+            self.browser.state_in_flight = false;
+            self.browser.address = TextEdit::new("");
+            self.browser.synced_address.clear();
+            self.browser_watch();
+            changed = true;
+        }
+        changed
+    }
+
+    /// Read the watched agent's browser state, coalescing reads already in flight.
+    fn browser_watch(&mut self) {
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let Some(process) = self.browser.watched.clone() else {
+            return;
+        };
+        let Some(net) = &self.net else { return };
+        if self.browser.state_in_flight {
+            self.browser.state_dirty = true;
+            return;
+        }
+        self.browser.state_reads = self.browser.state_reads.wrapping_add(1);
+        self.browser.state_in_flight = true;
+        self.browser.state_dirty = false;
+        net.send(NetCommand::HttpGet {
+            id: format!("browser:state:{}:{process}", self.browser.state_reads),
+            path: format!("/api/browser/{}/state", url_encode_component(&process)),
+        });
+    }
+
+    /// Ask for the next frame while the peek is open and none is outstanding.
+    fn request_browser_frame(&mut self) {
+        if self.conn != ConnState::Live
+            || self.browser.frame_in_flight
+            || self.browser.frame_retry_at.is_some()
+            || self.browser.frame_retry_after.is_some()
+            || self.browser.frame_error.is_some()
+        {
+            return;
+        }
+        let Some(process) = self.browser.process.clone() else {
+            return;
+        };
+        let Some(net) = &self.net else { return };
+        self.browser.frame_in_flight = true;
+        net.send(NetCommand::HttpGet {
+            id: format!("browser:frame:{}:{process}", self.browser.epoch),
+            path: format!(
+                "/api/browser/{}/frame?after={}",
+                url_encode_component(&process),
+                self.browser.seq
+            ),
+        });
+    }
+
+    /// Open the page the peek was asked to show, once.
+    fn flush_browser_open_url(&mut self) {
+        if self.conn != ConnState::Live {
+            return;
+        }
+        if let Some(url) = self.browser.open_url.take() {
+            self.browser_send(Control::Navigate, json!({ "url": url }), false);
+        }
+    }
+
+    /// `data-changed` with the `browser` topic reads the state again.
+    pub(crate) fn browser_on_data_changed(&mut self, payload: &Value) {
+        let browser = payload
+            .get("topics")
+            .and_then(Value::as_array)
+            .is_some_and(|topics| topics.iter().any(|t| t == "browser"));
+        if browser {
+            self.browser_watch();
+        }
+    }
+
+    /// The socket closed: every request in flight is gone and nothing queued is sent.
+    pub(crate) fn browser_on_disconnect(&mut self) {
+        let open = self.browser.process.clone();
+        self.browser.reset_stream();
+        self.browser.state_in_flight = false;
+        self.browser.state_dirty = false;
+        self.browser.process = open;
+    }
+
+    /// The socket is back: read the state and resume the stream.
+    pub(crate) fn browser_on_connected(&mut self) {
+        self.browser_watch();
+        self.request_browser_frame();
+    }
+
+    /// Timers and decoded frames. Returns whether the view needs a new frame.
+    pub(crate) fn browser_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
+        let mut changed = self.browser_follow();
+        if let Some(delay) = self.browser.frame_retry_after.take() {
+            self.browser.frame_retry_at = Some(now + delay);
+        }
+        if let Some(at) = self.browser.frame_retry_at {
+            if now >= at {
+                self.browser.frame_retry_at = None;
+                self.request_browser_frame();
+            } else {
+                tx.wake_after(std::time::Duration::from_secs_f64((at - now).max(0.05)));
+            }
+        }
+        if let Some((image, _)) = &self.browser.incoming {
+            if let Some(error) = image.error() {
+                // Native builds without a JPEG decoder land here: stop streaming.
+                self.browser.frame_error = Some(format!(
+                    "This build cannot show the browser's frames ({error})."
+                ));
+                self.browser.incoming = None;
+                changed = true;
+            } else if image.is_ready() {
+                let (image, size) = self.browser.incoming.take().expect("checked above");
+                self.browser.frame = Some(image);
+                self.browser.frame_size = size;
+                self.request_browser_frame();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Route a reply whose id starts with `browser:`.
+    pub(crate) fn browser_on_net_reply(
+        &mut self,
+        id: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        let Some(rest) = id.strip_prefix("browser:") else {
+            return;
+        };
+        let Some((kind, rest)) = rest.split_once(':') else {
+            return;
+        };
+        let Some((serial, process)) = rest.split_once(':') else {
+            return;
+        };
+        let Ok(serial) = serial.parse::<u64>() else {
+            return;
+        };
+        match kind {
+            "state" => self.browser_state_reply(serial, process, ok, result),
+            "frame" => self.browser_frame_reply(serial, process, ok, result),
+            "control" => self.browser_control_reply(serial, process, ok, error),
+            _ => {}
+        }
+    }
+
+    fn browser_state_reply(&mut self, serial: u64, process: &str, ok: bool, result: Option<Value>) {
+        if serial != self.browser.state_reads || self.browser.watched.as_deref() != Some(process) {
+            return;
+        }
+        self.browser.state_in_flight = false;
+        let state = result
+            .filter(|_| ok)
+            .and_then(|value| serde_json::from_value::<BrowserState>(value).ok());
+        self.browser.state = state;
+        self.browser.sync_address();
+        // An agent asking for the user opens its browser once per request, so
+        // closing it sticks (`TerminalPage.vue`). Opening only shows it.
+        if let Some(help) = self.browser.state.as_ref().and_then(|s| s.help.as_ref()) {
+            let key = format!("{process}:{}", help.requested_at);
+            if self.browser.shown_help.insert(key) && self.browser.process.is_none() {
+                self.open_browser_peek(None);
+            }
+        }
+        if self.browser.state_dirty {
+            self.browser_watch();
+        }
+    }
+
+    fn browser_frame_reply(&mut self, epoch: u64, process: &str, ok: bool, result: Option<Value>) {
+        if epoch != self.browser.epoch || self.browser.process.as_deref() != Some(process) {
+            return;
+        }
+        self.browser.frame_in_flight = false;
+        let frame = result
+            .filter(|_| ok)
+            .and_then(|value| serde_json::from_value::<BrowserFrame>(value).ok());
+        let Some(frame) = frame else {
+            self.browser.frame_retry_after = Some(RETRY_S);
+            return;
+        };
+        let Some(data) = frame.data.filter(|data| data.len() <= MAX_FRAME_BASE64) else {
+            if !self.browser.state.as_ref().is_some_and(|s| s.running) {
+                self.browser.frame = None;
+                self.browser.frame_retry_after = Some(RETRY_S);
+            } else {
+                self.request_browser_frame();
+            }
+            return;
+        };
+        // A frame no newer than the one shown is a stale or repeated reply.
+        if frame.seq <= self.browser.seq {
+            self.request_browser_frame();
+            return;
+        }
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data.as_bytes()) else {
+            self.browser.frame_retry_after = Some(RETRY_S);
+            return;
+        };
+        self.browser.seq = frame.seq;
+        let size = [
+            frame.width.unwrap_or(1).max(1),
+            frame.height.unwrap_or(1).max(1),
+        ];
+        let image = self.images.load_mime(bytes, "image/jpeg", 0.0, 1.0);
+        // The next read waits until this frame decodes (`browser_poll`).
+        self.browser.incoming = Some((image, size));
+    }
+
+    fn browser_control_reply(
+        &mut self,
+        serial: u64,
+        process: &str,
+        ok: bool,
+        error: Option<String>,
+    ) {
+        if self.browser.sending != Some(serial) || self.browser.process.as_deref() != Some(process)
+        {
+            return;
+        }
+        self.browser.sending = None;
+        self.browser.finishing = false;
+        if ok {
+            self.browser.error = None;
+            self.browser_send_next();
+            return;
+        }
+        // A failed call drops everything queued behind it.
+        self.browser.queue.clear();
+        let message = error.unwrap_or_else(|| "The browser did not respond".into());
+        self.browser.error = Some(if message.contains("Take control") {
+            "Take control of this agent to use its browser.".into()
+        } else {
+            message
+        });
+    }
+
+    /// Queue one control call for the open peek's agent. Returns whether it was queued.
+    pub fn browser_send(&mut self, control: Control, arguments: Value, droppable: bool) -> bool {
+        if self.conn != ConnState::Live || self.browser.process.is_none() {
+            return false;
+        }
+        let pending = self.browser.queue.len() + usize::from(self.browser.sending.is_some());
+        if pending
+            >= if droppable {
+                MAX_DROPPABLE
+            } else {
+                MAX_PENDING
+            }
+        {
+            if !droppable {
+                self.browser.error =
+                    Some("The browser is slow to respond; that input was not sent.".into());
+            }
+            return false;
+        }
+        // A newer pointer move replaces one still waiting.
+        if droppable
+            && let Some(last) = self.browser.queue.back_mut()
+            && last.droppable
+            && is_move(&last.arguments)
+            && is_move(&arguments)
+        {
+            last.arguments = arguments;
+            return true;
+        }
+        self.browser.queue.push_back(Queued {
+            control,
+            arguments,
+            droppable,
+        });
+        if self.browser.sending.is_none() {
+            self.browser_send_next();
+        }
+        true
+    }
+
+    fn browser_send_next(&mut self) {
+        let Some(process) = self.browser.process.clone() else {
+            return;
+        };
+        let Some(next) = self.browser.queue.pop_front() else {
+            return;
+        };
+        let Some(net) = &self.net else {
+            self.browser.queue.clear();
+            return;
+        };
+        let mut arguments = next.arguments;
+        if let Some(object) = arguments.as_object_mut() {
+            object.insert("process_id".into(), Value::String(process.clone()));
+        }
+        // Each call has its own serial, never reused, so a late reply cannot settle a newer one.
+        self.browser.sent = self.browser.sent.wrapping_add(1);
+        let serial = self.browser.sent;
+        self.browser.sending = Some(serial);
+        net.send(NetCommand::Rpc {
+            id: format!("browser:control:{serial}:{process}"),
+            tool: next.control.channel().into(),
+            arguments,
+        });
+    }
+
+    /// Submit the address field (`go()`).
+    pub fn browser_go(&mut self) {
+        let Some(url) = normalise_address(&self.browser.address.text) else {
+            return;
+        };
+        self.browser_send(Control::Navigate, json!({ "url": url }), false);
+    }
+
+    pub fn browser_select_tab(&mut self, target_id: &str) {
+        self.browser_send(Control::SelectTab, json!({ "target_id": target_id }), false);
+    }
+
+    /// Done or Decline on the agent's request for help.
+    pub fn browser_finish_help(&mut self, done: bool) {
+        let control = if done {
+            Control::HelpDone
+        } else {
+            Control::HelpDecline
+        };
+        if self.browser_send(control, json!({}), false) {
+            self.browser.finishing = true;
+        }
+    }
+
+    /// One input event for the watched tab.
+    pub fn browser_input(&mut self, input: BrowserInput, droppable: bool) -> bool {
+        let Ok(input) = serde_json::to_value(input) else {
+            return false;
+        };
+        self.browser_send(Control::Input, json!({ "input": input }), droppable)
+    }
+
+    /// Pasted text, bounded as the server bounds it.
+    pub fn browser_paste(&mut self, text: &str) {
+        let mut units = 0;
+        let cut: String = text
+            .chars()
+            .take_while(|c| {
+                units += c.len_utf16();
+                units <= MAX_PASTE_UNITS
+            })
+            .collect();
+        if !cut.is_empty() {
+            self.browser_input(BrowserInput::Text { text: cut }, false);
+        }
+    }
+
+    /// A point on the shown frame, from layout points in a `w`×`h` box, in page CSS pixels.
+    pub fn browser_point(&self, x: f32, y: f32, w: f32, h: f32) -> (f64, f64) {
+        let [fw, fh] = self.browser.frame_size;
+        let px = (x / w.max(1.0) * fw as f32).round().clamp(0.0, fw as f32);
+        let py = (y / h.max(1.0) * fh as f32).round().clamp(0.0, fh as f32);
+        (px as f64, py as f64)
+    }
+}
+
+fn is_move(arguments: &Value) -> bool {
+    arguments.pointer("/input/type").and_then(Value::as_str) == Some("mouseMoved")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use patterm_protocol::browser::BrowserHelpRequest;
+
+    #[test]
+    fn addresses_open_like_the_vue_peek() {
+        assert_eq!(
+            normalise_address("  example.com "),
+            Some("https://example.com".into())
+        );
+        assert_eq!(
+            normalise_address("localhost:5173"),
+            Some("http://localhost:5173".into())
+        );
+        assert_eq!(
+            normalise_address("127.0.0.1:8080/x"),
+            Some("http://127.0.0.1:8080/x".into())
+        );
+        assert_eq!(
+            normalise_address("http://a.test"),
+            Some("http://a.test".into())
+        );
+        assert_eq!(normalise_address("   "), None);
+        assert_eq!(short_url("https://a.test/"), "a.test");
+        assert!(has_browser("proc_1"));
+        assert!(!has_browser("workstation:proc_1"));
+    }
+
+    #[test]
+    fn placeholder_reports_install_progress_then_the_page() {
+        let mut state = BrowserState {
+            running: false,
+            headed: false,
+            version: None,
+            install: ChromeInstallState::Downloading {
+                version: "140".into(),
+                received_bytes: 50,
+                total_bytes: 200,
+            },
+            tabs: vec![],
+            active_target_id: None,
+            help: None,
+        };
+        assert_eq!(placeholder(Some(&state)), "Downloading Chrome 140… 25%");
+        state.install = ChromeInstallState::Installed {
+            version: "140".into(),
+        };
+        assert!(placeholder(Some(&state)).starts_with("This agent has no browser open"));
+        state.running = true;
+        assert_eq!(placeholder(Some(&state)), "Waiting for the page…");
+        state.help = Some(BrowserHelpRequest {
+            reason: "Sign in".into(),
+            requested_at: "t".into(),
+        });
+        assert_eq!(placeholder(Some(&state)), "Waiting for the page…");
+    }
+
+    fn state_json(help_at: Option<&str>) -> Value {
+        json!({
+            "running": true, "headed": false, "version": "140",
+            "install": { "status": "installed", "version": "140" },
+            "tabs": [{ "targetId": "t1", "url": "https://example.test/", "title": "Example" }],
+            "activeTargetId": "t1",
+            "help": help_at.map(|at| json!({ "reason": "Sign in", "requestedAt": at })),
+        })
+    }
+
+    /// Replies for another agent, an older read or an older stream are dropped; an
+    /// agent's request for help opens the peek once, and closing it sticks.
+    #[test]
+    fn stale_browser_replies_are_dropped_and_help_opens_once() {
+        let mut app = AppState::demo();
+        app.tab = Tab::Conversation;
+        let process = app
+            .active_agent_process_id()
+            .expect("demo agent")
+            .to_owned();
+        app.browser.watched = Some(process.clone());
+        app.browser.state_reads = 5;
+        app.browser.state_in_flight = true;
+
+        app.browser_on_net_reply(
+            &format!("browser:state:4:{process}"),
+            true,
+            Some(state_json(None)),
+            None,
+        );
+        assert!(app.browser.state.is_none(), "older read");
+        app.browser_on_net_reply(
+            "browser:state:5:agent_other",
+            true,
+            Some(state_json(None)),
+            None,
+        );
+        assert!(app.browser.state.is_none(), "another agent");
+        app.browser_on_net_reply(
+            &format!("browser:state:5:{process}"),
+            true,
+            Some(state_json(Some("a"))),
+            None,
+        );
+        assert!(app.browser.state.is_some());
+        assert_eq!(
+            app.browser.address.text, "https://example.test/",
+            "address follows the tab"
+        );
+        assert_eq!(
+            app.browser.process.as_deref(),
+            Some(process.as_str()),
+            "help opens the peek"
+        );
+
+        app.close_browser_peek();
+        app.browser.state_reads = 6;
+        app.browser_on_net_reply(
+            &format!("browser:state:6:{process}"),
+            true,
+            Some(state_json(Some("a"))),
+            None,
+        );
+        assert!(
+            app.browser.process.is_none(),
+            "the same request does not reopen it"
+        );
+        app.browser.state_reads = 7;
+        app.browser_on_net_reply(
+            &format!("browser:state:7:{process}"),
+            true,
+            Some(state_json(Some("b"))),
+            None,
+        );
+        assert!(app.browser.process.is_some(), "a new request does");
+
+        // Frames from an older stream epoch, or no newer than the one shown, are dropped.
+        let epoch = app.browser.epoch;
+        app.browser.seq = 9;
+        let frame = |seq: u64| json!({ "seq": seq, "data": "AAAA", "width": 800, "height": 600 });
+        app.browser_on_net_reply(
+            &format!("browser:frame:{}:{process}", epoch.wrapping_sub(1)),
+            true,
+            Some(frame(10)),
+            None,
+        );
+        assert_eq!(app.browser.seq, 9);
+        app.browser_on_net_reply(
+            &format!("browser:frame:{epoch}:{process}"),
+            true,
+            Some(frame(8)),
+            None,
+        );
+        assert_eq!(app.browser.seq, 9);
+        assert!(app.browser.incoming.is_none());
+        app.browser_on_net_reply(
+            &format!("browser:frame:{epoch}:{process}"),
+            true,
+            Some(frame(10)),
+            None,
+        );
+        assert_eq!(app.browser.seq, 10);
+        assert_eq!(
+            app.browser.incoming.as_ref().map(|(_, size)| *size),
+            Some([800, 600])
+        );
+
+        // Closing drops the stream; a late frame for it changes nothing.
+        app.close_browser_peek();
+        app.browser_on_net_reply(
+            &format!("browser:frame:{epoch}:{process}"),
+            true,
+            Some(frame(11)),
+            None,
+        );
+        assert!(app.browser.incoming.is_none() && app.browser.seq == 0);
+
+        // Without a live socket nothing is queued or sent.
+        app.open_browser_peek(None);
+        assert!(!app.browser_send(Control::Navigate, json!({ "url": "https://a.test" }), false));
+        assert!(app.browser.queue.is_empty());
+    }
+}

@@ -272,6 +272,9 @@ pub fn view(
     if let Some(viewer) = media_viewer(s, k, cx, mobile) {
         layer.push(viewer);
     }
+    if let Some(peek) = super::browser::peek(s, k, cx, mobile, layer) {
+        layer.push(peek);
+    }
 
     col()
         .key("conv-pane")
@@ -591,6 +594,11 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
         strip = strip.child(chip(ContextPopover::Links, &icons::LINK_2, label, pinned, rows));
     }
 
+    // The agent's own browser, once it has one (`ContextHeader.vue`).
+    if let Some(browser) = super::browser::chip(s, mobile) {
+        strip = strip.child(browser);
+    }
+
     let servers = s.family_servers(&sess.id);
     if !servers.is_empty() {
         let label = if servers.len() == 1 {
@@ -852,7 +860,13 @@ fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) ->
             .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.close_context_popover();
-                if let Some(url) = &open_url {
+                // A server's page opens in the agent's own browser where it has one
+                // (`openServer` in `ContextList.vue`).
+                if let Some(url) = &open_url
+                    && st.active_agent_process_id().is_some_and(crate::state::browser::has_browser)
+                {
+                    st.open_browser_peek(Some(url.clone()));
+                } else if let Some(url) = &open_url {
                     let _ = tx.open_url_then(url, |_: &mut AppState, _res, _tx| {});
                 } else if let Some(pty) = &open_pty {
                     st.select_pty(pty);
@@ -1749,5 +1763,72 @@ mod tests {
         tap(&mut rt, "conv-more-close");
         assert!(find(&rt, "conv-more-context").is_none(), "choosing an action closes the sheet");
         assert!(rt.state.shell.confirm.is_some(), "Close agent asks first");
+    }
+
+    /// The managed browser: its chip appears once the agent's browser runs, with a dot
+    /// while the agent needs the user; it opens the peek with the request's Done and
+    /// Decline, and the close button and Escape dismiss it. A disconnected client sends
+    /// nothing: Done stays local and the peek never acts on its own.
+    #[test]
+    fn browser_chip_opens_a_peek_with_help_controls() {
+        use patterm_protocol::browser::{BrowserHelpRequest, BrowserState, BrowserTab, ChromeInstallState};
+        let seeded = || {
+        let mut app = AppState::demo();
+        app.tab = Tab::Conversation;
+        let process = app.active_agent_process_id().expect("demo agent").to_owned();
+        app.browser.watched = Some(process.clone());
+        app.browser.state = Some(BrowserState {
+            running: true,
+            headed: false,
+            version: Some("140".into()),
+            install: ChromeInstallState::Installed { version: "140".into() },
+            tabs: vec![
+                BrowserTab { target_id: "t1".into(), url: "https://example.test/".into(), title: "Example".into() },
+                BrowserTab { target_id: "t2".into(), url: "about:blank".into(), title: String::new() },
+            ],
+            active_target_id: Some("t1".into()),
+            help: Some(BrowserHelpRequest { reason: "Solve the CAPTCHA".into(), requested_at: "2026-12-14T10:00:00Z".into() }),
+        });
+        (app, process)
+        };
+        let (app, process) = seeded();
+        let mut rt = Runtime::new(app, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        assert!(find(&rt, "conv-chip-browser").is_some(), "running browser shows its chip");
+        assert!(find(&rt, "conv-chip-browser-help").is_some(), "help request marks the chip");
+        assert!(find(&rt, "browser-peek").is_none());
+
+        tap(&mut rt, "conv-chip-browser");
+        assert_eq!(rt.state.browser.process.as_deref(), Some(process.as_str()));
+        for key in ["browser-peek-panel", "browser-help", "browser-help-done", "browser-help-decline", "browser-tabs-trigger", "browser-open-external", "browser-placeholder"] {
+            assert!(find(&rt, key).is_some(), "{key}");
+        }
+        let panel = find(&rt, "browser-peek-panel").unwrap().target;
+        assert!(panel[0] + panel[2] <= 1280.5 && panel[2] <= 896.5, "{panel:?}");
+
+        tap(&mut rt, "browser-help-done");
+        assert!(!rt.state.browser.finishing, "nothing is sent without a live socket");
+        assert!(rt.state.browser.state.as_ref().unwrap().help.is_some(), "only the server clears help");
+
+        tap(&mut rt, "browser-close");
+        assert!(find(&rt, "browser-peek-panel").is_none());
+        assert!(rt.state.browser.process.is_none());
+
+        tap(&mut rt, "conv-chip-browser");
+        assert!(find(&rt, "browser-peek-panel").is_some());
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        settle(&mut rt);
+        assert!(find(&rt, "browser-peek-panel").is_none(), "Escape closes the peek");
+
+        // A phone fills the screen with it.
+        let (app, _) = seeded();
+        let mut rt = Runtime::new(app, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
+        rt.update(|s, _| {
+            s.mobile_screen = MobileScreen::Detail;
+            s.open_browser_peek(None);
+        });
+        settle(&mut rt);
+        let panel = find(&rt, "browser-peek-panel").expect("phone peek").target;
+        assert_eq!(panel[2], 390.0);
     }
 }
