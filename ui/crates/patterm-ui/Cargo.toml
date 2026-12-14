@@ -17,7 +17,7 @@ patterm-sync = { path = "../patterm-sync" }
 base64 = "0.22.1"
 pulldown-cmark = { version = "0.13", default-features = false }
 jiff = "=1.1.0"
-rune = { workspace = true, features = ["accessibility", "png", "svg"] }
+rune = { workspace = true, features = ["accessibility", "jpeg", "png", "svg"] }
 rune-highlights = { workspace = true }
 rune-kit = { workspace = true }
 rune-psychoscript = { workspace = true }

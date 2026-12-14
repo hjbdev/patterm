@@ -1590,6 +1590,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -1764,6 +1766,12 @@ dependencies = [
  "getrandom 0.4.4",
  "libc",
 ]
+
+[[package]]
+name = "jpeg-decoder"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00810f1d8b74be64b13dbf3db89ac67740615d6c891f0e7b6179326533011a07"
 
 [[package]]
 name = "js-sys"
@@ -3657,6 +3665,7 @@ source = "git+https://github.com/anomalyco/rune?rev=116a53ace9317ee077ebbf1f7e14
 dependencies = [
  "blake3",
  "image",
+ "jpeg-decoder",
  "js-sys",
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
