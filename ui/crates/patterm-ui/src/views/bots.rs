@@ -2975,14 +2975,19 @@ mod tests {
                 let (top, bottom) = (feed[1], feed[1] + feed[3]);
                 if y >= top && y + h <= bottom {
                     let (px, py) = (x + w * 0.5, y + h * 0.5);
-                    let hit = rt
-                        .element_at(px, py)
-                        .unwrap_or_else(|| panic!("{size}: nothing at {key}"));
-                    assert!(
-                        hit.path().starts_with(el.path.as_str()),
-                        "{size}: {key} is covered by {:?}",
-                        hit.key()
-                    );
+                    // Press hit-testing, as a real tap: passive layers such as the workspace
+                    // card's hairline don't count, another live target on top would. A
+                    // disabled target takes no input, so there is nothing to check.
+                    if !el.disabled {
+                        let hit = rt
+                            .element_at_with(px, py, rune::Pick::new().interactive(true))
+                            .unwrap_or_else(|| panic!("{size}: nothing takes a tap at {key}"));
+                        assert!(
+                            hit.path().starts_with(el.path.as_str()),
+                            "{size}: {key} is covered by {:?}",
+                            hit.key()
+                        );
+                    }
                     rt.pointer_move(px, py);
                     settle(rt);
                     rt.pointer_down(px, py);
