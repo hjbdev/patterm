@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 
 use patterm_protocol::conversation::{MessageKind, NoticeLevel, Role};
+use patterm_protocol::settings::ConversationBreakout;
 use patterm_protocol::tool_family::ToolFamily;
 use rune::{
     Align, Color, El, GrowthSpec, LoopSpec, PillStyle, ScrollSpec, Span, SurfaceFit, TextHighlight, TextStyle, col, el, icon,
@@ -48,6 +49,13 @@ pub struct TranscriptHooks<'a> {
     /// Kept for callers; Vue shows no extra "Working…" row under a streaming reply.
     pub show_working_dot: bool,
     pub bot_bubbles: bool,
+    /// Name the skills and MCP tools in a collapsed group (Appearance › Tool names).
+    pub tool_names: bool,
+    /// Wide tables and media (Appearance › Wide tables and media).
+    pub breakout: ConversationBreakout,
+    /// The prose column when the caller lays rows out in a wider breakout column. Rows keep
+    /// to it, centred; tables and tool images use the whole column.
+    pub prose_width: Option<f32>,
     pub on_toggle_expand: fn(&mut AppState, &str),
     pub on_retry_send: fn(&mut AppState, &str),
 }
@@ -60,16 +68,42 @@ const AGENT_CLAMP_PX: f32 = 240.0;
 const BUBBLE_MAX_W: f32 = 512.0;
 const BUBBLE_MAX_W_MOBILE: f32 = 300.0;
 
-/// `.transcript-tool-text`: 0.93 of the 14px conversation size at line-height 1.5.
+thread_local! {
+    /// The conversation text size of the transcript being built (Appearance › Text size).
+    static EM: std::cell::Cell<f32> = const { std::cell::Cell::new(14.0) };
+}
+
+/// Sets the transcript's text size while one transcript is built and puts the previous one
+/// back afterwards, so no other surface inherits it.
+struct EmScope(f32);
+
+impl EmScope {
+    fn set(size: f32) -> Self {
+        Self(EM.with(|e| e.replace(size)))
+    }
+}
+
+impl Drop for EmScope {
+    fn drop(&mut self) {
+        EM.with(|e| e.set(self.0));
+    }
+}
+
+/// `px` at the 14px default, scaled to the conversation text size as Vue's `em` units are.
+fn em(px: f32) -> f32 {
+    px * EM.with(std::cell::Cell::get) / 14.0
+}
+
+/// `.transcript-tool-text`: 0.93 of the conversation size at line-height 1.5.
 fn tool_text() -> TextStyle {
-    TextStyle::new(13.0, 400.0).lh(19.5)
+    TextStyle::new(em(13.0), 400.0).lh(em(19.5))
 }
 fn tool_text_440() -> TextStyle {
-    TextStyle::new(13.0, 440.0).lh(19.5)
+    TextStyle::new(em(13.0), 440.0).lh(em(19.5))
 }
 /// `.tool-row-meta` / `.tool-row-duration`: 0.86em.
 fn tool_meta() -> TextStyle {
-    TextStyle::new(11.2, 400.0).lh(16.0)
+    TextStyle::new(em(11.2), 400.0).lh(em(16.0))
 }
 /// `text-xs` rows (Patterm messages, notices, footers).
 fn xs() -> TextStyle {
@@ -78,13 +112,13 @@ fn xs() -> TextStyle {
 fn xs_440() -> TextStyle {
     TextStyle::new(12.0, 440.0).lh(16.0)
 }
-/// User bubble text: 14px at `leading-relaxed`.
+/// User bubble text: the conversation size at `leading-relaxed`.
 fn bubble_text() -> TextStyle {
-    TextStyle::new(14.0, 400.0).lh(22.75)
+    TextStyle::new(em(14.0), 400.0).lh(em(22.75))
 }
 /// `.tool-output`: mono 0.93em at line-height 1.65.
 fn tool_mono() -> TextStyle {
-    TextStyle::new(12.5, 400.0).mono().lh(20.6)
+    TextStyle::new(em(12.5), 400.0).mono().lh(em(20.6))
 }
 
 struct Ctx<'a> {
@@ -113,6 +147,7 @@ pub fn render_grouped(
     mobile: bool,
     hooks: TranscriptHooks<'_>,
 ) -> Vec<El> {
+    let _em = EmScope::set(md_style.body_text_style().size);
     let nodes = nest(items);
     let rows: Vec<&ChatRow> = nodes.iter().map(|n| n.item.row).collect();
     let working = items.last().is_some_and(|i| i.row.streaming);
@@ -133,7 +168,7 @@ pub fn render_grouped(
         if ctx.hooks.bot_bubbles {
             el
         } else {
-            el.pb(if footed { ROW_PB_FOOTED } else { ROW_PB_BARE })
+            el.pb(em(if footed { ROW_PB_FOOTED } else { ROW_PB_BARE }))
         }
     };
     let mut out = Vec::new();
@@ -142,7 +177,7 @@ pub fn render_grouped(
         match group.as_slice() {
             [] => {}
             [only] if only.item.row.kind != MessageKind::Tool => {
-                out.push(rhythm(render_thought(only.item.row, &ctx), false));
+                out.push(rhythm(prose(render_thought(only.item.row, &ctx), &ctx), false));
             }
             _ => out.push(rhythm(render_tool_group(group, &ctx), false)),
         }
@@ -163,7 +198,11 @@ pub fn render_grouped(
             continue;
         }
         flush(&mut group, &mut out);
-        out.push(rhythm(render_top_row(node, &ctx), has_footer(node.item)));
+        let row = render_top_row(node, &ctx);
+        // Replies and tool calls keep their own text to the prose column so their tables and
+        // images can use the breakout column.
+        let row = if spans_breakout(m) { row } else { prose(row, &ctx) };
+        out.push(rhythm(row, has_footer(node.item)));
     }
     flush(&mut group, &mut out);
     out
@@ -220,6 +259,15 @@ fn nest<'a, 'b>(items: &'b [TranscriptItem<'a>]) -> Vec<Node<'a, 'b>> {
             children: children.remove(item.row.id.as_str()).unwrap_or_default(),
         })
         .collect()
+}
+
+/// Rows `render_top_row` draws across the breakout column: tool calls and replies.
+fn spans_breakout(m: &ChatRow) -> bool {
+    match m.kind {
+        MessageKind::Tool => !m.is_notify_user,
+        MessageKind::Reasoning | MessageKind::Notice => false,
+        _ => m.role != Role::User,
+    }
 }
 
 fn render_top_row(node: &Node<'_, '_>, ctx: &Ctx<'_>) -> El {
@@ -339,8 +387,8 @@ fn render_tool_group(rows: &[&Node<'_, '_>], ctx: &Ctx<'_>) -> El {
             ));
         }
     } else {
-        let (summary, failed) = group_summary(&tools);
-        label = format!("{} {summary}", if running { "Using" } else { "Used" });
+        let (summary, full, failed) = group_summary(&tools, ctx.hooks.tool_names);
+        label = format!("{} {full}", if running { "Using" } else { "Used" });
         header = header
             .child(quiet(
                 text(if running { "Using" } else { "Used" })
@@ -353,7 +401,7 @@ fn render_tool_group(rows: &[&Node<'_, '_>], ctx: &Ctx<'_>) -> El {
                 text(summary.clone())
                     .font(tool_text_440())
                     .color(c.primary)
-                    .help(summary)
+                    .help(full)
                     .shrink()
                     .min_w(0.0)
                     .truncate(),
@@ -380,8 +428,30 @@ fn render_tool_group(rows: &[&Node<'_, '_>], ctx: &Ctx<'_>) -> El {
     let header = toggle_press(header, ctx, group_key.clone(), hdr_key);
 
     let steps_key = format!("{p}steps-{group_key}");
-    let mut container =
-        motion::apply_accordion(col().key(group_key).w_full().min_w(0.0).child(header));
+    let images_key = format!("{p}grp-images-{}", first.id);
+    let mut container = motion::apply_accordion(
+        col()
+            .key(group_key)
+            .w_full()
+            .min_w(0.0)
+            .child(prose(col().w_full().min_w(0.0).child(header), ctx)),
+    );
+    // A collapsed group still shows the images its tools returned (`groupImages`).
+    if !open {
+        let mut seen = HashSet::new();
+        let images: Vec<MediaItem> = tools
+            .iter()
+            .flat_map(|m| {
+                m.tool_images.iter().map(|image| MediaItem {
+                    name: image.name.clone().or_else(|| m.tool_target.clone()),
+                    ..image.clone()
+                })
+            })
+            .filter(|image| seen.insert(image.sha256.clone()))
+            .take(8)
+            .collect();
+        container = container.children(breakout_images(images_key, &images, true, ctx));
+    }
     if open {
         container = container.child(
             col()
@@ -393,6 +463,8 @@ fn render_tool_group(rows: &[&Node<'_, '_>], ctx: &Ctx<'_>) -> El {
                 .pb(4.0)
                 .animated_changes()
                 .growth(GrowthSpec::default())
+                .max_w(ctx.hooks.prose_width.unwrap_or(f32::MAX))
+                .self_center()
                 .children(rows.iter().map(|n| {
                     let m = n.item.row;
                     if m.kind == MessageKind::Reasoning {
@@ -406,32 +478,61 @@ fn render_tool_group(rows: &[&Node<'_, '_>], ctx: &Ctx<'_>) -> El {
     container
 }
 
-/// `transcriptToolGroupSummary`: each title once in first-seen order with its count.
-fn group_summary(tools: &[&ChatRow]) -> (String, usize) {
-    let mut order: Vec<(String, usize)> = Vec::new();
+/// `transcriptToolGroupSummary`: each title once in first-seen order with its count, and
+/// the skills and MCP tools it named. Returns the label as shown, which carries those names
+/// only when `names` is on (`.transcript-tool-names`), the full label for the tooltip, and
+/// the number of failed calls.
+fn group_summary(tools: &[&ChatRow], names: bool) -> (String, String, usize) {
+    let mut order: Vec<(String, usize, Vec<String>)> = Vec::new();
     let mut failed = 0;
     for m in tools {
         if m.tool_failed {
             failed += 1;
         }
         let title = tool_title(m);
-        match order.iter_mut().find(|(t, _)| *t == title) {
-            Some((_, n)) => *n += 1,
-            None => order.push((title, 1)),
+        let at = match order.iter().position(|(t, _, _)| *t == title) {
+            Some(at) => at,
+            None => {
+                order.push((title, 0, Vec::new()));
+                order.len() - 1
+            }
+        };
+        let entry = &mut order[at];
+        entry.1 += 1;
+        if let Some(name) = group_name(m)
+            && !entry.2.contains(&name)
+        {
+            entry.2.push(name);
         }
     }
-    let label = order
-        .iter()
-        .map(|(t, n)| {
-            if *n > 1 {
-                format!("{n} {t}")
-            } else {
-                t.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    (label, failed)
+    let label = |with_names: bool| {
+        order
+            .iter()
+            .map(|(t, n, named)| {
+                let mut part = if *n > 1 { format!("{n} {t}") } else { t.clone() };
+                if with_names && !named.is_empty() {
+                    part.push_str(&format!(" ({})", named.join(", ")));
+                }
+                part
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    (label(names), label(true), failed)
+}
+
+/// `groupName`: a skill's target, or an MCP tool's target without its `server:` prefix.
+fn group_name(m: &ChatRow) -> Option<String> {
+    let target = m.tool_target.as_deref()?.trim();
+    let name = match m.tool_family? {
+        ToolFamily::Skill => target,
+        ToolFamily::Mcp => match target.split_once(':') {
+            Some((_, rest)) => rest.trim_start(),
+            None => target,
+        },
+        _ => return None,
+    };
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn tool_title(m: &ChatRow) -> String {
@@ -722,30 +823,25 @@ fn render_tool_row(m: &ChatRow, children: &[&ChatRow], breakout: bool, ctx: &Ctx
         header = toggle_press(header, ctx, m.id.clone(), hdr_key);
     }
 
+    // A top-level row spans the breakout column; its header and output keep to the prose
+    // column. Rows inside a group already sit in it.
+    let narrow = |el: El| if breakout { prose(el, ctx) } else { el };
     let mut container = motion::apply_accordion(
         col()
             .key(format!("{p}row-{}", m.id))
             .w_full()
             .min_w(0.0)
-            .child(header),
+            .child(narrow(col().w_full().min_w(0.0).child(header))),
     );
     // ConversationToolRow.vue shows thumbnails with the call, outside its output disclosure.
-    if !m.tool_images.is_empty() && let Some((state, _)) = ctx.hooks.media {
-        container = container.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .mt(4.0)
-                .gap(8.0)
-                .flex_wrap()
-                .children(m.tool_images.iter().enumerate().map(|(index, image)| {
-                    let key = format!("{p}tool-image-{}-{index}", m.id);
-                    media_tile(key, state, image, index, &m.tool_images, ctx.mobile)
-                })),
-        );
-    }
+    container = container.children(breakout_images(
+        format!("{p}tool-image-{}", m.id),
+        &m.tool_images,
+        breakout,
+        ctx,
+    ));
     if open && expandable {
-        container = container.child(render_tool_detail(m, children, ctx));
+        container = container.child(narrow(render_tool_detail(m, children, ctx)));
     }
     container
 }
@@ -2171,7 +2267,7 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
                             .enumerate()
                             .find(|(_, item)| &item.sha256 == hash)
                     {
-                        return media_tile(key, state, item, index, gallery, ctx.mobile);
+                        return media_tile(key, state, item, index, gallery, ctx.mobile, None);
                     }
                     attachment_chip(key, a)
                 })),
@@ -2181,8 +2277,8 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
         let mut bubble = col()
             .min_w(0.0)
             .max_w(max_w)
-            .px(13.3)
-            .py(9.1)
+            .px(em(13.3))
+            .py(em(9.1))
             .fill(if ctx.hooks.bot_bubbles {
                 c.bot_user_bubble
             } else {
@@ -2298,6 +2394,78 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
 
 /// `TranscriptImage.vue`'s filled square: the stored image cropped to a tile, with a quiet
 /// skeleton while it loads and `data-state="unavailable"` when it is gone.
+/// Keeps `el` to the prose column, centred, when the transcript lays out a wider breakout
+/// column. Otherwise the column already is the prose column.
+fn prose(el: El, ctx: &Ctx<'_>) -> El {
+    match ctx.hooks.prose_width {
+        Some(width) => el.w_full().max_w(width).self_center(),
+        None => el,
+    }
+}
+
+/// `TranscriptImage.vue`'s `effectiveBounds`: the largest frame for a transcript image.
+fn image_bounds(breakout: ConversationBreakout, single: bool) -> (f32, f32) {
+    match (breakout, single) {
+        (ConversationBreakout::Off, _) => (280.0, 160.0),
+        (ConversationBreakout::Full, true) => (2400.0, 640.0),
+        (ConversationBreakout::Full, false) => (520.0, 320.0),
+        (ConversationBreakout::Wider, true) => (1120.0, 480.0),
+        (ConversationBreakout::Wider, false) => (420.0, 260.0),
+    }
+}
+
+/// A tool call's or a collapsed group's images (`.conversation-breakout-images`): with
+/// breakout on they grow and, in a breakout column, centre across it.
+fn breakout_images(key: String, images: &[MediaItem], breakout: bool, ctx: &Ctx<'_>) -> Option<El> {
+    let (state, _) = ctx.hooks.media?;
+    if images.is_empty() {
+        return None;
+    }
+    let mode = if breakout { ctx.hooks.breakout } else { ConversationBreakout::Off };
+    let bounds = image_bounds(mode, images.len() <= 1);
+    let wide = breakout && ctx.hooks.prose_width.is_some();
+    let mut strip = row()
+        .key(key.clone())
+        .w_full()
+        .min_w(0.0)
+        .mt(4.0)
+        .gap(8.0)
+        .flex_wrap()
+        .children(images.iter().enumerate().map(|(index, image)| {
+            media_tile(format!("{key}-{index}"), state, image, index, images, ctx.mobile, Some(bounds))
+        }));
+    if wide {
+        strip = strip.justify_center();
+    } else if !breakout {
+        strip = prose(strip, ctx);
+    }
+    Some(strip)
+}
+
+/// `TranscriptImage.vue`'s frame: the image's own shape within `bounds`, or 4:3 while its
+/// size is unknown. Without bounds, the filled square attachments use.
+fn media_size(s: &AppState, item: &MediaItem, bounds: Option<(f32, f32)>, mobile: bool) -> (f32, f32) {
+    let Some((max_w, max_h)) = bounds else {
+        let size = if mobile { 96.0 } else { 112.0 };
+        return (size, size);
+    };
+    let known = item
+        .width
+        .zip(item.height)
+        .or_else(|| {
+            s.media_ready_size(&item.sha256).map(|[w, h]| (w, h))
+        })
+        .filter(|(w, h)| *w > 0 && *h > 0);
+    match known {
+        Some((w, h)) => {
+            let (w, h) = (w as f32, h as f32);
+            let scale = (max_h / h).min(max_w / w).min(1.0);
+            ((w * scale).round().max(1.0), (h * scale).round().max(1.0))
+        }
+        None => ((max_h * 4.0 / 3.0).round(), max_h),
+    }
+}
+
 fn media_tile(
     key: String,
     s: &AppState,
@@ -2305,26 +2473,50 @@ fn media_tile(
     index: usize,
     gallery: &[MediaItem],
     mobile: bool,
+    bounds: Option<(f32, f32)>,
+) -> El {
+    let (w, h) = media_size(s, item, bounds, mobile);
+    let tile = media_frame(key.clone(), s, item, index, gallery, (w, h), bounds.is_some());
+    if bounds.is_none() {
+        return tile;
+    }
+    // `max-width: 100%`: the frame keeps its shape and shrinks with a column narrower than
+    // it. Its own column gives `aspect_fit` a definite width to fit.
+    col().key(format!("{key}-slot")).w(w).shrink().min_w(0.0).child(tile)
+}
+
+fn media_frame(
+    key: String,
+    s: &AppState,
+    item: &MediaItem,
+    index: usize,
+    gallery: &[MediaItem],
+    (w, h): (f32, f32),
+    fit: bool,
 ) -> El {
     let c = theme::c();
-    let size = if mobile { 96.0 } else { 112.0 };
+    let sized = |el: El| {
+        if fit {
+            el.aspect_fit(w / h).max_h(h)
+        } else {
+            el.w(w).h(h)
+        }
+    };
     // Hand the matched image to the lightbox without shifting the transcript.
     if s.viewing_image(&item.sha256) {
-        return el().key(format!("{key}-placeholder")).w(size).h(size).a11y_hidden();
+        return sized(el().key(format!("{key}-placeholder"))).a11y_hidden();
     }
     let label = item
         .name
         .clone()
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "Image".to_owned());
-    let mut frame = el()
+    let mut frame = sized(el())
         .key(key)
         .role("button")
         .label(format!("View {label}"))
         .help(label.clone())
         .focusable(true)
-        .w(size)
-        .h(size)
         .radius(r::MD)
         .clip_rounded(r::MD)
         .fill(c.muted.alpha(0.30))
@@ -2735,16 +2927,47 @@ fn render_agent_message(
 fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
     let c = theme::c();
     let p = ctx.hooks.key_prefix;
-    let md = with_mentions(
-        crate::components::overlay::markdown(&m.text, ctx.mobile),
-        &m.text,
-        ctx.hooks.media.map(|(state, _)| state),
-    )
-    .streaming(m.streaming)
+    let markdown = |source: &str, streaming: bool| {
+        with_mentions(
+            crate::components::overlay::markdown(source, ctx.mobile),
+            source,
+            ctx.hooks.media.map(|(state, _)| state),
+        )
+        .streaming(streaming)
         .selectable(true)
         .scroll_wide(true)
         .wrap_anywhere(true)
-        .render(ctx.md_style);
+        .render(ctx.md_style)
+    };
+    // `Markdown.vue`'s `data-breakout`: top-level tables span the breakout column while the
+    // prose between them keeps to the prose column.
+    let parts = match ctx.hooks.prose_width {
+        Some(_) if !ctx.hooks.bot_bubbles => breakout_parts(&m.text),
+        _ => Vec::new(),
+    };
+    let md = if parts.iter().any(|(_, wide)| *wide) {
+        let last = parts.len() - 1;
+        col()
+            .key(format!("{p}reply-parts-{}", m.id))
+            .w_full()
+            .min_w(0.0)
+            .children(parts.iter().enumerate().map(|(i, (range, wide))| {
+                let part = markdown(&m.text[range.clone()], m.streaming && i == last)
+                    .key(format!("{p}reply-part-{}-{i}", m.id));
+                if !*wide {
+                    return prose(part.w_full(), ctx);
+                }
+                // Each part trims its outer margins; restore `.markdown-table`'s 1.5em
+                // where the table meets prose, as the unsplit document collapses them.
+                let gap = em(21.0);
+                part.w_full()
+                    .mt(if i == 0 { 0.0 } else { gap })
+                    .mb(if i == last { 0.0 } else { gap })
+            }))
+    } else {
+        let md = markdown(&m.text, m.streaming);
+        if ctx.hooks.bot_bubbles { md } else { prose(md, ctx) }
+    };
 
     let content = if ctx.hooks.bot_bubbles {
         col()
@@ -2774,16 +2997,61 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
             .copied()
             .filter(|ms| *ms >= 1_000)
             .map(elapsed_label);
-        body = body.child(footer(
+        body = body.child(prose(
+            footer(
+                ctx,
+                format!("{p}footer-{}", m.id),
+                &m.text,
+                m.created_at.as_deref(),
+                duration,
+                false,
+            ),
             ctx,
-            format!("{p}footer-{}", m.id),
-            &m.text,
-            m.created_at.as_deref(),
-            duration,
-            false,
         ));
     }
     body
+}
+
+/// Splits a reply into byte ranges around its top-level tables, each marked `true` for a
+/// table. Tables in lists, quotes or code keep to the prose column, as Vue's
+/// `.markdown-text > .markdown-table` selector does.
+fn breakout_parts(source: &str) -> Vec<(std::ops::Range<usize>, bool)> {
+    use pulldown_cmark::{Event, Options, Parser, Tag};
+    // Footnotes and reference links resolve across the whole reply; splitting would strand
+    // them, so such replies stay whole in the reading column.
+    if !source.contains('|') || source.contains("[^") {
+        return Vec::new();
+    }
+    let mut tables = Vec::new();
+    let mut depth = 0usize;
+    let mut events = Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter();
+    for (event, range) in events.by_ref() {
+        match event {
+            Event::Start(Tag::Table(_)) if depth == 0 => {
+                tables.push(range);
+                depth += 1;
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    if events.reference_definitions().iter().next().is_some() {
+        return Vec::new();
+    }
+    let mut parts = Vec::new();
+    let mut at = 0;
+    for table in tables {
+        if !source[at..table.start].trim().is_empty() {
+            parts.push((at..table.start, false));
+        }
+        parts.push((table.clone(), true));
+        at = table.end;
+    }
+    if !parts.is_empty() && !source[at..].trim().is_empty() {
+        parts.push((at..source.len(), false));
+    }
+    parts
 }
 
 fn copy_button(ctx: &Ctx<'_>, key: String, content: String, label: &str) -> El {
@@ -3066,6 +3334,9 @@ mod tests {
                 key_prefix: "",
                 show_working_dot: true,
                 bot_bubbles: false,
+                tool_names: false,
+                breakout: ConversationBreakout::Off,
+                prose_width: None,
                 on_toggle_expand: AppState::toggle_row_expanded,
                 on_retry_send: noop,
             },
@@ -3183,9 +3454,49 @@ mod tests {
         let mut e = tool("e", "Edit");
         e.tool_failed = true;
         let c = tool("c", "Read");
-        let (label, failed) = group_summary(&[&a, &b, &e, &c]);
+        let (label, full, failed) = group_summary(&[&a, &b, &e, &c], false);
         assert_eq!(label, "3 Read, Edit");
+        assert_eq!(full, label);
         assert_eq!(failed, 1);
+
+        // Tool names: skills and MCP tools carry their names only when the setting is on;
+        // the tooltip always names them (`transcriptToolGroupSummary`, `groupName`).
+        let mut mcp = tool("m", "MCP");
+        mcp.tool_family = Some(ToolFamily::Mcp);
+        mcp.tool_target = Some("patterm: notify_user".into());
+        let mut mcp2 = mcp.clone();
+        mcp2.tool_target = Some("patterm: todo_list".into());
+        let mut skill = tool("s", "Skill");
+        skill.tool_family = Some(ToolFamily::Skill);
+        skill.tool_target = Some("pr-writing".into());
+        let rows = [&mcp, &mcp2, &skill, &a];
+        let (off, full, _) = group_summary(&rows, false);
+        assert_eq!(off, "2 MCP, Skill, Read");
+        assert_eq!(full, "2 MCP (notify_user, todo_list), Skill (pr-writing), Read");
+        assert_eq!(group_summary(&rows, true).0, full);
+    }
+
+    #[test]
+    fn breakout_splits_only_top_level_tables() {
+        let src = "Intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nAfter\n\n- | x |\n";
+        let parts = breakout_parts(src);
+        let shown: Vec<_> = parts.iter().map(|(r, wide)| (src[r.clone()].trim(), *wide)).collect();
+        assert_eq!(shown[0], ("Intro", false));
+        assert!(shown[1].0.starts_with("| a | b |") && shown[1].1);
+        assert!(shown[2].0.starts_with("After") && !shown[2].1);
+        assert_eq!(shown.len(), 3);
+        assert!(breakout_parts("No tables | here").is_empty());
+        assert!(breakout_parts("```\n| a |\n|---|\n```").is_empty());
+        // Code spans and fences around a table stay with their prose; a reply whose links
+        // need a definition elsewhere in it stays whole.
+        let code = "Run `a | b`:\n\n```sh\nx | y\n```\n\n| a |\n|---|\n| 1 |\n";
+        let parts = breakout_parts(code);
+        assert_eq!(parts.len(), 2);
+        assert!(code[parts[0].0.clone()].contains("```sh\nx | y\n```") && !parts[0].1);
+        assert!(parts[1].1);
+        let linked = "See [the docs][d].\n\n| a |\n|---|\n| [x][d] |\n\n[d]: https://example.com\n";
+        assert!(breakout_parts(linked).is_empty());
+        assert!(breakout_parts("Note[^1]\n\n| a |\n|---|\n\n[^1]: x").is_empty());
     }
 
     #[test]

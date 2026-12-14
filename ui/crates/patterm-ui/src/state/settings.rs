@@ -1823,6 +1823,19 @@ impl AppState {
         }
     }
 
+    /// The column wide tables and media may span (`resolveConversationBreakoutMaxWidth`), or
+    /// `None` when they keep to the reading column: breakout is off or the column is full.
+    pub fn conversation_breakout_width(&self) -> Option<f32> {
+        let a = &self.settings.appearance;
+        match (a.conversation_breakout, a.conversation_width) {
+            (ConversationBreakout::Off, _) | (_, ConversationWidth::Full) => None,
+            (ConversationBreakout::Full, _) => Some(f32::MAX),
+            (ConversationBreakout::Wider, ConversationWidth::Narrow) => Some(1000.0),
+            (ConversationBreakout::Wider, ConversationWidth::Wide) => Some(1360.0),
+            (ConversationBreakout::Wider, ConversationWidth::Default) => Some(1120.0),
+        }
+    }
+
     pub fn conversation_size(&self, mobile: bool) -> f32 {
         let a = &self.settings.appearance;
         bounded_value(if mobile {

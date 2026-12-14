@@ -38,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Rune applies the conversation appearance settings as Vue does. Wide tables and media lets top-level tables and tool images extend past the reading column. Tool names labels skills and MCP tools in collapsed groups. Text size also scales tool rows, tool output and your messages. Collapsed tool groups show their images.
 - An agent you no longer control now shows Take control instead of refusing Send with a terminal error, including when the agent runs on a paired host that another viewer took over. Refusals for agents say "Take control of this agent first". Terminal refusals keep their wording, and the refused prompt keeps its text and attachments for Retry.
 - Rune's `@` menu offers presets as well as agents, bots, processes and harnesses, in both the conversation and new-conversation composers. Mentions are sent as the process IDs and launch tokens Vue sends, and sent messages and agent replies show them as named pills.
 - Rune shows saved conversation previews formatted from the first frame instead of flashing raw Markdown while the live transcript loads.

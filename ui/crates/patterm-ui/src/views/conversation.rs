@@ -23,6 +23,9 @@ use crate::views::conversation_cards;
 /// Key of the transcript's scroll viewport, for the jump-to-end button.
 const TRANSCRIPT_SCROLL: &str = "conv-transcript-scroll";
 
+/// `ConversationTranscript.vue`'s `px-4` on the reading column.
+const TRANSCRIPT_GUTTER: f32 = 16.0;
+
 pub fn view(
     s: &AppState,
     k: &Kit,
@@ -96,6 +99,9 @@ pub fn view(
                 key_prefix: "",
                 show_working_dot: true,
                 bot_bubbles: false,
+                tool_names: s.settings.appearance.conversation_tool_names,
+                breakout: s.settings.appearance.conversation_breakout,
+                prose_width: s.conversation_breakout_width().map(|_| s.conversation_width() - 2.0 * TRANSCRIPT_GUTTER),
                 on_toggle_expand: AppState::toggle_row_expanded,
                 on_retry_send: AppState::retry_send,
             },
@@ -118,6 +124,10 @@ pub fn view(
                 .child(text(err.clone()).font(ty::body()).color(c.danger).wrap())
         });
 
+    // Inside a breakout column, everything but wide tables and media keeps to the reading
+    // column.
+    let prose_width = s.conversation_width() - 2.0 * TRANSCRIPT_GUTTER;
+    let prose = |el: El| el.w_full().max_w(prose_width).self_center();
     // A cached tail is a replacement, not a stream of arriving rows.
     let column = col().key("conv-transcript-col");
     let column = if preview {
@@ -144,17 +154,22 @@ pub fn view(
             .child(
                 column
                     .w_full()
-                    .max_w(s.conversation_width())
+                    // Wide tables and media use the breakout column; rows keep to the
+                    // reading column inside it (`TranscriptHooks::prose_width`).
+                    .max_w(
+                        s.conversation_breakout_width()
+                            .map_or(s.conversation_width(), |w| w + 2.0 * TRANSCRIPT_GUTTER),
+                    )
                     .self_center()
-                    .px(16.0)
+                    .px(TRANSCRIPT_GUTTER)
                     // `ConversationTranscript.vue:271-272`: `pt-6 pb-6`; rows carry their own
                     // `pb-3`/`pb-5` rhythm instead of a uniform gap.
                     .pt(24.0)
                     .pb(24.0)
                     .children(preview.then(|| {
-                        text("Saved preview · Updating…").font(ty::body()).color(c.text_muted)
+                        prose(text("Saved preview · Updating…").font(ty::body()).color(c.text_muted))
                     }))
-                    .children(error_notice)
+                    .children(error_notice.map(prose))
                     .children(s.conversation.older.cursor.as_ref().map(|_| {
                         let older = &s.conversation.older;
                         let label = if older.pending.is_some() {
@@ -173,14 +188,14 @@ pub fn view(
                             })
                             .on_press(|st: &mut AppState| st.load_older_rows())
                             .child(row_label(label.into(), c.text_muted))
-                    }))
+                    }).map(prose))
                     .children(
                         s.conversation.older.error.as_ref().map(|message| {
-                            text(message.clone()).role("alert").color(c.danger).wrap()
+                            prose(text(message.clone()).role("alert").color(c.danger).wrap())
                         }),
                     )
-                    .children(grouped_rows)
-                    .children(figure_notice(s)),
+                    .children(if preview { grouped_rows.into_iter().map(prose).collect() } else { grouped_rows })
+                    .children(figure_notice(s).map(prose)),
             );
     let reading = col()
         .key(format!(
@@ -1528,6 +1543,51 @@ mod tests {
         for key in ["conv-transcript-col", "conv-header"] {
             assert_eq!(find(&rt, key).unwrap().target[2], 1040.0);
         }
+
+        // Wide tables and media: the transcript widens to the breakout column, a top-level
+        // table spans it and the prose and footer keep to the reading column, centred.
+        use patterm_protocol::settings::ConversationBreakout;
+        let reply = "Intro paragraph.\n\n| Setting | Effect |\n|---|---|\n| Breakout | Wider tables |\n\nAfter the table.";
+        rt.update(|s, _| {
+            let mut row = s.messages.iter().rev()
+                .find(|m| m.role == patterm_protocol::conversation::Role::Assistant
+                    && m.kind == patterm_protocol::conversation::MessageKind::Text)
+                .expect("demo reply")
+                .clone();
+            row.id = "breakout-reply".into();
+            row.text = reply.into();
+            row.streaming = false;
+            s.messages.push(row);
+            s.settings_set_conversation_width(ConversationWidth::Narrow);
+            s.settings_set_conversation_breakout(ConversationBreakout::Wider);
+        });
+        settle(&mut rt);
+        let col = find(&rt, "conv-transcript-col").unwrap().target;
+        // `62.5rem` of breakout plus the column's two 16px gutters.
+        assert_eq!(col[2], 1032.0, "narrow breakout column");
+        assert_eq!(find(&rt, "conv-header").unwrap().target[2], 680.0);
+        let table = find(&rt, "reply-part-breakout-reply-1").expect("table part").target;
+        let intro = find(&rt, "reply-part-breakout-reply-0").expect("prose part").target;
+        assert_eq!(table[2], 1000.0, "table spans the breakout width");
+        assert_eq!(intro[2], 680.0 - 32.0, "prose keeps the reading column's width");
+        let centre = |r: [f32; 4]| r[0] + r[2] / 2.0;
+        assert!((centre(table) - centre(intro)).abs() < 0.5, "{table:?} {intro:?}");
+
+        // Off keeps every row, tables included, to the reading column.
+        rt.update(|s, _| s.settings_set_conversation_breakout(ConversationBreakout::Off));
+        settle(&mut rt);
+        assert_eq!(find(&rt, "conv-transcript-col").unwrap().target[2], 680.0);
+        assert!(find(&rt, "reply-part-breakout-reply-1").is_none());
+
+        // A phone narrower than the reading column keeps the table inside the viewport.
+        rt.update(|s, _| {
+            s.settings_set_conversation_breakout(ConversationBreakout::Full);
+            s.mobile_screen = MobileScreen::Detail;
+        });
+        rt.set_viewport((390.0, 844.0), 1.0);
+        settle(&mut rt);
+        let table = find(&rt, "reply-part-breakout-reply-1").expect("phone table").target;
+        assert!(table[0] >= 0.0 && table[0] + table[2] <= 390.0, "{table:?}");
     }
 
     #[test]
@@ -1609,9 +1669,15 @@ mod tests {
         settle(&mut rt);
 
         assert!(find(&rt, "conv-media").is_none());
+        // A collapsed group still shows its tools' images (`groupImages`); opening it moves
+        // them onto the call.
         assert!(find(&rt, "tool-image-m1-0").is_none());
+        // Off: a 4:3 frame 160 high while the image's size is unknown, never zero-sized.
+        let frame = find(&rt, "grp-images-m1-0").expect("group image").target;
+        assert_eq!((frame[2], frame[3]), (213.0, 160.0), "{frame:?}");
         tap(&mut rt, "hdr-grp-m1");
         assert!(find(&rt, "tool-image-m1-0").is_some());
+        assert!(find(&rt, "grp-images-m1-0").is_none());
         tap(&mut rt, "hdr-grp-m1");
         assert!(find(&rt, "tool-image-m1-0").is_none());
         assert!(find(&rt, "conv-media-viewer").is_none());

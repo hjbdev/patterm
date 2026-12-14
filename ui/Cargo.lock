@@ -2821,6 +2821,7 @@ dependencies = [
  "js-sys",
  "patterm-protocol",
  "patterm-sync",
+ "pulldown-cmark",
  "reqwest",
  "rune",
  "rune-highlights",

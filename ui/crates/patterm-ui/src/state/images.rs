@@ -62,6 +62,11 @@ impl AppState {
             .svg(svg.as_bytes().to_vec(), size_pt, IMAGE_SCALE)
     }
 
+    /// A loaded transcript image's pixel size, without asking the server for it.
+    pub fn media_ready_size(&self, sha256: &str) -> Option<[u32; 2]> {
+        self.media.ready(sha256)?.size()
+    }
+
     /// The decoded handle for a stored transcript image, asking the server for it once.
     ///
     /// A view may call this on every frame: the first call sends `GET
