@@ -29,6 +29,8 @@ pub struct Pending {
     pub tab: crate::state::Tab,
     /// The agent the thread composer sends to; `None` for the new-conversation composer.
     pub route: Option<String>,
+    /// The selected project, which owns the new-conversation draft.
+    pub project: Option<String>,
 }
 
 thread_local! {
