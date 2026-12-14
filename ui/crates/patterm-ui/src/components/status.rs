@@ -368,7 +368,7 @@ pub fn next_waiting_pill(s: &AppState) -> Option<El> {
             .border(1.0, c.warning.alpha(0.28))
             .hover_fill(c.warning.alpha(0.18))
             .press_scale(0.98)
-            .on_press_tx(|st: &mut AppState, tx| {
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.jump_to_next_waiting();
             })

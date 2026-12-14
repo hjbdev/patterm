@@ -108,7 +108,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
             })
             .hover_fill(c.row_hover)
             .press_fill(c.row_active)
-            .on_press_tx(|st: &mut AppState, tx| {
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                 let open = !st.terminal_grid.ui.search.open;
                 st.terminal_grid.toggle_search(open);
                 if open {
@@ -228,7 +228,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .fill(c.surface)
         .child(canvas);
 
-    col()
+    let pane = col()
         .key("term-pane")
         .grow(1.0)
         .min_w(0.0)
@@ -239,7 +239,11 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .child(header)
         .children(shared_banner)
         .children(search_open.then(|| search_bar(s, k)))
-        .child(canvas_frame)
+        .child(canvas_frame);
+    #[cfg(target_os = "android")]
+    let pane = pane.children((s.terminal_controlling && active_pty.is_some() && !search_open)
+        .then(|| super::terminal_touch::bar(s, k)));
+    pane
 }
 
 /// The in-pane find bar (`FindBar`), matching the Vue pane's selection-preserving search.

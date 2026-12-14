@@ -1,10 +1,10 @@
 //! Responsive Patterm layout (`>= 640pt` desktop rail + sidebar + floating card; `< 640pt` phone F5 shell).
 
 pub mod bots;
-pub mod conversation;
 pub mod composer;
-pub mod control_drawer;
 pub mod context_sidebar;
+pub mod control_drawer;
+pub mod conversation;
 pub mod conversation_cards;
 pub mod diff;
 pub mod figure;
@@ -20,6 +20,8 @@ pub mod sidebar;
 pub mod sign_in;
 pub mod terminal;
 pub mod terminal_drawer;
+#[cfg(target_os = "android")]
+mod terminal_touch;
 pub mod usage;
 
 use rune::{Color, Cursor, Cx, El, col, el, icon, row, spacer, text};
@@ -33,56 +35,96 @@ use crate::theme::{self, icons};
 
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let kit = theme::patterm_kit();
+    // Android already interpolates the keyboard inset. A second layout spring here
+    // leaves focused fields behind the keyboard. Limit this to inset-change commits.
+    let inset = cx.keyboard_inset();
+    if s.shell.keyboard_inset.replace(inset) != inset {
+        cx.reduced_motion(true);
+    }
+    #[cfg(target_os = "android")]
+    if crate::android::reduced_motion() {
+        cx.reduced_motion(true);
+    }
     cx.foreground(kit.c.text_base);
     cx.press_cursor(Cursor::Pointer);
     cx.focus_ring(2.0, 1.0, kit.c.border_focus);
 
     if s.show_sign_in() {
-        return sign_in::view(s, kit);
+        return inset_page(sign_in::view(s, kit), cx);
     }
 
-    if s.reconnecting() {
+    let (w, h) = cx.window_size();
+    let mobile = w < 640.0 || (cfg!(target_os = "android") && h < 480.0);
+    s.startup.phone.set(Some(mobile));
+    let waiting = s.reconnecting() || s.starting() || s.workbench_retrying();
+    if waiting && (mobile || cfg!(target_os = "android")) {
+        if !s.startup.ready || s.startup.licences {
+            return inset_page(mobile::startup(s, kit), cx);
+        }
+        // Keep the existing layout and drafts, but never let disconnected input reach a
+        // live command handler. Do not mount floating menus or dialogs over the notice.
+        let mut layer = Vec::new();
+        let page = if mobile {
+            mobile::view(s, kit, cx, &mut layer)
+        } else if s.tab.is_standalone() {
+            inset_page(standalone_page(s, kit, cx, &mut layer), cx)
+        } else {
+            inset_page(desktop_layout(s, kit, cx, &mut layer), cx)
+        };
+        return col().w_full().h_full()
+            .child(page.inert())
+            .child(mobile::connection_status(s).absolute(0.0, cx.safe_area()[0]).w_full());
+    }
+
+    if waiting {
         let c = theme::c();
-        return col()
-            .key("reconnecting")
-            .role("status")
-            .w_full()
-            .h_full()
-            .fill(c.frame)
-            .center()
-            .gap(8.0)
-            .padding(20.0)
-            .child(
-                text(if s.conn == crate::state::ConnState::Connecting {
-                    "Connecting…"
-                } else {
-                    "Connection lost. Reconnecting…"
-                })
-                .color(c.primary)
-                .wrap(),
-            )
-            .child(
-                text("Drafts are kept here. Pending messages won’t be resent automatically.")
+        return inset_page(
+            col()
+                .key("reconnecting")
+                .role("status")
+                .w_full()
+                .h_full()
+                .fill(c.frame)
+                .center()
+                .gap(8.0)
+                .padding(20.0)
+                .child(
+                    text(if s.workbench_retrying() {
+                        "Workspace unavailable. Retrying…"
+                    } else if s.conn == crate::state::ConnState::Connecting {
+                        "Connecting…"
+                    } else {
+                        "Connection lost. Reconnecting…"
+                    })
+                    .color(c.primary)
+                    .wrap(),
+                )
+                .child(
+                    text(if cfg!(target_os = "android") && s.projects.is_empty() {
+                        "Check your network and server address. Use Back to choose a server."
+                    } else {
+                        "Drafts are kept here. Pending messages won’t be resent automatically."
+                    })
                     .color(c.text_muted)
                     .wrap(),
-            )
-            .children(
-                (s.conn == crate::state::ConnState::Disconnected)
-                    .then(|| settings::offline_licences(s, kit)),
-            );
+                )
+                .children(
+                    (s.conn == crate::state::ConnState::Disconnected)
+                        .then(|| settings::offline_licences(s, kit)),
+                ),
+            cx,
+        );
     }
 
     #[cfg(target_arch = "wasm32")]
     crate::history::sync_location(s);
-    let (w, h) = cx.window_size();
-    let mobile = w < 640.0;
     let mut layer: Vec<El> = Vec::new();
     let root = if mobile {
         mobile::view(s, kit, cx, &mut layer)
     } else if s.tab.is_standalone() {
-        standalone_page(s, kit, cx, &mut layer)
+        inset_page(standalone_page(s, kit, cx, &mut layer), cx)
     } else {
-        desktop_layout(s, kit, cx, &mut layer)
+        inset_page(desktop_layout(s, kit, cx, &mut layer), cx)
     };
 
     launch::mount_new_project(s, kit, mobile, &mut layer);
@@ -92,8 +134,53 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     settings::mount_modals(s, kit, mobile, &mut layer);
     routines::mount_dialogs(s, kit, mobile, &mut layer);
     palette::mount(s, kit, h, mobile, &mut layer);
+    use crate::state::shell::Feedback;
+    let notice = match &s.shell.feedback {
+        Some((Feedback::LinkCopied, _)) => Some("Link copied"),
+        Some((Feedback::Saved, _)) if s.tab == Tab::Settings => Some("Saved"),
+        _ => None,
+    };
+    if let Some(label) = notice {
+        let c = theme::c();
+        layer.push(motion::reveal(
+            row().key(format!("feedback-{label}"))
+                .pin(None, Some(cx.safe_area()[0] + 12.0), Some(cx.safe_area()[1] + 16.0), None)
+                .role("status").label(label).inert()
+                .radius(r::FULL).fill(c.popover).border(1.0, c.border)
+                .px(12.0).h(32.0).center_y().gap(6.0)
+                .child(icon(&icons::CHECK, 14.0).color(c.primary))
+                .child(text(label).font(ty::compact()).color(c.primary)),
+            -3.0,
+        ));
+    }
+    if let Some(url) = &s.link_menu {
+        layer.push(components::overlay::link_sheet(url, cx.safe_area()[2]));
+        return rune_kit::root(root, layer);
+    }
     // `Cmd+K` / `Ctrl+K` reaches the palette even while a text field holds focus.
     rune_kit::root(root.on_key_preview(palette::handle_key), layer)
+}
+
+/// Keep a full-window layout inside the host's safe area, with the software keyboard's overlap
+/// lifted too (`cx.safe_area()` is top/right/bottom/left). Phone layouts place these themselves
+/// around their own parts so their sheets and tab bar can pad by the same values; desktop,
+/// standalone and status pages get them here. Zero on desktop and an ordinary browser.
+fn inset_page(root: El, cx: &mut Cx<AppState>) -> El {
+    let safe = cx.safe_area();
+    let bottom = safe[2].max(cx.keyboard_inset());
+    if safe == [0.0; 4] && bottom == 0.0 {
+        return root;
+    }
+    // Preserve the inner page's own padding.
+    col()
+        .w_full()
+        .h_full()
+        .fill(theme::c().frame)
+        .pt(safe[0])
+        .pr(safe[1])
+        .pb(bottom)
+        .pl(safe[3])
+        .child(root)
 }
 
 fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
@@ -179,7 +266,7 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
                 .hover_fill(c.chip_bg)
                 .press_fill(c.chip_hover)
                 .press_scale(0.94)
-                .on_press_tx(|st: &mut AppState, tx| {
+                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.leave_standalone_page();
                 })
@@ -372,7 +459,7 @@ fn mode_btn(s: &AppState, mode: SidebarMode, glyph: &'static rune::Icon, badge: 
             .fill(if active { c.rail_active } else { Color::TRANSPARENT })
             .hover_fill(if active { c.rail_active } else { c.chip_bg })
             .press_fill(if active { c.rail_active } else { c.chip_hover })
-            .on_press_tx(move |st: &mut AppState, tx| {
+            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.choose_sidebar_mode(mode);
             })
@@ -436,7 +523,7 @@ fn pinned_bots(s: &AppState) -> Option<El> {
                     .fill(if selected { c.rail_active } else { Color::TRANSPARENT })
                     .hover_fill(if selected { c.rail_active } else { c.chip_bg })
                     .press_fill(if selected { c.rail_active } else { c.chip_hover })
-                    .on_press_tx(move |st: &mut AppState, tx| {
+                    .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                         tx.instant();
                         st.open_tab(Tab::Bots);
                         st.select_bot(&id);
@@ -491,7 +578,7 @@ fn utility_btn(
         .fill(if active { c.rail_active } else { Color::TRANSPARENT })
         .hover_fill(if active { c.rail_active } else { c.chip_bg })
         .press_fill(if active { c.rail_active } else { c.chip_hover })
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             on_press(st);
         })
@@ -930,6 +1017,52 @@ mod verification {
     }
 
     #[test]
+    fn quiet_workspace_recovers_after_a_failed_initial_read() {
+        let mut state = AppState::live();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        let mut rt = Runtime::new(state, super::view, (390., 844.), Env::new(true, 1.));
+        rt.update(|s, tx| {
+            s.on_net_event(NetEvent::Connected, tx);
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: "workbench:1".into(),
+                    ok: false,
+                    result: None,
+                    error: Some("timeout".into()),
+                },
+                tx,
+            );
+            assert!(s.workbench_retrying());
+            s.poll(0., tx);
+            s.poll(1.1, tx);
+            let fresh = WorkbenchRead::Snapshot {
+                epoch: "test".into(),
+                version: 1,
+                snapshot: WorkbenchSnapshot {
+                    projects: vec![],
+                    harnesses: vec![],
+                    sidebar_state: Default::default(),
+                    terminal_available: true,
+                },
+            };
+            s.on_net_event(
+                NetEvent::RpcReply {
+                    id: "workbench:2".into(),
+                    ok: true,
+                    result: Some(serde_json::to_value(fresh).unwrap()),
+                    error: None,
+                },
+                tx,
+            );
+            assert!(!s.workbench_retrying());
+            assert!(s.startup.ready);
+        });
+    }
+
+    #[test]
     fn live_hydration_clears_all_demo_state_with_zero_leaks() {
         let state = AppState::demo();
         assert!(!state.composer.text.is_empty(), "demo fixture starts with sample composer");
@@ -1108,8 +1241,10 @@ mod verification {
 
     #[test]
     fn mobile_f5_sections_stay_within_phone_viewport() {
-        // Lists, the Library and a bot's chat keep the tab bar.
+        // Lists, threads, the Library and bot chats keep the tab bar.
         let shown = [
+            (MobileSection::Threads, MobileScreen::Detail, Tab::Conversation),
+            (MobileSection::Threads, MobileScreen::Detail, Tab::NewConversation),
             (MobileSection::Threads, MobileScreen::Home, Tab::Conversation),
             (MobileSection::Projects, MobileScreen::Home, Tab::Conversation),
             (MobileSection::Bots, MobileScreen::Detail, Tab::Bots),
@@ -1128,10 +1263,8 @@ mod verification {
                 .unwrap_or_else(|| panic!("mobile-nav missing in {section:?}/{screen:?}"));
             assert_in_viewport(&nav, 390.0, 844.0, 140.0, &format!("mobile-nav {section:?}"));
         }
-        // An open conversation, diff or app page takes the whole screen.
+        // Terminals, diffs and standalone pages take the whole screen.
         let hidden = [
-            (MobileSection::Threads, Tab::Conversation),
-            (MobileSection::Threads, Tab::NewConversation),
             (MobileSection::Diff, Tab::Diff),
             (MobileSection::Terminals, Tab::Terminal),
             (MobileSection::Threads, Tab::Settings),
@@ -1639,6 +1772,31 @@ mod verification {
     }
 
     #[test]
+    fn hero_codex_model_override_keeps_the_profile_and_uses_compatible_thinking() {
+        let mut rt = demo_rt(390.0, 844.0);
+        rt.update(|s, _| {
+            s.open_new_conversation();
+            s.choose_launch_harness(patterm_protocol::harnesses::HarnessId::Codex);
+        });
+        settle(&mut rt);
+        click(&mut rt, "hero-thinking-trigger");
+        click(&mut rt, "hero-thinking-option-high");
+        assert_eq!(rt.state.launch_selection().reasoning.as_deref(), Some("high"));
+        click(&mut rt, "hero-model-trigger");
+        click(&mut rt, "hero-model-option-gpt-5.4-mini");
+        let chosen = rt.state.launch_selection();
+        assert_eq!(chosen.model.as_deref(), Some("gpt-5.4-mini"));
+        assert_eq!(chosen.reasoning.as_deref(), Some("low"));
+        assert_eq!(chosen.preset_id.as_deref(), Some("preset_codex_fast"));
+        assert_eq!(chosen.service_tier.as_deref(), Some("priority"));
+        rt.state.shell.launch_prompt.text = "Demo".into();
+        rt.state.launch_from_hero();
+        assert_eq!(rt.state.sessions[0].model.as_deref(), Some("gpt-5.4-mini"));
+        rt.state.open_new_conversation();
+        assert_eq!(rt.state.launch_selection().model.as_deref(), Some("gpt-5.4"));
+    }
+
+    #[test]
     fn hero_launcher_stays_inside_the_viewport() {
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
             let mut rt = demo_rt(vw, vh);
@@ -1664,8 +1822,16 @@ mod verification {
                 .into_iter()
                 .find(|h| *h != before)
                 .unwrap();
-            rt.update(|s, _| s.choose_launch_harness(other));
+            let choice = format!("hero-choice-{}", other.as_str());
+            let selected = format!("hero-selected-{}", other.as_str());
+            let [x, y, w, h] = rt.presented(&choice).unwrap().0;
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            rt.frame(1.0 / 60.0);
+            let moving = rt.presented(&selected).unwrap().0;
             settle(&mut rt);
+            let end = rt.presented(&selected).unwrap().0;
+            assert!(moving[2] < end[2] && moving[2] >= w, "fan: {w} -> {moving:?} -> {end:?}");
             assert_eq!(rt.state.shell.launch_harness, other);
             assert!(find_live(&rt, &format!("hero-fan-{}", other.as_str())).is_some());
         }
@@ -2076,6 +2242,166 @@ mod verification {
     }
 
     #[test]
+    fn phone_link_hold_copies_the_destination_without_opening_it() {
+        use rune::TouchPhase;
+        let mut rt = demo_rt(390.0, 844.0);
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.set_touch_controls(true);
+        // The text hit map needs the same glyph metrics as the Android app.
+        for &font in rune_theme_opencode::FONTS {
+            rt.add_font(font);
+        }
+        let (sans, mono) = rune_theme_opencode::FAMILIES;
+        rt.set_font_families(sans, mono);
+        let url = "https://example.invalid/path?q=one#two";
+        rt.update(move |s, _| {
+            s.messages = vec![crate::state::ChatRow {
+                id: "link".into(),
+                text: format!("Open [the report]({url}) and https://example.invalid"),
+                ..Default::default()
+            }];
+        });
+        settle(&mut rt);
+        let [x, y, w, h] = find_live(&rt, url).expect("inline link").rect;
+        let (x, y) = (x + w * 0.5, y + h * 0.5);
+        rt.touch(1, TouchPhase::Started, x, y, 1.0);
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.touch(1, TouchPhase::Ended, x, y, 1.7);
+        settle(&mut rt);
+        assert!(rt.take_url_requests().is_empty());
+        assert_eq!(rt.state.link_menu.as_deref(), Some(url));
+        click(&mut rt, "link-copy");
+        assert_eq!(clipboard.text().unwrap().as_str(), url);
+        assert!(find_live(&rt, "feedback-Link copied").is_some());
+        assert!(rt.state.link_menu.is_none());
+        assert!(rt.take_url_requests().is_empty());
+
+        rt.touch(2, TouchPhase::Started, x, y, 2.0);
+        rt.touch(2, TouchPhase::Ended, x, y, 2.05);
+        settle(&mut rt);
+        assert_eq!(rt.take_url_requests(), [url]);
+        assert!(rt.state.link_menu.is_none());
+
+        // A drag is a scroll, never a delayed link action.
+        rt.touch(3, TouchPhase::Started, x, y, 3.0);
+        rt.touch(3, TouchPhase::Moved, x, y + 50.0, 3.1);
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.touch(3, TouchPhase::Ended, x, y + 50.0, 3.8);
+        settle(&mut rt);
+        assert!(rt.state.link_menu.is_none());
+        assert!(rt.take_url_requests().is_empty());
+
+        assert!(rt.selected_text().is_none(), "a short thread must not drag-select");
+
+        let bare = "https://example.invalid";
+        let [x, y, w, h] = find_live(&rt, bare).expect("autolink").rect;
+        rt.secondary_down(x + w * 0.5, y + h * 0.5);
+        rt.secondary_up(x + w * 0.5, y + h * 0.5);
+        settle(&mut rt);
+        assert_eq!(rt.state.link_menu.as_deref(), Some(bare));
+        send_key(&mut rt, Key::Escape);
+        assert!(rt.state.link_menu.is_none());
+        assert_eq!(rt.state.mobile_screen, MobileScreen::Detail);
+        assert!(rt.take_url_requests().is_empty());
+
+        rt.update(move |s, _| {
+            s.messages[0].role = patterm_protocol::conversation::Role::User;
+            s.messages[0].text = format!("👋 See {bare}.");
+        });
+        settle(&mut rt);
+        let [x, y, w, h] = find_live(&rt, bare).expect("plain message link").rect;
+        rt.secondary_down(x + w * 0.5, y + h * 0.5);
+        rt.secondary_up(x + w * 0.5, y + h * 0.5);
+        settle(&mut rt);
+        click(&mut rt, "link-open");
+        assert_eq!(rt.take_url_requests(), [bare]);
+        assert!(rt.state.link_menu.is_none());
+
+        // A fast swipe starting on selectable prose must keep moving after lift.
+        rt.update(|s, _| {
+            for i in 0..80 {
+                s.messages.push(crate::state::ChatRow {
+                    id: format!("swipe-{i}"),
+                    text: format!("A long message with selectable text number {i}."),
+                    ..Default::default()
+                });
+            }
+        });
+        settle(&mut rt);
+        let key = "conv-transcript-scroll";
+        let [left, top, _, height] = find_live(&rt, key).unwrap().rect;
+        let (x, y) = (left + 92.0, top + height * 0.4);
+        let initial = rt.scroll_offset_f64(key).unwrap().1;
+        rt.touch(4, TouchPhase::Started, x, y, 4.0);
+        for n in 1..=5 {
+            rt.touch(4, TouchPhase::Moved, x, y + 22.0 * n as f32, 4.0 + n as f64 / 60.0);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.touch(4, TouchPhase::Ended, x, y + 110.0, 4.10);
+        let released = rt.scroll_offset_f64(key).unwrap().1;
+        for _ in 0..12 {
+            rt.frame(1.0 / 60.0);
+        }
+        let coast = rt.scroll_offset_f64(key).unwrap().1;
+        assert!(rt.selected_text().is_none());
+        assert!(
+            initial - released > 80.0 && released - coast > 50.0,
+            "scroll positions {initial} -> {released} -> {coast}"
+        );
+
+        // Reverse a moving list with a flick whose only significant motion is
+        // Android's final sample, forwarded just before the release.
+        rt.touch(5, TouchPhase::Started, x, y, 4.31);
+        rt.touch(5, TouchPhase::Moved, x, y - 2.0, 4.32);
+        rt.touch(5, TouchPhase::Moved, x, y - 44.0, 4.35);
+        rt.touch(5, TouchPhase::Ended, x, y - 44.0, 4.35);
+        let released = rt.scroll_offset_f64(key).unwrap().1;
+        for _ in 0..12 {
+            rt.frame(1.0 / 60.0);
+        }
+        let reversed = rt.scroll_offset_f64(key).unwrap().1;
+        assert!(reversed > released + 50.0, "reverse flick {released} -> {reversed}");
+        assert!(rt.selected_text().is_none());
+    }
+
+    #[test]
+    fn phone_reconnect_keeps_the_page_read_only_and_clears_the_preview_on_sign_out() {
+        let mut rt = demo_rt(390.0, 844.0);
+        rt.update(|s, _| {
+            s.startup.projects = s.project_preview();
+            s.conn = crate::state::ConnState::Disconnected;
+        });
+        settle(&mut rt);
+        assert!(find_live(&rt, "startup-project-0").is_some());
+        assert!(find_live(&rt, "mobile-back-btn").is_none());
+        rt.update(|s, _| s.startup.ready = true);
+        settle(&mut rt);
+        assert!(find_live(&rt, "conv-transcript-col").is_some());
+        assert!(find_live(&rt, "connection-status").is_some());
+        rt.click("mobile-back-btn");
+        assert_eq!(rt.state.mobile_screen, MobileScreen::Detail);
+        rt.click("offline-about");
+        settle(&mut rt);
+        assert!(rt.state.startup.licences, "{:?}", rt.presented("offline-about"));
+        assert!(find_live(&rt, "settings-notices-toggle").is_some());
+        rt.update(|s, tx| {
+            s.usage.loading = true;
+            s.routines.loading = true;
+            s.on_net_event(NetEvent::Disconnected { reason: "interrupted".into() }, tx);
+            assert!(!s.usage.loading && !s.routines.loading);
+            s.on_net_event(NetEvent::AuthRequired { detail: String::new() }, tx);
+        });
+        settle(&mut rt);
+        assert!(rt.state.startup.projects.is_empty());
+        assert!(find_live(&rt, "conv-transcript-col").is_none());
+    }
+
+    #[test]
     fn correctness_disconnected_view_keeps_offline_licences_and_blocks_the_composer() {
         let mut rt = demo_rt(1280.0, 800.0);
         rt.update(|s, _| s.conn = crate::state::ConnState::Disconnected);
@@ -2129,12 +2455,70 @@ mod verification {
     }
 
     #[test]
-    fn phone_detail_conversation_hides_tab_bar_and_projects_home_lists_projects() {
+    fn phone_navigation_moves_the_page_and_keeps_tabs_stationary() {
         let mut rt = demo_rt(390.0, 844.0);
-        assert!(find_live(&rt, "mobile-nav").is_none(), "open conversation takes the screen");
-        rt.update(|s, _| s.open_mobile_home());
+        rt.update(|s, _| s.open_mobile_section(MobileSection::Projects));
         settle(&mut rt);
-        assert!(find_live(&rt, "mobile-nav").is_some());
+        let nav = rt.presented("mobile-nav").unwrap();
+        for (button, page, sign) in [
+            ("m-proj-proj_rune", "ProjectThreads", 1.0),
+            ("mobile-back-projects", "Projects", -1.0),
+            ("mobile-nav-Threads", "Threads", -1.0),
+        ] {
+            let previous = rt.presented("mobile-nav-Projects-selection");
+            rt.click(button);
+            let key = format!("mobile-page-{page}");
+            rt.frame(1.0 / 60.0);
+            let (rect, alpha) = rt.presented(&key).unwrap();
+            assert!(rect[0] * sign > 0.0 && alpha < 1.0, "{key} {rect:?} {alpha}");
+            assert_eq!(rt.presented("mobile-nav"), Some(nav));
+            if page == "Threads" {
+                let origin = previous.unwrap().0[0];
+                let moving = rt.presented("mobile-nav-Threads-selection").unwrap().0[0];
+                let target = find_live(&rt, "mobile-nav-Threads-selection").unwrap().target[0];
+                assert!(moving > target && moving <= origin, "indicator: {origin} -> {moving} -> {target}");
+            }
+            rt.frame(1.0 / 60.0);
+            let (next, opacity) = rt.presented(&key).unwrap();
+            assert!(next[0].abs() < rect[0].abs() && opacity > alpha);
+            for _ in 0..18 {
+                rt.frame(1.0 / 60.0);
+            }
+            let (end, opacity) = rt.presented(&key).unwrap();
+            assert_eq!((end[0], opacity), (0.0, 1.0));
+        }
+
+        // Interrupt an entrance, then open a thread from the restored list.
+        for button in ["mobile-nav-Projects", "mobile-nav-Library", "mobile-nav-Threads"] {
+            // Runtime::click settles all motion before dispatch, so send raw taps here.
+            let ([x, y, w, h], _) = rt.presented(button).unwrap();
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            rt.frame(1.0 / 60.0);
+            let page = button.replace("mobile-nav-", "mobile-page-");
+            assert!(rt.presented(&page).is_some(), "{page}");
+        }
+        for _ in 0..20 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(rt.presented("mobile-page-Projects").is_none());
+        assert!(rt.presented("mobile-page-Library").is_none());
+        rt.click("m-thread-sess_rune_spike");
+        rt.frame(1.0 / 60.0);
+        assert!(rt.presented("mobile-page-Conversation").unwrap().0[0] > 0.0);
+        settle(&mut rt);
+        rt.set_system_reduced_motion(true);
+        rt.click("mobile-back-btn");
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.presented("mobile-page-Threads").unwrap().0[0], 0.0);
+    }
+
+    #[test]
+    fn phone_conversation_keeps_tabs_and_projects_tab_returns_to_project_list() {
+        let mut rt = demo_rt(390.0, 844.0);
+        let bar = find_live(&rt, "mobile-nav").expect("tabs below the thread");
+        let composer = find_live(&rt, "conv-composer-card").unwrap().rect;
+        assert!(composer[1] + composer[3] <= bar.rect[1] + 0.5);
         assert!(find_live(&rt, "mobile-settings").is_none(), "no Settings gear in phone headers");
 
         click(&mut rt, "mobile-nav-Projects");
@@ -2481,6 +2865,18 @@ mod verification {
         let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
         settle(&mut rt);
 
+        // A long thread pins the final row to the moving viewport edge.
+        rt.update(|s, _| {
+            for i in 0..40 {
+                s.messages.push(crate::state::ChatRow {
+                    id: format!("shelf-{i}"),
+                    text: format!("Conversation line {i}"),
+                    ..crate::state::ChatRow::default()
+                });
+            }
+        });
+        settle(&mut rt);
+
         // 1. Background tasks shelf glides open upwards (multi-frame height progression) and
         // glides closed, with its header bar staying anchored flush above the composer on every
         // frame (never clipped behind the composer or jumping in 1 frame), and cards above it
@@ -2502,6 +2898,7 @@ mod verification {
         rt.pointer_up(hx + hw * 0.5, hy + hh * 0.5);
         let mut open_frames = Vec::new();
         let mut cards_open_ys = Vec::new();
+        let last_y = find_live(&rt, "row-shelf-39").expect("last message").rect[1];
         for _ in 0..8 {
             rt.frame(1.0 / 60.0);
             let b = find_live(&rt, "conv-task-shelf-box").expect("shelf box animating open");
@@ -2531,6 +2928,13 @@ mod verification {
                 (h.rect[1] - hy).abs() <= 0.5,
                 "shelf header y {} jumped from anchored y {hy} while opening",
                 h.rect[1]
+            );
+            let message = find_live(&rt, "row-shelf-39").expect("last message");
+            let lift = b.rect[3] - closed_h;
+            assert!(
+                (last_y - message.rect[1] - lift).abs() <= 1.0,
+                "during open the last row moved {} while the shelf grew by {lift}",
+                last_y - message.rect[1]
             );
             open_frames.push((b.rect[1], b.rect[3], b.target[3]));
             cards_open_ys.push((cards.rect[1], cards.target[1]));
@@ -2584,6 +2988,13 @@ mod verification {
                 "shelf header y {} jumped from anchored y {hy} while closing",
                 h.rect[1]
             );
+            let message = find_live(&rt, "row-shelf-39").expect("last message");
+            let lift = b.rect[3] - closed_h;
+            assert!(
+                (last_y - message.rect[1] - lift).abs() <= 1.0,
+                "during close the last row moved {} while the shelf grew by {lift}",
+                last_y - message.rect[1]
+            );
             close_frames.push((b.rect[1], b.rect[3]));
         }
         assert!(
@@ -2604,6 +3015,43 @@ mod verification {
                 goal.target,
                 working.target
             );
+        }
+
+        // On a phone without a permission card, the shelf sits directly below the thread.
+        let mut phone = AppState::demo();
+        phone.mobile_screen = MobileScreen::Detail;
+        phone.tab = Tab::Conversation;
+        phone.messages = rt.state.messages.clone();
+        phone.conversation = ConversationUiState::demo_interactive();
+        let snap = phone.conversation.snapshot.as_mut().unwrap();
+        snap.permissions.clear();
+        snap.questions.clear();
+        snap.forms.clear();
+        snap.queue.clear();
+        let mut rt = Runtime::new(phone, super::view, (390.0, 844.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        for pinned in [true, false] {
+            if !pinned {
+                rt.update(|_, tx| tx.scroll_to_y("conv-transcript-scroll", 0.0));
+                for _ in 0..60 {
+                    rt.frame(1.0 / 60.0);
+                }
+                assert!(rt.state.nav.transcript_far);
+            }
+            let key = if pinned { "row-shelf-39" } else { "row-shelf-0" };
+            let y = find_live(&rt, key).unwrap().rect[1];
+            let top = find_live(&rt, "conv-task-shelf-box").unwrap().rect[1];
+            let [x, h, w, height] = find_live(&rt, "conv-tasks-hdr").unwrap().rect;
+            rt.pointer_down(x + w * 0.5, h + height * 0.5);
+            rt.pointer_up(x + w * 0.5, h + height * 0.5);
+            for _ in 0..30 {
+                rt.frame(1.0 / 60.0);
+                let dy = find_live(&rt, "conv-task-shelf-box").unwrap().rect[1] - top;
+                let row = find_live(&rt, key).unwrap().rect[1];
+                let expected = if pinned { y + dy } else { y };
+                assert!((row - expected).abs() <= 1.0, "phone row {row}, expected {expected}");
+            }
+            assert_eq!(rt.state.conversation.task_shelf_open, pinned);
         }
 
         // 2. Transcript tool group glides open & closed across frames (not a 1-frame snap).

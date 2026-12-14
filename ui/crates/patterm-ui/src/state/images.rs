@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
-use patterm_protocol::conversation::Message;
+use patterm_protocol::conversation::{Message, Tool};
 use rune::Image;
 use serde_json::Value;
 
@@ -110,6 +110,13 @@ impl AppState {
     /// opened it). A viewer left over from another agent is treated as closed.
     pub fn media_viewer(&self, owner: Option<&str>) -> Option<MediaViewer> {
         self.media.viewer(owner)
+    }
+
+    pub fn viewing_image(&self, sha: &str) -> bool {
+        let inner = self.media.lock();
+        inner.viewer_owner.as_deref() == self.active_agent_process_id()
+            && inner.viewer.as_ref().and_then(|v| v.items.get(v.index))
+                .is_some_and(|item| item.sha256 == sha)
     }
 
     /// Open the lightbox on `items[index]`, owned by the conversation now showing.
@@ -215,6 +222,23 @@ impl MediaItem {
     }
 }
 
+/// Keep images with the tool that returned them, including in older transcript pages.
+pub(super) fn tool_media(tool: &Tool) -> impl Iterator<Item = MediaItem> + '_ {
+    let mut seen = HashSet::new();
+    tool.images.iter().filter_map(move |image| {
+        if !seen.insert(image.sha256.as_str()) {
+            return None;
+        }
+        MediaItem::new(
+            &image.sha256,
+            image.name.clone(),
+            image.width,
+            image.height,
+            Some(tool.name.clone()),
+        )
+    }).take(GALLERY_LIMIT)
+}
+
 /// The stored images a conversation mentions, in transcript order: tool images first, then
 /// image attachments, each hash once. The viewer's gallery is this list.
 pub fn conversation_media(messages: &[Message]) -> Vec<MediaItem> {
@@ -229,17 +253,7 @@ pub fn conversation_media(messages: &[Message]) -> Vec<MediaItem> {
         };
         for message in messages {
             if let Some(tool) = &message.tool {
-                for image in &tool.images {
-                    if let Some(item) = MediaItem::new(
-                        &image.sha256,
-                        image.name.clone(),
-                        image.width,
-                        image.height,
-                        Some(tool.name.clone()),
-                    ) {
-                        push(item);
-                    }
-                }
+                tool_media(tool).for_each(&mut push);
             }
             for attachment in &message.attachments {
                 let Some(sha256) = attachment.get("sha256").and_then(Value::as_str) else {

@@ -55,6 +55,10 @@ export type ProjectsPatch = { remove?: Array<string>, add?: Array<Placed>, chang
  */
 export type RemoteProject = { host: string,
 /**
+ * The paired host's permanent ID, which outlives renames.
+ */
+hostId?: string,
+/**
  * Qualified with the host's name.
  */
 projectId: string, contextRevision: number, };
@@ -141,7 +145,13 @@ contextRevision: number,
 /**
  * Paired hosts' projects linked to this one, whose records it shows.
  */
-remotes?: Array<RemoteProject>, id: string, name: string,
+remotes?: Array<RemoteProject>,
+/**
+ * The paired host that owns this project, by its permanent ID. Names
+ * can be renamed or reused; clients key anything they keep by this.
+ * Absent for this host's own projects.
+ */
+hostId?: string, id: string, name: string,
 /**
  * The project's folder on the server.
  */

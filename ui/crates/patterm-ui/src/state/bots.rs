@@ -380,6 +380,7 @@ impl VoiceCall {
 
 /// Bots & Assistant state held on `AppState`.
 pub struct BotsState {
+    pin_overrides: HashMap<String, bool>,
     pub bots: Vec<BotItem>,
     pub selected_bot_id: Option<String>,
     /// Each bot's chat timeline keyed by bot ID, so switching back is instant and a send
@@ -410,6 +411,8 @@ pub struct BotsState {
     pub expanded_rows: HashSet<String>,
     /// The mobile picker is showing instead of a conversation.
     pub picker_open: bool,
+    /// Only explicit sends and live inserts get arrival motion, never history pages.
+    pub arrival: Option<String>,
     /// Each bot's avatar (`BotAvatar.vue`), keyed by bot ID. `BotItem` keeps only the
     /// monogram, so the face, emoji or mark lives here.
     pub avatars: HashMap<String, BotAvatar>,
@@ -439,6 +442,7 @@ impl BotsState {
     /// Clean empty bot state for live server connections (zero demo fixtures).
     pub fn live() -> Self {
         Self {
+            pin_overrides: HashMap::new(),
             bots: Vec::new(),
             selected_bot_id: None,
             conversations: HashMap::new(),
@@ -455,6 +459,7 @@ impl BotsState {
             drafts: HashMap::new(),
             expanded_rows: HashSet::new(),
             picker_open: false,
+            arrival: None,
             avatars: HashMap::new(),
             focus: HashMap::new(),
             voice_available: HashMap::new(),
@@ -631,7 +636,9 @@ impl BotsState {
     fn apply_live_message(&mut self, message: WireMessage) {
         let key = self.timeline_key(&message.bot_id);
         let rows = self.conversations.entry(key).or_default();
-        upsert_message(rows, message);
+        if upsert_message(rows, message) {
+            self.arrival = rows.last().map(|m| m.key().to_owned());
+        }
     }
 
     /// A fresh first page: local sends still on their way stay.
@@ -642,6 +649,9 @@ impl BotsState {
         has_more: bool,
         next_before: Option<String>,
     ) {
+        if self.selected_id().as_deref() == Some(bot_id) {
+            self.arrival = None;
+        }
         let current = self.conversations.remove(bot_id).unwrap_or_default();
         self.conversations
             .insert(bot_id.to_owned(), with_local_rows(messages, &current));
@@ -793,6 +803,9 @@ impl BotsState {
             avatars.insert(bot.id.clone(), bot.avatar.clone());
             let state = states.get(&bot.id);
             let mut item = item_from_bot(bot, state, is_remote);
+            if let Some(&pinned) = self.pin_overrides.get(&item.id) {
+                item.pinned = pinned;
+            }
             if let Some(old) = previous.get(&item.id) {
                 item.activity = old.activity.clone();
                 if item.process_id.is_none() {
@@ -972,6 +985,7 @@ impl AppState {
     pub fn set_bot_pinned(&mut self, bot_id: &str, pinned: bool) {
         if let Some(bot) = self.bots.bots.iter_mut().find(|b| b.id == bot_id) {
             bot.pinned = pinned;
+            self.bots.pin_overrides.insert(bot_id.to_owned(), pinned);
         }
     }
 
@@ -1054,6 +1068,7 @@ impl AppState {
 
     /// Open a bot's conversation, switching tabs and subscribing when live.
     pub fn select_bot(&mut self, bot_id: &str) {
+        self.bots.arrival = None;
         self.drawer_open = false;
         self.project_menu_open = false;
         self.shell.bot_picker_open = false;
@@ -1688,6 +1703,7 @@ impl AppState {
 
         let client_id = uuid::new_v4();
         self.bots.push_optimistic(&bot_id, &client_id, &raw);
+        self.bots.arrival = Some(client_id.clone());
         if !files.is_empty() {
             self.supplemental_files
                 .remove(&super::conversation::UploadOwner::Bot(bot_id.clone()));
@@ -2777,6 +2793,9 @@ mod tests {
             "the assistant follows its own setting"
         );
         assert!(pinned("catwalk"));
+        state.pin_overrides.insert("catwalk".into(), false);
+        state.apply_overview(parse_overview(&overview).unwrap());
+        assert!(!state.bots.iter().find(|b| b.id == "catwalk").unwrap().pinned);
     }
 
     /// The live event lands first, then the send's reply: one row, stored, no duplicate.

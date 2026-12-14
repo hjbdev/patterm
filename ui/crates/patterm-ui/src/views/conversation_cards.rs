@@ -38,13 +38,13 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
     }
     let perms = s.conversation.permissions();
     if let Some(first_perm) = perms.first() {
-        out.push(permission_card(s, k, first_perm, perms.len(), mobile));
+        out.push(crate::motion::reveal(permission_card(s, k, first_perm, perms.len(), mobile), 5.0));
     }
     for request in s.conversation.questions() {
-        out.push(question_card(s, k, request, mobile));
+        out.push(crate::motion::reveal(question_card(s, k, request, mobile), 5.0));
     }
     for form in s.conversation.forms() {
-        out.push(form_card(s, k, form));
+        out.push(crate::motion::reveal(form_card(s, k, form), 5.0));
     }
     if !ended {
         if let Some(card) = snooze_card(s) {
@@ -61,6 +61,8 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
         out.push(
             text("Reconnecting to the native agent…")
                 .key("conv-reconnecting")
+                .transition(rune::Transition::opacity())
+                .enter_in_instant()
                 .role("status")
                 .w_full()
                 .font(ty::caption())
@@ -297,7 +299,7 @@ fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
                 .mt(12.0)
                 .gap(4.0)
                 .center_y()
-                .on_press_tx(|st: &mut AppState, tx| {
+                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.conversation.recovery_details_open = !st.conversation.recovery_details_open;
                 })
@@ -487,7 +489,7 @@ fn permission_card(
             );
         }
         if let Some(plan) = &permission.plan {
-            // Vue `:70`: the plan as rendered Markdown, headings at the card's text size.
+            // Vue `:70`: the plan as rendered headings at the card's text size.
             let md_style = theme::patterm_markdown_style(k);
             body.push(
                 col()
@@ -504,7 +506,7 @@ fn permission_card(
                     .scroll(ScrollSpec::default())
                     .child(
                         col().w_full().min_w(0.0).px(12.0).py(8.0).child(
-                            rune_kit::Markdown::new(plan)
+                            crate::components::overlay::markdown(plan, mobile)
                                 .selectable(true)
                                 .wrap_anywhere(true)
                                 .render(&md_style),
@@ -1212,7 +1214,7 @@ pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
         );
     if !request.message.is_empty() {
         panel = panel.child(
-            rune_kit::Markdown::new(&request.message)
+            crate::components::overlay::markdown(&request.message, cfg!(target_os = "android"))
                 .selectable(true)
                 .wrap_anywhere(true)
                 .render(&md_style),
@@ -1507,7 +1509,7 @@ fn form_select(s: &AppState, field: &FormField, key: &str) -> El {
             .center_y()
             .fill(Color::TRANSPARENT)
             .hover_fill(c.muted.alpha(0.40))
-            .on_press_tx(move |st: &mut AppState, tx| {
+            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 let open = st.conversation.form_select_open.as_deref() == Some(toggle.as_str());
                 st.conversation.form_select_open = (!open).then(|| toggle.clone());
@@ -1556,7 +1558,7 @@ fn form_select(s: &AppState, field: &FormField, key: &str) -> El {
                         .center_y()
                         .fill(Color::TRANSPARENT)
                         .hover_fill(c.muted.alpha(0.60))
-                        .on_press_tx(move |st: &mut AppState, tx| {
+                        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                             tx.instant();
                             st.conversation.choose_only(&choose_key, &value);
                             st.conversation.form_select_open = None;
@@ -1968,7 +1970,9 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
         .center_y()
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.40))
-        .on_press(|st: &mut AppState| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+            // Pinned rows ride the moving bottom edge in both directions.
+            tx.follow_edge();
             st.conversation.task_shelf_open = !st.conversation.task_shelf_open;
         })
         .child(task_status_icon(summary))
@@ -2084,7 +2088,7 @@ fn task_row(s: &AppState, task: &Task) -> El {
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.40))
         .hover_group()
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.open_task(&open_id);
         })
@@ -2169,7 +2173,7 @@ pub fn task_drawer(s: &AppState) -> Option<El> {
         .fill(Color::TRANSPARENT)
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
-        .on_press_tx(|st: &mut AppState, tx| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.close_task();
         })

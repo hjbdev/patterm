@@ -12,6 +12,11 @@ use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]
 pub enum NetCommand {
+    #[cfg(target_os = "android")]
+    SavePreview(u64, String),
+    #[cfg(target_os = "android")]
+    /// `seq` names a checkpoint write the worker answers with `CacheSaved`; 0 for none.
+    Cache { generation: u64, key: String, write: Option<String>, seq: u64 },
     SignIn {
         password: String,
     },
@@ -69,6 +74,22 @@ pub enum NetCommand {
 
 #[derive(Clone, Debug)]
 pub enum NetEvent {
+    #[cfg(target_os = "android")]
+    ProjectPreview(Vec<(String, usize)>),
+    #[cfg(target_os = "android")]
+    SavedLibrary {
+        threads: Vec<crate::state::SavedThread>,
+        reader: std::sync::mpsc::SyncSender<crate::state::SavedThread>,
+    },
+    #[cfg(target_os = "android")]
+    SavedExcerpt(crate::state::SavedThread, Vec<(bool, String)>),
+    #[cfg(target_os = "android")]
+    CacheReady(u64),
+    #[cfg(target_os = "android")]
+    Cached { generation: u64, key: String, json: String },
+    /// Whether the store wrote checkpoint `seq`. Dropped and refused writes answer false.
+    #[cfg(target_os = "android")]
+    CacheSaved { seq: u64, ok: bool },
     AuthRequired {
         detail: String,
     },
@@ -135,7 +156,11 @@ impl NetClient {
 }
 
 pub fn default_server_url() -> String {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_os = "android")]
+    {
+        crate::android::server_url()
+    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     {
         std::env::var("PATTERM_SERVER_URL")
             .ok()
@@ -172,6 +197,8 @@ pub(crate) fn ws_url_of(server_url: &str) -> String {
 
 pub(crate) fn build_ws_payload(ws_id: u64, cmd: &NetCommand) -> Option<(String, String)> {
     let (client_id, channel, args) = match cmd {
+        #[cfg(target_os = "android")]
+        NetCommand::SavePreview(..) | NetCommand::Cache { .. } => return None,
         NetCommand::Rpc {
             id,
             tool,

@@ -272,7 +272,7 @@ pub(crate) fn row_action(
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.60))
         .press_fill(c.chip_active)
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             on_press(st);
         })
@@ -379,7 +379,7 @@ pub(crate) fn worktree_row(
                 .py(if dense { 4.0 } else { 6.0 })
                 .gap(10.0)
                 .center_y()
-                .on_press_tx(move |st: &mut AppState, tx| {
+                .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.close_context_popover();
                     st.open_session_worktree(&id);
@@ -425,7 +425,7 @@ fn todo_status_button(todo: &Todo) -> El {
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.60))
         .press_scale(0.92)
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.toggle_todo_status(&id);
         })
@@ -458,7 +458,7 @@ pub(crate) fn todo_row(todo: &Todo, prefix: &str, dense: bool, mobile: bool) -> 
                 .focusable(true)
                 .w_full()
                 .min_w(0.0)
-                .on_press_tx(move |st: &mut AppState, tx| {
+                .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.close_context_popover();
                     st.open_session_todo(&id);
@@ -554,7 +554,7 @@ pub(crate) fn scratchpad_row(pad: &Scratchpad, prefix: &str, dense: bool, mobile
                 .py(if dense { 4.0 } else { 6.0 })
                 .gap(10.0)
                 .center_y()
-                .on_press_tx(move |st: &mut AppState, tx| {
+                .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.close_context_popover();
                     st.select_scratchpad(&id);
@@ -621,7 +621,7 @@ pub(crate) fn link_row(reference: &Reference, prefix: &str, dense: bool, mobile:
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.40))
         .child(
-            row()
+            crate::components::overlay::link_hold(row(), &reference.url, mobile)
                 .key(format!("{prefix}-open-{}", reference.id))
                 .role("link")
                 .label(format!("Open {label}"))
@@ -634,7 +634,7 @@ pub(crate) fn link_row(reference: &Reference, prefix: &str, dense: bool, mobile:
                 .py(if dense { 4.0 } else { 6.0 })
                 .gap(10.0)
                 .center_y()
-                .on_press_tx(move |_: &mut AppState, tx| {
+                .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
                     let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
                 })
                 .child(icon(&icons::LINK, 14.0).color(c.text_muted))

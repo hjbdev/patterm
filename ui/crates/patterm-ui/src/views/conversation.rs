@@ -11,7 +11,7 @@ use crate::components;
 use crate::components::chips::context_chip_state;
 use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
 use crate::ds::{r, sz, ty};
-use crate::state::images::{MediaItem, MediaStatus, conversation_media};
+use crate::state::images::{MediaStatus, conversation_media};
 use crate::state::palette::{AddStep, ContextPopover};
 use crate::state::shell::MobileSection;
 use crate::state::{AppState, SessionEntry};
@@ -56,20 +56,51 @@ pub fn view(
         .snapshot()
         .map(|snapshot| conversation_media(&snapshot.messages))
         .unwrap_or_default();
-    let grouped_rows = transcript::render_grouped(
-        &items,
-        &s.expanded_rows,
-        &md_style,
-        mobile,
-        TranscriptHooks {
-            media: Some((s, &gallery)),
-            key_prefix: "",
-            show_working_dot: true,
-            bot_bubbles: false,
-            on_toggle_expand: AppState::toggle_row_expanded,
-            on_retry_send: AppState::retry_send,
-        },
-    );
+    let preview = s.messages.is_empty() && !s.transcript_rows().is_empty();
+    // Plain labels stay readable by assistive technology while the subscription
+    // is pending. Never mount Markdown links, media or action handlers here.
+    let grouped_rows = if preview {
+        use patterm_protocol::conversation::{MessageKind, Role};
+        items.iter().filter(|item| {
+            item.row.kind == MessageKind::Text
+                && matches!(item.row.role, Role::User | Role::Assistant)
+                && !item.row.text.is_empty()
+        }).map(|item| {
+            // Replies render as the Markdown they will be once live, from the same parse
+            // cache, so the first frame never shows raw source. A preview holds at most 16
+            // short rows. Prompts stay plain text, with their mentions as pills.
+            let body = if item.row.role == Role::Assistant {
+                transcript::with_mentions(rune_kit::Markdown::new(&item.row.text), &item.row.text, Some(s))
+                    .scroll_wide(true)
+                    .wrap_anywhere(true)
+                    .render(&md_style)
+            } else {
+                let shown = s.mention_display(&item.row.text);
+                text(shown.text).font(ty::body()).color(k.c.text_base).wrap().pills(
+                    shown.chips.iter().map(|(range, chip)| {
+                        (range.clone(), transcript::mention_pill_style(chip))
+                    }),
+                )
+            };
+            col().w_full().pb(16.0).child(body)
+        }).collect()
+    } else {
+        transcript::render_grouped(
+            &items,
+            &s.expanded_rows,
+            &md_style,
+            mobile,
+            TranscriptHooks {
+                copied_key: s.shell.copied_key(),
+                media: Some((s, &gallery)),
+                key_prefix: "",
+                show_working_dot: true,
+                bot_bubbles: false,
+                on_toggle_expand: AppState::toggle_row_expanded,
+                on_retry_send: AppState::retry_send,
+            },
+        )
+    };
 
     // `ConversationTranscript.vue` shows no placeholder while loading or empty, only a failed
     // read.
@@ -87,9 +118,19 @@ pub fn view(
                 .child(text(err.clone()).font(ty::body()).color(c.danger).wrap())
         });
 
+    // A cached tail is a replacement, not a stream of arriving rows.
+    let column = col().key("conv-transcript-col");
+    let column = if preview {
+        column.instant_changes()
+    } else {
+        column.animated_changes().growth(GrowthSpec::default())
+    };
     let scroll =
         col()
             .key(TRANSCRIPT_SCROLL)
+            // Resize the viewport with the composer even inside an instant thread swap.
+            .animated_changes()
+            .motion(crate::motion::SHELF_GLIDE)
             .grow(1.0)
             .min_w(0.0)
             .min_h(0.0)
@@ -101,8 +142,7 @@ pub fn view(
                 changed
             })
             .child(
-                col()
-                    .key("conv-transcript-col")
+                column
                     .w_full()
                     .max_w(s.conversation_width())
                     .self_center()
@@ -111,8 +151,9 @@ pub fn view(
                     // `pb-3`/`pb-5` rhythm instead of a uniform gap.
                     .pt(24.0)
                     .pb(24.0)
-                    .animated_changes()
-                    .growth(GrowthSpec::default())
+                    .children(preview.then(|| {
+                        text("Saved preview · Updating…").font(ty::body()).color(c.text_muted)
+                    }))
                     .children(error_notice)
                     .children(s.conversation.older.cursor.as_ref().map(|_| {
                         let older = &s.conversation.older;
@@ -139,15 +180,37 @@ pub fn view(
                         }),
                     )
                     .children(grouped_rows)
-                    .children(media_section(s, mobile, &gallery)),
+                    .children(figure_notice(s)),
             );
+    let reading = col()
+        .key(format!(
+            "reading-{}",
+            s.selected_session_id.as_deref().unwrap_or_default()
+        ))
+        .instant_changes()
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full();
+    // A vertical swipe on a short thread otherwise starts text selection. Claim only
+    // unhandled swipes outside the scroll view. Keep gaps inside it as hit targets
+    // so the parent never intercepts the scroll view's own pan and fling.
+    let reading = if cx.touch_controls() {
+        reading
+            .claims_drag_axis(false)
+            .on_drag(|_: &mut AppState, _, _| {})
+            .child(scroll.on_press(|_: &mut AppState| {}))
+    } else {
+        reading.child(scroll)
+    };
     let transcript = col()
         .key("conv-transcript")
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
         .w_full()
-        .child(scroll)
+        // The mobile page already slides. A second fade here keeps the old
+        // text over the new thread and repaints the entire viewport for 160ms.
+        .child(reading)
         .children(s.nav.transcript_far.then(jump_to_end));
 
     let composer_region = {
@@ -241,7 +304,7 @@ fn jump_to_end() -> El {
                 .shadow(1.0, 2.0, Color::BLACK.alpha(0.05))
                 .hover_fill(c.muted)
                 .press_scale(0.95)
-                .on_press_tx(|st: &mut AppState, tx| {
+                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                     st.nav.transcript_far = false;
                     tx.scroll_to_bottom(TRANSCRIPT_SCROLL);
                 })
@@ -359,7 +422,7 @@ fn more_button(open: bool) -> El {
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
         .press_scale(0.95)
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             set_agent_menu(st, !open);
         })
@@ -391,7 +454,7 @@ fn agent_menu_row(
         .fill(Color::TRANSPARENT)
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             close_agent_menu(st);
             on_press(st);
@@ -659,7 +722,7 @@ fn add_chip(open: bool, mobile: bool) -> El {
         .hover_fill(if open { c.chip_active } else { c.chip_hover })
         .press_fill(c.chip_active)
         .press_scale(0.96)
-        .on_press_tx(|st: &mut AppState, tx| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.toggle_context_popover(ContextPopover::Add);
         })
@@ -711,7 +774,7 @@ fn separator(key: &str) -> El {
 fn add_row(key: &str, label: &str, mobile: bool, on_press: impl Fn(&mut AppState) + 'static) -> El {
     let c = theme::c();
     list_row(key.to_owned(), label.to_owned(), mobile)
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             on_press(st);
         })
@@ -771,7 +834,7 @@ fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) ->
             )
             .grow(1.0)
             .hover_fill(Color::TRANSPARENT)
-            .on_press_tx(move |st: &mut AppState, tx| {
+            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.close_context_popover();
                 if let Some(url) = &open_url {
@@ -788,6 +851,10 @@ fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) ->
                     .color(c.text_muted)
                     .single_line()
             }));
+            let main = match &url {
+                Some(url) => components::overlay::link_hold(main, url, mobile),
+                None => main,
+            };
             let action = |key: String, glyph: &'static Icon, label: String, help: &'static str| {
                 row()
                     .key(key)
@@ -821,22 +888,23 @@ fn server_rows(servers: &[crate::state::palette::FamilyServer], mobile: bool) ->
                         format!("Open {} terminal logs", server.label),
                         "Terminal logs",
                     )
-                    .on_press_tx(move |st: &mut AppState, tx| {
+                    .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                         tx.instant();
                         st.close_context_popover();
                         st.select_pty(&pty);
                     })
                 }))
                 .children(url.map(|url| {
-                    action(
+                    let button = action(
                         format!("ctx-pop-srv-browser-{}", server.key),
                         &icons::ARROW_UP_RIGHT,
                         format!("Open {} in the browser", server.label),
                         "Open in browser",
-                    )
-                    .on_press_tx(move |_: &mut AppState, tx| {
-                        let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
-                    })
+                    );
+                    components::overlay::link_hold(button, &url, mobile)
+                        .on_press(move |_: &mut AppState, tx: &mut rune::Tx| {
+                            let _ = tx.open_url_then(&url, |_: &mut AppState, _res, _tx| {});
+                        })
                 }))
         })
         .collect()
@@ -850,7 +918,7 @@ fn agent_rows(sess: &SessionEntry, agents: &[&SessionEntry], mobile: bool) -> Ve
         .map(|member| {
             let id = member.id.clone();
             list_row(format!("ctx-pop-agent-{}", member.id), member.title.clone(), mobile)
-                .on_press_tx(move |st: &mut AppState, tx| {
+                .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.close_context_popover();
                     st.select_session(&id);
@@ -874,7 +942,7 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
     let Some(step) = s.nav.add_step else {
         let item = |step: AddStep, glyph: &'static Icon, label: &str| {
             list_row(format!("ctx-add-{}", label.to_lowercase()), label.to_owned(), mobile)
-                .on_press_tx(move |st: &mut AppState, tx| {
+                .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.choose_add_step(Some(step));
                 })
@@ -897,7 +965,7 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
     };
     let mut rows = vec![
         list_row("ctx-add-back".into(), "Back".into(), mobile)
-            .on_press_tx(|st: &mut AppState, tx| {
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.choose_add_step(None);
             })
@@ -931,7 +999,7 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
                     .unwrap_or_else(|| "Detached HEAD".into());
                 let chosen = s.context.session_worktrees.iter().any(|x| x.id == w.id);
                 pick(format!("ctx-add-wt-{}", w.id), name, Some(w.worktree_path.clone()), chosen)
-                    .on_press_tx(move |st: &mut AppState, tx| {
+                    .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                         tx.instant();
                         st.link_session_worktree(&id);
                     })
@@ -947,7 +1015,7 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
                         let id = t.id.clone();
                         let chosen = s.context.session_todos.iter().any(|x| x.id == t.id);
                         pick(format!("ctx-add-todo-{}", t.id), t.title.clone(), None, chosen)
-                            .on_press_tx(move |st: &mut AppState, tx| {
+                            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                                 tx.instant();
                                 st.assign_session_todo(&id);
                             })
@@ -964,7 +1032,7 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
                         let id = p.id.clone();
                         let chosen = s.context.session_scratchpads.iter().any(|x| x.id == p.id);
                         pick(format!("ctx-add-pad-{}", p.id), p.title.clone(), None, chosen)
-                            .on_press_tx(move |st: &mut AppState, tx| {
+                            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                                 tx.instant();
                                 st.attach_session_scratchpad(&id);
                             })
@@ -1131,96 +1199,40 @@ fn context_popover(
         .build(k, layer)
 }
 
-/// Attachments appear on their user turn. Tool images remain accessible even
-/// when their group is folded.
-fn media_section(s: &AppState, mobile: bool, gallery: &[MediaItem]) -> Option<El> {
-    let items: Vec<_> = gallery
-        .iter()
-        .enumerate()
-        .filter(|(_, image)| image.caption.is_some())
-        .collect();
+fn figure_notice(s: &AppState) -> Option<El> {
     let figures = html_figure_count(s);
-    if items.is_empty() && figures == 0 {
+    if figures == 0 {
         return None;
     }
     let c = theme::c();
-    let count = items.len();
-    let mut section = col()
-        .key("conv-media")
-        .w_full()
-        .min_w(0.0)
-        .mt(10.0)
-        .gap(8.0);
-    if count > 0 {
-        section = section
+    Some(
+        row()
+            .key("conv-figures-unavailable")
+            .mt(10.0)
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(8.0)
+            .gap(8.0)
+            .radius(r::MD)
+            .items_start()
+            .fill(c.muted.alpha(0.30))
+            .border(1.0, c.border_subtle)
+            .child(icon(&icons::CUBE, 14.0).color(c.text_muted))
             .child(
-                row()
-                    .key("conv-media-head")
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .center_y()
-                    .child(icon(&icons::IMAGE, 13.0).color(c.text_muted))
-                    .child(
-                        text(if count == 1 {
-                            "Image in this conversation".to_owned()
-                        } else {
-                            format!("{count} images in this conversation")
-                        })
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .single_line(),
-                    ),
-            )
-            .child(
-                row()
-                    .key("conv-media-grid")
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .flex_wrap()
-                    .children(items.iter().map(|&(index, item)| {
-                        transcript::media_tile(
-                            format!("conv-media-{}", item.sha256),
-                            s,
-                            item,
-                            index,
-                            gallery,
-                            mobile,
-                        )
-                    })),
-            );
-    }
-    if figures > 0 {
-        section = section.child(
-            row()
-                .key("conv-figures-unavailable")
-                .w_full()
+                text(format!(
+                    "{} HTML {} in this conversation. Rune never runs agent HTML in this client; open the conversation in Patterm's desktop or browser app to view {}.",
+                    figures,
+                    if figures == 1 { "figure" } else { "figures" },
+                    if figures == 1 { "it" } else { "them" },
+                ))
+                .font(ty::caption())
+                .color(c.text_muted)
+                .grow(1.0)
                 .min_w(0.0)
-                .px(10.0)
-                .py(8.0)
-                .gap(8.0)
-                .radius(r::MD)
-                .items_start()
-                .fill(c.muted.alpha(0.30))
-                .border(1.0, c.border_subtle)
-                .child(icon(&icons::CUBE, 14.0).color(c.text_muted))
-                .child(
-                    text(format!(
-                        "{} HTML {} in this conversation. Rune never runs agent HTML in this client; open the conversation in Patterm's desktop or browser app to view {}.",
-                        figures,
-                        if figures == 1 { "figure" } else { "figures" },
-                        if figures == 1 { "it" } else { "them" },
-                    ))
-                    .font(ty::caption())
-                    .color(c.text_muted)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .wrap(),
-                ),
-        );
-    }
-    Some(section)
+                .wrap(),
+            ),
+    )
 }
 
 /// `html_render` calls that produced a page, which this client will not execute.
@@ -1301,6 +1313,10 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
             ),
     };
 
+    let body = body.animated_changes()
+        .matched(format!("media-{}", item.sha256))
+        .matched_crop()
+        .matched_motion(crate::motion::ACCORDION);
     let bar = row()
         .key("conv-media-viewer-bar")
         .w_full()
@@ -1351,7 +1367,7 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
     }
 
     Some(
-        col()
+        crate::motion::apply_backdrop(col())
             .key("conv-media-viewer")
             .role("dialog")
             .label("Image viewer")
@@ -1366,11 +1382,11 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
             .focusable(true)
             .autofocus()
             .modal_tx(true, |st: &mut AppState, tx| {
-                tx.instant();
+                tx.animated();
                 st.close_media_viewer();
             })
             .on_escape(|st: &mut AppState, tx| {
-                tx.instant();
+                tx.animated();
                 st.close_media_viewer();
             })
             .on_key(|st: &mut AppState, ev: &KeyEvent, tx| match ev.key {
@@ -1390,8 +1406,8 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
                 el().key("conv-media-viewer-top")
                     .grow(1.0)
                     .w_full()
-                    .on_press_tx(|st: &mut AppState, tx| {
-                        tx.instant();
+                    .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+                        tx.animated();
                         st.close_media_viewer();
                     }),
             )
@@ -1409,8 +1425,8 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
                 el().key("conv-media-viewer-bottom")
                     .grow(1.0)
                     .w_full()
-                    .on_press_tx(|st: &mut AppState, tx| {
-                        tx.instant();
+                    .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+                        tx.animated();
                         st.close_media_viewer();
                     }),
             ),
@@ -1432,8 +1448,8 @@ fn viewer_close_button() -> El {
         .fill(c.surface.alpha(0.80))
         .hover_fill(c.muted)
         .press_scale(0.95)
-        .on_press_tx(|st: &mut AppState, tx| {
-            tx.instant();
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+            tx.animated();
             st.close_media_viewer();
         })
         .child(icon(&icons::CLOSE, 16.0).color(c.text_soft))
@@ -1459,7 +1475,7 @@ fn viewer_step_button(
         .fill(c.surface.alpha(0.80))
         .hover_fill(c.muted)
         .press_scale(0.95)
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.step_media_viewer(delta);
         })
@@ -1580,6 +1596,9 @@ mod tests {
 
         let mut app = AppState::demo();
         app.tab = Tab::Conversation;
+        app.messages = snapshot.messages.iter().cloned()
+            .map(|m| crate::state::chat_row::from_message(m, false))
+            .collect();
         app.conversation.snapshot = Some(snapshot);
         let mut rt = Runtime::new(
             app,
@@ -1589,11 +1608,12 @@ mod tests {
         );
         settle(&mut rt);
 
-        assert!(
-            find(&rt, "conv-media").is_some(),
-            "the gallery is below the rows"
-        );
-        assert!(find(&rt, &format!("conv-media-{SHA}")).is_some());
+        assert!(find(&rt, "conv-media").is_none());
+        assert!(find(&rt, "tool-image-m1-0").is_none());
+        tap(&mut rt, "hdr-grp-m1");
+        assert!(find(&rt, "tool-image-m1-0").is_some());
+        tap(&mut rt, "hdr-grp-m1");
+        assert!(find(&rt, "tool-image-m1-0").is_none());
         assert!(find(&rt, "conv-media-viewer").is_none());
 
         let items = vec![

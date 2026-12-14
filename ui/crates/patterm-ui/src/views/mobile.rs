@@ -4,7 +4,9 @@
 
 use patterm_protocol::context::{ScratchpadStatus, TodoStatus};
 use patterm_protocol::notifications::NotificationUrgency;
-use rune::{Color, Cx, El, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
+use rune::{
+    Color, Cx, El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, icon, row, spacer, text,
+};
 use rune_kit::Kit;
 
 use crate::components;
@@ -16,11 +18,214 @@ use crate::state::palette::DayGroup;
 use crate::state::routines::AutomationStatus;
 use crate::state::settings::SettingsSection;
 use crate::state::shell::{MobileSection, session_waiting};
-use patterm_protocol::projects::ProjectKind;
 use crate::state::{AppState, MobileScreen, ProjectEntry, SessionEntry, Tab};
 use crate::theme::{self, icons};
+use patterm_protocol::projects::ProjectKind;
 
 use super::{bots, context_sidebar, workspace_card};
+
+pub(super) fn connection_status(s: &AppState) -> El {
+    let c = theme::c();
+    let offline = s.conn == crate::state::ConnState::Disconnected;
+    let status = if s.workbench_retrying() {
+        "Workspace unavailable · Retrying…"
+    } else if s.startup.ready {
+        "Reconnecting… · Read only"
+    } else if offline {
+        "Offline · Retrying…"
+    } else if s.startup.projects.is_empty() {
+        "Connecting…"
+    } else {
+        "Last saved · Updating…"
+    };
+    let mut bar = row()
+        .key("connection-status")
+        .transition(rune::Transition::opacity())
+        .transition_motion(motion::backdrop_enter(), motion::backdrop_exit())
+        .enter_in_instant()
+        .w_full().h(42.0).center_y().px(16.0).gap(8.0).fill(c.frame)
+        .child(text(status).role("status").font(ty::body()).color(c.primary).truncate().grow(1.0));
+    if offline {
+        bar = bar.child(
+            el().key("offline-about").role("button").focusable(true).w(76.0).h(42.0).center()
+                .on_press(|st: &mut AppState| st.startup.licences = !st.startup.licences)
+                .child(text(if s.startup.licences { "Close" } else { "Licences" }).color(c.primary)),
+        );
+    }
+    bar
+}
+
+/// A saved summary is presentation only. Never hydrate the interactive workbench from disk.
+pub(super) fn startup(s: &AppState, k: &Kit) -> El {
+    let c = theme::c();
+    let mut root = col()
+        .key("phone-startup")
+        .instant_changes()
+        .w_full()
+        .h_full()
+        .fill(c.frame)
+        .child(connection_status(s));
+    if s.startup.licences {
+        return root.child(super::settings::offline_licences(s, k));
+    }
+    if let Some(thread) = &s.startup.opened {
+        let back = el()
+            .key("startup-back")
+            .role("button")
+            .focusable(true)
+            .w(54.0)
+            .h(44.0)
+            .center()
+            .on_press(|st: &mut AppState| st.startup.close_saved())
+            .child(text("Back").color(c.primary));
+        let mut body = col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(12.0)
+            .padding(16.0)
+            .scroll(ScrollSpec::default())
+            .child(
+                text("Saved preview · Read only")
+                    .font(ty::caption())
+                    .color(c.text_muted),
+            );
+        if s.startup.excerpt.is_empty() {
+            body = body.child(text("Waiting for the conversation…").color(c.text_muted));
+        }
+        for (user, line) in &s.startup.excerpt {
+            body = body
+                .child(
+                    text(if *user { "You" } else { "Assistant" })
+                        .font(ty::caption())
+                        .color(c.text_muted),
+                )
+                .child(
+                    text(line.clone())
+                        .w_full()
+                        .font(ty::body())
+                        .color(c.primary)
+                        .wrap(),
+                );
+        }
+        return root.child(phone_card(
+            "startup-detail",
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(phone_page_header(&thread.title, Some(back)))
+                .child(body),
+        ));
+    }
+    let saved = &s.startup.threads;
+    let mut list = col().w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default());
+    if s.startup.projects.is_empty() && saved.is_empty() {
+        for width in [138.0, 102.0, 164.0, 116.0] {
+            list = list.child(row().h(56.0).px(16.0).gap(12.0).center_y()
+                .child(el().w(32.0).h(32.0).radius(r::MD).fill(c.border_subtle))
+                .child(el().w(width).h(12.0).radius(r::MD).fill(c.border_subtle)));
+        }
+    }
+    if saved.is_empty() {
+        for (i, (name, count)) in s.startup.projects.iter().enumerate() {
+            let label = if *count == 1 { "1 thread".to_owned() } else { format!("{count} threads") };
+            list = list.child(row().key(format!("startup-project-{i}"))
+                .w_full().h(56.0).px(16.0).gap(12.0).center_y()
+                .child(icon(&icons::FOLDERS, 20.0).color(c.text_muted))
+                .child(text(name.clone()).grow(1.0).min_w(0.0).truncate().color(c.primary))
+                .child(text(label).font(ty::caption()).color(c.text_muted)));
+        }
+    } else {
+        // Taps select only saved data until a live workbench validates the identity.
+        list = list.child(row().key("startup-saved-note")
+            .w_full().h(32.0).px(16.0).center_y()
+            .child(text("Saved on this device · Read only")
+                .font(ty::caption()).color(c.text_muted).grow(1.0).min_w(0.0).truncate()));
+        for (i, thread) in saved.iter().enumerate() {
+            let item = thread.clone();
+            list = list.child(
+                row()
+                    .key(format!("startup-thread-{i}"))
+                    .role("button")
+                    .focusable(true)
+                    .on_press(move |st: &mut AppState| st.startup.open_saved(&item))
+                    .w_full()
+                    .min_h(56.0)
+                    .px(16.0)
+                    .py(10.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(icon(&icons::MESSAGES_SQUARE, 20.0).color(c.text_muted))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(thread.project.clone())
+                                    .font(ty::caption())
+                                    .color(c.text_muted)
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .truncate(),
+                            )
+                            .child(
+                                text(thread.title.clone())
+                                    .font(TextStyle::new(15.0, 400.0).lh(20.0))
+                                    .color(c.primary)
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .truncate(),
+                            ),
+                    ),
+            );
+        }
+    }
+    let title = if saved.is_empty() { "Projects" } else { "Saved recent conversations" };
+    root = root.child(phone_card("startup-projects", col().w_full().grow(1.0).min_h(0.0)
+        .child(phone_page_header(title, None)).child(list)));
+    if cfg!(target_os = "android") && s.conn == crate::state::ConnState::Disconnected {
+        root = root.child(text("Use Back to choose a server").font(ty::caption()).color(c.text_muted).padding(12.0));
+    }
+    root
+}
+
+/// Keep the key stable across refreshes and session changes within a page.
+/// Depth orders push/pop, tab order directs lateral moves between root pages.
+fn page(s: &AppState, content: El) -> El {
+    let (key, position) = match s.shell.mobile_section {
+        MobileSection::Bots => ("Bots".into(), (0, 1)),
+        _ if s.mobile_screen == MobileScreen::Detail => match s.tab {
+            Tab::Settings if !s.settings.mobile_list_open => {
+                (format!("Settings-{:?}", s.settings.section), (3, 0))
+            }
+            Tab::ProjectPages => (format!("Project-{:?}", s.context.page), (2, 0)),
+            tab => (format!("{tab:?}"), (2, 0)),
+        },
+        MobileSection::Threads if !s.nav.sidebar.all_agents && s.active_project().is_some() => {
+            ("ProjectThreads".into(), (1, 2))
+        }
+        MobileSection::Threads => ("Threads".into(), (0, 0)),
+        MobileSection::Projects => ("Projects".into(), (0, 2)),
+        MobileSection::Context => ("Library".into(), (0, 3)),
+        MobileSection::Terminals => ("Terminals".into(), (1, 3)),
+        MobileSection::Diff => ("Diff".into(), (2, 0)),
+    };
+    let previous = s.shell.mobile_position.replace(Some(position)).unwrap_or(position);
+    motion::phone_page(
+        col()
+            .key(format!("mobile-page-{key}"))
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .w_full()
+            .fill(theme::c().frame)
+            .child(content.instant_changes()),
+        position < previous,
+        position.0 == 0 && previous.0 == 0,
+    )
+}
 
 pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
     let c = theme::c();
@@ -56,6 +261,22 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
     };
 
     let tabs_shown = phone_tabs_shown(s);
+    // Preview only a real pop back to Threads. Keep menus, editors, search and
+    // control drawers on their normal Escape paths. The preview cannot take input.
+    let progress = s.shell.back_progress;
+    let peek = progress > 0.0 && !cx.is_reduced_motion() && !cx.system_reduced_motion()
+        && s.mobile_screen == MobileScreen::Detail
+        && s.shell.mobile_section == MobileSection::Threads
+        && matches!(s.tab, Tab::Conversation | Tab::Terminal | Tab::NewConversation)
+        && cx.keyboard_inset() <= safe[2] && !s.reconnecting() && !overlay_open(s)
+        && !s.conversation.drawer.open && s.conversation.task_open.is_none()
+        && !s.terminal_grid.ui.search.open && layer.is_empty()
+        && s.active_mention_query().is_none() && s.active_slash_query().is_none();
+    let mut front = page(s, content);
+    if peek {
+        let distance = cx.window_size().0 * 0.42 * progress;
+        front = front.offset(distance, 0.0).offset_motion(rune::Anim::INSTANT);
+    }
     let mut root = col()
         .key("root-mobile")
         .w_full()
@@ -63,8 +284,12 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
         .fill(c.frame)
         .hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)
         .instant_changes()
+        // Edge-to-edge: the background reaches the screen edges while the shell sits inside
+        // the system bars, display cutouts and (via the bar's own padding) the keyboard.
         .pt(safe[0])
+        .pr(safe[1])
         .pb(if tabs_shown { 0.0 } else { bottom_pad })
+        .pl(safe[3])
         .child(
             col()
                 .key("mobile-content")
@@ -72,10 +297,21 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
                 .min_w(0.0)
                 .min_h(0.0)
                 .w_full()
-                .child(content),
+                .clip_soft(0.0)
+                .children(peek.then(|| {
+                    col().key("android-back-preview")
+                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .inert().a11y_hidden().instant_changes()
+                        .child(threads_section(s, k, &mut Vec::new()))
+                        .children((!tabs_shown).then(|| bottom_nav(s, bottom_pad)))
+                }))
+                .child(front),
         )
         .children(tabs_shown.then(|| bottom_nav(s, bottom_pad)));
 
+    if cfg!(target_os = "android") {
+        root = android_back(root, cx.keyboard_inset() > 0.0);
+    }
     if s.project_menu_open {
         root = root.child(project_sheet(s, bottom_pad));
     }
@@ -91,18 +327,116 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
     root
 }
 
-/// `WorkbenchLayout.vue` `phoneTabsShown`: the tab bar sits under the pages that belong to a
-/// tab (lists, the Library and a bot's chat) and leaves an open conversation, terminal, diff
-/// or app page the whole screen.
+fn android_back(root: El, keyboard_visible: bool) -> El {
+    // Rune skips ancestor on_key handlers for text fields. Its key layer runs after
+    // editor shortcuts and Escape surfaces, but before the default focus-only blur.
+    root.on_key(handle_back).key_layer(move |s: &mut AppState, ev, tx| {
+        // Android can hide the keyboard without blurring the field. Once hidden, let
+        // the next Back navigate. Non-editor focus already went through on_key.
+        let defer = if tx.text_focused() { keyboard_visible } else { tx.focused().is_some() };
+        if defer {
+            return false;
+        }
+        let handled = handle_back(s, ev, tx);
+        if handled && tx.text_focused() {
+            tx.blur();
+        }
+        handled
+    })
+}
+
+/// Android's system Back arrives as `Key::Escape` (Rune routes it through the page). On a phone
+/// it walks out of the shell the way the in-app Back buttons do: home leaves a detail page,
+/// a project's thread list returns to Projects, and the Library's Terminals return to the
+/// Library. Sheets, menus and dialogs close through the window keymap, which runs after this
+/// element handler.
+fn handle_back(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.key != Key::Escape || ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.logo {
+        return false;
+    }
+    // These close on the same Escape in `app_on_key`, after this handler declines.
+    if overlay_open(s) {
+        return false;
+    }
+    // In-page surfaces that Escape closes from their own key handlers, for when nothing on the
+    // page holds focus: the control drawer, a task drawer, terminal find and a bot's work log.
+    if s.tab == Tab::Conversation && s.conversation.drawer.open {
+        tx.instant();
+        s.drawer_escape();
+        return true;
+    }
+    if s.tab == Tab::Conversation && s.conversation.task_open.is_some() {
+        tx.instant();
+        s.close_task();
+        return true;
+    }
+    if s.tab == Tab::Terminal && s.terminal_grid.ui.search.open {
+        tx.instant();
+        s.terminal_grid.toggle_search(false);
+        return true;
+    }
+    if s.tab == Tab::Bots && s.bots.work_log_open {
+        tx.instant();
+        s.close_bot_work_log();
+        return true;
+    }
+    if s.mobile_screen == MobileScreen::Detail && s.tab == Tab::Settings && !s.settings.mobile_list_open {
+        tx.animated();
+        s.settings.mobile_list_open = true;
+        return true;
+    }
+    // Settings, Usage and Routines leave through `app_on_key`, which returns to the workbench
+    // tab they opened from (or the Library when they came from it).
+    if s.tab.is_standalone() {
+        return false;
+    }
+    if s.mobile_screen == MobileScreen::Detail {
+        tx.animated();
+        s.open_mobile_home();
+        return true;
+    }
+    // A project opened from Projects lists its own agents; its header Back returns to Projects.
+    if s.shell.mobile_section == MobileSection::Threads && !s.nav.sidebar.all_agents {
+        if s.active_project().is_some() {
+            tx.animated();
+            s.open_mobile_section(MobileSection::Projects);
+            return true;
+        }
+    }
+    // The Library's Terminals page has a Back to the Library.
+    if s.shell.mobile_section == MobileSection::Terminals {
+        tx.animated();
+        s.open_mobile_section(MobileSection::Context);
+        return true;
+    }
+    false
+}
+
+/// Surfaces the phone shell draws above the page that Escape dismisses through Rune's Escape
+/// surfaces or the window keymap (`app_on_key`). Back must not navigate behind one of them.
+fn overlay_open(s: &AppState) -> bool {
+    s.has_blocking_modal()
+        || s.project_menu_open
+        || s.shell.bot_picker_open
+        || s.shell.notification_tray_open
+        || s.context.mobile_sheet_open
+        || s.nav.agent_menu_open
+        || s.nav.popover.is_some()
+        || s.media_viewer(s.active_agent_process_id()).is_some()
+        || s.nav.palette.open
+        || s.nav.sidebar.view_options_open
+        || s.bots.menu_open
+        || s.gallery.selected.is_some()
+}
+
+/// Keep navigation in place when opening an agent or composing a new conversation.
 pub(crate) fn phone_tabs_shown(s: &AppState) -> bool {
     if s.mobile_screen != MobileScreen::Detail || s.shell.mobile_section == MobileSection::Bots {
         return true;
     }
     !matches!(
         s.tab,
-        Tab::Conversation
-            | Tab::NewConversation
-            | Tab::Terminal
+        Tab::Terminal
             | Tab::Diff
             | Tab::Figure
             | Tab::Settings
@@ -135,7 +469,7 @@ fn phone_action(
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
         .press_scale(0.95)
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             on_press(st);
         })
@@ -168,14 +502,13 @@ fn phone_bell(s: &AppState) -> El {
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
         .press_scale(0.95)
-        .on_press_tx(|st: &mut AppState, tx| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.shell.notification_tray_open = !st.shell.notification_tray_open;
         })
         .child(icon(&icons::BELL, 19.0).color(if open { c.primary } else { c.text_muted }))
         .children((count > 0).then(|| {
-            row()
-                .key("rail-bell-badge")
+            crate::motion::badge(row().key("rail-bell-badge"))
                 .pin(None, Some(7.0), Some(6.0), None)
                 .h(14.0)
                 .min_w(14.0)
@@ -414,8 +747,8 @@ fn member_toggle(id: &str, members: usize, folded: bool, bare: bool, color: Colo
         .center_y()
         .fill(Color::TRANSPARENT)
         .hover_fill(c.chip_hover)
-        .on_press_tx(move |st: &mut AppState, tx| {
-            tx.instant();
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+            tx.animated();
             st.toggle_family(&toggle_id);
         })
         .children((!bare).then(|| {
@@ -537,8 +870,8 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.50))
         .press_fill(c.row_active)
-        .on_press_tx(move |st: &mut AppState, tx| {
-            tx.instant();
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+            tx.animated();
             st.select_session(&id);
         })
         .children(
@@ -566,7 +899,7 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
     if !folded {
         block = block.children(member_tree(s, scope, sess, 1));
     }
-    block
+    crate::motion::apply_accordion(block)
 }
 
 /// `SidebarNode.vue` + `.sidebar-tree`: the members below `parent` hang off a 1px `white/8%`
@@ -654,8 +987,8 @@ fn member_row(
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.50))
         .press_fill(c.row_active)
-        .on_press_tx(move |st: &mut AppState, tx| {
-            tx.instant();
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+            tx.animated();
             st.select_session(&id);
         })
         .children(
@@ -712,7 +1045,7 @@ fn needs_you_button(only: bool, waiting: usize) -> El {
         .fill(Color::TRANSPARENT)
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
-        .on_press_tx(|st: &mut AppState, tx| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.toggle_only_waiting();
         })
@@ -800,8 +1133,8 @@ fn day_row(
         .center_y()
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.50))
-        .on_press_tx(move |st: &mut AppState, tx| {
-            tx.instant();
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+            tx.animated();
             st.toggle_day(day);
         })
         .child(fold(
@@ -881,7 +1214,7 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let title = if all {
         "Threads".to_owned()
     } else {
-        s.active_project().map(|p| p.name.clone()).unwrap_or_else(|| "Threads".into())
+        s.active_project().map(|p| s.display_project_name(p).to_owned()).unwrap_or_else(|| "Threads".into())
     };
     let back = (!all).then(|| {
         row()
@@ -896,8 +1229,8 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             .fill(Color::TRANSPARENT)
             .hover_fill(c.row_hover)
             .press_fill(c.row_active)
-            .on_press_tx(|st: &mut AppState, tx| {
-                tx.instant();
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+                tx.animated();
                 st.open_mobile_section(MobileSection::Projects);
             })
             .child(icon(&icons::CHEVRON_LEFT, 24.0).color(c.text_muted))
@@ -918,7 +1251,9 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             phone_list_header(s, &title, back, new, Some(options))
         });
 
-    let mut rows = col().key("m-thread-rows").w_full().px(2.0).gap(2.0);
+    let mut rows = col().key("m-thread-rows")
+        .animated_changes().growth(rune::GrowthSpec::default())
+        .w_full().px(2.0).gap(2.0);
     if all {
         rows = rows.children(super::sidebar::snoozed_projects(s));
     }
@@ -977,7 +1312,7 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usize) -> El {
     let c = theme::c();
     let project = s.projects.iter().find(|p| p.id == project_id);
-    let name = project.map_or_else(|| project_id.to_owned(), |p| p.name.clone());
+    let name = project.map_or_else(|| project_id.to_owned(), |p| s.display_project_name(p).to_owned());
     row()
         .key(format!("m-day-{}-project-{project_id}", day.id()))
         .label(format!("{name}, {count} agents"))
@@ -1063,7 +1398,7 @@ fn project_row(s: &AppState, p: &ProjectEntry) -> El {
     row()
         .key(format!("m-proj-{}", p.id))
         .role("button")
-        .label(p.name.clone())
+        .label(s.display_project_name(p).to_owned())
         .focusable(true)
         .w_full()
         .min_h(62.0)
@@ -1075,12 +1410,12 @@ fn project_row(s: &AppState, p: &ProjectEntry) -> El {
         .fill(Color::TRANSPARENT)
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
-        .on_press_tx(move |st: &mut AppState, tx| {
-            tx.instant();
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+            tx.animated();
+            st.show_mobile_library();
             st.select_project(&id);
             st.nav.sidebar.all_agents = false;
             st.shell.mobile_section = MobileSection::Threads;
-            st.mobile_screen = MobileScreen::Home;
         })
         .child(components::status::project_status_logo(
             s,
@@ -1100,7 +1435,7 @@ fn project_row(s: &AppState, p: &ProjectEntry) -> El {
                         .min_w(0.0)
                         .center_y()
                         .child(
-                            text(p.name.clone())
+                            text(s.display_project_name(p).to_owned())
                                 .font(TextStyle::new(16.0, 500.0).lh(20.0))
                                 .color(c.primary)
                                 .shrink()
@@ -1197,8 +1532,8 @@ fn terminals_section(s: &AppState) -> El {
                 .fill(rune::Color::TRANSPARENT)
                 .hover_fill(c.row_hover)
                 .press_fill(c.row_active)
-                .on_press_tx(move |st: &mut AppState, tx| {
-                    tx.instant();
+                .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+                    tx.animated();
                     st.select_pty(&pty_id);
                 })
                 .child(icon(&icons::TERMINAL, 16.0).color(c.text_muted))
@@ -1295,8 +1630,8 @@ fn library_row(
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.50))
         .press_fill(c.row_active)
-        .on_press_tx(move |st: &mut AppState, tx| {
-            tx.instant();
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+            tx.animated();
             on_press(st);
         })
         .child(icon(glyph, 18.0).color(c.text_muted))
@@ -1436,7 +1771,7 @@ fn phone_tab_item(
 ) -> El {
     let c = theme::c();
     let badge_el = (badge > 0).then(|| {
-        row()
+        motion::badge(row().key(format!("{key}-badge")))
             .pin(None, Some(-2.0), Some(10.0), None)
             .h(16.0)
             .min_w(16.0)
@@ -1465,14 +1800,23 @@ fn phone_tab_item(
         .items_center()
         .justify_center()
         .fill(Color::TRANSPARENT)
-        .on_press_tx(on_press)
+        .on_press(on_press)
         .child(
             row()
                 .w(56.0)
                 .h(28.0)
                 .radius(r::FULL)
                 .center()
-                .fill(if active { c.rail_active } else { Color::TRANSPARENT })
+                .children(active.then(|| {
+                    el().key(format!("{key}-selection"))
+                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .radius(r::FULL)
+                        .fill(c.rail_active)
+                        .animated_changes()
+                        .matched("mobile-tab-selection")
+                        .matched_motion(motion::INDICATOR)
+                        .a11y_hidden()
+                }))
                 .child(glyph)
                 .children(badge_el),
         )
@@ -1549,7 +1893,7 @@ fn bottom_nav(s: &AppState, bottom_pad: f32) -> El {
             }),
             s.threads_waiting_count(),
             |st, tx| {
-                tx.instant();
+                tx.animated();
                 st.project_menu_open = false;
                 st.nav.sidebar.all_agents = true;
                 st.open_mobile_section(MobileSection::Threads);
@@ -1562,7 +1906,7 @@ fn bottom_nav(s: &AppState, bottom_pad: f32) -> El {
             bot_glyph,
             0,
             |st, tx| {
-                tx.instant();
+                tx.animated();
                 st.project_menu_open = false;
                 if st.shell.mobile_section == MobileSection::Bots {
                     st.shell.bot_picker_open = !st.shell.bot_picker_open;
@@ -1582,7 +1926,7 @@ fn bottom_nav(s: &AppState, bottom_pad: f32) -> El {
             }),
             0,
             |st, tx| {
-                tx.instant();
+                tx.animated();
                 st.project_menu_open = false;
                 st.open_mobile_section(MobileSection::Projects);
             },
@@ -1598,7 +1942,7 @@ fn bottom_nav(s: &AppState, bottom_pad: f32) -> El {
             }),
             0,
             |st, tx| {
-                tx.instant();
+                tx.animated();
                 st.project_menu_open = false;
                 st.open_mobile_section(MobileSection::Context);
             },
@@ -1653,7 +1997,7 @@ fn bot_picker_sheet(s: &AppState, bottom_pad: f32) -> El {
             .fill(Color::TRANSPARENT)
             .hover_fill(c.muted.alpha(0.50))
             .press_fill(c.row_active)
-            .on_press_tx(|st: &mut AppState, tx| {
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.shell.bot_picker_open = false;
                 st.settings.section = SettingsSection::Bots;
@@ -1714,7 +2058,7 @@ mod tests {
     use rune::{Env, Runtime};
 
     use crate::state::shell::MobileSection;
-    use crate::state::{AppState, MobileScreen, Tab};
+    use crate::state::{AppState, ConnState, MobileScreen, Tab};
 
     fn settle(rt: &mut Runtime<AppState>) {
         rt.frame(0.0);
@@ -1747,12 +2091,111 @@ mod tests {
     }
 
     #[test]
+    fn startup_lists_saved_threads_read_only_instead_of_project_counts() {
+        let mut state = AppState::demo();
+        state.conn = ConnState::Disconnected;
+        state.startup.ready = false;
+        state.startup.projects = vec![("Patterm".into(), 3)];
+        state.startup.threads = vec![crate::state::SavedThread {
+            project: "Patterm".into(),
+            title: "Fix the relay".into(),
+            project_id: "p".into(),
+            session: "s".into(),
+            process: "proc".into(),
+            peer: None,
+        }];
+        let mut rt = Runtime::new(state, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        assert!(find(&rt, "startup-saved-note").is_some(), "saved list is labelled");
+        assert!(find(&rt, "startup-thread-0").is_some(), "thread shown");
+        assert!(find(&rt, "startup-project-0").is_none(), "counts give way to threads");
+        tap(&mut rt, "startup-thread-0");
+        assert!(find(&rt, "startup-back").is_some());
+        assert!(find(&rt, "conv-transcript-col").is_none());
+        tap(&mut rt, "startup-back");
+        assert!(find(&rt, "startup-thread-0").is_some());
+    }
+
+    #[test]
+    fn back_after_android_hides_the_keyboard_leaves_the_thread_with_its_draft() {
+        use rune::{Key, KeyEvent, Mods};
+        let mut state = AppState::demo();
+        state.open_mobile_tab(Tab::Conversation);
+        state.composer = rune::TextEdit::new("Unsent draft");
+        let mut rt = Runtime::new(
+            state,
+            |s, cx| super::android_back(crate::views::view(s, cx), cx.keyboard_inset() > 0.0),
+            (390.0, 844.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        let [x, y, w, h] = rt.elements().into_iter()
+            .find(|e| e.label.as_deref() == Some("Message composer"))
+            .expect("composer").rect;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+        let base = rt.presented("conv-composer-card").unwrap().0[1];
+        for inset in [40.0, 115.0, 210.0, 270.0, 300.0, 260.0, 160.0, 65.0] {
+            rt.set_keyboard_inset(inset);
+            rt.frame(1.0 / 60.0);
+            let y = rt.presented("conv-composer-card").unwrap().0[1];
+            assert!((base - y - inset).abs() <= 1.0, "IME {inset}: composer {base} -> {y}");
+        }
+        settle(&mut rt);
+        let draft = rt.state.composer.text.clone();
+        assert!(!draft.is_empty());
+
+        // Android consumes the first gesture. Rune receives only the inset change.
+        rt.set_keyboard_inset(0.0);
+        settle(&mut rt);
+        assert!(rt.state.composer.focused, "the IME closed without blurring the composer");
+        assert_eq!(rt.state.mobile_screen, MobileScreen::Detail);
+
+        // A cancelled edge swipe previews the destination without committing Back.
+        rt.update(|s, _| s.shell.back_progress = 0.6);
+        rt.frame(1.0 / 60.0);
+        assert!(find(&rt, "android-back-preview").is_some());
+        assert!(rt.presented("mobile-page-Conversation").unwrap().0[0] > 40.0);
+        assert_eq!(rt.state.mobile_screen, MobileScreen::Detail);
+        rt.update(|s, _| s.shell.back_progress = 0.0);
+        settle(&mut rt);
+        assert!(find(&rt, "android-back-preview").is_none());
+        assert_eq!(rt.presented("mobile-page-Conversation").unwrap().0[0], 0.0);
+        assert_eq!(rt.state.composer.text, draft);
+        assert!(rt.state.composer.focused);
+
+        rt.set_system_reduced_motion(true);
+        rt.update(|s, _| s.shell.back_progress = 0.6);
+        settle(&mut rt);
+        assert!(find(&rt, "android-back-preview").is_none());
+        rt.update(|s, _| s.shell.back_progress = 0.0);
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        settle(&mut rt);
+        assert_eq!(rt.state.mobile_screen, MobileScreen::Home);
+        assert!(find(&rt, "mobile-nav").is_some());
+        assert_eq!(rt.state.composer.text, draft);
+        assert!(!rt.state.composer.focused);
+    }
+
+    #[test]
     fn threads_nest_subagents_under_their_family_and_filter_by_needs_you() {
         let mut rt = threads();
         assert!(find(&rt, "m-day-today").is_some(), "All threads groups by day");
         assert!(find(&rt, "m-thread-sess_review").is_none(), "families start folded");
 
-        tap(&mut rt, "m-fam-sess_rune_spike");
+        let family = "m-family-sess_rune_spike";
+        let closed = rt.presented(family).unwrap().0[3];
+        rt.click("m-fam-sess_rune_spike");
+        let mut heights = Vec::new();
+        for _ in 0..18 {
+            rt.frame(1.0 / 60.0);
+            heights.push(rt.presented(family).unwrap().0[3]);
+        }
+        settle(&mut rt);
+        let opened = rt.presented(family).unwrap().0[3];
+        assert!(heights.iter().filter(|&&h| h > closed && h < opened).count() >= 2,
+            "family should expand over several frames: {closed} {heights:?} {opened}");
         let root = find(&rt, "m-thread-sess_rune_spike").expect("root row").target;
         let member = find(&rt, "m-thread-sess_review").expect("subagent row").target;
         assert!(member[0] > root[0] + 15.0, "subagents indent under their parent");

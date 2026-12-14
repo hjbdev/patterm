@@ -86,7 +86,7 @@ fn selector_row(selector: &ControlSelector) -> El {
         .center_y()
         .hover_fill(c.muted.alpha(0.60))
         .press_fill(c.muted.alpha(0.60))
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.drawer_edit(&id);
         })
@@ -317,7 +317,7 @@ fn list_page(s: &AppState, k: &Kit, selector: &ControlSelector) -> Vec<El> {
             .radius(r::MD)
             .center_y()
             .hover_fill(c.row_hover)
-            .on_press_tx(|st: &mut AppState, tx| {
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.drawer_back();
             })
@@ -394,7 +394,7 @@ fn list_page(s: &AppState, k: &Kit, selector: &ControlSelector) -> Vec<El> {
                 } else {
                     c.muted.alpha(0.60)
                 })
-                .on_press_tx(move |st: &mut AppState, tx| {
+                .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.drawer_choose(&id, &value);
                     st.drawer_back();

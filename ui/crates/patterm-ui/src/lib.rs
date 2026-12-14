@@ -1,4 +1,7 @@
-//! Shared Rune UI crate targeting native Linux desktop and WebAssembly browsers.
+//! Shared Rune UI crate targeting Linux, Android and WebAssembly browsers.
+
+#[cfg(target_os = "android")]
+mod android;
 
 pub mod components;
 pub mod ds;
@@ -411,8 +414,17 @@ fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
 /// Window keys unhandled by the focused control: the palette (`Cmd+K`, and its keys while
 /// open) first, then Escape dismissal of shell overlays, then diff review keys.
 pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.reconnecting() {
-        return true;
+    if s.reconnecting() || s.starting() || (s.workbench_retrying() && !s.startup.ready) {
+        if s.startup.licences && ev.key == Key::Escape {
+            s.startup.licences = false;
+            return true;
+        }
+        if ev.key == Key::Escape && s.startup.opened.is_some() {
+            s.startup.close_saved();
+            return true;
+        }
+        // An unreachable server must not trap Android users on the retry screen.
+        return !(cfg!(target_os = "android") && !s.startup.ready && ev.key == Key::Escape);
     }
     if views::palette::handle_key(s, ev, tx) {
         return true;
@@ -503,8 +515,13 @@ fn wire_live_network(handle: rune::AppHandle<AppState>) {
     });
 }
 
+rune::android_main!(run_native);
+
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
+    #[cfg(target_os = "android")]
+    let demo_mode = false;
+    #[cfg(not(target_os = "android"))]
     let demo_mode = std::env::args().any(|arg| {
         matches!(arg.as_str(), "--snap" | "--snap-all" | "--demo")
     });
@@ -515,6 +532,8 @@ pub fn run_native() {
     };
     let app = App::new(app_spec(init)).compositor(TerminalCompositor::new());
     let handle = app.handle();
+    #[cfg(target_os = "android")]
+    android::start_reader(handle.clone());
     let started = std::sync::Once::new();
     // `on_ready` is skipped by headless `--snap` runs, keeping snapshots 100% deterministic.
     app.on_ready(move |_| {

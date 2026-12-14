@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.patterm.client" android:versionCode="15" android:versionName="0.9.0-beta.1-dev">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <application android:label="Patterm" android:icon="@drawable/patterm"
+        android:theme="@android:style/Theme.Material.NoActionBar"
+        android:enableOnBackInvokedCallback="true" android:allowBackup="false" android:usesCleartextTraffic="false">
+        <uses-library android:name="androidx.window.extensions" android:required="false" />
+        <activity android:name=".ConnectActivity" android:exported="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".MainActivity" android:exported="false"
+            android:windowSoftInputMode="adjustNothing"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboard|keyboardHidden|navigation|density">
+            <meta-data android:name="dev.rune.lib_name" android:value="patterm_ui" />
+        </activity>
+        <provider android:name="dev.rune.RuneClipboardProvider"
+            android:authorities="dev.patterm.client.rune.clipboard"
+            android:exported="false" android:grantUriPermissions="true" />
+    </application>
+</manifest>

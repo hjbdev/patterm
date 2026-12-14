@@ -49,6 +49,9 @@ pub struct Caller {
     pub app: App,
     pub client: ClientId,
     pub sockets: Sockets,
+    /// Dropped as soon as the membership change commits. Paired calls keep
+    /// the guard until acknowledgement, including older-host fallback.
+    pub(crate) membership: Option<tokio::sync::watch::Sender<()>>,
 }
 
 type Reply = Pin<Box<dyn Future<Output = AppResult<Value>> + Send>>;

@@ -3,12 +3,11 @@
 Practical reference for engineers and swarm workers implementing experimental Patterm UI features in `ui/crates/patterm-ui`.
 
 ## 1. Local Rune Source (Don't Guess APIs!)
-- A read-only reference checkout of `anomalyco/rune` pinned to the exact commit in `ui/Cargo.toml` (`8b7cfb192204c8f63aaacee1f090025c51b13a30`) lives at:
-  - **`/home/harry/Dev/rune`**
+- Use the checkout matching the revision in `ui/Cargo.toml`. After resolving dependencies, find it under `~/.cargo/git/checkouts/rune-*/116a53a/`. Check the revision of any separate clone before relying on its APIs.
 - Key places to grep before writing code:
-  - Element & motion builders: `/home/harry/Dev/rune/crates/rune/src/el/` (`motion.rs`, `layout.rs`, `visual.rs`, `handlers.rs`, `growth.rs`, `scroll.rs`)
-  - Kit widgets (`Button`, `Badge`, `Callout`, `TextInput`, `TextArea`, `Markdown`, `DiffView`, menus/modals): `/home/harry/Dev/rune/crates/rune-kit/src/`
-  - Motion assertions (`motion_gate`): `/home/harry/Dev/rune/crates/rune/src/motion_gate/`
+  - Element & motion builders: `crates/rune/src/el/` (`motion.rs`, `layout.rs`, `visual.rs`, `handlers.rs`, `growth.rs`, `scroll.rs`)
+  - Kit widgets (`Button`, `Badge`, `Callout`, `TextInput`, `TextArea`, `Markdown`, `DiffView`, menus/modals): `crates/rune-kit/src/`
+  - Motion assertions (`motion_gate`): `crates/rune/src/motion_gate/`
 - Reference Vue implementation in this repo: `resources/js/` (compare visual hierarchy, copy, and protocol calls against the live Vue app).
 - Shared protocol types: `crates/patterm-protocol/src/` (reuse directly; never duplicate DTO structs).
 

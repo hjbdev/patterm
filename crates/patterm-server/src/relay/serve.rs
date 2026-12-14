@@ -72,7 +72,21 @@ struct ConversationRequest {
     subscribed: bool,
     #[serde(default)]
     snapshot: Option<bool>,
+    /// Reply with this host's bounded window, uncompressed, without waking
+    /// the agent. An older host refuses the field, and the caller falls
+    /// back to the plain subscription.
+    #[serde(default)]
+    window: Option<bool>,
+    /// With `window`, this host's receipt for the window the caller holds,
+    /// or empty: the reply carries `window_sync` and only what changed.
+    /// A host from before deltas refuses the field, and the caller asks
+    /// for whole windows instead.
+    #[serde(default)]
+    window_base: Option<String>,
 }
+
+/// A receipt is a SHA-256 in hex.
+const MAX_WINDOW_BASE: usize = 64;
 
 fn bad_request(message: impl Into<String>) -> AppError {
     AppError::http(StatusCode::BAD_REQUEST, message.into())
@@ -224,19 +238,41 @@ async fn run_socket(app: &App, caller: &PeerCaller, op: &str, args: Value) -> Ap
         ));
     };
     let client = peer_client(&app.peers, &sockets, caller)?;
-    sockets.run(app, client, op, args).await
+    let taking = (op == "patterm:terminal:take-control")
+        .then(|| args["process_id"].as_str().map(str::to_owned))
+        .flatten();
+    let mut reply = sockets.run(app, client, op, args).await?;
+    if let Some(id) = taking
+        && reply.is_object()
+    {
+        sockets.stamp_control(client, &id, &mut reply);
+    }
+    Ok(reply)
 }
 
-/// `client.conversation {process_id, subscribed, snapshot?}`: subscribes this
-/// host's peer client to the agent, so its conversation events cross the
-/// link. The same subscribe operation runs here as for a local browser.
+/// `client.conversation {process_id, subscribed, snapshot?, window?}`:
+/// subscribes this host's peer client to the agent, so its conversation
+/// events cross the link. The same subscribe operation runs here as for a
+/// local browser. With `window`, the reply also carries the bounded window
+/// the other host's receipts start from; it never wakes the agent.
 pub async fn conversation(app: &App, caller: &PeerCaller, params: Value) -> AppResult<Value> {
     let request: ConversationRequest = parse(params)?;
+    let window = request.subscribed && request.window == Some(true);
+    if request
+        .window_base
+        .as_ref()
+        .is_some_and(|base| base.len() > MAX_WINDOW_BASE)
+    {
+        return Err(bad_request("window_base is not a receipt"));
+    }
     let mut args = json!({
         "process_id": request.process_id,
         "subscribed": request.subscribed,
     });
-    if let Some(snapshot) = request.snapshot {
+    // A window read leaves a sleeping agent asleep, whatever else was asked.
+    if let Some(snapshot) = request.snapshot
+        && !window
+    {
         args["snapshot"] = Value::Bool(snapshot);
     }
     if ids::routes_onward(&args) {
@@ -249,9 +285,45 @@ pub async fn conversation(app: &App, caller: &PeerCaller, params: Value) -> AppR
         ));
     };
     let client = peer_client(&app.peers, &sockets, caller)?;
-    sockets
+    let mut reply = sockets
         .run(app, client, "patterm:agent:subscribe", args)
-        .await
+        .await?;
+    if !window {
+        sockets.stamp_control(client, &request.process_id, &mut reply);
+        return Ok(reply);
+    }
+    let process_id = &request.process_id;
+    // The subscription has already succeeded. A slow optional window must
+    // not consume the relay deadline and turn that success into a failure.
+    let read = async {
+        match request.window_base.as_deref() {
+            Some(base) => app.agents.paired_window_since(app, process_id, base).await,
+            None => Ok(app
+                .agents
+                .paired_window(app, process_id)
+                .await?
+                .map(|window| (Some(window), None))),
+        }
+    };
+    let Ok(result) = tokio::time::timeout(std::time::Duration::from_secs(2), read).await else {
+        sockets.stamp_control(client, process_id, &mut reply);
+        return Ok(reply);
+    };
+    match result {
+        // A release or a closed link may have overtaken the read.
+        Ok(Some((conversation, sync))) if sockets.client_subscribed(client, process_id) => {
+            if let Some(conversation) = conversation {
+                reply["conversation"] = serde_json::to_value(conversation)?;
+            }
+            if let Some(sync) = sync {
+                reply["window_sync"] = serde_json::to_value(sync)?;
+            }
+        }
+        Ok(_) => {}
+        Err(error) => reply["snapshot_error"] = Value::String(error.to_string()),
+    }
+    sockets.stamp_control(client, process_id, &mut reply);
+    Ok(reply)
 }
 
 /// This host's socket client for the caller's link generation, connected
@@ -336,13 +408,14 @@ async fn forward(
                 };
                 let payload = event["payload"].clone();
                 let (name, payload) = match event["event"].as_str() {
-                    Some("terminal-control") => (
-                        "terminal.control",
-                        json!({
-                            "process_id": payload["processId"],
-                            "controlling": payload["controlling"],
-                        }),
-                    ),
+                    Some("terminal-control") => {
+                        let Some(id) = payload["processId"].as_str() else {
+                            continue;
+                        };
+                        let mut change = json!({"process_id":id});
+                        sockets.stamp_control(client, id, &mut change);
+                        ("terminal.control", change)
+                    }
                     Some("terminal-lifecycle") => ("terminal.lifecycle", payload),
                     Some("terminal-client-request") => ("terminal.client_request", payload),
                     Some("conversation-events") => ("conversation.event", payload),
@@ -492,6 +565,53 @@ mod tests {
         .await
         .expect_err("onward IDs are refused");
         assert!(error.to_string().contains(ONWARD), "{error}");
+        let error = conversation(
+            &app,
+            &caller(),
+            json!({ "process_id": "other:process_7", "subscribed": true, "window": true }),
+        )
+        .await
+        .expect_err("a window never goes onward either");
+        assert!(error.to_string().contains(ONWARD), "{error}");
+        // An older host's refusal is what the caller's fallback recognises.
+        let error = conversation(
+            &app,
+            &caller(),
+            json!({ "process_id": "process_7", "subscribed": true, "later": true }),
+        )
+        .await
+        .expect_err("unknown fields are refused");
+        assert!(
+            error.to_string().contains("unknown field `later`"),
+            "{error}"
+        );
+        let error = conversation(
+            &app,
+            &caller(),
+            json!({ "process_id": "process_7", "subscribed": true, "window": true,
+                    "window_base": "f".repeat(65) }),
+        )
+        .await
+        .expect_err("a base is a receipt");
+        assert!(error.to_string().contains("window_base"), "{error}");
+        // What a host from before deltas answers, which the caller tells
+        // apart from a host from before windows.
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct WindowsOnly {
+            process_id: String,
+            subscribed: bool,
+            window: Option<bool>,
+        }
+        let error = parse::<WindowsOnly>(json!({
+            "process_id": "process_7", "subscribed": true, "window": true, "window_base": ""
+        }))
+        .expect_err("refused");
+        assert!(
+            error.to_string().contains("unknown field `window_base`"),
+            "{error}"
+        );
     }
 
     #[tokio::test]

@@ -79,6 +79,13 @@ struct Inner {
     conversations: HashSet<String>,
     /// Who controlled each of those when the link closed.
     conversation_regrant: HashMap<String, ClientId>,
+    /// The link generation on which each host refused conversation windows,
+    /// being from before them.
+    windows_refused: HashMap<String, u64>,
+    /// The link generation on which each host refused window deltas.
+    bases_refused: HashMap<String, u64>,
+    /// Paired hosts' raw windows as last rebuilt here, oldest first.
+    peer_windows: conversations::Windows,
     workbenches: workbench::Remotes,
 }
 
@@ -192,6 +199,12 @@ pub fn disconnected(peers: &Peers, host_id: &str, generation: u64) {
         if client.is_some() {
             inner.peer_clients.remove(host_id);
         }
+        if inner.windows_refused.get(host_id) == Some(&generation) {
+            inner.windows_refused.remove(host_id);
+        }
+        if inner.bases_refused.get(host_id) == Some(&generation) {
+            inner.bases_refused.remove(host_id);
+        }
         (name, client)
     };
     if let Some(client) = client
@@ -205,6 +218,14 @@ pub fn disconnected(peers: &Peers, host_id: &str, generation: u64) {
         terminals::disconnected(peers, &name);
     }
     notifications::reset(peers);
+}
+
+/// A host was unpaired: forget the windows it sent, which a reconnect
+/// keeps. Its records go with its link generation, as for any close.
+pub fn unpaired(peers: &Peers, host_id: &str) {
+    let mut inner = peers.relay().lock();
+    inner.peer_windows.retain(|(host, _, _)| host != host_id);
+    inner.bases_refused.remove(host_id);
 }
 
 /// Whether `generation` is still the link this host last connected to
@@ -443,5 +464,59 @@ mod tests {
             Some("process_7\u{1f}interrupt")
         );
         assert_ne!(key("patterm:agent:send"), key("patterm:agent:interrupt"));
+    }
+
+    // A reconnect keeps a host's windows as bases; an unpair drops them,
+    // and only that host's.
+    #[test]
+    fn peer_windows_outlive_reconnects_but_not_unpairing() {
+        let peers = Peers::default();
+        let window = |n: usize| crate::agents::PeerWindow {
+            token: n.to_string(),
+            window: Arc::new(
+                serde_json::from_value(json!({"processId":"p","epoch":"e","harness":"codex",
+                    "snapshot":{"revision":1,"status":"idle","messages":[],"permissions":[],
+                    "questions":[],"forms":[],"tasks":[],"queue":[],
+                    "controls":{"selectors":[],"commands":[]}}}))
+                .expect("fixture"),
+            ),
+            bytes: 1,
+        };
+        connected_for_test(&peers, "host_a", 1);
+        connected_for_test(&peers, "host_b", 1);
+        conversations::keep_window_on(&peers, "host_a", 1, "p", Some(window(1)));
+        conversations::keep_window_on(&peers, "host_b", 1, "p", Some(window(2)));
+        disconnected(&peers, "host_a", 1);
+        assert!(conversations::window(&peers, "host_a", "p").is_some());
+        // A reply that lands after its link closed is not kept.
+        conversations::keep_window_on(&peers, "host_a", 1, "q", Some(window(3)));
+        assert!(conversations::window(&peers, "host_a", "q").is_none());
+        conversations::keep_window(&peers, "host_a", "q", Some(window(3)));
+        assert!(conversations::window(&peers, "host_a", "q").is_none());
+        unpaired(&peers, "host_a");
+        assert!(conversations::window(&peers, "host_a", "p").is_none());
+        // Paired again: the old link's late replies neither restore its
+        // window nor drop the successor's.
+        connected_for_test(&peers, "host_a", 2);
+        conversations::keep_window_on(&peers, "host_a", 1, "p", Some(window(1)));
+        assert!(conversations::window(&peers, "host_a", "p").is_none());
+        conversations::keep_window_on(&peers, "host_a", 2, "p", Some(window(4)));
+        conversations::keep_window_on(&peers, "host_a", 1, "p", None);
+        assert_eq!(
+            conversations::window(&peers, "host_a", "p").map(|w| w.token),
+            Some("4".to_owned())
+        );
+        assert_eq!(
+            conversations::window(&peers, "host_b", "p").map(|w| w.token),
+            Some("2".to_owned())
+        );
+    }
+
+    fn connected_for_test(peers: &Peers, host_id: &str, generation: u64) {
+        peers
+            .relay()
+            .lock()
+            .connected
+            .insert(host_id.to_owned(), ("workstation".to_owned(), generation));
     }
 }

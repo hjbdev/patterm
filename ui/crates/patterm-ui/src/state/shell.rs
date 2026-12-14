@@ -16,10 +16,10 @@ use rune::TextEdit;
 use rune_kit::ComboboxState;
 use serde_json::{Value, json};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::types::{BotEntry, ProjectEntry, SessionEntry, SidebarMode};
-use super::{AppState, ConnState, MobileScreen, Tab};
+use super::{AppState, ConnState, Tab};
 use crate::net::NetCommand;
 
 /// The mobile bottom navigation's sections.
@@ -135,6 +135,15 @@ pub struct ProjectRenameUi {
     pub error: Option<String>,
 }
 
+/// A rename shown locally while its server write is in flight. One runs at a time, and it
+/// remembers the authoritative name so a failed write can roll back without guessing.
+struct PendingProjectRename {
+    project_id: String,
+    dialog_id: String,
+    previous_name: String,
+    requested_name: String,
+}
+
 /// `Project logo`: pick a file already in the project, or go back to the monogram.
 pub struct ProjectLogoUi {
     pub project_id: String,
@@ -165,14 +174,47 @@ pub struct ProjectRemoveUi {
     pub error: Option<String>,
 }
 
+pub enum Feedback {
+    Copied(String),
+    LinkCopied,
+    Saved,
+}
+
+impl ShellUiState {
+    pub fn copied_key(&self) -> Option<&str> {
+        match &self.feedback {
+            Some((Feedback::Copied(key), _)) => Some(key),
+            _ => None,
+        }
+    }
+}
+
 /// Shell-owned UI state.
 pub struct ShellUiState {
     pub notification_tray_open: bool,
     pub notifications: Vec<NotificationItem>,
+    /// The newest notification page this client asked for. A reply carrying an
+    /// older number is dropped, so two pages in flight cannot apply out of order.
+    notifications_fetch: u64,
+    notifications_pending: bool,
+    notifications_dirty: bool,
+    notifications_epoch: u64,
+    /// Ids this client marked read that the server has not confirmed yet. A page
+    /// that still says unread keeps them read; a page or push that confirms read
+    /// drops them. Pruned to the last page so it stays bounded.
+    notifications_read_locally: HashSet<String>,
+    /// Ids an in-flight mark-all read marked, for reverting it if the write fails.
+    notifications_read_all: Option<Vec<String>>,
     /// Desktop sidebar project switcher combobox state.
     pub project_combo: ComboboxState,
 
     pub mobile_section: MobileSection,
+    /// Short-lived UI acknowledgements. Never retain copied content here.
+    pub feedback: Option<(Feedback, Option<f64>)>,
+    pub back_progress: f32,
+    pub keyboard_inset: std::cell::Cell<f32>,
+    /// Last presented phone hierarchy level and tab, used only to direct page motion.
+    pub mobile_position: std::cell::Cell<Option<(u8, u8)>>,
     pub bots: Vec<BotEntry>,
     pub last_bot_id: Option<String>,
     pub bot_picker_open: bool,
@@ -199,12 +241,14 @@ pub struct ShellUiState {
 
     /// The open project action dialog (`ProjectActionDialogs.vue`).
     pub project_action: Option<ProjectAction>,
+    /// The optimistic rename awaiting its server reply, if any.
+    pending_project_rename: Option<PendingProjectRename>,
     /// Projects snoozed until a time, keyed by project id. The server holds the canonical
     /// value; `ProjectEntry` stays free of presentation state.
     pub project_snoozes: HashMap<String, String>,
     /// Identifies one opening of a dialog, even if the same project is reopened.
     project_dialog_id: String,
-    pub(super) waking: std::collections::HashSet<String>,
+    pub(super) waking: std::collections::HashMap<String, String>,
     pub wake_error: Option<String>,
 
     /// The desktop sidebar's rail mode. Threads and Projects follow `nav.sidebar.all_agents`
@@ -226,8 +270,18 @@ impl ShellUiState {
         Self {
             notification_tray_open: false,
             notifications: Vec::new(),
+            notifications_fetch: 0,
+            notifications_pending: false,
+            notifications_dirty: false,
+            notifications_epoch: 0,
+            notifications_read_locally: HashSet::new(),
+            notifications_read_all: None,
             project_combo: ComboboxState::default(),
             mobile_section: MobileSection::Threads,
+            mobile_position: Default::default(),
+            feedback: None,
+            back_progress: 0.0,
+            keyboard_inset: Default::default(),
             bots: Vec::new(),
             last_bot_id: None,
             bot_picker_open: false,
@@ -249,6 +303,7 @@ impl ShellUiState {
             project_pending: false,
             confirm: None,
             project_action: None,
+            pending_project_rename: None,
             project_snoozes: HashMap::new(),
             project_dialog_id: String::new(),
             waking: Default::default(),
@@ -299,8 +354,18 @@ impl ShellUiState {
                     host: None,
                 },
             ],
+            notifications_fetch: 0,
+            notifications_pending: false,
+            notifications_dirty: false,
+            notifications_epoch: 0,
+            notifications_read_locally: HashSet::new(),
+            notifications_read_all: None,
             project_combo: ComboboxState::default(),
             mobile_section: MobileSection::Threads,
+            mobile_position: Default::default(),
+            feedback: None,
+            back_progress: 0.0,
+            keyboard_inset: Default::default(),
             bots: vec![
                 BotEntry {
                     id: "bot_assistant".into(),
@@ -345,6 +410,7 @@ impl ShellUiState {
             project_pending: false,
             confirm: None,
             project_action: None,
+            pending_project_rename: None,
             project_snoozes: HashMap::new(),
             project_dialog_id: String::new(),
             waking: Default::default(),
@@ -361,6 +427,8 @@ impl ShellUiState {
     pub fn reset_for_live(&mut self) {
         self.notification_tray_open = false;
         self.notifications.clear();
+        self.notifications_read_locally.clear();
+        self.notifications_read_all = None;
         self.project_combo.close();
         self.bots.clear();
         self.last_bot_id = None;
@@ -377,6 +445,7 @@ impl ShellUiState {
         self.project_pending = false;
         self.confirm = None;
         self.project_action = None;
+        self.pending_project_rename = None;
         self.project_snoozes.clear();
         self.project_dialog_id.clear();
         self.waking.clear();
@@ -440,11 +509,23 @@ impl ShellUiState {
     }
 
     pub fn apply_notification_page(&mut self, page: NotificationPage) {
-        self.notifications = page
-            .items
-            .iter()
-            .map(NotificationItem::from_record)
-            .collect();
+        let mut local = std::mem::take(&mut self.notifications_read_locally);
+        let mut items = Vec::with_capacity(page.items.len());
+        for record in &page.items {
+            let mut item = NotificationItem::from_record(record);
+            if record.read_at.is_some() {
+                // The server confirmed this read; the overlay is no longer needed.
+                local.remove(&item.id);
+            } else if local.contains(&item.id) {
+                // A page fetched before this read committed must not undo it.
+                item.read = true;
+            }
+            items.push(item);
+        }
+        // Keep the overlay bounded to ids the list still shows.
+        local.retain(|id| items.iter().any(|item| &item.id == id));
+        self.notifications_read_locally = local;
+        self.notifications = items;
     }
 
     /// Apply a `notifications-changed` change. Returns true when the tray
@@ -453,7 +534,13 @@ impl ShellUiState {
         match change {
             NotificationChange::Raised { notification }
             | NotificationChange::Updated { notification } => {
-                let item = NotificationItem::from_record(&notification);
+                let mut item = NotificationItem::from_record(&notification);
+                if item.read {
+                    self.notifications_read_locally.remove(&item.id);
+                } else if self.notifications_read_locally.contains(&item.id) {
+                    // Older than this client's read; the read stands.
+                    item.read = true;
+                }
                 if let Some(existing) = self.notifications.iter_mut().find(|n| n.id == item.id) {
                     *existing = item;
                 } else {
@@ -467,10 +554,15 @@ impl ShellUiState {
                         item.read = true;
                     }
                 }
+                // The server confirmed these; the optimistic overlay can go.
+                self.notifications_read_locally
+                    .retain(|id| !ids.contains(id));
                 false
             }
             NotificationChange::Resolved { ids } => {
                 self.notifications.retain(|n| !ids.contains(&n.id));
+                self.notifications_read_locally
+                    .retain(|id| !ids.contains(id));
                 false
             }
             NotificationChange::Counts | NotificationChange::Reset => true,
@@ -514,10 +606,17 @@ impl AppState {
     }
 
     pub fn launch_agent(&mut self) {
+        self.launch_with_prompt(None);
+    }
+
+    /// The palette owns its own message. Only the composer can submit its draft and files.
+    pub(super) fn launch_with_prompt(&mut self, palette_prompt: Option<&str>) {
         if !matches!(self.conn, ConnState::Live | ConnState::Demo) {
             return;
         }
-        let hero = self.tab == Tab::NewConversation && !self.shell.new_agent_open;
+        let hero = palette_prompt.is_none()
+            && self.tab == Tab::NewConversation
+            && !self.shell.new_agent_open;
         if hero {
             if self.shell.launch_prompt.text.trim().is_empty()
                 || self.attachments_block_send().is_some()
@@ -543,7 +642,11 @@ impl AppState {
         let harness = self.shell.launch_harness;
         let selection = self.launch_selection();
         let model = selection.model;
-        let prompt = self.shell.launch_prompt.text.trim().to_owned();
+        // The hero's mention pills go out as their tokens (`outgoingText`).
+        let prompt = match palette_prompt {
+            Some(text) => text.trim().to_owned(),
+            None => super::conversation::outgoing_text(&self.shell.launch_prompt),
+        };
         let worktree_id = self.shell.launch_worktree.clone();
 
         if self.conn == ConnState::Live {
@@ -699,6 +802,7 @@ impl AppState {
 
     /// `openProjectRename`: the project menu closes, then the rename dialog opens.
     pub fn open_project_rename(&mut self, project_id: &str) {
+        self.discard_pending_project_rename();
         let Some(project) = self.projects.iter().find(|p| p.id == project_id) else {
             return;
         };
@@ -717,6 +821,7 @@ impl AppState {
 
     /// `openProjectLogo`: fetch the files in the project that look like its logo.
     pub fn open_project_logo(&mut self, project_id: &str) {
+        self.discard_pending_project_rename();
         let Some(project) = self.projects.iter().find(|p| p.id == project_id) else {
             return;
         };
@@ -747,6 +852,7 @@ impl AppState {
 
     /// `openProjectSnooze`.
     pub fn open_project_snooze(&mut self, project_id: &str) {
+        self.discard_pending_project_rename();
         let Some(project) = self.projects.iter().find(|p| p.id == project_id) else {
             return;
         };
@@ -763,6 +869,7 @@ impl AppState {
 
     /// `openProjectRemove(project, liveAgents)`: names the agents the removal stops.
     pub fn open_project_remove(&mut self, project_id: &str) {
+        self.discard_pending_project_rename();
         let Some(project) = self.projects.iter().find(|p| p.id == project_id) else {
             return;
         };
@@ -787,52 +894,157 @@ impl AppState {
         }));
     }
 
-    /// Dismiss whichever project dialog is open.
+    /// Dismiss whichever project dialog is open. A rename still in flight is abandoned and
+    /// rolled back locally: the server may have committed it, and the next workbench snapshot
+    /// or reconnect is authoritative. Nothing is replayed.
     pub fn close_project_action(&mut self) {
+        self.discard_pending_project_rename();
         self.shell.project_action = None;
     }
 
-    /// `submitRename`: trims the name, and leaves the folder's name alone.
-    pub fn submit_project_rename(&mut self) {
-        if !self.can_mutate() {
-            return;
-        }
-        let Some(ProjectAction::Rename(form)) = self.shell.project_action.as_mut() else {
+    /// Undo an optimistic rename that no reply will settle, without guessing whether the
+    /// server committed it. The authoritative workbench reconciles the name afterwards.
+    fn discard_pending_project_rename(&mut self) {
+        let Some(pending) = self.shell.pending_project_rename.take() else {
             return;
         };
-        if form.busy {
+        self.restore_project_name(pending.project_id, &pending.requested_name, pending.previous_name);
+    }
+
+    /// The held workbench's name for a project, or none before the first snapshot.
+    fn authoritative_project_name<'a>(&'a self, project_id: &str) -> Option<&'a str> {
+        self.held_workbench
+            .as_ref()?
+            .snapshot
+            .projects
+            .iter()
+            .find(|pw| pw.project.project.id == project_id)
+            .map(|pw| pw.project.project.name.as_str())
+    }
+
+    /// Put the previous name back only while the optimistic one still shows and the
+    /// authoritative workbench has not already accepted it.
+    fn restore_project_name(&mut self, project_id: String, requested: &str, previous: String) {
+        if self.authoritative_project_name(&project_id) == Some(requested) {
             return;
         }
-        let name = form.name.text.trim().to_owned();
-        if name.is_empty() {
-            form.error = Some("Name the project.".into());
+        if let Some(project) = self
+            .projects
+            .iter_mut()
+            .find(|project| project.id == project_id)
+            && project.name == requested
+        {
+            project.name = previous;
+        }
+    }
+
+    /// The name a project row shows: an in-flight rename reads as applied until the server
+    /// replies, and the authoritative name takes over once it does.
+    pub fn display_project_name<'a>(&'a self, project: &'a ProjectEntry) -> &'a str {
+        self.shell
+            .pending_project_rename
+            .as_ref()
+            .filter(|pending| pending.project_id == project.id)
+            .map_or(project.name.as_str(), |pending| pending.requested_name.as_str())
+    }
+
+    /// `submitRename`: trims the name, and leaves the folder's name alone. The new name shows
+    /// at once and rolls back if the server refuses it.
+    pub fn submit_project_rename(&mut self) {
+        if !self.can_mutate() || self.shell.pending_project_rename.is_some() {
             return;
         }
-        if name.encode_utf16().count() > 200 {
-            form.error = Some("A project name has at most 200 characters.".into());
-            return;
-        }
-        form.error = None;
-        let project_id = form.project_id.clone();
-        if self.conn == ConnState::Live {
-            let Some(net) = self.net.clone() else {
-                form.error = Some("No connection to the server.".into());
+        let live = self.conn == ConnState::Live;
+        let net = self.net.clone();
+        let (project_id, name, previous_name) = {
+            let Some(ProjectAction::Rename(form)) = self.shell.project_action.as_mut() else {
                 return;
             };
-            form.busy = true;
-            net.send(NetCommand::HttpPut {
-                id: format!("project_rename:{}", self.shell.project_dialog_id),
-                path: format!(
-                    "/api/projects/{}/name",
-                    super::url_encode_component(&project_id)
-                ),
-                body: Some(json!({ "name": name })),
-            });
+            if form.busy {
+                return;
+            }
+            let project_id = form.project_id.clone();
+            let name = form.name.text.trim().to_owned();
+            if name.is_empty() {
+                form.error = Some("Name the project.".into());
+                return;
+            }
+            if name.encode_utf16().count() > 200 {
+                form.error = Some("A project name has at most 200 characters.".into());
+                return;
+            }
+            form.error = None;
+            let Some(project) = self
+                .projects
+                .iter()
+                .find(|project| project.id == project_id)
+            else {
+                form.error = Some("This project is no longer available.".into());
+                return;
+            };
+            (project_id, name, project.name.clone())
+        };
+        if name == previous_name {
+            self.close_project_action();
             return;
         }
-        self.shell.project_action = None;
+        if live {
+            if net.is_none() {
+                if let Some(ProjectAction::Rename(form)) = self.shell.project_action.as_mut() {
+                    form.error = Some("No connection to the server.".into());
+                }
+                return;
+            }
+            if let Some(ProjectAction::Rename(form)) = self.shell.project_action.as_mut() {
+                form.busy = true;
+            }
+            // A fresh token per attempt settles this write only: after a failed attempt is
+            // retried, a late reply from the first can no longer close the same dialog.
+            let dialog_id = super::uuid::new_v4();
+            self.shell.project_dialog_id = dialog_id.clone();
+            self.shell.pending_project_rename = Some(PendingProjectRename {
+                project_id: project_id.clone(),
+                dialog_id: dialog_id.clone(),
+                previous_name,
+                requested_name: name.clone(),
+            });
+            if let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id) {
+                project.name = name.clone();
+            }
+            if let Some(net) = net {
+                net.send(NetCommand::HttpPut {
+                    id: format!("project_rename:{dialog_id}"),
+                    path: format!(
+                        "/api/projects/{}/name",
+                        super::url_encode_component(&project_id)
+                    ),
+                    body: Some(json!({ "name": name })),
+                });
+            }
+            return;
+        }
         if let Some(project) = self.projects.iter_mut().find(|p| p.id == project_id) {
             project.name = name;
+        }
+        self.shell.project_action = None;
+    }
+
+    /// Undo the optimistic name for one reply, if it is still the one on screen.
+    fn rollback_project_rename(&mut self, dialog_id: &str) {
+        let matches = self
+            .shell
+            .pending_project_rename
+            .as_ref()
+            .is_some_and(|pending| pending.dialog_id == dialog_id);
+        if !matches {
+            return;
+        }
+        if let Some(pending) = self.shell.pending_project_rename.take() {
+            self.restore_project_name(
+                pending.project_id,
+                &pending.requested_name,
+                pending.previous_name,
+            );
         }
     }
 
@@ -1014,12 +1226,16 @@ impl AppState {
         }
         if self.conn == ConnState::Live {
             if let Some(net) = &self.net {
-                if !self.shell.waking.insert(project_id.to_owned()) {
+                if self.shell.waking.contains_key(project_id) {
                     return;
                 }
+                let attempt = super::uuid::new_v4();
+                self.shell
+                    .waking
+                    .insert(project_id.to_owned(), attempt.clone());
                 self.shell.wake_error = None;
                 net.send(NetCommand::HttpDelete {
-                    id: format!("project_wake:{project_id}"),
+                    id: format!("project_wake:{attempt}:{project_id}"),
                     path: format!(
                         "/api/projects/{}/snooze",
                         super::url_encode_component(project_id)
@@ -1190,41 +1406,89 @@ impl AppState {
         }
     }
 
-    pub fn request_notifications(&self) {
-        if let Some(net) = &self.net {
-            if self.conn == ConnState::Live {
+    pub fn request_notifications(&mut self) {
+        if self.shell.notifications_pending {
+            self.shell.notifications_dirty = true;
+            return;
+        }
+        self.shell.notifications_fetch = self.shell.notifications_fetch.wrapping_add(1);
+        let generation = self.shell.notifications_fetch;
+        self.shell.notifications_pending = self.conn == ConnState::Live && self.net.is_some();
+        if self.conn == ConnState::Live {
+            if let Some(net) = &self.net {
                 net.send(NetCommand::HttpGet {
-                    id: "notifications".into(),
+                    id: format!("notifications:{generation}"),
                     path: "/api/notifications?limit=30".into(),
                 });
             }
         }
     }
 
+    /// Optimistically read one notification. A row that is already read is not
+    /// written again; it still opens its target. The optimistic mark is settled
+    /// by the reply, the `Read` push, or the next page.
     pub fn read_notification(&mut self, id: &str) {
-        self.shell.mark_read(id);
-        if self.conn == ConnState::Live {
-            if let Some(net) = &self.net {
-                net.send(NetCommand::HttpPost {
-                    id: "notification_read".into(),
-                    path: "/api/notifications/read".into(),
-                    body: Some(json!({ "ids": [id] })),
-                });
-            }
+        let Some(item) = self.shell.notifications.iter_mut().find(|n| n.id == id) else {
+            return;
+        };
+        if item.read {
+            return;
         }
+        item.read = true;
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let Some(net) = &self.net else {
+            return;
+        };
+        self.shell.notifications_read_locally.insert(id.to_owned());
+        net.send(NetCommand::HttpPost {
+            id: format!("notification_read:{}:{id}", self.shell.notifications_epoch),
+            path: "/api/notifications/read".into(),
+            body: Some(json!({ "ids": [id] })),
+        });
     }
 
+    /// Optimistically read everything unread. A second press while the previous
+    /// write is unanswered is coalesced, and nothing is sent when all is read.
     pub fn mark_all_notifications_read(&mut self) {
-        self.shell.mark_all_read();
-        if self.conn == ConnState::Live {
-            if let Some(net) = &self.net {
-                net.send(NetCommand::HttpPost {
-                    id: "notification_read".into(),
-                    path: "/api/notifications/read".into(),
-                    body: Some(json!({ "all": true })),
-                });
-            }
+        if self.shell.unread_total() == 0 || self.shell.notifications_read_all.is_some() {
+            return;
         }
+        let ids: Vec<String> = self
+            .shell
+            .notifications
+            .iter()
+            .filter(|n| !n.read)
+            .map(|n| n.id.clone())
+            .collect();
+        self.shell.mark_all_read();
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let Some(net) = &self.net else {
+            return;
+        };
+        self.shell
+            .notifications_read_locally
+            .extend(ids.iter().cloned());
+        self.shell.notifications_read_all = Some(ids);
+        net.send(NetCommand::HttpPost {
+            id: format!("notification_read_all:{}", self.shell.notifications_epoch),
+            path: "/api/notifications/read".into(),
+            body: Some(json!({ "all": true })),
+        });
+    }
+
+    /// Delivery is unknown once the socket drops: drop unconfirmed reads so the
+    /// next page is authoritative, and release any unanswered mark-all.
+    pub fn notifications_on_disconnect(&mut self) {
+        self.shell.notifications_fetch = self.shell.notifications_fetch.wrapping_add(1);
+        self.shell.notifications_epoch = self.shell.notifications_epoch.wrapping_add(1);
+        self.shell.notifications_pending = false;
+        self.shell.notifications_dirty = false;
+        self.shell.notifications_read_locally.clear();
+        self.shell.notifications_read_all = None;
     }
 
     /// Open a notification's target agent, when it names one.
@@ -1294,7 +1558,7 @@ impl AppState {
             }
             MobileSection::Projects => {
                 self.shell.mobile_section = section;
-                self.mobile_screen = MobileScreen::Home;
+                self.show_mobile_library();
             }
             MobileSection::Terminals => {
                 self.shell.mobile_section = section;
@@ -1302,7 +1566,7 @@ impl AppState {
                     self.select_pty(&pty_id);
                 } else {
                     self.tab = Tab::Terminal;
-                    self.mobile_screen = MobileScreen::Home;
+                    self.show_mobile_library();
                 }
             }
             MobileSection::Diff => {
@@ -1312,7 +1576,7 @@ impl AppState {
             }
             MobileSection::Context => {
                 self.shell.mobile_section = section;
-                self.mobile_screen = MobileScreen::Home;
+                self.show_mobile_library();
             }
         }
     }
@@ -1489,12 +1753,55 @@ impl AppState {
         }
         match id {
             "notifications" => {
+                // Only the newest page applies, so an older reply cannot undo a read.
+                if !tag.is_empty()
+                    && tag.parse::<u64>().ok() != Some(self.shell.notifications_fetch)
+                {
+                    return true;
+                }
+                self.shell.notifications_pending = false;
+                if std::mem::take(&mut self.shell.notifications_dirty) {
+                    self.request_notifications();
+                    return true;
+                }
                 if ok {
                     if let Some(val) = result {
                         if let Ok(page) = serde_json::from_value::<NotificationPage>(val) {
                             self.shell.apply_notification_page(page);
                         }
                     }
+                }
+                true
+            }
+            "notification_read" => {
+                // The optimistic mark did not commit (or delivery is unknown):
+                // show it unread again and let a fresh page settle the truth.
+                let Some((epoch, tag)) = tag.split_once(':') else { return true };
+                if epoch.parse().ok() != Some(self.shell.notifications_epoch) { return true; }
+                if !ok && self.shell.notifications_read_locally.remove(tag) {
+                    if let Some(item) = self.shell.notifications.iter_mut().find(|n| n.id == tag) {
+                        item.read = false;
+                    }
+                    self.request_notifications();
+                }
+                true
+            }
+            "notification_read_all" => {
+                if tag.parse().ok() != Some(self.shell.notifications_epoch) { return true; }
+                match self.shell.notifications_read_all.take() {
+                    Some(ids) if !ok => {
+                        // Revert only what this write marked; other reads stand.
+                        for id in ids {
+                            if !self.shell.notifications_read_locally.remove(&id) { continue; }
+                            if let Some(item) =
+                                self.shell.notifications.iter_mut().find(|n| n.id == id)
+                            {
+                                item.read = false;
+                            }
+                        }
+                        self.request_notifications();
+                    }
+                    _ => {}
                 }
                 true
             }
@@ -1546,18 +1853,31 @@ impl AppState {
                         .cloned()
                         .and_then(|v| serde_json::from_value::<Project>(v).ok())
                     {
-                        self.apply_project_update(&project);
+                        // A newer workbench push may already have superseded the PUT.
+                        // Never copy the acknowledgement over a versioned projection.
+                        self.shell.pending_project_rename = None;
+                        if self.held_workbench.is_none() {
+                            self.apply_project_update(&project);
+                        }
                         self.shell.project_action = None;
                         self.request_workbench_sync(false);
                     } else {
+                        // The write reported success but not the record it wrote: fall back
+                        // to the previous name and let one full read settle the truth.
+                        self.rollback_project_rename(tag);
                         self.project_action_error(
                             "Rename saved, but the project changed unexpectedly".into(),
                         );
+                        self.request_workbench_sync(true);
                     }
                 } else {
+                    self.rollback_project_rename(tag);
                     self.project_action_error(
                         error.unwrap_or_else(|| "Could not rename the project".into()),
                     );
+                    if self.conn == ConnState::Live {
+                        self.request_workbench_sync(false);
+                    }
                 }
                 true
             }
@@ -1621,11 +1941,12 @@ impl AppState {
                         .and_then(|v| serde_json::from_value::<ProjectSnoozed>(v).ok())
                         .map(|s| s.snoozed_until);
                     if let Some(until) = until {
-                        if let Some(id) = self
-                            .shell
-                            .project_action
-                            .as_ref()
-                            .map(|a| a.project_id().to_owned())
+                        if self.held_workbench.is_none()
+                            && let Some(id) = self
+                                .shell
+                                .project_action
+                                .as_ref()
+                                .map(|a| a.project_id().to_owned())
                         {
                             self.shell.project_snoozes.insert(id, until);
                         }
@@ -1644,6 +1965,17 @@ impl AppState {
                 true
             }
             "project_wake" => {
+                let Some((attempt, tag)) = tag.split_once(':') else {
+                    return true;
+                };
+                if !self
+                    .shell
+                    .waking
+                    .get(tag)
+                    .is_some_and(|active| active == attempt)
+                {
+                    return true;
+                }
                 let woke = result
                     .as_ref()
                     .cloned()
@@ -1654,10 +1986,12 @@ impl AppState {
                         Some(error.unwrap_or_else(|| "Could not wake this project.".into()));
                 }
                 if ok && woke.is_some() {
-                    self.shell.project_snoozes.remove(tag);
+                    if self.held_workbench.is_none() {
+                        self.shell.project_snoozes.remove(tag);
+                    }
+                    self.request_workbench_sync(false);
                 }
                 if ok && woke.is_some_and(|w| w.woke) {
-                    self.request_workbench_sync(false);
                     // Waking returns the notifications the project held to the tray.
                     self.request_notifications();
                 }
@@ -1706,7 +2040,7 @@ impl AppState {
             return false;
         }
         if let Ok(change) = serde_json::from_value::<NotificationChange>(payload) {
-            if self.shell.apply_notification_change(change) {
+            if self.shell.apply_notification_change(change) || self.shell.notifications_pending {
                 self.request_notifications();
             }
         }
@@ -1828,13 +2162,203 @@ mod project_tests {
     }
 
     #[test]
+    fn optimistic_rename_rolls_back_on_error_and_ignores_a_second_submit() {
+        let mut state = AppState::live();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = ConnState::Live;
+        state.projects.push(ProjectEntry {
+            id: "proj_rune".into(),
+            name: "Rune".into(),
+            path: "/srv/rune".into(),
+            kind: patterm_protocol::projects::ProjectKind::Workspace,
+            host: None,
+            logo: None,
+        });
+        state.selected_project_id = Some("proj_rune".into());
+
+        state.open_project_rename("proj_rune");
+        if let Some(ProjectAction::Rename(form)) = state.shell.project_action.as_mut() {
+            form.name.replace_text("Rune Next");
+        }
+        state.submit_project_rename();
+        let dialog = state.shell.project_dialog_id.clone();
+        assert_eq!(state.display_project_name(&state.projects[0]), "Rune Next");
+
+        // A second submit while the first is in flight changes neither the name nor the request.
+        if let Some(ProjectAction::Rename(form)) = state.shell.project_action.as_mut() {
+            form.name.replace_text("Rune Later");
+        }
+        state.submit_project_rename();
+        assert_eq!(state.display_project_name(&state.projects[0]), "Rune Next");
+
+        state.apply_shell_rpc(
+            &format!("project_rename:{dialog}"),
+            false,
+            None,
+            Some("refused".into()),
+        );
+        assert_eq!(state.projects[0].name, "Rune");
+        assert!(matches!(
+            state.shell.project_action,
+            Some(ProjectAction::Rename(ref form))
+                if !form.busy && form.error.as_deref() == Some("refused")
+        ));
+        assert!(state.shell.pending_project_rename.is_none());
+
+        // Retrying in the same dialog gets a new token, so the failed attempt's late
+        // success cannot settle the retry.
+        if let Some(ProjectAction::Rename(form)) = state.shell.project_action.as_mut() {
+            form.name.replace_text("Rune Retry");
+        }
+        state.submit_project_rename();
+        assert_ne!(state.shell.project_dialog_id, dialog);
+        state.apply_shell_rpc(
+            &format!("project_rename:{dialog}"),
+            true,
+            Some(json!({
+                "id": "proj_rune",
+                "name": "Rune Next",
+                "path": "/srv/rune",
+                "logo": null,
+                "kind": "workspace",
+            })),
+            None,
+        );
+        assert_eq!(state.display_project_name(&state.projects[0]), "Rune Retry");
+        assert!(matches!(
+            state.shell.project_action,
+            Some(ProjectAction::Rename(ref form)) if form.busy
+        ));
+    }
+
+    #[test]
+    fn stale_rename_reply_does_not_settle_a_newer_dialog() {
+        let mut state = AppState::live();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = ConnState::Live;
+        state.projects.push(ProjectEntry {
+            id: "proj_rune".into(),
+            name: "Rune".into(),
+            path: "/srv/rune".into(),
+            kind: patterm_protocol::projects::ProjectKind::Workspace,
+            host: None,
+            logo: None,
+        });
+        state.selected_project_id = Some("proj_rune".into());
+
+        state.open_project_rename("proj_rune");
+        if let Some(ProjectAction::Rename(form)) = state.shell.project_action.as_mut() {
+            form.name.replace_text("Rune One");
+        }
+        state.submit_project_rename();
+        let first = state.shell.project_dialog_id.clone();
+
+        // Dismissing abandons the write and shows the authoritative name again.
+        state.close_project_action();
+        assert_eq!(state.projects[0].name, "Rune");
+
+        state.open_project_rename("proj_rune");
+        if let Some(ProjectAction::Rename(form)) = state.shell.project_action.as_mut() {
+            form.name.replace_text("Rune Two");
+        }
+        state.submit_project_rename();
+        let second = state.shell.project_dialog_id.clone();
+
+        state.apply_shell_rpc(
+            &format!("project_rename:{first}"),
+            true,
+            Some(json!({
+                "id": "proj_rune",
+                "name": "Rune One",
+                "path": "/srv/rune",
+                "logo": null,
+                "kind": "workspace",
+            })),
+            None,
+        );
+        assert_eq!(state.display_project_name(&state.projects[0]), "Rune Two");
+        assert!(matches!(
+            state.shell.project_action,
+            Some(ProjectAction::Rename(ref form)) if form.busy
+        ));
+
+        // Another client committed a newer name and path before our old PUT returned.
+        state.held_workbench=Some(super::super::HeldWorkbench{
+            epoch:"now".into(),version:3,
+            snapshot:patterm_protocol::workbench::WorkbenchSnapshot{
+                projects:vec![serde_json::from_value(json!({
+                    "project":{"id":"proj_rune","name":"Newer","path":"/new","logo":null,"kind":"workspace","contextRevision":3},
+                    "processes":[],"worktrees":[],"timers":[]
+                })).unwrap()],harnesses:vec![],sidebar_state:Default::default(),terminal_available:true,
+            }
+        });
+        state.sync_from_held_workbench();
+        assert_eq!(state.display_project_name(&state.projects[0]), "Rune Two");
+        state.apply_shell_rpc(
+            &format!("project_rename:{second}"),
+            true,
+            Some(json!({
+                "id": "proj_rune",
+                "name": "Rune Two",
+                "path": "/srv/rune",
+                "logo": null,
+                "kind": "workspace",
+            })),
+            None,
+        );
+        assert_eq!(state.projects[0].name, "Newer");
+        assert_eq!(state.projects[0].path, "/new");
+        state
+            .shell
+            .waking
+            .insert("proj_rune".into(), "older".into());
+        state
+            .shell
+            .project_snoozes
+            .insert("proj_rune".into(), "2099-01-01T10:00:00Z".into());
+        state.apply_shell_rpc(
+            "project_wake:older:proj_rune",
+            true,
+            Some(json!({"woke":true,"held":0})),
+            None,
+        );
+        assert!(state.project_snoozed("proj_rune"));
+        assert!(!state.shell.waking.contains_key("proj_rune"));
+        assert!(state.shell.project_action.is_none());
+    }
+
+    #[test]
+    fn notification_burst_requests_just_one_trailing_page() {
+        let mut state = AppState::demo();
+        state.shell.notifications_pending = true;
+        let page = state.shell.notifications_fetch;
+        for _ in 0..100 {
+            state.request_notifications();
+        }
+        assert_eq!(state.shell.notifications_fetch, page);
+        state.apply_shell_rpc(&format!("notifications:{page}"), false, None, None);
+        assert_eq!(state.shell.notifications_fetch, page + 1);
+        assert!(!state.shell.notifications_dirty);
+    }
+
+    #[test]
     fn failed_wake_leaves_the_snooze_in_place() {
         let mut state = AppState::demo();
         state.open_project_snooze("proj_patterm");
         state.snooze_project_for(1);
         state.nav.sidebar.all_agents = true;
+        state
+            .shell
+            .waking
+            .insert("proj_patterm".into(), "first".into());
         state.apply_shell_rpc(
-            "project_wake:proj_patterm",
+            "project_wake:first:proj_patterm",
             false,
             None,
             Some("offline".into()),
@@ -1846,8 +2370,20 @@ mod project_tests {
                 .iter()
                 .all(|s| s.project_id != "proj_patterm")
         );
+        state
+            .shell
+            .waking
+            .insert("proj_patterm".into(), "second".into());
         state.apply_shell_rpc(
-            "project_wake:proj_patterm",
+            "project_wake:first:proj_patterm",
+            true,
+            Some(json!({"woke":true,"held":0})),
+            None,
+        );
+        assert!(state.project_snoozed("proj_patterm"));
+        assert!(state.shell.waking.contains_key("proj_patterm"));
+        state.apply_shell_rpc(
+            "project_wake:second:proj_patterm",
             true,
             Some(json!({"woke":true,"held":0})),
             None,

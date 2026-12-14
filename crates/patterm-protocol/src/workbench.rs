@@ -56,6 +56,12 @@ pub struct WorkbenchProject {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<RemoteProject>>", optional)]
     pub remotes: Vec<RemoteProject>,
+    /// The paired host that owns this project, by its permanent ID. Names
+    /// can be renamed or reused; clients key anything they keep by this.
+    /// Absent for this host's own projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host_id: Option<String>,
 }
 
 /// A paired host's project linked to one of this host's.
@@ -64,6 +70,10 @@ pub struct WorkbenchProject {
 #[ts(export_to = "workbench.ts")]
 pub struct RemoteProject {
     pub host: String,
+    /// The paired host's permanent ID, which outlives renames.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host_id: Option<String>,
     /// Qualified with the host's name.
     pub project_id: String,
     #[ts(type = "number")]

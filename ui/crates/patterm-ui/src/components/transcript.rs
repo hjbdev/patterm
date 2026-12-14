@@ -11,12 +11,12 @@ use std::collections::{HashMap, HashSet};
 use patterm_protocol::conversation::{MessageKind, NoticeLevel, Role};
 use patterm_protocol::tool_family::ToolFamily;
 use rune::{
-    Align, Color, El, GrowthSpec, LoopSpec, ScrollSpec, Span, SurfaceFit, TextHighlight, TextStyle, col, el, icon,
+    Align, Color, El, GrowthSpec, LoopSpec, PillStyle, ScrollSpec, Span, SurfaceFit, TextHighlight, TextStyle, col, el, icon,
     rich, row, spacer, text,
 };
 use rune_kit::diff as kdiff;
 use rune_kit::syntax::{self, Paint};
-use rune_kit::{Markdown, MarkdownStyle};
+use rune_kit::MarkdownStyle;
 
 use crate::ds::{self, r};
 use crate::motion;
@@ -42,6 +42,7 @@ pub struct TranscriptItem<'a> {
 /// Caller callbacks & key prefix separating Agent and Bot transcripts.
 #[derive(Clone, Copy)]
 pub struct TranscriptHooks<'a> {
+    pub copied_key: Option<&'a str>,
     pub media: Option<(&'a AppState, &'a [MediaItem])>,
     pub key_prefix: &'static str,
     /// Kept for callers; Vue shows no extra "Working…" row under a streaming reply.
@@ -261,7 +262,7 @@ fn render_top_row(node: &Node<'_, '_>, ctx: &Ctx<'_>) -> El {
 
 fn toggle_press(el: El, ctx: &Ctx<'_>, toggle_key: String, keep_key: String) -> El {
     let on_toggle = ctx.hooks.on_toggle_expand;
-    el.on_press_tx(move |st: &mut AppState, tx| {
+    el.on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
         on_toggle(st, &toggle_key);
         // Leave the commit animated so `motion::apply_accordion` (`fold_glide`) and rotating
         // chevrons glide smoothly; the outer shell containers (`workspace-card`, `mode-rail`,
@@ -528,7 +529,7 @@ fn render_thought(m: &ChatRow, ctx: &Ctx<'_>) -> El {
                 .mt(2.0)
                 .mb(4.0)
                 .child(
-                    Markdown::new(&m.text)
+                    crate::components::overlay::markdown(&m.text, ctx.mobile)
                         .streaming(m.streaming)
                         .selectable(true)
                         .wrap_anywhere(true)
@@ -728,6 +729,21 @@ fn render_tool_row(m: &ChatRow, children: &[&ChatRow], breakout: bool, ctx: &Ctx
             .min_w(0.0)
             .child(header),
     );
+    // ConversationToolRow.vue shows thumbnails with the call, outside its output disclosure.
+    if !m.tool_images.is_empty() && let Some((state, _)) = ctx.hooks.media {
+        container = container.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .mt(4.0)
+                .gap(8.0)
+                .flex_wrap()
+                .children(m.tool_images.iter().enumerate().map(|(index, image)| {
+                    let key = format!("{p}tool-image-{}-{index}", m.id);
+                    media_tile(key, state, image, index, &m.tool_images, ctx.mobile)
+                })),
+        );
+    }
     if open && expandable {
         container = container.child(render_tool_detail(m, children, ctx));
     }
@@ -922,7 +938,7 @@ fn render_tool_detail(m: &ChatRow, children: &[&ChatRow], ctx: &Ctx<'_>) -> El {
                         .px(12.0)
                         .py(8.0)
                         .child(
-                            Markdown::new(plan)
+                            crate::components::overlay::markdown(plan, ctx.mobile)
                                 .selectable(true)
                                 .wrap_anywhere(true)
                                 .render(&style),
@@ -953,6 +969,7 @@ fn render_tool_detail(m: &ChatRow, children: &[&ChatRow], ctx: &Ctx<'_>) -> El {
             ));
         }
         actions = actions.child(copy_button(
+            ctx,
             format!("{p}copy-patch-{}", m.id),
             patch.clone(),
             "Copy diff",
@@ -1204,7 +1221,7 @@ fn shell_spans(cmd: &str) -> Vec<Span> {
     if cmd.len() > HIGHLIGHT_MAX_LINE * 4 {
         return Vec::new();
     }
-    ds::kit::patterm_syntax_theme().spans(&syntax::highlight(Some("bash"), cmd), 0)
+    ds::kit::patterm_syntax_theme().spans(&syntax::Highlighter::builtin().highlight(Some("bash"), cmd), 0)
 }
 
 /// JSON colours for pretty-printed tool arguments.
@@ -1212,7 +1229,7 @@ fn json_spans(args: &str) -> Vec<Span> {
     if !args.trim_start().starts_with(['{', '[']) {
         return Vec::new();
     }
-    ds::kit::patterm_syntax_theme().spans(&syntax::highlight(Some("json"), args), 0)
+    ds::kit::patterm_syntax_theme().spans(&syntax::Highlighter::builtin().highlight(Some("json"), args), 0)
 }
 
 /// Syntax spans for each of `lines`, relative to its own start. The lines are highlighted as
@@ -1220,7 +1237,11 @@ fn json_spans(args: &str) -> Vec<Span> {
 /// no known language, or too long to colour, get none.
 fn line_spans<S: AsRef<str>>(lines: &[S], lang: Option<&str>) -> Vec<Vec<Span>> {
     let mut out = vec![Vec::new(); lines.len()];
-    let Some(lang) = lang.filter(|l| syntax::known(l)) else {
+    // Rune now guesses a lexer for any non-empty tag. Keep raw tool output
+    // uncoloured unless the language has a dedicated lexer.
+    let Some(lang) = lang.filter(|l| {
+        rune_highlights::Lang::from_name(l).is_some_and(|kind| kind != rune_highlights::Lang::PLAIN)
+    }) else {
         return out;
     };
     let mut code = String::new();
@@ -1231,7 +1252,7 @@ fn line_spans<S: AsRef<str>>(lines: &[S], lang: Option<&str>) -> Vec<Vec<Span>> 
         code.push('\n');
     }
     let theme = ds::kit::patterm_syntax_theme();
-    let found = syntax::highlight(Some(lang), &code);
+    let found = syntax::Highlighter::builtin().highlight(Some(lang), &code);
     let mut li = 0;
     for (range, paint) in found.iter() {
         while li + 1 < starts.len() && starts[li + 1] <= range.start {
@@ -1822,7 +1843,7 @@ fn text_action(key: String, label: &str) -> El {
 
 /// Copy action that shows on its section's hover (always on touch screens).
 fn copy_action(key: String, content: String, label: &str, ctx: &Ctx<'_>) -> El {
-    let b = copy_button(key, content, label)
+    let b = copy_button(ctx, key, content, label)
         .mt(4.0)
         .mr(4.0)
         .hover_alone();
@@ -1881,7 +1902,7 @@ fn render_notify_card(m: &ChatRow, ctx: &Ctx<'_>) -> El {
         );
     if !m.notify_message.trim().is_empty() {
         card = card.child(
-            Markdown::new(&m.notify_message)
+            crate::components::overlay::markdown(&m.notify_message, ctx.mobile)
                 .selectable(true)
                 .wrap_anywhere(true)
                 .render(ctx.md_style),
@@ -1964,6 +1985,140 @@ fn render_notice(m: &ChatRow, ctx: &Ctx<'_>) -> El {
 
 // ── User turns ─────────────────────────────────────────────────────────────
 
+/// `MentionChip.vue` as a pill: purple while it runs, grey once ended, orange to launch, led
+/// by the harness's icon or, for a process, a terminal.
+pub fn mention_pill_style(chip: &crate::state::conversation::MentionChip) -> PillStyle {
+    let (bg, fg) = (style_bg(chip), style_fg(chip));
+    let glyph = chip_glyph(chip);
+    PillStyle::new().bg(bg).fg(fg).icon(glyph).radius(r::MD).pad_x(6.0).margin_x(1.0)
+}
+
+/// The chip `mention_pill_style` draws, as an element for an inline box: Markdown replies
+/// place it in a slot sized to its label (`MentionChip.vue`: `px-1.5 gap-1`, `h-3.5` icon).
+fn mention_chip_el(chip: &crate::state::conversation::MentionChip, font: TextStyle) -> (El, f32) {
+    let font = TextStyle { weight: 500.0, ..font };
+    let label_w = rune::text::measure(&chip.name, &[], font, None).0;
+    let width = 6.0 * 2.0 + 14.0 + 4.0 + if label_w.is_finite() { label_w.max(0.0) } else { 0.0 };
+    let glyph = chip_glyph(chip);
+    let (bg, fg) = (style_bg(chip), style_fg(chip));
+    let el = row()
+        .w(width.ceil())
+        .h(20.0)
+        .px(6.0)
+        .gap(4.0)
+        .center_y()
+        .radius(r::MD)
+        .fill(bg)
+        .child(icon(glyph, 14.0).color(fg))
+        .child(text(chip.name.clone()).font(font).color(fg).single_line());
+    (el, width.ceil())
+}
+
+/// A harness's icon for an agent or launcher, a terminal for a process.
+fn chip_glyph(chip: &crate::state::conversation::MentionChip) -> &'static rune::Icon {
+    match (&chip.harness, chip.agent) {
+        (Some(harness), _) => ds::icons::harness_icon(harness),
+        (None, true) => ds::icons::harness_icon(""),
+        (None, false) => &ds::icons::SQUARE_TERMINAL,
+    }
+}
+
+fn style_bg(chip: &crate::state::conversation::MentionChip) -> Color {
+    use crate::state::conversation::ChipTone;
+    let c = ds::c();
+    match chip.tone {
+        ChipTone::Live => c.mention_bg,
+        ChipTone::Ended => c.mention_ended_bg,
+        ChipTone::Launch => c.mention_launch_bg,
+    }
+}
+
+fn style_fg(chip: &crate::state::conversation::MentionChip) -> Color {
+    use crate::state::conversation::ChipTone;
+    let c = ds::c();
+    match chip.tone {
+        ChipTone::Live => c.mention_fg,
+        ChipTone::Ended => c.text_muted,
+        ChipTone::Launch => c.mention_launch_fg,
+    }
+}
+
+/// `markdown.ts` `mentions`: process IDs and launch tokens in a reply's prose become chips.
+/// Text in links and code stays as written. While the reply streams, a process ID at the very
+/// end of its text may still be gaining digits, so it waits (`holdTrailing`). Replies without
+/// a known token keep Rune's plain, fully cached Markdown.
+pub fn with_mentions(
+    md: rune_kit::Markdown,
+    body: &str,
+    state: Option<&AppState>,
+) -> rune_kit::Markdown {
+    use crate::state::conversation::{MentionToken, find_mention_tokens};
+    use std::hash::{Hash, Hasher};
+    let Some(state) = state else { return md };
+    let chips: HashMap<String, crate::state::conversation::MentionChip> =
+        find_mention_tokens(body)
+            .into_iter()
+            .filter_map(|(range, _)| {
+                let token = &body[range];
+                let chip = state.mention_chip(token)?;
+                Some((token.to_owned(), chip))
+            })
+            .collect();
+    if chips.is_empty() {
+        return md;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut keyed: Vec<_> = chips.iter().collect();
+    keyed.sort_by(|a, b| a.0.cmp(b.0));
+    for (token, chip) in keyed {
+        token.hash(&mut hasher);
+        chip.name.hash(&mut hasher);
+        (chip.tone as u8).hash(&mut hasher);
+        chip.harness.hash(&mut hasher);
+    }
+    let key = hasher.finish();
+    md.on_inline_text(move |ictx, content| {
+        let mut out = rune_kit::InlineDecorations::new();
+        for run in ictx.plain_runs() {
+            for (range, token) in find_mention_tokens(&content[run.clone()]) {
+                let range = run.start + range.start..run.start + range.end;
+                let Some(chip) = chips.get(&content[range.clone()]) else {
+                    continue;
+                };
+                let held = ictx.streaming()
+                    && matches!(token, MentionToken::Process(_))
+                    && range.end == content.len();
+                if held {
+                    continue;
+                }
+                let (el, width) = mention_chip_el(chip, ictx.font());
+                let slot = rune::InlineBox::new(width, 20.0).align(rune::InlineAlign::Middle);
+                // The chip's own text names it; copying keeps the token.
+                out.push_inline_box(
+                    rune_kit::InlineBoxItem::replace(range, slot, el).a11y_exclude_replaced(true),
+                );
+            }
+        }
+        out
+    })
+    .on_inline_text_key(key)
+}
+
+/// A sent prompt's text with its process IDs and launch tokens as named pills (`MentionPart`).
+/// Without the app state (bot and history views), the text shows as written.
+fn mention_text(body: &str, ctx: &Ctx<'_>) -> El {
+    let Some((state, _)) = ctx.hooks.media else {
+        return crate::components::overlay::message_text(body, ctx.mobile);
+    };
+    let display = state.mention_display(body);
+    crate::components::overlay::message_text(&display.text, ctx.mobile).pills(
+        display
+            .chips
+            .iter()
+            .map(|(range, chip)| (range.clone(), mention_pill_style(chip))),
+    )
+}
+
 fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
     let c = theme::c();
     let p = ctx.hooks.key_prefix;
@@ -1986,6 +2141,7 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
         .min_w(0.0)
         .gap(8.0)
         .items_end()
+        .opacity_motion(rune::Curve::tween(0.16, rune::Easing::EASE_OUT))
         .opacity(if pending {
             0.50
         } else if ctx.hooks.bot_bubbles && failure.is_some() {
@@ -1993,6 +2149,9 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
         } else {
             1.0
         });
+    if pending {
+        content = motion::reveal(content, 4.0);
+    }
     if !m.attachments.is_empty() {
         content = content.child(
             row()
@@ -2030,7 +2189,7 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
                 c.muted
             })
             .child(
-                text(m.text.clone())
+                mention_text(&m.text, ctx)
                     .font(bubble_text())
                     .color(c.primary)
                     .wrap_anywhere()
@@ -2115,6 +2274,7 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
     } else if !m.text.trim().is_empty() {
         stack = stack.child(
             footer(
+                ctx,
                 format!("{p}footer-{}", m.id),
                 &m.text,
                 m.created_at.as_deref(),
@@ -2138,7 +2298,7 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
 
 /// `TranscriptImage.vue`'s filled square: the stored image cropped to a tile, with a quiet
 /// skeleton while it loads and `data-state="unavailable"` when it is gone.
-pub(crate) fn media_tile(
+fn media_tile(
     key: String,
     s: &AppState,
     item: &MediaItem,
@@ -2148,6 +2308,10 @@ pub(crate) fn media_tile(
 ) -> El {
     let c = theme::c();
     let size = if mobile { 96.0 } else { 112.0 };
+    // Hand the matched image to the lightbox without shifting the transcript.
+    if s.viewing_image(&item.sha256) {
+        return el().key(format!("{key}-placeholder")).w(size).h(size).a11y_hidden();
+    }
     let label = item
         .name
         .clone()
@@ -2169,9 +2333,13 @@ pub(crate) fn media_tile(
         Some(image) if image.error().is_none() => {
             let gallery = gallery.to_vec();
             frame
+                .animated_changes()
+                .matched(format!("media-{}", item.sha256))
+                .matched_crop()
+                .matched_motion(motion::ACCORDION)
                 .pixels_fit(image.pixels(), SurfaceFit::Fill)
-                .on_press_tx(move |st: &mut AppState, tx| {
-                    tx.instant();
+                .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+                    tx.animated();
                     st.open_media_viewer(gallery.clone(), index);
                 })
         }
@@ -2274,6 +2442,7 @@ fn link_button(
 
 /// `ConversationMessageFooter.vue`: copy, time and duration on hover.
 fn footer(
+    ctx: &Ctx<'_>,
     key: String,
     copy_text: &str,
     created_at: Option<&str>,
@@ -2283,7 +2452,7 @@ fn footer(
     let c = theme::c();
     let time = created_at.map(message_time).filter(|t| !t.is_empty());
     let copy =
-        copy_button(format!("{key}-copy"), copy_text.to_owned(), "Copy message").hover_alone();
+        copy_button(ctx, format!("{key}-copy"), copy_text.to_owned(), "Copy message").hover_alone();
     let mut bits: Vec<El> = Vec::new();
     if let Some(t) = time {
         bits.push(
@@ -2471,10 +2640,14 @@ fn render_agent_message(
         .w_full()
         .min_w(0.0)
         .child(
-            Markdown::new(body)
-                .selectable(true)
-                .wrap_anywhere(true)
-                .render(ctx.md_style),
+            with_mentions(
+                crate::components::overlay::markdown(body, ctx.mobile),
+                body,
+                ctx.hooks.media.map(|(state, _)| state),
+            )
+            .selectable(true)
+            .wrap_anywhere(true)
+            .render(ctx.md_style),
         );
     if clamped {
         text_box = text_box
@@ -2535,6 +2708,7 @@ fn render_agent_message(
         // `-mt-1` cancels the column's `gap-1`, so the footer sits flush under the bubble.
         .child(
             footer(
+                ctx,
                 format!("{p}footer-{}", m.id),
                 body,
                 m.created_at.as_deref(),
@@ -2561,8 +2735,12 @@ fn render_agent_message(
 fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
     let c = theme::c();
     let p = ctx.hooks.key_prefix;
-    let md = Markdown::new(&m.text)
-        .streaming(m.streaming)
+    let md = with_mentions(
+        crate::components::overlay::markdown(&m.text, ctx.mobile),
+        &m.text,
+        ctx.hooks.media.map(|(state, _)| state),
+    )
+    .streaming(m.streaming)
         .selectable(true)
         .scroll_wide(true)
         .wrap_anywhere(true)
@@ -2597,6 +2775,7 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
             .filter(|ms| *ms >= 1_000)
             .map(elapsed_label);
         body = body.child(footer(
+            ctx,
             format!("{p}footer-{}", m.id),
             &m.text,
             m.created_at.as_deref(),
@@ -2607,10 +2786,11 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
     body
 }
 
-fn copy_button(key: String, content: String, label: &str) -> El {
+fn copy_button(ctx: &Ctx<'_>, key: String, content: String, label: &str) -> El {
     let c = ds::c();
+    let copied = ctx.hooks.copied_key == Some(key.as_str());
     row()
-        .key(key)
+        .key(key.clone())
         .role("button")
         .label(label.to_owned())
         .help(label.to_owned())
@@ -2622,10 +2802,15 @@ fn copy_button(key: String, content: String, label: &str) -> El {
         .hover_fill(c.muted)
         .press_fill(c.chip_active)
         .press_scale(0.94)
-        .on_press_tx(move |_st: &mut AppState, tx: &mut rune::Tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+            st.shell.feedback = Some((crate::state::shell::Feedback::Copied(key.clone()), None));
             tx.copy(content.clone());
         })
-        .child(icon(&icons::COPY, 14.0).color(c.text_muted))
+        .child(if copied {
+            motion::badge(icon(&icons::CHECK, 14.0).key("copied").color(c.primary))
+        } else {
+            icon(&icons::COPY, 14.0).color(c.text_muted)
+        })
 }
 
 // ── Pure helpers ───────────────────────────────────────────────────────────
@@ -2876,6 +3061,7 @@ mod tests {
             &style,
             mobile,
             TranscriptHooks {
+                copied_key: s.shell.copied_key(),
                 media: None,
                 key_prefix: "",
                 show_working_dot: true,

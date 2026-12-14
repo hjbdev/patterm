@@ -71,10 +71,21 @@ struct Shared {
 /// Who controls each process, and what each client subscribes to.
 #[derive(Default)]
 struct Control {
+    sample: u64,
+    remote_samples: HashMap<String, RemoteSample>,
     owners: HashMap<String, ClientId>,
     subscriptions: HashMap<ClientId, HashSet<String>>,
     /// Paired hosts' clients (`relay::serve`), which hold more subscriptions.
     peers: HashSet<ClientId>,
+}
+
+#[derive(Default)]
+struct RemoteSample {
+    generation: u64,
+    latest: u64,
+    // A grant push only names this host. The explicit take reply names
+    // the browser here, so only another take or loss supersedes that part.
+    last_transfer: u64,
 }
 
 /// How a client's connection ends.
@@ -182,6 +193,15 @@ impl Sockets {
     /// Whether any client subscribes to a process.
     pub fn subscribed(&self, process_id: &str) -> bool {
         lock(&self.0.control).subscribed(process_id)
+    }
+
+    /// Keep a newer subscriber from racing the relay's last-viewer bookkeeping.
+    /// The callback may lock relay state but must not call back into sockets.
+    pub(crate) fn if_unsubscribed(&self, id: &str, release: impl FnOnce()) {
+        let control = lock(&self.0.control);
+        if !control.subscribed(id) {
+            release();
+        }
     }
 
     /// Whether the transport is still open, even if requests are draining.
@@ -323,6 +343,73 @@ impl Sockets {
         Err(AppError::http(StatusCode::CONFLICT, "The link closed."))
     }
 
+    /// Sample ownership and order together. Peer requests and pushes can
+    /// be delivered out of order even on the same connection.
+    pub fn stamp_control(&self, client: ClientId, id: &str, data: &mut serde_json::Value) {
+        let mut c = lock(&self.0.control);
+        c.sample += 1;
+        data["control_revision"] = c.sample.into();
+        data["controlling"] = (c.owners.get(id) == Some(&client)).into();
+    }
+
+    pub fn remote_conversation_control(
+        &self,
+        id: &str,
+        generation: u64,
+        data: &serde_json::Value,
+        preferred: Option<ClientId>,
+        take: bool,
+        current: impl FnOnce() -> bool,
+    ) {
+        let changes = {
+            let mut c = lock(&self.0.control);
+            if !current() {
+                return;
+            }
+            let clients = c.subscribers(id);
+            if clients.is_empty() {
+                return;
+            }
+            let rev = data["control_revision"].as_u64().unwrap_or_default();
+            let granted = data["controlling"] == true;
+            let still_owned = c.owners.contains_key(id);
+            let sample = c.remote_samples.entry(id.to_owned()).or_default();
+            if sample.generation != generation {
+                *sample = RemoteSample {
+                    generation,
+                    ..Default::default()
+                };
+            }
+            if sample.latest != 0
+                && rev <= sample.latest
+                && !(take && granted && still_owned && rev > sample.last_transfer)
+            {
+                return;
+            }
+            sample.latest = sample.latest.max(rev);
+            if take || !granted {
+                sample.last_transfer = rev;
+            }
+            if granted {
+                if c.owners.contains_key(id) && !take {
+                    return;
+                }
+                if take && !preferred.is_some_and(|id| clients.contains(&id)) {
+                    return;
+                }
+                let owner = preferred
+                    .filter(|v| clients.contains(v))
+                    .unwrap_or(clients[0]);
+                c.owners.insert(id.to_owned(), owner);
+            } else if c.owners.remove(id).is_none() {
+                return;
+            }
+            c.changes(id)
+        };
+        self.bump_control_rev();
+        self.deliver(changes);
+    }
+
     /// Whether any client controls a process.
     pub fn controlled(&self, process_id: &str) -> bool {
         lock(&self.0.control).owners.contains_key(process_id)
@@ -439,6 +526,9 @@ impl Sockets {
                 .cloned()
                 .collect();
             let mut changes = Vec::new();
+            control
+                .remote_samples
+                .retain(|id, _| !id.starts_with(prefix));
             for id in &aliases {
                 if control.owners.remove(id).is_some() {
                     changes.extend(control.changes(id));
@@ -495,6 +585,7 @@ impl Sockets {
             app: app.clone(),
             client,
             sockets: self.clone(),
+            membership: None,
         };
         (operation.handler)(caller, args).await
     }
@@ -518,6 +609,9 @@ impl Sockets {
             } else {
                 false
             };
+            if !control.subscribed(process_id) {
+                control.remote_samples.remove(process_id);
+            }
             (control.changes(process_id), owner_removed)
         };
         if owner_removed {
@@ -556,8 +650,8 @@ impl Sockets {
     /// The control gate. A client that doesn't control the process is told
     /// so, which corrects a stale view, and refused.
     pub(crate) fn check_control(&self, client: ClientId, process_id: &str) -> AppResult<()> {
-        let owner = lock(&self.0.control).owners.get(process_id).copied();
-        if owner == Some(client) {
+        let control = lock(&self.0.control);
+        if control.owners.get(process_id) == Some(&client) {
             return Ok(());
         }
         self.send(
@@ -639,6 +733,9 @@ impl Sockets {
                 .into_iter()
                 .filter(|process_id| !control.subscribed(process_id))
                 .collect::<Vec<_>>();
+            for id in &released {
+                control.remote_samples.remove(id);
+            }
             (changes, released)
         };
         self.bump_control_rev();
@@ -682,7 +779,14 @@ impl Sockets {
     }
 
     fn deliver(&self, changes: Vec<(ClientId, ServerEvent)>) {
-        for (client, event) in changes {
+        // Two producers can release the control lock in order and reach
+        // delivery in reverse. Resample under the lock through try_send
+        // so an older batch can never enqueue an obsolete ownership bit.
+        let control = lock(&self.0.control);
+        for (client, mut event) in changes {
+            if let ServerEvent::TerminalControl(change) = &mut event {
+                change.controlling = control.owners.get(&change.process_id) == Some(&client);
+            }
             self.send(client, &event);
         }
     }
@@ -809,6 +913,50 @@ fn encode(value: &impl serde::Serialize) -> Option<Utf8Bytes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_window_cannot_reverse_a_paired_control_transfer() {
+        let owner = Sockets::new(Operations::default());
+        let viewer = Sockets::new(Operations::default());
+        let (peer, _peer) = owner.connect_peer();
+        let (browser, _browser) = owner.open(false);
+        let (local, mut inbox) = viewer.open(false);
+        let id = "remote:process_1";
+        owner.subscribe(peer, "process_1").unwrap();
+        owner.subscribe(browser, "process_1").unwrap();
+        viewer.subscribe_remote(local, id, || true).unwrap();
+        let mut window = serde_json::json!({});
+        owner.stamp_control(peer, "process_1", &mut window);
+        owner.take_control(browser, "process_1").unwrap();
+        let mut push = serde_json::json!({});
+        owner.stamp_control(peer, "process_1", &mut push);
+        for msg in [&push, &window] {
+            viewer.remote_conversation_control(id, 1, msg, Some(local), false, || true);
+        }
+        assert!(viewer.check_control(local, id).is_err());
+        owner.take_control(peer, "process_1").unwrap();
+        owner.stamp_control(peer, "process_1", &mut window);
+        for msg in [&window, &push] {
+            viewer.remote_conversation_control(id, 1, msg, Some(local), false, || true);
+        }
+        assert!(viewer.check_control(local, id).is_ok());
+        let delayed = lock(&viewer.0.control).changes(id);
+        let (second, _second) = viewer.open(false);
+        viewer.subscribe_remote(second, id, || true).unwrap();
+        owner.stamp_control(peer, "process_1", &mut window);
+        owner.stamp_control(peer, "process_1", &mut push);
+        viewer.remote_conversation_control(id, 1, &push, None, false, || true);
+        viewer.remote_conversation_control(id, 1, &window, Some(second), true, || true);
+        assert!(viewer.check_control(second, id).is_ok());
+        viewer.remote_conversation_control(id, 1, &window, Some(local), true, || true);
+        assert!(viewer.check_control(local, id).is_err());
+        viewer.deliver(delayed);
+        let mut last = None;
+        while let Ok(Message::Text(msg)) = inbox.messages.try_recv() {
+            last = Some(serde_json::from_str::<serde_json::Value>(&msg).unwrap());
+        }
+        assert_eq!(last.unwrap()["payload"]["controlling"], false);
+    }
 
     #[test]
     fn a_refused_socket_is_removed_and_a_live_one_is_closed() {

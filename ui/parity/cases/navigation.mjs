@@ -95,7 +95,7 @@ export default async function navigation(app) {
   const box = await waiting.boundingBox();
   assert(box);
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-  const ahead = () => backend.requests.filter(r => r.path === "/api/agents/proc_waiting/conversation");
+  const ahead = () => backend.requests.filter(r => r.path === "/api/agents/proc_waiting/" + (client === "vue" ? "conversation" : "preview"));
   await until(() => ahead().length, "deliberate hover reads ahead");
   assert.equal(ahead().length, 1);
   assert(!backend.messages.some(m => m.args?.process_id === "proc_waiting" && m.args.subscribed));
@@ -178,7 +178,7 @@ navigation.options = {
         return { json: { mime: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==" } };
       }
       const response = api(request);
-      if (!request.path.match(/^\/api\/agents\/[^/]+\/conversation$/)) return response;
+      if (!request.path.match(/^\/api\/agents\/[^/]+\/(?:conversation|preview)$/)) return response;
       return { ...response, json: withMarker(response.json) };
     };
   },

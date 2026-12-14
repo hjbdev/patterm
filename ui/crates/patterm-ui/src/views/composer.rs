@@ -149,6 +149,7 @@ fn composer_card(
 
     let mention_bg = c.mention_bg;
     let mention_fg = c.mention_fg;
+    let pills = s.pill_styles(&s.composer);
 
     // Vue `IntegratedComposer.vue:386`: `min-h-14 max-h-44 px-4 pt-3 pb-1 text-sm leading-5`.
     // Build with `composer_kit()` (`14/20`, `padding: 0`) and apply `px(16) pt(12) pb(4)` directly
@@ -166,13 +167,11 @@ fn composer_card(
         // `max-h-44`.
         .max_height(176.0)
         .read_only(ended || !controlling)
-        .pill_style(move |_| {
-            PillStyle::new()
-                .bg(mention_bg)
-                .fg(mention_fg)
-                .radius(r::MD)
-                .pad_x(6.0)
-                .margin_x(2.0)
+        // `ComposerMention`: each chip drawn the way the sent message shows it.
+        .pill_style(move |token| {
+            pills.get(token).copied().unwrap_or_else(|| {
+                PillStyle::new().bg(mention_bg).fg(mention_fg).radius(r::MD).pad_x(6.0).margin_x(1.0)
+            })
         })
         .on_edit(|st: &mut AppState| &mut st.composer)
         .on_change(|st: &mut AppState, _| st.on_composer_changed())
@@ -323,7 +322,7 @@ fn composer_card(
             .hover_fill(c.row_hover)
             .press_fill(c.row_active)
             .press_scale(0.95)
-            .on_press_tx(|st: &mut AppState, tx| st.pick_attachments(tx))
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| st.pick_attachments(tx))
     };
     toolbar = toolbar.child(attach);
 
@@ -433,7 +432,7 @@ fn composer_card(
         toolbar = toolbar.child(send);
     }
 
-    mount_mention_popup(s, k, layer);
+    mount_mention_popup(s, "conv-mentions", "conv-composer-anchor", MENU_W, k, layer);
     mount_slash_popup(s, k, layer);
     if mobile && s.conversation.drawer.open {
         layer.push(super::control_drawer::view(s, k));
@@ -516,7 +515,7 @@ fn goal_toggle(on: bool, controlling: bool) -> El {
         .hover_fill(if on { c.muted } else { c.row_hover })
         .press_fill(c.row_active)
         .press_scale(0.97)
-        .on_press_tx(|st: &mut AppState, tx| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.toggle_goal_mode();
         })
@@ -571,7 +570,7 @@ fn goal_chip(
         .center_y()
         .fill(if open { c.muted } else { Color::TRANSPARENT })
         .hover_fill(c.muted)
-        .on_press_tx(|st: &mut AppState, tx| {
+        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.conversation.goal_open = !st.conversation.goal_open;
         })
@@ -729,7 +728,7 @@ fn goal_chip(
                 .center()
                 .fill(Color::TRANSPARENT)
                 .hover_fill(c.muted.alpha(0.60))
-                .on_press_tx(move |st: &mut AppState, tx| {
+                .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.goal_action(verb);
                 })
@@ -815,6 +814,10 @@ fn attachment_chip(attachment: &ComposerAttachment, remote: bool) -> El {
     let uploading = attachment.status == AttachmentStatus::Uploading && !remote;
     let mut chip = row()
         .key(format!("conv-att-{}", attachment.id))
+        .animated_changes()
+        .transition(rune::Transition::scale(0.96).combined(rune::Transition::opacity()))
+        .transition_motion(motion::POPOVER_ENTER, motion::popover_exit())
+        .enter_in_instant()
         .max_w(288.0)
         .min_w(0.0)
         .px(8.0)
@@ -1018,9 +1021,17 @@ fn highlighted(name: &str, query: &str) -> El {
     }
 }
 
-/// Mounts the `@` menu (`IntegratedComposer.vue:16-109`) over the composer card: Agents,
-/// Bots, Processes and New agents, in that order, each row's matched characters bold.
-fn mount_mention_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+/// Mounts the `@` menu (`IntegratedComposer.vue:16-109`) over a composer card: Agents,
+/// Bots, Processes and New agents (presets, then harnesses), in that order, each row's
+/// matched characters bold. The hero composer mounts it over its own card.
+pub(crate) fn mount_mention_popup(
+    s: &AppState,
+    key: &str,
+    anchor: &str,
+    width: f32,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
     let c = ds::c();
     let query = s.active_mention_query();
     let open = query.is_some();
@@ -1038,7 +1049,9 @@ fn mount_mention_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
                     (icons::harness_icon(harness), c.text_muted)
                 }
                 MentionKind::Process => (&icons::SQUARE_TERMINAL, c.text_muted),
-                MentionKind::Launcher(harness) => (icons::harness_icon(harness), c.warning),
+                MentionKind::Preset(harness) | MentionKind::Launcher(harness) => {
+                    (icons::harness_icon(harness), c.warning)
+                }
             };
             let mut item = PopupItem::new(entry.id.clone(), entry.name.clone())
                 .leading(icon(glyph, 14.0).color(tint))
@@ -1061,9 +1074,9 @@ fn mount_mention_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             .min(items.len().saturating_sub(1)),
     );
     components::mention_popup(
-        "conv-mentions",
-        "conv-composer-anchor",
-        MENU_W,
+        key,
+        anchor,
+        width,
         open,
         items,
         active,
@@ -1071,7 +1084,7 @@ fn mount_mention_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
         |st: &mut AppState, i| st.conversation.mention_active = i,
         |st: &mut AppState, id, _| {
             if let Some(entry) = st.mention_candidates().into_iter().find(|e| e.id == id) {
-                st.complete_mention(&entry.id, &entry.label);
+                st.complete_mention(&entry.token, &entry.label);
             }
         },
         |st: &mut AppState| st.dismiss_mentions(),
@@ -1540,6 +1553,67 @@ mod tests {
         assert_eq!(
             crate::state::conversation::mention_match("cargo-check", "car"),
             Some(0..3)
+        );
+
+        // `mentionLaunchers`: presets for installed harnesses, then the harnesses. A preset
+        // name another preset shares (the demo's per-harness "Default") carries its harness.
+        use crate::state::conversation::{MentionKind, outgoing_text};
+        let launchers: Vec<_> = rt
+            .state
+            .mention_candidates()
+            .into_iter()
+            .filter(|c| c.kind.group() == 3)
+            .collect();
+        let first_harness = launchers
+            .iter()
+            .position(|c| matches!(c.kind, MentionKind::Launcher(_)))
+            .expect("harness launchers");
+        assert!(first_harness > 0, "presets lead: {launchers:?}");
+        assert!(launchers[..first_harness].iter().all(|c| matches!(c.kind, MentionKind::Preset(_))));
+        assert!(launchers.iter().any(|c| c.token == "[patterm_preset:claude/Default]"));
+        assert!(launchers.iter().any(|c| c.token == "[patterm_harness:claude]"));
+
+        // A pointer press on a preset row inserts its named pill; Enter takes an agent. The
+        // draft sends tokens and keeps literal `@` text; the sent bubble shows names.
+        draft(&mut rt, "@opus");
+        let opus = rt.state.mention_candidates().into_iter().find(|c| c.name == "Opus deep");
+        let opus = opus.expect("preset offered");
+        assert_eq!(opus.detail.as_deref(), Some("Claude preset"));
+        assert_eq!(opus.token, "[patterm_preset:Opus deep]");
+        let row = rt.find_all_by_role_in("conv-mentions-content", "option", "Opus deep");
+        let [x, y, w, h] = row.first().expect("preset row").target;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+        assert_eq!(rt.state.composer.text, "Opus deep ");
+        rt.update(|s, _| {
+            for (i, session) in s.sessions.iter_mut().enumerate() {
+                session.process_id = format!("process_{}", 100 + i);
+            }
+        });
+        rt.ime(Ime::Commit("and @".into()));
+        settle(&mut rt);
+        let agent = rt
+            .state
+            .mention_candidates()
+            .into_iter()
+            .find(|c| matches!(c.kind, MentionKind::Agent(_)))
+            .expect("another live agent");
+        press(&mut rt, Key::Enter);
+        rt.ime(Ime::Commit("cc @nobody".into()));
+        settle(&mut rt);
+        let sent = format!("[patterm_preset:Opus deep] and {} cc @nobody", agent.token);
+        assert_eq!(outgoing_text(&rt.state.composer), sent);
+        rt.click("conv-send-btn");
+        settle(&mut rt);
+        assert_eq!(rt.state.messages.last().map(|m| m.text.as_str()), Some(sent.as_str()));
+        let shown = format!("Opus deep and {} cc @nobody", agent.label);
+        assert_eq!(rt.state.mention_display(&sent).text, shown);
+        assert!(
+            rt.elements().into_iter().filter_map(|e| e.text).any(|t| {
+                t.replace(['\u{2068}', '\u{2069}'], "") == shown
+            }),
+            "the sent bubble shows named pills"
         );
     }
 

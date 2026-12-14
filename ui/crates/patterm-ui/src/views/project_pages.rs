@@ -13,7 +13,7 @@ use patterm_protocol::context::{Scratchpad, ScratchpadStatus, Todo, TodoPriority
 use patterm_protocol::worktrees::Worktree;
 use rune::{Color, El, Icon, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Markdown, TextArea, TextInput,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, TextArea, TextInput,
 };
 
 use crate::components;
@@ -1124,7 +1124,7 @@ fn scratchpad_document(s: &AppState, k: &Kit, mobile: bool) -> El {
             .on_edit(|st: &mut AppState| &mut st.context.scratch_edit_body)
             .build(k)
     } else {
-        Markdown::new(body_text)
+        crate::components::overlay::markdown(&body_text, mobile)
             .selectable(true)
             .scroll_wide(true)
             .wrap_anywhere(true)
@@ -1822,6 +1822,7 @@ fn history_reader(s: &AppState, k: &Kit, mobile: bool) -> El {
         &md_style,
         mobile,
         TranscriptHooks {
+            copied_key: s.shell.copied_key(),
             media: None,
             key_prefix: "history-",
             show_working_dot: false,

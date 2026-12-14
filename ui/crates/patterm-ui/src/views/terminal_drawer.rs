@@ -56,7 +56,7 @@ pub fn view(s: &AppState) -> El {
                 .center_y()
                 .fill(if selected { c.primary.alpha(0.10) } else { Color::TRANSPARENT })
                 .hover_fill(if selected { c.primary.alpha(0.10) } else { c.muted.alpha(0.50) })
-                .on_press_tx(move |st: &mut AppState, tx| {
+                .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.select_drawer_pty(&pty);
                 })
@@ -101,7 +101,7 @@ pub fn view(s: &AppState) -> El {
                         .group_opacity(if selected { 0.7 } else { 0.0 }, 1.0)
                         .fill(Color::TRANSPARENT)
                         .hover_fill(c.chip_hover)
-                        .on_press_tx(move |st: &mut AppState, tx| {
+                        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                             tx.instant();
                             st.ask_close_process(&close_id);
                         })
@@ -206,7 +206,7 @@ pub fn view(s: &AppState) -> El {
                     .border(1.0, c.border)
                     .hover_fill(c.muted)
                     .press_scale(0.98)
-                    .on_press_tx(|st: &mut AppState, tx| {
+                    .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
                         tx.instant();
                         st.spawn_drawer_terminal();
                     })
@@ -228,9 +228,16 @@ pub fn view(s: &AppState) -> El {
         .w_full()
         .children(search_open.then(|| super::terminal::search_bar(s, crate::ds::patterm_kit())))
         .child(body_inner);
+    #[cfg(target_os = "android")]
+    let body = body.children((s.terminal_controlling && active.is_some() && !search_open)
+        .then(|| super::terminal_touch::bar(s, crate::ds::patterm_kit())));
 
     col()
         .key("terminal-drawer")
+        .animated_changes()
+        .transition(rune::Transition::offset(0.0, 40.0).combined(rune::Transition::opacity()))
+        .transition_motion(crate::motion::SHELF_GLIDE, crate::motion::sheet_exit())
+        .enter_in_instant()
         .role("region")
         .label("Terminals")
         .w_full()
@@ -265,7 +272,7 @@ fn drawer_btn(
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.50))
         .press_fill(c.row_active)
-        .on_press_tx(move |st: &mut AppState, tx| {
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             on_press(st);
         })

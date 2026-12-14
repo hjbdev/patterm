@@ -1,7 +1,11 @@
 //! Native Linux/desktop HTTP + WebSocket transport running on a background Tokio thread.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use patterm_protocol::session::ServerSession;
@@ -20,14 +24,24 @@ use super::{
     EventSink, NetCommand, NetEvent, build_ws_payload, origin_of, parse_ws_text, ws_url_of,
 };
 
+#[path = "schedule.rs"]
+mod schedule;
+
+use schedule::GetScheduler;
+
 #[derive(Clone)]
 pub struct NativeNet {
-    tx: UnboundedSender<NetCommand>,
+    tx: UnboundedSender<(u64, NetCommand)>,
+    socket: Arc<AtomicU64>,
 }
 
 impl NativeNet {
     pub fn start(server_url: String, sink: EventSink) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
+        let socket = Arc::new(AtomicU64::new(0));
+        let next = socket.clone();
+        #[cfg(target_os = "android")]
+        let launch = crate::android::launch();
         std::thread::Builder::new()
             .name("patterm-ui-net".to_owned())
             .spawn(move || {
@@ -35,86 +49,294 @@ impl NativeNet {
                     .enable_all()
                     .build()
                     .expect("tokio runtime for patterm-ui net");
-                rt.block_on(run_loop(server_url, rx, sink));
+                rt.block_on(run_loop(
+                    server_url,
+                    rx,
+                    sink,
+                    next,
+                    #[cfg(target_os = "android")]
+                    launch,
+                ));
             })
             .expect("spawn patterm-ui-net thread");
-        Self { tx }
+        Self { tx, socket }
     }
 
     pub fn send(&self, cmd: NetCommand) {
-        let _ = self.tx.send(cmd);
+        let _ = self.tx.send((self.socket.load(Ordering::Acquire), cmd));
+    }
+}
+
+/// Opt-in, debug-only timing records for this transport, written to stderr as
+/// `key=value` lines. Enabled only in debug builds with
+/// `PATTERM_DEBUG_NET_TIMINGS` set. Records carry a label, elapsed time, and
+/// byte count: never URLs, session values, tool payloads or process identifiers.
+#[derive(Clone, Copy)]
+struct Timings {
+    enabled: bool,
+}
+
+impl Timings {
+    fn from_env() -> Self {
+        Self {
+            enabled: cfg!(debug_assertions)
+                && std::env::var_os("PATTERM_DEBUG_NET_TIMINGS").is_some(),
+        }
+    }
+
+    #[cfg(test)]
+    const fn disabled() -> Self {
+        Self { enabled: false }
+    }
+
+    fn start(&self) -> Option<Instant> {
+        self.enabled.then(Instant::now)
+    }
+
+    fn record(&self, kind: &str, started: Option<Instant>, bytes: Option<usize>, ok: bool) {
+        #[cfg(debug_assertions)]
+        {
+            if !self.enabled {
+                return;
+            }
+            let Some(started) = started else {
+                return;
+            };
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            match bytes {
+                Some(bytes) => eprintln!(
+                    "patterm-ui-net timing kind={kind} elapsed_ms={elapsed_ms:.2} bytes={bytes} ok={ok}"
+                ),
+                None => eprintln!(
+                    "patterm-ui-net timing kind={kind} elapsed_ms={elapsed_ms:.2} ok={ok}"
+                ),
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = (self, kind, started, bytes, ok);
+        }
     }
 }
 
 struct SharedHttp {
+    #[cfg(target_os = "android")]
+    launch: i64,
     server_url: String,
     origin: String,
     http: reqwest::Client,
     sink: EventSink,
+    timings: Timings,
+    /// The session cookie for this server, restored from the Keystore on Android. It is kept
+    /// here rather than in reqwest's jar so HTTP and the WebSocket share one value and can
+    /// forget it, on `401` or a cleared `Set-Cookie`, in one place.
+    cookie: Mutex<Option<String>>,
+    auth: tokio::sync::watch::Sender<()>,
+    /// Queued and running `GET`s. Locked only for bookkeeping, never across an await or a sink call.
+    gets: Mutex<GetScheduler<tokio::task::AbortHandle>>,
 }
 
-async fn run_loop(server_url: String, mut rx: UnboundedReceiver<NetCommand>, sink: EventSink) {
+impl SharedHttp {
+    fn gets(&self) -> std::sync::MutexGuard<'_, GetScheduler<tokio::task::AbortHandle>> {
+        self.gets.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Forgets every read issued on the lost connection, so none of their results arrive
+    /// after the UI has reset. Call before emitting `Disconnected`.
+    fn drop_reads(&self) {
+        let aborted = self.gets().disconnect();
+        for handle in aborted {
+            handle.abort();
+        }
+    }
+
+    fn disconnected(&self, reason: String) {
+        self.drop_reads();
+        (self.sink)(NetEvent::Disconnected { reason });
+    }
+
+    fn cookie_header(&self) -> Option<String> {
+        self.cookie
+            .lock()
+            .ok()
+            .and_then(|cookie| cookie.clone())
+            .filter(|cookie| !cookie.trim().is_empty())
+    }
+
+    // A reply may arrive after a password change or a new login. Only the
+    // request that used the current session can rotate or expire it.
+    fn replace_cookie(&self, sent: Option<&str>, next: Option<String>) -> bool {
+        let mut current = self.cookie.lock().unwrap_or_else(|e| e.into_inner());
+        if current.as_deref() != sent {
+            return false;
+        }
+        if *current != next {
+            #[cfg(target_os = "android")]
+            crate::android::replace_cookie(&self.origin, self.launch, sent, next.as_deref(), false);
+            *current = next;
+            self.auth.send_replace(());
+        }
+        true
+    }
+
+    fn signed_in(&self, cookie: String) {
+        // An explicit successful login supersedes every earlier session.
+        let mut current = self.cookie.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(target_os = "android")]
+        crate::android::replace_cookie(&self.origin, self.launch, None, Some(&cookie), true);
+        *current = Some(cookie);
+        self.auth.send_replace(());
+    }
+
+    fn note_response(&self, sent: Option<&str>, response: &reqwest::Response) {
+        self.note_headers(sent, response.status(), response.headers());
+    }
+    fn note_headers(
+        &self,
+        sent: Option<&str>,
+        status: StatusCode,
+        headers: &reqwest::header::HeaderMap,
+    ) {
+        if status == StatusCode::UNAUTHORIZED {
+            if self.replace_cookie(sent, None) {
+                (self.sink)(NetEvent::AuthRequired {
+                    detail: "Session expired or unauthorized".to_owned(),
+                });
+            }
+            return;
+        }
+        for raw in headers
+            .get_all(SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+        {
+            match parse_session_cookie(raw) {
+                Some(SessionCookie::Set(pair)) => self.replace_cookie(sent, Some(pair.to_owned())),
+                Some(SessionCookie::Cleared) => self.replace_cookie(sent, None),
+                None => continue,
+            };
+            break;
+        }
+    }
+}
+
+async fn run_loop(
+    server_url: String,
+    mut rx: UnboundedReceiver<(u64, NetCommand)>,
+    sink: EventSink,
+    socket: Arc<AtomicU64>,
+    #[cfg(target_os = "android")] launch: i64,
+) {
     let origin = origin_of(&server_url);
     let ws_url = ws_url_of(&server_url);
+    let redirect_origin = origin.clone();
     let http = reqwest::Client::builder()
-        .cookie_store(true)
+        // Never hand the session to another origin, and never follow a redirect that would.
+        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "too many redirects",
+                ));
+            }
+            if same_origin(&redirect_origin, attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.error(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refused a redirect off the server origin",
+                ))
+            }
+        }))
         .timeout(Duration::from_secs(15))
         .build()
         .expect("reqwest client");
+    let restored = load_persisted_cookie(&origin);
     let shared = std::sync::Arc::new(SharedHttp {
+        #[cfg(target_os = "android")]
+        launch,
         server_url: server_url.trim_end_matches('/').to_owned(),
         origin,
         http,
         sink: sink.clone(),
+        timings: Timings::from_env(),
+        auth: tokio::sync::watch::channel(()).0,
+        cookie: Mutex::new(restored),
+        gets: Mutex::new(GetScheduler::default()),
     });
 
-    let mut cookie: Option<String> = None;
+    // One background writer keeps Keystore and disk work off the UI and socket threads.
+    // If workbench updates arrive faster than storage, only the newest summary matters.
+    #[cfg(target_os = "android")]
+    let (preview_tx, mut preview_rx) = tokio::sync::watch::channel(None::<(String, String)>);
+    #[cfg(target_os = "android")]
+    {
+        let origin = shared.origin.clone();
+        tokio::spawn(async move {
+            while preview_rx.changed().await.is_ok() {
+                let Some((cookie, json)) = preview_rx.borrow_and_update().clone() else {
+                    continue;
+                };
+                let origin = origin.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    crate::android::save_preview(&origin, &cookie, &json);
+                })
+                .await;
+            }
+        });
+    }
+
+    #[cfg(target_os = "android")]
+    let cache_serial = std::sync::Arc::new(tokio::sync::Mutex::new(()));
     let mut backoff_ms = 1_000u64;
     let mut next_ws_id = 1u64;
 
+    // A saved Android session can authenticate directly at the socket. Fall back to the
+    // normal probe on any handshake failure, including a proxy rejecting an expired cookie.
+    let mut direct = cfg!(target_os = "android") && shared.cookie_header().is_some();
     'outer: loop {
+        let mut connection_started = shared.timings.start();
         // Check session status before opening the WebSocket so an unauthenticated
         // server prompts for sign-in cleanly instead of failing the WS handshake.
-        match check_session(&shared).await {
+        let sent = shared.cookie_header();
+        let skip_probe = std::mem::take(&mut direct);
+        let probe = if skip_probe {
+            Ok(None)
+        } else {
+            check_session(&shared, sent.as_deref()).await
+        };
+        match probe {
             Ok(Some(session)) if session.password_set && !session.signed_in => {
+                // A saved cookie the server no longer accepts has expired or been revoked.
+                if !shared.replace_cookie(sent.as_deref(), None) {
+                    continue;
+                }
                 (sink)(NetEvent::AuthRequired {
                     detail: "Sign in to connect to Patterm".to_owned(),
                 });
-                while let Some(cmd) = rx.recv().await {
+                while let Some((_, cmd)) = rx.recv().await {
                     match cmd {
                         NetCommand::SignIn { password } => {
                             if let Some(new_cookie) = perform_sign_in(&shared, &password).await {
-                                cookie = Some(new_cookie);
+                                shared.signed_in(new_cookie);
                                 backoff_ms = 1_000;
                                 break;
                             }
                         }
-                        NetCommand::HttpGet { id, path } => {
-                            spawn_http_get(shared.clone(), id, path);
-                        }
-                        NetCommand::HttpPost { id, path, body } => {
-                            spawn_http_post(shared.clone(), id, path, body);
-                        }
-                        NetCommand::HttpUpload { id, path, file } => {
-                            spawn_http_upload(shared.clone(), id, path, file);
-                        }
-                        NetCommand::HttpPut { id, path, body } => {
-                            spawn_http_send(shared.clone(), reqwest::Method::PUT, id, path, body);
-                        }
-                        NetCommand::HttpDelete { id, path } => {
-                            spawn_http_send(shared.clone(), reqwest::Method::DELETE, id, path, None);
-                        }
                         NetCommand::Reconnect => break,
-                        _ => {}
+                        cmd => reject_unsent(cmd, &sink),
                     }
                 }
+                // Sign-in time is the user's, not the connection's.
+                connection_started = shared.timings.start();
             }
             Ok(_) => {}
             Err(err) => {
-                (sink)(NetEvent::Disconnected {
-                    reason: format!("Server unreachable: {err}"),
-                });
-                if !wait_or_command(&mut rx, &shared, &mut cookie, backoff_ms).await {
+                shared.disconnected(format!("Server unreachable: {err}"));
+                shared
+                    .timings
+                    .record("connection", connection_started, None, false);
+                if !wait_or_command(&mut rx, &shared, backoff_ms).await {
                     break 'outer;
                 }
                 backoff_ms = (backoff_ms * 2).min(5_000);
@@ -123,33 +345,103 @@ async fn run_loop(server_url: String, mut rx: UnboundedReceiver<NetCommand>, sin
         }
 
         let Ok(mut req) = ws_url.as_str().into_client_request() else {
-            (sink)(NetEvent::Disconnected {
-                reason: format!("Invalid WebSocket URL: {ws_url}"),
-            });
+            shared.disconnected(format!("Invalid WebSocket URL: {ws_url}"));
             break;
         };
         if let Ok(origin_hdr) = HeaderValue::from_str(&shared.origin) {
             req.headers_mut().insert(ORIGIN, origin_hdr);
         }
-        if let Some(c) = &cookie {
-            if let Ok(cookie_hdr) = HeaderValue::from_str(c) {
+        let sent = shared.cookie_header();
+        if let Some(cookie) = sent.as_deref() {
+            if let Ok(cookie_hdr) = HeaderValue::from_str(cookie) {
                 req.headers_mut().insert(COOKIE, cookie_hdr);
             }
         }
 
         match connect_async(req).await {
             Ok((ws_stream, _)) => {
+                shared
+                    .timings
+                    .record("connection", connection_started, None, true);
                 backoff_ms = 1_000;
+                let generation = socket.fetch_add(1, Ordering::AcqRel) + 1;
                 (sink)(NetEvent::Connected);
+                #[cfg(target_os = "android")]
+                let cache = {
+                    let (tx, mut jobs) =
+                        tokio::sync::mpsc::channel::<(String, Option<String>, u64)>(8);
+                    if let Some(cookie) = sent.clone() {
+                        let shared = shared.clone();
+                        let serial = cache_serial.clone();
+                        (sink)(NetEvent::CacheReady(generation));
+                        tokio::spawn(async move {
+                            while let Some((key, write, seq)) = jobs.recv().await {
+                                // Let the previous worker finish an outstanding commit,
+                                // then discard any backlog from the old socket.
+                                let _guard = serial.lock().await;
+                                if jobs.is_closed()
+                                    || shared.cookie_header().as_ref() != Some(&cookie)
+                                {
+                                    break;
+                                }
+                                let origin = shared.origin.clone();
+                                let token = cookie.clone();
+                                let name = key.clone();
+                                if let Some(json) = write {
+                                    let saved = tokio::task::spawn_blocking(move || {
+                                        crate::android::save_cache(&origin, &token, &name, &json)
+                                    })
+                                    .await
+                                    .unwrap_or(false);
+                                    if seq != 0 {
+                                        (shared.sink)(NetEvent::CacheSaved { seq, ok: saved });
+                                    }
+                                    continue;
+                                }
+                                let result = tokio::task::spawn_blocking(move || {
+                                    crate::android::cache(&origin, &token, &name, None)
+                                })
+                                .await;
+                                if let Ok(Some(json)) = result
+                                    && shared.cookie_header().as_ref() == Some(&cookie)
+                                {
+                                    (shared.sink)(NetEvent::Cached {
+                                        generation,
+                                        key,
+                                        json,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    tx
+                };
                 let (mut ws_write, mut ws_read) = ws_stream.split();
                 let mut pending: HashMap<u64, String> = HashMap::new();
+                // Only this socket drives its writes. Dropping the futures cancels even an
+                // upload waiting for disk and settles every unanswered command exactly once.
+                let mut writes = futures_util::stream::FuturesUnordered::new();
+                // Subscribe replies still in flight, for the debug timing record only.
+                let mut subscribe_started: HashMap<u64, Instant> = HashMap::new();
 
                 loop {
                     tokio::select! {
                         biased;
+                        _ = writes.next(), if !writes.is_empty() => {}
                         msg = ws_read.next() => {
                             match msg {
                                 Some(Ok(Message::Text(txt))) => {
+                                    if !subscribe_started.is_empty()
+                                        && let Some((ws_id, ok)) = subscribe_reply(&txt)
+                                        && let Some(started) = subscribe_started.remove(&ws_id)
+                                    {
+                                        shared.timings.record(
+                                            "thread_subscribe",
+                                            Some(started),
+                                            Some(txt.len()),
+                                            ok,
+                                        );
+                                    }
                                     if let Some(ev) = parse_ws_text(&txt, &mut pending) {
                                         (sink)(ev);
                                     }
@@ -159,7 +451,7 @@ async fn run_loop(server_url: String, mut rx: UnboundedReceiver<NetCommand>, sin
                                 }
                                 Some(Ok(Message::Ping(p))) => {
                                     if ws_write.send(Message::Pong(p)).await.is_err() {
-                                        (sink)(NetEvent::Disconnected { reason: "Connection lost".into() });
+                                        shared.disconnected("Connection lost".into());
                                         break;
                                     }
                                 }
@@ -167,44 +459,55 @@ async fn run_loop(server_url: String, mut rx: UnboundedReceiver<NetCommand>, sin
                                     let reason = frame
                                         .map(|f| format!("Closed ({}): {}", f.code, f.reason))
                                         .unwrap_or_else(|| "Socket closed".to_owned());
-                                    (sink)(NetEvent::Disconnected { reason });
+                                    shared.disconnected(reason);
                                     break;
                                 }
                                 Some(Err(e)) => {
-                                    (sink)(NetEvent::Disconnected { reason: e.to_string() });
+                                    shared.disconnected(e.to_string());
                                     break;
                                 }
                                 None => {
-                                    (sink)(NetEvent::Disconnected { reason: "Connection ended".to_owned() });
+                                    shared.disconnected("Connection ended".to_owned());
                                     break;
                                 }
                                 _ => {}
                             }
                         }
                         cmd = rx.recv() => {
-                            let Some(cmd) = cmd else {
+                            let Some((issued,cmd)) = cmd else {
                                 break 'outer;
                             };
+                            if issued != generation {
+                                reject_unsent(cmd, &sink);
+                                continue;
+                            }
                             match cmd {
                                 NetCommand::SignIn { password } => {
                                     if let Some(new_cookie) = perform_sign_in(&shared, &password).await {
-                                        cookie = Some(new_cookie);
+                                        shared.signed_in(new_cookie);
                                     }
                                 }
                                 NetCommand::HttpGet { id, path } => {
                                     spawn_http_get(shared.clone(), id, path);
                                 }
-                                NetCommand::HttpPost { id, path, body } => {
-                                    spawn_http_post(shared.clone(), id, path, body);
+                                cmd @ (NetCommand::HttpPost{..}|NetCommand::HttpUpload{..}|NetCommand::HttpPut{..}|NetCommand::HttpDelete{..}) => {
+                                    writes.push(mutation(&shared,cmd));
                                 }
-                                NetCommand::HttpUpload { id, path, file } => {
-                                    spawn_http_upload(shared.clone(), id, path, file);
+                                #[cfg(target_os = "android")]
+                                NetCommand::Cache { generation: expected, key, write, seq } => {
+                                    // Never wait on disk here. A full queue or an old socket's
+                                    // checkpoint is reported, and the state sends it again.
+                                    let sent = generation == expected
+                                        && cache.try_send((key, write, seq)).is_ok();
+                                    if !sent && seq != 0 {
+                                        (sink)(NetEvent::CacheSaved { seq, ok: false });
+                                    }
                                 }
-                                NetCommand::HttpPut { id, path, body } => {
-                                    spawn_http_send(shared.clone(), reqwest::Method::PUT, id, path, body);
-                                }
-                                NetCommand::HttpDelete { id, path } => {
-                                    spawn_http_send(shared.clone(), reqwest::Method::DELETE, id, path, None);
+                                #[cfg(target_os = "android")]
+                                NetCommand::SavePreview(expected, json) => {
+                                    if generation == expected && let Some(cookie) = sent.clone() {
+                                        let _ = preview_tx.send(Some((cookie, json)));
+                                    }
                                 }
                                 NetCommand::Reconnect => {
                                     let _ = ws_write.close().await;
@@ -214,9 +517,14 @@ async fn run_loop(server_url: String, mut rx: UnboundedReceiver<NetCommand>, sin
                                     let ws_id = next_ws_id;
                                     next_ws_id = next_ws_id.wrapping_add(1).max(1);
                                     if let Some((client_id, payload)) = build_ws_payload(ws_id, &other) {
+                                        if client_id.starts_with("agent_sub:")
+                                            && let Some(started) = shared.timings.start()
+                                        {
+                                            subscribe_started.insert(ws_id, started);
+                                        }
                                         pending.insert(ws_id, client_id.clone());
                                         if let Err(err) = ws_write.send(Message::Text(payload.into())).await {
-                                            (sink)(NetEvent::Disconnected { reason: err.to_string() });
+                                            shared.disconnected(err.to_string());
                                             break;
                                         }
                                     }
@@ -227,31 +535,62 @@ async fn run_loop(server_url: String, mut rx: UnboundedReceiver<NetCommand>, sin
                 }
                 super::reject_pending(&mut pending, &sink);
             }
+            Err(_) if skip_probe => {
+                shared
+                    .timings
+                    .record("connection", connection_started, None, false);
+                continue;
+            }
             Err(tokio_tungstenite::tungstenite::Error::Http(resp))
                 if resp.status() == StatusCode::UNAUTHORIZED =>
             {
+                shared
+                    .timings
+                    .record("connection", connection_started, None, false);
+                if !shared.replace_cookie(sent.as_deref(), None) {
+                    continue;
+                }
                 (sink)(NetEvent::AuthRequired {
                     detail: "Authentication required (401)".to_owned(),
                 });
             }
             Err(err) => {
-                (sink)(NetEvent::Disconnected {
-                    reason: err.to_string(),
-                });
+                shared
+                    .timings
+                    .record("connection", connection_started, None, false);
+                shared.disconnected(err.to_string());
             }
         }
 
-        if !wait_or_command(&mut rx, &shared, &mut cookie, backoff_ms).await {
+        if !wait_or_command(&mut rx, &shared, backoff_ms).await {
             break;
         }
         backoff_ms = (backoff_ms * 2).min(5_000);
     }
 }
 
+// Never carry input or commands across a socket boundary. Requests with
+// a waiting UI owner receive a definite rejection because nothing was sent.
+fn reject_unsent(cmd: NetCommand, sink: &EventSink) {
+    match cmd {
+        NetCommand::Rpc { id, .. }
+        | NetCommand::HttpGet { id, .. }
+        | NetCommand::HttpPost { id, .. }
+        | NetCommand::HttpPut { id, .. }
+        | NetCommand::HttpDelete { id, .. }
+        | NetCommand::HttpUpload { id, .. } => sink(NetEvent::RpcReply {
+            id,
+            ok: false,
+            result: None,
+            error: Some("Not sent. The connection changed.".into()),
+        }),
+        _ => {}
+    }
+}
+
 async fn wait_or_command(
-    rx: &mut UnboundedReceiver<NetCommand>,
+    rx: &mut UnboundedReceiver<(u64, NetCommand)>,
     shared: &std::sync::Arc<SharedHttp>,
-    cookie: &mut Option<String>,
     delay_ms: u64,
 ) -> bool {
     let sleep = tokio::time::sleep(Duration::from_millis(delay_ms));
@@ -260,47 +599,34 @@ async fn wait_or_command(
         tokio::select! {
             _ = &mut sleep => return true,
             cmd = rx.recv() => {
-                let Some(cmd) = cmd else {
+                let Some((_,cmd)) = cmd else {
                     return false;
                 };
                 match cmd {
                     NetCommand::SignIn { password } => {
                         if let Some(new_cookie) = perform_sign_in(shared, &password).await {
-                            *cookie = Some(new_cookie);
+                            shared.signed_in(new_cookie);
                             return true;
                         }
                     }
-                    NetCommand::HttpGet { id, path } => {
-                        spawn_http_get(shared.clone(), id, path);
-                    }
-                    NetCommand::HttpPost { id, path, body } => {
-                        spawn_http_post(shared.clone(), id, path, body);
-                    }
-                    NetCommand::HttpUpload { id, path, file } => {
-                        spawn_http_upload(shared.clone(), id, path, file);
-                    }
-                    NetCommand::HttpPut { id, path, body } => {
-                        spawn_http_send(shared.clone(), reqwest::Method::PUT, id, path, body);
-                    }
-                    NetCommand::HttpDelete { id, path } => {
-                        spawn_http_send(shared.clone(), reqwest::Method::DELETE, id, path, None);
-                    }
                     NetCommand::Reconnect => return true,
-                    _ => {}
+                    cmd => reject_unsent(cmd, &shared.sink),
                 }
             }
         }
     }
 }
 
-async fn check_session(shared: &SharedHttp) -> Result<Option<ServerSession>, String> {
+async fn check_session(
+    shared: &SharedHttp,
+    sent: Option<&str>,
+) -> Result<Option<ServerSession>, String> {
     let url = format!("{}/api/session", shared.server_url);
-    let resp = shared
-        .http
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut request = shared.http.get(&url);
+    if let Some(cookie) = sent {
+        request = request.header(COOKIE, cookie);
+    }
+    let resp = request.send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Ok(None);
     }
@@ -322,23 +648,28 @@ async fn perform_sign_in(shared: &SharedHttp, password: &str) -> Option<String> 
         .await;
 
     match resp {
-        Ok(r) if r.status().is_success() => {
-            let cookie_val = r
-                .headers()
-                .get_all(SET_COOKIE)
-                .iter()
-                .filter_map(|v| v.to_str().ok())
-                .filter_map(|raw| raw.split(';').next())
-                .collect::<Vec<_>>()
-                .join("; ");
-            (shared.sink)(NetEvent::RpcReply {
-                id: "__sign_in".to_owned(),
-                ok: true,
-                result: Some(json!({ "signed_in": true })),
-                error: None,
-            });
-            Some(cookie_val)
-        }
+        Ok(r) if r.status().is_success() => match session_cookie_from_headers(r.headers()) {
+            Some(cookie) => {
+                (shared.sink)(NetEvent::RpcReply {
+                    id: "__sign_in".to_owned(),
+                    ok: true,
+                    result: Some(json!({ "signed_in": true })),
+                    error: None,
+                });
+                Some(cookie)
+            }
+            None => {
+                (shared.sink)(NetEvent::RpcReply {
+                    id: "__sign_in".to_owned(),
+                    ok: false,
+                    result: None,
+                    error: Some(
+                        "The server accepted the password but set no session cookie".to_owned(),
+                    ),
+                });
+                None
+            }
+        },
         Ok(r) => {
             let status = r.status();
             let text = r.text().await.unwrap_or_default();
@@ -363,75 +694,108 @@ async fn perform_sign_in(shared: &SharedHttp, password: &str) -> Option<String> 
     }
 }
 
-fn spawn_http_post(
-    shared: std::sync::Arc<SharedHttp>,
-    id: String,
-    path: String,
-    body: Option<Value>,
-) {
-    spawn_http_send(shared, reqwest::Method::POST, id, path, body);
+struct Outstanding<'a>(&'a EventSink, Option<String>);
+impl Drop for Outstanding<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.1.take() {
+            (self.0)(NetEvent::RpcReply {
+                id,
+                ok: false,
+                result: None,
+                error: Some(
+                    "Connection or session changed. Delivery unknown. The command was not retried."
+                        .into(),
+                ),
+            });
+        }
+    }
 }
 
-fn spawn_http_send(
-    shared: std::sync::Arc<SharedHttp>,
+fn mutation(shared: &SharedHttp, cmd: NetCommand) -> impl Future<Output = ()> + '_ {
+    let (method, id, path, body, file) = match cmd {
+        NetCommand::HttpPost { id, path, body } => (reqwest::Method::POST, id, path, body, None),
+        NetCommand::HttpPut { id, path, body } => (reqwest::Method::PUT, id, path, body, None),
+        NetCommand::HttpDelete { id, path } => (reqwest::Method::DELETE, id, path, None, None),
+        NetCommand::HttpUpload { id, path, file } => {
+            (reqwest::Method::POST, id, path, None, Some(file))
+        }
+        _ => unreachable!(),
+    };
+    let mut pending = Outstanding(&shared.sink, Some(id.clone()));
+    let mut auth = shared.auth.subscribe();
+    async move {
+        tokio::select! {
+            biased;
+            _ = auth.changed()=>return,
+            _ = async {
+                if let Some(file)=file {http_upload(shared,id,path,file).await}
+                else {http_send(shared,method,id,path,body).await}
+            }=>{}
+        }
+        pending.1.take();
+    }
+}
+
+async fn http_send(
+    shared: &SharedHttp,
     method: reqwest::Method,
     id: String,
     path: String,
     body: Option<Value>,
 ) {
-    tokio::spawn(async move {
-        let url = absolute_url(&shared, path);
-        let mut req = shared
-            .http
-            .request(method, &url)
-            .header(ORIGIN, &shared.origin);
-        if let Some(body) = &body {
-            req = req.json(body);
-        }
-        report_post(&shared, id, req).await;
-    });
+    let url = absolute_url(shared, path);
+    let trusted = same_origin_url(shared, &url);
+    let mut req = shared
+        .http
+        .request(method, &url)
+        .header(ORIGIN, &shared.origin);
+    let sent = trusted.then(|| shared.cookie_header()).flatten();
+    if let Some(cookie) = sent.as_deref() {
+        req = req.header(COOKIE, cookie);
+    }
+    if let Some(body) = &body {
+        req = req.json(body);
+    }
+    report_post(shared, id, req, trusted, sent.as_deref()).await;
 }
 
 /// Reads a picked file on a blocking worker, then posts its bytes.
-fn spawn_http_upload(
-    shared: std::sync::Arc<SharedHttp>,
-    id: String,
-    path: String,
-    file: rune::FileHandle,
-) {
-    tokio::spawn(async move {
-        let bytes = match tokio::task::spawn_blocking(move || file.read_bytes()).await {
-            Ok(Ok(bytes)) => bytes,
-            Ok(Err(err)) => {
-                (shared.sink)(NetEvent::RpcReply {
-                    id,
-                    ok: false,
-                    result: None,
-                    error: Some(format!("Could not read the file: {err}")),
-                });
-                return;
-            }
-            Err(err) => {
-                (shared.sink)(NetEvent::RpcReply {
-                    id,
-                    ok: false,
-                    result: None,
-                    error: Some(err.to_string()),
-                });
-                return;
-            }
-        };
-        let url = absolute_url(&shared, path);
-        let timeout = upload_timeout_ms(bytes.len() as u64);
-        let req = shared
-            .http
-            .post(&url)
-            .timeout(Duration::from_millis(timeout))
-            .header(ORIGIN, &shared.origin)
-            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-            .body(bytes);
-        report_post(&shared, id, req).await;
-    });
+async fn http_upload(shared: &SharedHttp, id: String, path: String, file: rune::FileHandle) {
+    let bytes = match tokio::task::spawn_blocking(move || file.read_bytes()).await {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) => {
+            (shared.sink)(NetEvent::RpcReply {
+                id,
+                ok: false,
+                result: None,
+                error: Some(format!("Could not read the file: {err}")),
+            });
+            return;
+        }
+        Err(err) => {
+            (shared.sink)(NetEvent::RpcReply {
+                id,
+                ok: false,
+                result: None,
+                error: Some(err.to_string()),
+            });
+            return;
+        }
+    };
+    let url = absolute_url(shared, path);
+    let trusted = same_origin_url(shared, &url);
+    let timeout = upload_timeout_ms(bytes.len() as u64);
+    let mut req = shared
+        .http
+        .post(&url)
+        .timeout(Duration::from_millis(timeout))
+        .header(ORIGIN, &shared.origin)
+        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream");
+    let sent = trusted.then(|| shared.cookie_header()).flatten();
+    if let Some(cookie) = sent.as_deref() {
+        req = req.header(COOKIE, cookie);
+    }
+    report_post(shared, id, req.body(bytes), trusted, sent.as_deref()).await;
 }
 
 fn absolute_url(shared: &SharedHttp, path: String) -> String {
@@ -444,16 +808,21 @@ fn absolute_url(shared: &SharedHttp, path: String) -> String {
     }
 }
 
-async fn report_post(shared: &SharedHttp, id: String, req: reqwest::RequestBuilder) {
+async fn report_post(
+    shared: &SharedHttp,
+    id: String,
+    req: reqwest::RequestBuilder,
+    trusted: bool,
+    sent: Option<&str>,
+) {
     match req.send().await {
         Ok(resp) => {
             let status = resp.status();
-            if status == StatusCode::UNAUTHORIZED {
-                (shared.sink)(NetEvent::AuthRequired {
-                    detail: "Session expired or unauthorized".to_owned(),
-                });
-            }
+            let headers = resp.headers().clone();
             let text = resp.text().await.unwrap_or_default();
+            if trusted {
+                shared.note_headers(sent, status, &headers);
+            }
             if status.is_success() {
                 match serde_json::from_str::<Value>(&text) {
                     Ok(val) => (shared.sink)(NetEvent::RpcReply {
@@ -494,55 +863,458 @@ async fn report_post(shared: &SharedHttp, id: String, req: reqwest::RequestBuild
     }
 }
 
+/// Queues a `GET` through the scheduler and starts whatever it allows now.
 fn spawn_http_get(shared: std::sync::Arc<SharedHttp>, id: String, path: String) {
-    tokio::spawn(async move {
-        let url = if path.starts_with("http://") || path.starts_with("https://") {
-            path
-        } else if path.starts_with('/') {
-            format!("{}{}", shared.server_url, path)
-        } else {
-            format!("{}/{}", shared.server_url, path)
+    let submitted = shared.gets().submit(id, path);
+    for handle in submitted.abort {
+        handle.abort();
+    }
+    for id in submitted.superseded {
+        (shared.sink)(NetEvent::RpcReply {
+            id,
+            ok: false,
+            result: None,
+            error: Some("Superseded by a newer preview".to_owned()),
+        });
+    }
+    launch_gets(&shared, submitted.start);
+}
+
+fn launch_gets(shared: &std::sync::Arc<SharedHttp>, starts: Vec<schedule::Start>) {
+    for start in starts {
+        let task = tokio::spawn(run_http_get(
+            shared.clone(),
+            start.ticket,
+            start.id,
+            start.path,
+        ));
+        // The task cannot run before this returns: the runtime is single-threaded.
+        shared.gets().attach(start.ticket, task.abort_handle());
+    }
+}
+
+async fn run_http_get(shared: std::sync::Arc<SharedHttp>, ticket: u64, id: String, path: String) {
+    let reply = fetch_get(&shared, id, path).await;
+    let (current, next) = shared.gets().finish(ticket);
+    // A read from a lost connection, or a superseded preview, has no one waiting for it.
+    if current {
+        (shared.sink)(reply);
+    }
+    launch_gets(&shared, next);
+}
+
+async fn fetch_get(shared: &SharedHttp, id: String, path: String) -> NetEvent {
+    #[cfg(target_os = "android")]
+    if id.starts_with("preview:")
+        && tokio::task::spawn_blocking(|| crate::android::prefetch(-2))
+            .await
+            .unwrap_or(2)
+            == 2
+    {
+        return NetEvent::RpcReply {
+            id,
+            ok: false,
+            result: None,
+            error: None,
         };
-        match shared.http.get(&url).send().await {
-            Ok(resp) => {
-                let status = resp.status();
-                if status == StatusCode::UNAUTHORIZED {
-                    (shared.sink)(NetEvent::AuthRequired {
-                        detail: "Session expired or unauthorized".to_owned(),
-                    });
-                }
-                let text = resp.text().await.unwrap_or_default();
-                if status.is_success() {
-                    match serde_json::from_str::<Value>(&text) {
-                        Ok(val) => (shared.sink)(NetEvent::RpcReply {
-                            id,
-                            ok: true,
-                            result: Some(val),
-                            error: None,
-                        }),
-                        Err(e) => (shared.sink)(NetEvent::RpcReply {
-                            id,
-                            ok: false,
-                            result: None,
-                            error: Some(format!("JSON decode error: {e}")),
-                        }),
-                    }
-                } else {
-                    let msg = http_error_message(&text).unwrap_or_else(|| format!("HTTP {status}"));
-                    (shared.sink)(NetEvent::RpcReply {
+    }
+    let timing = shared
+        .timings
+        .start()
+        .and_then(|at| get_kind(&path).map(|kind| (kind, at)));
+    let url = absolute_url(shared, path);
+    let trusted = same_origin_url(shared, &url);
+    let mut request = shared.http.get(&url);
+    let sent = trusted.then(|| shared.cookie_header()).flatten();
+    if let Some(cookie) = sent.as_deref() {
+        request = request.header(COOKIE, cookie);
+    }
+    match request.send().await {
+        Ok(resp) => {
+            if trusted {
+                shared.note_response(sent.as_deref(), &resp);
+            }
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if let Some((kind, at)) = timing {
+                shared
+                    .timings
+                    .record(kind, Some(at), Some(text.len()), status.is_success());
+            }
+            if status.is_success() {
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(val) => NetEvent::RpcReply {
+                        id,
+                        ok: true,
+                        result: Some(val),
+                        error: None,
+                    },
+                    Err(e) => NetEvent::RpcReply {
                         id,
                         ok: false,
                         result: None,
-                        error: Some(msg),
-                    });
+                        error: Some(format!("JSON decode error: {e}")),
+                    },
+                }
+            } else {
+                let msg = http_error_message(&text).unwrap_or_else(|| format!("HTTP {status}"));
+                NetEvent::RpcReply {
+                    id,
+                    ok: false,
+                    result: None,
+                    error: Some(msg),
                 }
             }
-            Err(err) => (shared.sink)(NetEvent::RpcReply {
+        }
+        Err(err) => {
+            if let Some((kind, at)) = timing {
+                shared.timings.record(kind, Some(at), None, false);
+            }
+            NetEvent::RpcReply {
                 id,
                 ok: false,
                 result: None,
                 error: Some(err.to_string()),
-            }),
+            }
         }
-    });
+    }
+}
+
+/// The debug timing label for a measured GET, or `None` for unrelated reads.
+/// Matches only the path shape; the record never includes the path itself.
+fn get_kind(path: &str) -> Option<&'static str> {
+    let path = path.split(|c| c == '?' || c == '#').next().unwrap_or(path);
+    if path == "/api/workbench" {
+        Some("workbench")
+    } else if path.starts_with("/api/agents/") && path.ends_with("/conversation") {
+        Some("conversation_http")
+    } else {
+        None
+    }
+}
+
+/// The reply id for a pending RPC and whether it carried an error, without
+/// retaining any of its content. `None` for pushes and unparseable frames.
+fn subscribe_reply(text: &str) -> Option<(u64, bool)> {
+    let val: Value = serde_json::from_str(text).ok()?;
+    if val.get("event").is_some() {
+        return None;
+    }
+    let ws_id = val.get("id").and_then(Value::as_u64)?;
+    Some((ws_id, val.get("error").is_none()))
+}
+
+const SESSION_COOKIE: &str = "patterm_session";
+
+enum SessionCookie<'a> {
+    Set(&'a str),
+    Cleared,
+}
+
+/// The session cookie from one `Set-Cookie` value, or `Cleared` when the server expires it.
+fn parse_session_cookie(raw: &str) -> Option<SessionCookie<'_>> {
+    let mut attributes = raw.split(';');
+    let pair = attributes.next()?.trim();
+    let (name, value) = pair.split_once('=')?;
+    if name.trim() != SESSION_COOKIE {
+        return None;
+    }
+    let cleared = value.trim().is_empty()
+        || attributes.any(|attribute| attribute.trim().eq_ignore_ascii_case("max-age=0"));
+    if cleared {
+        Some(SessionCookie::Cleared)
+    } else {
+        Some(SessionCookie::Set(pair))
+    }
+}
+
+fn session_cookie_from_headers(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    headers
+        .get_all(SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .find_map(|raw| match parse_session_cookie(raw) {
+            Some(SessionCookie::Set(pair)) => Some(pair.to_owned()),
+            Some(SessionCookie::Cleared) | None => None,
+        })
+}
+
+fn same_origin(allowed: &str, url: &reqwest::Url) -> bool {
+    let Ok(base) = reqwest::Url::parse(allowed) else {
+        return false;
+    };
+    base.scheme() == url.scheme()
+        && base.host_str().map(|host| host.to_ascii_lowercase())
+            == url.host_str().map(|host| host.to_ascii_lowercase())
+        && base.port_or_known_default() == url.port_or_known_default()
+}
+
+fn same_origin_url(shared: &SharedHttp, url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .map(|parsed| same_origin(&shared.origin, &parsed))
+        .unwrap_or(false)
+}
+
+fn load_persisted_cookie(origin: &str) -> Option<String> {
+    #[cfg(target_os = "android")]
+    {
+        crate::android::load_cookie(origin)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = origin;
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_replies_cannot_clear_a_rotated_session() {
+        let shared = SharedHttp {
+            #[cfg(target_os = "android")]
+            launch: 0,
+            server_url: "https://example.invalid".into(),
+            origin: "https://example.invalid".into(),
+            http: reqwest::Client::new(),
+            sink: std::sync::Arc::new(|_| {}),
+            timings: Timings::disabled(),
+            auth: tokio::sync::watch::channel(()).0,
+            cookie: Mutex::new(Some("patterm_session=old".into())),
+            gets: Mutex::new(GetScheduler::default()),
+        };
+        let sent = shared.cookie_header();
+        assert!(shared.replace_cookie(sent.as_deref(), Some("patterm_session=new".into())));
+        assert!(!shared.replace_cookie(sent.as_deref(), None));
+        assert!(!shared.replace_cookie(None, None));
+        assert_eq!(
+            shared.cookie_header().as_deref(),
+            Some("patterm_session=new")
+        );
+        assert!(shared.replace_cookie(Some("patterm_session=new"), None));
+        assert!(shared.cookie_header().is_none());
+        shared.signed_in("patterm_session=login".into());
+        assert!(!shared.replace_cookie(sent.as_deref(), None));
+        assert_eq!(
+            shared.cookie_header().as_deref(),
+            Some("patterm_session=login")
+        );
+    }
+
+    #[test]
+    fn session_rotation_and_socket_drop_cancel_pending_writes_once() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let shared = SharedHttp {
+            #[cfg(target_os = "android")]
+            launch: 0,
+            server_url: url.clone(),
+            origin: url,
+            http: reqwest::Client::builder().no_proxy().build().unwrap(),
+            sink: Arc::new(move |event| tx.send(event).unwrap()),
+            timings: Timings::disabled(),
+            auth: tokio::sync::watch::channel(()).0,
+            cookie: Mutex::new(None),
+            gets: Mutex::new(GetScheduler::default()),
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let mut writes = futures_util::stream::FuturesUnordered::new();
+                writes.push(mutation(
+                    &shared,
+                    NetCommand::HttpUpload {
+                        id: "upload".into(),
+                        path: "/upload".into(),
+                        file: rune::FileHandle::from_bytes("tiny", vec![42]),
+                    },
+                ));
+                assert!(futures_util::poll!(writes.next()).is_pending());
+                shared.signed_in("patterm_session=other".into());
+                writes.next().await.unwrap();
+                writes.push(mutation(
+                    &shared,
+                    NetCommand::HttpDelete {
+                        id: "wake".into(),
+                        path: "/wake".into(),
+                    },
+                ));
+                let listener=tokio::net::TcpListener::from_std(listener).unwrap();
+                // Accept the DELETE but withhold its acknowledgement until after socket loss.
+                // If the cancelled upload had reached the server it would be first.
+                let peer=tokio::select!{
+                    _=writes.next()=>panic!("write completed before the response"),
+                    _=tokio::time::sleep(Duration::from_secs(3))=>panic!("missing DELETE"),
+                    peer=async {
+                        let (peer,_)=listener.accept().await.unwrap();
+                        let mut bytes=[0;512];
+                        let mut n=0;
+                        while n<12{
+                            peer.readable().await.unwrap();
+                            match peer.try_read(&mut bytes[n..]){
+                                Ok(0)=>panic!("early EOF"),
+                                Ok(size)=>n+=size,
+                                Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>continue,
+                                Err(e)=>panic!("{e}"),
+                            }
+                        }
+                        assert!(bytes.starts_with(b"DELETE /wake"));
+                        peer
+                    }=>peer
+                };
+                drop(writes);
+                shared.signed_in("patterm_session=successor".into());
+                let _=peer.try_write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nSet-Cookie: patterm_session=stale\r\n\r\n{}");
+                tokio::task::yield_now().await;
+                assert_eq!(shared.cookie_header().as_deref(),Some("patterm_session=successor"));
+            });
+        for expected in ["upload", "wake"] {
+            assert!(
+                matches!(rx.try_recv(),Ok(NetEvent::RpcReply{id,ok:false,error:Some(msg),..}) if id==expected && msg.contains("Delivery unknown"))
+            );
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn timing_labels_cover_only_the_measured_gets() {
+        assert_eq!(get_kind("/api/workbench"), Some("workbench"));
+        assert_eq!(
+            get_kind("/api/workbench?epoch=4&version=9"),
+            Some("workbench")
+        );
+        assert_eq!(
+            get_kind("/api/agents/process_1/conversation"),
+            Some("conversation_http")
+        );
+        assert_eq!(get_kind("/api/agents/process_1/older?cursor=x"), None);
+        assert_eq!(
+            get_kind("/api/agents/process_1/delivery?message_id=x"),
+            None
+        );
+        assert_eq!(get_kind("/api/agents"), None);
+        assert_eq!(get_kind("/api/projects"), None);
+    }
+
+    fn started(s: &schedule::Submitted<u32>) -> Vec<&str> {
+        s.start.iter().map(|s| s.id.as_str()).collect()
+    }
+
+    #[test]
+    fn reads_are_laned_by_what_the_user_is_looking_at() {
+        use schedule::{Lane, lane};
+        assert_eq!(
+            lane("workbench:3", "/api/workbench?epoch=a&version=2"),
+            Lane::Active
+        );
+        assert_eq!(lane("conv:1:p", "/api/agents/p/conversation"), Lane::Active);
+        assert_eq!(
+            lane("older:x", "/api/agents/p/older?cursor=c"),
+            Lane::Active
+        );
+        assert_eq!(
+            lane("delivery:m", "/api/agents/p/delivery?message_id=m"),
+            Lane::Active
+        );
+        assert_eq!(
+            lane("preview:u", "/api/agents/p/conversation"),
+            Lane::Preview
+        );
+        assert_eq!(lane("settings:x", "/api/settings/x"), Lane::Background);
+        assert_eq!(
+            lane("bot_conv:p", "/api/agents//conversation"),
+            Lane::Background
+        );
+    }
+
+    #[test]
+    fn background_reads_wait_their_turn_behind_active_ones() {
+        let mut gets = GetScheduler::<u32>::default();
+        let wb = gets.submit("workbench:1".into(), "/api/workbench".into());
+        assert_eq!(started(&wb), ["workbench:1"]);
+        let first = gets.submit("settings:a".into(), "/api/a".into());
+        assert_eq!(started(&first), ["settings:a"]);
+        for name in ["b", "c", "d", "e"] {
+            let s = gets.submit(format!("settings:{name}"), format!("/api/{name}"));
+            assert!(
+                s.start.is_empty(),
+                "{name} should queue while the workbench loads"
+            );
+        }
+        // An active read is never held back by the queue.
+        let conv = gets.submit("conv:1:p".into(), "/api/agents/p/conversation".into());
+        assert_eq!(started(&conv), ["conv:1:p"]);
+        let (current, next) = gets.finish(wb.start[0].ticket);
+        assert!(current);
+        assert!(next.is_empty());
+        let (_, next) = gets.finish(conv.start[0].ticket);
+        let next: Vec<_> = next.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(next, ["settings:b", "settings:c", "settings:d"]);
+    }
+
+    #[test]
+    fn identical_reads_collapse_but_never_swallow_a_later_invalidation() {
+        let mut gets = GetScheduler::<u32>::default();
+        let path = || "/api/workbench".to_owned();
+        let first = gets.submit("workbench:1".into(), path());
+        assert_eq!(started(&first), ["workbench:1"]);
+        // The running read may predate the change, so a repeat runs after it, not with it.
+        assert!(gets.submit("workbench:1".into(), path()).start.is_empty());
+        // A third, while the repeat still waits, is covered by it.
+        assert!(gets.submit("workbench:1".into(), path()).start.is_empty());
+        let (current, next) = gets.finish(first.start[0].ticket);
+        assert!(current);
+        assert_eq!(next.len(), 1);
+        let (_, next) = gets.finish(next[0].ticket);
+        assert!(next.is_empty());
+        // A different id is a different request, even on the same path.
+        let a = gets.submit("workbench:2".into(), path());
+        let b = gets.submit("workbench:3".into(), path());
+        assert_eq!((a.start.len(), b.start.len()), (1, 1));
+    }
+
+    #[test]
+    fn a_newer_preview_supersedes_the_last_and_disconnect_drops_every_read() {
+        let mut gets = GetScheduler::<u32>::default();
+        let one = gets.submit("preview:1".into(), "/api/agents/a/conversation".into());
+        gets.attach(one.start[0].ticket, 11);
+        let two = gets.submit("preview:2".into(), "/api/agents/b/conversation".into());
+        assert_eq!(two.abort, [11]);
+        assert_eq!(two.superseded, ["preview:1"]);
+        assert_eq!(started(&two), ["preview:2"]);
+        assert!(!gets.finish(one.start[0].ticket).0);
+
+        gets.attach(two.start[0].ticket, 12);
+        let wb = gets.submit("workbench:1".into(), "/api/workbench".into());
+        gets.attach(wb.start[0].ticket, 13);
+        let mut aborted = gets.disconnect();
+        aborted.sort();
+        assert_eq!(aborted, [12, 13]);
+        assert!(!gets.finish(wb.start[0].ticket).0);
+        let after = gets.submit("workbench:1".into(), "/api/workbench".into());
+        assert_eq!(started(&after), ["workbench:1"]);
+    }
+
+    #[test]
+    fn subscribe_replies_are_identified_without_their_content() {
+        assert_eq!(
+            subscribe_reply(r#"{"id":7,"result":{"subscribed":true}}"#),
+            Some((7, true))
+        );
+        assert_eq!(
+            subscribe_reply(r#"{"id":8,"error":"unavailable"}"#),
+            Some((8, false))
+        );
+        assert_eq!(
+            subscribe_reply(r#"{"event":"agent:delta","payload":{}}"#),
+            None
+        );
+        assert_eq!(subscribe_reply("not json"), None);
+    }
 }

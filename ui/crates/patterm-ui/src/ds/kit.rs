@@ -266,6 +266,7 @@ fn build_kit() -> Kit {
         fill: p.primary,
         border: p.primary,
         mark: p.primary_fg,
+        ..CheckboxColors::kit(&k)
     });
 
     // Input.vue: h=36, px=12, r=10.8, 1px #D4D4D8 focus ring
@@ -296,12 +297,14 @@ fn build_kit() -> Kit {
         radius: r::LG,
         padding: 24.0,
         title: Some(ty::dialog_title()),
+        ..DialogMetrics::kit(&k)
     });
 
     // CommandItem / SelectItem / PopupList rows: 32px, rounded-sm (8.8)
     k.metrics.popup_row = Some(PopupRowMetrics {
         height: 32.0,
         radius: r::SM,
+        ..PopupRowMetrics::kit(&k)
     });
     k.metrics.select = Some(SelectMetrics {
         chevron: 14.0,
@@ -310,6 +313,7 @@ fn build_kit() -> Kit {
     k.metrics.popover = Some(PopoverMetrics {
         min_width: 200.0,
         max_width: 380.0,
+        ..PopoverMetrics::kit(&k)
     });
     k.metrics.menu = Some(MenuMetrics {
         padding: 4.0,
@@ -319,6 +323,7 @@ fn build_kit() -> Kit {
         standard_separator_above: 4.0,
         standard_separator_below: 4.0,
         standard_inner_border: 0.0,
+        ..MenuMetrics::kit(&k)
     });
     // Zero backdrop blur globally (WebGL2-safe & matches Vue!)
     k.metrics.popup_backdrop = Some(PopupBackdrop::NONE);

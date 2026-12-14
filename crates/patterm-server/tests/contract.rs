@@ -1735,7 +1735,24 @@ async fn the_socket_keeps_its_lanes_gate_and_bounds() {
         .expect("bind");
     let port = listener.local_addr().expect("address").port();
     let origin = format!("http://127.0.0.1:{port}");
-    let server = server_with(port, None, Some(lane_operations())).await;
+    let mut operations = lane_operations();
+    operations.add(
+        "patterm:agent:subscribe",
+        Lane::Concurrent,
+        Access::Any,
+        async |caller: Caller, args: serde_json::Value| -> AppResult<bool> {
+            let id = args["process_id"].as_str().unwrap();
+            if args["subscribed"] == true {
+                // Simulate resolving a peer before membership is applied.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                caller.sockets.subscribe(caller.client, id)
+            } else {
+                caller.sockets.unsubscribe(caller.client, id);
+                Ok(false)
+            }
+        },
+    );
+    let server = server_with(port, None, Some(operations)).await;
     let app = &server.app;
     let router = app.clone().into_router();
     tokio::spawn(async move {
@@ -1769,6 +1786,27 @@ async fn the_socket_keeps_its_lanes_gate_and_bounds() {
         a.call("write", json!({})).await["error"],
         "process_id is required"
     );
+
+    // A quick Back must leave the agent free even if the opening request is slow.
+    // The independent read must stay concurrent.
+    let channel = "patterm:agent:subscribe";
+    let enter = a
+        .send(
+            channel,
+            json!({"process_id":"process_quick","subscribed":true}),
+        )
+        .await;
+    let leave = a
+        .send(
+            channel,
+            json!({"process_id":"process_quick","subscribed":false}),
+        )
+        .await;
+    let read = a.send("read", p(json!({}))).await;
+    assert_eq!(ids(&a.replies(3).await), vec![read, enter, leave]);
+    assert!(!app.sockets.controlled("process_quick"));
+    assert!(!app.sockets.subscribed("process_quick"));
+    a.events.clear();
 
     // The first subscriber controls; others are refused until they take over.
     assert_eq!(a.call("subscribe", p(json!({}))).await["result"], true);

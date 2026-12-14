@@ -832,22 +832,29 @@ impl Peers {
         // waits for the one before it, before taking a running place, so a
         // lane can't hold every place while its head waits for one. An
         // interrupt has its own lane, as the local socket gives it.
-        let turn = (method == "client.socket")
-            .then(|| params.as_ref().and_then(crate::relay::lane_key))
-            .flatten()
-            .map(|lane| {
-                let (done, next) = watch::channel(());
-                let key = (link.host_id.clone(), link.generation, lane);
-                let previous = lock(&self.inner.lanes).insert(key.clone(), next);
-                (
-                    previous,
-                    LaneTail {
-                        inner: Arc::clone(&self.inner),
-                        key,
-                        done,
-                    },
-                )
-            });
+        // A release must never overtake the matching peer subscription
+        // while the first request is still looking up its caller.
+        let lane = match method.as_str() {
+            "client.socket" => params.as_ref().and_then(crate::relay::lane_key),
+            "client.conversation" => params
+                .as_ref()
+                .and_then(|v| v["process_id"].as_str())
+                .map(|id| format!("{id}\u{1f}membership")),
+            _ => None,
+        };
+        let turn = lane.map(|lane| {
+            let (done, next) = watch::channel(());
+            let key = (link.host_id.clone(), link.generation, lane);
+            let previous = lock(&self.inner.lanes).insert(key.clone(), next);
+            (
+                previous,
+                LaneTail {
+                    inner: Arc::clone(&self.inner),
+                    key,
+                    done,
+                },
+            )
+        });
         let req_app = app.clone();
         let link = Arc::clone(link);
         tokio::spawn(async move {

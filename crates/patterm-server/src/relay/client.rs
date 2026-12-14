@@ -19,7 +19,9 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
-use patterm_protocol::agents::{AgentSubscribe, AgentSubscribed};
+use patterm_protocol::agents::{
+    AgentConversation, AgentSubscribe, AgentSubscribed, ConversationSync,
+};
 use serde_json::{Map, Value, json};
 
 use super::allowlist;
@@ -28,6 +30,7 @@ use super::serve::percent_decode;
 use super::{
     NOT_RELAYED, Names, RELAY_TIMEOUT, UPLOAD_TIMEOUT, conversations, names, terminals, view,
 };
+use crate::agents::PeerWindow;
 use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::pairing::{PeerError, Peers};
@@ -318,7 +321,12 @@ impl Relay<'_> {
     async fn conversation(&self, caller: &Caller, args: &Value) -> Result<Value, String> {
         let request: AgentSubscribe =
             serde_json::from_value(args.clone()).map_err(|error| error.to_string())?;
-        let process_id = request.process_id;
+        let process_id = request.process_id.clone();
+        // All browsers here share one peer subscription. Use the same turn
+        // as reconnect and the deferred final-viewer cleanup.
+        let raw = self.view.unqualify_id(&process_id);
+        let gate = terminals::subscription_gate(self.peers, self.host_id, &raw);
+        let _turn = gate.lock().await;
         let sockets = &caller.sockets;
         if !request.subscribed {
             // Local membership goes first: an offline or replaced link must
@@ -354,44 +362,218 @@ impl Relay<'_> {
             .subscribe_remote(caller.client, &process_id, || self.current(generation))
             .map_err(|error| error.to_string())?;
         conversations::remember(self.peers, &process_id);
-        let reply = match self
-            .send_conversation(self.view.unqualify_id(&process_id), true, request.snapshot)
-            .await
-        {
+        // A bundled read never wakes the agent, as locally. Receipts are
+        // this host's, over the qualified window, so the other host's raw
+        // IDs never reach a browser inside a compressed payload.
+        let bundled = request.sync.is_some() && request.snapshot != Some(true);
+        let reply = if bundled {
+            self.window_on(generation, raw).await
+        } else {
+            self.send_conversation_on(generation, raw, true, request.snapshot)
+                .await
+        };
+        let reply = match reply {
             Ok(reply) => reply,
             Err(error) => {
-                sockets.unsubscribe(caller.client, &process_id);
-                if added && !sockets.subscribed(&process_id) {
-                    conversations::forget(self.peers, &process_id);
+                if added {
+                    sockets.unsubscribe(caller.client, &process_id);
+                    if !sockets.subscribed(&process_id) {
+                        conversations::forget(self.peers, &process_id);
+                    }
                 }
                 return Err(error);
             }
         };
         let mut reply = self.view.qualify(reply);
         let current = || self.current(generation);
-        if reply["controlling"] == Value::Bool(true) {
-            if sockets.controller(&process_id).is_none() {
-                sockets.grant_remote(caller.client, &process_id, true, current);
-            }
-        } else {
-            sockets.revoke(&process_id);
+        // A reply from a link that has since closed says nothing about
+        // control on its successor, which subscribes again itself.
+        sockets.remote_conversation_control(
+            &process_id,
+            generation,
+            &reply,
+            Some(caller.client),
+            false,
+            current,
+        );
+        if let Some(obj) = reply.as_object_mut() {
+            obj.remove("control_revision");
         }
-        reply["controlling"] = Value::Bool(sockets.controls(caller.client, &process_id));
+        let controlling = sockets.controls(caller.client, &process_id);
+        if bundled {
+            return self.bundle(caller, &request, generation, reply, controlling);
+        }
+        reply["controlling"] = Value::Bool(controlling);
         Ok(reply)
     }
 
-    async fn send_conversation(
+    /// The other host's qualified window, bundled against this host's
+    /// receipts. A window from a link that has since closed, or for a
+    /// browser that has moved on, is dropped: the browser reads over HTTP,
+    /// and a reconnect subscribes again and asks for a resync.
+    fn bundle(
         &self,
-        process_id: String,
-        subscribed: bool,
-        snapshot: Option<bool>,
+        caller: &Caller,
+        request: &AgentSubscribe,
+        generation: u64,
+        mut reply: Value,
+        controlling: bool,
     ) -> Result<Value, String> {
-        let generation = self
-            .peers
-            .generation(self.host_id)
-            .ok_or_else(|| PeerError::NotConnected.message(self.name))?;
-        self.send_conversation_on(generation, process_id, subscribed, snapshot)
+        let watching = caller
+            .sockets
+            .client_subscribed(caller.client, &request.process_id);
+        let mut subscribed = AgentSubscribed {
+            controlling: controlling && watching,
+            sync: None,
+            conversation: None,
+            snapshot_error: reply["snapshot_error"].as_str().map(str::to_owned),
+        };
+        let window = reply
+            .get_mut("conversation")
+            .map(Value::take)
+            .and_then(|window| serde_json::from_value::<AgentConversation>(window).ok())
+            .filter(|window| window.process_id == request.process_id);
+        if let Some(window) = window
+            && watching
+            && self.current(generation)
+        {
+            match caller.app.agents.bundle_paired(
+                window,
+                request.sync.as_deref().unwrap_or_default(),
+                subscribed.controlling,
+                request.text_deltas == Some(true),
+            ) {
+                Ok(bundled) => subscribed = bundled,
+                // The subscription holds; the browser reads over HTTP.
+                Err(error) => tracing::warn!(?error, "a paired window could not be bundled"),
+            }
+        }
+        serde_json::to_value(subscribed).map_err(|error| error.to_string())
+    }
+
+    /// Asks for the bounded window on `generation`. A host from before
+    /// windows refuses the request; it is asked plainly instead, and the
+    /// browser reads over HTTP. One that names the field is asked plainly
+    /// for the rest of that link generation. A plain request that fails too
+    /// shows its own reason.
+    ///
+    /// The window comes as a delta against the one this host last rebuilt
+    /// for the process, when the other host knows deltas. A host from
+    /// before them refuses `window_base`, and is asked for whole windows
+    /// for the rest of that link generation.
+    async fn window_on(&self, generation: u64, process_id: String) -> Result<Value, String> {
+        let (windows_refused, bases_refused) = {
+            let inner = self.peers.relay().lock();
+            (
+                inner.windows_refused.get(self.host_id) == Some(&generation),
+                inner.bases_refused.get(self.host_id) == Some(&generation),
+            )
+        };
+        if !windows_refused {
+            let base = (!bases_refused)
+                .then(|| conversations::window(self.peers, self.host_id, &process_id));
+            let mut params =
+                json!({ "process_id": process_id, "subscribed": true, "window": true });
+            if let Some(base) = &base {
+                params["window_base"] = Value::String(
+                    base.as_ref()
+                        .map(|base| base.token.clone())
+                        .unwrap_or_default(),
+                );
+            }
+            let reply = self.request_window(generation, params.clone()).await;
+            let reply = match reply {
+                Err(PeerError::Remote {
+                    status: 400,
+                    message,
+                }) if base.is_some() && message.contains("unknown field `window_base`") => {
+                    {
+                        let mut inner = self.peers.relay().lock();
+                        if inner.current(self.host_id, generation) {
+                            inner
+                                .bases_refused
+                                .insert(self.host_id.to_owned(), generation);
+                        }
+                    }
+                    if let Some(params) = params.as_object_mut() {
+                        params.remove("window_base");
+                    }
+                    self.request_window(generation, params).await
+                }
+                reply => reply,
+            };
+            match reply {
+                Err(PeerError::Remote {
+                    status: 400,
+                    message,
+                }) if message.contains("window") => {
+                    let mut inner = self.peers.relay().lock();
+                    if inner.current(self.host_id, generation) {
+                        inner
+                            .windows_refused
+                            .insert(self.host_id.to_owned(), generation);
+                    }
+                }
+                Ok(reply) => {
+                    return Ok(self.rebuild(generation, &process_id, base.flatten(), reply));
+                }
+                reply => return reply.map_err(|error| socket_message(error, self.name)),
+            }
+        }
+        self.send_conversation_on(generation, process_id, true, None)
             .await
+    }
+
+    async fn request_window(&self, generation: u64, params: Value) -> Result<Value, PeerError> {
+        self.peers
+            .request_via(
+                self.host_id,
+                generation,
+                "client.conversation",
+                Some(params),
+                RELAY_TIMEOUT,
+            )
+            .await
+    }
+
+    /// Turns a window reply's delta back into the whole raw window, before
+    /// any ID is qualified, and keeps it as the next base. A delta that
+    /// doesn't rebuild exactly is dropped with its base: the browser reads
+    /// over HTTP, and the next read starts whole.
+    fn rebuild(
+        &self,
+        generation: u64,
+        raw: &str,
+        base: Option<PeerWindow>,
+        mut reply: Value,
+    ) -> Value {
+        let Some(sync) = reply
+            .as_object_mut()
+            .and_then(|reply| reply.remove("window_sync"))
+        else {
+            return reply;
+        };
+        let compact = reply
+            .as_object_mut()
+            .and_then(|reply| reply.remove("conversation"));
+        let rebuilt = serde_json::from_value::<ConversationSync>(sync)
+            .map_err(AppError::from)
+            .and_then(|sync| {
+                let compact = compact.map(serde_json::from_value).transpose()?;
+                crate::agents::rebuild_peer_window(base.as_ref(), compact, &sync)
+            })
+            .and_then(|(window, receipt)| Ok((serde_json::to_value(window.as_ref())?, receipt)));
+        match rebuilt {
+            Ok((window, receipt)) => {
+                conversations::keep_window_on(self.peers, self.host_id, generation, raw, receipt);
+                reply["conversation"] = window;
+            }
+            Err(error) => {
+                tracing::warn!(?error, "a paired window delta could not be rebuilt");
+                conversations::keep_window_on(self.peers, self.host_id, generation, raw, None);
+            }
+        }
+        reply
     }
 
     async fn send_conversation_on(
@@ -500,7 +682,7 @@ impl Relay<'_> {
         if !caller.sockets.subscribed(&process_id) {
             return Err("Subscribe before taking terminal control".to_owned());
         }
-        let (_, generation) = self
+        let (reply, generation) = self
             .send_on(
                 "patterm:terminal:take-control",
                 json!({ "process_id": process_id }),
@@ -508,6 +690,21 @@ impl Relay<'_> {
             .await?;
         if !self.current(generation) {
             return Err(PeerError::Closed.message(self.name));
+        }
+        if conversations::is(self.peers, &process_id) && reply["control_revision"].is_u64() {
+            caller.sockets.remote_conversation_control(
+                &process_id,
+                generation,
+                &reply,
+                Some(caller.client),
+                true,
+                || self.current(generation),
+            );
+            caller
+                .sockets
+                .check_control(caller.client, &process_id)
+                .map_err(|error| error.to_string())?;
+            return Ok(json!({"ok":true}));
         }
         caller
             .sockets

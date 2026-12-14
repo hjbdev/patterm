@@ -23,7 +23,7 @@ use super::{AppState, ConnState, MobileScreen, Tab, url_encode_component};
 use crate::net::NetCommand;
 
 /// Request IDs this module owns on the shared `RpcReply` channel.
-pub const PALETTE_LIST_ID: &str = "palette_commands";
+pub const PALETTE_LIST_ID: &str = "palette_commands:";
 pub const PALETTE_RUN_ID: &str = "palette_run";
 
 /// A `patterm_protocol::palette::Command` as the client reads it back (the protocol type is
@@ -40,10 +40,27 @@ pub struct ServerCommand {
     pub group: String,
     /// `backend`, `navigate`, `renderer`, `page`.
     pub kind: String,
-    pub input: Option<Value>,
+    /// The value a row's page takes (`CommandInputDescriptor`).
+    pub input: Option<ServerInput>,
     pub target: Option<ServerTarget>,
     pub primary: Option<String>,
+    /// Further actions for the row, opened with Tab (`Command.actions`).
+    pub actions: Vec<ServerCommand>,
+    /// Listed only once the user types, such as one row per preset (`searchOnly`).
+    pub search_only: bool,
     pub result: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ServerInput {
+    /// `text`, `process-form`, `project-form` or `timer-form`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub title: String,
+    pub placeholder: Option<String>,
+    /// The value the page starts from, such as a process's current name.
+    pub value: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -125,6 +142,11 @@ pub enum PaletteGlyph {
     Rename,
     Copy,
     Close,
+    Settings,
+    Usage,
+    Routines,
+    Timer,
+    Restart,
     /// Plain choices, such as models, leave out the icon column.
     None,
 }
@@ -142,9 +164,15 @@ pub enum PaletteAction {
     GotoProject(String),
     GotoTerminal(String),
     /// Drill into one of the open conversation's selectors.
-    OpenSelector { id: String, label: String },
+    OpenSelector {
+        id: String,
+        label: String,
+    },
     /// Apply a selector choice through `patterm:agent:configure`.
-    Configure { selector: String, value: String },
+    Configure {
+        selector: String,
+        value: String,
+    },
     /// Drill into the rename entry page.
     OpenRename,
     /// Rename the open agent to the entry page's text.
@@ -160,6 +188,128 @@ pub enum PaletteAction {
         id: String,
         confirmation: Option<String>,
     },
+    /// Open Settings, Usage, or Scheduled.
+    OpenSettings,
+    OpenUsage,
+    OpenRoutines,
+    /// Drill into the launch page and its harness, preset and worktree choices.
+    OpenLaunch,
+    OpenLaunchField(PaletteLaunchField),
+    ChooseHarness(HarnessId),
+    ChoosePreset(usize),
+    ChooseWorktree(Option<String>),
+    /// Launch with the page's choices and its input as the first message.
+    LaunchAgent,
+    /// Drill into the project's saved conversations.
+    OpenConversations,
+    /// Resume a saved conversation in a new agent.
+    ResumeConversation(String),
+    /// Resume the open agent's conversation in a new process.
+    RestartAgent,
+    /// Drill into a row's further actions (`Command.actions`).
+    OpenActions {
+        command: String,
+        title: String,
+    },
+    /// Drill into a page that takes a value, such as a new process's command.
+    OpenEntry(PaletteEntry),
+    /// Run the entry page's command with the input's text.
+    SubmitEntry,
+    /// Run a process entry that relaunches on exit.
+    SubmitEntryRestart,
+    /// A duration preset on the timer page, such as `5m`.
+    TimerPreset(String),
+}
+
+/// A page that holds a value instead of a filter (`PalettePage.entry`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaletteEntry {
+    /// The command the page runs, such as `process:rename:process_7`.
+    pub command: String,
+    pub title: String,
+    pub placeholder: String,
+    pub kind: PaletteEntryKind,
+    /// The value the input starts from, selected so typing replaces it.
+    pub value: String,
+}
+
+/// What kind of value an entry page takes (`CommandInputDescriptor.type`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaletteEntryKind {
+    /// A name, path or other plain text.
+    #[default]
+    Text,
+    /// A command line (`process-form`).
+    Process,
+    /// A duration and an optional message (`timer-form`).
+    Timer,
+    /// A new project todo.
+    Todo,
+    /// A new project scratchpad.
+    Scratchpad,
+}
+
+impl PaletteEntry {
+    /// The footer's `↵ …` label and the empty row's leading verb.
+    pub fn verb(&self) -> &'static str {
+        match self.kind {
+            PaletteEntryKind::Process => "Run",
+            PaletteEntryKind::Timer => "Set timer",
+            PaletteEntryKind::Todo | PaletteEntryKind::Scratchpad => "Create",
+            PaletteEntryKind::Text => {
+                if self.command.starts_with("process:rename:") {
+                    "Rename"
+                } else if self.command.starts_with("worktree:create") {
+                    "Create"
+                } else if self.command.starts_with("worktree:link") {
+                    "Link"
+                } else if self.command.starts_with("project:create") {
+                    "Add"
+                } else {
+                    "Select"
+                }
+            }
+        }
+    }
+
+    /// What the page says when Enter is pressed with an empty input.
+    fn required_error(&self) -> &'static str {
+        match self.kind {
+            PaletteEntryKind::Process => "Type a command to run.",
+            PaletteEntryKind::Timer => "Enter a duration like 30s, 5m, or 1h.",
+            PaletteEntryKind::Todo => "Type a title.",
+            PaletteEntryKind::Scratchpad => "Type a title.",
+            PaletteEntryKind::Text if self.command.starts_with("process:rename:") => "Type a name.",
+            PaletteEntryKind::Text if self.command.starts_with("worktree:create") => {
+                "Type a name for the worktree."
+            }
+            PaletteEntryKind::Text if self.command.starts_with("worktree:link") => {
+                "Type the path of the worktree."
+            }
+            PaletteEntryKind::Text if self.command.starts_with("project:create") => {
+                "Type the path of the project."
+            }
+            PaletteEntryKind::Text => "Type a value.",
+        }
+    }
+}
+
+/// The setting a launch page drills into (`Launch agent…`'s Agent, Preset and Runs in).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteLaunchField {
+    Harness,
+    Preset,
+    Worktree,
+}
+
+impl PaletteLaunchField {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Harness => "Agent",
+            Self::Preset => "Preset",
+            Self::Worktree => "Runs in",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -173,8 +323,14 @@ pub struct PaletteRow {
     pub glyph: PaletteGlyph,
     /// Drill-in rows end with a chevron rather than an ellipsis.
     pub drills: bool,
+    /// The row opens a page of further actions with Tab.
+    pub actions: bool,
     /// The selected choice in a list of choices, marked with a check.
     pub current: bool,
+    /// What Enter does on a row named after something, such as Switch (`Command.primary`).
+    pub primary: Option<String>,
+    /// The confirmation line shown while the row is armed (`confirmation` + `confirmVerb`).
+    pub confirmation: Option<String>,
     pub action: PaletteAction,
 }
 
@@ -189,8 +345,17 @@ pub enum PaletteCluster {
 impl PaletteRow {
     pub fn cluster(&self) -> PaletteCluster {
         match self.action {
-            PaletteAction::OpenSelector { .. } => PaletteCluster::Settings,
+            PaletteAction::OpenSelector { .. } | PaletteAction::OpenLaunchField(_) => {
+                PaletteCluster::Settings
+            }
             PaletteAction::CloseAgent(_) => PaletteCluster::Danger,
+            PaletteAction::Server { .. }
+                if self.id.starts_with("process:close")
+                    || self.id.starts_with("worktree:abandon")
+                    || self.id.starts_with("timer:cancel") =>
+            {
+                PaletteCluster::Danger
+            }
             _ => PaletteCluster::Main,
         }
     }
@@ -201,11 +366,27 @@ impl PaletteRow {
 pub enum PalettePage {
     Root,
     /// One selector's choices, such as the models.
-    Selector { id: String, label: String },
+    Selector {
+        id: String,
+        label: String,
+    },
     /// The rename entry: the query holds the new name.
     Rename,
     /// The open agent's direct subagents.
     Subagents,
+    /// `Launch agent…`: the launch and the settings it uses.
+    Launch,
+    /// One launch setting's choices.
+    LaunchField(PaletteLaunchField),
+    /// The open project's saved conversations.
+    Conversations,
+    /// A row's further actions, found by its command ID.
+    Actions {
+        command: String,
+        title: String,
+    },
+    /// A command that takes a value in the input.
+    Entry(PaletteEntry),
 }
 
 impl PalettePage {
@@ -215,12 +396,27 @@ impl PalettePage {
             Self::Selector { label, .. } => label,
             Self::Rename => "Rename agent",
             Self::Subagents => "Go to subagent",
+            Self::Launch => "Launch agent",
+            Self::LaunchField(field) => field.title(),
+            Self::Conversations => "Resume conversation",
+            Self::Actions { title, .. } => title,
+            Self::Entry(entry) => &entry.title,
         }
     }
 
     /// Entry pages hold a value in the input instead of a filter.
     pub fn is_entry(&self) -> bool {
-        matches!(self, Self::Rename)
+        matches!(self, Self::Rename | Self::Entry(_) | Self::Launch)
+    }
+
+    /// The footer's `↵ …` label on an entry page (`entry.verb`).
+    pub fn enter_verb(&self) -> &'static str {
+        match self {
+            Self::Entry(entry) => entry.verb(),
+            Self::Rename => "Rename",
+            Self::Launch => "Launch",
+            _ => "Select",
+        }
     }
 }
 
@@ -239,14 +435,16 @@ pub struct PaletteState {
     pub highlighted: usize,
     /// A destructive row waiting for a second Enter (`armedId` in `CommandPalette.vue`).
     pub armed: Option<String>,
+    list_generation: u64,
     pub server_commands: Vec<ServerCommand>,
     pub loading: bool,
     pub error: Option<String>,
-    /// The page drilled into; `Root` is the catalogue.
-    pub page: PalettePage,
-    /// The catalogue's query and highlight, restored when the page pops.
-    pub root_query: String,
-    pub root_highlighted: usize,
+    /// The open pages, each with the query and highlight it held when it last opened a child.
+    /// Empty is the catalogue (`Root`).
+    pages: Vec<(PalettePage, String, usize)>,
+    /// The catalogue's query and highlight, restored when its last page pops.
+    root_query: String,
+    root_highlighted: usize,
     /// Text a row asked to copy; the view hands it to the clipboard.
     pub pending_copy: Option<String>,
 }
@@ -258,13 +456,41 @@ impl PaletteState {
             query: TextEdit::new(""),
             highlighted: 0,
             armed: None,
+            list_generation: 0,
             server_commands: Vec::new(),
             loading: false,
             error: None,
-            page: PalettePage::Root,
+            pages: Vec::new(),
             root_query: String::new(),
             root_highlighted: 0,
             pending_copy: None,
+        }
+    }
+
+    /// The page drilled into; `Root` is the catalogue.
+    pub fn page(&self) -> &PalettePage {
+        self.pages
+            .last()
+            .map(|(page, _, _)| page)
+            .unwrap_or(&PalettePage::Root)
+    }
+
+    /// The page below the open one, if any (`parentPage`).
+    pub fn parent_page(&self) -> Option<&PalettePage> {
+        let below = self.pages.len().checked_sub(2)?;
+        Some(&self.pages[below].0)
+    }
+
+    /// Whether a page other than the catalogue is open.
+    pub fn on_page(&self) -> bool {
+        !self.pages.is_empty()
+    }
+
+    /// The entry page's descriptor, when it takes a value.
+    pub fn entry(&self) -> Option<&PaletteEntry> {
+        match self.page() {
+            PalettePage::Entry(entry) => Some(entry),
+            _ => None,
         }
     }
 }
@@ -277,6 +503,9 @@ pub struct LauncherState {
     pub project_combo: ComboboxState,
     pub worktree_combo: ComboboxState,
     pub preset_combo: ComboboxState,
+    pub model_combo: ComboboxState,
+    pub reasoning_combo: ComboboxState,
+    pub overrides: Option<super::settings::LaunchProfile>,
 }
 
 /// The `ContextHeader` chip whose popover is open, in the header's fixed chip order.
@@ -356,7 +585,10 @@ pub fn command_port(command: &str) -> Option<&str> {
     let mut words = command.split_whitespace().peekable();
     while let Some(word) = words.next() {
         if matches!(word, "--port" | "-p" | "--listen") {
-            if let Some(next) = words.peek().filter(|w| w.chars().all(|ch| ch.is_ascii_digit())) {
+            if let Some(next) = words
+                .peek()
+                .filter(|w| w.chars().all(|ch| ch.is_ascii_digit()))
+            {
                 return Some(next);
             }
         }
@@ -364,7 +596,10 @@ pub fn command_port(command: &str) -> Option<&str> {
             return Some(port);
         }
         if let Some(port) = word.rsplit(':').next().filter(|p| {
-            word.contains(':') && !p.is_empty() && p.len() <= 5 && p.chars().all(|ch| ch.is_ascii_digit())
+            word.contains(':')
+                && !p.is_empty()
+                && p.len() <= 5
+                && p.chars().all(|ch| ch.is_ascii_digit())
         }) {
             return Some(port);
         }
@@ -613,6 +848,143 @@ fn session_subject(sess: &SessionEntry) -> String {
     format!("{} · {state}", harness_label(&sess.harness))
 }
 
+/// The armed row's line: the server's confirmation, then how to finish it.
+fn palette_confirmation_text(text: &str, verb: Option<&str>) -> String {
+    format!(
+        "{text} Press Enter again to {}. Esc to cancel.",
+        verb.unwrap_or("confirm")
+    )
+}
+
+/// The page a server row's `input` describes (`entryCommands` in `CommandPalette.vue`).
+fn palette_entry(input: &ServerInput, id: &str, label: &str) -> PaletteEntry {
+    let kind = match input.kind.as_str() {
+        "process-form" => PaletteEntryKind::Process,
+        "timer-form" => PaletteEntryKind::Timer,
+        _ => PaletteEntryKind::Text,
+    };
+    let title = if input.title.trim().is_empty() {
+        label.trim_end_matches('…').trim().to_owned()
+    } else {
+        input.title.clone()
+    };
+    let placeholder = input.placeholder.clone().unwrap_or_else(|| {
+        match kind {
+            PaletteEntryKind::Process => "Command, like pnpm run dev",
+            PaletteEntryKind::Timer => "Duration and message, like 10m check the build",
+            _ => "Type a value…",
+        }
+        .to_owned()
+    });
+    PaletteEntry {
+        command: id.to_owned(),
+        title,
+        placeholder,
+        kind,
+        value: input.value.clone().unwrap_or_default(),
+    }
+}
+
+/// The timer page's preset durations, as `CommandPalette.vue` lists them.
+const TIMER_PRESETS: [(&str, &str); 5] = [
+    ("30s", "30 seconds"),
+    ("1m", "1 minute"),
+    ("5m", "5 minutes"),
+    ("15m", "15 minutes"),
+    ("1h", "1 hour"),
+];
+
+/// Durations such as `30s`, `5m`, `1.5h` or `250ms`; a bare number is seconds
+/// (`parseDurationSeconds`).
+fn parse_duration_seconds(value: &str) -> Option<f64> {
+    let value = value.trim().to_ascii_lowercase();
+    let (amount, unit) = match value.find(|c: char| !c.is_ascii_digit() && c != '.') {
+        Some(at) => (&value[..at], &value[at..]),
+        None => (value.as_str(), ""),
+    };
+    let amount: f64 = amount.parse().ok()?;
+    if !amount.is_finite() {
+        return None;
+    }
+    match unit.trim() {
+        "" | "s" => Some(amount),
+        "ms" => Some(amount / 1000.0),
+        "m" => Some(amount * 60.0),
+        "h" => Some(amount * 60.0 * 60.0),
+        _ => None,
+    }
+}
+
+/// Durations in words, such as `1 hour 30 minutes` (`describeDuration`).
+fn describe_duration(seconds: f64) -> String {
+    let total = seconds.ceil().max(1.0) as u64;
+    let parts = [
+        (total / 3600, "hour"),
+        ((total % 3600) / 60, "minute"),
+        (total % 60, "second"),
+    ];
+    parts
+        .into_iter()
+        .filter(|(amount, _)| *amount > 0)
+        .map(|(amount, unit)| format!("{amount} {unit}{}", if amount == 1 { "" } else { "s" }))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The text of a copy action (`rendererAction: 'copy'`).
+fn copy_text(cmd: &ServerCommand) -> Option<String> {
+    let result = cmd.result.as_ref()?;
+    (result.get("rendererAction").and_then(Value::as_str) == Some("copy"))
+        .then(|| {
+            result
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .flatten()
+}
+fn server_glyph(cmd: &ServerCommand) -> PaletteGlyph {
+    if let Some(target) = &cmd.target {
+        match target.kind.as_str() {
+            "process" => return PaletteGlyph::Terminal,
+            "worktree" => return PaletteGlyph::Worktree,
+            "project" => return PaletteGlyph::Folder,
+            "agent" => return PaletteGlyph::GoTo,
+            _ => {}
+        }
+    }
+    let id = cmd.id.as_str();
+    if id.starts_with("process:rename") {
+        PaletteGlyph::Rename
+    } else if id.starts_with("renderer:copy") {
+        PaletteGlyph::Copy
+    } else if id.starts_with("process:close") || id.starts_with("worktree:abandon") {
+        PaletteGlyph::Close
+    } else if id.starts_with("process:stop") || id.starts_with("integrated:interrupt") {
+        PaletteGlyph::Stop
+    } else if id.starts_with("process:restart") || id.starts_with("integrated:restart") {
+        PaletteGlyph::Restart
+    } else if id.starts_with("timer:") {
+        PaletteGlyph::Timer
+    } else if id.starts_with("worktree:") {
+        PaletteGlyph::Worktree
+    } else if id.starts_with("history:") {
+        PaletteGlyph::History
+    } else if id.starts_with("renderer:settings") {
+        PaletteGlyph::Settings
+    } else if id.starts_with("renderer:usage") {
+        PaletteGlyph::Usage
+    } else if id.starts_with("renderer:routines") {
+        PaletteGlyph::Routines
+    } else if id.contains("terminal") || id.starts_with("spawn:process") {
+        PaletteGlyph::Terminal
+    } else if id.contains("project") {
+        PaletteGlyph::Folder
+    } else {
+        PaletteGlyph::Arrow
+    }
+}
+
 impl AppState {
     // ── Command palette ────────────────────────────────────────────────────
 
@@ -623,7 +995,7 @@ impl AppState {
         p.highlighted = 0;
         p.armed = None;
         p.error = None;
-        p.page = PalettePage::Root;
+        p.pages.clear();
         p.root_query.clear();
         p.root_highlighted = 0;
         self.nav.popover = None;
@@ -634,39 +1006,61 @@ impl AppState {
         let p = &mut self.nav.palette;
         p.open = false;
         p.armed = None;
-        p.page = PalettePage::Root;
+        p.pages.clear();
     }
 
-    /// Drill into `page`, remembering the catalogue's query and highlight. A list of choices
-    /// opens on the current one; an entry page starts from its current value.
+    /// Drill into `page`, remembering the open page's query and highlight. A list of choices
+    /// opens on the current one; an entry page starts from its current value, selected.
     pub fn palette_push(&mut self, page: PalettePage) {
         let value = match &page {
             PalettePage::Rename => self
                 .palette_current_session()
                 .map(|s| s.title.clone())
                 .unwrap_or_default(),
+            PalettePage::Entry(entry) => entry.value.clone(),
             _ => String::new(),
         };
+        let current = matches!(
+            &page,
+            PalettePage::Selector { .. } | PalettePage::LaunchField(_)
+        )
+        .then(|| self.palette_page_rows(&page).iter().position(|r| r.current))
+        .flatten();
         let p = &mut self.nav.palette;
-        p.root_query = p.query.text.clone();
-        p.root_highlighted = p.highlighted;
+        let (query, highlighted) = (p.query.text.clone(), p.highlighted);
+        match p.pages.last_mut() {
+            Some(top) => {
+                top.1 = query;
+                top.2 = highlighted;
+            }
+            None => {
+                p.root_query = query;
+                p.root_highlighted = highlighted;
+            }
+        }
+        p.pages.push((page, String::new(), 0));
         p.query = TextEdit::new(&value);
-        p.page = page;
+        if !value.is_empty() {
+            // `queryInput.value?.select()`: typing replaces the value the page started from.
+            p.query.set_selection(0, value.len());
+        }
         p.armed = None;
         p.error = None;
-        let current = self.palette_visible().iter().position(|r| r.current);
-        self.nav.palette.highlighted = current.unwrap_or(0);
+        p.highlighted = current.unwrap_or(0);
     }
 
-    /// Back to the catalogue, with its query and highlight as they were.
+    /// Back one page, with its query and highlight as they were.
     pub fn palette_pop(&mut self) {
         let p = &mut self.nav.palette;
-        if p.page == PalettePage::Root {
+        if p.pages.pop().is_none() {
             return;
         }
-        p.page = PalettePage::Root;
-        p.query = TextEdit::new(&p.root_query);
-        p.highlighted = p.root_highlighted;
+        let (query, highlighted) = match p.pages.last_mut() {
+            Some(top) => (top.1.clone(), top.2),
+            None => (p.root_query.clone(), p.root_highlighted),
+        };
+        p.query = TextEdit::new(&query);
+        p.highlighted = highlighted;
         p.armed = None;
         p.error = None;
         self.clamp_palette_highlight();
@@ -693,7 +1087,10 @@ impl AppState {
         query.push(format!("active_tab={}", self.palette_tab_name()));
         if self.tab == Tab::Conversation {
             if let Some(sess) = self.active_session() {
-                query.push(format!("active_session_id={}", url_encode_component(&sess.id)));
+                query.push(format!(
+                    "active_session_id={}",
+                    url_encode_component(&sess.id)
+                ));
                 query.push(format!(
                     "active_process_id={}",
                     url_encode_component(&sess.process_id)
@@ -705,9 +1102,13 @@ impl AppState {
                 query.push(format!("active_terminal_id={}", url_encode_component(pty)));
             }
         }
-        self.nav.palette.loading = true;
+        // A previous project's commands must never run in the current context.
+        let palette = &mut self.nav.palette;
+        palette.server_commands.clear();
+        palette.list_generation = palette.list_generation.wrapping_add(1);
+        palette.loading = true;
         net.send(NetCommand::HttpGet {
-            id: PALETTE_LIST_ID.into(),
+            id: format!("{PALETTE_LIST_ID}{}", palette.list_generation),
             path: format!("/api/commands?{}", query.join("&")),
         });
     }
@@ -754,7 +1155,14 @@ impl AppState {
         error: Option<String>,
     ) {
         match id {
-            PALETTE_LIST_ID => {
+            id if id.starts_with(PALETTE_LIST_ID) => {
+                if id
+                    .strip_prefix(PALETTE_LIST_ID)
+                    .and_then(|n| n.parse().ok())
+                    != Some(self.nav.palette.list_generation)
+                {
+                    return;
+                }
                 self.nav.palette.loading = false;
                 if !ok {
                     self.nav.palette.error =
@@ -775,21 +1183,76 @@ impl AppState {
                 }
                 let Some(result) = result else { return };
                 if let Some(nav) = result.get("navigate") {
-                    let project = nav.get("projectId").and_then(Value::as_str);
-                    let session = nav.get("sessionId").and_then(Value::as_str);
-                    if let Some(pid) = project {
-                        if self.selected_project_id.as_deref() != Some(pid) {
-                            self.select_project(pid);
-                        }
-                    }
-                    if let Some(sid) = session {
-                        self.select_session(sid);
-                    }
+                    self.apply_palette_navigate(nav);
                 }
                 if result.get("refresh").and_then(Value::as_bool) == Some(true) {
                     self.request_workbench_sync(false);
                 }
+                if result.get("rendererAction").and_then(Value::as_str) == Some("settings") {
+                    self.open_settings(super::settings::SettingsSection::LookAndFeel);
+                }
+                if result.get("rendererAction").and_then(Value::as_str) == Some("copy")
+                    && let Some(text) = result.get("text").and_then(Value::as_str)
+                {
+                    self.nav.palette.pending_copy = Some(text.to_owned());
+                }
             }
+            _ => {}
+        }
+    }
+
+    /// A `CommandRunResult.navigate`: open the project, then the tab, terminal, agent or
+    /// process it names.
+    fn apply_palette_navigate(&mut self, nav: &Value) {
+        if let Some(pid) = nav.get("projectId").and_then(Value::as_str) {
+            if self.selected_project_id.as_deref() != Some(pid) {
+                self.select_project(pid);
+            }
+        }
+        if let Some(tab) = nav.get("tab").and_then(Value::as_str) {
+            self.open_palette_tab(tab);
+        }
+        if let Some(sid) = nav.get("sessionId").and_then(Value::as_str) {
+            self.select_session(sid);
+        }
+        if let Some(pty) = nav.get("terminalProcessId").and_then(Value::as_str) {
+            self.select_pty(pty);
+        }
+        if let Some(process_id) = nav.get("processId").and_then(Value::as_str) {
+            // A process row's ID is not a PTY ID: navigate through the process's terminal.
+            if let Some(pty) = self
+                .processes
+                .iter()
+                .find(|p| p.id == process_id)
+                .map(|p| p.pty_process_id.clone())
+            {
+                self.select_pty(&pty);
+            }
+        }
+    }
+
+    /// A project page or app tab named by a command's `navigate.tab`.
+    fn open_palette_tab(&mut self, tab: &str) {
+        let page = match tab {
+            "todos" => Some(ProjectPageKind::Todos),
+            "scratchpads" => Some(ProjectPageKind::Scratchpads),
+            "worktrees" => Some(ProjectPageKind::Worktrees),
+            "history" => Some(ProjectPageKind::History),
+            "media" => Some(ProjectPageKind::Media),
+            _ => None,
+        };
+        if let Some(page) = page {
+            self.context.page = page;
+            self.open_tab(Tab::ProjectPages);
+            return;
+        }
+        match tab {
+            "settings" => self.open_settings(super::settings::SettingsSection::LookAndFeel),
+            "routines" => self.open_routines_list(),
+            "usage" => self.open_tab(Tab::Usage),
+            "bots" => self.open_tab(Tab::Bots),
+            "agents" => self.open_tab(Tab::Conversation),
+            "terminals" => self.open_tab(Tab::Terminal),
             _ => {}
         }
     }
@@ -801,87 +1264,166 @@ impl AppState {
         let current = (self.tab == Tab::Conversation)
             .then(|| self.active_session())
             .flatten();
+        let row = |id: String,
+                   label: &str,
+                   section: PaletteSection,
+                   glyph: PaletteGlyph,
+                   action: PaletteAction| PaletteRow {
+            id,
+            label: label.into(),
+            hint: None,
+            hint_below: false,
+            section,
+            glyph,
+            drills: false,
+            actions: false,
+            current: false,
+            primary: None,
+            confirmation: None,
+            action,
+        };
 
         if let Some(sess) = current {
-            if matches!(sess.activity.as_str(), "working" | "thinking") {
-                rows.push(PaletteRow {
-                    id: format!("integrated:interrupt:{}", sess.process_id),
-                    label: "Stop response".into(),
-                    hint: None,
-                    hint_below: false,
-                    section: PaletteSection::Current,
-                    glyph: PaletteGlyph::Stop,
-                    drills: false,
-                    current: false,
-                    action: PaletteAction::StopResponse,
-                });
+            // Vue's `RESPONDING`: working, thinking, a permission prompt, or a question.
+            let responding = matches!(
+                sess.activity.as_str(),
+                "working" | "thinking" | "permission" | "question"
+            );
+            if responding {
+                rows.push(row(
+                    format!("integrated:interrupt:{}", sess.process_id),
+                    "Stop response",
+                    PaletteSection::Current,
+                    PaletteGlyph::Stop,
+                    PaletteAction::StopResponse,
+                ));
+            }
+            // A top-level agent resumes its conversation in a new process (`integrated:restart`).
+            if sess.parent_id.is_none() {
+                let mut restart = row(
+                    format!("integrated:restart:{}", sess.process_id),
+                    "Restart agent",
+                    PaletteSection::Current,
+                    PaletteGlyph::Restart,
+                    PaletteAction::RestartAgent,
+                );
+                restart.hint = Some("Resume this conversation in a new process".into());
+                if responding {
+                    restart.confirmation = Some(palette_confirmation_text(
+                        "This agent is responding, and restarting stops it.",
+                        Some("restart it"),
+                    ));
+                }
+                rows.push(restart);
             }
             if let Some(wt) = self
                 .worktrees
                 .iter()
                 .find(|w| Some(&w.id) == self.selected_worktree_id.as_ref())
             {
-                rows.push(PaletteRow {
-                    id: format!("renderer:review:{}", sess.id),
-                    label: "Review changes".into(),
-                    hint: Some(wt.branch.rsplit('/').next().unwrap_or(&wt.branch).to_owned()),
-                    hint_below: false,
-                    section: PaletteSection::Current,
-                    glyph: PaletteGlyph::Review,
-                    drills: false,
-                    current: false,
-                    action: PaletteAction::ReviewChanges,
-                });
+                let mut review = row(
+                    format!("renderer:review:{}", sess.id),
+                    "Review changes",
+                    PaletteSection::Current,
+                    PaletteGlyph::Review,
+                    PaletteAction::ReviewChanges,
+                );
+                review.hint = Some(
+                    wt.branch
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&wt.branch)
+                        .to_owned(),
+                );
+                rows.push(review);
             }
-            rows.push(PaletteRow {
-                id: format!("renderer:session-context:{}", sess.id),
-                label: "Open session context".into(),
-                hint: Some("Worktrees, todos, scratchpads, and links".into()),
-                hint_below: false,
-                section: PaletteSection::Current,
-                glyph: PaletteGlyph::SessionContext,
-                drills: false,
-                current: false,
-                action: PaletteAction::ToggleSessionContext,
-            });
+            let mut context = row(
+                format!("renderer:session-context:{}", sess.id),
+                "Open session context",
+                PaletteSection::Current,
+                PaletteGlyph::SessionContext,
+                PaletteAction::ToggleSessionContext,
+            );
+            context.hint = Some("Worktrees, todos, scratchpads, and links".into());
+            rows.push(context);
             rows.extend(self.palette_session_rows(sess));
         }
 
         if project_id.is_some() {
-            rows.push(PaletteRow {
-                id: "renderer:new-conversation".into(),
-                label: "New conversation".into(),
-                hint: None,
-                hint_below: false,
-                section: PaletteSection::Create,
-                glyph: PaletteGlyph::NewConversation,
-                drills: false,
-                current: false,
-                action: PaletteAction::NewConversation,
+            rows.push(row(
+                "renderer:new-conversation".into(),
+                "New conversation",
+                PaletteSection::Create,
+                PaletteGlyph::NewConversation,
+                PaletteAction::NewConversation,
+            ));
+            let mut launch = row(
+                "page:launch".into(),
+                "Launch agent…",
+                PaletteSection::Create,
+                PaletteGlyph::Rocket,
+                PaletteAction::OpenLaunch,
+            );
+            launch.hint = Some(harness_label(self.shell.launch_harness.as_str()).into());
+            launch.drills = true;
+            rows.push(launch);
+            // Saved conversations resume in place or beside the open agent.
+            let mut conversations = row(
+                "page:conversations".into(),
+                "Resume conversation…",
+                PaletteSection::Create,
+                PaletteGlyph::History,
+                PaletteAction::OpenConversations,
+            );
+            conversations.hint = Some(match self.context.history.len() {
+                0 => "Saved conversations".into(),
+                1 => "1 recent".into(),
+                n => format!("{n} recent"),
             });
-            rows.push(PaletteRow {
-                id: "page:launch".into(),
-                label: "Launch agent…".into(),
-                hint: Some(harness_label(self.shell.launch_harness.as_str()).into()),
-                hint_below: false,
-                section: PaletteSection::Create,
-                glyph: PaletteGlyph::Rocket,
-                drills: false,
-                current: false,
-                action: PaletteAction::NewConversation,
-            });
+            conversations.drills = true;
+            rows.push(conversations);
+            for (id, label, placeholder, kind) in [
+                (
+                    "renderer:todo-create",
+                    "New todo",
+                    "What needs doing?",
+                    PaletteEntryKind::Todo,
+                ),
+                (
+                    "renderer:scratchpad-create",
+                    "New scratchpad",
+                    "Scratchpad title",
+                    PaletteEntryKind::Scratchpad,
+                ),
+            ] {
+                let mut new = row(
+                    id.into(),
+                    label,
+                    PaletteSection::Create,
+                    if kind == PaletteEntryKind::Todo {
+                        PaletteGlyph::Todo
+                    } else {
+                        PaletteGlyph::Scratchpad
+                    },
+                    PaletteAction::OpenEntry(PaletteEntry {
+                        command: id.into(),
+                        title: label.into(),
+                        placeholder: placeholder.into(),
+                        kind,
+                        value: String::new(),
+                    }),
+                );
+                new.drills = true;
+                rows.push(new);
+            }
         }
-        rows.push(PaletteRow {
-            id: "renderer:project-create".into(),
-            label: "New project".into(),
-            hint: None,
-            hint_below: false,
-            section: PaletteSection::Create,
-            glyph: PaletteGlyph::Folder,
-            drills: false,
-            current: false,
-            action: PaletteAction::NewProject,
-        });
+        rows.push(row(
+            "renderer:project-create".into(),
+            "New project",
+            PaletteSection::Create,
+            PaletteGlyph::Folder,
+            PaletteAction::NewProject,
+        ));
 
         if let Some(pid) = &project_id {
             for (label, kind, glyph) in [
@@ -903,54 +1445,73 @@ impl AppState {
                 ),
                 ("Media", ProjectPageKind::Media, PaletteGlyph::Media),
             ] {
-                rows.push(PaletteRow {
-                    id: format!("navigate:project-tab:{pid}:{}", label.to_lowercase()),
-                    label: label.into(),
-                    hint: None,
-                    hint_below: false,
-                    section: PaletteSection::Navigation,
+                rows.push(row(
+                    format!("navigate:project-tab:{pid}:{}", label.to_lowercase()),
+                    label,
+                    PaletteSection::Navigation,
                     glyph,
-                    drills: false,
-                    current: false,
-                    action: PaletteAction::ProjectPage(kind),
-                });
+                    PaletteAction::ProjectPage(kind),
+                ));
             }
         }
+        rows.push(row(
+            "renderer:usage".into(),
+            "Usage",
+            PaletteSection::Navigation,
+            PaletteGlyph::Usage,
+            PaletteAction::OpenUsage,
+        ));
+        rows.push(row(
+            "renderer:routines".into(),
+            "Scheduled",
+            PaletteSection::Navigation,
+            PaletteGlyph::Routines,
+            PaletteAction::OpenRoutines,
+        ));
+        rows.push(row(
+            "renderer:settings".into(),
+            "Settings",
+            PaletteSection::Navigation,
+            PaletteGlyph::Settings,
+            PaletteAction::OpenSettings,
+        ));
 
         for sess in self.sessions.iter().filter(|s| {
             project_id.as_deref().is_none_or(|pid| s.project_id == pid)
                 && current.is_none_or(|c| c.id != s.id)
         }) {
-            rows.push(PaletteRow {
-                id: format!("goto:{}", sess.id),
-                label: sess.title.clone(),
-                hint: Some(session_subject(sess)),
-                hint_below: true,
-                section: PaletteSection::Agents,
-                glyph: PaletteGlyph::Harness(sess.harness.clone()),
-                drills: false,
-                current: false,
-                action: PaletteAction::GotoSession(sess.id.clone()),
-            });
+            let mut agent = row(
+                format!("goto:{}", sess.id),
+                &sess.title,
+                PaletteSection::Agents,
+                PaletteGlyph::Harness(sess.harness.clone()),
+                PaletteAction::GotoSession(sess.id.clone()),
+            );
+            agent.hint = Some(session_subject(sess));
+            agent.hint_below = true;
+            rows.push(agent);
         }
 
-        for proc in self
-            .processes
-            .iter()
-            .filter(|p| project_id.as_deref().is_none_or(|pid| p.project_id == pid))
-        {
-            rows.push(PaletteRow {
-                id: format!("navigate:process:{}", proc.id),
-                label: proc.name.clone(),
-                hint: (!proc.command.is_empty() && proc.command != proc.name)
-                    .then(|| proc.command.clone()),
-                hint_below: true,
-                section: PaletteSection::Processes,
-                glyph: PaletteGlyph::Terminal,
-                drills: false,
-                current: false,
-                action: PaletteAction::GotoTerminal(proc.pty_process_id.clone()),
-            });
+        // The server lists process and worktree rows with their actions, so the local list only
+        // stands in offline, when there is no catalogue to read.
+        if self.nav.palette.server_commands.is_empty() {
+            for proc in self
+                .processes
+                .iter()
+                .filter(|p| project_id.as_deref().is_none_or(|pid| p.project_id == pid))
+            {
+                let mut process = row(
+                    format!("navigate:process:{}", proc.id),
+                    &proc.name,
+                    PaletteSection::Processes,
+                    PaletteGlyph::Terminal,
+                    PaletteAction::GotoTerminal(proc.pty_process_id.clone()),
+                );
+                process.hint = (!proc.command.is_empty() && proc.command != proc.name)
+                    .then(|| proc.command.clone());
+                process.hint_below = true;
+                rows.push(process);
+            }
         }
 
         for project in self
@@ -958,47 +1519,68 @@ impl AppState {
             .iter()
             .filter(|p| project_id.as_deref() != Some(p.id.as_str()))
         {
-            rows.push(PaletteRow {
-                id: format!("navigate:project:{}", project.id),
-                label: project.name.clone(),
-                hint: Some(match &project.host {
-                    Some(host) => format!("{} · on {host}", project.path),
-                    None => project.path.clone(),
-                }),
-                hint_below: true,
-                section: PaletteSection::Projects,
-                glyph: PaletteGlyph::Folder,
-                drills: false,
-                current: false,
-                action: PaletteAction::GotoProject(project.id.clone()),
+            let mut project_row = row(
+                format!("navigate:project:{}", project.id),
+                &project.name,
+                PaletteSection::Projects,
+                PaletteGlyph::Folder,
+                PaletteAction::GotoProject(project.id.clone()),
+            );
+            project_row.hint = Some(match &project.host {
+                Some(host) => format!("{} · on {host}", project.path),
+                None => project.path.clone(),
             });
+            project_row.hint_below = true;
+            rows.push(project_row);
         }
 
-        // Backend rows the server offers here, such as Restart or Quit. Navigate, renderer,
-        // page and text-entry rows have local equivalents above.
+        // Rows the server offers here: processes, worktrees, and Create rows. A row's page
+        // takes its value (such as a process name) or lists its further actions.
+        let typed = !self.nav.palette.query.text.trim().is_empty();
         let known: HashSet<String> = rows.iter().map(|r| r.id.clone()).collect();
         for cmd in &self.nav.palette.server_commands {
-            if cmd.kind != "backend" || cmd.input.is_some() || known.contains(&cmd.id) {
+            if known.contains(&cmd.id)
+                || (cmd.search_only && !typed)
+                // The client's own project rows and destinations it does not have.
+                || cmd.id.starts_with("navigate:project:")
+                || matches!(cmd.id.as_str(), "renderer:workspace-search" | "renderer:quit")
+            {
                 continue;
             }
-            rows.push(PaletteRow {
-                id: cmd.id.clone(),
-                label: cmd.label.clone(),
-                hint: cmd.hint.clone().or_else(|| cmd.primary.clone()),
-                hint_below: cmd.target.is_some(),
-                section: PaletteSection::from_group(&cmd.group),
-                glyph: if cmd.target.as_ref().is_some_and(|t| t.kind == "process") {
-                    PaletteGlyph::Terminal
-                } else {
-                    PaletteGlyph::Arrow
+            // A row's input drills into an entry page; further actions open with Tab. A page
+            // row (`kind: page`) opens its actions on Enter, and so does Vue's.
+            let page_row = cmd.kind == "page" && !cmd.actions.is_empty();
+            let drills = cmd.input.is_some() || page_row;
+            let action = match (&cmd.input, page_row) {
+                (Some(input), _) => {
+                    PaletteAction::OpenEntry(palette_entry(input, &cmd.id, &cmd.label))
+                }
+                (None, true) => PaletteAction::OpenActions {
+                    command: cmd.id.clone(),
+                    title: cmd.label.trim_end_matches('…').to_owned(),
                 },
-                drills: false,
-                current: false,
-                action: PaletteAction::Server {
+                (None, false) => PaletteAction::Server {
                     id: cmd.id.clone(),
                     confirmation: cmd.confirmation.clone(),
                 },
-            });
+            };
+            let mut server_row = row(
+                cmd.id.clone(),
+                &cmd.label,
+                PaletteSection::from_group(&cmd.group),
+                server_glyph(cmd),
+                action,
+            );
+            server_row.hint = cmd.hint.clone();
+            server_row.hint_below = cmd.target.is_some();
+            server_row.drills = drills;
+            server_row.actions = !cmd.actions.is_empty();
+            server_row.primary = cmd.primary.clone();
+            server_row.confirmation = cmd
+                .confirmation
+                .as_ref()
+                .map(|text| palette_confirmation_text(text, cmd.confirm_verb.as_deref()));
+            rows.push(server_row);
         }
 
         // Stable sort by section keeps each section's rows together, as the Vue catalogue does.
@@ -1021,18 +1603,27 @@ impl AppState {
     /// process ID and Close agent.
     fn palette_session_rows(&self, sess: &SessionEntry) -> Vec<PaletteRow> {
         let mut rows = Vec::new();
-        let row = |id: String, label: &str, hint: Option<String>, glyph, drills, action| PaletteRow {
-            id,
-            label: label.into(),
-            hint,
-            hint_below: false,
-            section: PaletteSection::Current,
-            glyph,
-            drills,
-            current: false,
-            action,
-        };
-        for selector in self.conversation.selectors().iter().filter(|s| s.options.len() > 1) {
+        let row =
+            |id: String, label: &str, hint: Option<String>, glyph, drills, action| PaletteRow {
+                id,
+                label: label.into(),
+                hint,
+                hint_below: false,
+                section: PaletteSection::Current,
+                glyph,
+                drills,
+                actions: false,
+                current: false,
+                primary: None,
+                confirmation: None,
+                action,
+            };
+        for selector in self
+            .conversation
+            .selectors()
+            .iter()
+            .filter(|s| s.options.len() > 1)
+        {
             let hint = selector
                 .options
                 .iter()
@@ -1059,6 +1650,23 @@ impl AppState {
             false,
             PaletteAction::OpenRename,
         ));
+        // A live agent takes a delay timer that calls it back (`timer:set:<pid>`).
+        if !super::conversation::session_ended(&sess.status) {
+            rows.push(row(
+                format!("timer:set:{}", sess.process_id),
+                "Set timer…",
+                Some(sess.title.clone()),
+                PaletteGlyph::Timer,
+                true,
+                PaletteAction::OpenEntry(PaletteEntry {
+                    command: format!("timer:set:{}", sess.process_id),
+                    title: "Set timer".into(),
+                    placeholder: "Duration and message, like 10m check the build".into(),
+                    kind: PaletteEntryKind::Timer,
+                    value: String::new(),
+                }),
+            ));
+        }
         if let Some(parent) = sess
             .parent_id
             .as_deref()
@@ -1128,21 +1736,26 @@ impl AppState {
 
     /// The rows of the page the palette has drilled into.
     fn palette_page_rows(&self, page: &PalettePage) -> Vec<PaletteRow> {
-        let row = |id: String, label: String, hint: Option<String>, glyph, current, action| PaletteRow {
-            id,
-            label,
-            hint,
-            hint_below: false,
-            section: PaletteSection::Current,
-            glyph,
-            drills: false,
-            current,
-            action,
-        };
+        let row =
+            |id: String, label: String, hint: Option<String>, glyph, current, action| PaletteRow {
+                id,
+                label,
+                hint,
+                hint_below: false,
+                section: PaletteSection::Current,
+                glyph,
+                drills: false,
+                actions: false,
+                current,
+                primary: None,
+                confirmation: None,
+                action,
+            };
         match page {
             PalettePage::Root => Vec::new(),
             PalettePage::Selector { id, .. } => {
-                let Some(selector) = self.conversation.selectors().iter().find(|s| &s.id == id) else {
+                let Some(selector) = self.conversation.selectors().iter().find(|s| &s.id == id)
+                else {
                     return Vec::new();
                 };
                 selector
@@ -1197,13 +1810,357 @@ impl AppState {
                     })
                     .collect()
             }
+            PalettePage::Launch => self.palette_launch_rows(),
+            PalettePage::LaunchField(field) => self.palette_launch_field_rows(*field),
+            PalettePage::Conversations => self
+                .context
+                .history
+                .iter()
+                .take(20)
+                .map(|entry| {
+                    let harness = harness_label(&entry.provider);
+                    let messages = entry.message_count;
+                    PaletteRow {
+                        hint_below: true,
+                        ..row(
+                            format!("history:resume:{}", entry.id),
+                            entry.display_title(),
+                            Some(if messages > 0 {
+                                format!("{harness} · {messages} messages")
+                            } else {
+                                harness.to_owned()
+                            }),
+                            PaletteGlyph::History,
+                            false,
+                            PaletteAction::ResumeConversation(entry.id.clone()),
+                        )
+                    }
+                })
+                .collect(),
+            PalettePage::Actions { command, .. } => {
+                let Some(opened) = self
+                    .nav
+                    .palette
+                    .server_commands
+                    .iter()
+                    .find(|cmd| &cmd.id == command)
+                else {
+                    return Vec::new();
+                };
+                opened
+                    .actions
+                    .iter()
+                    .map(|action| {
+                        let mut item = row(
+                            action.id.clone(),
+                            action.label.clone(),
+                            action.hint.clone(),
+                            server_glyph(action),
+                            false,
+                            match &action.input {
+                                Some(input) => PaletteAction::OpenEntry(palette_entry(
+                                    input,
+                                    &action.id,
+                                    &action.label,
+                                )),
+                                None => match copy_text(action) {
+                                    Some(text) => PaletteAction::Copy(text),
+                                    None => PaletteAction::Server {
+                                        id: action.id.clone(),
+                                        confirmation: action.confirmation.clone(),
+                                    },
+                                },
+                            },
+                        );
+                        item.section = PaletteSection::from_group(&action.group);
+                        item.drills = action.input.is_some();
+                        item.primary = action.primary.clone();
+                        item.confirmation = action.confirmation.as_ref().map(|text| {
+                            palette_confirmation_text(text, action.confirm_verb.as_deref())
+                        });
+                        item
+                    })
+                    .collect()
+            }
+            PalettePage::Entry(entry) => self.palette_entry_rows(entry),
+        }
+    }
+
+    /// `Launch agent…`: the launch, then the settings it uses (`launchPageCommands`).
+    fn palette_launch_rows(&self) -> Vec<PaletteRow> {
+        let harness = self.shell.launch_harness;
+        let profile = self
+            .settings
+            .selected_launch_profile(harness, self.shell.launch_preset);
+        let row = |id: String, label: String, hint: Option<String>, glyph, action| PaletteRow {
+            id,
+            label,
+            hint,
+            hint_below: false,
+            section: PaletteSection::Create,
+            glyph,
+            drills: true,
+            actions: false,
+            current: false,
+            primary: None,
+            confirmation: None,
+            action,
+        };
+        let mut go = row(
+            "launch:go".into(),
+            format!("Launch {}", harness_label(harness.as_str())),
+            (!self.nav.palette.query.text.trim().is_empty())
+                .then(|| "With this first message".into()),
+            PaletteGlyph::Rocket,
+            PaletteAction::LaunchAgent,
+        );
+        go.drills = false;
+        vec![
+            go,
+            row(
+                "launch:field:harness".into(),
+                "Agent".into(),
+                Some(harness_label(harness.as_str()).to_owned()),
+                PaletteGlyph::Harness(harness.as_str().to_owned()),
+                PaletteAction::OpenLaunchField(PaletteLaunchField::Harness),
+            ),
+            row(
+                "launch:field:presetId".into(),
+                "Preset".into(),
+                Some(profile.name.clone()),
+                PaletteGlyph::Selector("preset".into()),
+                PaletteAction::OpenLaunchField(PaletteLaunchField::Preset),
+            ),
+            row(
+                "launch:field:worktreeId".into(),
+                "Runs in".into(),
+                Some(self.palette_launch_worktree_label()),
+                PaletteGlyph::Worktree,
+                PaletteAction::OpenLaunchField(PaletteLaunchField::Worktree),
+            ),
+        ]
+    }
+
+    fn palette_launch_worktree_label(&self) -> String {
+        match &self.shell.launch_worktree {
+            Some(id) => self
+                .worktrees
+                .iter()
+                .find(|w| &w.id == id)
+                .map(|w| w.branch.rsplit('/').next().unwrap_or(&w.branch).to_owned())
+                .unwrap_or_else(|| "Project directory".into()),
+            None => "Project directory".into(),
+        }
+    }
+
+    /// One launch setting's choices: the available agents, their presets, or the project's
+    /// worktrees (`launchHarnesses`, `launchPresets`, `launchWorktrees`).
+    fn palette_launch_field_rows(&self, field: PaletteLaunchField) -> Vec<PaletteRow> {
+        let row =
+            |id: String, label: String, hint: Option<String>, glyph, current, action| PaletteRow {
+                id,
+                label,
+                hint,
+                hint_below: false,
+                section: PaletteSection::Create,
+                glyph,
+                drills: false,
+                actions: false,
+                current,
+                primary: None,
+                confirmation: None,
+                action,
+            };
+        let harness = self.shell.launch_harness;
+        match field {
+            PaletteLaunchField::Harness => self
+                .launch_harnesses()
+                .into_iter()
+                .map(|candidate| {
+                    row(
+                        format!("launch:set:harness:{}", candidate.as_str()),
+                        harness_label(candidate.as_str()).to_owned(),
+                        None,
+                        PaletteGlyph::Harness(candidate.as_str().to_owned()),
+                        candidate == harness,
+                        PaletteAction::ChooseHarness(candidate),
+                    )
+                })
+                .collect(),
+            PaletteLaunchField::Preset => self
+                .launch_profiles(harness)
+                .into_iter()
+                .enumerate()
+                .map(|(index, profile)| {
+                    let hint = [profile.model.clone(), profile.reasoning.clone()]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    row(
+                        format!("launch:set:presetId:{index}"),
+                        profile.name,
+                        (!hint.is_empty()).then_some(hint),
+                        PaletteGlyph::None,
+                        index == self.shell.launch_preset,
+                        PaletteAction::ChoosePreset(index),
+                    )
+                })
+                .collect(),
+            PaletteLaunchField::Worktree => {
+                let project = self.selected_project_id.as_deref();
+                let mut rows = vec![row(
+                    "launch:set:worktreeId:".into(),
+                    "Project directory".into(),
+                    None,
+                    PaletteGlyph::Folder,
+                    self.shell.launch_worktree.is_none(),
+                    PaletteAction::ChooseWorktree(None),
+                )];
+                rows.extend(
+                    self.worktrees
+                        .iter()
+                        .filter(|w| project.is_none_or(|pid| w.project_id == pid))
+                        .map(|w| {
+                            row(
+                                format!("launch:set:worktreeId:{}", w.id),
+                                w.branch.rsplit('/').next().unwrap_or(&w.branch).to_owned(),
+                                Some(w.path.clone()),
+                                PaletteGlyph::Worktree,
+                                self.shell.launch_worktree.as_deref() == Some(w.id.as_str()),
+                                PaletteAction::ChooseWorktree(Some(w.id.clone())),
+                            )
+                        }),
+                );
+                rows
+            }
+        }
+    }
+
+    /// A page that takes a value (`entryCommands`): the rows say what Enter does with it.
+    fn palette_entry_rows(&self, entry: &PaletteEntry) -> Vec<PaletteRow> {
+        let text = self.nav.palette.query.text.trim().to_owned();
+        let row = |id: &str, label: String, hint: Option<String>, glyph, action| PaletteRow {
+            id: id.into(),
+            label,
+            hint,
+            hint_below: false,
+            section: PaletteSection::Current,
+            glyph,
+            drills: false,
+            actions: false,
+            current: false,
+            primary: None,
+            confirmation: None,
+            action,
+        };
+        match entry.kind {
+            PaletteEntryKind::Timer => {
+                if text.is_empty() {
+                    return TIMER_PRESETS
+                        .iter()
+                        .map(|(duration, label)| {
+                            row(
+                                &format!("timer:set:{duration}"),
+                                (*label).into(),
+                                None,
+                                PaletteGlyph::None,
+                                PaletteAction::TimerPreset((*duration).into()),
+                            )
+                        })
+                        .collect();
+                }
+                let (duration, message) = match text.split_once(char::is_whitespace) {
+                    Some((duration, message)) => (duration, message.trim()),
+                    None => (text.as_str(), ""),
+                };
+                match parse_duration_seconds(duration) {
+                    Some(seconds) if seconds > 0.0 => vec![row(
+                        "timer:set",
+                        format!("Set timer for {}", describe_duration(seconds)),
+                        Some(if message.is_empty() {
+                            "Sends the default reminder".into()
+                        } else {
+                            format!("Sends “{message}”")
+                        }),
+                        PaletteGlyph::Timer,
+                        PaletteAction::SubmitEntry,
+                    )],
+                    _ => vec![row(
+                        "timer:set",
+                        "Set timer".into(),
+                        Some("Start with a duration, like 10m".into()),
+                        PaletteGlyph::Timer,
+                        PaletteAction::SubmitEntry,
+                    )],
+                }
+            }
+            PaletteEntryKind::Process => vec![
+                row(
+                    "process:run",
+                    if text.is_empty() {
+                        "Run a command".into()
+                    } else {
+                        format!("Run “{text}”")
+                    },
+                    None,
+                    PaletteGlyph::Terminal,
+                    PaletteAction::SubmitEntry,
+                ),
+                row(
+                    "process:run-restart",
+                    if text.is_empty() {
+                        "Run and relaunch on exit".into()
+                    } else {
+                        format!("Run “{text}” and relaunch on exit")
+                    },
+                    None,
+                    PaletteGlyph::Restart,
+                    PaletteAction::SubmitEntryRestart,
+                ),
+            ],
+            kind => {
+                let label = if text.is_empty() {
+                    entry.title.clone()
+                } else {
+                    match (kind, entry.command.as_str()) {
+                        (PaletteEntryKind::Todo, _) => format!("Create todo “{text}”"),
+                        (PaletteEntryKind::Scratchpad, _) => {
+                            format!("Create scratchpad “{text}”")
+                        }
+                        (_, command) if command.starts_with("process:rename:") => {
+                            format!("Rename to “{text}”")
+                        }
+                        (_, command) if command.starts_with("worktree:create") => {
+                            format!("Create worktree “{text}”")
+                        }
+                        (_, command) if command.starts_with("worktree:link") => {
+                            format!("Link {text}")
+                        }
+                        _ => format!("{} “{text}”", entry.verb()),
+                    }
+                };
+                vec![row(
+                    "entry:submit",
+                    label,
+                    None,
+                    if kind == PaletteEntryKind::Todo {
+                        PaletteGlyph::Todo
+                    } else if kind == PaletteEntryKind::Scratchpad {
+                        PaletteGlyph::Scratchpad
+                    } else {
+                        PaletteGlyph::Rename
+                    },
+                    PaletteAction::SubmitEntry,
+                )]
+            }
         }
     }
 
     /// Rows matching the current query, ranked; unfiltered rows keep section order. A page
     /// lists its own rows, filtered unless it takes an entry.
     pub fn palette_visible(&self) -> Vec<PaletteRow> {
-        let page = &self.nav.palette.page;
+        let page = self.nav.palette.page();
         let query = if page.is_entry() {
             String::new()
         } else {
@@ -1229,7 +2186,7 @@ impl AppState {
     /// rows, like a page's, set their settings and Close apart behind a divider.
     pub fn palette_groups(&self) -> Vec<PaletteGroup> {
         let rows = self.palette_visible();
-        let page = &self.nav.palette.page;
+        let page = self.nav.palette.page();
         let filtered = !page.is_entry() && !self.nav.palette.query.text.trim().is_empty();
         if filtered {
             return vec![PaletteGroup {
@@ -1257,7 +2214,10 @@ impl AppState {
             } else if same_section {
                 (None, true)
             } else if row.section == PaletteSection::Current {
-                (Some(current_title.clone().unwrap_or_else(|| "Current".into())), false)
+                (
+                    Some(current_title.clone().unwrap_or_else(|| "Current".into())),
+                    false,
+                )
             } else {
                 (Some(row.section.title().into()), false)
             };
@@ -1316,46 +2276,76 @@ impl AppState {
     }
 
     fn palette_run(&mut self, row: PaletteRow) {
-        if let PaletteAction::Server {
-            confirmation: Some(_),
-            ..
-        } = &row.action
+        if row.confirmation.is_some() && self.nav.palette.armed.as_deref() != Some(row.id.as_str())
         {
-            if self.nav.palette.armed.as_deref() != Some(row.id.as_str()) {
-                self.nav.palette.armed = Some(row.id.clone());
-                return;
-            }
+            self.nav.palette.armed = Some(row.id.clone());
+            return;
         }
-        match &row.action {
-            PaletteAction::OpenSelector { id, label } => {
-                self.palette_push(PalettePage::Selector {
-                    id: id.clone(),
-                    label: label.clone(),
-                });
+        // Pages and choices keep the palette open.
+        if self.palette_drill(&row.action) {
+            return;
+        }
+        match row.action.clone() {
+            PaletteAction::ChooseHarness(harness) => {
+                self.choose_launch_harness(harness);
+                self.nav.palette.armed = None;
+                self.palette_pop();
                 return;
             }
-            PaletteAction::OpenRename => {
-                self.palette_push(PalettePage::Rename);
+            PaletteAction::ChoosePreset(index) => {
+                self.shell.launch_preset = index;
+                self.nav.palette.armed = None;
+                self.palette_pop();
                 return;
             }
-            PaletteAction::OpenSubagents => {
-                self.palette_push(PalettePage::Subagents);
-                return;
-            }
-            PaletteAction::RenameAgent if self.nav.palette.query.text.trim().is_empty() => {
-                self.nav.palette.error = Some("Type a name.".into());
+            PaletteAction::ChooseWorktree(id) => {
+                self.shell.launch_worktree = id;
+                self.nav.palette.armed = None;
+                self.palette_pop();
                 return;
             }
             _ => {}
         }
-        let name = self.nav.palette.query.text.trim().to_owned();
+        let text = self.nav.palette.query.text.trim().to_owned();
+        let entry = self.nav.palette.entry().cloned();
+        if matches!(row.action, PaletteAction::RenameAgent) && text.is_empty() {
+            self.nav.palette.error = Some("Type a name.".into());
+            return;
+        }
+        // The hero's own launch needs a first message, so the palette's launch over it does too.
+        if matches!(row.action, PaletteAction::LaunchAgent)
+            && text.is_empty()
+            && self.tab == Tab::NewConversation
+        {
+            self.nav.palette.error = Some("Type a first message to launch from here.".into());
+            return;
+        }
+        if let Some(entry) = &entry
+            && matches!(
+                row.action,
+                PaletteAction::SubmitEntry | PaletteAction::SubmitEntryRestart
+            )
+        {
+            let valid = match entry.kind {
+                PaletteEntryKind::Timer => text
+                    .split_whitespace()
+                    .next()
+                    .and_then(parse_duration_seconds)
+                    .is_some_and(|seconds| seconds > 0.0),
+                _ => !text.is_empty(),
+            };
+            if !valid {
+                // Validate before closing so typos can be fixed inline.
+                self.nav.palette.error = Some(entry.required_error().into());
+                return;
+            }
+        }
         self.close_palette();
         match row.action {
-            PaletteAction::OpenSelector { .. }
-            | PaletteAction::OpenRename
-            | PaletteAction::OpenSubagents => {}
-            PaletteAction::Configure { selector, value } => self.configure_selector(&selector, &value),
-            PaletteAction::RenameAgent => self.palette_rename_agent(&name),
+            PaletteAction::Configure { selector, value } => {
+                self.configure_selector(&selector, &value)
+            }
+            PaletteAction::RenameAgent => self.palette_rename_agent(&text),
             PaletteAction::Copy(text) => self.nav.palette.pending_copy = Some(text),
             PaletteAction::CloseAgent(id) => self.ask_close_session(&id),
             PaletteAction::NewConversation => self.open_new_conversation(),
@@ -1375,52 +2365,193 @@ impl AppState {
             PaletteAction::GotoProject(id) => self.select_project(&id),
             PaletteAction::GotoTerminal(pty) => self.select_pty(&pty),
             PaletteAction::Server { id, confirmation } => {
-                if let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) {
-                    let mut input = Map::new();
-                    if confirmation.is_some() {
-                        input.insert("confirmed".into(), Value::Bool(true));
-                    }
-                    net.send(NetCommand::HttpPost {
-                        id: PALETTE_RUN_ID.into(),
-                        path: "/api/commands/run".into(),
-                        body: Some(json!({
-                            "id": id,
-                            "context": self.palette_context(),
-                            "input": input,
-                        })),
-                    });
+                self.palette_send_run(&id, confirmation.is_some());
+            }
+            PaletteAction::OpenSettings => {
+                self.open_settings(super::settings::SettingsSection::LookAndFeel);
+            }
+            PaletteAction::OpenUsage => self.open_tab(Tab::Usage),
+            PaletteAction::OpenRoutines => self.open_routines_list(),
+            PaletteAction::LaunchAgent => self.palette_launch_agent(&text),
+            PaletteAction::ResumeConversation(id) => {
+                self.palette_send_run(&format!("history:resume:{id}"), false);
+            }
+            PaletteAction::RestartAgent => self.restart_agent(),
+            PaletteAction::SubmitEntry => self.palette_submit_entry(entry.as_ref(), &text, false),
+            PaletteAction::SubmitEntryRestart => {
+                self.palette_submit_entry(entry.as_ref(), &text, true);
+            }
+            PaletteAction::TimerPreset(duration) => {
+                self.palette_set_timer(entry.as_ref(), &duration, "");
+            }
+            PaletteAction::OpenSelector { .. }
+            | PaletteAction::OpenRename
+            | PaletteAction::OpenSubagents
+            | PaletteAction::OpenLaunch
+            | PaletteAction::OpenLaunchField(_)
+            | PaletteAction::ChooseHarness(_)
+            | PaletteAction::ChoosePreset(_)
+            | PaletteAction::ChooseWorktree(_)
+            | PaletteAction::OpenConversations
+            | PaletteAction::OpenActions { .. }
+            | PaletteAction::OpenEntry(_) => {}
+        }
+    }
+
+    /// Opens the page a row drills into. Returns true when the row was a page.
+    fn palette_drill(&mut self, action: &PaletteAction) -> bool {
+        match action {
+            PaletteAction::OpenSelector { id, label } => self.palette_push(PalettePage::Selector {
+                id: id.clone(),
+                label: label.clone(),
+            }),
+            PaletteAction::OpenRename => self.palette_push(PalettePage::Rename),
+            PaletteAction::OpenSubagents => self.palette_push(PalettePage::Subagents),
+            PaletteAction::OpenLaunch => self.palette_push(PalettePage::Launch),
+            PaletteAction::OpenLaunchField(field) => {
+                self.palette_push(PalettePage::LaunchField(*field))
+            }
+            PaletteAction::OpenConversations => {
+                self.ensure_context_loaded();
+                self.palette_push(PalettePage::Conversations)
+            }
+            PaletteAction::OpenActions { command, title } => {
+                self.palette_push(PalettePage::Actions {
+                    command: command.clone(),
+                    title: title.clone(),
+                })
+            }
+            PaletteAction::OpenEntry(entry) => self.palette_push(PalettePage::Entry(entry.clone())),
+            _ => return false,
+        }
+        true
+    }
+
+    /// `POST /api/commands/run` for a row's command, with `confirmed` when it asked.
+    fn palette_send_run(&mut self, id: &str, confirmed: bool) {
+        let mut input = Map::new();
+        if confirmed {
+            input.insert("confirmed".into(), Value::Bool(true));
+        }
+        self.palette_send_run_input(id, input);
+    }
+
+    fn palette_send_run_input(&mut self, id: &str, input: Map<String, Value>) {
+        let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) else {
+            return;
+        };
+        net.send(NetCommand::HttpPost {
+            id: PALETTE_RUN_ID.into(),
+            path: "/api/commands/run".into(),
+            body: Some(json!({
+                "id": id,
+                "context": self.palette_context(),
+                "input": input,
+            })),
+        });
+    }
+
+    /// Runs an entry page's command with its text (`entryCommands` and `execute`).
+    fn palette_submit_entry(&mut self, entry: Option<&PaletteEntry>, text: &str, restart: bool) {
+        let Some(entry) = entry else { return };
+        match entry.kind {
+            PaletteEntryKind::Todo => {
+                self.context.todo_draft = TextEdit::new(text);
+                self.create_todo(false);
+                self.context.page = ProjectPageKind::Todos;
+                self.open_tab(Tab::ProjectPages);
+            }
+            PaletteEntryKind::Scratchpad => {
+                self.context.scratchpad_draft = TextEdit::new(text);
+                self.create_scratchpad(false);
+                self.context.page = ProjectPageKind::Scratchpads;
+                self.open_tab(Tab::ProjectPages);
+            }
+            PaletteEntryKind::Timer => {
+                let (duration, message) = text
+                    .split_once(char::is_whitespace)
+                    .map(|(duration, message)| (duration, message.trim()))
+                    .unwrap_or((text, ""));
+                self.palette_set_timer(Some(entry), duration, message);
+            }
+            PaletteEntryKind::Process => {
+                let mut input = Map::new();
+                input.insert("command".into(), Value::String(text.to_owned()));
+                if restart {
+                    input.insert("auto_restart".into(), Value::Bool(true));
                 }
+                let command = entry.command.clone();
+                self.palette_send_run_input(&command, input);
+            }
+            PaletteEntryKind::Text => {
+                let key = match entry.command.as_str() {
+                    "worktree:link" => "worktree_path",
+                    "worktree:create" => "name",
+                    id if id.starts_with("process:rename:") => "name",
+                    _ => "path",
+                };
+                let mut input = Map::new();
+                input.insert(key.into(), Value::String(text.to_owned()));
+                let command = entry.command.clone();
+                self.palette_send_run_input(&command, input);
             }
         }
+    }
+
+    /// `POST /api/timers`: a delay timer that calls the agent back. The first word is its
+    /// duration; the rest is what it sends when it fires.
+    fn palette_set_timer(&mut self, entry: Option<&PaletteEntry>, duration: &str, message: &str) {
+        let Some(owner) = entry
+            .and_then(|entry| entry.command.strip_prefix("timer:set:"))
+            .filter(|owner| !owner.is_empty())
+        else {
+            return;
+        };
+        let Some(seconds) = parse_duration_seconds(duration).filter(|seconds| *seconds > 0.0)
+        else {
+            return;
+        };
+        let mut body = json!({ "seconds": seconds, "owner_process_id": owner });
+        if !message.is_empty() {
+            body["label"] = Value::String(message.to_owned());
+            body["body"] = Value::String(message.to_owned());
+        }
+        let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) else {
+            return;
+        };
+        net.send(NetCommand::HttpPost {
+            id: PALETTE_RUN_ID.into(),
+            path: "/api/timers".into(),
+            body: Some(body),
+        });
+    }
+
+    /// Launch with the page's choices and the text as its first message.
+    fn palette_launch_agent(&mut self, prompt: &str) {
+        self.launch_with_prompt(Some(prompt));
     }
 
     /// Rename the open agent (`process:rename:<pid>` through `POST /api/commands/run`), showing
     /// the new title at once.
     fn palette_rename_agent(&mut self, name: &str) {
-        let Some(sess) = self.palette_current_session() else { return };
+        let Some(sess) = self.palette_current_session() else {
+            return;
+        };
         let (session_id, process_id) = (sess.id.clone(), sess.process_id.clone());
         if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == session_id) {
             sess.title = name.to_owned();
         }
-        if let Some(net) = self.net.clone().filter(|_| self.conn == ConnState::Live) {
-            net.send(NetCommand::HttpPost {
-                id: PALETTE_RUN_ID.into(),
-                path: "/api/commands/run".into(),
-                body: Some(json!({
-                    "id": format!("process:rename:{process_id}"),
-                    "context": self.palette_context(),
-                    "input": { "name": name },
-                })),
-            });
-        }
+        let mut input = Map::new();
+        input.insert("name".into(), Value::String(name.to_owned()));
+        self.palette_send_run_input(&format!("process:rename:{process_id}"), input);
     }
 
     /// Keyboard for the palette and its global shortcut. Returns true when consumed.
     ///
     /// `Cmd+K` / `Ctrl+K` toggles; while open, `Up`/`Down` move, `Enter` runs (twice for a
     /// confirmation) and `Escape` disarms, then leaves a page, then closes. `Tab` opens the
-    /// highlighted drill-in row, `Shift+Tab` leaves the page, and `Backspace` in an empty
-    /// query leaves a page.
+    /// highlighted row's page like Vue's prevented Tab, `Shift+Tab` leaves the page, and
+    /// `Backspace` in an empty query leaves a page.
     pub fn palette_key(&mut self, ev: &KeyEvent) -> bool {
         let shortcut = ev.is_command('k')
             || ((ev.mods.cmd || ev.mods.ctrl || ev.mods.logo)
@@ -1438,7 +2569,7 @@ impl AppState {
                 || (self.shell.terminal_drawer_open && !self.tab.is_standalone());
             if ctrl_only
                 && self.nav.palette.open
-                && self.nav.palette.page == PalettePage::Root
+                && !self.nav.palette.on_page()
                 && self.nav.palette.query.text.trim().is_empty()
                 && terminal_visible
                 && !self.has_blocking_modal()
@@ -1476,7 +2607,7 @@ impl AppState {
                 let disarmed = self.nav.palette.armed.take().is_some();
                 if disarmed {
                     // Out of the confirmation only.
-                } else if self.nav.palette.page != PalettePage::Root {
+                } else if self.nav.palette.on_page() {
                     self.palette_pop();
                 } else {
                     self.close_palette();
@@ -1484,18 +2615,19 @@ impl AppState {
                 true
             }
             Key::Tab if !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo => {
+                // Vue's palette prevents Tab, so focus never leaves the query.
                 if ev.mods.shift {
-                    if self.nav.palette.page == PalettePage::Root {
-                        return false;
+                    if self.nav.palette.on_page() {
+                        self.palette_pop();
                     }
-                    self.palette_pop();
-                    return true;
+                } else {
+                    self.palette_tab_open();
                 }
-                self.palette_tab_open()
+                true
             }
             Key::Backspace
                 if plain
-                    && self.nav.palette.page != PalettePage::Root
+                    && self.nav.palette.on_page()
                     && self.nav.palette.query.text.is_empty() =>
             {
                 self.palette_pop();
@@ -1505,7 +2637,8 @@ impl AppState {
         }
     }
 
-    /// `handleTab`: opens the highlighted row's page, leaving ordinary rows to move focus.
+    /// `handleTab`: opens the highlighted row's page or its further actions. Vue prevents Tab,
+    /// so ordinary rows leave nothing to focus.
     fn palette_tab_open(&mut self) -> bool {
         let Some(row) = self
             .palette_visible()
@@ -1514,15 +2647,17 @@ impl AppState {
         else {
             return false;
         };
-        match row.action {
-            PaletteAction::OpenSelector { id, label } => {
-                self.palette_push(PalettePage::Selector { id, label });
-            }
-            PaletteAction::OpenRename => self.palette_push(PalettePage::Rename),
-            PaletteAction::OpenSubagents => self.palette_push(PalettePage::Subagents),
-            _ => return false,
+        if self.palette_drill(&row.action) {
+            return true;
         }
-        true
+        if row.actions {
+            self.palette_push(PalettePage::Actions {
+                command: row.id,
+                title: row.label.trim_end_matches('…').trim().to_owned(),
+            });
+            return true;
+        }
+        false
     }
 
     // ── Hero launcher ──────────────────────────────────────────────────────
@@ -1532,17 +2667,12 @@ impl AppState {
         self.tab = Tab::NewConversation;
         self.shell.notification_tray_open = false;
         self.shell.launch_error = None;
-        self.shell.launch_worktree = self
-            .selected_worktree_id
-            .clone()
-            .filter(|id| {
-                self.worktrees.iter().any(|w| {
-                    &w.id == id && Some(&w.project_id) == self.selected_project_id.as_ref()
-                })
-            });
-        self.nav.launcher.project_combo.close();
-        self.nav.launcher.worktree_combo.close();
-        self.nav.launcher.preset_combo.close();
+        self.shell.launch_worktree = self.selected_worktree_id.clone().filter(|id| {
+            self.worktrees
+                .iter()
+                .any(|w| &w.id == id && Some(&w.project_id) == self.selected_project_id.as_ref())
+        });
+        self.nav.launcher = LauncherState::default();
         if self.mobile_screen == MobileScreen::Home {
             self.mobile_screen = MobileScreen::Detail;
             crate::history::push_detail();
@@ -1580,6 +2710,7 @@ impl AppState {
 
     pub fn choose_launch_harness(&mut self, harness: HarnessId) {
         if self.shell.launch_harness != harness {
+            self.nav.launcher = LauncherState::default();
             self.shell.launch_harness = harness;
             self.shell.launch_preset = 0;
         }
@@ -1663,7 +2794,8 @@ impl AppState {
     pub fn family_waiting(scope: &[&SessionEntry], root: &SessionEntry) -> bool {
         fn any_below(scope: &[&SessionEntry], id: &str) -> bool {
             scope.iter().any(|x| {
-                x.parent_id.as_deref() == Some(id) && (session_waiting(x) || any_below(scope, &x.id))
+                x.parent_id.as_deref() == Some(id)
+                    && (session_waiting(x) || any_below(scope, &x.id))
             })
         }
         session_waiting(root) || any_below(scope, &root.id)
@@ -1925,11 +3057,16 @@ impl AppState {
 
     /// Every session in the family rooted at `root_id`, root first.
     pub fn family_sessions(&self, root_id: &str) -> Vec<&SessionEntry> {
-        let mut out: Vec<&SessionEntry> = self.sessions.iter().filter(|s| s.id == root_id).collect();
+        let mut out: Vec<&SessionEntry> =
+            self.sessions.iter().filter(|s| s.id == root_id).collect();
         let mut i = 0;
         while i < out.len() {
             let id = out[i].id.clone();
-            out.extend(self.sessions.iter().filter(|s| s.parent_id.as_deref() == Some(id.as_str())));
+            out.extend(
+                self.sessions
+                    .iter()
+                    .filter(|s| s.parent_id.as_deref() == Some(id.as_str())),
+            );
             i += 1;
         }
         out

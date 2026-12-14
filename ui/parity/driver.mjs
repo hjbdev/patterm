@@ -20,6 +20,9 @@ export async function open(client, options = {}) {
   const visible = (locator) => locator.isVisible();
   async function click(locator) {
     await locator.waitFor({ state: "visible" });
+    // A Rune phone page slides for up to 240 ms while the accessibility
+    // mirror already exposes its final target. Measure after that transition.
+    if (client === "rune" && options.width < 640) await page.waitForTimeout(250);
     // Re-check the hit target as the menu or composer animates into place.
     let previous;
     const box = await until(

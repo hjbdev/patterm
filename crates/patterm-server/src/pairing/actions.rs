@@ -328,6 +328,8 @@ async fn forget(app: &App, host_id: &str, reason: &str, generation: Option<u64>)
         } else {
             app.peers.retire_unpaired(host_id, reason);
         }
+        // After the link closes, so no reply on it can keep a window again.
+        crate::relay::unpaired(&app.peers, host_id);
         unpaired
     };
     crate::cross_host::tell_unpaired(app, unpaired).await;

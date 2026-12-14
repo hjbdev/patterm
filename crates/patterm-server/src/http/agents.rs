@@ -25,6 +25,7 @@ pub fn routes() -> ApiRouter {
     ApiRouter::new()
         .post("/api/agents", launch)
         .get("/api/agents/{process}/conversation", conversation)
+        .get("/api/agents/{process}/preview", preview)
         .get("/api/agents/{process}/older", older)
         .get("/api/agents/{process}/delivery", delivery)
         .get("/api/agents/{process}/tasks/{task}/output", task_output)
@@ -35,6 +36,16 @@ async fn conversation(
     Path(process_id): Path<String>,
 ) -> AppResult<Json<AgentConversation>> {
     Ok(Json(app.agents.conversation(&app, &process_id).await?))
+}
+
+/// A bounded, speculative read of a local agent: no use, wake or control.
+/// It is not in the relay allowlist, so a paired host's ID never reaches
+/// another host; locally it names no running agent and is refused.
+async fn preview(
+    State(app): State<App>,
+    Path(process_id): Path<String>,
+) -> AppResult<Json<AgentConversation>> {
+    Ok(Json(app.agents.preview(&app, &process_id).await?))
 }
 
 async fn older(
