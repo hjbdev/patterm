@@ -40,6 +40,7 @@ pub fn region(
     mobile: bool,
     cards_max_h: f32,
     compact_bar: bool,
+    still: bool,
     layer: &mut Vec<El>,
 ) -> El {
     let cards = conversation_cards::cards(s, k, mobile);
@@ -92,7 +93,7 @@ pub fn region(
             .min_w(0.0)
             .motion(motion::SHELF_GLIDE)
             .children(conversation_cards::task_shelf(s))
-            .child(composer_card(s, k, mobile, compact_bar, layer).arrives_whole()),
+            .child(composer_card(s, k, mobile, compact_bar, still, layer).arrives_whole()),
     )
 }
 
@@ -123,6 +124,7 @@ fn composer_card(
     k: &Kit,
     mobile: bool,
     compact_bar: bool,
+    still: bool,
     layer: &mut Vec<El>,
 ) -> El {
     let c = ds::c();
@@ -497,7 +499,7 @@ fn composer_card(
         )
         .child(toolbar);
     if working {
-        card = card.child(working_border());
+        card = card.child(working_border(still));
     }
     card
 }
@@ -803,17 +805,81 @@ fn goal_chip(
     )
 }
 
-/// `ComposerWorkingBorder.vue`: while the agent works, the composer's 1px border brightens
-/// to `primary/30` and breathes (its reduced-motion form, without the conic comet).
-fn working_border() -> El {
+/// One lap of the working comet, in seconds (`ComposerWorkingBorder.vue`).
+const COMET_LAP: f64 = 3.6;
+/// The comet's dash pattern period, in points. It is far longer than any composer's border, so
+/// the dashed-ring shader fits exactly one period to the ring and scales it to the ring's own
+/// length: a band's dash is then the same share of every border, and the
+/// [`LoopSpec::dash_phase`] loop moves it one ring length per lap.
+const COMET_PERIOD: f32 = 100_000.0;
+/// The crisp 1px trail, as `ComposerWorkingBorder.vue` had it before its conic rewrite: 0.18 of
+/// the lap, fading quadratically from 0.95 at the head, here in 8 bands.
+const COMET_TRAIL: (f32, f32, usize) = (0.18, 0.95, 8);
+/// The short, wider, fainter glow at the head: 3px, 0.03 of the lap, 0.25 at the head.
+const COMET_GLOW: (f32, f32, usize) = (0.03, 0.25, 2);
+
+/// A comet's quadratic fade as `steps` stacked dashes that share its head: each band's length as
+/// a share of the lap and its alpha. The bands break where the fade crosses equal steps of
+/// opacity, so the head steps finely and the faint tail coarsely, and each band's alpha is chosen
+/// so the stack composites to the fade's mid-step value: `1 - Π(1 - a)` over the bands covering
+/// a point.
+fn comet_bands((tail, peak, steps): (f32, f32, usize)) -> Vec<(f32, f32)> {
+    let n = steps as f32;
+    let target = |j: usize| if j > steps { 0.0 } else { peak * (1.0 - (j as f32 - 0.5) / n) };
+    (1..=steps)
+        .map(|j| {
+            let reach = 1.0 - (1.0 - j as f32 / n).max(0.0).sqrt();
+            let alpha = 1.0 - (1.0 - target(j)) / (1.0 - target(j + 1));
+            (reach * tail, alpha)
+        })
+        .collect()
+}
+
+/// `ComposerWorkingBorder.vue`: while the agent works, a comet runs anticlockwise round the
+/// composer's border at one constant speed along it, corners included, one lap every 3.6s
+/// whatever the composer's size. Vue now turns a conic gradient, which sweeps a constant angle
+/// and so races along the far ends of a wide box and crawls round the corners; this follows the
+/// constant-speed comet it had before.
+///
+/// Each band is a dashed copy of the border ring whose dash is a share of the ring's centre line,
+/// measured along its arcs; the dash-phase loop advances along that line on the render clock, so
+/// neither a lap nor a change in the composer's height rebuilds or re-lays out anything. The
+/// shader marches dashes anticlockwise, the reverse of Vue's comet; turning it round would take
+/// a mirror, which draws the whole comet through an offscreen layer every frame. The glow's
+/// 3px ring sits 1px outside with a 1px larger radius, so its centre line, and the arc lengths
+/// along it, are the trail's.
+///
+/// Under reduced motion the border brightens to `primary/30` and stays still, as in Vue.
+fn working_border(still: bool) -> El {
     let c = ds::c();
-    el()
-        .key("conv-working-border")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .radius(r::XL)
-        .border(1.0, c.primary.alpha(0.30))
-        .looping(LoopSpec::opacity(2.4, 0.0, 0.45, 1.0))
+    if still {
+        return el()
+            .key("conv-working-border")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .radius(r::XL)
+            .border(1.0, c.primary.alpha(0.30))
+            .a11y_hidden();
+    }
+    let band = |key: String, inset: f32, width: f32, (reach, alpha): (f32, f32)| {
+        el().key(key)
+            .pin(Some(inset), Some(inset), Some(inset), Some(inset))
+            .radius(r::XL + 1.0 - inset)
+            .border(width, c.primary.alpha(alpha))
+            .border_dash(reach * COMET_PERIOD, (1.0 - reach) * COMET_PERIOD)
+            .looping(LoopSpec::dash_phase(COMET_LAP))
+    };
+    let glow = comet_bands(COMET_GLOW)
+        .into_iter()
+        .enumerate()
+        .map(|(i, b)| band(format!("conv-working-comet-glow-{i}"), 0.0, 3.0, b));
+    let trail = comet_bands(COMET_TRAIL)
+        .into_iter()
+        .enumerate()
+        .map(|(i, b)| band(format!("conv-working-comet-trail-{i}"), 1.0, 1.0, b));
+    el().key("conv-working-comet")
+        .pin(Some(-1.0), Some(-1.0), Some(-1.0), Some(-1.0))
         .a11y_hidden()
+        .children(glow.chain(trail))
 }
 
 /// The attachment strip (`flex flex-wrap items-center gap-2 px-2 pt-2`).
@@ -1937,5 +2003,133 @@ mod tests {
             "empty composer card height {} must match Vue 100px (56 + 44)",
             card.target[3]
         );
+    }
+
+    /// Rune's dashed-ring coverage (`rune-render` `shader.wgsl` `dash_cov`): the period stretches
+    /// to a whole number of dashes round the ring, the phase scaling with it.
+    fn dash_cov(s: f32, total: f32, [dash, gap, phase]: [f32; 3]) -> (f32, f32) {
+        let nominal = dash + gap;
+        let fits = (total / nominal + 0.5).floor().max(1.0);
+        let k = total.max(0.001) / (fits * nominal);
+        let (period, dash) = (nominal * k, dash * k);
+        let a = s + phase * k - dash * 0.5;
+        let m = a - period * (a / period + 0.5).floor();
+        ((dash * 0.5 - m.abs() + 0.5).clamp(0.0, 1.0), fits)
+    }
+
+    /// The border's centre line (inset 0.5, radius 11.5) walked in `step`-long pieces, straight
+    /// sides and quarter arcs alike, with the true distance travelled to each point.
+    fn centre_line(w: f32, h: f32, step: f32) -> (Vec<f32>, f32) {
+        let (rc, e) = (11.5_f32, 12.0_f32);
+        let corner = rc * std::f32::consts::FRAC_PI_2;
+        let pieces = [w - 2.0 * e, corner, h - 2.0 * e, corner];
+        let mut at = Vec::new();
+        let mut travelled = 0.0;
+        for length in pieces.iter().cycle().take(8) {
+            let n = (length / step).ceil().max(1.0) as usize;
+            for _ in 0..n {
+                at.push(travelled);
+                travelled += length / n as f32;
+            }
+        }
+        (at, travelled)
+    }
+
+    #[test]
+    fn working_comet_covers_equal_border_distances_in_equal_times() {
+        // A phone, a desktop, a tall draft and an ultrawide composer, at 1×, 1.25× and 3×.
+        for (w, h) in [(358.0, 104.0), (744.0, 120.0), (744.0, 300.0), (1600.0, 96.0)] {
+            for scale in [1.0_f32, 1.25, 3.0] {
+                let (at, total) = centre_line(w * scale, h * scale, 0.05 * scale);
+                let (reach, _) = super::comet_bands(super::COMET_TRAIL)[0];
+                let dash = reach * super::COMET_PERIOD * scale;
+                let gap = (1.0 - reach) * super::COMET_PERIOD * scale;
+                let samples = 48;
+                // Where the head is: the leading end of the shortest band's dash.
+                let heads: Vec<f32> = (0..samples)
+                    .map(|i| {
+                        let phase = i as f32 / samples as f32 * (dash + gap);
+                        let mut was = dash_cov(at[at.len() - 1], total, [dash, gap, phase]).0 >= 0.5;
+                        let mut head = None;
+                        for &s in &at {
+                            let (cov, fits) = dash_cov(s, total, [dash, gap, phase]);
+                            assert_eq!(fits, 1.0, "{w}×{h}@{scale}: one comet per lap");
+                            if cov >= 0.5 && !was {
+                                head = Some(s);
+                            }
+                            was = cov >= 0.5;
+                        }
+                        head.expect("the head is on the ring")
+                    })
+                    .collect();
+                let expected = total / samples as f32;
+                for i in 0..samples {
+                    let moved = (heads[i] - heads[(i + 1) % samples]).rem_euclid(total);
+                    assert!(
+                        (moved - expected).abs() <= 0.1 * scale,
+                        "{w}×{h}@{scale}: step {i} moved {moved}, not {expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn working_comet_bands_composite_to_a_quadratic_fade() {
+        for spec @ (tail, peak, steps) in [super::COMET_TRAIL, super::COMET_GLOW] {
+            let bands = super::comet_bands(spec);
+            assert_eq!(bands.len(), steps);
+            assert!((bands[steps - 1].0 - tail).abs() < 1e-6, "the longest band is the tail");
+            for i in 1..1000 {
+                let x = i as f32 / 1000.0;
+                let clear: f32 =
+                    bands.iter().filter(|(reach, _)| x * tail < *reach).map(|(_, a)| 1.0 - a).product();
+                let want = peak * (1.0 - x).powi(2);
+                assert!(
+                    (1.0 - clear - want).abs() <= peak / steps as f32 / 2.0 + 1e-3,
+                    "{tail}: at {x} the stack shows {} for {want}",
+                    1.0 - clear
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn working_comet_follows_the_composer_and_stills_under_reduced_motion() {
+        let mut rt = phone("working");
+        let card = rect(&rt, "conv-composer-card");
+        let bands = |rt: &Runtime<AppState>| {
+            rt.elements()
+                .into_iter()
+                .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("conv-working-comet-")))
+                .map(|e| (e.key.unwrap(), e.target))
+                .collect::<Vec<_>>()
+        };
+        let check = |rt: &Runtime<AppState>, card: [f32; 4]| {
+            let found = bands(rt);
+            assert_eq!(found.len(), 10, "eight trail bands and two glow bands");
+            for (key, [x, y, w, h]) in found {
+                let out = if key.contains("glow") { 1.0 } else { 0.0 };
+                let want = [card[0] - out, card[1] - out, card[2] + 2.0 * out, card[3] + 2.0 * out];
+                for (got, want) in [x, y, w, h].into_iter().zip(want) {
+                    assert!((got - want).abs() < 0.01, "{key} [{x}, {y}, {w}, {h}] off {want:?}");
+                }
+            }
+        };
+        check(&rt, card);
+        assert!(!live(&rt, "conv-working-border"));
+
+        // The attachment strip grows the composer; the bands follow without a new spec.
+        rt.update(|s, _| s.conversation.attachments = ConversationUiState::demo_attachments());
+        settle(&mut rt);
+        let taller = rect(&rt, "conv-composer-card");
+        assert!(taller[3] > card[3] + 20.0, "attachments grow the composer ({} → {})", card[3], taller[3]);
+        check(&rt, taller);
+
+        rt.set_system_reduced_motion(true);
+        rt.update(|_, _| {});
+        settle(&mut rt);
+        assert!(bands(&rt).is_empty(), "no comet under reduced motion");
+        assert_eq!(rect(&rt, "conv-working-border"), taller, "the border brightens instead");
     }
 }

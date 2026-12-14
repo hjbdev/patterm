@@ -635,7 +635,10 @@ fn phone_card(key: &'static str, body: El) -> El {
 /// A row's own activity as the list shows it: waiting agents read as their prompt, an agent
 /// asking to close as `closing`.
 fn row_activity(sess: &SessionEntry) -> &str {
-    if session_waiting(sess) {
+    if crate::state::conversation::session_ended(&sess.status) {
+        // `sessionPulse`: a stopped member, kept for its subagents, shows `DEAD_MARK`.
+        "dead"
+    } else if session_waiting(sess) {
         if sess.activity == "permission" { "permission" } else { "question" }
     } else if sess.close_request.is_some() {
         "closing"
@@ -1346,7 +1349,10 @@ fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usiz
 fn project_agent_state(sessions: &[&SessionEntry]) -> Option<ProjectAgentState> {
     let mut working = false;
     for sess in sessions {
-        if session_waiting(sess) || sess.activity == "error" {
+        if session_waiting(sess)
+            || sess.activity == "error"
+            || crate::state::conversation::session_ended(&sess.status)
+        {
             return Some(ProjectAgentState::Waiting);
         }
         working |= is_working(&sess.activity);

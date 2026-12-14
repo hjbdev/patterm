@@ -7,11 +7,13 @@ pub mod conversation;
 pub mod diff;
 pub mod browser;
 pub mod gallery;
+pub mod hosts;
 pub mod images;
 pub mod palette;
 pub mod routines;
 pub mod settings;
 pub mod shell;
+pub mod sidebar_width;
 pub mod task_drawer;
 pub mod terminal;
 pub mod types;
@@ -172,6 +174,8 @@ pub struct AppState {
     warm: warm::Warm,
     pub startup: PhoneStartup,
     pub link_menu: Option<String>,
+    /// An image paste the desktop shell is reading for a composer (`shell_clipboard`).
+    pub shell_paste: Option<crate::shell_clipboard::Pending>,
     pub server_url: String,
     pub conn: ConnState,
     pub conn_detail: String,
@@ -202,6 +206,8 @@ pub struct AppState {
     pub settings: settings::SettingsUiState,
     pub routines: routines::RoutinesUiState,
     pub usage: usage::UsageUiState,
+    /// `/api/hosts` has been asked for a page's host picker (`state::hosts`).
+    pub(crate) hosts_requested: bool,
 
     pub messages: Vec<ChatRow>,
     pub expanded_rows: HashSet<String>,
@@ -343,6 +349,7 @@ impl AppState {
         Self {
             startup: PhoneStartup::default(),
             link_menu: None,
+            shell_paste: None,
             server_url: default_server_url(),
             conn: ConnState::Connecting,
             conn_detail: "Connecting...".into(),
@@ -371,6 +378,7 @@ impl AppState {
             settings: settings::SettingsUiState::live(),
             routines: routines::RoutinesUiState::live(),
             usage: usage::UsageUiState::live(),
+            hosts_requested: false,
             messages: Vec::new(),
             expanded_rows: HashSet::new(),
             conversation_status: "idle".into(),
@@ -624,6 +632,7 @@ impl AppState {
         Self {
             startup: PhoneStartup::default(),
             link_menu: None,
+            shell_paste: None,
             server_url: default_server_url(),
             conn: ConnState::Demo,
             conn_detail: "Offline Demo".into(),
@@ -652,6 +661,7 @@ impl AppState {
             settings: settings::SettingsUiState::demo(),
             routines: routines::RoutinesUiState::demo(),
             usage: usage::UsageUiState::demo(),
+            hosts_requested: false,
             messages,
             expanded_rows: HashSet::new(),
             conversation_status: "streaming".into(),
@@ -772,6 +782,7 @@ impl AppState {
                 changed = true;
             }
         }
+        changed |= self.shell_paste_poll();
         if let Some((_, deadline)) = &mut self.shell.feedback {
             let until = *deadline.get_or_insert(now + 1.3);
             if now >= until {
@@ -787,6 +798,7 @@ impl AppState {
             self.end_bot_voice();
             changed = true;
         }
+        changed |= self.settings_left_behind();
         changed |= self.browser_poll(now, tx);
         changed |= self.bots_poll(now, tx);
         changed |= self.task_drawer_poll(now, tx);
@@ -958,6 +970,10 @@ impl AppState {
         if tab == Tab::Terminal {
             // One terminal surface at a time: the full page replaces the drawer.
             self.shell.terminal_drawer_open = false;
+        }
+        if (self.tab == Tab::Settings) != (tab == Tab::Settings) {
+            // Settings opens on this host; a paired host's MCP servers don't outlive the page.
+            self.settings_on_leave();
         }
         self.tab = tab;
         self.sync_gallery();
@@ -1305,6 +1321,7 @@ impl AppState {
                 self.shell.wake_error = None;
                 self.gallery = gallery::Gallery::default();
                 self.browser_on_disconnect();
+                self.routines_on_disconnect();
                 self.media = images::MediaStore::default();
                 self.conversation.older = Default::default();
                 self.mark_delivery_interrupted();
@@ -1376,6 +1393,7 @@ impl AppState {
                 self.shell.wake_error = None;
                 self.gallery = gallery::Gallery::default();
                 self.browser_on_disconnect();
+                self.routines_on_disconnect();
                 self.media = images::MediaStore::default();
                 self.conversation.older = Default::default();
                 self.mark_delivery_interrupted();
@@ -1396,6 +1414,10 @@ impl AppState {
                 // Native HTTP jobs die with the socket. Release their loading
                 // gates before Connected asks the visible panes to rebind.
                 self.usage.loading = false;
+                // Replies still owed by the old connection never reach the usage page.
+                self.usage.host.refence();
+                // The hosts read died with the socket; the next page entry reads them again.
+                self.hosts_requested = false;
                 self.routines.loading = false;
                 self.bots.loading = false;
                 self.bots.work_log_loading = false;
@@ -1522,7 +1544,11 @@ impl AppState {
                     return;
                 }
                 if id.starts_with("settings:") {
+                    let hosts = matches!(id.as_str(), "settings:hosts" | "settings:unpair");
                     self.settings_on_net_reply(&id, ok, result, error);
+                    if hosts {
+                        self.hosts_on_reply();
+                    }
                     return;
                 }
                 if id.starts_with("bot_") || id.starts_with("voice_") {
@@ -1749,6 +1775,7 @@ impl AppState {
                     }
                     self.routines_on_data_changed(&payload);
                     self.settings_on_data_changed(&payload);
+                    self.hosts_on_data_changed(&payload);
                     self.bots_on_data_changed(&payload);
                     self.browser_on_data_changed(&payload);
                 }
@@ -1782,6 +1809,7 @@ impl AppState {
     /// guaranteeing zero demo composer text, transcripts, notifications, bots, or context leak.
     fn clear_demo_state_for_live(&mut self) {
         self.live_hydrated = true;
+        self.hosts_requested = false;
         self.projects.clear();
         self.sessions.clear();
         self.processes.clear();

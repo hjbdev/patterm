@@ -138,11 +138,14 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     palette::mount(s, kit, h, mobile, &mut layer);
     use crate::state::shell::Feedback;
     let notice = match &s.shell.feedback {
-        Some((Feedback::LinkCopied, _)) => Some("Link copied"),
-        Some((Feedback::Saved, _)) if s.tab == Tab::Settings => Some("Saved"),
+        Some((Feedback::LinkCopied, _)) => Some(("Link copied", &icons::CHECK)),
+        Some((Feedback::PasteTooLarge, _)) => {
+            Some(("That image is too large to paste", &icons::ALERT_TRIANGLE))
+        }
+        Some((Feedback::Saved, _)) if s.tab == Tab::Settings => Some(("Saved", &icons::CHECK)),
         _ => None,
     };
-    if let Some(label) = notice {
+    if let Some((label, glyph)) = notice {
         let c = theme::c();
         layer.push(motion::reveal(
             row().key(format!("feedback-{label}"))
@@ -150,7 +153,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .role("status").label(label).inert()
                 .radius(r::FULL).fill(c.popover).border(1.0, c.border)
                 .px(12.0).h(32.0).center_y().gap(6.0)
-                .child(icon(&icons::CHECK, 14.0).color(c.primary))
+                .child(icon(glyph, 14.0).color(c.primary))
                 .child(text(label).font(ty::compact()).color(c.primary)),
             -3.0,
         ));
@@ -187,6 +190,7 @@ fn inset_page(root: El, cx: &mut Cx<AppState>) -> El {
 
 fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -> El {
     let c = theme::c();
+    let window_w = cx.window_size().0;
     let mut root = row()
         .key("root-desktop")
         .w_full()
@@ -194,7 +198,7 @@ fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<
         .fill(c.frame)
         .hover_motion_within(motion::HOVER_ENTER, motion::HOVER_EXIT)
         .child(mode_rail(s))
-        .children((!s.shell.sidebar_collapsed).then(|| sidebar::view(s, k, layer)))
+        .children((!s.shell.sidebar_collapsed).then(|| sidebar::view(s, k, window_w, layer)))
         .child(
             col()
                 .key("desktop-main-wrap")
@@ -206,7 +210,8 @@ fn desktop_layout(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<
                 .pr(8.0)
                 .child(workspace_card(s, k, cx, false, layer)),
         )
-        .child(context_sidebar::view(s, k, cx));
+        .child(context_sidebar::view(s, k, cx))
+        .children((!s.shell.sidebar_collapsed).then(|| sidebar::resize_handle(s, window_w)));
     if s.shell.notification_tray_open {
         root = root.child(components::notification_panel(s));
     }
@@ -219,16 +224,20 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
     let c = theme::c();
     let content = match s.tab {
         Tab::Settings => settings::view(s, k, cx, false, layer),
-        Tab::Usage => usage::view(s, k, false),
-        _ => routines::view(s, k, false),
+        Tab::Usage => usage::view(s, k, false, layer),
+        _ => routines::view(s, k, false, layer),
     };
     let (title, subtitle, header_actions) = match s.tab {
         Tab::Settings => (s.tab.standalone_title(), None, Vec::new()),
-        Tab::Usage => (s.tab.standalone_title(), usage::header_subtitle(s), Vec::new()),
+        Tab::Usage => (
+            s.tab.standalone_title(),
+            usage::header_subtitle(s),
+            usage::host_picker(s, k, layer).into_iter().collect(),
+        ),
         _ => (
             routines::header_title(s),
             routines::header_subtitle(s),
-            routines::header_actions(s, k),
+            routines::header_actions(s, k, layer),
         ),
     };
     let mut title_block = col().min_w(0.0).child(
@@ -604,8 +613,8 @@ pub(crate) fn workspace_card(
         Tab::ProjectPages => project_pages::view_layered(s, k, mobile, layer),
         Tab::NewConversation => new_conversation::view(s, k, mobile, layer),
         Tab::Settings => settings::view(s, k, cx, mobile, layer),
-        Tab::Routines => routines::view(s, k, mobile),
-        Tab::Usage => usage::view(s, k, mobile),
+        Tab::Routines => routines::view(s, k, mobile, layer),
+        Tab::Usage => usage::view(s, k, mobile, layer),
     };
     let drawer = !mobile && s.shell.terminal_drawer_open && s.tab != Tab::Terminal;
     let card = col()
@@ -1239,6 +1248,174 @@ mod verification {
                 .any(|e| e.parent == Some(index) && e.text.is_some()),
             "no monogram letter over a logo"
         );
+
+        // A stopped parent keeps its live subagents nested under it (`activeAgentSessions`):
+        // only a closed or absent parent makes them roots. Old stops and failures drop out.
+        let session = |id: &str, parent: Option<&str>, status: &str, exited: Option<&str>, activity: &str| {
+            serde_json::json!({
+                "id": id, "parentId": parent, "processId": format!("proc_{id}"),
+                "processStatus": status, "sessionRole": "agent", "resumeStatus": "resumable",
+                "activity": activity, "backgroundTasks": 0, "startedAt": "2026-12-14T09:00:00Z",
+                "exitedAt": exited, "title": id
+            })
+        };
+        let tree = |sessions: Vec<serde_json::Value>, version: u64| {
+            let project = serde_json::json!({
+                "project": {
+                    "id": "proj_tree", "name": "tree", "path": "/srv/tree",
+                    "kind": "workspace", "snoozedUntil": null, "contextRevision": 0
+                },
+                "projectSessions": sessions, "processes": [], "worktrees": [], "timers": []
+            });
+            serde_json::to_value(WorkbenchRead::Snapshot {
+                epoch: "e1".into(),
+                version,
+                snapshot: WorkbenchSnapshot {
+                    projects: vec![serde_json::from_value(project).expect("tree project")],
+                    harnesses: Vec::new(),
+                    sidebar_state: Default::default(),
+                    terminal_available: false,
+                },
+            })
+            .unwrap()
+        };
+        let read = |rt: &mut Runtime<AppState>, result: serde_json::Value| {
+            rt.update(|s, tx| {
+                s.on_net_event(
+                    NetEvent::RpcReply {
+                        // The connection above is the first, so its reads answer `workbench:1`.
+                        id: "workbench:1".into(),
+                        ok: true,
+                        result: Some(result),
+                        error: None,
+                    },
+                    tx,
+                );
+            });
+            settle(rt);
+        };
+        let old = Some("2020-01-01T00:00:00Z");
+        let recent = Some("2999-01-01T00:00:00Z");
+        read(&mut rt, tree(vec![
+            session("p", None, "exited", old, "idle"),
+            session("c1", Some("p"), "running", None, "working"),
+            session("c2", Some("p"), "running", None, "idle"),
+            session("c3", Some("p"), "exited", old, "idle"),
+            session("q", None, "closed", old, "idle"),
+            session("d", Some("q"), "running", None, "idle"),
+            session("e", Some("sess_absent"), "running", None, "idle"),
+            session("f", None, "failed", recent, "idle"),
+            session("g", None, "failed", old, "idle"),
+        ], 2));
+        let ids = |s: &AppState| {
+            let mut ids: Vec<String> = s.sessions.iter().map(|x| x.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&rt.state), ["c1", "c2", "d", "e", "f", "p"], "stopped ancestors stay; old stops and closed agents go");
+        let scope: Vec<&crate::state::SessionEntry> = rt.state.sessions.iter().collect();
+        let mut roots: Vec<&str> = AppState::family_roots(&scope).iter().map(|x| x.id.as_str()).collect();
+        roots.sort();
+        assert_eq!(roots, ["d", "e", "f", "p"], "c1 and c2 stay under p; a closed or absent parent makes a root");
+        let parent = scope.iter().find(|x| x.id == "p").unwrap();
+        assert_eq!(parent.status, "exited");
+        assert!(AppState::family_waiting(&scope, parent), "a stopped parent needs the user");
+        rt.update(|s, _| {
+            s.selected_project_id = Some("proj_tree".into());
+            s.nav.sidebar.all_agents = false;
+        });
+        settle(&mut rt);
+        let toggle = find_live(&rt, "sess-fam-p").expect("the stopped parent's member toggle");
+        if toggle.label.as_deref() == Some("Show 2 subagents") {
+            click(&mut rt, "sess-fam-p");
+        }
+        let toggle = find_live(&rt, "sess-fam-p").expect("member toggle");
+        assert_eq!(toggle.label.as_deref(), Some("Hide 2 subagents"));
+        let row_x = |key: &str| find_live(&rt, key).unwrap_or_else(|| panic!("{key}")).target[0];
+        for kid in ["sess-c1", "sess-c2"] {
+            assert!(row_x(kid) > row_x("sess-p"), "{kid} is indented under the stopped parent");
+        }
+        assert!(row_x("sess-d") <= row_x("sess-p") + 0.5, "d, under a closed parent, is a root row");
+
+        // Live: once the last subagent exits, the stopped parent has nothing left to hold.
+        read(&mut rt, tree(vec![
+            session("p", None, "exited", old, "idle"),
+            session("c1", Some("p"), "exited", old, "idle"),
+            session("c2", Some("p"), "running", None, "idle"),
+        ], 3));
+        assert_eq!(ids(&rt.state), ["c2", "p"]);
+        read(&mut rt, tree(vec![
+            session("p", None, "exited", old, "idle"),
+            session("c2", Some("p"), "exited", old, "idle"),
+        ], 4));
+        assert!(rt.state.sessions.is_empty(), "{:?}", ids(&rt.state));
+        assert!(find_live(&rt, "sess-fam-p").is_none());
+
+        // The same through incremental `workbench-patch` pushes, not only full reads.
+        read(&mut rt, tree(vec![
+            session("p", None, "running", None, "working"),
+            session("c", Some("p"), "running", None, "working"),
+            session("r", None, "running", None, "working"),
+            session("k", Some("r"), "running", None, "working"),
+        ], 5));
+        let patch = |rt: &mut Runtime<AppState>, from: u64, sessions: serde_json::Value| {
+            rt.update(|s, tx| {
+                s.on_net_event(
+                    NetEvent::ServerPush {
+                        kind: "workbench-patch".into(),
+                        payload: serde_json::json!({
+                            "epoch": "e1", "from": from, "to": from + 1,
+                            "changes": {"projects": {"change": [
+                                {"id": "proj_tree", "projectSessions": sessions}
+                            ]}}
+                        }),
+                    },
+                    tx,
+                );
+            });
+            settle(rt);
+        };
+        let roots = |s: &AppState| {
+            let scope: Vec<&crate::state::SessionEntry> = s.sessions.iter().collect();
+            let mut roots: Vec<String> =
+                AppState::family_roots(&scope).iter().map(|x| x.id.clone()).collect();
+            roots.sort();
+            roots
+        };
+        assert_eq!(roots(&rt.state), ["p", "r"]);
+        // Both parents stop; their subagents keep running.
+        patch(&mut rt, 5, serde_json::json!({"upsert": [
+            {"item": session("p", None, "exited", old, "idle"), "after": null},
+            {"item": session("r", None, "exited", old, "idle"), "after": "c"},
+        ]}));
+        assert_eq!(ids(&rt.state), ["c", "k", "p", "r"]);
+        assert_eq!(roots(&rt.state), ["p", "r"], "live subagents stay under their stopped parents");
+        assert!(
+            rt.state.sessions.iter().filter(|x| x.id == "p" || x.id == "r").all(|x| x.status == "exited"),
+            "the patch applied"
+        );
+        if find_live(&rt, "sess-fam-p")
+            .and_then(|t| t.label.clone())
+            .is_some_and(|l| l.starts_with("Show"))
+        {
+            click(&mut rt, "sess-fam-p");
+        }
+        assert_eq!(
+            find_live(&rt, "sess-fam-p").and_then(|t| t.label.clone()).as_deref(),
+            Some("Hide 1 subagent")
+        );
+        let row_x = |key: &str| find_live(&rt, key).unwrap_or_else(|| panic!("{key}")).target[0];
+        assert!(row_x("sess-c") > row_x("sess-p"), "c is indented under its stopped parent");
+        // A later patch closes p and removes r: only then do their subagents become roots.
+        patch(&mut rt, 6, serde_json::json!({
+            "remove": ["r"],
+            "upsert": [{"item": session("p", None, "closed", old, "idle"), "after": null}],
+        }));
+        assert_eq!(ids(&rt.state), ["c", "k"]);
+        assert_eq!(roots(&rt.state), ["c", "k"]);
+        assert!(find_live(&rt, "sess-fam-p").is_none());
+        let row_x = |key: &str| find_live(&rt, key).unwrap_or_else(|| panic!("{key}")).target[0];
+        assert!((row_x("sess-c") - row_x("sess-k")).abs() < 0.5, "c is now a root row like k");
     }
 
     #[test]
@@ -2197,6 +2374,60 @@ mod verification {
     }
 
     #[test]
+    fn sidebar_edge_drags_to_resize_within_bounds_and_snaps_to_rail() {
+        use crate::ds::sz;
+        let mut rt = demo_rt(1280.0, 800.0);
+        let width = |rt: &Runtime<AppState>| find_live(rt, "sidebar-panel").unwrap().rect[2];
+        let edge = |rt: &Runtime<AppState>| {
+            let [x, y, w, h] = find_live(rt, "sidebar-resize").expect("resize handle").target;
+            (x + w * 0.5, y + h * 0.5)
+        };
+        let drag = |rt: &mut Runtime<AppState>, dx: f32| {
+            let (x, y) = edge(rt);
+            rt.pointer_move(x, y);
+            settle(rt);
+            rt.pointer_down(x, y);
+            for i in 1..=4 {
+                rt.pointer_move(x + dx * i as f32 / 4.0, y);
+                settle(rt);
+            }
+            rt.pointer_up(x + dx, y);
+            settle(rt);
+        };
+        assert_eq!(width(&rt), sz::SIDEBAR_W);
+        let handle = find_live(&rt, "sidebar-resize").unwrap();
+        assert_eq!(handle.role, "separator");
+
+        drag(&mut rt, 80.0);
+        assert_eq!(width(&rt), sz::SIDEBAR_W + 80.0, "dragging right widens the sidebar");
+        drag(&mut rt, 400.0);
+        assert_eq!(width(&rt), sz::SIDEBAR_MAX_W, "the maximum holds");
+        drag(&mut rt, sz::SIDEBAR_MIN_W - sz::SIDEBAR_MAX_W - 40.0);
+        assert_eq!(width(&rt), sz::SIDEBAR_MIN_W, "the minimum holds short of the snap");
+        assert!(!rt.state.shell.sidebar_collapsed);
+
+        // The window keeps 720 pt of workspace: a narrower window shows less of the preference.
+        drag(&mut rt, 200.0);
+        rt.set_viewport((1000.0, 800.0), 1.0);
+        settle(&mut rt);
+        assert_eq!(width(&rt), 1000.0 - 720.0);
+        rt.set_viewport((1280.0, 800.0), 1.0);
+        settle(&mut rt);
+        let before = width(&rt);
+
+        // Dragging well past the minimum folds to the rail and keeps the width for later.
+        drag(&mut rt, -(before - sz::SIDEBAR_MIN_W + 80.0));
+        assert!(rt.state.shell.sidebar_collapsed);
+        assert!(find_live(&rt, "sidebar-resize").is_none());
+        click(&mut rt, "rail-show-sidebar");
+        assert_eq!(width(&rt), before, "showing it again restores the width");
+
+        // Phones have no docked sidebar, so no handle.
+        let phone = demo_rt(390.0, 844.0);
+        assert!(find_live(&phone, "sidebar-resize").is_none());
+    }
+
+    #[test]
     fn outside_press_switches_between_notifications_and_context_in_one_click() {
         let mut rt = demo_rt(1280.0, 800.0);
         click(&mut rt, "rail-bell");
@@ -2854,6 +3085,11 @@ mod verification {
     #[test]
     fn threads_sidebar_replaces_idle_ring_with_project_logo_like_vue() {
         let mut rt = demo_rt(1280.0, 800.0);
+        // The demo's sess_mobile has exited; an idle root here is a live, idle agent.
+        rt.update(|s, _| {
+            s.sessions.iter_mut().find(|x| x.id == "sess_mobile").unwrap().status = "running".into();
+        });
+        settle(&mut rt);
         // Projects mode: leading status ring/mark, no project logo on rows.
         assert!(find_live(&rt, "sess-lead-status-sess_protocol").is_some());
         assert!(find_live(&rt, "sess-lead-logo-sess_protocol").is_none());
@@ -2939,6 +3175,18 @@ mod verification {
         assert!(find_live(&rt, "sess-lead-status-sess_review").is_some());
         assert!(find_live(&rt, "sess-lead-logo-sess_review").is_none());
         assert!(find_live(&rt, "sess-proj-sess_review").is_none());
+
+        // A stopped root (`sessionPulse` `dead`) holds the status column with `DEAD_MARK`,
+        // as Vue's `countInRing` does: no project logo in the leading slot.
+        rt.update(|s, _| {
+            let row = s.sessions.iter_mut().find(|x| x.id == "sess_mobile").unwrap();
+            row.status = "exited".into();
+            row.activity = "idle".into();
+        });
+        settle(&mut rt);
+        assert!(find_live(&rt, "sess-lead-status-sess_mobile").is_some());
+        assert!(find_live(&rt, "sess-lead-logo-sess_mobile").is_none());
+        assert!(find_live(&rt, "sess-proj-sess_mobile").is_some());
     }
 
     // ── Prod parity pass 2, slice C ────────────────────────────────────────

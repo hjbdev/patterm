@@ -26,8 +26,16 @@ case "${1:-}" in
     printf 'Patterm background service started.\nStatus: systemctl --user status patterm.service\nLogs: journalctl --user -u patterm.service -f\nStop the web service: systemctl --user stop patterm.service\nUse Quit in Patterm to stop all agents and terminals.\n'
     exit 0
     ;;
+  --version|-V)
+    if [[ -f "$APP_DIR/BUILD" ]]; then
+      sed -n 's/^version=//p' "$APP_DIR/BUILD"
+    else
+      "$NODE" -p 'require(process.argv[1]).version' "$APP_DIR/package.json"
+    fi
+    exit 0
+    ;;
   --help|-h)
-    printf 'Usage: patterm [--headless [--tailscale-serve]]\n\nWithout options, opens the desktop app.\n--headless        Start the background user service without opening a window.\n--tailscale-serve Detect the Tailscale hostname and configure private HTTPS access.\n'
+    printf 'Usage: patterm [--headless [--tailscale-serve]] [--version]\n\nWithout options, opens the desktop app.\n--headless        Start the background user service without opening a window.\n--tailscale-serve Detect the Tailscale hostname and configure private HTTPS access.\n--version         Print the installed version.\n'
     exit 0
     ;;
   --tailscale-serve)

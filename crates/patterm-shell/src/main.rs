@@ -6,6 +6,7 @@ compile_error!("patterm-shell supports Linux only until after cutover (PLAN.md, 
 
 mod config;
 mod desktop;
+mod frame_rate;
 
 use anyhow::{Context, Result};
 use gtk::gio;
@@ -43,9 +44,40 @@ enum UserEvent {
         has_image: bool,
     },
     Title(String),
+    ClipboardImage {
+        id: u64,
+        image: desktop::ClipboardImage,
+    },
+}
+
+/// The release version from the install's `BUILD`, two levels above
+/// `target/release/patterm-shell`.
+fn installed_version() -> Option<String> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let build = std::fs::read_to_string(exe.ancestors().nth(3)?.join("BUILD")).ok()?;
+    build
+        .lines()
+        .find_map(|line| line.strip_prefix("version="))
+        .map(str::to_owned)
 }
 
 fn main() -> Result<()> {
+    // Informational flags never open or focus a window, whichever launcher
+    // passed them on.
+    match std::env::args().nth(1).as_deref() {
+        Some("--version" | "-V") => {
+            println!(
+                "{}",
+                installed_version().unwrap_or_else(|| "unknown".to_owned())
+            );
+            return Ok(());
+        }
+        Some("--help" | "-h") => {
+            println!("Usage: patterm-shell [--version]\n\nOpens the Patterm desktop window.");
+            return Ok(());
+        }
+        _ => {}
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
@@ -103,6 +135,7 @@ fn main() -> Result<()> {
     let token = format!("{:032x}", rand::random::<u128>());
     let bridge = proxy.clone();
     let title = proxy.clone();
+    let links_parent = window.gtk_window().clone();
     let webview = WebViewBuilder::new_with_web_context(&mut context)
         .with_url(config.server_url.as_str())
         .with_background_color(BACKGROUND)
@@ -120,8 +153,8 @@ fn main() -> Result<()> {
             }
             allowed
         })
-        .with_new_window_req_handler(|url, _features| {
-            desktop::open_in_browser(&url);
+        .with_new_window_req_handler(move |url, _features| {
+            desktop::open_in_browser(&url, &links_parent);
             NewWindowResponse::Deny
         })
         // Assistant voice needs the microphone. Navigation above keeps every
@@ -150,6 +183,7 @@ fn main() -> Result<()> {
                 .context("the window has no content box")?,
         )
         .context("could not create the web view")?;
+    frame_rate::follow_rune(&webview);
     let clipboard = proxy.clone();
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -175,6 +209,26 @@ fn main() -> Result<()> {
                 );
             }
             Event::UserEvent(UserEvent::Title(text)) => window.set_title(&text),
+            Event::UserEvent(UserEvent::Bridge(Message::ReadClipboardImage { id })) => {
+                let reply = clipboard.clone();
+                desktop::read_clipboard_image(move |image| {
+                    let _ = reply.send_event(UserEvent::ClipboardImage { id, image });
+                });
+            }
+            Event::UserEvent(UserEvent::ClipboardImage { id, image }) => {
+                let detail = match image {
+                    desktop::ClipboardImage::Image { mime, data } => serde_json::json!({
+                        "id": id,
+                        "mime": mime,
+                        "data": gtk::glib::base64_encode(&data).as_str(),
+                    }),
+                    desktop::ClipboardImage::TooLarge => {
+                        serde_json::json!({ "id": id, "tooLarge": true })
+                    }
+                    desktop::ClipboardImage::None => serde_json::json!({ "id": id }),
+                };
+                dispatch(&webview, "clipboard-image", detail);
+            }
             Event::UserEvent(UserEvent::Bridge(Message::Notify(notification))) => {
                 if notification.urgency == Urgency::High {
                     window.request_user_attention(Some(UserAttentionType::Critical));

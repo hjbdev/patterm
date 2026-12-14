@@ -20,8 +20,13 @@ use rune::TextEdit;
 use rune_kit::ComboboxState;
 use serde_json::{Value, json};
 
+use super::hosts::{HostList, HostPin, HostScope};
 use super::{AppState, ConnState, url_encode_component};
 use crate::net::NetCommand;
+
+/// Automations and their reports offer the hosts Vue's Routines page does: connected and
+/// sharing their agents.
+pub const ROUTINE_HOSTS: HostList = HostList::SharingAgents;
 
 /// Fixed demo clock (`2026-12-10T15:05:00Z`) so offline snapshots stay deterministic.
 pub const DEMO_NOW: i64 = 1_796_915_100;
@@ -140,6 +145,8 @@ pub enum RunTone {
 /// field: runs keep the harness's native prompts (`AGENTS.md`).
 pub struct RoutineDraft {
     pub editing: Option<String>,
+    /// The host the dialog opened for; its save goes there or nowhere.
+    pub pin: HostPin,
     pub name: TextEdit,
     pub action: ActionKind,
     pub code: TextEdit,
@@ -171,6 +178,7 @@ impl RoutineDraft {
         let tomorrow = format_iso((local_day(now) + 1) * 86_400);
         Self {
             editing: None,
+            pin: HostScope::default().pin(),
             name: TextEdit::new(""),
             action: ActionKind::Prompt,
             code: TextEdit::new(""),
@@ -290,7 +298,18 @@ pub struct RoutinesUiState {
     pub dialog_open: bool,
     pub draft: RoutineDraft,
     pub project_combo: ComboboxState,
+    /// The automation awaiting delete confirmation, with the host it was asked on.
     pub confirm_delete: Option<String>,
+    confirm_pin: Option<HostPin>,
+    /// This host or a connected paired host (`?host=` in `RoutinesPage.vue`). Every request
+    /// is fenced to the choice, and every write is pinned to the host it was made on.
+    pub host: HostScope,
+    /// The chosen paired host's model catalogue, for the editor; `None` on this host,
+    /// which uses Settings' catalogue.
+    pub host_models: Option<patterm_protocol::harnesses::HarnessModelCatalog>,
+    /// The automation whose Run now is awaiting the server: further presses wait for it,
+    /// and nothing is sent again on its behalf.
+    pub running_now: Option<String>,
     /// Fixed demo clock; `None` reads the system clock.
     pub clock: Option<i64>,
     next_local_id: u32,
@@ -315,6 +334,10 @@ impl RoutinesUiState {
             draft: RoutineDraft::blank(None, now_secs()),
             project_combo: ComboboxState::default(),
             confirm_delete: None,
+            confirm_pin: None,
+            host: HostScope::default(),
+            host_models: None,
+            running_now: None,
             clock: None,
             next_local_id: 1,
         }
@@ -454,8 +477,12 @@ impl AppState {
             .collect()
     }
 
-    /// An automation saved for a project on a paired host carries that host's name.
+    /// The paired host an automation belongs to: the host the page lists, or for this
+    /// host's list, the paired host of its project.
     pub fn routine_host(&self, r: &AutomationRecord) -> Option<String> {
+        if let Some(host) = self.routines.host.selected() {
+            return Some(host.to_owned());
+        }
         let pid = r.project_id.as_deref()?;
         self.projects
             .iter()
@@ -463,16 +490,75 @@ impl AppState {
             .and_then(|p| p.host.clone())
     }
 
-    /// `describeTarget`, with bot names from this host's bots.
+    /// Bots on the page's host as `(id the host knows, name)`. A paired host's bots are
+    /// listed here as `host:id`; its automations name them by their own id (`hostBots`).
+    pub fn routine_bots(&self) -> Vec<(String, String)> {
+        let host = self.routines.host.selected();
+        self.bots
+            .bots
+            .iter()
+            .filter(|b| b.host.as_deref() == host)
+            .map(|b| {
+                let id = match host {
+                    Some(h) => b
+                        .id
+                        .strip_prefix(h)
+                        .and_then(|rest| rest.strip_prefix(':'))
+                        .unwrap_or(&b.id),
+                    None => &b.id,
+                };
+                (id.to_owned(), b.name.clone())
+            })
+            .collect()
+    }
+
+    /// Projects an automation on the page's host may be scoped to (`projectList`): this
+    /// host's own; or on a paired host's page, that host's projects as the relay names them
+    /// (`host:project`) and this host's projects linked to it. A linked project is sent by
+    /// its local id, as Vue sends it; the relay maps it to the paired host's project and
+    /// names it locally again in replies.
+    pub fn routine_projects(&self) -> Vec<&super::ProjectEntry> {
+        let Some(host) = self.routines.host.selected() else {
+            return self.projects.iter().filter(|p| p.host.is_none()).collect();
+        };
+        let linked = |id: &str| {
+            self.held_workbench.as_ref().is_some_and(|held| {
+                held.snapshot.projects.iter().any(|pw| {
+                    pw.project.project.id == id && pw.project.remotes.iter().any(|r| r.host == host)
+                })
+            })
+        };
+        self.projects
+            .iter()
+            .filter(|p| match p.host.as_deref() {
+                Some(h) => h == host,
+                None => linked(&p.id),
+            })
+            .collect()
+    }
+
+    /// The editor's models for `harness` from the page's host's catalogue.
+    pub fn routine_models(&self, harness: HarnessId) -> &[patterm_protocol::harnesses::HarnessModel] {
+        if self.routines.host.selected().is_none() {
+            return self.settings.models_for(harness);
+        }
+        self.routines
+            .host_models
+            .as_ref()
+            .and_then(|c| c.providers.get(harness))
+            .map(|p| p.models.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// `describeTarget`, with bot names from the page's host's bots.
     pub fn describe_target(&self, target: &AutomationTarget) -> String {
         match target {
             AutomationTarget::WakeBot { bot_id } => {
                 let name = self
-                    .bots
-                    .bots
-                    .iter()
-                    .find(|b| b.host.is_none() && b.id == *bot_id)
-                    .map(|b| b.name.clone())
+                    .routine_bots()
+                    .into_iter()
+                    .find(|(id, _)| id == bot_id)
+                    .map(|(_, name)| name)
                     .unwrap_or_else(|| {
                         if bot_id == "assistant" {
                             "Assistant".into()
@@ -507,43 +593,109 @@ impl AppState {
     }
 
     pub fn ensure_routines_loaded(&mut self) {
+        self.ensure_hosts_loaded();
         if self.conn != ConnState::Live || self.routines.loaded || self.routines.loading {
             return;
         }
         self.refresh_routines();
     }
 
-    pub fn refresh_routines(&mut self) {
-        if self.conn != ConnState::Live {
-            return;
-        }
-        let Some(net) = self.net.clone() else { return };
-        self.routines.loading = true;
-        net.send(NetCommand::HttpGet {
-            id: "routines:list".into(),
-            path: "/api/automations".into(),
-        });
-        net.send(NetCommand::HttpGet {
-            id: "routines:log".into(),
-            path: format!("/api/automation-runs?limit={PAGE}"),
-        });
-        if let Some(id) = self.routines.selected_routine.clone() {
-            self.fetch_routine_runs(&id);
-        }
-    }
-
-    fn fetch_routine_runs(&self, automation_id: &str) {
+    /// A read on the page's host, fenced to the current host choice.
+    fn routines_get(&self, id: &str, path: &str) {
         if self.conn != ConnState::Live {
             return;
         }
         let Some(net) = &self.net else { return };
         net.send(NetCommand::HttpGet {
-            id: format!("routines:runs:{automation_id}"),
-            path: format!(
+            id: self.routines.host.fence(id),
+            path: self.routines.host.path(path),
+        });
+    }
+
+    pub fn refresh_routines(&mut self) {
+        if self.conn != ConnState::Live || self.net.is_none() {
+            return;
+        }
+        self.routines.loading = true;
+        self.routines_get("routines:list", "/api/automations");
+        self.routines_get("routines:log", &format!("/api/automation-runs?limit={PAGE}"));
+        if let Some(id) = self.routines.selected_routine.clone() {
+            self.fetch_routine_runs(&id);
+        }
+        // A paired host's editor offers that host's models (`loadLaunchOptions`).
+        if self.routines.host.selected().is_some() && self.routines.host_models.is_none() {
+            self.routines_get("routines:models", "/api/harnesses/models");
+        }
+    }
+
+    fn fetch_routine_runs(&self, automation_id: &str) {
+        self.routines_get(
+            &format!("routines:runs:{automation_id}"),
+            &format!(
                 "/api/automation-runs?automation_id={}&limit={PAGE}",
                 url_encode_component(automation_id)
             ),
-        });
+        );
+    }
+
+    /// Show another host's automations (`selectHost`): nothing from the previous host stays
+    /// on screen, its open dialog and confirmation close, and replies to its requests,
+    /// writes included, are dropped. Returns whether the host changed.
+    pub fn select_routines_host(&mut self, host: Option<String>) -> bool {
+        if !self.routines.host.select(host) {
+            return false;
+        }
+        let r = &mut self.routines;
+        r.routines.clear();
+        r.runs.clear();
+        r.log.clear();
+        r.loaded = false;
+        r.loading = false;
+        r.error = None;
+        r.selected_routine = None;
+        r.selected_run = None;
+        r.awaiting_run = None;
+        r.confirm_delete = None;
+        r.confirm_pin = None;
+        r.host_models = None;
+        r.running_now = None;
+        self.close_routine_dialog();
+        self.ensure_hosts_loaded();
+        self.refresh_routines();
+        true
+    }
+
+    /// The socket closed: replies still owed are dropped, so a late one cannot land after
+    /// the reconnect; the page reads its host again when it next shows.
+    pub(crate) fn routines_on_disconnect(&mut self) {
+        self.routines.host.refence();
+        // A Run now still owed is not sent again; the list shows whether it started.
+        self.routines.running_now = None;
+        self.routines.loading = false;
+        self.routines.loaded = false;
+        if self.routines.draft.pending {
+            self.routines.draft.pending = false;
+            self.routines.draft.error =
+                Some("The connection dropped before the server answered. Check the list before saving again.".into());
+        }
+    }
+
+    /// Where a write goes: the pinned host's `path`, or `None` with the page's error set
+    /// when that host changed or went offline. Local data is left as it is then.
+    fn routines_write_path(&mut self, pin: &HostPin, path: &str) -> Option<String> {
+        let target = self.host_write_path(ROUTINE_HOSTS, &self.routines.host, pin, path);
+        if target.is_none() {
+            let message = match &pin.host {
+                Some(h) if self.routines.host.holds(pin) => format!("{h} is offline. Nothing was changed."),
+                _ => "The page moved to another host. Nothing was changed.".into(),
+            };
+            if self.routines.dialog_open {
+                self.routines.draft.error = Some(message);
+            } else {
+                self.routines.error = Some(message);
+            }
+        }
+        target
     }
 
     pub fn open_routines_list(&mut self) {
@@ -594,9 +746,11 @@ impl AppState {
             RoutineScope::Project => self.selected_project_id.clone(),
             RoutineScope::All => None,
         };
+        let project = project.filter(|id| self.routine_projects().iter().any(|p| p.id == *id));
         self.routines.draft = RoutineDraft::blank(project, self.routines.now());
-        if let Some(bot) = self.bots.bots.iter().find(|b| b.host.is_none()) {
-            self.routines.draft.bot_id = bot.id.clone();
+        self.routines.draft.pin = self.routines.host.pin();
+        if let Some((id, _)) = self.routine_bots().into_iter().next() {
+            self.routines.draft.bot_id = id;
         }
         self.routines.project_combo.close();
         self.routines.dialog_open = true;
@@ -608,6 +762,7 @@ impl AppState {
             return;
         };
         self.routines.draft = RoutineDraft::from_record(record, now);
+        self.routines.draft.pin = self.routines.host.pin();
         self.routines.project_combo.close();
         self.routines.dialog_open = true;
         self.fetch_routine_runs(routine_id);
@@ -835,6 +990,14 @@ impl AppState {
         let editing = self.routines.draft.editing.clone();
 
         if self.conn == ConnState::Live {
+            let pin = self.routines.draft.pin.clone();
+            let path = match &editing {
+                Some(id) => format!("/api/automations/{}", url_encode_component(id)),
+                None => "/api/automations".into(),
+            };
+            let Some(path) = self.routines_write_path(&pin, &path) else {
+                return;
+            };
             let Some(net) = self.net.clone() else {
                 self.routines.draft.error = Some("No connection to the server.".into());
                 return;
@@ -842,13 +1005,13 @@ impl AppState {
             self.routines.draft.pending = true;
             match editing {
                 Some(id) => net.send(NetCommand::HttpPut {
-                    id: format!("routines:save:{id}"),
-                    path: format!("/api/automations/{}", url_encode_component(&id)),
+                    id: self.routines.host.fence(&format!("routines:save:{id}")),
+                    path,
                     body: Some(body),
                 }),
                 None => net.send(NetCommand::HttpPost {
-                    id: "routines:save:new".into(),
-                    path: "/api/automations".into(),
+                    id: self.routines.host.fence("routines:save:new"),
+                    path,
                     body: Some(body),
                 }),
             }
@@ -947,6 +1110,20 @@ impl AppState {
             return;
         }
         let now = self.routines.now();
+        if self.routines.routine(routine_id).is_none_or(|a| a.status == AutomationStatus::Done) {
+            return;
+        }
+        let live = self.conn == ConnState::Live;
+        let path = if live {
+            let pin = self.routines.host.pin();
+            let path = format!("/api/automations/{}", url_encode_component(routine_id));
+            match self.routines_write_path(&pin, &path) {
+                Some(path) => Some(path),
+                None => return,
+            }
+        } else {
+            None
+        };
         let Some(a) = self
             .routines
             .routines
@@ -955,9 +1132,6 @@ impl AppState {
         else {
             return;
         };
-        if a.status == AutomationStatus::Done {
-            return;
-        }
         let status = if enabled {
             AutomationStatus::Active
         } else {
@@ -967,11 +1141,11 @@ impl AppState {
         if self.routines.draft.editing.as_deref() == Some(routine_id) {
             self.routines.draft.active = enabled;
         }
-        if self.conn == ConnState::Live {
+        if let Some(path) = path {
             if let Some(net) = &self.net {
                 net.send(NetCommand::HttpPut {
-                    id: format!("routines:toggle:{routine_id}"),
-                    path: format!("/api/automations/{}", url_encode_component(routine_id)),
+                    id: self.routines.host.fence(&format!("routines:toggle:{routine_id}")),
+                    path,
                     body: Some(json!({ "status": status })),
                 });
             }
@@ -984,24 +1158,39 @@ impl AppState {
         };
     }
 
-    /// `routine_run_now` stays local (`AGENTS.md`): a paired-host automation never offers it.
+    /// Whether the user may start `a` now from this page. On a connected host's own page the
+    /// owner's explicit Run now goes to that host (`automation_run_now` in the relay's owner
+    /// UI allowlist, as Vue's dialog sends it). Agents' `routine_run_now` stays local
+    /// (`AGENTS.md`), and this host's page never runs an automation of a paired host's project.
+    pub fn can_run_routine_now(&self, a: &AutomationRecord) -> bool {
+        self.routines.host.selected().is_some() || self.routine_host(a).is_none()
+    }
+
+    /// One explicit Run now, pinned to the page's host. It is sent once: presses while it is
+    /// in flight do nothing, and a failure is shown rather than retried.
     pub fn run_routine_now(&mut self, routine_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_mutate() || self.routines.running_now.is_some() {
             return;
         }
         let Some(a) = self.routines.routine(routine_id) else {
             return;
         };
-        if self.routine_host(a).is_some() {
+        if !self.can_run_routine_now(a) {
             return;
         }
         let project_id = a.project_id.clone();
         let is_code = is_code(&a.action);
         if self.conn == ConnState::Live {
+            let pin = self.routines.host.pin();
+            let path = format!("/api/automations/{}/run", url_encode_component(routine_id));
+            let Some(path) = self.routines_write_path(&pin, &path) else {
+                return;
+            };
             if let Some(net) = &self.net {
+                self.routines.running_now = Some(routine_id.to_owned());
                 net.send(NetCommand::HttpPost {
-                    id: format!("routines:run:{routine_id}"),
-                    path: format!("/api/automations/{}/run", url_encode_component(routine_id)),
+                    id: self.routines.host.fence(&format!("routines:run:{routine_id}")),
+                    path,
                     body: None,
                 });
             }
@@ -1045,10 +1234,12 @@ impl AppState {
 
     pub fn ask_delete_routine(&mut self, routine_id: &str) {
         self.routines.confirm_delete = Some(routine_id.to_owned());
+        self.routines.confirm_pin = Some(self.routines.host.pin());
     }
 
     pub fn cancel_delete_routine(&mut self) {
         self.routines.confirm_delete = None;
+        self.routines.confirm_pin = None;
     }
 
     pub fn confirm_delete_routine(&mut self) {
@@ -1058,11 +1249,17 @@ impl AppState {
         let Some(id) = self.routines.confirm_delete.take() else {
             return;
         };
+        let pin = self.routines.confirm_pin.take();
         if self.conn == ConnState::Live {
+            let Some(pin) = pin else { return };
+            let path = format!("/api/automations/{}", url_encode_component(&id));
+            let Some(path) = self.routines_write_path(&pin, &path) else {
+                return;
+            };
             if let Some(net) = &self.net {
                 net.send(NetCommand::HttpDelete {
-                    id: format!("routines:delete:{id}"),
-                    path: format!("/api/automations/{}", url_encode_component(&id)),
+                    id: self.routines.host.fence(&format!("routines:delete:{id}")),
+                    path,
                 });
             }
             return;
@@ -1089,7 +1286,9 @@ impl AppState {
             return;
         };
         let topics: Vec<ChangeTopic> = serde_json::from_value(topics.clone()).unwrap_or_default();
-        if topics.contains(&ChangeTopic::Routines) {
+        // This host's change topics say nothing about a paired host's automations (Vue
+        // refreshes on `routines` only for this host).
+        if topics.contains(&ChangeTopic::Routines) && self.routines.host.selected().is_none() {
             self.routines.loaded = false;
             if self.tab == super::Tab::Routines {
                 self.refresh_routines();
@@ -1107,8 +1306,15 @@ impl AppState {
         if self.conn != ConnState::Live {
             return;
         }
+        // A reply for an earlier host choice or connection is dropped, writes included.
+        let Some(id) = self.routines.host.admit(id) else {
+            return;
+        };
         let err = || error.clone().unwrap_or_else(|| "Request failed".into());
         match id {
+            "routines:models" => {
+                self.routines.host_models = result.filter(|_| ok).and_then(|v| serde_json::from_value(v).ok());
+            }
             "routines:list" => {
                 self.routines.loading = false;
                 self.routines.loaded = true;
@@ -1219,7 +1425,10 @@ impl AppState {
                     } else {
                         self.routines.error = Some(err());
                     }
-                } else if id.starts_with("routines:run:") {
+                } else if let Some(rid) = id.strip_prefix("routines:run:") {
+                    if self.routines.running_now.as_deref() == Some(rid) {
+                        self.routines.running_now = None;
+                    }
                     match result
                         .filter(|_| ok)
                         .map(serde_json::from_value::<AutomationRunRecord>)
@@ -2224,6 +2433,187 @@ mod tests {
         assert_eq!(next_weekly(DEMO_NOW, &[4], 16, 30), Some(DEMO_NOW + 5_100));
     }
 
+    /// A paired host's automations (`?host=` in `RoutinesPage.vue`): choosing it clears
+    /// this host's records and dialog; replies from before the choice, or from before a
+    /// disconnect, are dropped, writes included; a write goes only to the host its dialog
+    /// or confirmation opened on and is refused, leaving local data alone, once that host
+    /// is offline or the page moved; the editor offers that host's bots and projects; and
+    /// this host's change pushes do not refresh it.
+    #[test]
+    fn paired_host_automations_are_fenced_and_pinned() {
+        let hosts = |state: &str| {
+            serde_json::from_value(json!({
+                "self": { "host_id": "h_me", "name": "desk" },
+                "accepts_pairing": false, "pairing_blocked": null, "password_set": false,
+                "peers": [{
+                    "host_id": "h_work", "name": "work", "direction": "outbound", "url": null,
+                    "grant_id": null, "show_agents": true, "created_at": "2026-12-01T00:00:00Z",
+                    "last_connected_at": null, "last_error": null,
+                    "link": { "state": state, "error": null, "since": "2026-12-01T00:00:00Z" },
+                    "projects": [],
+                }],
+            }))
+            .ok()
+        };
+        let (fixtures, _) = demo_fixtures();
+        let record = |id: &str| {
+            let mut r = fixtures[0].record.clone();
+            r.id = id.into();
+            r
+        };
+        let list = |ids: &[&str]| {
+            serde_json::to_value(AutomationList { automations: ids.iter().map(|i| record(i)).collect() }).unwrap()
+        };
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.settings.hosts = hosts("connected");
+        s.projects.push(super::super::ProjectEntry {
+            id: "work:proj_w".into(),
+            name: "Remote project".into(),
+            path: "/srv/w".into(),
+            kind: patterm_protocol::projects::ProjectKind::Workspace,
+            host: Some("work".into()),
+            logo: None,
+        });
+        assert!(s.host_options(ROUTINE_HOSTS, None).len() == 2, "This host and work");
+
+        // A local reply still owed when the user picks `work`.
+        let stale_list = s.routines.host.fence("routines:list");
+        let stale_save = s.routines.host.fence("routines:save:new");
+        s.open_new_routine();
+        assert!(s.routines.dialog_open);
+        assert!(s.select_routines_host(Some("work".into())));
+        assert!(!s.select_routines_host(Some("work".into())), "the same host changes nothing");
+        assert!(s.routines.routines.is_empty() && s.routines.log.is_empty());
+        assert!(!s.routines.dialog_open, "the local dialog closes");
+        assert_eq!(s.routines.host.path("/api/automations"), "/api/automations?host=work");
+        s.on_routines_reply(&stale_list, true, Some(list(&["local_a"])), None);
+        s.on_routines_reply(&stale_save, true, Some(serde_json::to_value(record("local_b")).unwrap()), None);
+        assert!(s.routines.routines.is_empty(), "late local replies never land on work's page");
+        s.on_routines_reply(&s.routines.host.fence("routines:list"), true, Some(list(&["work_a"])), None);
+        assert_eq!(s.routines.routines.len(), 1);
+        assert_eq!(s.routine_host(&s.routines.routines[0]).as_deref(), Some("work"));
+
+        // The editor offers work's projects only, and its bots by work's own ids.
+        assert_eq!(s.routine_projects().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["work:proj_w"]);
+        // A local project linked to work is offered too, by its local id, which the relay
+        // maps to work's project (`remotes` in `projectList`); unlinked ones are not.
+        let linked = s.projects.iter().find(|p| p.host.is_none()).unwrap().id.clone();
+        s.held_workbench = Some(super::super::HeldWorkbench {
+            epoch: "e".into(),
+            version: 1,
+            snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
+                projects: vec![serde_json::from_value(json!({
+                    "project": { "id": linked, "name": "Linked", "path": "/l", "logo": null,
+                        "kind": "workspace", "contextRevision": 0,
+                        "remotes": [{ "host": "work", "projectId": "work:proj_l", "contextRevision": 0 }] },
+                    "processes": [], "worktrees": [], "timers": [],
+                }))
+                .unwrap()],
+                harnesses: vec![],
+                sidebar_state: Default::default(),
+                terminal_available: true,
+            },
+        });
+        let offered: Vec<&str> = s.routine_projects().iter().map(|p| p.id.as_str()).collect();
+        assert!(offered.contains(&linked.as_str()) && offered.contains(&"work:proj_w"), "{offered:?}");
+        assert_eq!(offered.len(), 2, "unlinked local projects stay off work's page: {offered:?}");
+        s.selected_project_id = Some(linked.clone());
+        s.routines.scope = RoutineScope::Project;
+        s.open_new_routine();
+        assert_eq!(s.routines.draft.project_id.as_deref(), Some(linked.as_str()), "a linked project stays selected");
+        s.close_routine_dialog();
+        s.routines.scope = RoutineScope::All;
+        s.bots.bots.retain(|b| b.host.is_none());
+        let mut remote = s.bots.bots[0].clone();
+        remote.id = "work:assistant".into();
+        remote.name = "Work assistant".into();
+        remote.host = Some("work".into());
+        s.bots.bots.push(remote);
+        assert_eq!(s.routine_bots(), [("assistant".to_owned(), "Work assistant".to_owned())]);
+        assert_eq!(
+            s.describe_target(&AutomationTarget::WakeBot { bot_id: "assistant".into() }),
+            "Wake Work assistant"
+        );
+
+        // A dialog opened on work: the page moving away drops its save and its reply.
+        s.open_edit_routine("work_a");
+        let pin = s.routines.draft.pin.clone();
+        assert_eq!(pin.host.as_deref(), Some("work"));
+        assert_eq!(
+            s.host_write_path(ROUTINE_HOSTS, &s.routines.host, &pin, "/api/automations/work_a"),
+            Some("/api/automations/work_a?host=work".into())
+        );
+        let work_toggle = s.routines.host.fence("routines:toggle:work_a");
+        // Work going offline refuses writes rather than sending them to this host.
+        s.settings.hosts = hosts("offline");
+        assert!(s.host_options(ROUTINE_HOSTS, Some("work")).contains(&rune_kit::SelectOption::new("work", "work (offline)")), "the offline host stays chosen and visible");
+        assert_eq!(s.routines.host.selected(), Some("work"), "never falls back to this host");
+        let before = s.routines.routines[0].status;
+        s.set_routine_enabled("work_a", before != AutomationStatus::Active);
+        assert_eq!(s.routines.routines[0].status, before, "a refused write changes nothing here");
+        s.save_routine();
+        assert!(!s.routines.draft.pending);
+        assert!(s.routines.draft.error.as_deref().is_some_and(|e| e.contains("work is offline")), "{:?}", s.routines.draft.error);
+        s.ask_delete_routine("work_a");
+        s.confirm_delete_routine();
+        assert_eq!(s.routines.routines.len(), 1, "no delete on an offline host");
+        // Run now on work's own page is the owner's explicit request to work, refused
+        // while work is offline; nothing is queued to send later.
+        let work_a = s.routines.routines[0].record.clone();
+        assert!(s.can_run_routine_now(&work_a), "work's page offers Run now");
+        // The edit dialog is still open, so messages show there.
+        assert!(s.routines.dialog_open);
+        s.routines.draft.error = None;
+        s.run_routine_now("work_a");
+        assert!(s.routines.running_now.is_none());
+        assert!(s.routines.draft.error.as_deref().is_some_and(|e| e.contains("work is offline")));
+        // One run in flight: more presses send nothing; its reply settles it, and a stale
+        // reply from before a host change or disconnect does not.
+        s.settings.hosts = hosts("connected");
+        let run_reply = s.routines.host.fence("routines:run:work_a");
+        s.routines.running_now = Some("work_a".into());
+        s.routines.draft.error = None;
+        s.run_routine_now("work_a");
+        assert!(s.routines.draft.error.is_none(), "a second press while running does nothing");
+        s.on_routines_reply(&run_reply, false, None, Some("boom".into()));
+        assert!(s.routines.running_now.is_none(), "the reply settles it");
+        assert_eq!(s.routines.draft.error.as_deref(), Some("boom"), "a failure is shown, not retried");
+        s.routines.running_now = Some("work_a".into());
+        s.routines_on_disconnect();
+        assert!(s.routines.running_now.is_none(), "a disconnect never resends it");
+        s.routines.running_now = Some("work_a".into());
+        s.settings.hosts = hosts("connected");
+        s.ask_delete_routine("work_a");
+        assert!(s.select_routines_host(None));
+        assert!(s.routines.confirm_delete.is_none(), "a confirmation closes with its host");
+        assert!(s.routines.running_now.is_none(), "a host change forgets a pending run");
+        // This host's page still never runs an automation of a paired host's project.
+        let mut paired_project = record("local_on_work_project");
+        paired_project.project_id = Some("work:proj_w".into());
+        assert!(!s.can_run_routine_now(&paired_project));
+        s.on_routines_reply(&work_toggle, true, Some(serde_json::to_value(record("work_a")).unwrap()), None);
+        assert!(s.routines.routines.is_empty(), "work's late toggle reply is dropped");
+
+        // A disconnect drops replies still owed on the same host.
+        let owed = s.routines.host.fence("routines:list");
+        s.routines.draft.pending = true;
+        s.routines_on_disconnect();
+        assert!(!s.routines.draft.pending && s.routines.draft.error.is_some());
+        s.on_routines_reply(&owed, true, Some(list(&["local_a"])), None);
+        assert!(s.routines.routines.is_empty(), "a reply from the old socket is dropped");
+
+        // This host's `routines` push refreshes this host only.
+        assert!(s.select_routines_host(Some("work".into())));
+        s.routines.loaded = true;
+        s.routines_on_data_changed(&json!({ "topics": ["routines"] }));
+        assert!(s.routines.loaded, "a local change push leaves work's page alone");
+        s.select_routines_host(None);
+        s.routines.loaded = true;
+        s.routines_on_data_changed(&json!({ "topics": ["routines"] }));
+        assert!(!s.routines.loaded);
+    }
+
     #[test]
     fn live_list_reply_takes_protocol_records_and_derives_times() {
         // Records serialised by the server's own `patterm_protocol::automations` types.
@@ -2236,7 +2626,7 @@ mod tests {
         let mut s = AppState::demo();
         s.conn = ConnState::Live;
         s.routines.routines.clear();
-        s.on_routines_reply("routines:list", true, Some(payload), None);
+        s.on_routines_reply(&s.routines.host.fence("routines:list"), true, Some(payload), None);
         assert!(s.routines.error.is_none(), "{:?}", s.routines.error);
         let got: Vec<&AutomationRecord> = s.routines.routines.iter().map(|r| &r.record).collect();
         assert_eq!(got, records.iter().collect::<Vec<_>>());

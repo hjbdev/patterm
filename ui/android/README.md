@@ -40,6 +40,36 @@ For an x86_64 emulator, add `x86_64-linux-android` and set `ABI=x86_64` for the 
 
 The script uses the Kotlin host and native symbol checker from the Rune revision in Cargo.lock. It creates a reusable development key under `${XDG_DATA_HOME:-~/.local/share}/patterm-android-dev/`. Keep the key private. A different signing identity requires uninstalling the previous build, which erases local app data. Do not publish this development key or use it for store builds.
 
+## Release signing
+
+Tagged releases can include `patterm-<version>-android-arm64.apk` and its `.sha256` file. The APK's checksum also appears as `android-arm64` in the minisigned `manifest.json`. The desktop and server update checks ignore that key. The `android` job builds an unsigned APK without access to secrets. The `publish` job, in the protected `release` environment, signs it, then checks that the v2 and v3 signatures verify, that there is exactly one signer, that 16 KiB alignment holds, and that the package name, ARM64 ABI, version name and version code are correct. It refuses the development key at every step.
+
+The version name is the tag without its `v`. `scripts/release/android-version.mjs` derives the version code as `((major × 100 + minor) × 100 + patch) × 1000 + stage`. The stage is 100 + N for `alpha.N`, 200 + N for `beta.N`, 300 + N for `rc.N`, and 999 for a final release. For example, 0.9.0-beta.3 is 900203. Minor, patch and N must be 0 to 99, and major at most 209. The script refuses any other suffix. Development builds keep the manifest's code (15 or below), so a release always upgrades over a release, never over a development build.
+
+The release environment needs four secrets and one variable:
+
+| Name | Kind | Value |
+| --- | --- | --- |
+| `ANDROID_RELEASE_KEYSTORE_BASE64` | secret | `base64 -w0` of the release keystore |
+| `ANDROID_RELEASE_KEYSTORE_PASSWORD` | secret | keystore password |
+| `ANDROID_RELEASE_KEY_ALIAS` | secret | key alias |
+| `ANDROID_RELEASE_KEY_PASSWORD` | secret | key password (for PKCS#12, the keystore password) |
+| `ANDROID_RELEASE_CERT_SHA256` | variable | the certificate's SHA-256 from `keytool -list -v`, colons optional |
+
+If none of them are set, the release publishes without an APK. That holds even if the `android` job failed. The workflow emits a warning and says so in the job summary. Once signing is configured, the release fails closed. A missing APK fails it, and so do a partial configuration and any failed check. A signed APK that doesn't match `ANDROID_RELEASE_CERT_SHA256` also stops publishing. An unsigned or development-signed APK is never attached.
+
+Create the release key offline on a trusted machine, not in CI, and keep an encrypted backup outside GitHub. Every future update must be signed with this key. If it is lost, users have to uninstall and lose their local state again.
+
+```sh
+keytool -genkeypair -keystore patterm-release.p12 -storetype PKCS12 -alias patterm-release \
+    -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=Patterm Release"
+keytool -list -v -keystore patterm-release.p12 | grep SHA256:
+```
+
+### Moving from a development build
+
+Builds up to 15 were signed with the local development key, certificate SHA-256 `12983033ca2113371b35b76961c7ca0c820fb62f57584ebba9f6239025ac7474`. Android will not install the release APK over them. Uninstall the development build first. This deletes the saved server address, sign-in cookie, encrypted project and conversation previews, and any other local settings. It does not touch the server, its sessions or anything running there. Afterwards, connect to the server again and sign in. Development builds made with `build-android.sh` keep the development key, so switching back also requires an uninstall.
+
 ## Verification and limits
 
 The first build used the pinned Rune host on Android 15 (AOSP, x86_64, airplane mode). The emulator installed the APK, displayed the chooser, rejected HTTP, and opened the native reconnect screen for an unreachable HTTPS loopback address. A keyboard submission that originally launched two activities produced one after the launch guard. Back returned to the chooser. Rotation, Home and launcher resume, and forgetting the address were exercised. The APK requests only INTERNET. The ARM64 build passed the native symbol, alignment and v2/v3 signature checks. A physical ARM64 device, successful sign-in, session restoration after login and a live terminal still need device verification.
@@ -58,7 +88,7 @@ On Android the terminal page and drawer add a single-line input while you contro
 - Kept a client-only sideload build with version code 9, Android Back callbacks, landscape phone layout on short displays, palette dismissal priority and Keystore failure isolation. Larger tablets retain the desktop layout. Back at its root returns to the chooser. The launcher spacing is intentional.
 - Kept public WebPKI trust for both HTTPS and WSS. Private roots, including certificates installed by the user, are unsupported. Use a publicly trusted certificate, such as a Tailscale Serve HTTPS hostname.
 - Kept Linux x86_64 as the build host and API 26 as the minimum. The SDK paths can be overridden with ANDROID_BUILD_TOOLS and ANDROID_PLATFORM. The script checks ELF segment alignment separately from ZIP alignment. Compressed native libraries installed on API 35. Kotlin attribution is included in the bundled notices.
-- Android CI, release signing, in-app updates and Play distribution are outside this development build.
+- In-app updates and Play distribution are out of scope. Tagged releases build and sign an APK; see [Release signing](#release-signing).
 
 For the keyboard check, a temporary x86_64 build opened the built-in offline demo terminal. The native canvas rendered, the input raised the Android keyboard, typed text appeared above it and Back returned to Projects after the keyboard closed. No shell received input. The regular entry point was restored byte for byte before building both final APKs. The regular x86_64 APK was installed again and verified on the chooser and reconnect path. The shared UI suite passed 293 tests and the web target compiled.
 

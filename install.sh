@@ -246,10 +246,14 @@ if command -v systemctl >/dev/null 2>&1; then
   systemctl --user daemon-reload >/dev/null 2>&1 || true
 fi
 
-ln -sfn "$INSTALL_ROOT/scripts/patterm.sh" "$LAUNCHER"
+# Rename over the launcher and desktop entry instead of writing through
+# whatever they linked to before.
+ln -sfn "$INSTALL_ROOT/scripts/patterm.sh" "$LAUNCHER.new"
+mv -T "$LAUNCHER.new" "$LAUNCHER"
 rm -f "$BIN_DIR/patterm-desktop" "$APPLICATIONS_DIR/patterm-desktop.desktop"
 
-cat > "$DESKTOP_FILE" <<EOF
+rm -f "$DESKTOP_FILE.new"
+cat > "$DESKTOP_FILE.new" <<EOF
 [Desktop Entry]
 Name=$APP_NAME
 Comment=Project agent workbench
@@ -259,7 +263,8 @@ Terminal=false
 Categories=Development;Utility;
 StartupWMClass=$APP_ID
 EOF
-chmod 0644 "$DESKTOP_FILE"
+chmod 0644 "$DESKTOP_FILE.new"
+mv -T "$DESKTOP_FILE.new" "$DESKTOP_FILE"
 
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$APPLICATIONS_DIR" >/dev/null 2>&1 || true

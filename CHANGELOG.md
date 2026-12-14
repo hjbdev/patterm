@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Rune's Automations page has Vue's Host select. Choose a connected host that shares its agents to list, edit and delete its automations and read its run reports. Run now runs a connected host's automation on that host, from its own page only. Notifications from that host open its page. Edits go only to the host shown in the dialog, and nothing is sent when it's offline.
+- Rune's Settings › MCP servers can show and manage a connected host's servers, through the host picker as in Vue. Changes go only to the host the page or dialog was opened for, and never to this host instead.
+- Rune's Usage page has Vue's Host select, so you can read a connected host's usage. A host that goes offline stays selected and shows its error instead of this host's figures.
+- In Rune, open a local agent's browser before it has started, from **+** beside its context chips or the **⋯** sheet on a phone. Viewing it starts nothing; Chrome starts only when you open a page there as the agent's controller. A stopped browser isn't polled for frames; they resume once it runs.
+- Tagged releases include a signed Android ARM64 APK (`patterm-<version>-android-arm64.apk`) and its checksum once release signing is set up. The APK's checksum is also in the signed manifest. Without the signing secrets a release still publishes, minus the APK, and the workflow warns about it. A development or unsigned APK is never attached.
+- Android version codes come from the release version (0.9.0-beta.3 is 900203), so each release upgrades over the previous one.
+
+### Changed
+
+- Release APKs use a dedicated release key. To install one, uninstall a development build (up to build 15) first. This erases the app's saved server, sign-in and encrypted previews. Nothing on the server is affected.
+
+### Fixed
+
+- The Rune composer's working comet now runs at one steady speed all the way round the border, corners included, at every composer size, and holds still under reduced motion.
+- Rune desktop on Linux scrolls like a desktop app again: mouse-wheel notches move at once, and touchpad scrolling follows your fingers without phone-style coasting or edge bounce.
+- Rune keeps a stopped agent's live subagents nested under it, as the web client does, instead of listing them as separate agents; only a closed or missing parent makes them top-level. The stopped parent shows a muted stopped mark, as in Vue.
+- Rune's desktop sidebar resizes again, as in Vue: drag its edge, use the arrow keys, Home and End, or double-click to reset. Dragging well past the minimum folds it to the rail. In the browser the width is remembered per device.
+- Links clicked in the Linux desktop app open even when no default browser is set for GIO, as on many window-manager setups: the app falls back to `xdg-open`, which also reads `$BROWSER`. Mail links open in your mail app. When nothing can open a link, the app says so and offers to copy it instead of failing silently.
+- Pasting an image on its own, such as a screenshot, into a Rune composer in the Linux desktop app attaches it. WebKitGTK gives the page nothing when the clipboard holds only an image, so the app now reads the image itself for that paste. An image copied together with text, as from a web page, still pastes its text. Images over 10 MB are refused with a notice.
+- Rune in the Linux desktop app animates at the display's full refresh rate on 120 Hz and faster displays. WebKitGTK 2.42 and later pace pages near 60 fps by default; the app turns that off for Rune pages only, where WebKitGTK offers the setting, and leaves other pages as WebKitGTK set them.
+- The Linux release installer now reads `patterm.service` to find the build that is running. A Rust build installed from a checkout moves into the release layout with `--update`, keeping its data, port and origin; a stale TypeScript `current` link or a missing `.patterm-rust` marker no longer makes it look like a TypeScript install, and `--migrate` refuses instead of importing Rust data as TypeScript. Before anything is stopped, the installer checks that the running server, data directory and port match the unit and settings. It refuses a build newer than the release, including pre-releases. It leaves the old build in place and saves its unit, settings, launcher link and desktop entry as `*.pre-release-backup`. It prints the commands to go back, and puts everything back itself if the update fails before the new server starts.
+- Before stopping anything, a release update asks the verified new server whether it can use `app.db`. It refuses data that a newer build or the TypeScript server migrated, instead of trusting the installed build's version.
+- Release updates keep every line of `patterm.env` the installer does not manage, such as comments and extra variables, in place and byte for byte.
+- Release updates keep the `HOME`, `SHELL` and `PATH` that `patterm.service` was installed with, instead of taking them from whichever shell or agent ran the installer. The installer also refuses to run inside `patterm.service`, which it has to stop.
+- `patterm --version` prints the version instead of opening the desktop app, from the release launcher, the source launcher and the desktop shell itself.
+- The installers replace the `patterm` launcher link and desktop entry by renaming over them, never by writing through to the file they pointed at.
+
 ## [0.9.0-beta.2] - 2026-12-14
 
 ### Added

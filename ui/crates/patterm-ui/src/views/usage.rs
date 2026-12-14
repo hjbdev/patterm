@@ -15,6 +15,7 @@ use crate::state::usage::{
     pace_label, processed_tokens, quota_groups, remaining_percent, series_color,
     until_label,
 };
+use crate::state::hosts::HostList;
 use crate::state::{AppState, ConnState};
 
 /// `max-w-[44rem]`: 704px including the column's `px-4`, so 672px of content.
@@ -30,6 +31,23 @@ pub fn header_subtitle(_s: &AppState) -> Option<&'static str> {
     Some(SUBTITLE)
 }
 
+/// `UsagePage.vue:11`: the Host select, shown when a paired host is connected.
+pub fn host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
+    components::host_picker(
+        "usage-host",
+        s,
+        HostList::Connected,
+        &s.usage.host,
+        |st: &mut AppState| &mut st.usage.host,
+        |st: &mut AppState, host, tx: &mut rune::Tx| {
+            tx.instant();
+            st.select_usage_host(host);
+        },
+        k,
+        layer,
+    )
+}
+
 /// `text-xl font-semibold` figures in the token strip.
 fn stat_value_font() -> TextStyle {
     TextStyle::new(20.0, 600.0).lh(28.0)
@@ -40,8 +58,7 @@ fn remaining_font() -> TextStyle {
     TextStyle::new(24.0, 600.0).lh(32.0)
 }
 
-pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
-    let _ = k;
+pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     let c = ds::c();
     let mut content = col()
         .key("usage-content")
@@ -105,7 +122,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .w_full()
         .h_full()
         .fill(c.surface)
-        .children(mobile.then(mobile_header))
+        .children(mobile.then(|| mobile_header(host_picker(s, k, layer))))
         .child(
             col()
                 .key("usage-scroll")
@@ -129,7 +146,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
 }
 
 /// Phone header: back, then the page's title and subtitle.
-fn mobile_header() -> El {
+fn mobile_header(picker: Option<El>) -> El {
     let c = ds::c();
     row()
         .key("usage-header")
@@ -161,6 +178,7 @@ fn mobile_header() -> El {
                         .truncate(),
                 ),
         )
+        .children(picker)
 }
 
 fn caption(label: &str) -> El {

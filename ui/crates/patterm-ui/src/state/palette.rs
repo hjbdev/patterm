@@ -2790,15 +2790,18 @@ impl AppState {
             .collect()
     }
 
-    /// Whether anyone in the family rooted at `root` waits on the user (`familyAttention`).
+    /// Whether anyone in the family rooted at `root` waits on the user (`familyAttention`),
+    /// counting a stopped member that is kept for its subagents.
     pub fn family_waiting(scope: &[&SessionEntry], root: &SessionEntry) -> bool {
+        fn needs(x: &SessionEntry) -> bool {
+            session_waiting(x) || super::conversation::session_ended(&x.status)
+        }
         fn any_below(scope: &[&SessionEntry], id: &str) -> bool {
             scope.iter().any(|x| {
-                x.parent_id.as_deref() == Some(id)
-                    && (session_waiting(x) || any_below(scope, &x.id))
+                x.parent_id.as_deref() == Some(id) && (needs(x) || any_below(scope, &x.id))
             })
         }
-        session_waiting(root) || any_below(scope, &root.id)
+        needs(root) || any_below(scope, &root.id)
     }
 
     /// Families in the sidebar's scope that need the user, leaving out snoozed families

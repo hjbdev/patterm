@@ -10,6 +10,7 @@ use patterm_protocol::usage::{
 use serde_json::Value;
 
 use super::routines::{DEMO_NOW, format_iso, now_secs, parse_iso};
+use super::hosts::HostScope;
 use super::{AppState, ConnState};
 use crate::net::NetCommand;
 
@@ -63,6 +64,8 @@ pub struct UsageUiState {
     pub hovered_day: Option<usize>,
     /// Fixed demo clock; `None` reads the system clock.
     pub clock: Option<i64>,
+    /// The host whose usage is shown (`UsagePage.vue`'s Host select).
+    pub host: HostScope,
 }
 
 impl UsageUiState {
@@ -77,6 +80,7 @@ impl UsageUiState {
             loaded_days: None,
             hovered_day: None,
             clock: None,
+            host: HostScope::default(),
         }
     }
 
@@ -423,6 +427,7 @@ pub fn day_label(day: &str, with_weekday: bool) -> String {
 
 impl AppState {
     pub fn ensure_usage_loaded(&mut self) {
+        self.ensure_hosts_loaded();
         let days = self.usage.period.days();
         if self.conn == ConnState::Demo {
             if self.usage.loaded_days != Some(days) {
@@ -459,9 +464,24 @@ impl AppState {
         let Some(net) = &self.net else { return };
         self.usage.loading = true;
         net.send(NetCommand::HttpGet {
-            id: format!("usage:{days}"),
-            path: format!("/api/usage?days={days}"),
+            id: self.usage.host.fence(&format!("usage:{days}")),
+            path: self.usage.host.path(&format!("/api/usage?days={days}")),
         });
+    }
+
+    /// Show another host's usage (`None` is this host): drop this host's figures, then load.
+    /// A reply still on its way from the previous host is not admitted.
+    pub fn select_usage_host(&mut self, host: Option<String>) {
+        if !self.usage.host.select(host) {
+            return;
+        }
+        self.usage.summary = None;
+        self.usage.error = None;
+        self.usage.loading = false;
+        self.usage.loaded_days = None;
+        self.usage.hovered_day = None;
+        self.usage.all_skills = false;
+        self.ensure_usage_loaded();
     }
 
     pub fn set_usage_period(&mut self, period: UsagePeriod) {
@@ -482,6 +502,10 @@ impl AppState {
         if self.conn != ConnState::Live {
             return;
         }
+        // A reply for a host the page has left: the current host's request owns `loading`.
+        let Some(id) = self.usage.host.admit(id) else {
+            return;
+        };
         self.usage.loading = false;
         let days = id
             .strip_prefix("usage:")
@@ -669,6 +693,71 @@ pub fn demo_summary(days: u32) -> UsageSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another host's usage: Vue's options and `?host=`, a late reply from the host the page
+    /// left is dropped, an offline host stays chosen, and writes stay with their pin.
+    #[test]
+    fn usage_follows_the_chosen_host_and_drops_late_replies() {
+        use crate::state::hosts::{HostList, on_host};
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        let labels = |s: &AppState, sel: Option<&str>| s.host_options(HostList::Connected, sel);
+        let opt = rune_kit::SelectOption::new;
+        assert_eq!(labels(&s, None), [opt("", "This host"), opt("mac-studio", "mac-studio")]);
+        assert_eq!(
+            labels(&s, Some("travel-laptop")),
+            [opt("", "This host"), opt("mac-studio", "mac-studio"), opt("travel-laptop", "travel-laptop (offline)")]
+        );
+        assert_eq!(on_host("/api/usage?days=30", Some("mac studio/2")), "/api/usage?days=30&host=mac%20studio%2F2");
+        assert_eq!(on_host("/api/usage", None), "/api/usage");
+
+        let local = s.usage.host.fence("usage:30");
+        let local_pin = s.usage.host.pin();
+        s.select_usage_host(Some("mac-studio".into()));
+        assert!(s.usage.summary.is_none(), "this host's figures are dropped");
+        assert_eq!(s.usage.host.path("/api/usage?days=30"), "/api/usage?days=30&host=mac-studio");
+        let summary = serde_json::to_value(demo_summary(30)).unwrap();
+        s.on_usage_reply(&local, true, Some(summary.clone()), None);
+        assert!(s.usage.summary.is_none(), "a late reply from this host is not admitted");
+        assert!(s.host_write_path(HostList::Connected, &s.usage.host, &local_pin, "/x").is_none());
+
+        let remote = s.usage.host.fence("usage:30");
+        let pin = s.usage.host.pin();
+        assert_eq!(
+            s.host_write_path(HostList::Connected, &s.usage.host, &pin, "/x").as_deref(),
+            Some("/x?host=mac-studio")
+        );
+        // A reconnect drops owed replies but keeps the pin's host.
+        s.usage.host.refence();
+        s.on_usage_reply(&remote, true, Some(summary.clone()), None);
+        assert!(s.usage.summary.is_none());
+        assert!(s.usage.host.holds(&pin));
+        s.usage.loading = true;
+        s.on_usage_reply(&s.usage.host.fence("usage:30"), true, Some(summary), None);
+        assert!(s.usage.summary.is_some(), "the current host's reply lands");
+
+        // The hosts list binds the name to its host_id; re-reading the same host keeps pins.
+        s.hosts_requested = true;
+        s.hosts_on_reply();
+        assert!(!s.hosts_requested, "the next page entry reads the hosts again");
+        assert!(s.usage.host.holds(&pin));
+        // Another host re-paired under the same name voids old pins and owed replies.
+        s.settings.hosts.as_mut().unwrap().peers[0].host_id = "host_new_mac".into();
+        let owed = s.usage.host.fence("usage:30");
+        s.hosts_on_reply();
+        assert!(!s.usage.host.holds(&pin), "an old dialog's pin no longer holds");
+        assert!(s.host_write_path(HostList::Connected, &s.usage.host, &pin, "/x").is_none());
+        assert!(s.usage.host.admit(&owed).is_none());
+        assert_eq!(s.usage.host.selected(), Some("mac-studio"), "the page keeps its host by name");
+        let pin = s.usage.host.pin();
+
+        // Offline: the host stays chosen and writes are refused, never sent to this host.
+        s.settings.hosts.as_mut().unwrap().peers[0].link.state =
+            patterm_protocol::hosts::PeerLinkState::Offline;
+        assert_eq!(s.usage.host.selected(), Some("mac-studio"));
+        assert!(s.host_write_path(HostList::Connected, &s.usage.host, &pin, "/x").is_none());
+        assert_eq!(labels(&s, Some("mac-studio")), [opt("", "This host"), opt("mac-studio", "mac-studio (offline)")]);
+    }
 
     #[test]
     fn compact_numbers_match_vue() {

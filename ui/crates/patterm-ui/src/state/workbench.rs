@@ -3,7 +3,7 @@
 
 use patterm_protocol::processes::ProcessKind;
 use patterm_protocol::projects::ProjectKind;
-use patterm_protocol::workbench::WorkbenchSnapshot;
+use patterm_protocol::workbench::{SessionDto, WorkbenchSnapshot};
 pub use patterm_sync::workbench::{HeldWorkbench, PatchOutcome, apply_patch, apply_read};
 
 use super::types::{
@@ -42,6 +42,50 @@ pub fn peer_ids(snapshot: &WorkbenchSnapshot) -> std::collections::HashMap<Strin
     ids
 }
 
+/// The agents the workbench lists (`activeAgentSessions` in `agentTabs.ts`): live ones,
+/// failures from the last day, and any stopped ancestor a listed agent still has, so a
+/// parent that exits keeps its subagents nested under it. A closed ancestor, or one
+/// without a process, ends the climb, and its subagents become roots.
+fn listed_sessions<'a>(
+    sessions: &[&'a SessionDto],
+    now_secs: i64,
+) -> std::collections::HashSet<&'a str> {
+    let recent_failure = now_secs - 24 * 60 * 60;
+    let by_id: std::collections::HashMap<&str, &SessionDto> =
+        sessions.iter().map(|s| (s.id.as_str(), *s)).collect();
+    let has_process = |s: &SessionDto| {
+        !s.process_id.as_deref().unwrap_or("").is_empty()
+            && s.process_status.as_deref() != Some("closed")
+    };
+    let mut listed: std::collections::HashSet<&str> = sessions
+        .iter()
+        .filter(|s| {
+            has_process(s)
+                && s.exited_at.as_deref().is_none_or(|at| {
+                    s.process_status.as_deref() == Some("failed")
+                        && super::routines::parse_iso(at).is_some_and(|t| t >= recent_failure)
+                })
+        })
+        .map(|s| s.id.as_str())
+        .collect();
+    let shown: Vec<&SessionDto> = sessions
+        .iter()
+        .copied()
+        .filter(|s| listed.contains(s.id.as_str()))
+        .collect();
+    for s in shown {
+        let mut parent = s.parent_id.as_deref();
+        while let Some(id) = parent.filter(|id| !listed.contains(id)) {
+            let Some(ancestor) = by_id.get(id).filter(|a| has_process(a)) else {
+                break;
+            };
+            listed.insert(ancestor.id.as_str());
+            parent = ancestor.parent_id.as_deref();
+        }
+    }
+    listed
+}
+
 /// Project a `WorkbenchSnapshot` into flat UI lists.
 pub fn project_snapshot(
     snapshot: &WorkbenchSnapshot,
@@ -55,6 +99,18 @@ pub fn project_snapshot(
     let mut sessions = Vec::new();
     let mut processes = Vec::new();
     let mut worktrees = Vec::new();
+    let candidates: Vec<&SessionDto> = snapshot
+        .projects
+        .iter()
+        .filter(|pw| {
+            !matches!(
+                pw.project.project.kind,
+                ProjectKind::Bots | ProjectKind::Assistant
+            )
+        })
+        .flat_map(|pw| &pw.project_sessions)
+        .collect();
+    let listed = listed_sessions(&candidates, super::routines::now_secs());
 
     for pw in &snapshot.projects {
         // Keep hidden bot/assistant container projects out of the main project switcher
@@ -76,10 +132,7 @@ pub fn project_snapshot(
         });
 
         for s in &pw.project_sessions {
-            if s.exited_at.is_some()
-                || s.process_status.as_deref() == Some("closed")
-                || s.process_id.as_deref().unwrap_or("").is_empty()
-            {
+            if !listed.contains(s.id.as_str()) {
                 continue;
             }
             let title = s
@@ -93,10 +146,18 @@ pub fn project_snapshot(
                 project_id: proj_id.clone(),
                 title,
                 process_id: s.process_id.clone().unwrap_or_default(),
+                // A listed agent that exited reads as stopped whatever its process says.
                 status: s
                     .process_status
                     .clone()
-                    .unwrap_or_else(|| s.resume_status.clone()),
+                    .filter(|st| s.exited_at.is_none() || super::conversation::session_ended(st))
+                    .unwrap_or_else(|| {
+                        if s.exited_at.is_some() {
+                            "exited".into()
+                        } else {
+                            s.resume_status.clone()
+                        }
+                    }),
                 activity: s.activity.clone(),
                 harness: s.harness.clone().unwrap_or_else(|| "agent".into()),
                 model: s.model.clone(),

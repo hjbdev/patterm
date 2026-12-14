@@ -3,7 +3,8 @@
 use patterm_protocol::notifications::NotificationUrgency;
 use patterm_protocol::projects::ProjectKind;
 use rune::{
-    Color, El, LoopSpec, ScrollSpec, SurfaceFit, TextStyle, col, el, icon, row, spacer, text,
+    Color, Cursor, Drag, El, LoopSpec, Orientation, Phase, ScrollSpec, SurfaceFit, TextStyle, Tx,
+    col, el, icon, row, spacer, text,
 };
 use rune_kit::{ComboboxOption, Kit, Placement, TextInput};
 
@@ -17,16 +18,16 @@ use crate::state::shell::{
     ProjectAction, ProjectLogoUi, ProjectRemoveUi, ProjectRenameUi, ProjectSnoozeUi,
     describe_project_wake, next_workday_start, session_waiting,
 };
-use crate::state::{AppState, SessionEntry, SidebarMode, Tab};
+use crate::state::{AppState, SessionEntry, SidebarMode, Tab, sidebar_width};
 use crate::theme::{self, icons};
 
-pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
+pub fn view(s: &AppState, k: &Kit, window_w: f32, layer: &mut Vec<El>) -> El {
     let c = theme::c();
     // `WorkbenchSidebar.vue:7`: `border-l border-white/[0.06] py-2 pl-2 pr-1.5`, a hairline
     // between the mode rail and the sidebar.
     let panel = col()
         .key("sidebar-panel")
-        .w(sz::SIDEBAR_W)
+        .w(s.shown_sidebar_width(window_w))
         .h_full()
         .min_h(0.0)
         .pt(8.0)
@@ -49,6 +50,87 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         SidebarMode::Bots => panel.child(bots_header()).child(scroll_list(bots_list(s))),
     };
     panel.child(footer(s))
+}
+
+/// `WorkbenchSidebar.vue`'s resize handle on the sidebar's right edge: drag it, step it with
+/// the arrow keys, Home and End, or double-click it to reset. Dragging well past the minimum
+/// folds the sidebar to the rail, and Escape puts the width back. The root draws it above the
+/// workspace card, so it overhangs the card's edge as Vue's `-right-1.5` handle does.
+pub fn resize_handle(s: &AppState, window_w: f32) -> El {
+    let shown = s.shown_sidebar_width(window_w);
+    let line = if s.shell.sidebar_resizing {
+        Color::WHITE.alpha(0.25)
+    } else {
+        Color::TRANSPARENT
+    };
+    row()
+        .key("sidebar-resize")
+        .role("separator")
+        .orientation(Orientation::Vertical)
+        .label("Resize sidebar")
+        .range_value(
+            f64::from(shown),
+            f64::from(sz::SIDEBAR_MIN_W),
+            f64::from(sz::SIDEBAR_MAX_W),
+        )
+        .pin(Some(sz::RAIL_W + shown - 2.0), Some(0.0), None, Some(0.0))
+        .w(8.0)
+        .justify_center()
+        .cursor(Cursor::ResizeColumn)
+        .hover_group()
+        .instant_changes()
+        .on_drag(move |st: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+            resize_drag(st, d, tx, window_w)
+        })
+        .on_step(move |st: &mut AppState, steps: i32, _: &mut Tx| {
+            let from = st.shown_sidebar_width(window_w);
+            st.set_sidebar_width(from + steps as f32 * sidebar_width::STEP, window_w);
+        })
+        .on_step_limit(move |st: &mut AppState, to_max: bool, _: &mut Tx| {
+            let to = if to_max { sz::SIDEBAR_MAX_W } else { sz::SIDEBAR_MIN_W };
+            st.set_sidebar_width(to, window_w);
+        })
+        .child(
+            el().w(1.0)
+                .h_full()
+                .fill(line)
+                .group_fill(if s.shell.sidebar_resizing { line } else { Color::WHITE.alpha(0.15) })
+                .a11y_hidden(),
+        )
+}
+
+fn resize_drag(st: &mut AppState, d: &mut Drag, tx: &mut Tx, window_w: f32) {
+    match d.phase {
+        Phase::Down => {
+            d.data = st.shown_sidebar_width(window_w);
+            st.shell.sidebar_resizing = true;
+        }
+        Phase::Move => {
+            if !st.shell.sidebar_resizing {
+                tx.live_only();
+                return;
+            }
+            let wanted = d.data + d.dx;
+            if wanted < sz::SIDEBAR_MIN_W - sidebar_width::SNAP_TO_RAIL {
+                // Showing the sidebar again brings back the width the drag started from.
+                st.set_sidebar_width(d.data, window_w);
+                st.shell.sidebar_resizing = false;
+                st.shell.sidebar_collapsed = true;
+                return;
+            }
+            st.set_sidebar_width(wanted, window_w);
+        }
+        Phase::Up => {
+            let dragging = std::mem::replace(&mut st.shell.sidebar_resizing, false);
+            if d.cancelled() {
+                if dragging {
+                    st.set_sidebar_width(d.data, window_w);
+                }
+            } else if d.clicks >= 2 && d.dx.abs() < 4.0 {
+                st.set_sidebar_width(sz::SIDEBAR_W, window_w);
+            }
+        }
+    }
 }
 
 fn scroll_list(list: El) -> El {
@@ -1241,7 +1323,10 @@ fn descendants<'a>(scope: &[&'a SessionEntry], parent: &str) -> Vec<&'a SessionE
 /// A row's own activity as the sidebar shows it (`sidebar.activity`): waiting agents read as
 /// their prompt, an agent asking to close as `closing`.
 fn row_activity(sess: &SessionEntry) -> &str {
-    if session_waiting(sess) {
+    if crate::state::conversation::session_ended(&sess.status) {
+        // `sessionPulse`: a stopped member, kept for its subagents, shows `DEAD_MARK`.
+        "dead"
+    } else if session_waiting(sess) {
         if sess.activity == "permission" { "permission" } else { "question" }
     } else if sess.close_request.is_some() {
         "closing"
@@ -1257,7 +1342,10 @@ fn project_agent_state(s: &AppState, project_id: &str) -> Option<ProjectAgentSta
     let agents = s.sessions.iter().filter(|x| x.project_id == project_id);
     let mut working = false;
     for sess in agents {
-        if session_waiting(sess) || sess.activity == "error" {
+        if session_waiting(sess)
+            || sess.activity == "error"
+            || crate::state::conversation::session_ended(&sess.status)
+        {
             return Some(ProjectAgentState::Waiting);
         }
         working |= matches!(sess.activity.as_str(), "working" | "thinking");
@@ -1533,7 +1621,7 @@ fn member_row(
     let close_id = sess.id.clone();
     let working = matches!(own, "working" | "thinking")
         || below.iter().any(|x| matches!(x.activity.as_str(), "working" | "thinking"));
-    let dot_activity = if matches!(own, "permission" | "question" | "error" | "closing") {
+    let dot_activity = if matches!(own, "permission" | "question" | "error" | "closing" | "dead") {
         own
     } else if working {
         "working"

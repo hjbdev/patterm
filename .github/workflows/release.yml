@@ -1,6 +1,7 @@
 name: Release
 
-# Tags publish Linux packages, a portable Windows zip, and macOS app zips.
+# Tags publish Linux packages, a portable Windows zip, macOS app zips and,
+# when release signing is configured, an Android ARM64 APK.
 # A suffix marks a prerelease.
 on:
   push:
@@ -76,6 +77,54 @@ jobs:
           path: dist/experimental/
           if-no-files-found: error
           retention-days: 7
+
+  # Builds an unsigned APK without secrets. Publish signs it with the release key.
+  # A failure here doesn't hold back the desktop packages: publish fails only if
+  # signing is configured and the APK is missing.
+  android:
+    if: github.server_url == 'https://github.com'
+    continue-on-error: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      ANDROID_BUILD_TOOLS: 36.0.0
+      ANDROID_PLATFORM: android-36
+      ANDROID_NDK_VERSION: 28.2.13676358 # r28c
+      KOTLIN_VERSION: 2.2.21
+      KOTLIN_SHA256: a623871f1cd9c938946948b70ef9170879f0758043885bbd30c32f024e511714
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: .node-version
+      - name: Install the Android toolchain
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME_21_X64" >> "$GITHUB_ENV"
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+            "platforms;$ANDROID_PLATFORM" "build-tools;$ANDROID_BUILD_TOOLS" "ndk;$ANDROID_NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
+          curl -fsSL -o "$RUNNER_TEMP/kotlin.zip" "https://github.com/JetBrains/kotlin/releases/download/v$KOTLIN_VERSION/kotlin-compiler-$KOTLIN_VERSION.zip"
+          echo "$KOTLIN_SHA256  $RUNNER_TEMP/kotlin.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/kotlin.zip" -d "$RUNNER_TEMP"
+          echo "KOTLIN_HOME=$RUNNER_TEMP/kotlinc" >> "$GITHUB_ENV"
+          rustup update stable --no-self-update
+          rustup target add aarch64-linux-android
+      - name: Build the unsigned ARM64 APK
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          VERSION_CODE="$(node scripts/release/android-version.mjs "$version")" VERSION_NAME="$version" UNSIGNED=1 \
+            bash ui/scripts/build-android.sh
+          "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/aapt2" dump badging ui/target/android/patterm-arm64-v8a-unsigned.apk | grep "^package:"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          # No hyphen, so publish's platform pattern leaves the unsigned APK out.
+          name: apk
+          path: ui/target/android/patterm-arm64-v8a-unsigned.apk
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
 
   build:
     needs: rune
@@ -229,7 +278,7 @@ jobs:
           compression-level: 0
 
   publish:
-    needs: [check, build, build-windows, build-macos]
+    needs: [check, android, build, build-windows, build-macos]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     environment: release
@@ -242,13 +291,42 @@ jobs:
           pattern: '*-*' # Platform packages only, exclude the intermediate rune bundle.
           path: release
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true # sign-android.sh decides whether a missing APK matters.
+        with:
+          name: apk
+          path: ${{ runner.temp }}/apk
+      - name: Sign the Android APK
+        env:
+          ANDROID_RELEASE_KEYSTORE_BASE64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          ANDROID_RELEASE_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+          ANDROID_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          # Without signing there is nothing to install, so a download failure can't block the release.
+          if [[ -n "$ANDROID_RELEASE_KEYSTORE_BASE64$ANDROID_RELEASE_KEYSTORE_PASSWORD$ANDROID_RELEASE_KEY_ALIAS$ANDROID_RELEASE_KEY_PASSWORD$ANDROID_RELEASE_CERT_SHA256" ]]; then
+            (yes || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "build-tools;36.0.0" > /dev/null
+          fi
+          scripts/release/sign-android.sh --version "${GITHUB_REF_NAME#v}" --apk "$RUNNER_TEMP/apk/patterm-arm64-v8a-unsigned.apk" \
+            --out release --build-tools "$ANDROID_HOME/build-tools/36.0.0"
+          if [[ -f "release/patterm-${GITHUB_REF_NAME#v}-android-arm64.apk" ]]; then
+            echo "Android: signed \`patterm-${GITHUB_REF_NAME#v}-android-arm64.apk\` is included." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "**Android: no APK in this release.** Release signing is not configured." >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Write and sign the manifest
         env:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          node scripts/release/manifest.mjs "$version" "$GITHUB_SHA" release/*.tar.gz.sha256 release/*.zip.sha256 > release/manifest.json
+          # Desktop packages must exist; the APK is optional.
+          apk_sums=()
+          [[ -f "release/patterm-$version-android-arm64.apk.sha256" ]] && apk_sums=("release/patterm-$version-android-arm64.apk.sha256")
+          node scripts/release/manifest.mjs "$version" "$GITHUB_SHA" release/*.tar.gz.sha256 release/*.zip.sha256 "${apk_sums[@]}" > release/manifest.json
           sudo apt-get update
           sudo apt-get install -y minisign
           umask 077
@@ -275,7 +353,8 @@ jobs:
           prerelease=()
           [[ "$GITHUB_REF_NAME" == *-* ]] && prerelease=(--prerelease)
           # Stable releases and prereleases carry Windows and macOS zips.
+          # The APK is present only when it was signed with the release key.
           shopt -s nullglob
-          desktop=(release/*.zip release/*.zip.sha256)
+          desktop=(release/*.zip release/*.zip.sha256 release/*-android-arm64.apk release/*-android-arm64.apk.sha256)
           gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file scripts/release/notes.md --title "Patterm ${GITHUB_REF_NAME#v}" "${prerelease[@]}" \
             release/*.tar.gz release/*.tar.gz.sha256 release/manifest.json release/manifest.json.minisig release/install.sh release/install-rust.sh release/install.ps1 release/install-macos.sh release/uninstall.sh release/scripts.sha256 "${desktop[@]}"
