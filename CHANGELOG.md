@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Links in Rune open in your default browser from the Linux desktop app again. WebKitGTK could drop them silently; they now reach the desktop only from a click or key press. Mail links open in your mail app in the Linux and Electron desktop apps.
+- Links in Rune open in your default browser from the Linux desktop app again. WebKitGTK could drop them silently; they now reach the desktop only from a click or key press. Mail links open in your mail app there too.
 
 ## [0.9.0-beta.2] - 2026-12-14
 
