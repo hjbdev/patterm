@@ -2813,12 +2813,7 @@ impl AppState {
 
     /// The most urgent unread notification on a process (`unreadUrgency`).
     pub fn unread_urgency(&self, process_id: &str) -> Option<NotificationUrgency> {
-        self.shell
-            .notifications
-            .iter()
-            .filter(|n| !n.read && n.process_id.as_deref() == Some(process_id))
-            .map(|n| n.urgency)
-            .max()
+        self.shell.unread_urgency(process_id)
     }
 
     pub fn toggle_only_waiting(&mut self) {

@@ -367,7 +367,7 @@ fn handle_back(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if s.tab == Tab::Conversation && s.conversation.task_open.is_some() {
         tx.instant();
-        s.close_task();
+        s.task_drawer_back();
         return true;
     }
     if s.tab == Tab::Terminal && s.terminal_grid.ui.search.open {
@@ -2021,35 +2021,19 @@ fn bot_picker_sheet(s: &AppState, bottom_pad: f32) -> El {
     )
 }
 
+/// The phone's `NotificationHistory` drawer: All / Unread and Mark all read above the list,
+/// which pages older records in as it scrolls, as the desktop popover's does.
 fn notification_sheet(s: &AppState, bottom_pad: f32) -> El {
-    let c = theme::c();
-    let mut items = components::tray_items(s, true);
-    items.push(
-        row()
-            .key("notif-sheet-read-all")
-            .role("button")
-            .label("Mark all read")
-            .w_full()
-            .min_h(40.0)
-            .px(10.0)
-            .radius(8.0)
-            .center_y()
-            .hover_fill(c.row_hover)
-            .on_press(|st: &mut AppState| st.mark_all_notifications_read())
-            .child(
-                text("Mark all read")
-                    .font(TextStyle::new(12.5, 520.0).lh(16.0))
-                    .color(c.text_muted)
-                    .single_line(),
-            ),
-    );
-
+    let header = components::notification_list_header(s, false).px(0.0);
+    let list = components::notification_list(s, "notif-sheet-list", "notif")
+        .grow(0.0)
+        .max_h(384.0);
     components::bottom_sheet(
         "mobile-notifications",
         "Notifications",
         bottom_pad,
         |st: &mut AppState| st.shell.notification_tray_open = false,
-        items,
+        [header, list],
     )
 }
 
@@ -2267,6 +2251,17 @@ mod tests {
         }
         let [_, _, _, tab_h] = find(&rt, "mobile-nav-Projects").expect("projects tab").target;
         assert_eq!(tab_h, crate::ds::sz::PHONE_TAB_BAR_H, "tabs press across the whole bar");
+
+        // The bell's sheet carries the desktop list's views and Mark all read, and a row
+        // opens its page and closes the sheet.
+        let mut rt = rt;
+        tap(&mut rt, "rail-bell");
+        for key in ["notif-tab-all", "notif-tab-unread", "notif-mark-all", "notif-notif_turn"] {
+            assert!(find(&rt, key).is_some(), "{key} in the phone sheet");
+        }
+        tap(&mut rt, "notif-notif_turn");
+        assert!(!rt.state.shell.notification_tray_open);
+        assert!(rt.state.shell.notifications.iter().all(|n| n.id != "notif_turn" || !n.unread()));
     }
 
     #[test]
