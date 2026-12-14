@@ -241,7 +241,6 @@ bot.options = {
     function withRequests(conversation) {
       if (conversation.processId !== "proc_assistant") return conversation;
       const snapshot = conversation.snapshot;
-      snapshot.queue ??= [];
       snapshot.permissions = answered.has("bot-permission") ? [] : [{
         id: "bot-permission", action: "Run the fixture script", resources: ["fixture.sh"],
         command: "sh fixture.sh", once: true, always: false,

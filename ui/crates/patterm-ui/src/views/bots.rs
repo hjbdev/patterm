@@ -2974,7 +2974,6 @@ mod tests {
             bot.enabled = true;
             bot.activity = "working".into();
             s.bots.control.process_id = Some("proc_bot".into());
-            s.bots.control.known = true;
             s.bots.control.controlling = false;
         });
         settle(&mut rt);

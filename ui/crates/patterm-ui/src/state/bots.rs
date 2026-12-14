@@ -389,10 +389,9 @@ impl VoiceCall {
 pub struct BotControl {
     /// The process the flags and requests below belong to.
     pub process_id: Option<String>,
-    /// This client controls the process: only the controller answers, sends, stops or restarts.
+    /// The server has confirmed this client controls the process: only the controller
+    /// answers, sends, stops or restarts. Unknown, pending or refused all read as false.
     pub controlling: bool,
-    /// A subscription reply or an owner change has said who controls it.
-    pub known: bool,
     /// Owner changes seen since the subscription went out (`controlEvents`), so a slow
     /// subscription reply can't undo a newer one.
     events: u64,
@@ -409,6 +408,17 @@ impl BotControl {
             process_id,
             ..Self::default()
         };
+    }
+
+    /// The socket dropped: control and replies in flight belonged to it. Nothing is resent;
+    /// the drafts stay for the user to answer again once control is confirmed.
+    fn revoke(&mut self) {
+        self.controlling = false;
+        self.events = 0;
+        self.replies.clear();
+        self.requests.responding.clear();
+        self.reading = false;
+        self.read_again = false;
     }
 
     fn holds(&self, process_id: &str) -> bool {
@@ -785,6 +795,8 @@ pub struct BotsState {
     pub(crate) subscribed_process: Option<String>,
     /// Control of the subscribed bot process and the requests waiting on it.
     pub control: BotControl,
+    /// Numbers each bot subscription, so a reply to an older one can't set control.
+    sub_seq: u64,
     loaded: bool,
     pub(crate) settings_in_flight: bool,
     states_in_flight: bool,
@@ -824,6 +836,7 @@ impl BotsState {
             work_log_error: None,
             subscribed_process: None,
             control: BotControl::default(),
+            sub_seq: 0,
             loaded: false,
             settings_in_flight: false,
             states_in_flight: false,
@@ -1410,6 +1423,7 @@ impl AppState {
         self.bots.relay_events.clear();
         self.bots.pending_states.clear();
         self.bots.subscribed_process = None;
+        self.bots.control.revoke();
         for page in self.bots.pages.values_mut() {
             page.loaded = false;
             page.loading = false;
@@ -1533,7 +1547,7 @@ impl AppState {
         }
         // `bot_restart` is a control operation: another client's bot isn't restarted from
         // here, and control is never claimed on the user's behalf.
-        if bot.process_id.is_some() && self.bot_observing() {
+        if bot.process_id.is_some() && !self.bot_controlling() {
             self.bots.error = Some(format!("Take control of {} to restart it.", bot.name));
             return;
         }
@@ -2001,8 +2015,9 @@ impl AppState {
         self.bots.subscribed_process = Some(process_id.clone());
         // Control and pending requests belong to the process; nothing carries over.
         self.bots.control.reset(Some(process_id.clone()));
+        self.bots.sub_seq += 1;
         net.send(NetCommand::Rpc {
-            id: format!("bot_sub:{process_id}"),
+            id: format!("bot_sub:{}:{process_id}", self.bots.sub_seq),
             tool: "patterm:agent:subscribe".into(),
             arguments: serde_json::json!({
                 "process_id": process_id,
@@ -2342,8 +2357,13 @@ impl AppState {
             }
             return;
         }
-        if let Some(process_id) = id.strip_prefix("bot_sub:") {
-            self.bot_subscribed(process_id, ok, result.as_ref());
+        if let Some((seq, process_id)) = id
+            .strip_prefix("bot_sub:")
+            .and_then(|rest| rest.split_once(':'))
+        {
+            if seq.parse().ok() == Some(self.bots.sub_seq) {
+                self.bot_subscribed(process_id, ok, result.as_ref());
+            }
             return;
         }
         if let Some(process_id) = id.strip_prefix("bot_snap:") {
@@ -2478,13 +2498,13 @@ impl AppState {
         }
     }
 
-    /// Another client is known to control the selected bot: the chat offers Take control.
+    /// The selected bot runs but this client's control isn't confirmed: another client owns
+    /// it, the subscription is pending or failed, or the socket came back. The chat offers
+    /// Take control and every write waits (Vue's browser `!controlling`).
     pub fn bot_observing(&self) -> bool {
         self.conn == ConnState::Live
-            && self.selected_bot_process().is_some_and(|process| {
-                let control = &self.bots.control;
-                control.holds(process) && control.known && !control.controlling
-            })
+            && self.selected_bot_process().is_some()
+            && !self.bot_controlling()
     }
 
     /// The selected bot's control and pending requests, once they belong to its process.
@@ -2506,7 +2526,6 @@ impl AppState {
             return;
         }
         control.events += 1;
-        control.known = true;
         control.controlling = controlling;
     }
 
@@ -2515,7 +2534,6 @@ impl AppState {
     pub fn take_bot_control(&mut self) {
         if self.conn == ConnState::Demo {
             self.bots.control.controlling = true;
-            self.bots.control.known = true;
             return;
         }
         if self.conn != ConnState::Live {
@@ -2548,9 +2566,9 @@ impl AppState {
             .and_then(|value| value.get("controlling"))
             .and_then(Value::as_bool);
         let control = &mut self.bots.control;
-        // An owner change that landed while the reply was on its way is newer.
+        // An owner change that landed while the reply was on its way is newer. A failed
+        // subscription leaves control unconfirmed, and Take control still offered.
         if control.events == 0 {
-            control.known = controlling.is_some();
             control.controlling = controlling.unwrap_or(false);
         }
         self.read_bot_requests();
@@ -4116,7 +4134,10 @@ mod tests {
     #[test]
     fn control_follows_the_owner_and_guards_writes_without_claiming() {
         let mut app = live_bot();
-        assert!(!app.bot_controlling() && !app.bot_observing(), "unknown until told");
+        assert!(
+            !app.bot_controlling() && app.bot_observing(),
+            "a pending subscription fails closed and offers Take control"
+        );
         // An owner change while the subscription was out beats its reply.
         app.bots_on_control_change("proc_bot", false);
         app.bot_subscribed("proc_bot", true, Some(&serde_json::json!({ "controlling": true })));
@@ -4149,7 +4170,66 @@ mod tests {
         assert!(app.bot_controlling());
         let mut app = live_bot();
         app.bot_subscribed("proc_bot", false, None);
-        assert!(!app.bot_controlling() && !app.bot_observing());
+        assert!(
+            !app.bot_controlling() && app.bot_observing(),
+            "a failed subscription still offers Take control"
+        );
+        app.bots_on_control_change("proc_bot", true);
+        assert!(app.bot_controlling(), "and taking it works");
+        let mut app = live_bot();
+        app.bot_subscribed("proc_bot", true, Some(&serde_json::json!({})));
+        assert!(!app.bot_controlling(), "a reply that doesn't say is not control");
+    }
+
+    #[test]
+    fn nothing_is_written_before_control_is_confirmed() {
+        let mut app = live_bot();
+        app.bots.control.apply_snapshot(requests_snapshot());
+        let question = app.bots.control.questions()[0].clone();
+        app.bots
+            .control
+            .requests
+            .choose_question_option(&answer_key("q1", "k"), "A", false);
+        // Clicks queued while the subscription is out reach a client without control.
+        app.reply_bot_permission("perm", PermissionChoice::Once);
+        app.send_bot_question(&question);
+        let form = app.bots.control.choice_forms()[0].1.clone();
+        app.send_bot_question(&form);
+        app.decline_bot_form("form1");
+        let control = &app.bots.control;
+        assert!(control.replies.is_empty() && control.requests.responding.is_empty());
+        assert!(control.permission().is_some() && control.questions().len() == 1);
+        assert_eq!(control.choice_forms().len(), 1);
+        app.bots.composer = TextEdit::new("hello");
+        app.send_bot_message();
+        assert_eq!(app.bots.composer.text, "hello");
+        app.restart_bot(false);
+        assert!(!app.bots.busy);
+
+        // Confirmed, then the socket drops and comes back: control is gone until confirmed
+        // again, and a reply that was in flight is forgotten rather than resent.
+        app.bots_on_control_change("proc_bot", true);
+        assert!(app.bot_controlling());
+        app.bots.control.requests.responding.insert("perm".into());
+        app.bots.control.replies.insert("lost".into(), "perm".into());
+        app.conn = ConnState::Disconnected;
+        assert!(!app.bot_controlling());
+        app.conn = ConnState::Live;
+        app.bots_on_connected();
+        assert!(!app.bot_controlling() && app.bot_observing());
+        assert!(app.bots.control.replies.is_empty());
+        assert!(!app.bots.control.is_responding("perm"), "the card can be answered again");
+        app.bot_interaction_reply("lost", true, None);
+        assert!(app.bots.control.permission().is_some(), "a stale ack changes nothing");
+        app.reply_bot_permission("perm", PermissionChoice::Once);
+        assert!(app.bots.control.replies.is_empty(), "still no write before confirmation");
+
+        // Offline demo keeps working without a server.
+        let mut demo = AppState::demo();
+        demo.bots.control.apply_snapshot(requests_snapshot());
+        assert!(demo.bot_controlling() && !demo.bot_observing());
+        demo.reply_bot_permission("perm", PermissionChoice::Once);
+        assert!(demo.bots.control.permission().is_none());
     }
 
     #[test]
