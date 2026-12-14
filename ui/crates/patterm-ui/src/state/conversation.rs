@@ -4188,21 +4188,37 @@ impl AppState {
                 seq,
                 tab: self.tab,
                 route: self.upload_route().map(str::to_owned),
+                project: self.selected_project_id.clone(),
             });
             return true;
         }
         false
     }
 
+    /// Whether the composer on screen accepts attachments now, as its paste handler checks:
+    /// the thread composer while this client controls a running agent outside goal mode, and the
+    /// new-conversation composer until its launch is sent (`views/composer.rs`, `new_conversation.rs`).
+    fn composer_takes_attachments(&self) -> bool {
+        match self.tab {
+            super::Tab::NewConversation => !self.shell.launch_pending,
+            _ => self.conversation_controlling() && !self.conversation_ended() && !self.goal_mode(),
+        }
+    }
+
     /// Attaches the image the desktop shell read for the latest empty paste, if that composer is
-    /// still the one showing; a newer paste, or a move to another agent or tab, drops it.
+    /// still the one showing and still takes attachments; a newer paste, a move to another agent,
+    /// project or tab, a lost connection or control, goal mode or a sent launch drops it.
     pub fn shell_paste_poll(&mut self) -> bool {
         let mut changed = false;
         for (seq, pasted) in crate::shell_clipboard::drain() {
             let Some(pending) = self.shell_paste.take_if(|pending| pending.seq == seq) else {
                 continue;
             };
-            if pending.tab != self.tab || pending.route.as_deref() != self.upload_route() {
+            if pending.tab != self.tab
+                || pending.route.as_deref() != self.upload_route()
+                || pending.project != self.selected_project_id
+                || !self.composer_takes_attachments()
+            {
                 continue;
             }
             match pasted {

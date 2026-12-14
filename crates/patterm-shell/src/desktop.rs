@@ -118,6 +118,10 @@ impl std::fmt::Debug for ClipboardImage {
 /// page's paste event nothing for an image-only clipboard. The bytes are never
 /// decoded here, and an image over the limit is refused by its length before
 /// it is copied out of GTK. `bridge.js` asks only during a trusted paste.
+///
+/// That gate lives in the bridge: any message carrying the bridge token reaches
+/// here, as for the other clipboard calls. Only the app's own top-frame script
+/// holds the token, and it could read the clipboard through those already.
 pub fn read_clipboard_image(reply: impl FnOnce(ClipboardImage) + 'static) {
     let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
     clipboard.request_contents(

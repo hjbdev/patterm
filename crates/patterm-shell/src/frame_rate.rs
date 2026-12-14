@@ -1,8 +1,8 @@
 //! WebKitGTK 2.42 and later pace page rendering near 60 fps on faster displays (the
 //! `PreferPageRenderingUpdatesNear60FPS` feature, on by default), so a Rune page on a 120 Hz or
 //! 360 Hz display animates at 60. While a Rune page (`/experimental/`) shows, the shell turns
-//! that preference off so Rune keeps the display's rate. Every other page keeps WebKit's default,
-//! and on a 60 Hz display nothing changes either way.
+//! that preference off so Rune keeps the display's rate. Every other page keeps the value WebKit
+//! started with, and on a 60 Hz display nothing changes either way.
 //!
 //! The feature API is newer than the oldest WebKitGTK the shell runs on, and the webkit2gtk crate
 //! doesn't wrap it, so its functions are looked up in the loaded library at start. Without them,
@@ -49,6 +49,8 @@ struct Preference {
     unref: ListUnref,
     set_enabled: SetEnabled,
     get_enabled: GetEnabled,
+    /// Whether WebKit paced this view when the shell found it; pages other than Rune get it back.
+    initial: bool,
     /// Whether WebKit's 60 fps pacing is on, as last set or as WebKit started it.
     paced: std::cell::Cell<bool>,
 }
@@ -100,9 +102,15 @@ impl Preference {
                 unref,
                 set_enabled,
                 get_enabled,
+                initial: paced,
                 paced: std::cell::Cell::new(paced),
             })
         }
+    }
+
+    /// Rune pages render unpaced; every other page keeps the value WebKit started with.
+    fn follow(&self, uri: Option<&str>) {
+        self.set_paced(!is_rune(uri) && self.initial);
     }
 
     fn set_paced(&self, paced: bool) {
@@ -139,9 +147,9 @@ pub fn follow_rune(webview: &wry::WebView) {
         return;
     };
     let uri = view.property::<Option<String>>("uri");
-    preference.set_paced(!is_rune(uri.as_deref()));
+    preference.follow(uri.as_deref());
     view.connect_notify_local(Some("uri"), move |view, _| {
         let uri = view.property::<Option<String>>("uri");
-        preference.set_paced(!is_rune(uri.as_deref()));
+        preference.follow(uri.as_deref());
     });
 }
