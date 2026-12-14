@@ -750,6 +750,7 @@ impl AppState {
         #[cfg(any(target_arch = "wasm32", target_os = "android"))]
         if tx.window_visible() { self.warm_poll(tx); } else { self.warm.suspend(); }
         let mut changed = self.figure.poll(now, tx);
+        changed |= self.notifications_poll(now, tx);
         #[cfg(target_os = "android")]
         self.checkpoint_poll(now, tx);
         if self.workbench_retrying() && !self.workbench_fetch_in_flight {
@@ -1625,6 +1626,8 @@ impl AppState {
                     || id.starts_with("agent_new:")
                     || id.starts_with("agent_restart")
                     || id == "opencode_restart"
+                    || id.starts_with("resume_pick:")
+                    || id.starts_with("resume_go:")
                 {
                     self.on_agent_workflow_reply(&id, ok, result, error);
                     return;
