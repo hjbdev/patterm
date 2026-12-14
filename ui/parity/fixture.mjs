@@ -429,7 +429,7 @@ const conversationByProcess = {
       permissions: [],
       questions: [],
       forms: [],
-      queued: [],
+      queue: [],
       tasks: [],
       goal: null,
       closeRequest: null,
