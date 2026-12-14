@@ -841,7 +841,7 @@ export function api(req) {
       running: false,
       headed: false,
       version: null,
-      install: { status: "idle" },
+      install: { status: "absent" },
       tabs: [],
       activeTargetId: null,
       help: null,
