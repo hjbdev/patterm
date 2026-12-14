@@ -2370,6 +2370,60 @@ mod verification {
     }
 
     #[test]
+    fn desktop_link_clicks_open_safe_links_once_and_keep_the_context_menu() {
+        let mut rt = demo_rt(1280.0, 800.0);
+        for &font in rune_theme_opencode::FONTS {
+            rt.add_font(font);
+        }
+        let (sans, mono) = rune_theme_opencode::FAMILIES;
+        rt.set_font_families(sans, mono);
+        let url = "https://example.invalid/path?q=one#two";
+        let bare = "https://example.invalid";
+        let unsafe_link = "javascript:alert(1)";
+        rt.update(move |s, _| {
+            s.messages = vec![crate::state::ChatRow {
+                id: "link".into(),
+                text: format!("Open [the report]({url}), [this]({unsafe_link}) and {bare}"),
+                ..Default::default()
+            }];
+        });
+        settle(&mut rt);
+        let press = |rt: &mut Runtime<AppState>, key: &str| {
+            let [x, y, w, h] = find_live(rt, key).unwrap_or_else(|| panic!("{key}")).rect;
+            rt.pointer_move(x + w * 0.5, y + h * 0.5);
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            settle(rt);
+        };
+        press(&mut rt, url);
+        assert_eq!(rt.take_url_requests(), [url], "a Markdown link opens once");
+        press(&mut rt, bare);
+        assert_eq!(rt.take_url_requests(), [bare], "a bare address opens once");
+        if find_live(&rt, unsafe_link).is_some() {
+            press(&mut rt, unsafe_link);
+        }
+        assert!(rt.take_url_requests().is_empty(), "other schemes never open");
+
+        // A right click keeps the desktop context menu instead of the phone sheet.
+        let [x, y, w, h] = find_live(&rt, bare).expect("autolink").rect;
+        rt.secondary_down(x + w * 0.5, y + h * 0.5);
+        rt.secondary_up(x + w * 0.5, y + h * 0.5);
+        settle(&mut rt);
+        assert!(rt.state.link_menu.is_none());
+        assert!(rt.take_url_requests().is_empty());
+        send_key(&mut rt, Key::Escape);
+
+        // Plain user messages link standalone addresses on desktop too.
+        rt.update(move |s, _| {
+            s.messages[0].role = patterm_protocol::conversation::Role::User;
+            s.messages[0].text = format!("See {bare}.");
+        });
+        settle(&mut rt);
+        press(&mut rt, bare);
+        assert_eq!(rt.take_url_requests(), [bare]);
+    }
+
+    #[test]
     fn phone_reconnect_keeps_the_page_read_only_and_clears_the_preview_on_sign_out() {
         let mut rt = demo_rt(390.0, 844.0);
         rt.update(|s, _| {

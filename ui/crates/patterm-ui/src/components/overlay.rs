@@ -105,15 +105,19 @@ pub fn bottom_sheet<S: 'static>(
     )
 }
 
-/// Rune routes a stationary touch hold to the link's secondary press, cancelling the tap.
-/// Keep the standard desktop context menu on larger non-Android windows.
+/// Links open in the default browser on every platform; without a handler Rune draws them as
+/// inert text. Rune routes a stationary touch hold to the link's secondary press, cancelling
+/// the tap, so phones also get the copy and open sheet. Larger non-Android windows keep the
+/// standard desktop context menu.
 pub fn markdown(source: &str, mobile: bool) -> rune_kit::Markdown {
     let md = rune_kit::Markdown::new(source);
     // Handlers disable Rune's full Markdown cache. Keep it for ordinary text.
-    if (mobile || cfg!(target_os = "android"))
-        && (source.contains([':', '[', '<']) || source.contains("www."))
-    {
-        md.on_link_tx(open_link).on_link_secondary(show_link)
+    if !(source.contains([':', '[', '<']) || source.contains("www.")) {
+        return md;
+    }
+    let md = md.on_link_tx(open_link);
+    if mobile || cfg!(target_os = "android") {
+        md.on_link_secondary(show_link)
     } else {
         md
     }
@@ -122,7 +126,7 @@ pub fn markdown(source: &str, mobile: bool) -> rune_kit::Markdown {
 /// User messages stay plain text. Mark standalone web addresses without parsing Markdown.
 pub fn message_text(body: &str, mobile: bool) -> El {
     let mut label = text(body.to_owned());
-    if !(mobile || cfg!(target_os = "android")) || !body.contains("://") {
+    if !body.contains("://") {
         return label;
     }
     let mut spans = Vec::new();
@@ -140,14 +144,17 @@ pub fn message_text(body: &str, mobile: bool) -> El {
     if spans.is_empty() {
         return label;
     }
-    label
-        .spans(spans)
-        .on_link(open_link)
-        .on_link_secondary(show_link)
+    let label = label.spans(spans).on_link(open_link);
+    if mobile || cfg!(target_os = "android") {
+        label.on_link_secondary(show_link)
+    } else {
+        label
+    }
 }
 
 fn open_link(_: &mut AppState, url: &str, tx: &mut Tx) {
-    // Rune validates external URLs before handing them to the host.
+    // Rune refuses anything but HTTP(S) and mail links, and opens them in a new tab without
+    // an opener or referrer on the web, or in the default browser natively.
     let _ = tx.open_url(url);
 }
 
