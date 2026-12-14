@@ -507,7 +507,20 @@ fn wire_live_network(handle: rune::AppHandle<AppState>) {
             url,
             std::sync::Arc::new(move |ev| {
                 h.update(move |st, tx| {
+                    // Agent lists slide only when a workbench sync reorders them. Other
+                    // events (streamed text, frames, replies) never compute the order.
+                    use crate::net::NetEvent;
+                    let reorders = match &ev {
+                        NetEvent::RpcReply { id, .. } => id.starts_with("workbench:"),
+                        NetEvent::ServerPush { kind, .. } => kind == "workbench-patch",
+                        NetEvent::Cached { .. } => true,
+                        _ => false,
+                    };
+                    let before = reorders.then(|| crate::views::sidebar::agent_list_order(st));
                     st.on_net_event(ev, tx);
+                    if let Some(before) = before {
+                        crate::views::sidebar::animate_agent_reorder(&before, st, tx);
+                    }
                 });
             }),
         );
