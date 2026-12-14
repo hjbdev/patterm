@@ -525,7 +525,7 @@ fn routine_row(s: &AppState, a: &AutomationRecord, k: &Kit, mobile: bool) -> El 
     let c = ds::c();
     let id = a.id.clone();
     let host = s.routine_host(a);
-    let local = host.is_none();
+    let can_run = s.can_run_routine_now(a);
     let active = a.status == AutomationStatus::Active;
 
     // `text-[13px]`, `font-medium` only while active.
@@ -572,7 +572,7 @@ fn routine_row(s: &AppState, a: &AutomationRecord, k: &Kit, mobile: bool) -> El 
     // Vue's row is a button that opens Edit, with only the switch at the right; Edit, Delete
     // and Reports live in the dialog and the header. A local automation keeps a quiet Run now
     // that shows only while the row is hovered or focused, so the row at rest matches Vue.
-    let run_now = local.then(|| {
+    let run_now = can_run.then(|| {
         let run_id = id.clone();
         components::icon_button(
             format!("routine-run-{id}"),
@@ -1920,11 +1920,12 @@ pub fn mount_dialogs(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                     "Delete",
                     move |st: &mut AppState| st.ask_delete_routine(&del_id),
                 ))
-                .children(s.routine_host(a).is_none().then(|| {
+                .children(s.can_run_routine_now(a).then(|| {
+                    let running = s.routines.running_now.is_some();
                     forms::compact_secondary_icon_button(
-                        "Run now",
+                        if running { "Running…" } else { "Run now" },
                         &icons::PLAY,
-                        false,
+                        running,
                         move |st: &mut AppState| st.run_routine_now(&run_id),
                         k,
                     )

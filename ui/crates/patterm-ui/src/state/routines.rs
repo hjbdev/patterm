@@ -307,6 +307,9 @@ pub struct RoutinesUiState {
     /// The chosen paired host's model catalogue, for the editor; `None` on this host,
     /// which uses Settings' catalogue.
     pub host_models: Option<patterm_protocol::harnesses::HarnessModelCatalog>,
+    /// The automation whose Run now is awaiting the server: further presses wait for it,
+    /// and nothing is sent again on its behalf.
+    pub running_now: Option<String>,
     /// Fixed demo clock; `None` reads the system clock.
     pub clock: Option<i64>,
     next_local_id: u32,
@@ -334,6 +337,7 @@ impl RoutinesUiState {
             confirm_pin: None,
             host: HostScope::default(),
             host_models: None,
+            running_now: None,
             clock: None,
             next_local_id: 1,
         }
@@ -639,6 +643,7 @@ impl AppState {
         r.confirm_delete = None;
         r.confirm_pin = None;
         r.host_models = None;
+        r.running_now = None;
         self.close_routine_dialog();
         self.ensure_hosts_loaded();
         self.refresh_routines();
@@ -649,6 +654,8 @@ impl AppState {
     /// the reconnect; the page reads its host again when it next shows.
     pub(crate) fn routines_on_disconnect(&mut self) {
         self.routines.host.refence();
+        // A Run now still owed is not sent again; the list shows whether it started.
+        self.routines.running_now = None;
         self.routines.loading = false;
         self.routines.loaded = false;
         if self.routines.draft.pending {
@@ -1136,16 +1143,24 @@ impl AppState {
         };
     }
 
-    /// `routine_run_now` stays local (`AGENTS.md`): a paired-host automation never offers it,
-    /// whether listed here or on its own host's page.
+    /// Whether the user may start `a` now from this page. On a connected host's own page the
+    /// owner's explicit Run now goes to that host (`automation_run_now` in the relay's owner
+    /// UI allowlist, as Vue's dialog sends it). Agents' `routine_run_now` stays local
+    /// (`AGENTS.md`), and this host's page never runs an automation of a paired host's project.
+    pub fn can_run_routine_now(&self, a: &AutomationRecord) -> bool {
+        self.routines.host.selected().is_some() || self.routine_host(a).is_none()
+    }
+
+    /// One explicit Run now, pinned to the page's host. It is sent once: presses while it is
+    /// in flight do nothing, and a failure is shown rather than retried.
     pub fn run_routine_now(&mut self, routine_id: &str) {
-        if !self.can_mutate() {
+        if !self.can_mutate() || self.routines.running_now.is_some() {
             return;
         }
         let Some(a) = self.routines.routine(routine_id) else {
             return;
         };
-        if self.routine_host(a).is_some() {
+        if !self.can_run_routine_now(a) {
             return;
         }
         let project_id = a.project_id.clone();
@@ -1157,6 +1172,7 @@ impl AppState {
                 return;
             };
             if let Some(net) = &self.net {
+                self.routines.running_now = Some(routine_id.to_owned());
                 net.send(NetCommand::HttpPost {
                     id: self.routines.host.fence(&format!("routines:run:{routine_id}")),
                     path,
@@ -1394,7 +1410,10 @@ impl AppState {
                     } else {
                         self.routines.error = Some(err());
                     }
-                } else if id.starts_with("routines:run:") {
+                } else if let Some(rid) = id.strip_prefix("routines:run:") {
+                    if self.routines.running_now.as_deref() == Some(rid) {
+                        self.routines.running_now = None;
+                    }
                     match result
                         .filter(|_| ok)
                         .map(serde_json::from_value::<AutomationRunRecord>)
@@ -2496,10 +2515,40 @@ mod tests {
         s.ask_delete_routine("work_a");
         s.confirm_delete_routine();
         assert_eq!(s.routines.routines.len(), 1, "no delete on an offline host");
+        // Run now on work's own page is the owner's explicit request to work, refused
+        // while work is offline; nothing is queued to send later.
+        let work_a = s.routines.routines[0].record.clone();
+        assert!(s.can_run_routine_now(&work_a), "work's page offers Run now");
+        // The edit dialog is still open, so messages show there.
+        assert!(s.routines.dialog_open);
+        s.routines.draft.error = None;
+        s.run_routine_now("work_a");
+        assert!(s.routines.running_now.is_none());
+        assert!(s.routines.draft.error.as_deref().is_some_and(|e| e.contains("work is offline")));
+        // One run in flight: more presses send nothing; its reply settles it, and a stale
+        // reply from before a host change or disconnect does not.
+        s.settings.hosts = hosts("connected");
+        let run_reply = s.routines.host.fence("routines:run:work_a");
+        s.routines.running_now = Some("work_a".into());
+        s.routines.draft.error = None;
+        s.run_routine_now("work_a");
+        assert!(s.routines.draft.error.is_none(), "a second press while running does nothing");
+        s.on_routines_reply(&run_reply, false, None, Some("boom".into()));
+        assert!(s.routines.running_now.is_none(), "the reply settles it");
+        assert_eq!(s.routines.draft.error.as_deref(), Some("boom"), "a failure is shown, not retried");
+        s.routines.running_now = Some("work_a".into());
+        s.routines_on_disconnect();
+        assert!(s.routines.running_now.is_none(), "a disconnect never resends it");
+        s.routines.running_now = Some("work_a".into());
         s.settings.hosts = hosts("connected");
         s.ask_delete_routine("work_a");
         assert!(s.select_routines_host(None));
         assert!(s.routines.confirm_delete.is_none(), "a confirmation closes with its host");
+        assert!(s.routines.running_now.is_none(), "a host change forgets a pending run");
+        // This host's page still never runs an automation of a paired host's project.
+        let mut paired_project = record("local_on_work_project");
+        paired_project.project_id = Some("work:proj_w".into());
+        assert!(!s.can_run_routine_now(&paired_project));
         s.on_routines_reply(&work_toggle, true, Some(serde_json::to_value(record("work_a")).unwrap()), None);
         assert!(s.routines.routines.is_empty(), "work's late toggle reply is dropped");
 
