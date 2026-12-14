@@ -2119,11 +2119,11 @@ mod tests {
         check(&rt, card);
         assert!(!live(&rt, "conv-working-border"));
 
-        // A taller draft grows the composer; the bands follow without a new spec.
-        rt.update(|s, _| s.composer = rune::TextEdit::new("one\ntwo\nthree\nfour"));
+        // The attachment strip grows the composer; the bands follow without a new spec.
+        rt.update(|s, _| s.conversation.attachments = ConversationUiState::demo_attachments());
         settle(&mut rt);
         let taller = rect(&rt, "conv-composer-card");
-        assert!(taller[3] > card[3] + 20.0, "the draft grows the composer ({} → {})", card[3], taller[3]);
+        assert!(taller[3] > card[3] + 20.0, "attachments grow the composer ({} → {})", card[3], taller[3]);
         check(&rt, taller);
 
         rt.set_system_reduced_motion(true);
