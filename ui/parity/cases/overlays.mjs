@@ -171,12 +171,14 @@ export default async function overlays({ client, backend, page, button, click, u
   const bell = button(/^Notifications/);
   await until(() => button(/^Notifications, 45 unread$/).isVisible(), "server unread count");
   const row = (i) => button(new RegExp("^Fixture notice " + String(i).padStart(2, "0")));
+  // Tray reads only: Vue's agent digests also list a project's notifications.
   const pages = () => backend.requests
     .filter((r) => r.method === "GET" && r.path === "/api/notifications")
-    .map((r) => new URL(r.url).searchParams);
+    .map((r) => new URL(r.url).searchParams)
+    .filter((q) => q.get("include_resolved") === "true");
   await click(bell);
   await until(() => row(0).isVisible(), "first notification page");
-  assert(pages().every((q) => q.get("limit") === "30" && q.get("include_resolved") === "true"));
+  assert(pages().length && pages().every((q) => q.get("limit") === "30" && !q.has("project_id")));
   const first = await row(0).boundingBox();
   await page.mouse.move(first.x + first.width / 2, first.y + first.height / 2);
   await until(async () => {
@@ -238,8 +240,10 @@ overlays.options = {
   setup(backend) {
     const base = backend.api;
     backend.api = (req) => {
-      if (req.method === "GET" && req.path === "/api/notifications") {
-        const later = new URL(req.url).searchParams.get("cursor") === NOTICE_CURSOR;
+      const query = new URL(req.url).searchParams;
+      // The tray's list; project digests (`project_id`) keep the shared fixture.
+      if (req.method === "GET" && req.path === "/api/notifications" && query.get("include_resolved") === "true") {
+        const later = query.get("cursor") === NOTICE_CURSOR;
         const ids = later ? [30, 45] : [0, 30];
         const items = Array.from({ length: ids[1] - ids[0] }, (_, k) => notice(ids[0] + k));
         return { status: 200, json: { items, total: 45, next_cursor: later ? null : NOTICE_CURSOR } };
