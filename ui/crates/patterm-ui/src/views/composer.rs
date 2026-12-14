@@ -835,7 +835,7 @@ fn comet_bands((tail, peak, steps): (f32, f32, usize)) -> Vec<(f32, f32)> {
         .collect()
 }
 
-/// `ComposerWorkingBorder.vue`: while the agent works, a comet runs clockwise round the
+/// `ComposerWorkingBorder.vue`: while the agent works, a comet runs anticlockwise round the
 /// composer's border at one constant speed along it, corners included, one lap every 3.6s
 /// whatever the composer's size. Vue now turns a conic gradient, which sweeps a constant angle
 /// and so races along the far ends of a wide box and crawls round the corners; this follows the
@@ -844,7 +844,8 @@ fn comet_bands((tail, peak, steps): (f32, f32, usize)) -> Vec<(f32, f32)> {
 /// Each band is a dashed copy of the border ring whose dash is a share of the ring's centre line,
 /// measured along its arcs; the dash-phase loop advances along that line on the render clock, so
 /// neither a lap nor a change in the composer's height rebuilds or re-lays out anything. The
-/// shader marches dashes anticlockwise, so one mirror turns the whole comet round. The glow's
+/// shader marches dashes anticlockwise, the reverse of Vue's comet; turning it round would take
+/// a mirror, which draws the whole comet through an offscreen layer every frame. The glow's
 /// 3px ring sits 1px outside with a 1px larger radius, so its centre line, and the arc lengths
 /// along it, are the trail's.
 ///
@@ -877,7 +878,6 @@ fn working_border(still: bool) -> El {
         .map(|(i, b)| band(format!("conv-working-comet-trail-{i}"), 1.0, 1.0, b));
     el().key("conv-working-comet")
         .pin(Some(-1.0), Some(-1.0), Some(-1.0), Some(-1.0))
-        .scale_xy(-1.0, 1.0)
         .a11y_hidden()
         .children(glow.chain(trail))
 }
