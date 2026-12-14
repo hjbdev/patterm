@@ -2124,19 +2124,17 @@ fn task_row(s: &AppState, task: &Task) -> El {
     let c = theme::c();
     let finished = matches!(task.status, TaskStatus::Completed | TaskStatus::Stopped);
     let can_open = s.task_output_supported();
-    let open_id = task.id.clone();
-    let mut line = row()
+    // Vue's `<li>` holds the open button and, beside it, Stop or the chevron. A pressable
+    // nested in another loses its own button in the accessibility tree, so the two stay
+    // siblings here as well.
+    let mut open = row()
         .key(format!("task-{}", task.id))
-        .w_full()
+        .grow(1.0)
         .min_w(0.0)
         // `py-1.5` label beside an `h-6` Stop: every row, running or finished, is 28px.
         .h(TASK_ROW_H)
-        .px(12.0)
         .gap(8.0)
         .center_y()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.muted.alpha(0.40))
-        .hover_group()
         .child(task_status_icon(task.status))
         .child(icon(task_kind_icon(task), 14.0).color(c.text_muted).a11y_hidden())
         .child(
@@ -2148,19 +2146,8 @@ fn task_row(s: &AppState, task: &Task) -> El {
                 .shrink()
                 .truncate(),
         );
-    // Vue `canOpen`: a button that opens the drawer, else a plain row.
-    if can_open {
-        line = line
-            .role("button")
-            .focusable(true)
-            .label(format!("Open {}", task.label))
-            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
-                tx.instant();
-                st.open_task(&open_id);
-            });
-    }
-    line = match task_inline_detail(task) {
-        Some(detail) => line.child(
+    open = match task_inline_detail(task) {
+        Some(detail) => open.child(
             text(task_preview(detail))
                 .key(format!("task-detail-{}", task.id))
                 .font(ty::caption())
@@ -2173,8 +2160,32 @@ fn task_row(s: &AppState, task: &Task) -> El {
                 .min_w(0.0)
                 .truncate(),
         ),
-        None => line.child(spacer()),
+        None => open.child(spacer()),
     };
+    // Vue `canOpen`: a button that opens the drawer, else a plain row.
+    if can_open {
+        let open_id = task.id.clone();
+        open = open
+            .role("button")
+            .focusable(true)
+            .label(format!("Open {}", task.label))
+            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+                tx.instant();
+                st.open_task(&open_id);
+            });
+    }
+    let line = row()
+        .key(format!("task-line-{}", task.id))
+        .w_full()
+        .min_w(0.0)
+        .h(TASK_ROW_H)
+        .px(12.0)
+        .gap(8.0)
+        .center_y()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.muted.alpha(0.40))
+        .hover_group()
+        .child(open);
     if task.stoppable {
         let id = task.id.clone();
         let busy = s.conversation.is_responding(&format!("task:{}", task.id))
@@ -2188,6 +2199,12 @@ fn task_row(s: &AppState, task: &Task) -> El {
                 busy,
                 move |st: &mut AppState| st.stop_task(&id),
             )
+            // Vue's `aria-label` names the task it stops.
+            .label(if task.stops_all {
+                format!("Stop all background commands, including {}", task.label)
+            } else {
+                format!("Stop {}", task.label)
+            })
             .group_opacity(0.0, 1.0),
         )
     } else if can_open {
@@ -2972,6 +2989,20 @@ mod tests {
         rt.click("conv-tasks-hdr");
         settle(&mut rt);
         assert!(live(&rt, "task-stop-task_demo_1"), "a running row carries Stop");
+        // A pressable nested in another loses its button in the web accessibility mirror, so
+        // the running row's open button and its Stop sit side by side, as in Vue's `<li>`.
+        let elements = rt.elements();
+        let find = |key: &str| {
+            elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .expect(key)
+        };
+        let (open, stop) = (find("task-task_demo_1"), find("task-stop-task_demo_1"));
+        assert_eq!(open.role, "button");
+        assert_eq!(open.label.as_deref(), Some("Open Review composer parity"));
+        assert_eq!(stop.label.as_deref(), Some("Stop Review composer parity"));
+        assert!(!stop.path.starts_with(&format!("{}/", open.path)), "{} inside {}", stop.path, open.path);
         for id in ["task_demo_1", "task_demo_2", "task_demo_3"] {
             let row = rect(&rt, &format!("task-{id}"));
             assert!((row[3] - super::TASK_ROW_H).abs() < 0.5, "{id}: {row:?}");
