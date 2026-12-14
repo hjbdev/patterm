@@ -3147,13 +3147,20 @@ pub fn is_patterm_command(name: &str) -> bool {
     PATTERM_COMMANDS.iter().any(|(own, _)| *own == name)
 }
 
-/// A failed command whose reply does not say the agent refused it. A lost socket, a
-/// server fault (shown only as "Server Error", such as a host that timed out after the
-/// command was written) or a server's own "may have received this" all leave delivery
-/// unknown, so the command is held as uncertain rather than offered to Enter again.
+/// A failed command whose reply does not say the agent refused it, so it is held as
+/// uncertain rather than offered to Enter again:
+/// - this client's socket was lost (`Connection lost…`);
+/// - a server fault, shown only as "Server Error", such as a harness host that timed
+///   out after the command was written, here or on a paired host;
+/// - a paired host's link closed or did not answer in time (`PeerError::message`).
+///
+/// A refusal (a 4xx message, a busy agent, a host that is not connected) stays a
+/// refusal: nothing reached the agent, so the draft can be edited and sent.
 pub fn command_failure_ambiguous(error: &str) -> bool {
     error.starts_with("Connection lost")
         || error == "Server Error"
+        || error == "The link closed."
+        || error.ends_with(" did not answer in time.")
         || error.starts_with("The agent may have received this")
 }
 
@@ -4854,8 +4861,14 @@ mod upload_tests {
             Some("Connection lost. Delivery unknown. Check before retrying.".into()),
         );
         assert!(app.conversation.uncertain.is_some());
-        // A server fault, local or relayed from a paired host, is no refusal either.
-        for (token, error) in [("t3a", Some("Server Error")), ("t3b", None)] {
+        // A server fault, local or relayed, or a paired link that closed or timed out, is
+        // no refusal either.
+        for (token, error) in [
+            ("t3a", Some("Server Error")),
+            ("t3b", None),
+            ("t3d", Some("The link closed.")),
+            ("t3e", Some("workstation did not answer in time.")),
+        ] {
             app.conversation.uncertain = None;
             app.conversation.recovery_error = None;
             app.conversation.command = Some(CommandSend {
@@ -4873,7 +4886,27 @@ mod upload_tests {
             assert!(app.conversation.uncertain.is_some(), "{error:?} leaves delivery unknown");
             assert!(app.conversation.recovery_error.is_none());
         }
-        // The server's explicit outcome for a command it cannot confirm.
+        // A definitive refusal leaves nothing pending: the draft stays to edit and send.
+        for (token, error) in [
+            ("t3f", "workstation is not connected."),
+            ("t3g", "The agent is running a compaction turn and cannot take this yet; try again when it ends."),
+        ] {
+            app.conversation.uncertain = None;
+            app.conversation.recovery_error = None;
+            app.composer = TextEdit::new("/compact");
+            app.conversation.command = Some(CommandSend {
+                token: token.into(),
+                name: "compact".into(),
+                text: String::new(),
+                raw: "/compact".into(),
+            });
+            app.on_agent_workflow_reply(&format!("agent_command:{token}"), false, None, Some(error.into()));
+            assert!(app.conversation.uncertain.is_none(), "{error} is a refusal");
+            assert!(!app.conversation.sending(), "{error} frees Send");
+            assert_eq!(app.conversation.recovery_error.as_deref(), Some(error));
+            assert_eq!(app.composer.text, "/compact");
+        }
+        // An explicit uncertain outcome, should a host answer with one, is held too.
         app.conversation.uncertain = None;
         app.conversation.command = Some(CommandSend {
             token: "t3c".into(),
