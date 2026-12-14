@@ -1240,7 +1240,7 @@ impl AppState {
             .filter(|s| {
                 s.project_id == project_id
                     && !s.process_id.is_empty()
-                    && !matches!(s.status.as_str(), "closed" | "exited")
+                    && !super::conversation::session_ended(&s.status)
             })
             .count();
         self.project_menu_open = false;

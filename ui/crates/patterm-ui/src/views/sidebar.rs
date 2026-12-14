@@ -1323,7 +1323,10 @@ fn descendants<'a>(scope: &[&'a SessionEntry], parent: &str) -> Vec<&'a SessionE
 /// A row's own activity as the sidebar shows it (`sidebar.activity`): waiting agents read as
 /// their prompt, an agent asking to close as `closing`.
 fn row_activity(sess: &SessionEntry) -> &str {
-    if session_waiting(sess) {
+    if crate::state::conversation::session_ended(&sess.status) {
+        // `sessionAttention`: a stopped member, kept for its subagents, reads as failed.
+        "error"
+    } else if session_waiting(sess) {
         if sess.activity == "permission" { "permission" } else { "question" }
     } else if sess.close_request.is_some() {
         "closing"
@@ -1339,7 +1342,10 @@ fn project_agent_state(s: &AppState, project_id: &str) -> Option<ProjectAgentSta
     let agents = s.sessions.iter().filter(|x| x.project_id == project_id);
     let mut working = false;
     for sess in agents {
-        if session_waiting(sess) || sess.activity == "error" {
+        if session_waiting(sess)
+            || sess.activity == "error"
+            || crate::state::conversation::session_ended(&sess.status)
+        {
             return Some(ProjectAgentState::Waiting);
         }
         working |= matches!(sess.activity.as_str(), "working" | "thinking");

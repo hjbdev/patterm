@@ -1245,6 +1245,108 @@ mod verification {
                 .any(|e| e.parent == Some(index) && e.text.is_some()),
             "no monogram letter over a logo"
         );
+
+        // A stopped parent keeps its live subagents nested under it (`activeAgentSessions`):
+        // only a closed or absent parent makes them roots. Old stops and failures drop out.
+        let session = |id: &str, parent: Option<&str>, status: &str, exited: Option<&str>, activity: &str| {
+            serde_json::json!({
+                "id": id, "parentId": parent, "processId": format!("proc_{id}"),
+                "processStatus": status, "sessionRole": "agent", "resumeStatus": "resumable",
+                "activity": activity, "backgroundTasks": 0, "startedAt": "2026-12-14T09:00:00Z",
+                "exitedAt": exited, "title": id
+            })
+        };
+        let tree = |sessions: Vec<serde_json::Value>, version: u64| {
+            let project = serde_json::json!({
+                "project": {
+                    "id": "proj_tree", "name": "tree", "path": "/srv/tree",
+                    "kind": "workspace", "snoozedUntil": null, "contextRevision": 0
+                },
+                "projectSessions": sessions, "processes": [], "worktrees": [], "timers": []
+            });
+            serde_json::to_value(WorkbenchRead::Snapshot {
+                epoch: "e1".into(),
+                version,
+                snapshot: WorkbenchSnapshot {
+                    projects: vec![serde_json::from_value(project).expect("tree project")],
+                    harnesses: Vec::new(),
+                    sidebar_state: Default::default(),
+                    terminal_available: false,
+                },
+            })
+            .unwrap()
+        };
+        let read = |rt: &mut Runtime<AppState>, result: serde_json::Value| {
+            rt.update(|s, tx| {
+                s.on_net_event(
+                    NetEvent::RpcReply {
+                        // The connection above is the first, so its reads answer `workbench:1`.
+                        id: "workbench:1".into(),
+                        ok: true,
+                        result: Some(result),
+                        error: None,
+                    },
+                    tx,
+                );
+            });
+            settle(rt);
+        };
+        let old = Some("2020-01-01T00:00:00Z");
+        let recent = Some("2999-01-01T00:00:00Z");
+        read(&mut rt, tree(vec![
+            session("p", None, "exited", old, "idle"),
+            session("c1", Some("p"), "running", None, "working"),
+            session("c2", Some("p"), "running", None, "idle"),
+            session("c3", Some("p"), "exited", old, "idle"),
+            session("q", None, "closed", old, "idle"),
+            session("d", Some("q"), "running", None, "idle"),
+            session("e", Some("sess_absent"), "running", None, "idle"),
+            session("f", None, "failed", recent, "idle"),
+            session("g", None, "failed", old, "idle"),
+        ], 2));
+        let ids = |s: &AppState| {
+            let mut ids: Vec<String> = s.sessions.iter().map(|x| x.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        assert_eq!(ids(&rt.state), ["c1", "c2", "d", "e", "f", "p"], "stopped ancestors stay; old stops and closed agents go");
+        let scope: Vec<&crate::state::SessionEntry> = rt.state.sessions.iter().collect();
+        let mut roots: Vec<&str> = AppState::family_roots(&scope).iter().map(|x| x.id.as_str()).collect();
+        roots.sort();
+        assert_eq!(roots, ["d", "e", "f", "p"], "c1 and c2 stay under p; a closed or absent parent makes a root");
+        let parent = scope.iter().find(|x| x.id == "p").unwrap();
+        assert_eq!(parent.status, "exited");
+        assert!(AppState::family_waiting(&scope, parent), "a stopped parent needs the user");
+        rt.update(|s, _| {
+            s.selected_project_id = Some("proj_tree".into());
+            s.nav.sidebar.all_agents = false;
+        });
+        settle(&mut rt);
+        let toggle = find_live(&rt, "sess-fam-p").expect("the stopped parent's member toggle");
+        if toggle.label.as_deref() == Some("Show 2 subagents") {
+            click(&mut rt, "sess-fam-p");
+        }
+        let toggle = find_live(&rt, "sess-fam-p").expect("member toggle");
+        assert_eq!(toggle.label.as_deref(), Some("Hide 2 subagents"));
+        let row_x = |key: &str| find_live(&rt, key).unwrap_or_else(|| panic!("{key}")).target[0];
+        for kid in ["sess-c1", "sess-c2"] {
+            assert!(row_x(kid) > row_x("sess-p"), "{kid} is indented under the stopped parent");
+        }
+        assert!(row_x("sess-d") <= row_x("sess-p") + 0.5, "d, under a closed parent, is a root row");
+
+        // Live: once the last subagent exits, the stopped parent has nothing left to hold.
+        read(&mut rt, tree(vec![
+            session("p", None, "exited", old, "idle"),
+            session("c1", Some("p"), "exited", old, "idle"),
+            session("c2", Some("p"), "running", None, "idle"),
+        ], 3));
+        assert_eq!(ids(&rt.state), ["c2", "p"]);
+        read(&mut rt, tree(vec![
+            session("p", None, "exited", old, "idle"),
+            session("c2", Some("p"), "exited", old, "idle"),
+        ], 4));
+        assert!(rt.state.sessions.is_empty(), "{:?}", ids(&rt.state));
+        assert!(find_live(&rt, "sess-fam-p").is_none());
     }
 
     #[test]
