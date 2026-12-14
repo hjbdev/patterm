@@ -623,16 +623,19 @@ pub fn mention_match(name: &str, query: &str) -> Option<std::ops::Range<usize>> 
     if query.is_empty() {
         return None;
     }
-    // Lowercasing can change a character's byte length (`İ`, `ẞ`), which would shift every
-    // later offset; only highlight when each character keeps its length, so offsets into the
-    // folded name are offsets into `name`. Filtering still matches such names.
-    let mut lower = String::with_capacity(name.len());
-    for ch in name.chars() {
-        let start = lower.len();
-        lower.extend(ch.to_lowercase());
-        if lower.len() - start != ch.len_utf8() {
-            return None;
-        }
+    // Fold the whole name as `rank_mentions` does, so a final `Σ` becomes `ς` there too.
+    // Lowercasing can change a character's byte length or count (`İ`, `ẞ`), which would shift
+    // every later offset; only highlight when each folded character keeps its original's
+    // length, so offsets into the folded name are offsets into `name`. Filtering still
+    // matches such names.
+    let lower = name.to_lowercase();
+    let mut folded = lower.chars();
+    let aligned = name
+        .chars()
+        .all(|ch| folded.next().is_some_and(|f| f.len_utf8() == ch.len_utf8()))
+        && folded.next().is_none();
+    if !aligned {
+        return None;
     }
     let query = query.to_lowercase();
     let start = lower.find(&query)?;

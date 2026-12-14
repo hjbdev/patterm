@@ -3051,9 +3051,11 @@ fn breakout_parts(source: &str) -> Vec<(String, bool)> {
     let definitions: String = events
         .reference_definitions()
         .iter()
-        .map(|(_, def)| format!("\n\n{}", source[def.span.clone()].trim()))
+        .map(|(_, def)| format!("{}\n\n", source[def.span.clone()].trim()))
         .collect();
-    let part = |range: std::ops::Range<usize>, wide: bool| (format!("{}{definitions}", &source[range]), wide);
+    // Definitions go first: a part that ends inside an unclosed fence, as a streaming reply
+    // can, would otherwise show them as code. A blank line ends each one before the part.
+    let part = |range: std::ops::Range<usize>, wide: bool| (format!("{definitions}{}", &source[range]), wide);
     let mut parts = Vec::new();
     let mut at = 0;
     for table in tables {
@@ -3519,6 +3521,21 @@ mod tests {
             });
             assert!(linked, "{part:?}");
         }
+        // A streaming reply's unclosed fence after a table keeps only its own text as code.
+        let streaming = "[d]: https://example.com\n\n| a |\n|---|\n| [x][d] |\n\nAfter\n\n```sh\necho hi\n";
+        let parts = breakout_parts(streaming);
+        let tail = &parts.last().expect("the fence part").0;
+        use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+        let (mut code, mut inside) = (String::new(), false);
+        for event in Parser::new(tail) {
+            match event {
+                Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => inside = true,
+                Event::End(TagEnd::CodeBlock) => inside = false,
+                Event::Text(text) if inside => code.push_str(&text),
+                _ => {}
+            }
+        }
+        assert_eq!(code, "echo hi\n", "{tail:?}");
     }
 
     #[test]

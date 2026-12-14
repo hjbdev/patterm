@@ -1602,6 +1602,13 @@ mod tests {
             crate::state::conversation::mention_match("Ünïcode Bot", "BOT"),
             Some(10..13)
         );
+        // A word-final `Σ` folds to `ς` across the whole name, as the menu's filter folds it.
+        assert_eq!(crate::state::conversation::mention_match("ΝΙΚΟΣ", "νικος"), Some(0..10));
+        assert_eq!(
+            crate::state::conversation::mention_match("Bot ΝΙΚΟΣ", "ΝΙΚΟΣ"),
+            Some(4..14)
+        );
+        assert_eq!(crate::state::conversation::mention_match("ΝΙΚΟΣ", "νικοσ"), None);
 
         // `mentionLaunchers`: presets for installed harnesses, then the harnesses. A preset
         // name another preset shares (the demo's per-harness "Default") carries its harness.
