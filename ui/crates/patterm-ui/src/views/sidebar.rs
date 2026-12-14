@@ -1747,7 +1747,16 @@ fn session_row(
             .w(14.0)
             .h(14.0)
             .center()
-            .child(components::project_logo(s, p, 14.0))
+            .child(
+                // Under the comet the mark shrinks and dims a little, and springs back when
+                // the agents settle. Only the mark moves: the slot and its hit area stay 14px.
+                components::project_logo(s, p, 14.0)
+                    .key(format!("sess-lead-mark-{}", sess.id))
+                    .scale(if working { 0.88 } else { 1.0 })
+                    .scale_motion(crate::motion::INDICATOR)
+                    .opacity(if working { 0.7 } else { 1.0 })
+                    .opacity_motion(crate::motion::INDICATOR),
+            )
             .children(working.then(|| {
                 // `SidebarFamily.vue:29,214-222`: 16px StatusRing scaled 1.375× (22px)
                 // orbiting the 14px project logo (`(14 - 22) / 2 = -4px`).

@@ -2756,6 +2756,58 @@ mod verification {
         assert!(find_live(&rt, "sess-lead-status-sess_mobile").is_none());
         assert!(find_live(&rt, "sess-proj-sess_mobile").is_none());
 
+        // Under the comet the mark shrinks to 88% and dims to 70%, centred in its unchanged
+        // 14px slot, and eases there and back rather than jumping.
+        let mark = |rt: &Runtime<AppState>, id: &str| {
+            find_live(rt, &format!("sess-lead-mark-{id}")).expect("project mark")
+        };
+        let working = mark(&rt, "sess_protocol");
+        assert!((working.scale - 0.88).abs() < 0.01 && (working.opacity - 0.7).abs() < 0.01);
+        let idle = mark(&rt, "sess_mobile");
+        assert!((idle.scale - 1.0).abs() < 0.01 && (idle.opacity - 1.0).abs() < 0.01);
+        let slot = find_live(&rt, "sess-lead-logo-sess_mobile").unwrap().target;
+        let centre = |r: [f32; 4]| (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+        for (working, scale, opacity) in [("working", 0.88, 0.7), ("idle", 1.0, 1.0)] {
+            rt.update(move |s, _| {
+                let row = s.sessions.iter_mut().find(|x| x.id == "sess_mobile").unwrap();
+                row.activity = working.into();
+            });
+            rt.frame(0.0);
+            rt.frame(0.05);
+            let mid = mark(&rt, "sess_mobile");
+            assert!(
+                mid.scale > 0.881 && mid.scale < 0.999,
+                "{working}: the mark eases, at {} after 50ms",
+                mid.scale
+            );
+            settle(&mut rt);
+            let end = mark(&rt, "sess_mobile");
+            assert!((end.scale - scale).abs() < 0.01 && (end.opacity - opacity).abs() < 0.01);
+            assert_eq!(find_live(&rt, "sess-lead-comet-sess_mobile").is_some(), working == "working");
+            assert_eq!(find_live(&rt, "sess-lead-logo-sess_mobile").unwrap().target, slot);
+            let (cx, cy) = centre(end.rect);
+            let (sx, sy) = centre(slot);
+            assert!((cx - sx).abs() < 0.5 && (cy - sy).abs() < 0.5, "the mark stays centred");
+        }
+        // An uploaded logo moves the same way. Reduce Motion lands the size at once and keeps
+        // only the fade.
+        const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        rt.update(|s, _| {
+            let project = s.sessions.iter().find(|x| x.id == "sess_mobile").unwrap().project_id.clone();
+            s.projects.iter_mut().find(|p| p.id == project).unwrap().logo = Some(PNG.into());
+        });
+        settle(&mut rt);
+        rt.set_system_reduced_motion(true);
+        rt.update(|s, _| {
+            s.sessions.iter_mut().find(|x| x.id == "sess_mobile").unwrap().activity = "working".into();
+        });
+        rt.frame(0.0);
+        rt.frame(0.016);
+        assert!((mark(&rt, "sess_mobile").scale - 0.88).abs() < 0.01);
+        settle(&mut rt);
+        assert!((mark(&rt, "sess_mobile").opacity - 0.7).abs() < 0.01);
+        rt.set_system_reduced_motion(false);
+
         // Waiting root thread (`?` holds the status column): status mark in the leading column,
         // project logo moves beside the title.
         assert!(find_live(&rt, "sess-lead-status-sess_rune_spike").is_some());
