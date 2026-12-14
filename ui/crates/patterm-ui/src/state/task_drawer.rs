@@ -366,6 +366,14 @@ fn merge_rows(older: Vec<ChatRow>, newer: Vec<ChatRow>) -> Vec<ChatRow> {
 }
 
 impl AppState {
+    /// Vue `canOpenTasks`: the harness's `taskOutput` capability, else any loaded
+    /// conversation. Without it the shelf rows do not open and nothing is read.
+    pub fn task_output_supported(&self) -> bool {
+        self.conversation
+            .task_output
+            .unwrap_or(self.conversation.snapshot.is_some())
+    }
+
     /// The open drawer's root task: the snapshot's while it lists it, else the last seen.
     pub fn task_drawer_root(&self) -> Option<&Task> {
         let id = self.conversation.task_open.as_deref()?;
@@ -467,7 +475,7 @@ impl AppState {
     }
 
     fn task_drawer_read(&mut self) {
-        if self.conn != ConnState::Live {
+        if self.conn != ConnState::Live || !self.task_output_supported() {
             return;
         }
         let drawer = &self.conversation.task_drawer;
@@ -499,7 +507,7 @@ impl AppState {
     /// Vue `loadOlder`: the transcript page before the oldest row shown.
     pub fn task_drawer_load_older(&mut self) {
         let drawer = &self.conversation.task_drawer;
-        if self.conn != ConnState::Live || drawer.older.is_some() {
+        if self.conn != ConnState::Live || drawer.older.is_some() || !self.task_output_supported() {
             return;
         }
         let (Some(net), Some(process), Some(target), Some(cursor)) = (
@@ -633,8 +641,9 @@ impl AppState {
             // Opened by id with no task to show (another thread's, or never listed).
             return false;
         }
-        if self.conn != ConnState::Live || self.net.is_none() {
+        if self.conn != ConnState::Live || self.net.is_none() || !self.task_output_supported() {
             // The connection took any read with it; a reply that still arrives is stale.
+            // A harness without task output has nothing to poll.
             let drawer = &mut self.conversation.task_drawer;
             let changed = drawer.read.take().is_some() | drawer.older.take().is_some();
             drawer.loading = false;

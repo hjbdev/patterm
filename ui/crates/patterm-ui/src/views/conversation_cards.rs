@@ -2111,12 +2111,10 @@ pub(crate) fn task_preview(value: &str) -> String {
 fn task_row(s: &AppState, task: &Task) -> El {
     let c = theme::c();
     let finished = matches!(task.status, TaskStatus::Completed | TaskStatus::Stopped);
+    let can_open = s.task_output_supported();
     let open_id = task.id.clone();
     let mut line = row()
         .key(format!("task-{}", task.id))
-        .role("button")
-        .focusable(true)
-        .label(format!("Open {}", task.label))
         .w_full()
         .min_w(0.0)
         // `py-1.5` label beside an `h-6` Stop: every row, running or finished, is 28px.
@@ -2127,10 +2125,6 @@ fn task_row(s: &AppState, task: &Task) -> El {
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.40))
         .hover_group()
-        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
-            tx.instant();
-            st.open_task(&open_id);
-        })
         .child(task_status_icon(task.status))
         .child(icon(task_kind_icon(task), 14.0).color(c.text_muted).a11y_hidden())
         .child(
@@ -2142,6 +2136,17 @@ fn task_row(s: &AppState, task: &Task) -> El {
                 .shrink()
                 .truncate(),
         );
+    // Vue `canOpen`: a button that opens the drawer, else a plain row.
+    if can_open {
+        line = line
+            .role("button")
+            .focusable(true)
+            .label(format!("Open {}", task.label))
+            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+                tx.instant();
+                st.open_task(&open_id);
+            });
+    }
     line = match task_inline_detail(task) {
         Some(detail) => line.child(
             text(task_preview(detail))
@@ -2173,13 +2178,15 @@ fn task_row(s: &AppState, task: &Task) -> El {
             )
             .group_opacity(0.0, 1.0),
         )
-    } else {
+    } else if can_open {
         line.child(
             icon(&icons::CHEVRON_RIGHT, 14.0)
                 .color(c.text_muted)
                 .group_opacity(0.0, 1.0)
                 .a11y_hidden(),
         )
+    } else {
+        line
     }
 }
 
@@ -2867,6 +2874,27 @@ mod tests {
         settle(&mut rt);
         assert_eq!(rt.state.conversation.task_drawer.text, "ok");
         assert!(live(&rt, "task-drawer-truncated") && live(&rt, "task-drawer-output"));
+    }
+
+    #[test]
+    fn task_shelf_without_task_output_keeps_detail_but_never_opens_or_reads() {
+        let mut conversation = ConversationUiState::demo_shell();
+        conversation.task_output = Some(false);
+        let mut rt = open(conversation, (1280.0, 1800.0));
+        rt.click("conv-tasks-hdr");
+        settle(&mut rt);
+        assert!(live(&rt, "task-detail-task_demo_1"), "the inline detail stays visible");
+        rt.click("task-label-task_demo_2");
+        settle(&mut rt);
+        assert!(rt.state.conversation.task_open.is_none(), "rows are not buttons (Vue `canOpen`)");
+        // Opened anyway, it shows the task's own detail and starts no read or poll.
+        rt.update(|s, _| {
+            s.conn = crate::state::types::ConnState::Live;
+            s.open_task("task_demo_1");
+        });
+        settle(&mut rt);
+        assert!(rt.state.conversation.task_drawer.read.is_none());
+        assert!(live(&rt, "task-drawer-output"));
     }
 
     #[test]

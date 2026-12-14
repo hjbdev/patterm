@@ -307,6 +307,9 @@ pub struct ConversationUiState {
     pub task_open: Option<String>,
     /// The open drawer's output, drill trail and reads in flight (`state::task_drawer`).
     pub task_drawer: super::task_drawer::TaskDrawer,
+    /// The harness reads background task output (`capabilities.features.taskOutput`);
+    /// `None` before a conversation names it.
+    pub(crate) task_output: Option<bool>,
     /// Another client controls this agent: the composer offers Take control (Vue `!controlling`).
     pub observing: bool,
     /// A permission, question or form was answered in this thread. The phone's
@@ -2309,6 +2312,7 @@ impl AppState {
         }
         #[cfg(target_arch = "wasm32")]
         self.save_current_preview(&conv);
+        self.conversation.task_output = conv.capabilities.as_ref().map(|c| c.features.task_output);
         let older = &mut self.conversation.older;
         if self.conversation.epoch.as_ref() != Some(&conv.epoch) {
             *older = OlderRows::default();

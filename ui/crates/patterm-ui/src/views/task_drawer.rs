@@ -857,8 +857,9 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> Option<El> {
             ScrollSpec::default(),
             missing("task-drawer-empty"),
         )),
-        // The offline demo has no output route: it shows the task's own detail.
-        None if s.conn == ConnState::Demo => Some(scroller(
+        // The offline demo has no output route, nor a harness without task output: both
+        // show the task's own detail.
+        None if s.conn == ConnState::Demo || !s.task_output_supported() => Some(scroller(
             "task-drawer-body",
             ScrollSpec::default(),
             match root.detail.as_ref().filter(|d| !d.is_empty() && !drilled) {
