@@ -35,12 +35,22 @@ DEVELOPMENT_CERT_SHA256="$(sed -n 's/^DEVELOPMENT_CERT_SHA256=//p' "$here/sign-a
 fail() { echo "error: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || fail "$1 is not installed"; }
 # KS_PASS and KEY_PASS reach keytool, and only keytool, through its environment.
-keytool() { KS_PASS="${KS_PASS:-}" KEY_PASS="${KEY_PASS:-}" command "${JAVA_HOME:+$JAVA_HOME/bin/}keytool" "$@"; }
+# Its output is parsed, so pin it to English.
+keytool() {
+  LC_ALL=C KS_PASS="${KS_PASS:-}" KEY_PASS="${KEY_PASS:-}" \
+    command "${JAVA_HOME:+$JAVA_HOME/bin/}keytool" -J-Duser.language=en -J-Duser.country=US "$@"
+}
 
-work=''
+work='' relock='' stored_id='' stored_ok=''
 cleanup() {
+  local status=$?
   if [[ -n "$work" ]]; then rm -rf -- "$work"; fi
-  if [[ -n "${locked_by_us:-}" ]]; then bw lock >/dev/null 2>&1 || true; fi
+  if [[ -n "$relock" ]]; then bw lock >/dev/null 2>&1 || true; fi
+  if ((status != 0)) && [[ -n "$stored_id" && -z "$stored_ok" ]]; then
+    echo "The key was stored in Vaultwarden as '$ITEM_NAME', but it did not read back correctly." >&2
+    echo "Do not delete it or create another. Run 'just android-key-show' once Vaultwarden is reachable." >&2
+    echo "Nothing was uploaded, so if show reports the item damaged, deleting it by hand and creating a new key is safe." >&2
+  fi
 }
 trap cleanup EXIT
 make_work() {
@@ -50,17 +60,22 @@ make_work() {
   chmod 700 "$work"
 }
 
-# Unlocks Vaultwarden into BW_SESSION (environment only) and locks it again on
-# exit if this run unlocked it.
+# Puts a working session key in BW_SESSION (environment only), logging in or
+# unlocking as bw status requires. The key is captured with --raw, never
+# printed, and a vault this run opened is locked again on exit.
 bw_session() {
   need bw; need jq
-  if [[ -z "${BW_SESSION:-}" ]]; then
-    if [[ "$(bw status | jq -r .status)" == unauthenticated ]]; then bw login >&2; fi
-    locked_by_us=1
-    BW_SESSION="$(bw unlock --raw)"
-    [[ -n "$BW_SESSION" ]] || fail 'Vaultwarden did not unlock'
-    export BW_SESSION
-  fi
+  local status
+  status="$(bw status | jq -r .status)"
+  [[ "$status" != unlocked || -n "${BW_SESSION:-}" ]] || status=locked
+  case "$status" in
+    unlocked) ;;
+    locked) relock=1; BW_SESSION="$(bw unlock --raw)" ;;
+    unauthenticated) relock=1; BW_SESSION="$(bw login --raw)" ;;
+    *) fail "Unexpected Vaultwarden status '$status'" ;;
+  esac
+  [[ -n "${BW_SESSION:-}" ]] || fail 'Vaultwarden did not unlock'
+  export BW_SESSION
   bw sync >/dev/null
 }
 
@@ -74,17 +89,26 @@ item_id() {
   printf '%s' "$ids"
 }
 
-fingerprint() { # keystore alias, with KS_PASS in the environment
+# The SHA-256 of the alias's own certificate, the first in its chain, which is
+# the one apksigner reports as the signer.
+fingerprint() { # keystore alias
   keytool -list -v -keystore "$1" -alias "$2" -storepass:env KS_PASS 2>/dev/null \
-    | sed -n 's/^[[:space:]]*SHA256: //p' | tr -d ': ' | tr 'A-F' 'a-f'
+    | awk '/^[[:space:]]*SHA256: /{sub(/^[[:space:]]*SHA256: /, ""); print; exit}' | tr -d ': ' | tr 'A-F' 'a-f'
 }
 
 # Checks a keystore with KS_PASS and KEY_PASS in the environment and prints its
 # certificate SHA-256.
 check_keystore() { # keystore alias
-  local keystore="$1" alias="$2" fp size
-  keytool -list -keystore "$keystore" -storepass:env KS_PASS >/dev/null 2>&1 \
+  local keystore="$1" alias="$2" fp size type
+  type="$(keytool -list -keystore "$keystore" -storepass:env KS_PASS 2>/dev/null | sed -n 's/^Keystore type: //p')" \
     || fail 'The keystore does not open with the keystore password'
+  # keytool ignores -keypass for PKCS#12, so it cannot check a separate key
+  # password there. Require the one it does check.
+  case "$type" in
+    PKCS12) [[ "$KEY_PASS" == "$KS_PASS" ]] || fail 'A PKCS#12 key password must be the keystore password' ;;
+    JKS) ;;
+    *) fail "Unsupported keystore type '$type'. Use PKCS#12 or JKS." ;;
+  esac
   keytool -list -v -keystore "$keystore" -alias "$alias" -storepass:env KS_PASS 2>/dev/null \
     | grep -qx 'Entry type: PrivateKeyEntry' || fail "The keystore has no private key named '$alias'"
   keytool -certreq -keystore "$keystore" -alias "$alias" -storepass:env KS_PASS \
@@ -130,10 +154,12 @@ store_item() {
                {name: "cert-sha256", value: env.FP, type: 0}]
     }' | bw encode | bw create item | jq -r .id)"
   [[ -n "$id" && "$id" != null ]] || fail 'Vaultwarden did not return the new item'
+  stored_id="$id"
   rm -f -- "$work/release.keystore" "$work/notes"
   echo "Stored '$ITEM_NAME'. Reading it back to check it..." >&2
   load_item "$id"
   [[ "$SHA256" == "$fp" ]] || fail 'The stored key reads back with a different certificate'
+  stored_ok=1
 }
 
 cmd_create() {
@@ -162,8 +188,8 @@ cmd_import() {
   [[ -n "$source" ]] || fail 'Usage: just android-key-import KEYSTORE [ALIAS]'
   [[ -f "$source" ]] || fail "$source does not exist"
   need jq
-  read -rsp 'Keystore password: ' KS_PASS; echo >&2
-  read -rsp 'Key password (Enter if the same): ' KEY_PASS; echo >&2
+  IFS= read -rsp 'Keystore password: ' KS_PASS || true; echo >&2
+  IFS= read -rsp 'Key password (Enter if the same): ' KEY_PASS || true; echo >&2
   [[ -n "$KS_PASS" ]] || fail 'The keystore password is empty'
   KEY_PASS="${KEY_PASS:-$KS_PASS}"
   make_work
@@ -197,44 +223,51 @@ cmd_show() {
   echo "Keystore size:       $(stat -c %s "$work/release.keystore") bytes"
 }
 
-# Prints the release environment's certificate variable, or nothing if unset.
-github_cert() {
-  local out
-  if out="$(gh variable get ANDROID_RELEASE_CERT_SHA256 --repo "$REPO" --env "$ENVIRONMENT" 2>&1)"; then
-    tr -d ': \n' <<<"$out" | tr 'A-F' 'a-f'
-  elif grep -qiE 'not found|HTTP 404' <<<"$out"; then
-    :
-  else
-    fail "Could not read ANDROID_RELEASE_CERT_SHA256 from $REPO ($ENVIRONMENT)"
-  fi
+# Prints the names of the repository's or an environment's variables or secrets.
+names() { # variable|secret [environment]
+  gh "$1" list --repo "$REPO" ${2:+--env "$2"} --json name --jq '.[].name' \
+    || fail "Could not list the ${1}s of $REPO${2:+ ($2)}"
 }
 
 cmd_upload() {
   need gh; need jq; bw_session; make_work
-  local id current secrets name
+  local id current answer repo_names env_secrets
   id="$(item_id)"
   [[ -n "$id" ]] || fail "Vaultwarden has no '$ITEM_NAME'. Create or import the key first."
   load_item "$id"
-  current="$(github_cert)"
-  secrets="$(gh secret list --repo "$REPO" --env "$ENVIRONMENT" --json name --jq '.[].name')" \
-    || fail "Could not list the secrets of $REPO ($ENVIRONMENT)"
+  # Repository-level values would apply wherever the environment has none.
+  repo_names="$(names variable)"
+  repo_names+=$'\n'"$(names secret)"
+  env_secrets="$(names secret "$ENVIRONMENT")"
+  if grep -q '^ANDROID_RELEASE_' <<<"$repo_names"; then
+    fail "$REPO has repository-level ANDROID_RELEASE_* variables or secrets. Keep them only in the $ENVIRONMENT environment; remove them by hand."
+  fi
+  current="$(gh variable list --repo "$REPO" --env "$ENVIRONMENT" --json name,value \
+    --jq '.[] | select(.name == "ANDROID_RELEASE_CERT_SHA256") | .value')" \
+    || fail "Could not read the variables of $REPO ($ENVIRONMENT)"
+  current="$(tr -d ': \n' <<<"$current" | tr 'A-F' 'a-f')"
   if [[ -n "$current" && "$current" != "$SHA256" ]]; then
     fail "$REPO ($ENVIRONMENT) already signs with $current. Replacing a release key breaks updates; delete it by hand if you really mean to."
   fi
-  if [[ -z "$current" ]] && grep -q '^ANDROID_RELEASE_' <<<"$secrets"; then
+  if [[ -z "$current" ]] && grep -q '^ANDROID_RELEASE_' <<<"$env_secrets"; then
     fail "$REPO ($ENVIRONMENT) has Android signing secrets but no ANDROID_RELEASE_CERT_SHA256, so the key they hold is unknown. Delete them by hand first."
   fi
   echo "Repository:          $REPO"
   echo "Environment:         $ENVIRONMENT"
   echo "Certificate SHA-256: $SHA256"
-  local answer
-  read -rp "Type upload to set 4 secrets and 1 variable: " answer
+  read -rp "Type upload to set 4 secrets and 1 variable: " answer || true
   [[ "$answer" == upload ]] || fail 'Cancelled. Nothing was uploaded.'
+  # The variable goes first: it names this key, so an interrupted upload can be
+  # re-run, and no other key's secrets can be accepted alongside it.
+  if [[ -z "$current" ]]; then
+    gh variable set ANDROID_RELEASE_CERT_SHA256 --repo "$REPO" --env "$ENVIRONMENT" --body "$SHA256" >/dev/null
+  fi
+  trap 'echo "Upload interrupted. Run just android-release-upload again to finish it." >&2' ERR
   base64 -w0 "$work/release.keystore" | gh secret set ANDROID_RELEASE_KEYSTORE_BASE64 --repo "$REPO" --env "$ENVIRONMENT"
   printf '%s' "$KS_PASS" | gh secret set ANDROID_RELEASE_KEYSTORE_PASSWORD --repo "$REPO" --env "$ENVIRONMENT"
   printf '%s' "$ALIAS" | gh secret set ANDROID_RELEASE_KEY_ALIAS --repo "$REPO" --env "$ENVIRONMENT"
   printf '%s' "$KEY_PASS" | gh secret set ANDROID_RELEASE_KEY_PASSWORD --repo "$REPO" --env "$ENVIRONMENT"
-  gh variable set ANDROID_RELEASE_CERT_SHA256 --repo "$REPO" --env "$ENVIRONMENT" --body "$SHA256"
+  trap - ERR
   echo "Uploaded. The next tagged release signs its APK with $SHA256."
 }
 
