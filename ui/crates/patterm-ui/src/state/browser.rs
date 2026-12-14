@@ -186,6 +186,41 @@ pub struct ServerCard {
     pub url: Option<String>,
 }
 
+/// A process's port, from its name (`site :8885`) or its command line (`processPort` in
+/// `lib/servers.ts`, whose three patterns this follows in order).
+pub fn process_port(name: &str, command: &str) -> Option<String> {
+    let digits = |text: &str| text.bytes().take_while(u8::is_ascii_digit).count();
+    // `/:(\d{2,5})\s*$/` on the name.
+    if let Some((_, tail)) = name.trim_end().rsplit_once(':')
+        && (2..=5).contains(&tail.len())
+        && digits(tail) == tail.len()
+    {
+        return Some(tail.to_owned());
+    }
+    // `/(?:--port[= ]|-p |PORT=|:)(\d{2,5})\b/`: the leftmost marker followed by two to
+    // five digits that end at a word boundary.
+    for at in 0..command.len() {
+        let rest = &command.as_bytes()[at..];
+        for marker in ["--port=", "--port ", "-p ", "PORT=", ":"] {
+            let Some(after) = rest.strip_prefix(marker.as_bytes()) else {
+                continue;
+            };
+            let run = after.iter().take_while(|b| b.is_ascii_digit()).count();
+            let boundary = after
+                .get(run)
+                .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'));
+            if (2..=5).contains(&run) && boundary {
+                return std::str::from_utf8(&after[..run]).ok().map(str::to_owned);
+            }
+        }
+    }
+    // `/(?:^|\s)(\d{4,5})(?=\s|$)/`: a bare four- or five-digit word.
+    command
+        .split_whitespace()
+        .find(|word| (4..=5).contains(&word.len()) && digits(word) == word.len())
+        .map(str::to_owned)
+}
+
 /// A URL's explicit port, as `new URL(url).port` gives it (`linkPort`).
 pub fn link_port(url: &str) -> Option<&str> {
     let rest = url.split_once("://")?.1;
@@ -432,7 +467,7 @@ impl AppState {
                     } else {
                         session.title.clone()
                     },
-                    port: crate::state::palette::command_port(&process.command).map(str::to_owned),
+                    port: process_port(&process.name, &process.command),
                     browser: has_browser(owner),
                     url: None,
                 })
@@ -1178,6 +1213,33 @@ mod tests {
         assert_eq!(link_port("https://example.test/"), None);
         assert_eq!(link_port("http://[::1]"), None);
         assert_eq!(link_port("not a url"), None);
+        // `processPort`: the name's `:port`, then the command's markers, then a bare port.
+        assert_eq!(
+            process_port("Vite :5173", "pnpm dev").as_deref(),
+            Some("5173")
+        );
+        assert_eq!(
+            process_port("Vite :5173  ", "x --port 9000").as_deref(),
+            Some("5173")
+        );
+        assert_eq!(
+            process_port("web", "pnpm dev --port=4000").as_deref(),
+            Some("4000")
+        );
+        assert_eq!(
+            process_port("web", "PORT=3000 node server.js").as_deref(),
+            Some("3000")
+        );
+        assert_eq!(
+            process_port("web", "serve -p 8080").as_deref(),
+            Some("8080")
+        );
+        assert_eq!(
+            process_port("web", "python -m http.server 8000").as_deref(),
+            Some("8000")
+        );
+        assert_eq!(process_port("web", "serve :123456"), None);
+        assert_eq!(process_port("db", "pnpm dev"), None);
     }
 
     /// The selected bot's chat owns its browser; other pages own none, which closes the peek.
@@ -1224,7 +1286,9 @@ mod tests {
             .expect("owner session");
         for process in &mut app.processes {
             if process.pty_process_id == "pty_1" {
-                process.command = "pnpm dev --port 5173".into();
+                // The port is only in the name (`processPort`), as Vite servers are often named.
+                process.name = "Vite :5173".into();
+                process.command = "pnpm dev".into();
             }
         }
         app.tab = Tab::Terminal;
