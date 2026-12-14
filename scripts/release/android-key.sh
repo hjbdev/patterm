@@ -14,6 +14,8 @@
 #   field key-password   key password (the keystore password for PKCS#12)
 #   field cert-sha256    certificate SHA-256, not secret
 #   notes           base64 of the keystore
+# A key whose certificate could publish an email address or URL is refused
+# (see check_public_cert).
 # The keystore is decoded only into a private temporary directory that is
 # removed on exit. Passwords travel through stdin, pipes and per-command
 # environment variables, never command lines, and nothing here prints them.
@@ -23,6 +25,9 @@ set -euo pipefail
 umask 077
 
 REPO=hjbdev/patterm
+# Every gh call names github.com, so GH_HOST or GH_REPO cannot send it elsewhere.
+GH_REPO_ARG="github.com/$REPO"
+unset GH_HOST GH_REPO
 ENVIRONMENT=release
 ITEM_NAME="${PATTERM_ANDROID_VAULT_ITEM:-Patterm Android release key}"
 # Vaultwarden caps encrypted notes at 10,000 characters; 7,000 base64
@@ -35,9 +40,10 @@ DEVELOPMENT_CERT_SHA256="$(sed -n 's/^DEVELOPMENT_CERT_SHA256=//p' "$here/sign-a
 fail() { echo "error: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null || fail "$1 is not installed"; }
 # KS_PASS and KEY_PASS reach keytool, and only keytool, through its environment.
-# Its output is parsed, so pin it to English.
+# Its output is parsed, so pin it to English, in UTF-8 so aliases such as clé
+# survive.
 keytool() {
-  LC_ALL=C KS_PASS="${KS_PASS:-}" KEY_PASS="${KEY_PASS:-}" \
+  LC_ALL=C.UTF-8 KS_PASS="${KS_PASS:-}" KEY_PASS="${KEY_PASS:-}" \
     command "${JAVA_HOME:+$JAVA_HOME/bin/}keytool" -J-Duser.language=en -J-Duser.country=US "$@"
 }
 
@@ -96,6 +102,30 @@ fingerprint() { # keystore alias
     | awk '/^[[:space:]]*SHA256: /{sub(/^[[:space:]]*SHA256: /, ""); print; exit}' | tr -d ': ' | tr 'A-F' 'a-f'
 }
 
+# Every signed APK carries the alias's certificate chain, so anything in it is
+# published. Refuse a chain whose Owner or Issuer looks like it holds an email
+# address, URL or host name, hides a value in hex or has an unnamed attribute,
+# and any extension beyond the key identifiers, basic constraints and key
+# usages: the others (alternative names, access locations, CRL points,
+# policies) can hold addresses and URLs.
+# keytool's own key, CN=Patterm Release, passes. Never prints what it found.
+check_public_cert() { # keystore alias
+  local dump names oid
+  dump="$(keytool -list -v -keystore "$1" -alias "$2" -storepass:env KS_PASS 2>/dev/null)" \
+    || fail 'Could not read the certificate chain'
+  names="$(sed -n 's/^\(Owner\|Issuer\): //p' <<<"$dump")"
+  [[ -n "$names" ]] || fail 'Could not read the certificate names'
+  if grep -qiE '@|://|emailaddress|1\.2\.840\.113549\.1\.9\.1|=#|(^|[ ,])OID\.|[a-z0-9-]\.[a-z]{2,}' <<<"$names"; then
+    fail 'The certificate names an email address, URL or host, and every APK would publish it. Use a key named like CN=Patterm Release.'
+  fi
+  while read -r oid; do
+    case "$oid" in
+      2.5.29.14 | 2.5.29.35 | 2.5.29.19 | 2.5.29.15 | 2.5.29.37) ;;
+      *) fail "The certificate has extension $oid, which can hold email addresses or URLs, and every APK would publish it. Use a key without it." ;;
+    esac
+  done < <(grep -oE 'ObjectId: [0-9.]+' <<<"$dump" | cut -d' ' -f2)
+}
+
 # Checks a keystore with KS_PASS and KEY_PASS in the environment and prints its
 # certificate SHA-256.
 check_keystore() { # keystore alias
@@ -114,6 +144,7 @@ check_keystore() { # keystore alias
   keytool -certreq -keystore "$keystore" -alias "$alias" -storepass:env KS_PASS \
     -keypass:env KEY_PASS -file /dev/null >/dev/null 2>&1 \
     || fail 'The key does not open with the key password'
+  check_public_cert "$keystore" "$alias"
   fp="$(fingerprint "$keystore" "$alias")"
   [[ "$fp" =~ ^[0-9a-f]{64}$ ]] || fail 'Could not read the certificate SHA-256'
   [[ "$fp" != "$DEVELOPMENT_CERT_SHA256" ]] || fail 'This is the development key. Releases need their own key.'
@@ -225,8 +256,17 @@ cmd_show() {
 
 # Prints the names of the repository's or an environment's variables or secrets.
 names() { # variable|secret [environment]
-  gh "$1" list --repo "$REPO" ${2:+--env "$2"} --json name --jq '.[].name' \
+  gh "$1" list --repo "$GH_REPO_ARG" ${2:+--env "$2"} --json name --jq '.[].name' \
     || fail "Could not list the ${1}s of $REPO${2:+ ($2)}"
+}
+
+# Prints the environment's certificate variable, lower-case hex, empty if unset.
+cert_variable() {
+  local value
+  value="$(gh variable list --repo "$GH_REPO_ARG" --env "$ENVIRONMENT" --json name,value \
+    --jq '.[] | select(.name == "ANDROID_RELEASE_CERT_SHA256") | .value')" \
+    || fail "Could not read the variables of $REPO ($ENVIRONMENT)"
+  tr -d ': \n' <<<"$value" | tr 'A-F' 'a-f'
 }
 
 cmd_upload() {
@@ -242,10 +282,7 @@ cmd_upload() {
   if grep -q '^ANDROID_RELEASE_' <<<"$repo_names"; then
     fail "$REPO has repository-level ANDROID_RELEASE_* variables or secrets. Keep them only in the $ENVIRONMENT environment; remove them by hand."
   fi
-  current="$(gh variable list --repo "$REPO" --env "$ENVIRONMENT" --json name,value \
-    --jq '.[] | select(.name == "ANDROID_RELEASE_CERT_SHA256") | .value')" \
-    || fail "Could not read the variables of $REPO ($ENVIRONMENT)"
-  current="$(tr -d ': \n' <<<"$current" | tr 'A-F' 'a-f')"
+  current="$(cert_variable)"
   if [[ -n "$current" && "$current" != "$SHA256" ]]; then
     fail "$REPO ($ENVIRONMENT) already signs with $current. Replacing a release key breaks updates; delete it by hand if you really mean to."
   fi
@@ -258,15 +295,23 @@ cmd_upload() {
   read -rp "Type upload to set 4 secrets and 1 variable: " answer || true
   [[ "$answer" == upload ]] || fail 'Cancelled. Nothing was uploaded.'
   # The variable goes first: it names this key, so an interrupted upload can be
-  # re-run, and no other key's secrets can be accepted alongside it.
-  if [[ -z "$current" ]]; then
-    gh variable set ANDROID_RELEASE_CERT_SHA256 --repo "$REPO" --env "$ENVIRONMENT" --body "$SHA256" >/dev/null
+  # re-run, and no other key's secrets can be accepted alongside it. It is
+  # created, never overwritten: if someone else created it since the check
+  # above, the POST fails with a conflict and the value is checked again.
+  if [[ -z "$current" ]] && ! gh api --hostname github.com --method POST \
+    "repos/$REPO/environments/$ENVIRONMENT/variables" \
+    -f name=ANDROID_RELEASE_CERT_SHA256 -f value="$SHA256" >/dev/null 2>&1; then
+    echo "Could not create ANDROID_RELEASE_CERT_SHA256; checking whether it now exists..." >&2
   fi
+  current="$(cert_variable)"
+  [[ -n "$current" ]] || fail "$REPO ($ENVIRONMENT) has no ANDROID_RELEASE_CERT_SHA256. No secret was uploaded."
+  [[ "$current" == "$SHA256" ]] \
+    || fail "$REPO ($ENVIRONMENT) now signs with $current, not this key. Someone else uploaded first. No secret was uploaded."
   trap 'echo "Upload interrupted. Run just android-release-upload again to finish it." >&2' ERR
-  base64 -w0 "$work/release.keystore" | gh secret set ANDROID_RELEASE_KEYSTORE_BASE64 --repo "$REPO" --env "$ENVIRONMENT"
-  printf '%s' "$KS_PASS" | gh secret set ANDROID_RELEASE_KEYSTORE_PASSWORD --repo "$REPO" --env "$ENVIRONMENT"
-  printf '%s' "$ALIAS" | gh secret set ANDROID_RELEASE_KEY_ALIAS --repo "$REPO" --env "$ENVIRONMENT"
-  printf '%s' "$KEY_PASS" | gh secret set ANDROID_RELEASE_KEY_PASSWORD --repo "$REPO" --env "$ENVIRONMENT"
+  base64 -w0 "$work/release.keystore" | gh secret set ANDROID_RELEASE_KEYSTORE_BASE64 --repo "$GH_REPO_ARG" --env "$ENVIRONMENT"
+  printf '%s' "$KS_PASS" | gh secret set ANDROID_RELEASE_KEYSTORE_PASSWORD --repo "$GH_REPO_ARG" --env "$ENVIRONMENT"
+  printf '%s' "$ALIAS" | gh secret set ANDROID_RELEASE_KEY_ALIAS --repo "$GH_REPO_ARG" --env "$ENVIRONMENT"
+  printf '%s' "$KEY_PASS" | gh secret set ANDROID_RELEASE_KEY_PASSWORD --repo "$GH_REPO_ARG" --env "$ENVIRONMENT"
   trap - ERR
   echo "Uploaded. The next tagged release signs its APK with $SHA256."
 }
