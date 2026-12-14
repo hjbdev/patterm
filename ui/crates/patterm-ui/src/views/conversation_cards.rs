@@ -82,7 +82,7 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
 
 /// shadcn `Button` variants as the cards use them.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tone {
+pub(crate) enum Tone {
     Primary,
     Secondary,
     Outline,
@@ -104,7 +104,7 @@ fn shell(key: impl Into<String>) -> El {
 
 /// A `Button size="sm"` with Vue's height override (`h-6`, `h-7` or `h-8`), 12px/500 text.
 /// Ghost and outline stay transparent at rest so their translucent hover never stacks.
-fn button(
+pub(crate) fn button(
     key: impl Into<String>,
     label: impl Into<String>,
     tone: Tone,
@@ -1952,7 +1952,7 @@ fn uncertain_box(s: &AppState) -> Option<El> {
 
 /// `IntegratedTaskStatusIcon`: a spinning loader while it runs, `X` when it failed, a check
 /// when done, `Pause`, or a square once stopped.
-fn task_status_icon(status: TaskStatus) -> El {
+pub(crate) fn task_status_icon(status: TaskStatus) -> El {
     let c = theme::c();
     match status {
         TaskStatus::Running | TaskStatus::Pending => icon(&icons::LOADER_CIRCLE, 14.0)
@@ -2104,7 +2104,7 @@ pub fn task_shelf(s: &AppState) -> Option<El> {
 const TASK_ROW_H: f32 = 28.0;
 
 // Rune truncates to the available width but still honours explicit line breaks.
-fn task_preview(value: &str) -> String {
+pub(crate) fn task_preview(value: &str) -> String {
     value.replace(['\r', '\n', '\u{000b}', '\u{000c}', '\u{0085}', '\u{2028}', '\u{2029}'], " ")
 }
 
@@ -2181,163 +2181,6 @@ fn task_row(s: &AppState, task: &Task) -> El {
                 .a11y_hidden(),
         )
     }
-}
-
-/// `IntegratedTaskDrawer.vue`: an `absolute inset-0` panel over the conversation (below its
-/// context header) with an `h-11` bordered header — `← Conversation`, `/`, the status icon,
-/// the `14/440` label, the muted kind and Stop — over the task's full-height output.
-pub fn task_drawer(s: &AppState) -> Option<El> {
-    let c = theme::c();
-    let task = s
-        .conversation
-        .task_open
-        .as_deref()
-        .and_then(|id| s.conversation.tasks().iter().find(|t| t.id == id))?;
-    let active = task_active(task.status);
-    let stopping = s.conversation.is_responding(&format!("task:{}", task.id));
-
-    // `variant="ghost" size="sm"` `-ml-2 h-7 gap-1 px-2 text-xs text-muted-foreground`.
-    let back = row()
-        .key("task-drawer-back")
-        .role("button")
-        .focusable(true)
-        .label("Back to conversation")
-        .help("Back to conversation (Esc)")
-        .h(28.0)
-        .ml(-8.0)
-        .px(8.0)
-        .gap(4.0)
-        .radius(r::MD)
-        .center_y()
-        .fill(Color::TRANSPARENT)
-        .hover_fill(c.row_hover)
-        .press_fill(c.row_active)
-        .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-            tx.instant();
-            st.close_task();
-        })
-        .child(icon(&icons::ARROW_LEFT, 14.0).color(c.text_muted).a11y_hidden())
-        .child(
-            text("Conversation")
-                .font(ty::caption())
-                .color(c.text_muted)
-                .single_line(),
-        );
-
-    let mut bar = row()
-        .key("task-drawer-head")
-        .w_full()
-        .min_w(0.0)
-        .max_w(sz::CONVERSATION_MAX_W)
-        .self_center()
-        .h(44.0)
-        .px(16.0)
-        .gap(8.0)
-        .center_y()
-        .child(back)
-        .child(text("/").font(ty::caption()).color(c.text_muted.alpha(0.60)).a11y_hidden())
-        .child(task_status_icon(task.status))
-        .child(
-            text(task_preview(&task.label))
-                .key("task-drawer-title")
-                .role("heading")
-                .font(TextStyle::new(14.0, 440.0).lh(20.0))
-                .color(c.primary)
-                .min_w(0.0)
-                .shrink()
-                .truncate(),
-        )
-        .child(
-            text(task_kind_label(task))
-                .key("task-drawer-kind")
-                .font(ty::caption())
-                .color(c.text_muted)
-                .single_line(),
-        )
-        .child(spacer());
-    if task.stoppable {
-        let id = task.id.clone();
-        let mut stop = button(
-            "task-drawer-stop",
-            if task.stops_all { "Stop all" } else { "Stop" },
-            Tone::Ghost,
-            28.0,
-            stopping || s.conversation.observing,
-            move |st: &mut AppState| st.stop_task(&id),
-        );
-        if task.stops_all {
-            stop = stop.help("Stops every background command");
-        }
-        bar = bar.child(stop);
-    }
-    let header = col()
-        .key("task-drawer-header")
-        .w_full()
-        .min_w(0.0)
-        .border_sides([0.0, 0.0, 1.0, 0.0], c.border_60)
-        .child(bar);
-
-    // `format === 'text'`: the output in `font-mono text-xs leading-5`, full height; without
-    // any, the muted `missing` line.
-    let output = task.detail.as_ref().filter(|d| !d.is_empty());
-    let body_inner = col()
-        .w_full()
-        .min_w(0.0)
-        .max_w(sz::CONVERSATION_MAX_W)
-        .self_center()
-        .px(16.0)
-        .py(if output.is_some() { 16.0 } else { 24.0 });
-    let body_inner = match output {
-        Some(detail) => body_inner.child(
-            text(detail.clone())
-                .key("task-drawer-output")
-                .w_full()
-                .min_w(0.0)
-                .font(ty::mono_xs().lh(20.0))
-                .color(c.primary)
-                .wrap()
-                .selectable(true),
-        ),
-        None => body_inner.child(
-            text(if active {
-                "Waiting for the task to write output…"
-            } else {
-                "No output was kept for this task."
-            })
-            .key("task-drawer-empty")
-            .role("status")
-            .w_full()
-            .font(TextStyle::new(14.0, 400.0).lh(20.0))
-            .color(c.text_muted)
-            .wrap(),
-        ),
-    };
-    let body = col()
-        .key("task-drawer-body")
-        .w_full()
-        .min_w(0.0)
-        .grow(1.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec::default())
-        .child(body_inner);
-
-    Some(
-        col()
-            .key("task-drawer")
-            .role("dialog")
-            .label(format!("Background task: {}", task.label))
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .min_h(0.0)
-            .fill(c.surface)
-            .transition(rune::Transition::offset(24.0, 0.0).combined(rune::Transition::opacity()))
-            .transition_motion(motion::POPOVER_ENTER, motion::popover_exit())
-            .on_escape(|st: &mut AppState, tx| {
-                tx.instant();
-                st.close_task();
-            })
-            .child(header)
-            .child(body),
-    )
 }
 
 // ---------------------------------------------------------------------------
@@ -2903,6 +2746,127 @@ mod tests {
         conversation.task_open = Some("task_demo_1".into());
         let rt = open(conversation, (1280.0, 800.0));
         assert!(live(&rt, "task-drawer-empty") && !live(&rt, "task-drawer-output"));
+    }
+
+    #[test]
+    fn task_drawer_drills_workflow_agents_and_breadcrumbs_climb_back() {
+        let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 900.0));
+        rt.update(|s, _| s.open_task("task_demo_1"));
+        settle(&mut rt);
+        rt.update(|s, _| {
+            s.conversation.task_drawer.read = Some("wf".into());
+            s.task_output_reply(
+                "wf",
+                Some(serde_json::json!({
+                    "format": "workflow",
+                    "version": "v1",
+                    "workflow": {
+                        "title": "Review swarm",
+                        "status": "running",
+                        "phases": [{ "index": 1, "title": "Review", "status": "running" }],
+                        "agents": [
+                            { "id": "a", "label": "Reviewer", "phaseIndex": 1, "state": "completed",
+                              "taskId": "agent_a", "inspectable": true, "tokens": 12345 },
+                            { "id": "b", "label": "Fixer", "state": "running" },
+                        ],
+                        "result": "All **green**",
+                    },
+                })),
+                None,
+            );
+        });
+        settle(&mut rt);
+        for key in ["task-wf-title", "task-wf-phase-1", "task-wf-phase-unphased", "task-wf-output"] {
+            assert!(live(&rt, key), "{key}");
+        }
+
+        rt.click("task-wf-agent-a");
+        settle(&mut rt);
+        assert_eq!(rt.state.conversation.task_drawer.stack.len(), 1);
+        assert!(rt.state.conversation.task_drawer.format.is_none(), "the leaf reads afresh");
+        assert!(live(&rt, "task-crumb-0") && !live(&rt, "task-drawer-stop"));
+        let title = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("task-drawer-title") && !e.exiting)
+            .and_then(|e| e.text);
+        assert_eq!(title.as_deref(), Some("Reviewer"));
+        // A reply for the root, still in flight when the reader drilled, never lands.
+        rt.update(|s, _| s.task_output_reply("wf", Some(serde_json::json!({"format": "missing"})), None));
+        assert!(rt.state.conversation.task_drawer.format.is_none());
+
+        rt.click("task-crumb-0");
+        settle(&mut rt);
+        assert!(rt.state.conversation.task_drawer.stack.is_empty());
+        assert_eq!(rt.state.conversation.task_open.as_deref(), Some("task_demo_1"));
+        rt.click("task-drawer-back");
+        settle(&mut rt);
+        assert!(rt.state.conversation.task_open.is_none());
+    }
+
+    #[test]
+    fn task_drawer_pages_a_transcript_and_shows_board_and_text_output() {
+        let row = |id: &str| serde_json::json!({ "id": id, "role": "assistant", "kind": "text", "text": format!("Row {id}") });
+        let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 900.0));
+        rt.update(|s, _| {
+            s.open_task("task_demo_1");
+            s.conversation.task_drawer.read = Some("t1".into());
+            s.task_output_reply(
+                "t1",
+                Some(serde_json::json!({ "format": "messages", "version": "v1", "cursor": "2",
+                    "messages": [row("m3"), row("m4")] })),
+                None,
+            );
+            s.conversation.task_drawer.read = Some("t2".into());
+            s.task_output_reply(
+                "t2",
+                Some(serde_json::json!({ "format": "messages", "version": "v2", "cursor": "3",
+                    "messages": [row("m4"), row("m5")] })),
+                None,
+            );
+            s.conversation.task_drawer.older = Some("o1".into());
+            s.task_output_reply(
+                "o1",
+                Some(serde_json::json!({ "format": "messages", "version": "v0",
+                    "messages": [row("m1"), row("m3")] })),
+                None,
+            );
+        });
+        settle(&mut rt);
+        let drawer = &rt.state.conversation.task_drawer;
+        let ids: Vec<_> = drawer.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["m1", "m3", "m4", "m5"], "refreshes keep shown rows, older pages prepend");
+        assert!(drawer.older_cursor.is_none() && !live(&rt, "task-out-earlier"));
+        assert!(live(&rt, "task-drawer-transcript"));
+
+        rt.update(|s, _| {
+            s.conversation.task_drawer.read = Some("b1".into());
+            s.task_output_reply(
+                "b1",
+                Some(serde_json::json!({ "format": "board", "version": "b", "board": {
+                    "title": "Swarm", "members": [{ "name": "lead", "status": "working",
+                        "taskId": "m_lead", "inspectable": true }],
+                    "messages": [{ "seq": 1, "agent": "lead", "text": "Started" }] } })),
+                None,
+            );
+        });
+        settle(&mut rt);
+        assert!(live(&rt, "task-board-member-lead") && live(&rt, "task-board-msg-1"));
+
+        rt.update(|s, _| {
+            s.conversation.task_drawer.read = Some("x1".into());
+            s.task_output_reply(
+                "x1",
+                Some(serde_json::json!({ "format": "text", "version": "x",
+                    "text": "\u{1b}[32mok\u{1b}[0m", "truncated": true })),
+                None,
+            );
+            s.conversation.task_drawer.read = Some("x2".into());
+            s.task_output_reply("x2", Some(serde_json::json!({ "format": "unchanged", "version": "x" })), None);
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.conversation.task_drawer.text, "ok");
+        assert!(live(&rt, "task-drawer-truncated") && live(&rt, "task-drawer-output"));
     }
 
     #[test]

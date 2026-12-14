@@ -241,7 +241,7 @@ pub fn view(
 
     // `IntegratedConversation.vue`: the task drawer covers the transcript and composer
     // (`absolute inset-0`), below the context header, and leaves them `inert` meanwhile.
-    let drawer = conversation_cards::task_drawer(s);
+    let drawer = super::task_drawer::view(s, k, mobile);
     let (transcript, composer_region) = if drawer.is_some() {
         (transcript.inert(), composer_region.inert())
     } else {

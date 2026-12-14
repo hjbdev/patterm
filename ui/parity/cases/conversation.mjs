@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 // Both expose the same role/label pairs and the same text runs, so this case
 // reads the rendered transcript, expands the folded tool calls, and checks
 // that collapsing them restores the row rhythm.
-export default async function conversation({ page, click, until, visible }) {
+export default async function conversation({ page, click, until, visible, backend }) {
   const seen = (text) => page.getByText(text, { exact: false }).last().isVisible();
   const reply = () => page.getByText("Found the mismatch", { exact: false }).last();
   const group = page.getByRole("button", { name: /Used Read, Edit, Bash/ }).first();
@@ -69,7 +69,44 @@ export default async function conversation({ page, click, until, visible }) {
     return { present: true, opened: true, closed: true };
   })();
 
+  // Background task drawer: a workflow, drilling into one of its agents (a
+  // paged transcript), breadcrumbs back, then a running shell's tail refresh.
+  const tasks = await (async () => {
+    const outputReads = (task) =>
+      backend.requests.filter((r) => r.path === "/api/agents/proc_main/tasks/" + task + "/output");
+    const dialog = page.getByRole("dialog", { name: /^Background task:/ }).last();
+    await click(page.getByRole("button", { name: /^Background tasks/ }).first());
+    await click(page.getByRole("button", { name: /^Open Command 3 start/ }).first());
+    await until(() => visible(dialog), "task drawer");
+    await until(() => seen("Review swarm"), "workflow title");
+    await until(() => seen("Phase 1 · Review"), "workflow phase");
+    await until(() => seen("Waiting on review"), "unphased agent");
+
+    await click(page.getByRole("button", { name: /Reviewer/ }).first());
+    await until(() => visible(page.getByRole("button", { name: "Back to previous task" })), "drilled Back");
+    await until(() => seen("Subagent newest reply"), "agent transcript page");
+    // The earlier page loads on its own as it scrolls into view.
+    await until(() => seen("Subagent first prompt"), "earlier transcript page");
+    const older = outputReads("wf_agent_1").some((r) => new URL(r.url).searchParams.get("cursor") === "1");
+
+    await click(page.getByRole("button", { name: /^Command 3 start/ }).first());
+    await until(() => seen("Review swarm"), "breadcrumb back to the workflow");
+    await click(page.getByRole("button", { name: "Back to conversation" }).first());
+    await until(async () => !(await visible(dialog)), "drawer closes");
+
+    await click(page.getByRole("button", { name: /^Open Command 4 start/ }).first());
+    await until(() => seen("tail line 1"), "shell output");
+    await until(() => seen("Showing the end of the output."), "truncated note");
+    // A running task rereads with the version it has until the output moves on.
+    await until(() => seen("tail line 2"), "tail refresh", 9000);
+    const since = outputReads("task_4").some((r) => new URL(r.url).searchParams.get("since") === "tail-v1");
+    await click(page.getByRole("button", { name: "Back to conversation" }).first());
+    await until(async () => !(await visible(dialog)), "drawer closes again");
+    return { workflow: true, drilled: true, older, crumb: true, tail: true, since };
+  })();
+
   return {
+    tasks,
     transcript: { prompt: true, reply: true, closing: true },
     group: true,
     steps: steps.length,
@@ -77,6 +114,50 @@ export default async function conversation({ page, click, until, visible }) {
     collapsed: Math.abs((await gap()) - closedGap) <= 2,
     media,
   };
+}
+
+// Synthetic task output in the server's `TaskOutput` shapes.
+const taskRow = (id, role, text) => ({ id, role, kind: "text", text, createdAt: "2026-12-08T17:00:00Z" });
+function taskOutput(r) {
+  const match = /^\/api\/agents\/proc_main\/tasks\/([^/]+)\/output$/.exec(r.path);
+  if (!match) return null;
+  const query = new URL(r.url).searchParams;
+  switch (decodeURIComponent(match[1])) {
+    case "task_3":
+      return {
+        format: "workflow",
+        version: "wf-v1",
+        workflow: {
+          title: "Review swarm",
+          status: "completed",
+          phases: [{ index: 1, title: "Review", status: "completed" }],
+          agents: [
+            { id: "a1", label: "Reviewer", phaseIndex: 1, state: "completed", tokens: 1200,
+              taskId: "wf_agent_1", inspectable: true, result: "Looks right" },
+            { id: "a2", label: "Fixer", state: "pending", prompt: "Waiting on review" },
+          ],
+        },
+      };
+    case "wf_agent_1":
+      if (query.get("cursor") === "1")
+        return { format: "messages", version: "agent-v1", messages: [taskRow("s1", "user", "Subagent first prompt")] };
+      if (query.get("since") === "agent-v1") return { format: "unchanged", version: "agent-v1" };
+      return {
+        format: "messages",
+        version: "agent-v1",
+        cursor: "1",
+        messages: [taskRow("s2", "assistant", "Subagent newest reply")],
+      };
+    case "task_4": {
+      const since = query.get("since");
+      if (since === "tail-v2") return { format: "unchanged", version: "tail-v2" };
+      if (since === "tail-v1")
+        return { format: "text", version: "tail-v2", text: "tail line 1\ntail line 2", truncated: true };
+      return { format: "text", version: "tail-v1", text: "\u001b[32mtail line 1\u001b[0m", truncated: true };
+    }
+    default:
+      return { format: "missing" };
+  }
 }
 
 conversation.options = {
@@ -95,6 +176,8 @@ conversation.options = {
       if (r.path === "/api/transcript-images/" + sha256) {
         return { json: { mime: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==" } };
       }
+      const output = taskOutput(r);
+      if (output) return { json: output };
       const response = api(r);
       if (r.path === "/api/agents/proc_main/conversation") withImage(response.json);
       return response;

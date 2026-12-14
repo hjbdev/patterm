@@ -305,6 +305,8 @@ pub struct ConversationUiState {
     pub task_shelf_open: bool,
     /// The background task whose drawer is open (`IntegratedTaskDrawer.vue`).
     pub task_open: Option<String>,
+    /// The open drawer's output, drill trail and reads in flight (`state::task_drawer`).
+    pub task_drawer: super::task_drawer::TaskDrawer,
     /// Another client controls this agent: the composer offers Take control (Vue `!controlling`).
     pub observing: bool,
     /// A permission, question or form was answered in this thread. The phone's
@@ -2163,11 +2165,12 @@ impl AppState {
     }
 
     pub fn open_task(&mut self, task_id: &str) {
-        self.conversation.task_open = Some(task_id.to_owned());
+        self.task_drawer_open(task_id);
     }
 
     pub fn close_task(&mut self) {
         self.conversation.task_open = None;
+        self.conversation.task_drawer = Default::default();
     }
 
     pub fn update_queue(&mut self, message_id: &str, action: QueueAction) {
