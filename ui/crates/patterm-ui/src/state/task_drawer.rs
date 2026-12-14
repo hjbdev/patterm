@@ -681,4 +681,3 @@ impl AppState {
         before != (drawer.read.is_some(), drawer.format)
     }
 }
-
