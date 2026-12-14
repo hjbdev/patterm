@@ -2966,10 +2966,12 @@ mod tests {
                     .into_iter()
                     .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
             };
+            // `rect` is where it's drawn in the window, scroll included; `target` is the
+            // unscrolled layout box, which a wheel never moves.
             for _ in 0..120 {
-                let feed = find(rt, "bot-transcript-scroll").expect("feed").target;
+                let feed = find(rt, "bot-transcript-scroll").expect("feed").rect;
                 let el = find(rt, key).unwrap_or_else(|| panic!("{size}: {key} not mounted"));
-                let [x, y, w, h] = el.target;
+                let [x, y, w, h] = el.rect;
                 let (top, bottom) = (feed[1], feed[1] + feed[3]);
                 if y >= top && y + h <= bottom {
                     let (px, py) = (x + w * 0.5, y + h * 0.5);
