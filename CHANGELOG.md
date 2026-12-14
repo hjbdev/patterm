@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `just android-key-create` or `just android-key-import` sets up the Android release key once and keeps it, with its passwords, in Vaultwarden. `just android-release-upload` copies it to the GitHub release environment after checking it. Neither replaces a key that is already stored or configured, even when two maintainers upload at once, and no secret or Vaultwarden session key appears on a command line or in output. They refuse a key whose certificate, which every APK publishes, names an email address, URL or host, or carries alternative names or other extensions that could.
+
 ## [0.9.0-beta.3] - 2026-12-14
 
 ### Added
