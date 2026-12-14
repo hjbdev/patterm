@@ -854,7 +854,8 @@ fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool)
         .questions
         .get(step)
         .is_some_and(|q| !s.conversation.ready(request, q));
-    let grow = |el: El| if mobile { el.grow(1.0) } else { el };
+    // `flex-1` is `flex: 1 1 0%`: the buttons share the row whatever their labels' widths.
+    let grow = |el: El| if mobile { el.grow(1.0).flex_basis(0.0) } else { el };
     let mut footer = row()
         .key(format!("question-footer-{}", request.id))
         .w_full()
@@ -872,7 +873,8 @@ fn question_card(s: &AppState, k: &Kit, request: &QuestionRequest, mobile: bool)
                 .single_line(),
         );
     }
-    if !mobile || step > 0 {
+    // Vue's footer is `justify-end`; on a phone its `flex-1` buttons take the whole row.
+    if !mobile {
         footer = footer.child(spacer());
     }
     if step > 0 {
@@ -2888,6 +2890,13 @@ mod tests {
     #[test]
     fn phone_question_buttons_are_h_12_and_fill_the_row() {
         let mut rt = open(fresh_questions(), (390.0, 1800.0));
+        // Fonts are process-wide, so measure with the shipped ones whatever ran first.
+        for &font in rune_theme_opencode::FONTS {
+            rt.add_font(font);
+        }
+        let (sans, mono) = rune_theme_opencode::FAMILIES;
+        rt.set_font_families(sans, mono);
+        settle(&mut rt);
         let next = rect(&rt, &format!("question-next-{Q}"));
         assert!((next[3] - super::PHONE_BUTTON_H).abs() < 0.5, "{next:?}");
         assert!(next[2] > 200.0, "flex-1 on a phone: {next:?}");
@@ -2897,6 +2906,7 @@ mod tests {
         let send = rect(&rt, &format!("question-send-{Q}"));
         assert!((back[3] - super::PHONE_BUTTON_H).abs() < 0.5);
         assert!((send[3] - super::PHONE_BUTTON_H).abs() < 0.5);
-        assert!((back[2] - send[2]).abs() < 0.5, "Back and Send split the row");
+        assert!((back[2] - send[2]).abs() < 0.5, "Back and Send split the row: {back:?} {send:?}");
+        assert!((back[2] + 8.0 + send[2] - next[2]).abs() < 0.5, "and fill the row Next filled: {back:?} {send:?} {next:?}");
     }
 }
