@@ -1167,6 +1167,33 @@ async fn focus_dispatch_crash_after_fence_is_terminal_uncertain() {
     .expect("crash recovery");
 }
 
+#[tokio::test]
+async fn uncertain_slash_command_answers_uncertain_without_host_detail() {
+    let (app, _data, script) = test_app().await;
+    async {
+        seed_wake(&app).await?;
+        // The fake host answers commands with `{}`, an acknowledgement it
+        // cannot read, so delivery is unknown.
+        let reply = app
+            .agents
+            .turn_command(
+                &app,
+                "process_assistant",
+                Command::Command {
+                    name: "fast".to_owned(),
+                    text: "on".to_owned(),
+                },
+            )
+            .await?;
+        assert_eq!(reply["delivery"], "uncertain");
+        assert_eq!(reply["error"], COMMAND_UNCERTAIN);
+        assert_eq!(count_op(&script, "command"), 1, "never resent");
+        AppResult::Ok(())
+    }
+    .await
+    .expect("uncertain command");
+}
+
 #[test]
 fn malformed_native_outcome_is_uncertain() {
     assert!(matches!(

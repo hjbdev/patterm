@@ -3147,6 +3147,16 @@ pub fn is_patterm_command(name: &str) -> bool {
     PATTERM_COMMANDS.iter().any(|(own, _)| *own == name)
 }
 
+/// A failed command whose reply does not say the agent refused it. A lost socket, a
+/// server fault (shown only as "Server Error", such as a host that timed out after the
+/// command was written) or a server's own "may have received this" all leave delivery
+/// unknown, so the command is held as uncertain rather than offered to Enter again.
+pub fn command_failure_ambiguous(error: &str) -> bool {
+    error.starts_with("Connection lost")
+        || error == "Server Error"
+        || error.starts_with("The agent may have received this")
+}
+
 /// `isOpenCodeVersionMismatch` (`OpenCodeServiceErrors.ts`).
 pub fn is_opencode_version_mismatch(message: &str) -> bool {
     message.contains("OpenCode server version mismatch")
@@ -3713,6 +3723,8 @@ impl AppState {
         result: Option<Value>,
         error: Option<String>,
     ) {
+        // No reason at all says nothing about whether the agent took it.
+        let unexplained = error.is_none();
         let error = error.unwrap_or_else(|| "The agent did not answer".into());
         if id.starts_with("resume_pick:") || id.starts_with("resume_go:") {
             self.on_resume_reply(id, ok, result, error);
@@ -3732,7 +3744,10 @@ impl AppState {
                 });
             match uncertain {
                 Some(message) => self.on_command_reply(token, false, message, true),
-                None => self.on_command_reply(token, ok, error, false),
+                None => {
+                    let ambiguous = !ok && (unexplained || command_failure_ambiguous(&error));
+                    self.on_command_reply(token, ok, error, ambiguous)
+                }
             }
             return;
         }
@@ -3812,7 +3827,7 @@ impl AppState {
             return;
         }
         // A lost reply may follow acceptance: never resend it, let the owner decide.
-        if uncertain || error.starts_with("Connection lost") {
+        if uncertain {
             ui.uncertain = Some(UncertainSend {
                 message_id: format!("command:{}", command.token),
                 text: command.raw,
@@ -4837,6 +4852,40 @@ mod upload_tests {
             false,
             None,
             Some("Connection lost. Delivery unknown. Check before retrying.".into()),
+        );
+        assert!(app.conversation.uncertain.is_some());
+        // A server fault, local or relayed from a paired host, is no refusal either.
+        for (token, error) in [("t3a", Some("Server Error")), ("t3b", None)] {
+            app.conversation.uncertain = None;
+            app.conversation.recovery_error = None;
+            app.conversation.command = Some(CommandSend {
+                token: token.into(),
+                name: "compact".into(),
+                text: String::new(),
+                raw: "/compact".into(),
+            });
+            app.on_agent_workflow_reply(
+                &format!("agent_command:{token}"),
+                false,
+                None,
+                error.map(str::to_owned),
+            );
+            assert!(app.conversation.uncertain.is_some(), "{error:?} leaves delivery unknown");
+            assert!(app.conversation.recovery_error.is_none());
+        }
+        // The server's explicit outcome for a command it cannot confirm.
+        app.conversation.uncertain = None;
+        app.conversation.command = Some(CommandSend {
+            token: "t3c".into(),
+            name: "compact".into(),
+            text: String::new(),
+            raw: "/compact".into(),
+        });
+        app.on_agent_workflow_reply(
+            "agent_command:t3c",
+            true,
+            Some(serde_json::json!({ "delivery": "uncertain", "error": "may have" })),
+            None,
         );
         let uncertain = app.conversation.uncertain.clone().expect("uncertain");
         assert_eq!(uncertain.command, Some(("compact".into(), String::new())));

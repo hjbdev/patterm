@@ -41,6 +41,11 @@ mod store;
 
 use store::{conflict, held, next_held, record, remove_submission, submission};
 
+/// What a client is told of a slash command whose delivery is unknown. The
+/// host's own error is logged, not shown.
+pub(super) const COMMAND_UNCERTAIN: &str =
+    "The agent may have received this command; check the conversation before sending it again.";
+
 /// Outcomes kept in full per agent; older ones keep only the id and hash.
 pub(super) const SUBMISSION_WINDOW: i64 = 500;
 /// A Focus digest names at most this many items; the rest are counted.
@@ -758,6 +763,17 @@ impl Agents {
                     compaction::signal(app, process_id, Signal::Turn).await;
                 }
                 Ok(value)
+            }
+            // A slash command has no transcript echo or delivery record to
+            // settle it, and a socket shows a 5xx only as "Server Error",
+            // which reads as a refusal. Answer with the outcome a prompt
+            // gets, so clients hold it as uncertain instead of resending.
+            Err(Failed::Uncertain(error)) if slash => {
+                tracing::warn!(%error, process_id, "a slash command's delivery is uncertain");
+                Ok(serde_json::json!({
+                    "delivery": "uncertain",
+                    "error": COMMAND_UNCERTAIN,
+                }))
             }
             Err(Failed::Uncertain(error)) => Err(AppError::http(
                 StatusCode::BAD_GATEWAY,
