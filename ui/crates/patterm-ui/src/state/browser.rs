@@ -372,7 +372,7 @@ impl AppState {
             changed = true;
         }
         if self.browser.watched != owner {
-            self.browser.watched = owner;
+            self.browser.watched = owner.clone();
             self.browser.state = None;
             self.browser.state_dirty = false;
             self.browser.state_reads = self.browser.state_reads.wrapping_add(1);
