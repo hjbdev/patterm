@@ -2753,6 +2753,25 @@ mod tests {
             settle(&mut rt);
             assert!(rt.state.conversation.task_open.is_none());
             assert!(!live(&rt, "task-drawer"));
+
+            // Closing leaves the shelf open and its rows pressable, labelled as before.
+            assert!(rt.state.conversation.task_shelf_open);
+            let row = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some("task-task_demo_3") && !e.exiting)
+                .expect("the shelf rows stay mounted");
+            assert_eq!(row.role, "button", "{size:?}");
+            assert!(!row.inert, "{size:?}: the composer is no longer inert");
+            assert!(
+                rt.elements().into_iter().any(|e| e.key.as_deref() == Some("conv-tasks-list") && !e.exiting && !e.inert),
+                "{size:?}: the list is back in the tree"
+            );
+            rt.click("task-task_demo_3");
+            settle(&mut rt);
+            assert_eq!(rt.state.conversation.task_open.as_deref(), Some("task_demo_3"), "{size:?}");
+            rt.click("task-drawer-back");
+            settle(&mut rt);
         }
     }
 
