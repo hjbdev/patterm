@@ -2889,6 +2889,44 @@ mod tests {
     }
 
     #[test]
+    fn task_drawer_rereads_once_when_the_task_settles_during_a_read() {
+        let text = |body: &str, version: &str| {
+            Some(serde_json::json!({ "format": "text", "version": version, "text": body, "truncated": false }))
+        };
+        let mut rt = open(ConversationUiState::demo_shell(), (1280.0, 900.0));
+        rt.update(|s, _| {
+            // Port 9 discards: nothing live answers, replies are fed by hand.
+            s.attach_net(crate::net::NetClient::connect("http://127.0.0.1:9".into(), std::sync::Arc::new(|_| {})));
+            s.conn = crate::state::types::ConnState::Live;
+            s.open_task("task_demo_1");
+        });
+        let first = rt.state.conversation.task_drawer.read.clone().expect("opening reads");
+        rt.update(|s, tx| {
+            s.task_output_reply(&first, text("running", "v1"), None);
+            s.task_drawer_poll(0.0, tx);
+            s.task_drawer_poll(2.0, tx);
+        });
+        let poll = rt.state.conversation.task_drawer.read.clone().expect("a running task polls");
+        // The task completes while that poll is still out; its reply holds pre-completion output.
+        rt.update(|s, tx| {
+            if let Some(snapshot) = &mut s.conversation.snapshot {
+                snapshot.tasks[0].status = patterm_protocol::conversation::TaskStatus::Completed;
+            }
+            s.task_drawer_poll(2.1, tx);
+            assert_eq!(s.conversation.task_drawer.read.as_deref(), Some(poll.as_str()), "no second read races the first");
+            s.task_output_reply(&poll, text("running", "v1"), None);
+            s.task_drawer_poll(2.2, tx);
+        });
+        let settle = rt.state.conversation.task_drawer.read.clone().expect("one final read on settle");
+        rt.update(|s, tx| {
+            s.task_output_reply(&settle, text("running\ndone", "v2"), None);
+            s.task_drawer_poll(9.0, tx);
+            assert!(s.conversation.task_drawer.read.is_none(), "a settled task stops polling");
+        });
+        assert_eq!(rt.state.conversation.task_drawer.text, "running\ndone");
+    }
+
+    #[test]
     fn task_shelf_without_task_output_keeps_detail_but_never_opens_or_reads() {
         let mut conversation = ConversationUiState::demo_shell();
         conversation.task_output = Some(false);

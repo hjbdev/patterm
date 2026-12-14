@@ -657,8 +657,13 @@ impl AppState {
         self.task_drawer_sync();
         let active = self.task_drawer_active();
         let drawer = &mut self.conversation.task_drawer;
-        let woke = drawer.was_active.replace(active).is_some_and(|was| was != active);
-        if drawer.read.is_none() {
+        let woke = drawer.was_active.is_some_and(|was| was != active);
+        if drawer.read.is_some() {
+            // A read already out may predate the change: the settle or wake read waits for its
+            // reply instead of being spent on it (Vue `watch(active)` reads again regardless).
+            drawer.was_active.get_or_insert(active);
+        } else {
+            drawer.was_active = Some(active);
             if woke || drawer.format.is_none() && drawer.error.is_none() {
                 self.task_drawer_read();
             } else if active {
