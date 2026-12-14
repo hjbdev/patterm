@@ -130,9 +130,7 @@ async function createWindow(): Promise<void> {
   // away or open uncontrolled windows: route http(s) to the OS browser and deny
   // everything else.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.startsWith('http://') || url.startsWith('https://')) {
-      void shell.openExternal(url);
-    }
+    openExternalLink(url);
     return { action: 'deny' };
   });
   guardFigureFrames(mainWindow.webContents);
@@ -141,9 +139,7 @@ async function createWindow(): Promise<void> {
       return;
     }
     event.preventDefault();
-    if (url.startsWith('http://') || url.startsWith('https://')) {
-      void shell.openExternal(url);
-    }
+    openExternalLink(url);
   });
 
   const unsubscribeTerminalFrames = patterm.terminal.onFrame((frame) => {
@@ -248,6 +244,21 @@ ipcMain.on('patterm:quit:shown', (event, id: unknown) => {
 
 // The window confirms quitting in the app. A window that cannot show the
 // dialog (loading, crashed, or unresponsive) falls back to the native one.
+/** Web and mail links open with the system's handler; anything else stays in. */
+function openExternalLink(url: string): void {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return;
+  }
+  const web = (parsed.protocol === 'http:' || parsed.protocol === 'https:') && parsed.hostname !== '';
+  const mail = parsed.protocol === 'mailto:' && parsed.pathname !== '';
+  if (web || mail) {
+    void shell.openExternal(parsed.href);
+  }
+}
+
 function requestQuit(): void {
   // BrowserWindow.webContents itself throws after the window is destroyed.
   const contents = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined;

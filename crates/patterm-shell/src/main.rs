@@ -187,6 +187,10 @@ fn main() -> Result<()> {
             Event::UserEvent(UserEvent::Bridge(Message::WriteClipboard { text })) => {
                 desktop::write_clipboard(&text)
             }
+            // A link clicked in the Rune client (bridge.js).
+            Event::UserEvent(UserEvent::Bridge(Message::OpenUrl { url })) => {
+                desktop::open_in_browser(&url)
+            }
             Event::UserEvent(UserEvent::Bridge(Message::ReadClipboard { id })) => {
                 let reply = clipboard.clone();
                 desktop::read_clipboard(move |text, has_image| {

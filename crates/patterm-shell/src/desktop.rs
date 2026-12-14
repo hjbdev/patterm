@@ -14,6 +14,7 @@ pub enum Message {
     Badge { count: u32 },
     ReadClipboard { id: u64 },
     WriteClipboard { text: String },
+    OpenUrl { url: String },
 }
 
 #[derive(Debug, Deserialize)]
@@ -96,12 +97,28 @@ pub fn write_clipboard(text: &str) {
     gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD).set_text(text);
 }
 
+/// Opens a web or mail link with the desktop's default handler. GIO launches
+/// it directly, never through a shell, and the display's launch context lets
+/// the compositor raise the browser.
 pub fn open_in_browser(url: &str) {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
+    let Some(url) = external_link(url) else {
+        tracing::info!("refused to open a link that is not web or mail");
         return;
-    }
+    };
     tracing::info!("opening a link in the system browser");
-    if let Err(error) = gio::AppInfo::launch_default_for_uri(url, gio::AppLaunchContext::NONE) {
+    let context = gtk::gdk::Display::default().and_then(|display| display.app_launch_context());
+    if let Err(error) = gio::AppInfo::launch_default_for_uri(url.as_str(), context.as_ref()) {
         tracing::warn!(%error, "could not open the link");
+    }
+}
+
+/// The link, normalised, when it is `http:` or `https:` with a host, or
+/// `mailto:`. Everything else, `file:` and custom schemes included, stays in.
+fn external_link(url: &str) -> Option<url::Url> {
+    let url = url::Url::parse(url).ok()?;
+    match url.scheme() {
+        "http" | "https" => url.host().is_some().then_some(url),
+        "mailto" => (!url.path().is_empty()).then_some(url),
+        _ => None,
     }
 }
