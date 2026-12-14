@@ -307,6 +307,7 @@ install-service)
   ;;
 migrate:status)
   echo "migrate-status PATTERM_DATA_DIR=\${PATTERM_DATA_DIR:-}" >> "$CALLS"
+  [[ -z "\${PATTERM_PORT:-}\${PATTERM_PUBLIC_ORIGIN:-}" ]] || { echo "PATTERM_PORT must be between 1 and 65535" >&2; exit 1; }
   if [[ -n "\${SCHEMA_NEWER:-}" ]]; then echo "app.db was migrated by a newer Patterm (unknown migrations: 20991231000000_future)" >&2; exit 1; fi
   echo "ran      20261207000001_bot_chat_and_automations"
   [[ -z "\${SCHEMA_PENDING:-}" ]] || echo "pending  20261215000000_next"
@@ -651,8 +652,17 @@ test('the Rust installer adopts a source-built Rust install without touching its
   assert.deepEqual({ ...after, data: undefined }, { ...before, data: undefined }, 'unit, settings, launcher, current and old build are restored');
   assert.deepEqual(after.data.filter(([file]) => file !== '.patterm-rust'), before.data, 'the databases are untouched');
 
-  // The rerun completes the move into the release layout.
-  result = await mixed.install(['--update'], live);
+  // The rerun completes the move into the release layout. Links planted at
+  // the old fixed temporary names are never written through, and this
+  // shell's own Patterm settings do not reach the schema check.
+  const victim = path.join(root, 'victim');
+  fs.writeFileSync(victim, 'victim');
+  fs.chmodSync(victim, 0o644);
+  fs.symlinkSync(victim, path.join(mixed.share, 'patterm/previous.new'));
+  fs.symlinkSync(victim, `${mixed.envFile}.merged`);
+  result = await mixed.install(['--update'], { ...live, PATTERM_PORT: 'not-a-port', PATTERM_PUBLIC_ORIGIN: 'not an origin' });
+  assert.equal(fs.readFileSync(victim, 'utf8'), 'victim');
+  assert.equal(fs.statSync(victim).mode & 0o777, 0o644);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.calls, /^minisign -q -V -P /m, 'the release is checked with the installer key');
   assert.match(result.calls, /stop patterm\.service[\s\S]*start patterm\.service/);

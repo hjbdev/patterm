@@ -360,9 +360,13 @@ swap_current() {
   mv -T "$PATTERM_HOME/current.new" "$CURRENT"
 }
 
+# Temporary files are new, private names, so nothing at a fixed name (such as
+# a link left there) is ever written through.
 write_previous() {
-  printf '%s\n' "$1" > "$PATTERM_HOME/previous.new"
-  mv -T "$PATTERM_HOME/previous.new" "$PATTERM_HOME/previous"
+  local staged
+  staged="$(mktemp "$PATTERM_HOME/.previous.XXXXXX")"
+  printf '%s\n' "$1" > "$staged"
+  mv -T "$staged" "$PATTERM_HOME/previous"
 }
 
 # install-service writes only the six settings it manages. Keep the previous
@@ -370,8 +374,9 @@ write_previous() {
 # place, and put each managed line where it was, so an unchanged setting
 # leaves the file identical. Managed settings it lacked are appended.
 merge_environment() {
-  local previous="$1" rendered="$2"
+  local previous="$1" rendered="$2" merged
   [[ -f "$previous" ]] || return 0
+  merged="$(mktemp "$(dirname "$rendered")/.patterm.env.XXXXXX")"
   awk -v rendered="$rendered" '
     BEGIN {
       managed = "^(HOME|SHELL|PATH|PATTERM_DATA_DIR|PATTERM_PORT|PATTERM_PUBLIC_ORIGIN)="
@@ -385,9 +390,9 @@ merge_environment() {
     }
     { print }
     END { for (i = 1; i <= count; i++) if (!(order[i] in seen)) print value[order[i]] }
-  ' "$previous" > "$rendered.merged" || fail 'could not merge the previous service settings'
-  chmod 0600 "$rendered.merged"
-  mv -T "$rendered.merged" "$rendered"
+  ' "$previous" > "$merged" || { rm -f "$merged"; fail 'could not merge the previous service settings'; }
+  chmod 0600 "$merged"
+  mv -T "$merged" "$rendered"
 }
 
 render_service() {
@@ -426,11 +431,12 @@ restore_launcher() {
   if [[ -f "$backup/link" ]]; then
     ln -sfnT "$(cat "$backup/link")" "$BIN_DIR/patterm.new" && mv -T "$BIN_DIR/patterm.new" "$BIN_DIR/patterm"
   elif [[ -f "$backup/file" ]]; then
-    cp -p "$backup/file" "$BIN_DIR/patterm.new" && mv -T "$BIN_DIR/patterm.new" "$BIN_DIR/patterm"
+    rm -f "$BIN_DIR/patterm.new"; cp -p "$backup/file" "$BIN_DIR/patterm.new" && mv -T "$BIN_DIR/patterm.new" "$BIN_DIR/patterm"
   else
     rm -f "$BIN_DIR/patterm"
   fi
   if [[ -L "$backup/patterm.desktop" || -e "$backup/patterm.desktop" ]]; then
+    rm -f "$APPLICATIONS_DIR/patterm.desktop.new"
     cp -P -p "$backup/patterm.desktop" "$APPLICATIONS_DIR/patterm.desktop.new" \
       && mv -T "$APPLICATIONS_DIR/patterm.desktop.new" "$APPLICATIONS_DIR/patterm.desktop"
   else
@@ -615,7 +621,9 @@ NEW="$STAGING/patterm-$RELEASE_VERSION-linux-$ARCH"
 # has no such read-only check; its own migrator refuses an unknown migration
 # at start before writing.
 if ! $MIGRATE && [[ -f "$DATA_DIR/app.db" ]]; then
-  SCHEMA="$(PATTERM_DATA_DIR="$DATA_DIR" "$NEW/target/release/patterm-server" migrate:status 2>&1)" \
+  # Only the data directory matters here; settings from this shell must not.
+  SCHEMA="$(env -u PATTERM_PORT -u PATTERM_PUBLIC_ORIGIN -u PATTERM_APP_ROOT -u PATTERM_RENDERER_DIR \
+    PATTERM_DATA_DIR="$DATA_DIR" "$NEW/target/release/patterm-server" migrate:status 2>&1)" \
     || fail "Patterm $RELEASE_VERSION cannot use the data in $DATA_DIR, so nothing was stopped or replaced: $SCHEMA"
   PENDING="$(printf '%s\n' "$SCHEMA" | grep -c '^pending ' || true)"
   if (( PENDING > 0 )); then
