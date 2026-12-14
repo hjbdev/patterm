@@ -20,6 +20,10 @@ const FILE = {
  * draft stays and Send is held until the agent answers. An unknown `/name`
  * goes out as an ordinary prompt with its text unchanged. Every reply comes
  * from this case's intercept; nothing reaches a real agent.
+ *
+ * Last, `/resume parity` opens the resume picker without sending anything. It
+ * searches only this harness's resumable conversations in this project, and
+ * choosing one resumes it from history, replacing this tab.
  */
 export default async function test(app) {
   const { client, page, backend, button, click, until } = app;
@@ -216,6 +220,37 @@ export default async function test(app) {
   await until(() => prompts.length === 1, `${client}: unknown slash text is sent as a prompt`);
   assert.equal(prompts[0].text, LITERAL, `${client}: prompt text is literal`);
   assert.equal(commands.length, 1, `${client}: no command for an unknown name`);
+
+  // `/resume parity`: Patterm's own command opens a scoped picker; the agent gets nothing.
+  await until(async () => (await draft()) === "", `${client}: the prompt left the draft`);
+  await retype("/resume parity");
+  await page.keyboard.press("Enter");
+  const searches = () =>
+    backend.requests.filter((call) => call.path === "/api/projects/proj_patterm/history/search");
+  await until(() => searches().length >= 1, `${client}: /resume searches history`);
+  for (const call of searches()) {
+    const params = new URL(call.url).searchParams;
+    assert.equal(params.get("provider"), "claude", `${client}: search keeps to this harness`);
+    assert.equal(params.get("resumable"), "true", `${client}: search keeps to resumable conversations`);
+  }
+  assert.equal(
+    new URL(searches().at(-1).url).searchParams.get("query"),
+    "parity",
+    `${client}: /resume's argument is the query`,
+  );
+  assert.equal(commands.length, 1, `${client}: /resume is not sent to the agent`);
+  assert.equal(prompts.length, 1, `${client}: /resume is not a prompt`);
+  const target = page.getByRole("option", { name: /Parity resume target/ }).first();
+  await until(() => target.isVisible(), `${client}: the match is listed`);
+  await click(target);
+  const resumes = () =>
+    backend.requests.filter((call) => call.method === "POST" && call.path === "/api/history/resume");
+  await until(() => resumes().length === 1, `${client}: choosing a conversation resumes it`);
+  const [resumed] = resumes();
+  assert.equal(resumed.body?.conversation_id, "conv_parity_resume", `${client}: resumes the chosen conversation`);
+  assert.equal(resumed.body?.project_id, "proj_patterm", `${client}: resumes in this project`);
+  assert.equal(resumed.body?.replace_process_id, "proc_main", `${client}: replaces this tab`);
+  await until(async () => !(await target.isVisible()), `${client}: the picker closes`);
   backend.intercept = undefined;
 
   return {
@@ -225,6 +260,7 @@ export default async function test(app) {
     sendBlockedWhenEmpty: true,
     command: { name: "compact", text: "keep the parity notes", held: true, once: true },
     literalPrompt: true,
+    resume: { scoped: true, replaced: "proc_main" },
   };
 }
 
@@ -235,6 +271,43 @@ test.options = {
     backend.api = async (call) => {
       if (call.path === "/api/upload")
         return { status: 200, json: { path: "/uploads/parity-composer.txt" } };
+      // The resume picker's synthetic history: one resumable Claude conversation.
+      if (
+        call.path === "/api/projects/proj_patterm/history" ||
+        call.path === "/api/projects/proj_patterm/history/search"
+      )
+        return {
+          status: 200,
+          json: {
+            semantic: false,
+            conversations: [
+              {
+                id: "conv_parity_resume",
+                provider: "claude",
+                providerConversationId: "native_parity",
+                processId: "proc_parity_old",
+                title: "Parity resume target",
+                cwd: "/srv/parity",
+                updatedAt: "2026-12-01T10:00:00.000Z",
+                importedAt: "2026-12-01T10:00:00.000Z",
+                messageCount: 3,
+                status: "completed",
+                match: { messageId: null, preview: "parity notes", semantic: false },
+              },
+            ],
+          },
+        };
+      if (call.method === "POST" && call.path === "/api/history/resume")
+        return {
+          status: 200,
+          json: {
+            session_id: "sess_main",
+            process_id: "proc_main",
+            harness: "claude",
+            name: "Main",
+            replaced_process_id: null,
+          },
+        };
       return api(call);
     };
   },

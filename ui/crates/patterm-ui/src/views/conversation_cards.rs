@@ -1933,7 +1933,19 @@ fn uncertain_box(s: &AppState) -> Option<El> {
                         32.0,
                         false,
                         |st: &mut AppState| st.send_uncertain_again(),
-                    )),
+                    ))
+                    // A command has no echo to settle it: after checking the transcript the
+                    // owner can let it go without running it again. The draft stays.
+                    .children(uncertain.command.is_some().then(|| {
+                        button(
+                            "conv-uncertain-dismiss",
+                            "Dismiss",
+                            Tone::Ghost,
+                            32.0,
+                            false,
+                            |st: &mut AppState| st.dismiss_uncertain_command(),
+                        )
+                    })),
             )
             .child(
                 text("Sending again submits a new message and can run the prompt twice.")
