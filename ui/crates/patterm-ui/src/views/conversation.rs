@@ -236,7 +236,15 @@ pub fn view(
         } else {
             (window_h * 0.55).max(240.0)
         };
-        composer::region(s, k, mobile, cards_max_h, window_w < 1080.0, layer)
+        // The OS preference alone: `cx.is_reduced_motion()` also flips on for the commit that
+        // moves the keyboard inset, which would restart the comet every time the keyboard moves.
+        #[allow(unused_mut)]
+        let mut still = cx.system_reduced_motion();
+        #[cfg(target_os = "android")]
+        {
+            still |= crate::android::reduced_motion();
+        }
+        composer::region(s, k, mobile, cards_max_h, window_w < 1080.0, still, layer)
     };
 
     // `IntegratedConversation.vue`: the task drawer covers the transcript and composer
