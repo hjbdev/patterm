@@ -54,13 +54,34 @@ export default async function conversation({ page, click, until, visible, backen
     6000,
   );
 
+  // Stored image bytes come exclusively from the intercepted fixture.
+  const media = await (async () => {
+    const tile = page
+      .getByRole("button", { name: /^View (image|.+\.(png|jpe?g|gif|webp))$/i })
+      .first();
+    await until(() => tile.isVisible(), "image tile");
+    await click(tile);
+    const dialog = page.getByRole("dialog").last();
+    await until(() => visible(dialog), "image viewer");
+    const close = page.getByRole("button", { name: /^Close( image viewer)?$/ }).last();
+    await click(close);
+    await until(async () => !(await visible(dialog)), "image viewer closes");
+    return { present: true, opened: true, closed: true };
+  })();
+
   // Background task drawer: a workflow, drilling into one of its agents (a
   // paged transcript), breadcrumbs back, then a running shell's tail refresh.
   const tasks = await (async () => {
     const outputReads = (task) =>
       backend.requests.filter((r) => r.path === "/api/agents/proc_main/tasks/" + task + "/output");
     const dialog = page.getByRole("dialog", { name: /^Background task:/ }).last();
+    const region = page.getByRole("region", { name: "Background tasks" });
+    // Rune's accessibility mirror trails the shelf's spring, so a row's box is only
+    // trustworthy once the shelf is fully open (as pilot.mjs `tasks` waits).
+    const expanded = () =>
+      until(async () => (await region.boundingBox())?.height >= 179, "expanded shelf");
     await click(page.getByRole("button", { name: /^Background tasks/ }).first());
+    await expanded();
     await click(page.getByRole("button", { name: /^Open Command 3 start/ }).first());
     await until(() => visible(dialog), "task drawer");
     await until(() => seen("Review swarm"), "workflow title");
@@ -81,6 +102,7 @@ export default async function conversation({ page, click, until, visible, backen
     await click(page.getByRole("button", { name: "Back to conversation" }).first());
     await until(async () => !(await visible(dialog)), "drawer closes");
 
+    await expanded();
     await click(page.getByRole("button", { name: /^Open Command 4 start/ }).first());
     await until(() => seen("tail line 1"), "shell output");
     await until(() => seen("Showing the end of the output."), "truncated note");
@@ -90,21 +112,6 @@ export default async function conversation({ page, click, until, visible, backen
     await click(page.getByRole("button", { name: "Back to conversation" }).first());
     await until(async () => !(await visible(dialog)), "drawer closes again");
     return { workflow: true, drilled: true, older, crumb: true, tail: true, since };
-  })();
-
-  // Stored image bytes come exclusively from the intercepted fixture.
-  const media = await (async () => {
-    const tile = page
-      .getByRole("button", { name: /^View (image|.+\.(png|jpe?g|gif|webp))$/i })
-      .first();
-    await until(() => tile.isVisible(), "image tile");
-    await click(tile);
-    const dialog = page.getByRole("dialog").last();
-    await until(() => visible(dialog), "image viewer");
-    const close = page.getByRole("button", { name: /^Close( image viewer)?$/ }).last();
-    await click(close);
-    await until(async () => !(await visible(dialog)), "image viewer closes");
-    return { present: true, opened: true, closed: true };
   })();
 
   return {
