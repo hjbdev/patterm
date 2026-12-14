@@ -112,7 +112,7 @@ fn placeholder(s: &AppState, ended: bool) -> String {
     if s.mentionable() {
         parts.push("type @ for agents");
     }
-    if !s.conversation.commands().is_empty() {
+    if !s.composer_commands().is_empty() {
         parts.push("/ for commands");
     }
     parts.join(", ")
@@ -139,11 +139,28 @@ fn composer_card(
     let has_draft = !s.composer.text.trim().is_empty() || !s.conversation.attachments.is_empty();
     // `stoppable`: Stop replaces Send while the draft is empty or a send is still in flight.
     let stoppable = !goal_mode && busy && controlling && (sending || !has_draft);
+    // `recoveryCommand`: a stopped agent that can resume takes `/restart` or `/resume`.
+    let restartable = s.can_restart_agent();
+    let recovery_command = ended && restartable && {
+        let draft = s.composer.text.trim();
+        draft == "/restart"
+            || draft
+                .strip_prefix("/resume")
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    } && s.conversation.attachments.is_empty();
+    // Vue `pending`: `/new` or a restart in flight holds the next send; a command in
+    // flight already counts as sending.
+    let pending = s.conversation.restarting || s.conversation.starting_new;
     // `canSend`: a goal needs only text.
     let can_send = if goal_mode {
         controlling && !s.composer.text.trim().is_empty()
     } else {
-        controlling && !ended && !sending && has_draft && s.attachments_block_send().is_none()
+        controlling
+            && (!ended || recovery_command)
+            && !sending
+            && !pending
+            && has_draft
+            && s.attachments_block_send().is_none()
     };
     let selectors_disabled = !controlling || sending || ended;
 
@@ -167,7 +184,8 @@ fn composer_card(
         .auto_grow(2, 8)
         // `max-h-44`.
         .max_height(176.0)
-        .read_only(ended || !controlling)
+        // A stopped agent that can resume still takes `/restart` and `/resume`.
+        .read_only((ended && !restartable) || !controlling)
         // `ComposerMention`: each chip drawn the way the sent message shows it.
         .pill_style(move |token| {
             pills.get(token).copied().unwrap_or_else(|| {

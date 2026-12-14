@@ -230,18 +230,23 @@ fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
     let c = theme::c();
     let ended = s.conversation_ended();
     let error = s.conversation.recovery_error.clone();
-    if !ended && error.is_none() {
+    let needs_server = s.conversation.restart_needs_server;
+    if !ended && error.is_none() && !needs_server {
         return None;
     }
-    let restartable = s.active_session().is_some();
+    let restartable = s.can_restart_agent();
     let restarting = s.conversation.restarting;
-    let title = if error.is_some() {
-        "The agent could not resume"
-    } else {
-        "This agent has stopped"
-    };
-    let detail = if error.is_some() {
-        "Try again, or open Details to see what the harness reported."
+    // `conversationFailure`: the copy depends on what failed.
+    let failure = (error.is_some() || needs_server).then(|| {
+        crate::state::conversation::conversation_failure(if needs_server {
+            "OpenCode server version mismatch"
+        } else {
+            error.as_deref().unwrap_or_default()
+        })
+    });
+    let title = failure.map_or("This agent has stopped", |(title, _)| title);
+    let detail = if let Some((_, detail)) = failure {
+        detail
     } else if restartable {
         "Resume this conversation here. Your saved history will be kept."
     } else {
@@ -267,7 +272,39 @@ fn recovery_block(s: &AppState, _k: &Kit) -> Option<El> {
                 .wrap(),
         )
         .child(caption("conv-recovery-detail", detail).mt(4.0));
-    if restartable {
+    if needs_server && restartable {
+        let local = s.agent_is_local();
+        block = block.child(
+            caption(
+                "conv-recovery-server",
+                if local {
+                    "Restarting the shared server interrupts all running OpenCode turns, including sessions outside Patterm. No prompt will be resent automatically."
+                } else {
+                    "This agent runs on a paired host. Restart the OpenCode server on that host, then try again here. This page will not restart your local server."
+                },
+            )
+            .mt(12.0),
+        );
+        let mut actions = row().mt(12.0).gap(8.0).flex_wrap();
+        if local {
+            actions = actions.child(button(
+                "conv-recovery-server-restart",
+                if restarting { "Recovering…" } else { "Restart server and resume" },
+                Tone::Primary,
+                32.0,
+                restarting,
+                |st: &mut AppState| st.recover_opencode(),
+            ));
+        }
+        block = block.child(actions.child(button(
+            "conv-recovery-resume",
+            "Try again without restarting server",
+            Tone::Outline,
+            32.0,
+            restarting,
+            |st: &mut AppState| st.restart_agent(),
+        )));
+    } else if restartable {
         let label = if restarting {
             "Resuming…"
         } else if error.is_some() {

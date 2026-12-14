@@ -14,6 +14,12 @@ const FILE = {
  * chooser and uploaded through the fixture, the chip is removed, and the
  * draft must survive each step. Empty and filled drafts must gate Send the
  * same way in both clients.
+ *
+ * Then slash commands: a known `/name args` goes out once as
+ * `patterm:agent:command` with its arguments literal, never as a prompt. Its
+ * draft stays and Send is held until the agent answers. An unknown `/name`
+ * goes out as an ordinary prompt with its text unchanged. Every reply comes
+ * from this case's intercept; nothing reaches a real agent.
  */
 export default async function test(app) {
   const { client, page, backend, button, click, until } = app;
@@ -138,7 +144,88 @@ export default async function test(app) {
     `${client}: no send request`,
   );
 
-  return { lines: 2, attachment: "ready", removed: true, sendBlockedWhenEmpty: true };
+  // Answer commands and prompts here. A command's reply waits for `release`.
+  const commands = [];
+  const prompts = [];
+  let release = null;
+  backend.intercept = (msg, ws) => {
+    const channel = msg.channel ?? msg.tool;
+    const args = msg.args ?? msg.arguments ?? {};
+    if (channel === "patterm:agent:command") {
+      commands.push(args);
+      release = () =>
+        ws.send(JSON.stringify({ id: msg.id, ok: true, result: { delivery: "accepted" } }));
+      return true;
+    }
+    if (channel === "patterm:agent:send") {
+      prompts.push(args);
+      ws.send(
+        JSON.stringify({
+          id: msg.id,
+          ok: true,
+          result: { delivery: "accepted", message_id: args.message_id },
+        }),
+      );
+      return true;
+    }
+    return false;
+  };
+
+  async function retype(text) {
+    const at = await editor.boundingBox();
+    await page.mouse.click(at.x + at.width / 2, at.y + at.height / 2);
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.press("Backspace");
+    await until(async () => (await draft()) === "", `${client}: draft cleared before typing`);
+    await page.keyboard.type(text);
+    await until(async () => (await draft()) === text, `${client}: typed ${text}`);
+  }
+
+  const COMMAND = "/compact keep the parity notes";
+  await retype(COMMAND);
+  await page.keyboard.press("Enter");
+  await until(() => commands.length === 1, `${client}: /compact reaches the socket`);
+  assert.equal(commands[0].name, "compact", `${client}: command name`);
+  assert.equal(commands[0].text, "keep the parity notes", `${client}: arguments stay literal`);
+  assert.equal(typeof commands[0].process_id, "string", `${client}: command names its agent`);
+  assert.equal(prompts.length, 0, `${client}: a command is not sent as a prompt`);
+
+  // Held reply: the draft stays and Send waits.
+  await page.waitForTimeout(300);
+  assert.equal(await draft(), COMMAND, `${client}: draft kept while the command is pending`);
+  const sending = page.getByRole("button", { name: /^(Sending|Send message|Queue prompt)$/ }).first();
+  assert.equal(
+    await sending.evaluate(
+      (el) => el.disabled === true || el.getAttribute("aria-disabled") === "true",
+    ),
+    true,
+    `${client}: Send is held while the command is pending`,
+  );
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(300);
+  assert.equal(commands.length, 1, `${client}: Enter while pending sends nothing more`);
+
+  release();
+  await until(async () => (await draft()) === "", `${client}: acceptance clears the draft`);
+  assert.equal(commands.length, 1, `${client}: the command went out once`);
+
+  // An unknown name is an ordinary prompt with its text unchanged.
+  const LITERAL = "/compactly keep this literal";
+  await retype(LITERAL);
+  await page.keyboard.press("Enter");
+  await until(() => prompts.length === 1, `${client}: unknown slash text is sent as a prompt`);
+  assert.equal(prompts[0].text, LITERAL, `${client}: prompt text is literal`);
+  assert.equal(commands.length, 1, `${client}: no command for an unknown name`);
+  backend.intercept = undefined;
+
+  return {
+    lines: 2,
+    attachment: "ready",
+    removed: true,
+    sendBlockedWhenEmpty: true,
+    command: { name: "compact", text: "keep the parity notes", held: true, once: true },
+    literalPrompt: true,
+  };
 }
 
 // The fixture has no upload store, so answer the one upload this case makes.
