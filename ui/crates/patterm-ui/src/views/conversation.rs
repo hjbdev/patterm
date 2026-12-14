@@ -1572,6 +1572,26 @@ mod tests {
         assert_eq!(intro[2], 680.0 - 32.0, "prose keeps the reading column's width");
         let centre = |r: [f32; 4]| r[0] + r[2] / 2.0;
         assert!((centre(table) - centre(intro)).abs() < 0.5, "{table:?} {intro:?}");
+        // The split reply is still one selection, as the unsplit reply is: Select All after
+        // a click in the intro takes the table and the prose after it. A tall window keeps
+        // the transcript unscrolled.
+        rt.set_viewport((1600.0, 3000.0), 1.0);
+        settle(&mut rt);
+        let first = find(&rt, "reply-part-breakout-reply-0").expect("prose part").rect;
+        rt.pointer_down(first[0] + 20.0, first[1] + first[3] / 2.0);
+        rt.pointer_up(first[0] + 20.0, first[1] + first[3] / 2.0);
+        settle(&mut rt);
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('a'),
+            mods: rune::Mods { cmd: true, ..rune::Mods::default() },
+        });
+        settle(&mut rt);
+        let all = rt.selected_text().unwrap_or_default();
+        for part in ["Intro paragraph.", "Wider tables", "After the table."] {
+            assert!(all.contains(part), "{part} in {all:?}");
+        }
+
+        rt.set_viewport((1600.0, 900.0), 1.0);
 
         // Off keeps every row, tables included, to the reading column.
         rt.update(|s, _| s.settings_set_conversation_breakout(ConversationBreakout::Off));

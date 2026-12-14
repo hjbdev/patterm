@@ -2927,9 +2927,9 @@ fn render_agent_message(
 fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
     let c = theme::c();
     let p = ctx.hooks.key_prefix;
-    let markdown = |source: &str, streaming: bool| {
+    let markdown_keyed = |source: &str, streaming: bool, keys: Vec<(usize, String)>| {
         with_mentions(
-            crate::components::overlay::markdown(source, ctx.mobile),
+            crate::components::overlay::markdown(source, ctx.mobile).block_keys(keys),
             source,
             ctx.hooks.media.map(|(state, _)| state),
         )
@@ -2947,12 +2947,22 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
     };
     let md = if parts.iter().any(|(_, wide)| *wide) {
         let last = parts.len() - 1;
+        // One selection across the parts, as the unsplit reply is: each part gives up its own
+        // group so Cmd+A, drags and copies span the whole reply.
         col()
             .key(format!("{p}reply-parts-{}", m.id))
             .w_full()
             .min_w(0.0)
-            .children(parts.iter().enumerate().map(|(i, (range, wide))| {
-                let part = markdown(&m.text[range.clone()], m.streaming && i == last)
+            .selection_group(true)
+            .children(parts.iter().enumerate().map(|(i, (source, wide))| {
+                // Selection tells texts apart by key, so each part names its blocks by part
+                // and line (`block_keys` ignores offsets no block starts at).
+                let keys = std::iter::once(0)
+                    .chain(source.match_indices('\n').map(|(at, _)| at + 1))
+                    .map(|at| (at, format!("p{i}-{at}")))
+                    .collect();
+                let part = markdown_keyed(source, m.streaming && i == last, keys)
+                    .selection_group(false)
                     .key(format!("{p}reply-part-{}-{i}", m.id));
                 if !*wide {
                     return prose(part.w_full(), ctx);
@@ -2965,7 +2975,7 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
                     .mb(if i == last { 0.0 } else { gap })
             }))
     } else {
-        let md = markdown(&m.text, m.streaming);
+        let md = markdown_keyed(&m.text, m.streaming, Vec::new());
         if ctx.hooks.bot_bubbles { md } else { prose(md, ctx) }
     };
 
@@ -3012,19 +3022,21 @@ fn render_reply(m: &ChatRow, ctx: &Ctx<'_>) -> El {
     body
 }
 
-/// Splits a reply into byte ranges around its top-level tables, each marked `true` for a
+/// Splits a reply's source around its top-level tables, each part marked `true` for a
 /// table. Tables in lists, quotes or code keep to the prose column, as Vue's
-/// `.markdown-text > .markdown-table` selector does.
-fn breakout_parts(source: &str) -> Vec<(std::ops::Range<usize>, bool)> {
+/// `.markdown-text > .markdown-table` selector does. Every part carries the reply's link
+/// reference definitions, which draw nothing, so reference links resolve in any part.
+/// Rune's Markdown has no footnotes.
+fn breakout_parts(source: &str) -> Vec<(String, bool)> {
     use pulldown_cmark::{Event, Options, Parser, Tag};
-    // Footnotes and reference links resolve across the whole reply; splitting would strand
-    // them, so such replies stay whole in the reading column.
-    if !source.contains('|') || source.contains("[^") {
+    if !source.contains('|') {
         return Vec::new();
     }
     let mut tables = Vec::new();
     let mut depth = 0usize;
-    let mut events = Parser::new_ext(source, Options::ENABLE_TABLES).into_offset_iter();
+    // `rune_kit`'s block options.
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES | Options::ENABLE_TASKLISTS;
+    let mut events = Parser::new_ext(source, options).into_offset_iter();
     for (event, range) in events.by_ref() {
         match event {
             Event::Start(Tag::Table(_)) if depth == 0 => {
@@ -3036,20 +3048,23 @@ fn breakout_parts(source: &str) -> Vec<(std::ops::Range<usize>, bool)> {
             _ => {}
         }
     }
-    if events.reference_definitions().iter().next().is_some() {
-        return Vec::new();
-    }
+    let definitions: String = events
+        .reference_definitions()
+        .iter()
+        .map(|(_, def)| format!("\n\n{}", source[def.span.clone()].trim()))
+        .collect();
+    let part = |range: std::ops::Range<usize>, wide: bool| (format!("{}{definitions}", &source[range]), wide);
     let mut parts = Vec::new();
     let mut at = 0;
     for table in tables {
         if !source[at..table.start].trim().is_empty() {
-            parts.push((at..table.start, false));
+            parts.push(part(at..table.start, false));
         }
-        parts.push((table.clone(), true));
+        parts.push(part(table.clone(), true));
         at = table.end;
     }
     if !parts.is_empty() && !source[at..].trim().is_empty() {
-        parts.push((at..source.len(), false));
+        parts.push(part(at..source.len(), false));
     }
     parts
 }
@@ -3480,23 +3495,30 @@ mod tests {
     fn breakout_splits_only_top_level_tables() {
         let src = "Intro\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nAfter\n\n- | x |\n";
         let parts = breakout_parts(src);
-        let shown: Vec<_> = parts.iter().map(|(r, wide)| (src[r.clone()].trim(), *wide)).collect();
+        let shown: Vec<_> = parts.iter().map(|(part, wide)| (part.trim(), *wide)).collect();
         assert_eq!(shown[0], ("Intro", false));
         assert!(shown[1].0.starts_with("| a | b |") && shown[1].1);
         assert!(shown[2].0.starts_with("After") && !shown[2].1);
         assert_eq!(shown.len(), 3);
         assert!(breakout_parts("No tables | here").is_empty());
         assert!(breakout_parts("```\n| a |\n|---|\n```").is_empty());
-        // Code spans and fences around a table stay with their prose; a reply whose links
-        // need a definition elsewhere in it stays whole.
+        // Code spans and fences around a table stay with their prose.
         let code = "Run `a | b`:\n\n```sh\nx | y\n```\n\n| a |\n|---|\n| 1 |\n";
         let parts = breakout_parts(code);
         assert_eq!(parts.len(), 2);
-        assert!(code[parts[0].0.clone()].contains("```sh\nx | y\n```") && !parts[0].1);
+        assert!(parts[0].0.contains("```sh\nx | y\n```") && !parts[0].1);
         assert!(parts[1].1);
-        let linked = "See [the docs][d].\n\n| a |\n|---|\n| [x][d] |\n\n[d]: https://example.com\n";
-        assert!(breakout_parts(linked).is_empty());
-        assert!(breakout_parts("Note[^1]\n\n| a |\n|---|\n\n[^1]: x").is_empty());
+        // Reference links resolve in every part: each carries the definitions.
+        let linked = "See [the docs][d].\n\n| a |\n|---|\n| [x][d] |\n\nMore [docs][d].\n\n[d]: https://example.com \"Docs\"\n";
+        let parts = breakout_parts(linked);
+        assert_eq!(parts.iter().map(|(_, wide)| *wide).collect::<Vec<_>>(), [false, true, false]);
+        for (part, _) in &parts {
+            use pulldown_cmark::{Event, Options, Parser, Tag};
+            let linked = Parser::new_ext(part, Options::ENABLE_TABLES).any(|event| {
+                matches!(event, Event::Start(Tag::Link { dest_url, .. }) if &*dest_url == "https://example.com")
+            });
+            assert!(linked, "{part:?}");
+        }
     }
 
     #[test]
