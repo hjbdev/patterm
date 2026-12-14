@@ -512,13 +512,28 @@ impl AppState {
             .collect()
     }
 
-    /// Projects an automation on the page's host may be scoped to: this host's own, or the
-    /// paired host's as the relay names them (`projectList`).
+    /// Projects an automation on the page's host may be scoped to (`projectList`): this
+    /// host's own; or on a paired host's page, that host's projects as the relay names them
+    /// (`host:project`) and this host's projects linked to it. A linked project is sent by
+    /// its local id, as Vue sends it; the relay maps it to the paired host's project and
+    /// names it locally again in replies.
     pub fn routine_projects(&self) -> Vec<&super::ProjectEntry> {
-        let host = self.routines.host.selected();
+        let Some(host) = self.routines.host.selected() else {
+            return self.projects.iter().filter(|p| p.host.is_none()).collect();
+        };
+        let linked = |id: &str| {
+            self.held_workbench.as_ref().is_some_and(|held| {
+                held.snapshot.projects.iter().any(|pw| {
+                    pw.project.project.id == id && pw.project.remotes.iter().any(|r| r.host == host)
+                })
+            })
+        };
         self.projects
             .iter()
-            .filter(|p| p.host.as_deref() == host)
+            .filter(|p| match p.host.as_deref() {
+                Some(h) => h == host,
+                None => linked(&p.id),
+            })
             .collect()
     }
 
@@ -2481,6 +2496,34 @@ mod tests {
 
         // The editor offers work's projects only, and its bots by work's own ids.
         assert_eq!(s.routine_projects().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["work:proj_w"]);
+        // A local project linked to work is offered too, by its local id, which the relay
+        // maps to work's project (`remotes` in `projectList`); unlinked ones are not.
+        let linked = s.projects.iter().find(|p| p.host.is_none()).unwrap().id.clone();
+        s.held_workbench = Some(super::super::HeldWorkbench {
+            epoch: "e".into(),
+            version: 1,
+            snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
+                projects: vec![serde_json::from_value(json!({
+                    "project": { "id": linked, "name": "Linked", "path": "/l", "logo": null,
+                        "kind": "workspace", "contextRevision": 0,
+                        "remotes": [{ "host": "work", "projectId": "work:proj_l", "contextRevision": 0 }] },
+                    "processes": [], "worktrees": [], "timers": [],
+                }))
+                .unwrap()],
+                harnesses: vec![],
+                sidebar_state: Default::default(),
+                terminal_available: true,
+            },
+        });
+        let offered: Vec<&str> = s.routine_projects().iter().map(|p| p.id.as_str()).collect();
+        assert!(offered.contains(&linked.as_str()) && offered.contains(&"work:proj_w"), "{offered:?}");
+        assert_eq!(offered.len(), 2, "unlinked local projects stay off work's page: {offered:?}");
+        s.selected_project_id = Some(linked.clone());
+        s.routines.scope = RoutineScope::Project;
+        s.open_new_routine();
+        assert_eq!(s.routines.draft.project_id.as_deref(), Some(linked.as_str()), "a linked project stays selected");
+        s.close_routine_dialog();
+        s.routines.scope = RoutineScope::All;
         s.bots.bots.retain(|b| b.host.is_none());
         let mut remote = s.bots.bots[0].clone();
         remote.id = "work:assistant".into();
