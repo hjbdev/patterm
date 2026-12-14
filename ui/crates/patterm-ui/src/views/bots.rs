@@ -2958,9 +2958,20 @@ mod tests {
             ]
         }))
         .expect("snapshot");
-        let mut rt = bots_rt();
-        rt.update(|s, _| s.bots.control.requests.snapshot = Some(snapshot.clone()));
+        // Tall enough that the feed doesn't scroll, so each card's target is where a click
+        // lands; a chat that overflows 800px pushes the approval out of reach.
+        let mut state = AppState::demo();
+        state.tab = Tab::Bots;
+        state.bots.selected_bot_id = Some("assistant".into());
+        state.bots.control.requests.snapshot = Some(snapshot);
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 3200.0), Env::new(true, 1.0));
         settle(&mut rt);
+        let deny = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bot-permission-deny-perm"))
+            .expect("Deny");
+        assert!(deny.target[1] >= 0.0 && deny.target[1] + deny.target[3] <= 3200.0, "Deny in view");
         assert!(live_key(&rt, "bot-permission-perm"));
         assert!(live_key(&rt, "bot-permission-once-perm"));
         assert!(!live_key(&rt, "bot-permission-always-perm"), "no rule offered");
