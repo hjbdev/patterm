@@ -14,7 +14,7 @@ use crate::components::{self, forms};
 use crate::ds::{self, icons, r, ty};
 use crate::state::routines::{
     ActionKind, AutomationAction, AutomationRecord, AutomationRunRecord, AutomationStatus,
-    RoutinesPage, RunTone, TargetKind, TriggerKind, day_short, describe_trigger, format_when,
+    ROUTINE_HOSTS, RoutinesPage, RunTone, TargetKind, TriggerKind, day_short, describe_trigger, format_when,
     harness_id, harness_label, next_run_label, outcome_label, outcome_tone, parse_iso,
     run_duration, run_text, run_time, status_tone, trigger_code,
 };
@@ -43,9 +43,30 @@ pub fn header_subtitle(s: &AppState) -> Option<&'static str> {
     })
 }
 
-/// `Reports` (ghost, `h-7`) and `+ New` (primary, `h-7`) at the header's right edge.
-pub fn header_actions(s: &AppState, k: &Kit) -> Vec<El> {
-    vec![reports_button(s, k, false), new_button(k)]
+/// The Host select when a paired host shares its agents, then `Reports` (ghost, `h-7`)
+/// and `+ New` (primary, `h-7`) at the header's right edge (`RoutinesPage.vue`).
+pub fn header_actions(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
+    let mut actions: Vec<El> = host_picker(s, k, layer).into_iter().collect();
+    actions.push(reports_button(s, k, false));
+    actions.push(new_button(k));
+    actions
+}
+
+/// This host or a connected paired host; choosing one shows its automations and reports.
+fn host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
+    components::host_picker(
+        "routines-host",
+        s,
+        ROUTINE_HOSTS,
+        &s.routines.host,
+        |st: &mut AppState| &mut st.routines.host,
+        |st: &mut AppState, host, tx: &mut rune::Tx| {
+            tx.instant();
+            st.select_routines_host(host);
+        },
+        k,
+        layer,
+    )
 }
 
 fn reports_button(s: &AppState, k: &Kit, mobile: bool) -> El {
@@ -94,7 +115,7 @@ fn new_button(k: &Kit) -> El {
         .key("routines-new")
 }
 
-pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
+pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     let c = ds::c();
     let body = match s.routines.page {
         RoutinesPage::List => list_page(s, k, mobile),
@@ -109,7 +130,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .w_full()
         .h_full()
         .fill(c.surface)
-        .children(mobile.then(|| mobile_toolbar(s, k)))
+        .children(mobile.then(|| mobile_toolbar(s, k, layer)))
         .child(body)
 }
 
@@ -117,7 +138,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
 // Phone toolbar
 // ---------------------------------------------------------------------------
 
-fn mobile_toolbar(s: &AppState, k: &Kit) -> El {
+fn mobile_toolbar(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = ds::c();
     let reports = s.routines.page == RoutinesPage::Log;
     let lead = row()
@@ -155,6 +176,7 @@ fn mobile_toolbar(s: &AppState, k: &Kit) -> El {
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell)
         .child(lead)
+        .children(host_picker(s, k, layer))
         .child(reports_button(s, k, true))
         .child(new_button(k))
 }
@@ -1361,13 +1383,7 @@ fn target_editor(s: &AppState, k: &Kit, mobile: bool) -> El {
     let mut rows = vec![kind];
     match d.target {
         TargetKind::Bot => {
-            let mut bots: Vec<(String, String)> = s
-                .bots
-                .bots
-                .iter()
-                .filter(|b| b.host.is_none())
-                .map(|b| (b.id.clone(), b.name.clone()))
-                .collect();
+            let mut bots = s.routine_bots();
             if bots.is_empty() {
                 bots.push(("assistant".into(), "Assistant".into()));
             }
@@ -1410,7 +1426,7 @@ fn target_editor(s: &AppState, k: &Kit, mobile: bool) -> El {
             let running: Vec<String> = s
                 .sessions
                 .iter()
-                .filter(|x| x.status == "running" && x.host.is_none())
+                .filter(|x| x.status == "running" && x.host.as_deref() == s.routines.host.selected())
                 .take(4)
                 .map(|x| format!("{} ({})", x.process_id, x.title))
                 .collect();
@@ -1458,8 +1474,7 @@ fn target_editor(s: &AppState, k: &Kit, mobile: bool) -> El {
 
             let mut presets = vec![("Default".to_owned(), None)];
             presets.extend(
-                s.settings
-                    .models_for(harness_id(d.harness))
+                s.routine_models(harness_id(d.harness))
                     .iter()
                     .map(|model| (model.label.clone(), Some(model.id.clone()))),
             );
@@ -1716,7 +1731,18 @@ pub fn mount_dialogs(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
 
     let mut project_options =
         vec![ComboboxOption::new("", "All projects").detail("Workspace automation")];
-    project_options.extend(s.projects.iter().map(|p| {
+    // Only projects on the automation's host; an edited automation keeps its own scope,
+    // such as a project linked to this one.
+    let mut projects = s.routine_projects();
+    if let Some(current) = d
+        .project_id
+        .as_deref()
+        .filter(|pid| projects.iter().all(|p| p.id != *pid))
+        .and_then(|pid| s.projects.iter().find(|p| p.id == pid))
+    {
+        projects.push(current);
+    }
+    project_options.extend(projects.into_iter().map(|p| {
         ComboboxOption::new(p.id.clone(), p.name.clone())
             .detail(p.host.clone().unwrap_or_else(|| p.path.clone()))
     }));
@@ -1956,13 +1982,19 @@ pub fn mount_dialogs(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                 .to_owned()
         }
     };
+    // The host the dialog saves to stays in view while editing (`hostLabel`).
+    let title = if existing.is_some() {
+        "Edit automation"
+    } else {
+        "New automation"
+    };
+    let title = match &d.pin.host {
+        Some(host) => format!("{title} on {host}"),
+        None => title.to_owned(),
+    };
     components::modal_dialog(
         "routine-dialog",
-        if existing.is_some() {
-            "Edit automation"
-        } else {
-            "New automation"
-        },
+        title,
         Some(desc),
         true,
         if mobile { 366.0 } else { 640.0 },
@@ -1987,7 +2019,10 @@ fn mount_confirm_delete(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>
     components::confirm_dialog(
         "routine-delete-confirm",
         "Delete automation?",
-        format!("Delete {name} and its run history? Running agents keep running."),
+        match s.routines.host.selected() {
+            Some(host) => format!("Delete {name} and its run history on {host}? Running agents keep running."),
+            None => format!("Delete {name} and its run history? Running agents keep running."),
+        },
         None,
         "Delete",
         true,
@@ -2057,6 +2092,57 @@ mod tests {
         rt.elements()
             .into_iter()
             .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+    }
+
+    /// The Host select shows only once a connected host shares its agents, in the header
+    /// on a desktop and the toolbar on a phone, and a dialog names the host it saves to.
+    #[test]
+    fn host_select_appears_with_a_sharing_host_and_dialogs_name_it() {
+        let peers = |show: bool| {
+            serde_json::from_value(serde_json::json!({
+                "self": { "host_id": "h_me", "name": "desk" },
+                "accepts_pairing": false, "pairing_blocked": null, "password_set": false,
+                "peers": [{
+                    "host_id": "h_work", "name": "work", "direction": "outbound", "url": null,
+                    "grant_id": null, "show_agents": show, "created_at": "2026-12-01T00:00:00Z",
+                    "last_connected_at": null, "last_error": null,
+                    "link": { "state": "connected", "error": null, "since": "2026-12-01T00:00:00Z" },
+                    "projects": [],
+                }],
+            }))
+            .ok()
+        };
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut state = AppState::demo();
+            state.settings.hosts = peers(false);
+            state.mobile_screen = MobileScreen::Detail;
+            state.open_tab(Tab::Routines);
+            let mut rt = Runtime::new(state, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            assert!(!has_key(&rt, "routines-host-trigger"), "a host hiding its agents offers nothing at {vw}");
+            rt.update(|s, _| s.settings.hosts = peers(true));
+            settle(&mut rt);
+            let picker = find(&rt, "routines-host-trigger").unwrap_or_else(|| panic!("host select at {vw}"));
+            assert!(picker.target[0] + picker.target[2] <= vw + 0.5, "{:?}", picker.target);
+            if vw > 600.0 {
+                let header = find(&rt, "standalone-header").expect("shell header");
+                assert!(picker.target[1] >= header.target[1] - 0.5
+                    && picker.target[1] + picker.target[3] <= header.target[1] + header.target[3] + 0.5);
+            }
+            rt.update(|s, _| {
+                s.select_routines_host(Some("work".into()));
+                s.open_new_routine();
+            });
+            settle(&mut rt);
+            assert!(shows(&rt, "New automation on work"), "the dialog names its host at {vw}");
+            rt.update(|s, _| {
+                s.close_routine_dialog();
+                s.select_routines_host(None);
+                s.open_new_routine();
+            });
+            settle(&mut rt);
+            assert!(shows(&rt, "New automation"));
+        }
     }
 
     #[test]

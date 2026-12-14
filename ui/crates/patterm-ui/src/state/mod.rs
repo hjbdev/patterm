@@ -1316,6 +1316,7 @@ impl AppState {
                 self.shell.wake_error = None;
                 self.gallery = gallery::Gallery::default();
                 self.browser_on_disconnect();
+                self.routines_on_disconnect();
                 self.media = images::MediaStore::default();
                 self.conversation.older = Default::default();
                 self.mark_delivery_interrupted();
@@ -1387,6 +1388,7 @@ impl AppState {
                 self.shell.wake_error = None;
                 self.gallery = gallery::Gallery::default();
                 self.browser_on_disconnect();
+                self.routines_on_disconnect();
                 self.media = images::MediaStore::default();
                 self.conversation.older = Default::default();
                 self.mark_delivery_interrupted();

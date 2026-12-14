@@ -2161,6 +2161,8 @@ impl AppState {
                 self.enter_mobile_detail();
                 self.open_tab(Tab::Routines);
                 self.shell.notif.report = None;
+                // A paired host's link opens that host's automations (`?host=`).
+                let switched = self.select_routines_host(host.clone());
                 if let Some(report) = report {
                     match self
                         .notification_run(|r| r.id == report)
@@ -2174,9 +2176,10 @@ impl AppState {
                         Some(run) => self.open_notification_run(run),
                         None => self.open_routines_list(),
                     }
-                } else if let Some(automation) = automation
-                    .filter(|id| self.routines.routines.iter().any(|r| r.record.id == *id))
-                {
+                } else if let Some(automation) = automation.filter(|id| {
+                    // The new host's list is still loading; its reports load by id.
+                    switched || self.routines.routines.iter().any(|r| r.record.id == *id)
+                }) {
                     self.open_routine_log(Some(&automation));
                 } else {
                     self.open_routines_list();
@@ -3477,7 +3480,7 @@ mod project_tests {
             })
         };
         let latest = json!({ "runs": [run("run_new")] });
-        state.on_routines_reply("routines:log", true, Some(latest.clone()), None);
+        state.on_routines_reply(&state.routines.host.fence("routines:log"), true, Some(latest.clone()), None);
         state.open_notification_page(T::Routines {
             host: Some("work".into()),
             report: Some("run_old".into()),
@@ -3490,7 +3493,7 @@ mod project_tests {
         );
         assert_eq!(state.routines.awaiting_run.as_deref(), Some("run_old"));
         assert_eq!(state.routines.selected_run, None, "no other report while it loads");
-        state.on_routines_reply("routines:log", true, Some(latest.clone()), None);
+        state.on_routines_reply(&state.routines.host.fence("routines:log"), true, Some(latest.clone()), None);
         assert_eq!(state.routines.selected_run, None, "a refreshed list does not stand in");
         let report = state.shell.notif.report_fetch;
         state.apply_shell_rpc(&format!("notifications:report:{}", report - 1), true, Some(run("run_x")), None);
@@ -3498,7 +3501,7 @@ mod project_tests {
         state.apply_shell_rpc(&format!("notifications:report:{report}"), true, Some(run("run_old")), None);
         assert_eq!(state.routines.selected_run.as_deref(), Some("run_old"));
         assert_eq!(state.routines.selected_routine.as_deref(), Some("auto_a"));
-        state.on_routines_reply("routines:runs:auto_a", true, Some(latest.clone()), None);
+        state.on_routines_reply(&state.routines.host.fence("routines:runs:auto_a"), true, Some(latest.clone()), None);
         assert_eq!(
             state.routines.selected_run_record().map(|r| r.id.as_str()),
             Some("run_old"),
@@ -3535,7 +3538,7 @@ mod project_tests {
         let automation = routine.record.id.clone();
         state.routines.routines = vec![routine];
         state.routines.runs.clear();
-        state.on_routines_reply("routines:log", true, Some(latest.clone()), None);
+        state.on_routines_reply(&state.routines.host.fence("routines:log"), true, Some(latest.clone()), None);
         let fetch = state.shell.notif.report_fetch;
         state.open_notification_page(T::Routines {
             host: None,
@@ -3546,8 +3549,8 @@ mod project_tests {
         assert_eq!(state.shell.notif.report_fetch, fetch, "a run in hand needs no fetch");
         assert_eq!(state.routines.selected_run_record().map(|r| r.id.as_str()), Some("run_last"));
         assert_eq!(state.routines.selected_routine.as_deref(), Some(automation.as_str()));
-        state.on_routines_reply("routines:log", true, Some(latest.clone()), None);
-        state.on_routines_reply(&format!("routines:runs:{automation}"), true, Some(latest.clone()), None);
+        state.on_routines_reply(&state.routines.host.fence("routines:log"), true, Some(latest.clone()), None);
+        state.on_routines_reply(&state.routines.host.fence(&format!("routines:runs:{automation}")), true, Some(latest.clone()), None);
         assert_eq!(
             state.routines.selected_run_record().map(|r| r.id.as_str()),
             Some("run_last"),
