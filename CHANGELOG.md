@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- In Rune, open a local agent's browser before it has started, from **+** beside its context chips or the **⋯** sheet on a phone. Viewing it starts nothing; Chrome starts only when you open a page there as the agent's controller.
+
 ### Fixed
 
 - Rune's desktop sidebar resizes again, as in Vue: drag its edge, use the arrow keys, Home and End, or double-click to reset. Dragging well past the minimum folds it to the rail. In the browser the width is remembered per device.

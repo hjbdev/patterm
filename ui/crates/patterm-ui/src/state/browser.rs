@@ -152,7 +152,7 @@ pub struct BrowserPeek {
     frame_retry_at: Option<f64>,
     frame_retry_after: Option<f64>,
     queue: VecDeque<Queued>,
-    sending: Option<u64>,
+    pub(crate) sending: Option<u64>,
     sent: u64,
     /// Help requests that already opened the peek, as `process:requestedAt`.
     shown_help: HashSet<String>,
@@ -360,6 +360,16 @@ impl AppState {
             _ => None,
         };
         process.filter(|id| has_browser(id)).map(str::to_owned)
+    }
+
+    /// Whether the user can open the shown agent's browser by hand, running or not: a
+    /// local agent whose process is alive. Opening only reads its state and frames;
+    /// Chrome starts when the user opens a page, and only as the agent's controller.
+    pub fn browser_openable(&self) -> bool {
+        self.browser_owner().is_some()
+            && self
+                .active_session()
+                .is_some_and(|s| !super::conversation::session_ended(&s.status))
     }
 
     /// The shown agent's or bot's browser state, for its chip.

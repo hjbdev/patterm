@@ -512,6 +512,12 @@ fn agent_menu_sheet(s: &AppState, sess: &SessionEntry) -> El {
             move |st| st.select_pty(&pty),
         ));
     }
+    // The agent's browser, whether or not it runs yet (the chip shows only once it does).
+    if s.browser_openable() {
+        rows.push(agent_menu_row("conv-more-browser", &super::browser::GLOBE, "Browser", false, |st| {
+            st.open_browser_peek(None)
+        }));
+    }
     if sess.is_snoozed() {
         rows.push(agent_menu_row("conv-more-wake", &icons::ROTATE_CW, "Wake", false, |st| {
             st.wake_agent()
@@ -662,7 +668,7 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
     let strip = strip.child(context_popover(
         ContextPopover::Add,
         add_open,
-        add_chip(add_open, mobile),
+        add_chip(add_open, s.browser_openable(), mobile),
         add_rows,
         k,
         mobile,
@@ -728,13 +734,18 @@ fn goal_line(s: &AppState, mobile: bool) -> Option<El> {
 
 /// The `+` chip (`ADD_CHIP`: `w-7 h-[30px]`, on a phone `w-8 h-8`) with a 16px `Plus` in
 /// `foreground/85`; it opens "Add to this agent".
-fn add_chip(open: bool, mobile: bool) -> El {
+fn add_chip(open: bool, browser: bool, mobile: bool) -> El {
     let c = theme::c();
+    let label = if browser {
+        "Add a worktree, todo, scratchpad or link, or open the browser"
+    } else {
+        "Add a worktree, todo, scratchpad or link"
+    };
     row()
         .key("conv-chip-add")
         .role("button")
-        .label("Add a worktree, todo, scratchpad or link")
-        .help("Add a worktree, todo, scratchpad or link")
+        .label(label)
+        .help(label)
         .checked(open)
         .focusable(true)
         .w(if mobile { 32.0 } else { 28.0 })
@@ -978,12 +989,27 @@ fn add_rows(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
                 .child(icon(glyph, 14.0).color(c.text_muted))
                 .child(row_label(label.to_owned(), c.primary))
         };
-        return vec![
+        let mut rows = vec![
             item(AddStep::Worktree, &icons::FOLDER_GIT_2, "Worktree"),
             item(AddStep::Todo, &icons::LIST_TODO, "Todo"),
             item(AddStep::Scratchpad, &icons::NOTEBOOK_PEN, "Scratchpad"),
             item(AddStep::Link, &icons::LINK_2, "Link"),
         ];
+        // The agent's browser, before it has one too: the peek opens on its address bar,
+        // and Chrome starts only for a page the user opens there.
+        if s.browser_openable() {
+            rows.push(
+                list_row("ctx-add-browser".into(), "Browser".into(), mobile)
+                    .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+                        tx.instant();
+                        st.close_context_popover();
+                        st.open_browser_peek(None);
+                    })
+                    .child(icon(&super::browser::GLOBE, 14.0).color(c.text_muted))
+                    .child(row_label("Browser".to_owned(), c.primary)),
+            );
+        }
+        return rows;
     };
 
     let (title, empty) = match step {
@@ -1515,7 +1541,7 @@ fn viewer_step_button(
 mod tests {
     use rune::{Env, Runtime};
 
-    use crate::state::{AppState, MobileScreen, Tab};
+    use crate::state::{AppState, MobileScreen, SessionEntry, Tab};
 
     fn settle(rt: &mut Runtime<AppState>) {
         rt.frame(0.0);
@@ -1830,6 +1856,133 @@ mod tests {
         settle(&mut rt);
         let panel = find(&rt, "browser-peek-panel").expect("phone peek").target;
         assert_eq!(panel[2], 390.0);
+    }
+
+    /// A local agent's browser can be opened by hand before it runs, from `+` on a
+    /// desktop and the `⋯` sheet on a phone. Showing the thread or the peek sends no
+    /// control and starts nothing; a page opens only when the user submits an address,
+    /// and the server's controller check still decides. Paired and ended agents offer
+    /// no browser, and the phone sheet keeps the server's terminal.
+    #[test]
+    fn inactive_browser_opens_by_hand_and_only_the_user_starts_it() {
+        use patterm_protocol::browser::{BrowserState, ChromeInstallState};
+        use crate::state::browser::Control;
+        let stopped = || BrowserState {
+            running: false,
+            headed: false,
+            version: None,
+            install: ChromeInstallState::Absent,
+            tabs: vec![],
+            active_target_id: None,
+            help: None,
+        };
+        let seeded = |phone: bool| {
+            let mut app = AppState::demo();
+            app.tab = Tab::Conversation;
+            if phone {
+                app.mobile_screen = MobileScreen::Detail;
+            }
+            let process = app.active_agent_process_id().expect("demo agent").to_owned();
+            app.browser.watched = Some(process.clone());
+            app.browser.state = Some(stopped());
+            app.conn = crate::state::ConnState::Live;
+            (app, process)
+        };
+
+        // Desktop: no chip while stopped, but `+` offers the browser.
+        let (app, process) = seeded(false);
+        let mut rt = Runtime::new(app, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        assert!(find(&rt, "conv-chip-browser").is_none(), "the chip waits for a running browser");
+        tap(&mut rt, "conv-chip-add");
+        tap(&mut rt, "ctx-add-browser");
+        assert_eq!(rt.state.browser.process.as_deref(), Some(process.as_str()));
+        assert!(find(&rt, "browser-peek-panel").is_some());
+        assert!(find(&rt, "browser-placeholder").is_some());
+        assert!(find(&rt, "browser-address").is_some());
+        settle(&mut rt);
+        assert!(rt.state.browser.sent_log.is_empty(), "viewing sends no control: {:?}", rt.state.browser.sent_log);
+        assert!(rt.state.browser.open_url.is_none());
+
+        // The user's own address opens the page, as the agent's controller.
+        rt.update(|s, _| {
+            s.browser.address = rune::TextEdit::new("localhost:5173");
+            s.browser_go();
+        });
+        settle(&mut rt);
+        let log = &rt.state.browser.sent_log;
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(matches!(log[0].0, Control::Navigate));
+        assert_eq!(log[0].1["url"], "http://localhost:5173");
+        assert_eq!(log[0].1["process_id"], process.as_str());
+
+        // An observer is refused by the server and told to take control; nothing queued
+        // behind the refusal is sent.
+        rt.update(|s, _| {
+            s.browser.sending = Some(41);
+            s.browser_on_net_reply(
+                &format!("browser:control:41:{process}"),
+                false,
+                None,
+                Some("Take control of this agent first".into()),
+            );
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.browser.error.as_deref(), Some("Take control of this agent to use its browser."));
+        assert!(find(&rt, "browser-error").is_some());
+        assert_eq!(rt.state.browser.sent_log.len(), 1);
+
+        // Disconnected, the address goes nowhere.
+        rt.update(|s, _| {
+            s.conn = crate::state::ConnState::Connecting;
+            s.browser.sending = None;
+            s.browser_go();
+        });
+        assert_eq!(rt.state.browser.sent_log.len(), 1, "nothing sent without the socket");
+
+        // Phone: the ⋯ sheet offers the browser beside the server's terminal.
+        let (mut app, process) = seeded(true);
+        let session = app.active_session().unwrap().process_id.clone();
+        let pty = app.processes.first().map(|p| p.pty_process_id.clone());
+        if let Some(p) = app.processes.first_mut() {
+            p.owner_process_id = Some(session);
+        }
+        let mut rt = Runtime::new(app, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        tap(&mut rt, "conv-more");
+        assert!(find(&rt, "conv-more-browser").is_some());
+        if pty.is_some() {
+            assert!(find(&rt, "conv-more-terminal").is_some(), "the server's terminal stays reachable");
+        }
+        tap(&mut rt, "conv-more-browser");
+        assert_eq!(rt.state.browser.process.as_deref(), Some(process.as_str()));
+        assert_eq!(find(&rt, "browser-peek-panel").expect("phone peek").target[2], 390.0);
+        assert!(rt.state.browser.sent_log.is_empty(), "opening the sheet starts nothing");
+
+        // Paired and ended agents offer no browser anywhere.
+        for (label, edit) in [
+            ("paired", Box::new(|s: &mut SessionEntry| s.process_id = format!("workstation:{}", s.process_id)) as Box<dyn Fn(&mut SessionEntry)>),
+            ("ended", Box::new(|s: &mut SessionEntry| s.status = "exited".into())),
+        ] {
+            for phone in [false, true] {
+                let (mut app, _) = seeded(phone);
+                let id = app.selected_session_id.clone().unwrap();
+                edit(app.sessions.iter_mut().find(|s| s.id == id).unwrap());
+                let size = if phone { (390.0, 844.0) } else { (1280.0, 800.0) };
+                let mut rt = Runtime::new(app, crate::views::view, size, Env::new(true, 1.0));
+                settle(&mut rt);
+                assert!(!rt.state.browser_openable(), "{label}");
+                if phone {
+                    tap(&mut rt, "conv-more");
+                    assert!(find(&rt, "conv-more-browser").is_none(), "{label}");
+                } else {
+                    tap(&mut rt, "conv-chip-add");
+                    assert!(find(&rt, "ctx-add-worktree").is_some());
+                    assert!(find(&rt, "ctx-add-browser").is_none(), "{label}");
+                }
+                assert!(rt.state.browser.process.is_none() && rt.state.browser.sent_log.is_empty(), "{label}");
+            }
+        }
     }
 
     /// Input reaches the agent's page only once a frame is on screen. On a phone a tap is
