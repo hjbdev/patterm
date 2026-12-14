@@ -829,6 +829,20 @@ const sessionWorktrees = worktrees.map((w, idx) => ({
 
 const json = (data, status = 200) => ({ status, json: data });
 
+let running;
+function runningProcesses() {
+  if (running) return running;
+  running = new Set();
+  const walk = (v) => {
+    if (Array.isArray(v)) return v.forEach(walk);
+    if (!v || typeof v !== "object") return;
+    if (v.processStatus === "running" && typeof v.processId === "string") running.add(v.processId);
+    Object.values(v).forEach(walk);
+  };
+  walk(workbenchSnapshot);
+  return running;
+}
+
 export function api(req) {
   const u = new URL(req.url || "/", "http://127.0.0.1");
   const p = u.pathname;
@@ -836,7 +850,10 @@ export function api(req) {
   if (p === "/api/notifications/read") return json({ ok: true });
   if (p.endsWith("/media")) return json({ items: [], total: 0 });
   if (p.endsWith("/secrets")) return json({ secrets: [], keyring_protected: false });
-  if (p.startsWith("/api/browser/") && p.endsWith("/state"))
+  if (p.startsWith("/api/browser/") && p.endsWith("/state")) {
+    // Like http/browser.rs session_for: an agent without a live session is refused.
+    if (!runningProcesses().has(decodeURIComponent(p.split("/")[3])))
+      return json({ message: "That agent is not running" }, 422);
     return json({
       running: false,
       headed: false,
@@ -846,6 +863,7 @@ export function api(req) {
       activeTargetId: null,
       help: null,
     });
+  }
   if (p === "/health") return json({ ok: true });
   if (p === "/api/session") return json({ password_set: false, signed_in: true, tailnet: false });
   if (p === "/api/workbench") {
