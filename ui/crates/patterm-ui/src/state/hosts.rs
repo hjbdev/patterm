@@ -4,7 +4,7 @@
 //! A host is named by its peer `name`, as Vue's `?host=` query and the server relay use it
 //! (`api/client.ts` `on()`); `None` is this host. Each page holds its own [`HostScope`].
 //!
-//! Fencing: every request a scoped page sends carries the scope's generation in its id
+//! Fencing: every request a scoped page sends carries the scope's epoch in its id
 //! ([`HostScope::fence`]); [`HostScope::admit`] drops a reply from before the latest host
 //! change, so a late reply never lands on another host's page. A dialog or edit pins the host
 //! it opened for ([`HostScope::pin`]); a write goes to the pinned host only while the pin is
@@ -31,7 +31,10 @@ pub enum HostList {
 #[derive(Default)]
 pub struct HostScope {
     selected: Option<String>,
+    /// Bumped by each host change; pins hold to it.
     generation: u32,
+    /// Bumped by host changes and reconnects; reply fences hold to it.
+    epoch: u32,
     /// The page's host picker.
     pub picker: SelectState,
 }
@@ -58,13 +61,15 @@ impl HostScope {
         }
         self.selected = host;
         self.generation = self.generation.wrapping_add(1);
+        self.epoch = self.epoch.wrapping_add(1);
         true
     }
 
     /// Keep the host but stop admitting replies to requests sent before now: after a
-    /// reconnect, a reply still owed from the old connection must not land.
+    /// reconnect, a reply still owed from the old connection must not land. Pins stay
+    /// valid, so an open dialog still writes to its host; nothing earlier is resent.
     pub fn refence(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
+        self.epoch = self.epoch.wrapping_add(1);
     }
 
     /// `path` on the chosen host: `?host=<name>` appended, as Vue's `on()`.
@@ -72,16 +77,16 @@ impl HostScope {
         on_host(path, self.selected())
     }
 
-    /// A request id fenced to the current host choice: `{id}#h{generation}`.
+    /// A request id fenced to the current host choice and connection: `{id}#h{n}`.
     pub fn fence(&self, id: &str) -> String {
-        format!("{id}#h{}", self.generation)
+        format!("{id}#h{}", self.epoch)
     }
 
     /// The unfenced id of a reply to a request sent for the current host choice; `None` for a
     /// stale or unfenced reply, which the page must drop.
     pub fn admit<'a>(&self, id: &'a str) -> Option<&'a str> {
         let (base, generation) = id.rsplit_once("#h")?;
-        (generation.parse::<u32>().ok()? == self.generation).then_some(base)
+        (generation.parse::<u32>().ok()? == self.epoch).then_some(base)
     }
 
     /// Pin the current host for a dialog or edit.
