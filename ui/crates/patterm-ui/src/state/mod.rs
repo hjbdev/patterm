@@ -8,6 +8,7 @@ pub mod conversation;
 pub mod diff;
 pub mod browser;
 pub mod gallery;
+pub mod host_edit;
 pub mod hosts;
 pub mod images;
 pub mod import_notices;

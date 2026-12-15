@@ -9,7 +9,6 @@
 
 use patterm_protocol::bots::ASSISTANT_BOT_ID;
 use patterm_protocol::harnesses::{HarnessId, HarnessStatus};
-use patterm_protocol::hosts::PeerLinkState;
 use patterm_protocol::mcp_servers::{McpDelivery, McpTransport};
 use patterm_protocol::notifications::{DeliveryLevel, NotificationUrgency};
 use patterm_protocol::settings::{DiffViewer, TerminalFontPreset, UiFontPreset};
@@ -615,7 +614,7 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
             "Hosts",
             "Paired hosts share agents across machines in linked projects.",
             None,
-            host_sections(s, fit),
+            host_sections(s, fit, k, layer),
         ),
         SettingsSection::Notifications => (
             "Notifications",
@@ -1903,7 +1902,7 @@ fn mcp_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
 
 // ── Hosts & access ────────────────────────────────────────────────────────
 
-fn host_sections(s: &AppState, fit: Fit) -> Vec<El> {
+fn host_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
     let c = ds::c();
     let Some(h) = s.settings.hosts.as_ref() else {
         return vec![settings_section(
@@ -1923,49 +1922,7 @@ fn host_sections(s: &AppState, fit: Fit) -> Vec<El> {
         .peers
         .iter()
         .map(|p| {
-            let (state, tone) = match p.link.state {
-                PeerLinkState::Connected => ("Connected", c.success),
-                PeerLinkState::Connecting => ("Connecting", c.warning),
-                PeerLinkState::Offline => ("Offline", c.text_faint),
-            };
-            let title = row()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(el().w(7.0).h(7.0).radius(3.5).fill(tone).help(state))
-                .child(item_title(p.name.clone()))
-                .child(
-                    text(state)
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .single_line(),
-                );
-            let mut meta = p
-                .url
-                .clone()
-                .unwrap_or_else(|| "Paired from the other host".into());
-            meta.push_str(&match p.projects.len() {
-                0 => " · no linked projects".to_owned(),
-                1 => " · 1 linked project".to_owned(),
-                n => format!(" · {n} linked projects"),
-            });
-            let (id, name) = (p.host_id.clone(), p.name.clone());
-            settings_item(
-                format!("settings-peer-{}", p.host_id),
-                title,
-                Some(meta),
-                vec![forms::xs_ghost_danger_button(
-                    "Unpair",
-                    move |st: &mut AppState| {
-                        st.settings_ask(SettingsConfirm::Unpair {
-                            host_id: id.clone(),
-                            name: name.clone(),
-                        })
-                    },
-                )],
-                None,
-                fit,
-            )
+            super::host_edit::peer_item(s, h, p, fit.roomy, fit.mobile, k, layer)
         })
         .collect();
 
@@ -2578,6 +2535,7 @@ pub fn mount_modals(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     preset_dialog(s, k, mobile, layer);
     mcp_dialog(s, k, mobile, layer);
     confirm(s, k, mobile, layer);
+    super::host_edit::mount_modals(s, k, mobile, layer);
 }
 
 fn dialog_width(mobile: bool) -> f32 {

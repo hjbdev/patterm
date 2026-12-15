@@ -592,6 +592,8 @@ pub struct SettingsUiState {
 
     // Hosts & access
     pub hosts: Option<HostOverview>,
+    /// Paired-host editing controls layered on `hosts` (`state::host_edit`).
+    pub(crate) peer_edit: super::host_edit::PeerEditState,
 
     // Notifications
     pub notifications: NotificationSettings,
@@ -661,6 +663,7 @@ impl SettingsUiState {
             mcp_editor: None,
             mcp_tests: HashMap::new(),
             hosts: None,
+            peer_edit: super::host_edit::PeerEditState::default(),
             notifications: NotificationSettings::default(),
             auto_summaries: AutoSummarySettings::default(),
             summary_providers: Vec::new(),
@@ -682,6 +685,7 @@ impl SettingsUiState {
             || self.preset_editor.is_some()
             || self.mcp_editor.is_some()
             || self.confirm.is_some()
+            || self.peer_edit.confirm_unlink.is_some()
     }
 
     /// The cached models for one harness; empty until the catalogue loads.
@@ -1567,6 +1571,7 @@ impl AppState {
     /// Leaving Settings returns it to this host, as Vue's page does when unmounted, and drops a
     /// paired host's MCP servers; the next visit reads this host's settings again.
     pub(crate) fn settings_on_leave(&mut self) {
+        self.host_edit_cancel_unlink();
         if self.settings.host.selected().is_some() {
             self.settings.host.select(None);
             self.settings_drop_host_data();
@@ -1604,6 +1609,7 @@ impl AppState {
         self.settings.section = section;
         self.settings.mobile_list_open = false;
         self.settings.confirm = None;
+        self.host_edit_cancel_unlink();
         // As in Vue, opening a page from the results closes the search.
         self.settings.search = TextEdit::new("");
     }
@@ -1627,6 +1633,11 @@ impl AppState {
             || st.ui_font_custom.focused
             || st.terminal_font_custom.focused
             || st.summary_model.focused
+            || st.peer_edit.peers.values().any(|ui| {
+                ui.link_form.as_ref().is_some_and(|form| {
+                    form.local_combo.is_open() || form.remote_combo.is_open()
+                })
+            })
     }
 
     /// Load every page's records once per connection.
@@ -1655,6 +1666,7 @@ impl AppState {
         // Nothing sent before the drop may land. A paired host's page also forgets its servers
         // (and their secrets) and closes its MCP dialogs, so nothing typed before replays.
         self.settings.host.refence();
+        self.host_edit_on_connected();
         if self.settings.host.selected().is_some() {
             self.settings_drop_host_data();
         }
@@ -1744,6 +1756,10 @@ impl AppState {
         error: Option<String>,
     ) {
         let kind = id.strip_prefix("settings:").unwrap_or(id);
+        if kind.starts_with("host_edit:") {
+            self.host_edit_on_reply(kind, ok, result, error);
+            return;
+        }
         // MCP requests are fenced to the host choice; drop a reply from before a host change
         // or reconnect, and any unfenced MCP reply.
         let kind = if kind.contains("#h") {
@@ -1855,6 +1871,7 @@ impl AppState {
             self.shell.feedback = Some((super::shell::Feedback::Saved, None));
         }
         let val = result.unwrap_or(Value::Null);
+        let mut hosts_changed = false;
         let st = &mut self.settings;
         match kind {
             "appearance" | "appearance_save" => {
@@ -1940,6 +1957,7 @@ impl AppState {
             "hosts" | "unpair" => {
                 if let Ok(h) = serde_json::from_value::<HostOverview>(val) {
                     st.hosts = Some(h);
+                    hosts_changed = true;
                 }
             }
             "notifications" | "notifications_save" => {
@@ -1986,6 +2004,9 @@ impl AppState {
                 }
             }
             _ => {}
+        }
+        if hosts_changed {
+            self.host_edit_sync_overview();
         }
     }
 
@@ -3059,6 +3080,7 @@ impl AppState {
                 if let Some(h) = self.settings.hosts.as_mut() {
                     h.peers.retain(|p| p.host_id != host_id);
                 }
+                self.host_edit_forget_peer(&host_id);
                 self.settings_send(NetCommand::HttpDelete {
                     id: "settings:unpair".into(),
                     path: format!("/api/hosts/peers/{}", url_encode_component(&host_id)),

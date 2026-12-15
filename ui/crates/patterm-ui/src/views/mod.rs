@@ -10,6 +10,7 @@ pub mod conversation_cards;
 pub mod diff;
 pub mod figure;
 pub mod gallery;
+pub mod host_edit;
 pub mod launch;
 pub mod mobile;
 pub mod new_conversation;
