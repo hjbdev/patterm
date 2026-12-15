@@ -569,10 +569,33 @@ fn group_name(m: &ChatRow) -> Option<String> {
 }
 
 fn tool_title(m: &ChatRow) -> String {
-    m.title
+    let raw = m
+        .title
         .clone()
         .or_else(|| m.tool_name.clone())
-        .unwrap_or_else(|| "Tool".into())
+        .unwrap_or_else(|| "Tool".into());
+    tool_summary(&raw)
+}
+
+/// Collapse line breaks, control characters and repeated whitespace into one line, as CSS
+/// `white-space: nowrap` does, so Rune's text ellipsis cuts the whole summary. Only display
+/// strings are summarised: the row's original target/command stay intact for expanded detail
+/// and copying.
+fn tool_summary(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 fn is_thinking(m: &ChatRow, ctx: &Ctx<'_>) -> bool {
@@ -738,6 +761,7 @@ fn render_tool_row(m: &ChatRow, children: &[&ChatRow], breakout: bool, ctx: &Ctx
     }
     header = header.child(quiet(
         text(title)
+            .key(format!("{p}tool-title-{}", m.id))
             .font(tool_text_440())
             .color(if m.tool_failed { c.danger } else { c.primary })
             .single_line(),
@@ -748,6 +772,7 @@ fn render_tool_row(m: &ChatRow, children: &[&ChatRow], breakout: bool, ctx: &Ctx
     }
     if !target.is_empty() {
         let mut t = text(target)
+            .key(format!("{p}tool-target-{}", m.id))
             .font(tool_text())
             .color(if open { c.tool_target } else { c.text_muted })
             .shrink()
@@ -785,7 +810,7 @@ fn render_tool_row(m: &ChatRow, children: &[&ChatRow], breakout: bool, ctx: &Ctx
     }
     header = header.child(spacer());
 
-    let mut meta = row().gap(8.0).pl(12.0).center_y();
+    let mut meta = row().gap(8.0).pl(12.0).center_y().min_w(0.0).shrink();
     let mut has_meta = false;
     if steps > 0 {
         has_meta = true;
@@ -802,11 +827,12 @@ fn render_tool_row(m: &ChatRow, children: &[&ChatRow], breakout: bool, ctx: &Ctx
     for (i, arg) in m.tool_args.iter().enumerate() {
         has_meta = true;
         meta = meta.child(
-            text(arg.clone())
+            text(tool_summary(arg))
                 .key(format!("{p}tool-arg-{}-{i}", m.id))
                 .font(tool_meta())
                 .color(c.text_muted)
-                .single_line(),
+                .min_w(0.0)
+                .truncate(),
         );
     }
     let adds = m.tool_diff_add.unwrap_or(0);
@@ -879,13 +905,16 @@ fn render_tool_row(m: &ChatRow, children: &[&ChatRow], breakout: bool, ctx: &Ctx
     container
 }
 
-/// File tools show the file name with the full path as its tooltip.
+/// File tools show the file name with the full path as its tooltip. Every display target is
+/// collapsed to one line; a multiline shell command stays whole in its tooltip, expanded
+/// command block and Copy action.
 fn display_target(m: &ChatRow) -> (String, Option<String>) {
     let Some(target) = m.tool_target.clone() else {
         return (String::new(), None);
     };
+    let shown = tool_summary(&target);
     if let Some(full) = &m.tool_full_path {
-        return (target, Some(full.clone()));
+        return (shown, Some(full.clone()));
     }
     let path_tool = match m.tool_family {
         Some(f) => matches!(
@@ -905,23 +934,23 @@ fn display_target(m: &ChatRow) -> (String, Option<String>) {
         let trimmed = target.trim_end_matches(['/', '\\']);
         if let Some(base) = trimmed.rsplit(['/', '\\']).next().filter(|b| !b.is_empty()) {
             if base != target {
-                return (base.to_owned(), Some(target.clone()));
+                return (tool_summary(base), Some(target.clone()));
             }
         }
     }
-    let tip = (target.chars().count() > 48).then(|| target.clone());
-    (target, tip)
+    let tip = (shown != target || shown.chars().count() > 48).then(|| target.clone());
+    (shown, tip)
 }
 
 /// One-line summary of a subagent's latest step (`subagentSummary`).
 fn subagent_summary(children: &[&ChatRow]) -> Option<String> {
     children.iter().rev().find_map(|child| match child.kind {
-        MessageKind::Tool => Some(match &child.tool_target {
+        MessageKind::Tool => Some(tool_summary(&match &child.tool_target {
             Some(t) => format!("{} {t}", tool_title(child)),
             None => tool_title(child),
-        }),
+        })),
         MessageKind::Text if child.role == Role::Assistant && !child.text.trim().is_empty() => {
-            child.text.trim().lines().next().map(str::to_owned)
+            child.text.trim().lines().next().map(tool_summary)
         }
         _ => None,
     })
@@ -3543,6 +3572,142 @@ mod tests {
         assert!(top(&rt, "tool-block-s1").is_some());
         assert!(top(&rt, "tool-cmd-s1").is_some());
         assert!(top(&rt, "tool-earlier-s1").is_some());
+    }
+
+    #[test]
+    fn multiline_shell_targets_summarise_on_one_line_and_keep_full_command() {
+        let script = [
+            "cat <<'EOF' > /tmp/patterm-heredoc.txt",
+            "first line",
+            "second  spaced line",
+            "  indented",
+            "EOF",
+            "printf 'done\\n'",
+        ]
+        .join("\n");
+        let expected = "cat <<'EOF' > /tmp/patterm-heredoc.txt first line second spaced line indented EOF printf 'done\\n'";
+        assert_eq!(tool_summary(&script), expected);
+        assert_eq!(tool_summary("a\r\nb\u{2028}c\u{0085}d\t e"), "a b c d e");
+        assert_eq!(tool_summary("Bash\nTool"), "Bash Tool");
+
+        let shell = |id: &str| {
+            let mut row = tool(id, "Bash");
+            row.tool_family = Some(ToolFamily::Shell);
+            row.tool_running = true;
+            row.tool_target = Some(script.clone());
+            row.tool_command = Some(script.clone());
+            row.tool_args = vec![format!("note with\nbreak and {}", "x".repeat(80))];
+            row
+        };
+        let (shown, tip) = display_target(&shell("probe"));
+        assert_eq!(shown, expected);
+        assert_eq!(tip.as_deref(), Some(script.as_str()), "tooltip keeps the full target");
+
+        // Build each runtime with an isolated TextSystem carrying the shipped fonts, so real
+        // metrics are used without mutating the process-wide font collection other tests share.
+        let runtime_with_text = |rows: Vec<ChatRow>, mobile: bool| -> Runtime<AppState> {
+            let fonts: &'static [&'static [u8]] = rune_theme_opencode::FONTS;
+            let families = rune_theme_opencode::FAMILIES;
+            let text = {
+                let _scope = rune::text::with_fonts(fonts, families);
+                rune::text::TextSystem::new(fonts, families)
+            };
+            let mut state = AppState::demo();
+            state.messages = rows;
+            let (view, size): (fn(&AppState, &mut Cx<AppState>) -> El, (f32, f32)) = if mobile {
+                (phone_view, (390.0, 4000.0))
+            } else {
+                (test_view, (1024.0, 4000.0))
+            };
+            let mut rt = Runtime::with_text(state, view, size, Env::new(true, 1.0), text);
+            settle(&mut rt);
+            rt
+        };
+        let check_row = |rt: &mut Runtime<AppState>, id: &str, width: f32| {
+            let element = |key: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                    .unwrap_or_else(|| panic!("{key} mounted at {width}"))
+            };
+            let header = element(&format!("tool-hdr-{id}"));
+            let title = element(&format!("tool-title-{id}"));
+            let target = element(&format!("tool-target-{id}"));
+            let arg = element(&format!("tool-arg-{id}-0"));
+            assert_eq!(title.text.as_deref(), Some("Bash"));
+            assert_eq!(target.text.as_deref(), Some(expected));
+            assert_eq!(target.text.as_deref().unwrap().lines().count(), 1);
+            assert!(target.text_cut, "long heredoc target ends with an ellipsis at {width}");
+            assert!(target.target[3] <= 20.5, "target is one line tall at {width}: {:?}", target.target);
+            assert!(header.target[3] <= 30.0, "tool row stays compact at {width}: {:?}", header.target);
+            let center = |r: [f32; 4]| r[1] + r[3] / 2.0;
+            assert!(
+                (center(title.target) - center(header.target)).abs() <= 0.8
+                    && (center(target.target) - center(header.target)).abs() <= 0.8,
+                "title, spinner and target share the header's centre at {width}"
+            );
+            assert_eq!(
+                arg.text.as_deref().map(|text| text.lines().count()),
+                Some(1),
+                "meta argument stays on one line at {width}"
+            );
+            assert!(arg.target[3] <= 16.5, "argument one meta line tall at {width}: {:?}", arg.target);
+            assert!(target.target[0] >= 0.0 && target.target[0] + target.target[2] <= width + 0.5);
+        };
+
+        // Standalone tool row: no group, opened directly to exercise command and copy.
+        let standalone = shell("s1");
+        let child = ChatRow {
+            parent_id: Some("s1".into()),
+            ..tool("c1", "Read")
+        };
+        for mobile in [false, true] {
+            let mut rt = runtime_with_text(vec![standalone.clone(), child.clone()], mobile);
+            let width = if mobile { 390.0 } else { 1024.0 };
+            assert!(top(&rt, "tool-hdr-s1").is_some(), "standalone row mounted");
+            check_row(&mut rt, "s1", width);
+
+            rt.update(|s, _| s.toggle_row_expanded("s1"));
+            settle(&mut rt);
+            assert!(top(&rt, "tool-cmd-s1").is_some());
+            assert!(
+                rt.elements().into_iter().any(|e| {
+                    e.text
+                        .as_deref()
+                        .is_some_and(|text| text.contains("second  spaced line") && text.contains('\n'))
+                }),
+                "expanded command shows the original multiline script at {width}"
+            );
+            let clipboard = rune::clipboard::memory();
+            rt.use_clipboard(&clipboard);
+            rt.click("copy-cmd-s1");
+            settle(&mut rt);
+            assert_eq!(
+                clipboard.text().unwrap().as_str(),
+                script.as_str(),
+                "Copy command keeps the full multiline script"
+            );
+            assert_eq!(rt.state.messages[0].tool_command.as_deref(), Some(script.as_str()));
+            assert_eq!(rt.state.messages[0].tool_target.as_deref(), Some(script.as_str()));
+        }
+
+        // Grouped: open "Using 2 Bash" and check its collapsed running Bash row.
+        let second = {
+            let mut row = tool("g2", "Bash");
+            row.tool_family = Some(ToolFamily::Shell);
+            row.tool_target = Some("echo second".into());
+            row.tool_command = Some("echo second".into());
+            row
+        };
+        for mobile in [false, true] {
+            let mut rt = runtime_with_text(vec![shell("g1"), second.clone()], mobile);
+            let width = if mobile { 390.0 } else { 1024.0 };
+            rt.update(|s, _| s.toggle_row_expanded("grp-g1"));
+            settle(&mut rt);
+            assert!(top(&rt, "steps-grp-g1").is_some(), "group open at {width}");
+            check_row(&mut rt, "g1", width);
+            assert!(top(&rt, "tool-cmd-g1").is_none(), "the individual row stays collapsed");
+        }
     }
 
     #[test]
