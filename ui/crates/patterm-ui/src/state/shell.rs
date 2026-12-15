@@ -280,6 +280,9 @@ pub(super) struct PendingClose {
     pub(super) process_id: String,
     /// The close HTTP reply reported success; keep hiding until workbench catches up.
     pub(super) acked: bool,
+    /// Hide the row optimistically. An unknown outcome clears this while the attempt
+    /// remains as a duplicate-dispatch guard until the workbench confirms it left.
+    pub(super) hiding: bool,
     restore_selection: Option<CloseSelection>,
 }
 
@@ -1809,7 +1812,20 @@ impl AppState {
                 process_id,
                 ..
             } => {
-                // One dispatch per close: a target already closing is not sent again.
+                // Refuse stale, replaced or disconnected targets before the unsubscribe
+                // or close request is sent.
+                let valid = self.conn == ConnState::Live
+                    && self.net.is_some()
+                    && !process_id.is_empty()
+                    && self
+                        .sessions
+                        .iter()
+                        .any(|s| s.id == session_id && s.process_id == process_id);
+                if !valid {
+                    return;
+                }
+                // One dispatch per close: a target already closing or awaiting
+                // reconciliation after an unknown delivery is not sent again.
                 if self
                     .shell
                     .pending_closes
@@ -1828,18 +1844,19 @@ impl AppState {
                         }),
                     });
                 }
+                optimistic = Some((session_id, process_id.clone()));
+                process_id
+            }
+            ConfirmAction::CloseProcess { process_id, .. } => {
                 let valid = self.conn == ConnState::Live
+                    && self.net.is_some()
                     && !process_id.is_empty()
-                    && self
-                        .sessions
-                        .iter()
-                        .any(|s| s.id == session_id && s.process_id == process_id);
-                if valid {
-                    optimistic = Some((session_id, process_id.clone()));
+                    && self.processes.iter().any(|p| p.id == process_id);
+                if !valid {
+                    return;
                 }
                 process_id
             }
-            ConfirmAction::CloseProcess { process_id, .. } => process_id,
         };
         if let Some(net) = self.net.clone() {
             if !process_id.is_empty() {
@@ -1863,6 +1880,7 @@ impl AppState {
                         session_id,
                         process_id,
                         acked: false,
+                        hiding: true,
                         restore_selection: None,
                     });
                     let index = self.shell.pending_closes.len() - 1;
@@ -1895,7 +1913,7 @@ impl AppState {
             return HashSet::new();
         }
         let mut hidden = HashSet::new();
-        for pending in &self.shell.pending_closes {
+        for pending in self.shell.pending_closes.iter().filter(|p| p.hiding) {
             for s in &self.sessions {
                 if s.id == pending.session_id
                     && (pending.process_id.is_empty() || s.process_id == pending.process_id)
@@ -1997,13 +2015,18 @@ impl AppState {
         }
         let unknown =
             self.conn != ConnState::Live || error.as_deref().is_some_and(close_delivery_unknown);
-        let removed = self.shell.pending_closes.remove(index);
         if unknown {
-            self.shell.pending_closes.clear();
+            // Clear only this attempt's optimistic hide, keep unrelated closes, and keep
+            // this target guarded against duplicate dispatch until reconciliation.
+            let pending = &mut self.shell.pending_closes[index];
+            pending.hiding = false;
+            pending.acked = false;
+            pending.restore_selection = None;
             if self.conn == ConnState::Live {
                 self.request_workbench_sync(false);
             }
         } else {
+            let removed = self.shell.pending_closes.remove(index);
             self.restore_close_selection(removed.restore_selection);
         }
     }
@@ -2074,15 +2097,6 @@ impl AppState {
             return;
         }
         self.apply_close_selection(Some(restore.original));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn pending_close_reply_ids(&self) -> Vec<String> {
-        self.shell
-            .pending_closes
-            .iter()
-            .map(|p| format!("close_process:{}", p.token))
-            .collect()
     }
 
     fn notifications_live(&self) -> bool {
@@ -3964,382 +3978,350 @@ mod close_tests {
     use crate::state::workbench::HeldWorkbench;
     use patterm_protocol::workbench::WorkbenchSnapshot;
 
-    fn session_json(
-        id: &str,
-        parent: Option<&str>,
-        process: &str,
-        status: &str,
-        exited: Option<&str>,
-        activity: &str,
-    ) -> Value {
-        json!({
-            "id": id,
-            "parentId": parent,
-            "processId": process,
-            "processStatus": status,
-            "sessionRole": "agent",
-            "resumeStatus": "resumable",
-            "activity": activity,
-            "backgroundTasks": 0,
-            "startedAt": "2026-12-14T09:00:00Z",
-            "exitedAt": exited,
-            "title": id
-        })
+    #[test]
+    fn close_confirmation_refuses_stale_replaced_and_disconnected_targets_before_dispatch() {
+        let live_demo = || {
+            let mut state = AppState::demo();
+            state.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            state.conn = ConnState::Live;
+            state.subscribed_agent_process = Some("agent_1".into());
+            state.nav.sidebar.all_agents = false;
+            state.selected_project_id = Some("proj_patterm".into());
+            state.selected_session_id = Some("sess_rune_spike".into());
+            state
+        };
+
+        let mut state = live_demo();
+        state.ask_close_session("sess_rune_spike");
+        state.sessions.retain(|s| s.id != "sess_rune_spike");
+        state.accept_confirm();
+        assert!(state.shell.confirm.is_none());
+        assert_eq!(state.shell.next_close_token, 0, "stale session sends no command");
+        assert!(state.shell.pending_closes.is_empty());
+        assert!(state.closing_sessions().is_empty());
+        assert_eq!(state.subscribed_agent_process.as_deref(), Some("agent_1"));
+
+        let mut state = live_demo();
+        state.ask_close_session("sess_rune_spike");
+        state.sessions.iter_mut().find(|s| s.id == "sess_rune_spike").unwrap().process_id = "agent_replaced".into();
+        state.accept_confirm();
+        assert_eq!(state.shell.next_close_token, 0, "replaced process sends no command");
+        assert!(state.shell.pending_closes.is_empty());
+        assert!(state.closing_sessions().is_empty());
+        assert_eq!(state.subscribed_agent_process.as_deref(), Some("agent_1"));
+
+        let mut state = live_demo();
+        state.ask_close_session("sess_rune_spike");
+        state.conn = ConnState::Disconnected;
+        state.accept_confirm();
+        assert_eq!(state.shell.next_close_token, 0, "disconnected confirmation sends no command");
+        assert!(state.shell.pending_closes.is_empty());
+        assert!(state.closing_sessions().is_empty());
+        assert_eq!(state.subscribed_agent_process.as_deref(), Some("agent_1"));
+
+        let mut state = live_demo();
+        state.ask_close_process("proc_watch");
+        state.processes.retain(|p| p.id != "proc_watch");
+        state.accept_confirm();
+        assert_eq!(state.shell.next_close_token, 0, "stale process sends no command");
+        assert!(state.shell.pending_closes.is_empty());
+
+        let mut state = live_demo();
+        state.ask_close_process("proc_watch");
+        state.accept_confirm();
+        assert_eq!(state.shell.next_close_token, 1, "valid process close dispatches once");
+        assert!(state.shell.pending_closes.is_empty(), "closing a process does not hide an agent row");
+        assert!(state.closing_sessions().is_empty());
+        assert_eq!(state.sessions.len(), 6);
+
+        let mut state = live_demo();
+        state.ask_close_session("sess_rune_spike");
+        state.accept_confirm();
+        assert_eq!(state.shell.next_close_token, 1, "valid thread close dispatches once");
+        assert_eq!(state.shell.pending_closes.len(), 1);
+        assert!(state.closing_sessions().contains("sess_rune_spike"));
     }
 
-    fn held(sessions: Vec<Value>, version: u64) -> HeldWorkbench {
-        let project = json!({
-            "project": {
-                "id": "proj_a", "name": "A", "path": "/a",
-                "kind": "workspace", "snoozedUntil": null, "contextRevision": 0
-            },
-            "projectSessions": sessions,
-            "processes": [], "worktrees": [], "timers": []
-        });
-        HeldWorkbench {
-            epoch: "e".into(),
-            version,
-            snapshot: WorkbenchSnapshot {
-                projects: vec![serde_json::from_value(project).expect("project")],
-                harnesses: Vec::new(),
-                sidebar_state: Default::default(),
-                terminal_available: false,
-            },
-        }
+    #[test]
+    fn optimistic_close_hides_subtree_and_refusal_restores_without_undoing_newer_selection() {
+        let live_demo = || {
+            let mut state = AppState::demo();
+            state.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            state.conn = ConnState::Live;
+            state.nav.sidebar.all_agents = false;
+            state.selected_project_id = Some("proj_patterm".into());
+            state
+        };
+        let mut state = live_demo();
+        state.select_session("sess_rune_spike");
+        state.ask_close_session("sess_rune_spike");
+        state.accept_confirm();
+        assert_eq!(state.sessions.len(), 6, "authoritative sessions are untouched");
+        let hidden = state.closing_sessions();
+        assert!(hidden.contains("sess_rune_spike") && hidden.contains("sess_review") && hidden.contains("sess_snap"));
+        assert!(!hidden.contains("sess_protocol") && !hidden.contains("sess_tokens"));
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["sess_protocol", "sess_tokens"],
+        );
+        assert_eq!(state.selected_session_id.as_deref(), Some("sess_protocol"));
+        let first = format!("close_process:{}", state.shell.pending_closes[0].token);
+        let token = state.shell.next_close_token;
+
+        // A second confirmation for the same target is refused before unsubscribe or POST.
+        state.ask_close_session("sess_rune_spike");
+        state.accept_confirm();
+        assert_eq!(state.shell.next_close_token, token);
+        assert_eq!(state.shell.pending_closes.len(), 1);
+
+        state.apply_shell_rpc(&first, false, None, Some("refused".into()));
+        assert!(state.closing_sessions().is_empty());
+        assert_eq!(state.sidebar_scope().len(), 5);
+        assert_eq!(state.selected_session_id.as_deref(), Some("sess_rune_spike"));
+
+        state.ask_close_session("sess_rune_spike");
+        state.accept_confirm();
+        let second = format!("close_process:{}", state.shell.pending_closes[0].token);
+        state.select_session("sess_tokens");
+        state.apply_shell_rpc(&second, false, None, Some("refused".into()));
+        assert_eq!(state.selected_session_id.as_deref(), Some("sess_tokens"), "newer selection is kept");
+        assert!(state.closing_sessions().is_empty());
+
+        state.ask_close_session("sess_review");
+        state.accept_confirm();
+        let hidden = state.closing_sessions();
+        assert!(hidden.contains("sess_review"));
+        assert!(!hidden.contains("sess_rune_spike") && !hidden.contains("sess_snap"));
+        assert_eq!(state.selected_session_id.as_deref(), Some("sess_tokens"));
+        let third = format!("close_process:{}", state.shell.pending_closes[0].token);
+        state.apply_shell_rpc(&third, false, None, Some("refused".into()));
+        assert!(state.closing_sessions().is_empty());
     }
 
-    fn live_app(sessions: Vec<Value>) -> AppState {
+    #[test]
+    fn stopped_ancestor_and_failed_agent_optimistic_close_follow_hierarchy() {
+        let row = |id: &str, parent: Option<&str>, process: &str, status: &str, activity: &str| SessionEntry {
+            id: id.into(),
+            project_id: "proj_a".into(),
+            title: id.into(),
+            process_id: process.into(),
+            status: status.into(),
+            activity: activity.into(),
+            harness: "claude".into(),
+            model: None,
+            host: None,
+            status_label: None,
+            asking: None,
+            close_request: None,
+            snooze: None,
+            parent_id: parent.map(str::to_owned),
+            activity_at: Some("2026-12-14T09:00:00Z".into()),
+            goal: None,
+        };
         let mut state = AppState::live();
         state.attach_net(crate::net::NetClient::connect(
             "http://127.0.0.1:9".into(),
             std::sync::Arc::new(|_| {}),
         ));
         state.conn = ConnState::Live;
-        state.held_workbench = Some(held(sessions, 1));
-        state.sync_from_held_workbench();
+        state.selected_project_id = Some("proj_a".into());
+        state.selected_session_id = Some("f".into());
         state.nav.sidebar.all_agents = false;
-        state
-    }
-
-    fn apply_snapshot(state: &mut AppState, sessions: Vec<Value>, version: u64) {
-        state.held_workbench = Some(held(sessions, version));
-        state.sync_from_held_workbench();
-    }
-
-    fn visible(state: &AppState) -> Vec<String> {
-        state
-            .sidebar_scope()
-            .into_iter()
-            .map(|s| s.id.clone())
-            .collect()
-    }
-
-    fn close(state: &mut AppState, session: &str) -> String {
-        state.ask_close_session(session);
-        assert!(
-            state.shell.confirm.is_some(),
-            "{session} can be asked to close"
-        );
+        state.sessions = vec![
+            row("p", None, "proc_p", "exited", "idle"),
+            row("c1", Some("p"), "proc_c1", "running", "working"),
+            row("c2", Some("p"), "proc_c2", "running", "idle"),
+            row("f", None, "proc_f", "failed", "idle"),
+            row("q", None, "proc_q", "exited", "idle"),
+            row("q1", Some("q"), "proc_q1", "running", "idle"),
+        ];
+        state.ask_close_session("c1");
         state.accept_confirm();
-        assert!(state.shell.confirm.is_none());
-        state
-            .pending_close_reply_ids()
-            .last()
-            .cloned()
-            .expect("optimistic close dispatched")
-    }
-
-    #[test]
-    fn close_hides_subtree_and_selection_restores_only_without_newer_choice() {
-        let mut state = live_app(vec![
-            session_json("a", None, "proc_a", "running", None, "working"),
-            session_json("b", Some("a"), "proc_b", "running", None, "working"),
-            session_json("c", Some("b"), "proc_c", "running", None, "idle"),
-            session_json("d", None, "proc_d", "running", None, "idle"),
-            session_json("e", None, "proc_e", "running", None, "idle"),
-        ]);
-        state.select_session("a");
-        assert_eq!(visible(&state), ["a", "b", "c", "d", "e"]);
-        assert_eq!(state.sessions.len(), 5, "authoritative rows stay intact");
-
-        let first = close(&mut state, "a");
-        assert_eq!(
-            state.sessions.len(),
-            5,
-            "optimism never edits authoritative sessions"
-        );
-        assert_eq!(
-            visible(&state),
-            ["d", "e"],
-            "root, children and grandchildren leave immediately"
-        );
-        assert_eq!(
-            state.selected_session_id.as_deref(),
-            Some("d"),
-            "next running sibling is selected"
-        );
-        assert_eq!(state.closing_sessions().len(), 3);
-        assert!(!state.closing_sessions().contains("d"));
-        assert_eq!(state.pending_close_reply_ids(), [first.clone()]);
-
-        // A second confirmation for the same target cannot add another optimistic close.
-        state.ask_close_session("a");
+        let c1 = format!("close_process:{}", state.shell.pending_closes[0].token);
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p", "c2", "f", "q", "q1"]);
+        state.ask_close_session("c2");
         state.accept_confirm();
-        assert_eq!(state.pending_close_reply_ids(), [first.clone()]);
-
-        // Refusal restores the row and, with no newer choice, the original selection.
-        state.apply_shell_rpc(&first, false, None, Some("refused".into()));
-        assert_eq!(visible(&state), ["a", "b", "c", "d", "e"]);
-        assert_eq!(state.selected_session_id.as_deref(), Some("a"));
+        let c2 = format!("close_process:{}", state.shell.pending_closes[1].token);
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["f", "q", "q1"]);
+        state.apply_shell_rpc(&c1, false, None, Some("refused".into()));
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p", "c1", "f", "q", "q1"]);
+        state.apply_shell_rpc(&c2, false, None, Some("refused".into()));
         assert!(state.closing_sessions().is_empty());
 
-        // A newer selection during the in-flight close wins over refusal rollback.
-        let second = close(&mut state, "a");
-        assert_eq!(state.selected_session_id.as_deref(), Some("d"));
-        state.select_session("e");
-        state.apply_shell_rpc(&second, false, None, Some("refused".into()));
-        assert_eq!(visible(&state), ["a", "b", "c", "d", "e"]);
-        assert_eq!(
-            state.selected_session_id.as_deref(),
-            Some("e"),
-            "newer selection is kept"
-        );
-
-        // Closing a non-selected child hides only its branch and leaves selection alone.
-        let third = close(&mut state, "b");
-        assert_eq!(visible(&state), ["a", "d", "e"]);
-        assert_eq!(state.selected_session_id.as_deref(), Some("e"));
-        state.apply_shell_rpc(&third, false, None, Some("refused".into()));
-        assert_eq!(visible(&state), ["a", "b", "c", "d", "e"]);
-    }
-
-    #[test]
-    fn stopped_ancestor_prunes_with_its_closing_descendant_but_failed_agents_stay() {
-        let stale = Some("2020-01-01T00:00:00Z");
-        let recent = Some("2999-01-01T00:00:00Z");
-        let mut state = live_app(vec![
-            session_json("p", None, "proc_p", "exited", stale, "idle"),
-            session_json("c1", Some("p"), "proc_c1", "running", None, "working"),
-            session_json("c2", Some("p"), "proc_c2", "running", None, "idle"),
-            session_json("f", None, "proc_f", "failed", recent, "idle"),
-            session_json("q", None, "proc_q", "exited", stale, "idle"),
-            session_json("q1", Some("q"), "proc_q1", "running", None, "idle"),
-        ]);
-        assert_eq!(visible(&state), ["p", "c1", "c2", "f", "q", "q1"]);
-        state.select_session("f");
-
-        let c1 = close(&mut state, "c1");
-        assert_eq!(
-            visible(&state),
-            ["p", "c2", "f", "q", "q1"],
-            "p still holds c2"
-        );
-        let c2 = close(&mut state, "c2");
-        assert_eq!(
-            visible(&state),
-            ["f", "q", "q1"],
-            "p leaves once every child below it is closing"
-        );
-        assert_eq!(state.selected_session_id.as_deref(), Some("f"));
-
-        // Refusals restore the stopped ancestor safely too.
-        state.apply_shell_rpc(&c1, false, None, Some("refused".into()));
-        assert_eq!(visible(&state), ["p", "c1", "f", "q", "q1"]);
-        state.apply_shell_rpc(&c2, false, None, Some("refused".into()));
-        assert_eq!(visible(&state), ["p", "c1", "c2", "f", "q", "q1"]);
-
-        // Closing a stopped parent hides its whole active subtree; closing a failed
-        // agent hides only that agent.
         state.ask_close_session("q");
         state.accept_confirm();
-        assert_eq!(visible(&state), ["p", "c1", "c2", "f"]);
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p", "c1", "c2", "f"]);
         state.clear_pending_closes();
-        assert_eq!(visible(&state), ["p", "c1", "c2", "f", "q", "q1"]);
-        let failed = close(&mut state, "f");
-        assert_eq!(visible(&state), ["p", "c1", "c2", "q", "q1"]);
-        state.apply_shell_rpc(&failed, false, None, Some("refused".into()));
-        assert_eq!(visible(&state), ["p", "c1", "c2", "f", "q", "q1"]);
-    }
-
-    #[test]
-    fn host_qualified_ids_and_process_role_stay_exact() {
-        let mut state = live_app(vec![
-            session_json("box:sess_1", None, "box:proc_1", "running", None, "working"),
-            session_json(
-                "box:sess_2",
-                Some("box:sess_1"),
-                "box:proc_2",
-                "running",
-                None,
-                "idle",
-            ),
-            session_json("sess_1", None, "proc_1", "running", None, "idle"),
-            session_json("sess_2", Some("sess_1"), "proc_2", "running", None, "idle"),
-        ]);
-        assert_eq!(
-            visible(&state),
-            ["box:sess_1", "box:sess_2", "sess_1", "sess_2"]
-        );
-        let remote = close(&mut state, "box:sess_1");
-        assert_eq!(
-            visible(&state),
-            ["sess_1", "sess_2"],
-            "only the qualified host's branch closes"
-        );
-        state.apply_shell_rpc(&remote, false, None, Some("refused".into()));
-        assert_eq!(
-            visible(&state),
-            ["box:sess_1", "box:sess_2", "sess_1", "sess_2"]
-        );
-
-        // Closing a command process is not an agent close and hides no thread row.
-        state.processes.push(super::super::ProcessEntry {
-            id: "cmd_1".into(),
-            owner_process_id: Some("proc_1".into()),
-            project_id: "proj_a".into(),
-            name: "shell".into(),
-            command: "zsh".into(),
-            status: "running".into(),
-            activity: "idle".into(),
-            pty_process_id: "pty_1".into(),
-            worktree_id: None,
-            host: None,
-        });
-        state.ask_close_process("cmd_1");
+        assert_eq!(state.sidebar_scope().len(), 6);
+        state.ask_close_session("f");
         state.accept_confirm();
-        assert!(state.pending_close_reply_ids().is_empty());
-        assert!(state.closing_sessions().is_empty());
-        assert_eq!(
-            visible(&state),
-            ["box:sess_1", "box:sess_2", "sess_1", "sess_2"]
-        );
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p", "c1", "c2", "q", "q1"]);
+        let failed = format!("close_process:{}", state.shell.pending_closes[0].token);
+        state.apply_shell_rpc(&failed, false, None, Some("refused".into()));
+        assert_eq!(state.sidebar_scope().len(), 6);
     }
 
     #[test]
-    fn stale_snapshots_keep_optimistic_rows_and_success_events_settle_either_order() {
-        let sessions = || {
-            vec![
-                session_json("a", None, "proc_a", "running", None, "working"),
-                session_json("b", None, "proc_b", "running", None, "idle"),
-                session_json("c", None, "proc_c", "running", None, "idle"),
-            ]
+    fn close_reconciles_reply_and_workbench_events_in_either_order_ignoring_stale_snapshots() {
+        let session = |id: &str| serde_json::json!({
+            "id": id,
+            "parentId": null,
+            "processId": format!("proc_{id}"),
+            "processStatus": "running",
+            "sessionRole": "agent",
+            "resumeStatus": "resumable",
+            "activity": "idle",
+            "backgroundTasks": 0,
+            "startedAt": "2026-12-14T09:00:00Z",
+            "exitedAt": null,
+            "title": id
+        });
+        let held = |version: u64, ids: &[&str]| HeldWorkbench {
+            epoch: "e".into(),
+            version,
+            snapshot: WorkbenchSnapshot {
+                projects: vec![serde_json::from_value(serde_json::json!({
+                    "project": {
+                        "id": "proj_a", "name": "A", "path": "/a",
+                        "kind": "workspace", "snoozedUntil": null, "contextRevision": 0
+                    },
+                    "projectSessions": ids.iter().map(|id| session(id)).collect::<Vec<_>>(),
+                    "processes": [], "worktrees": [], "timers": []
+                })).unwrap()],
+                harnesses: Vec::new(),
+                sidebar_state: Default::default(),
+                terminal_available: false,
+            },
         };
-        let mut state = live_app(sessions());
-        state.select_session("a");
-        let id = close(&mut state, "a");
-        assert_eq!(visible(&state), ["b", "c"]);
+        let live = |held: HeldWorkbench| {
+            let mut state = AppState::live();
+            state.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            state.conn = ConnState::Live;
+            state.held_workbench = Some(held);
+            state.sync_from_held_workbench();
+            state.nav.sidebar.all_agents = false;
+            state
+        };
 
-        // Reply success first: still hidden while an in-flight/stale snapshot includes a.
-        state.apply_shell_rpc(&id, true, Some(json!({"closed": ["proc_a"]})), None);
+        let mut state = live(held(1, &["a", "b", "c"]));
+        state.select_session("a");
+        state.ask_close_session("a");
+        state.accept_confirm();
+        let first = format!("close_process:{}", state.shell.pending_closes[0].token);
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+        state.apply_shell_rpc(&first, true, Some(json!({"closed": ["proc_a"]})), None);
         assert_eq!(state.shell.pending_closes.len(), 1);
         assert!(state.shell.pending_closes[0].acked);
-        apply_snapshot(&mut state, sessions(), 2);
-        assert_eq!(
-            visible(&state),
-            ["b", "c"],
-            "stale snapshot does not reveal the closing row"
-        );
+        state.held_workbench = Some(held(2, &["a", "b", "c"]));
+        state.sync_from_held_workbench();
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "c"], "stale snapshot keeps the hide");
         assert_eq!(state.shell.pending_closes.len(), 1);
-
-        // Authoritative removal settles it; late errors for the old token do nothing.
-        apply_snapshot(
-            &mut state,
-            vec![
-                session_json("b", None, "proc_b", "running", None, "idle"),
-                session_json("c", None, "proc_c", "running", None, "idle"),
-            ],
-            3,
-        );
+        state.held_workbench = Some(held(3, &["b", "c"]));
+        state.sync_from_held_workbench();
         assert!(state.shell.pending_closes.is_empty());
-        assert_eq!(visible(&state), ["b", "c"]);
         assert_eq!(state.selected_session_id.as_deref(), Some("b"));
-        state.apply_shell_rpc(&id, false, None, Some("delivery unknown".into()));
-        assert_eq!(visible(&state), ["b", "c"]);
+        state.apply_shell_rpc(&first, false, None, Some("delivery unknown".into()));
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "c"]);
 
-        // Success event first, reply later: removal prunes before the reply arrives.
-        let mut state = live_app(sessions());
+        let mut state = live(held(1, &["a", "b", "c"]));
         state.select_session("b");
-        let b = close(&mut state, "b");
-        let c = close(&mut state, "c");
+        state.ask_close_session("b");
+        state.accept_confirm();
+        let b = format!("close_process:{}", state.shell.pending_closes[0].token);
+        state.ask_close_session("c");
+        state.accept_confirm();
+        let c = format!("close_process:{}", state.shell.pending_closes[1].token);
         assert_ne!(b, c, "simultaneous closes have distinct reply ids");
-        assert_eq!(visible(&state), ["a"]);
-        // Only b is removed by this snapshot: c's optimistic close stays pending.
-        apply_snapshot(
-            &mut state,
-            vec![
-                session_json("a", None, "proc_a", "running", None, "working"),
-                session_json("c", None, "proc_c", "running", None, "idle"),
-            ],
-            2,
-        );
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a"]);
+        state.held_workbench = Some(held(2, &["a", "c"]));
+        state.sync_from_held_workbench();
         assert_eq!(state.shell.pending_closes.len(), 1);
         assert_eq!(state.shell.pending_closes[0].session_id, "c");
         state.apply_shell_rpc(&b, false, None, Some("delivery unknown".into()));
-        assert_eq!(
-            state.shell.pending_closes.len(),
-            1,
-            "settled attempt's late error is ignored"
-        );
-        assert_eq!(visible(&state), ["a"], "c stays hidden");
+        assert_eq!(state.shell.pending_closes.len(), 1, "settled attempt's late error is ignored");
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a"]);
         state.apply_shell_rpc(&c, true, None, None);
-        apply_snapshot(
-            &mut state,
-            vec![session_json(
-                "a", None, "proc_a", "running", None, "working",
-            )],
-            3,
-        );
+        state.held_workbench = Some(held(3, &["a"]));
+        state.sync_from_held_workbench();
         assert!(state.shell.pending_closes.is_empty());
-        assert_eq!(visible(&state), ["a"]);
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a"]);
     }
 
     #[test]
-    fn refusal_restores_only_its_close_and_unknown_outcome_clears_and_reconciles() {
-        let sessions = || {
-            vec![
-                session_json("a", None, "proc_a", "running", None, "working"),
-                session_json("b", None, "proc_b", "running", None, "idle"),
-                session_json("c", None, "proc_c", "running", None, "idle"),
-            ]
+    fn unknown_delivery_clears_only_its_hide_keeps_other_closes_and_blocks_duplicate_dispatch() {
+        let live_demo = || {
+            let mut state = AppState::demo();
+            state.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            state.conn = ConnState::Live;
+            state.nav.sidebar.all_agents = false;
+            state.selected_project_id = Some("proj_patterm".into());
+            state
         };
-        let mut state = live_app(sessions());
-        state.select_session("a");
-        let a = close(&mut state, "a");
-        let b = close(&mut state, "b");
-        assert_eq!(visible(&state), ["c"]);
-        assert_eq!(state.selected_session_id.as_deref(), Some("c"));
-        state.apply_shell_rpc(&a, false, None, Some("conflict".into()));
-        assert_eq!(
-            visible(&state),
-            ["a", "c"],
-            "only the refused close restores"
-        );
-        assert_eq!(state.shell.pending_closes.len(), 1);
-        assert_eq!(state.selected_session_id.as_deref(), Some("c"));
-        state.apply_shell_rpc(&b, false, None, Some("refused".into()));
-        assert_eq!(visible(&state), ["a", "b", "c"]);
-        assert_eq!(
-            state.selected_session_id.as_deref(),
-            Some("b"),
-            "refused selected thread restores"
-        );
-
-        // Unknown delivery: clear guesses, restore rows, and ask for one authoritative read.
+        let mut state = live_demo();
+        state.select_session("sess_rune_spike");
+        state.ask_close_session("sess_rune_spike");
+        state.accept_confirm();
+        let a = format!("close_process:{}", state.shell.pending_closes[0].token);
+        state.ask_close_session("sess_protocol");
+        state.accept_confirm();
+        let b = format!("close_process:{}", state.shell.pending_closes[1].token);
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["sess_tokens"]);
         state.workbench_fetch_in_flight = false;
-        let c = close(&mut state, "c");
-        assert_eq!(visible(&state), ["a", "b"]);
-        state.apply_shell_rpc(
-            &c,
-            false,
-            None,
-            Some("Connection lost. Delivery unknown. Check before retrying.".into()),
-        );
-        assert!(state.shell.pending_closes.is_empty());
-        assert_eq!(visible(&state), ["a", "b", "c"]);
-        assert!(
-            state.workbench_fetch_in_flight,
-            "unknown outcome reconciles via a read, not a close retry"
-        );
-        assert_eq!(state.pending_close_reply_ids(), Vec::<String>::new());
+        state.apply_shell_rpc(&a, false, None, Some("Connection lost. Delivery unknown. Check before retrying.".into()));
+        assert!(state.workbench_fetch_in_flight, "unknown outcome reconciles via a read");
+        assert_eq!(state.shell.pending_closes.len(), 2, "unrelated close is still tracked");
+        assert!(!state.shell.pending_closes[0].hiding);
+        assert!(state.shell.pending_closes[1].hiding);
+        let hidden = state.closing_sessions();
+        assert!(!hidden.contains("sess_rune_spike") && hidden.contains("sess_protocol"));
+        assert_eq!(state.selected_session_id.as_deref(), Some("sess_tokens"));
+
+        let token = state.shell.next_close_token;
+        state.ask_close_session("sess_rune_spike");
+        state.accept_confirm();
+        assert_eq!(state.shell.next_close_token, token, "unknown target cannot dispatch a duplicate");
+        assert_eq!(state.shell.pending_closes.len(), 2);
+
+        state.apply_shell_rpc(&b, false, None, Some("refused".into()));
+        assert_eq!(state.shell.pending_closes.len(), 1);
+        assert!(!state.shell.pending_closes[0].hiding);
+        assert_eq!(state.sidebar_scope().len(), 5, "refused b and unknown a are both visible");
+        state.sessions.retain(|s| !matches!(s.id.as_str(), "sess_rune_spike" | "sess_review" | "sess_snap"));
+        state.reconcile_pending_closes();
+        assert!(state.shell.pending_closes.is_empty(), "authoritative removal clears the guard");
+    }
+
+    #[test]
+    fn host_qualified_close_uses_exact_ids_and_only_hides_that_branch() {
+        let mut state = AppState::demo();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = ConnState::Live;
+        state.nav.sidebar.all_agents = true;
+        state.sessions.iter_mut().find(|s| s.id == "sess_mobile").unwrap().id = "mac-studio:sess_mobile".into();
+        state.ask_close_session("mac-studio:sess_mobile");
+        state.accept_confirm();
+        assert_eq!(state.shell.pending_closes[0].process_id, "mac-studio:agent_9");
+        let hidden = state.closing_sessions();
+        assert!(hidden.contains("mac-studio:sess_mobile"));
+        assert_eq!(hidden.len(), 1);
+        let id = format!("close_process:{}", state.shell.pending_closes[0].token);
+        state.apply_shell_rpc(&id, false, None, Some("refused".into()));
+        assert!(state.closing_sessions().is_empty());
+        assert_eq!(state.sessions.len(), 6);
     }
 }

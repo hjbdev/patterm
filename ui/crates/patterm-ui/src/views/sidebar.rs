@@ -2472,13 +2472,11 @@ mod tests {
         }
     }
 
-    fn close_session_json(
-        id: &str,
-        parent: Option<&str>,
-        process: &str,
-        activity: &str,
-    ) -> crate::state::SessionEntry {
-        crate::state::SessionEntry {
+    #[test]
+    fn optimistic_close_slides_siblings_and_exits_rows_with_reduced_motion_and_initial_load() {
+        use crate::state::{ConnState, MobileScreen, ProjectEntry, SessionEntry};
+        use patterm_protocol::projects::ProjectKind;
+        let row = |id: &str, parent: Option<&str>, process: &str, activity: &str| SessionEntry {
             id: id.into(),
             project_id: "proj_close".into(),
             title: id.into(),
@@ -2495,75 +2493,39 @@ mod tests {
             parent_id: parent.map(str::to_owned),
             activity_at: Some("2026-12-14T09:00:00Z".into()),
             goal: None,
-        }
-    }
-
-    fn live_sidebar_rt(
-        sessions: Vec<crate::state::SessionEntry>,
-        selected: &str,
-    ) -> Runtime<AppState> {
-        let mut state = AppState::live();
-        state.attach_net(crate::net::NetClient::connect(
-            "http://127.0.0.1:9".into(),
-            std::sync::Arc::new(|_| {}),
-        ));
-        state.conn = crate::state::ConnState::Live;
-        state.projects.push(crate::state::ProjectEntry {
-            id: "proj_close".into(),
-            name: "Close test".into(),
-            path: "/srv/close".into(),
-            kind: patterm_protocol::projects::ProjectKind::Workspace,
-            host: None,
-            logo: None,
-        });
-        state.selected_project_id = Some("proj_close".into());
-        state.sessions = sessions;
-        state.tab = Tab::Conversation;
-        state.mobile_screen = crate::state::MobileScreen::Detail;
-        state.nav.sidebar.all_agents = false;
-        state.nav.sidebar.sort_by_activity = false;
-        state.select_session(selected);
-        Runtime::new(
-            state,
-            crate::views::view,
-            (1280.0, 800.0),
-            Env::new(false, 1.0),
-        )
-    }
-
-    fn confirm_click(rt: &mut Runtime<AppState>) {
-        let el = rt
-            .elements()
-            .into_iter()
-            .find(|e| !e.exiting && e.role == "button" && e.label.as_deref() == Some("Close agent"))
-            .expect("Close agent confirm button");
-        let [x, y, w, h] = el.target;
-        rt.pointer_move(x + w * 0.5, y + h * 0.5);
-        settle(rt);
-        rt.pointer_down(x + w * 0.5, y + h * 0.5);
-        rt.pointer_up(x + w * 0.5, y + h * 0.5);
-    }
-
-    #[test]
-    fn optimistic_close_slides_siblings_and_exits_the_row_without_moving_the_sidebar() {
-        let sessions = || {
-            vec![
-                close_session_json("a", None, "proc_a", "working"),
-                close_session_json("b", None, "proc_b", "idle"),
-                close_session_json("c", None, "proc_c", "idle"),
-                close_session_json("d", None, "proc_d", "idle"),
-            ]
         };
         for reduced in [false, true] {
-            let mut rt = live_sidebar_rt(sessions(), "a");
+            let mut state = AppState::live();
+            state.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            state.conn = ConnState::Live;
+            state.projects.push(ProjectEntry {
+                id: "proj_close".into(),
+                name: "Close test".into(),
+                path: "/srv/close".into(),
+                kind: ProjectKind::Workspace,
+                host: None,
+                logo: None,
+            });
+            state.selected_project_id = Some("proj_close".into());
+            state.sessions = vec![
+                row("a", None, "proc_a", "working"),
+                row("b", None, "proc_b", "idle"),
+                row("c", None, "proc_c", "idle"),
+                row("d", None, "proc_d", "idle"),
+            ];
+            state.tab = Tab::Conversation;
+            state.mobile_screen = MobileScreen::Detail;
+            state.nav.sidebar.all_agents = false;
+            state.nav.sidebar.sort_by_activity = false;
+            state.select_session("a");
+            let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(false, 1.0));
             settle(&mut rt);
             let panel = find(&rt, "sidebar-panel").unwrap().target;
             let footer = find(&rt, "sb-footer").unwrap().target;
-            let rect = |rt: &Runtime<AppState>, key: &str| {
-                find(rt, key)
-                    .unwrap_or_else(|| panic!("{key} missing"))
-                    .rect
-            };
+            let rect = |rt: &Runtime<AppState>, key: &str| find(rt, key).unwrap_or_else(|| panic!("{key} missing")).rect;
             let a0 = rect(&rt, "sess-a");
             let b0 = rect(&rt, "sess-b");
             let c0 = rect(&rt, "sess-c");
@@ -2574,7 +2536,16 @@ mod tests {
             settle(&mut rt);
             assert!(rt.state.shell.confirm.is_some());
             rt.set_system_reduced_motion(reduced);
-            confirm_click(&mut rt);
+            let el = rt
+                .elements()
+                .into_iter()
+                .find(|e| !e.exiting && e.role == "button" && e.label.as_deref() == Some("Close agent"))
+                .expect("Close agent confirm button");
+            let [x, y, w, h] = el.target;
+            rt.pointer_move(x + w * 0.5, y + h * 0.5);
+            settle(&mut rt);
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
 
             let mut frames = Vec::new();
             let mut ex_ops = Vec::new();
@@ -2600,89 +2571,40 @@ mod tests {
                         .map(|e| e.opacity),
                 );
             }
-            assert!(
-                find(&rt, "sess-b").is_none(),
-                "the closed row is gone from the live tree on the first frame (reduced={reduced})"
-            );
-            assert_eq!(
-                rt.state.selected_session_id, selected,
-                "closing an unselected row leaves selection alone"
-            );
+            assert!(find(&rt, "sess-b").is_none(), "the closed row is gone from the live tree (reduced={reduced})");
+            assert_eq!(rt.state.selected_session_id, selected, "closing an unselected row leaves selection alone");
             assert_eq!(rt.state.sessions.len(), 4, "authoritative rows are intact");
-
             let end = frames.last().unwrap();
             let end_c = end.1.expect("c remains")[1];
             let end_d = end.2.expect("d remains")[1];
-            assert!(
-                end_c < b0[1] + 0.5 && end_c > b0[1] - 1.0,
-                "c lands where b was: {end_c} vs {}",
-                b0[1]
-            );
-            assert!(
-                end_d < c0[1] + 0.5 && end_d > c0[1] - 1.0,
-                "d lands where c was: {end_d} vs {}",
-                c0[1]
-            );
+            assert!(end_c < b0[1] + 0.5 && end_c > b0[1] - 1.0, "c lands where b was: {end_c} vs {}", b0[1]);
+            assert!(end_d < c0[1] + 0.5 && end_d > c0[1] - 1.0, "d lands where c was: {end_d} vs {}", c0[1]);
             for (a, c, d, p, f) in &frames {
-                assert_eq!(
-                    *p, panel,
-                    "the sidebar panel itself never moves (reduced={reduced})"
-                );
-                assert_eq!(
-                    *f, footer,
-                    "the sidebar footer stays put (reduced={reduced})"
-                );
-                let a = a.expect("a remains");
-                assert_eq!(a, a0, "the row above b never moves");
+                assert_eq!(*p, panel, "the sidebar panel itself never moves (reduced={reduced})");
+                assert_eq!(*f, footer, "the sidebar footer stays put (reduced={reduced})");
+                assert_eq!(a.expect("a remains"), a0, "the row above b never moves");
                 let c = c.expect("c remains");
                 let d = d.expect("d remains");
                 assert_eq!(c[0], c0[0], "c only moves vertically");
                 assert_eq!(c[2], c0[2], "c keeps its width");
                 assert_eq!(d[0], d0[0], "d only moves vertically");
                 assert_eq!(d[2], d0[2], "d keeps its width");
-                assert!(
-                    c[1] <= c0[1] + 0.01 && c[1] >= end_c - 0.01,
-                    "c heads one way: {}",
-                    c[1]
-                );
-                assert!(
-                    d[1] <= d0[1] + 0.01 && d[1] >= end_d - 0.01,
-                    "d heads one way: {}",
-                    d[1]
-                );
+                assert!(c[1] <= c0[1] + 0.01 && c[1] >= end_c - 0.01, "c heads one way: {}", c[1]);
+                assert!(d[1] <= d0[1] + 0.01 && d[1] >= end_d - 0.01, "d heads one way: {}", d[1]);
             }
             if reduced {
-                assert_eq!(
-                    frames[0].1.unwrap()[1],
-                    end_c,
-                    "reduced motion lands siblings on the first frame"
-                );
+                assert_eq!(frames[0].1.unwrap()[1], end_c, "reduced motion lands siblings on the first frame");
                 assert_eq!(frames[0].2.unwrap()[1], end_d);
-                // Reduce Motion still plays Rune's short opacity exit; layout already landed.
                 if let Some(first) = ex_ops.iter().flatten().next() {
-                    assert!(
-                        *first < 1.0,
-                        "reduced-motion exit fades without sliding rows"
-                    );
+                    assert!(*first < 1.0, "reduced-motion exit fades without sliding rows");
                     let count = ex_ops.iter().flatten().count();
-                    assert!(
-                        count < 30,
-                        "reduced-motion exit is brief, not a 0.24s slide: {count} frames"
-                    );
+                    assert!(count < 30, "reduced-motion exit is brief: {count} frames");
                 }
             } else {
                 let first_c = frames[0].1.unwrap()[1];
                 let first_d = frames[0].2.unwrap()[1];
-                assert!(
-                    first_c < c0[1] - 0.5 && first_c > end_c + 0.5,
-                    "sibling c is mid-slide on the first frame: {first_c}, {} -> {end_c}",
-                    c0[1]
-                );
-                assert!(
-                    first_d < d0[1] - 0.5 && first_d > end_d + 0.5,
-                    "sibling d is mid-slide on the first frame: {first_d}, {} -> {end_d}",
-                    d0[1]
-                );
+                assert!(first_c < c0[1] - 0.5 && first_c > end_c + 0.5, "sibling c is mid-slide: {first_c}, {} -> {end_c}", c0[1]);
+                assert!(first_d < d0[1] - 0.5 && first_d > end_d + 0.5, "sibling d is mid-slide: {first_d}, {} -> {end_d}", d0[1]);
                 let step = (c0[1] - end_c).abs() / 3.0;
                 for w in frames.windows(2) {
                     assert!(
@@ -2692,53 +2614,136 @@ mod tests {
                         w[1].1
                     );
                 }
-                let first_opacity = ex_ops
-                    .iter()
-                    .flatten()
-                    .next()
-                    .expect("the removed row plays its exit fade");
-                assert!(
-                    *first_opacity < 0.99 && *first_opacity > 0.0,
-                    "row exit fade started: {first_opacity}"
-                );
+                let first_opacity = ex_ops.iter().flatten().next().expect("the removed row plays its exit fade");
+                assert!(*first_opacity < 0.99 && *first_opacity > 0.0, "row exit fade started: {first_opacity}");
                 let mut last = *first_opacity;
                 for opacity in ex_ops.iter().flatten() {
-                    assert!(
-                        *opacity <= last + 1e-4,
-                        "exit fades monotonically: {opacity} after {last}"
-                    );
+                    assert!(*opacity <= last + 1e-4, "exit fades monotonically: {opacity} after {last}");
                     last = *opacity;
                 }
-                assert!(
-                    ex_ops.last().unwrap().is_none(),
-                    "the exiting row unmounts after its fade"
-                );
-                assert!(b0[1] < c0[1], "sanity: b sat above c in the initial layout");
+                assert!(ex_ops.last().unwrap().is_none(), "the exiting row unmounts after its fade");
             }
         }
+
+        // Initial load: expanded member rows land settled, never fading or sliding in.
+        let mut state = AppState::live();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = ConnState::Live;
+        state.projects.push(ProjectEntry {
+            id: "proj_close".into(),
+            name: "Close test".into(),
+            path: "/srv/close".into(),
+            kind: ProjectKind::Workspace,
+            host: None,
+            logo: None,
+        });
+        state.selected_project_id = Some("proj_close".into());
+        state.sessions = vec![
+            row("a", None, "proc_a", "working"),
+            row("a1", Some("a"), "proc_a1", "idle"),
+            row("a2", Some("a"), "proc_a2", "idle"),
+        ];
+        state.tab = Tab::Conversation;
+        state.mobile_screen = MobileScreen::Detail;
+        state.nav.sidebar.all_agents = false;
+        state.nav.sidebar.sort_by_activity = false;
+        state.nav.sidebar.folded_families.insert("a".into());
+        state.select_session("a");
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(false, 1.0));
+        rt.frame(0.0);
+        let r0 = (
+            find(&rt, "sess-a").unwrap().rect,
+            find(&rt, "sess-a1").unwrap().rect,
+            find(&rt, "sess-a2").unwrap().rect,
+        );
+        for item in rt.elements() {
+            if item.key.as_deref().is_some_and(|k| matches!(k, "sess-a" | "sess-a1" | "sess-a2") || k.starts_with("sb-family-")) {
+                assert_eq!(item.opacity, 1.0, "initial rows are not faded in: {:?}", item.key);
+                assert!(!item.exiting);
+            }
+        }
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            (
+                find(&rt, "sess-a").unwrap().rect,
+                find(&rt, "sess-a1").unwrap().rect,
+                find(&rt, "sess-a2").unwrap().rect,
+            ),
+            r0,
+            "rows are at rest on the initial load"
+        );
     }
 
     #[test]
-    fn optimistic_child_close_slides_member_siblings_and_restores_on_refusal() {
-        let sessions = || {
-            vec![
-                close_session_json("a", None, "proc_a", "working"),
-                close_session_json("a1", Some("a"), "proc_a1", "idle"),
-                close_session_json("a2", Some("a"), "proc_a2", "idle"),
-                close_session_json("b", None, "proc_b", "idle"),
-            ]
+    fn optimistic_child_close_slides_member_siblings_and_refusal_or_disconnect_restores() {
+        use crate::state::{ConnState, MobileScreen, ProjectEntry, SessionEntry};
+        use patterm_protocol::projects::ProjectKind;
+        let row = |id: &str, parent: Option<&str>, process: &str, activity: &str| SessionEntry {
+            id: id.into(),
+            project_id: "proj_close".into(),
+            title: id.into(),
+            process_id: process.into(),
+            status: "running".into(),
+            activity: activity.into(),
+            harness: "claude".into(),
+            model: None,
+            host: None,
+            status_label: None,
+            asking: None,
+            close_request: None,
+            snooze: None,
+            parent_id: parent.map(str::to_owned),
+            activity_at: Some("2026-12-14T09:00:00Z".into()),
+            goal: None,
         };
-        let mut rt = live_sidebar_rt(sessions(), "a");
-        rt.state.nav.sidebar.folded_families.insert("a".into());
+        let mut state = AppState::live();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = ConnState::Live;
+        state.projects.push(ProjectEntry {
+            id: "proj_close".into(),
+            name: "Close test".into(),
+            path: "/srv/close".into(),
+            kind: ProjectKind::Workspace,
+            host: None,
+            logo: None,
+        });
+        state.selected_project_id = Some("proj_close".into());
+        state.sessions = vec![
+            row("a", None, "proc_a", "working"),
+            row("a1", Some("a"), "proc_a1", "idle"),
+            row("a2", Some("a"), "proc_a2", "idle"),
+            row("b", None, "proc_b", "idle"),
+        ];
+        state.tab = Tab::Conversation;
+        state.mobile_screen = MobileScreen::Detail;
+        state.nav.sidebar.all_agents = false;
+        state.nav.sidebar.sort_by_activity = false;
+        state.nav.sidebar.folded_families.insert("a".into());
+        state.select_session("a");
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(false, 1.0));
         settle(&mut rt);
         assert!(find(&rt, "sess-a1").is_some() && find(&rt, "sess-a2").is_some());
         let a2_0 = find(&rt, "sess-a2").unwrap().rect[1];
         let b0 = find(&rt, "sess-b").unwrap().rect[1];
         let panel = find(&rt, "sidebar-panel").unwrap().target;
-
         rt.update(|s, _| s.ask_close_session("a1"));
         settle(&mut rt);
-        confirm_click(&mut rt);
+        let el = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.role == "button" && e.label.as_deref() == Some("Close agent"))
+            .expect("Close agent confirm button");
+        let [x, y, w, h] = el.target;
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        settle(&mut rt);
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
         let mut frames = Vec::new();
         for _ in 0..160 {
             rt.frame(1.0 / 120.0);
@@ -2751,186 +2756,44 @@ mod tests {
         assert!(find(&rt, "sess-a1").is_none());
         let end_a2 = frames.last().unwrap().0.unwrap();
         let end_b = frames.last().unwrap().1.unwrap();
-        assert!(
-            end_a2 < a2_0 - 10.0,
-            "member sibling moves up: {a2_0} -> {end_a2}"
-        );
-        assert!(
-            end_b < b0 - 10.0,
-            "root row below the family moves up: {b0} -> {end_b}"
-        );
+        assert!(end_a2 < a2_0 - 10.0, "member sibling moves up: {a2_0} -> {end_a2}");
+        assert!(end_b < b0 - 10.0, "root row below the family moves up: {b0} -> {end_b}");
         let first_a2 = frames[0].0.unwrap();
         let first_b = frames[0].1.unwrap();
-        assert!(
-            first_a2 < a2_0 - 0.5 && first_a2 > end_a2 + 0.5,
-            "member sibling glides: {first_a2} {a2_0}->{end_a2}; frames={:?}",
-            frames.iter().take(12).collect::<Vec<_>>()
-        );
-        assert!(
-            first_b < b0 - 0.5 && first_b > end_b + 0.5,
-            "root sibling glides: {first_b} {b0}->{end_b}; frames={:?}",
-            frames.iter().take(12).collect::<Vec<_>>()
-        );
+        assert!(first_a2 < a2_0 - 0.5 && first_a2 > end_a2 + 0.5, "member sibling glides: {first_a2} {a2_0}->{end_a2}");
+        assert!(first_b < b0 - 0.5 && first_b > end_b + 0.5, "root sibling glides: {first_b} {b0}->{end_b}");
         assert!(frames.iter().all(|f| f.2 == panel), "panel stays still");
 
-        // Refusal restores the child row without disturbing the parent/selection.
-        let id = rt.state.pending_close_reply_ids()[0].clone();
-        rt.update(|s, tx| {
-            s.on_net_event(
-                crate::net::NetEvent::RpcReply {
-                    id,
-                    ok: false,
-                    result: None,
-                    error: Some("HTTP 409 refused".into()),
-                },
-                tx,
-            );
+        // Refusal restores the child row and selection through the existing reply path.
+        rt.update(|s, _| {
+            s.apply_shell_rpc("close_process:1", false, None, Some("HTTP 409 refused".into()));
         });
         settle(&mut rt);
-        assert!(
-            find(&rt, "sess-a1").is_some(),
-            "refused child returns cleanly"
-        );
+        assert!(find(&rt, "sess-a1").is_some(), "refused child returns cleanly");
         assert!(rt.state.closing_sessions().is_empty());
         assert_eq!(rt.state.selected_session_id.as_deref(), Some("a"));
-    }
 
-    #[test]
-    fn close_refusal_restores_selection_unknown_error_and_disconnect_clear_pending() {
-        use crate::net::NetEvent;
-        let sessions = || {
-            vec![
-                close_session_json("a", None, "proc_a", "working"),
-                close_session_json("b", None, "proc_b", "idle"),
-                close_session_json("c", None, "proc_c", "idle"),
-            ]
-        };
-        let mut rt = live_sidebar_rt(sessions(), "a");
+        // Disconnect clears optimistic rows; authoritative data is intact.
+        rt.update(|s, _| s.ask_close_session("a1"));
         settle(&mut rt);
-
-        // Refusal: row returns and, with no newer choice, selection returns to a.
-        rt.update(|s, _| s.ask_close_session("a"));
+        let el = rt
+            .elements()
+            .into_iter()
+            .find(|e| !e.exiting && e.role == "button" && e.label.as_deref() == Some("Close agent"))
+            .expect("Close agent confirm button");
+        let [x, y, w, h] = el.target;
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
         settle(&mut rt);
-        confirm_click(&mut rt);
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
         rt.frame(1.0 / 120.0);
-        assert!(find(&rt, "sess-a").is_none());
-        assert_eq!(rt.state.selected_session_id.as_deref(), Some("b"));
-        let refused = rt.state.pending_close_reply_ids()[0].clone();
-        rt.update(|s, tx| {
-            s.on_net_event(
-                NetEvent::RpcReply {
-                    id: refused,
-                    ok: false,
-                    result: None,
-                    error: Some("HTTP 409 refused".into()),
-                },
-                tx,
-            );
-        });
-        settle(&mut rt);
-        assert!(find(&rt, "sess-a").is_some());
-        assert_eq!(rt.state.selected_session_id.as_deref(), Some("a"));
-        assert!(rt.state.pending_close_reply_ids().is_empty());
-        assert_eq!(rt.state.sessions.len(), 3);
-
-        // A newer selection survives an unknown outcome; the row returns and reconciliation
-        // is a read (no second close dispatch).
-        rt.update(|s, _| s.ask_close_session("a"));
-        settle(&mut rt);
-        confirm_click(&mut rt);
-        rt.frame(1.0 / 120.0);
-        rt.update(|s, _| s.select_session("c"));
-        settle(&mut rt);
-        let unknown = rt.state.pending_close_reply_ids()[0].clone();
-        rt.update(|s, tx| {
-            s.on_net_event(
-                NetEvent::RpcReply {
-                    id: unknown,
-                    ok: false,
-                    result: None,
-                    error: Some("Connection lost. Delivery unknown. Check before retrying.".into()),
-                },
-                tx,
-            );
-        });
-        settle(&mut rt);
-        assert!(
-            find(&rt, "sess-a").is_some(),
-            "unknown outcome clears the optimistic hide"
-        );
-        assert_eq!(
-            rt.state.selected_session_id.as_deref(),
-            Some("c"),
-            "newer selection is not undone"
-        );
-        assert!(
-            rt.state.pending_close_reply_ids().is_empty(),
-            "no close retry is dispatched"
-        );
-
-        // Disconnect clears every optimistic close; authoritative data is intact.
-        rt.update(|s, _| s.ask_close_session("b"));
-        settle(&mut rt);
-        confirm_click(&mut rt);
-        rt.frame(1.0 / 120.0);
-        assert!(!rt.state.pending_close_reply_ids().is_empty());
-        rt.update(|s, tx| {
-            s.on_net_event(
-                NetEvent::Disconnected {
-                    reason: "lost".into(),
-                },
-                tx,
-            );
-        });
-        assert!(rt.state.pending_close_reply_ids().is_empty());
+        assert!(rt.state.closing_sessions().contains("a1"));
+        rt.update(|s, tx| s.on_net_event(crate::net::NetEvent::Disconnected { reason: "lost".into() }, tx));
         assert!(rt.state.closing_sessions().is_empty());
-        assert_eq!(rt.state.sessions.len(), 3);
-        assert_eq!(rt.state.sidebar_scope().len(), 3);
+        assert_eq!(rt.state.sessions.len(), 4);
+        assert_eq!(rt.state.sidebar_scope().len(), 4);
     }
 
-    #[test]
-    fn initial_member_tree_load_lands_without_motion() {
-        let sessions = vec![
-            close_session_json("a", None, "proc_a", "working"),
-            close_session_json("a1", Some("a"), "proc_a1", "idle"),
-            close_session_json("a2", Some("a"), "proc_a2", "idle"),
-        ];
-        let mut rt = live_sidebar_rt(sessions, "a");
-        rt.state.nav.sidebar.folded_families.insert("a".into());
-        rt.frame(0.0);
-        let rect = |rt: &Runtime<AppState>, key: &str| {
-            find(rt, key)
-                .unwrap_or_else(|| panic!("{key} missing"))
-                .rect
-        };
-        let r0 = (
-            rect(&rt, "sess-a"),
-            rect(&rt, "sess-a1"),
-            rect(&rt, "sess-a2"),
-        );
-        for item in rt.elements() {
-            if item.key.as_deref().is_some_and(|k| {
-                matches!(k, "sess-a" | "sess-a1" | "sess-a2") || k.starts_with("sb-family-")
-            }) {
-                assert_eq!(
-                    item.opacity, 1.0,
-                    "initial rows are not faded in: {:?}",
-                    item.key
-                );
-                assert!(!item.exiting);
-            }
-        }
-        rt.frame(1.0 / 60.0);
-        assert_eq!(
-            (
-                rect(&rt, "sess-a"),
-                rect(&rt, "sess-a1"),
-                rect(&rt, "sess-a2")
-            ),
-            r0,
-            "rows are at rest on the initial load"
-        );
-    }
 }
 
 fn project_item(
