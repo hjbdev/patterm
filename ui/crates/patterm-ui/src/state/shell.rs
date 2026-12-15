@@ -269,6 +269,46 @@ pub enum ConfirmAction {
     },
 }
 
+/// One confirmed session close whose write is still in flight. The authoritative
+/// session list is never edited: the sidebar hides this target and its subtree until
+/// a success reply and/or the workbench confirm it left.
+#[derive(Clone, Debug)]
+pub(super) struct PendingClose {
+    pub(super) token: String,
+    pub(super) session_id: String,
+    /// Host-qualified when the session comes from a paired host.
+    pub(super) process_id: String,
+    /// The close HTTP reply reported success; keep hiding until workbench catches up.
+    pub(super) acked: bool,
+    restore_selection: Option<CloseSelection>,
+}
+
+/// The selection change made when optimistically closing the selected thread, so a
+/// refusal can put it back only while no newer selection has happened.
+#[derive(Clone, Debug)]
+struct CloseSelection {
+    original: String,
+    auto: Option<String>,
+    epoch: u64,
+}
+
+/// Whether a failed close reply leaves delivery unknown rather than a definite refusal.
+fn close_delivery_unknown(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("delivery unknown")
+        || error.contains("connection lost")
+        || error.contains("connection or session changed")
+        || error.contains("failed to fetch")
+        || error.contains("fetch failed")
+        || error.contains("load failed")
+        || error.contains("json decode error")
+        || error.contains("network")
+        || error.contains("error sending request")
+        || error.contains("timed out")
+        || error.contains("timeout")
+        || error.contains("aborted")
+}
+
 /// The one project dialog a menu has open (`ProjectActionDialogs.vue`).
 pub enum ProjectAction {
     Rename(ProjectRenameUi),
@@ -404,6 +444,13 @@ pub struct ShellUiState {
     pub project_pending: bool,
 
     pub confirm: Option<ConfirmDialog>,
+    /// Session closes confirmed in this connection but not yet confirmed by the workbench.
+    pub(super) pending_closes: Vec<PendingClose>,
+    /// Monotonic close-attempt token; never reset while the connection lives so a stale
+    /// reply cannot settle a newer attempt.
+    next_close_token: u64,
+    /// Bumped by every selection change, to tell a refusal from a newer user choice.
+    pub(super) selection_epoch: u64,
 
     /// The open project action dialog (`ProjectActionDialogs.vue`).
     pub project_action: Option<ProjectAction>,
@@ -467,6 +514,9 @@ impl ShellUiState {
             project_error: None,
             project_pending: false,
             confirm: None,
+            pending_closes: Vec::new(),
+            next_close_token: 0,
+            selection_epoch: 0,
             project_action: None,
             pending_project_rename: None,
             project_snoozes: HashMap::new(),
@@ -598,6 +648,9 @@ impl ShellUiState {
             project_error: None,
             project_pending: false,
             confirm: None,
+            pending_closes: Vec::new(),
+            next_close_token: 0,
+            selection_epoch: 0,
             project_action: None,
             pending_project_rename: None,
             project_snoozes: HashMap::new(),
@@ -634,6 +687,7 @@ impl ShellUiState {
         self.project_error = None;
         self.project_pending = false;
         self.confirm = None;
+        self.pending_closes.clear();
         self.project_action = None;
         self.pending_project_rename = None;
         self.project_snoozes.clear();
@@ -1748,12 +1802,22 @@ impl AppState {
             // Demo fixtures are never closed for real.
             return;
         }
+        let mut optimistic: Option<(String, String)> = None;
         let process_id = match dialog.action {
             ConfirmAction::CloseSession {
                 session_id,
                 process_id,
                 ..
             } => {
+                // One dispatch per close: a target already closing is not sent again.
+                if self
+                    .shell
+                    .pending_closes
+                    .iter()
+                    .any(|p| p.session_id == session_id && p.process_id == process_id)
+                {
+                    return;
+                }
                 if let Some(net) = &self.net {
                     net.send(NetCommand::Rpc {
                         id: format!("agent_unsub:{session_id}"),
@@ -1764,22 +1828,261 @@ impl AppState {
                         }),
                     });
                 }
+                let valid = self.conn == ConnState::Live
+                    && !process_id.is_empty()
+                    && self
+                        .sessions
+                        .iter()
+                        .any(|s| s.id == session_id && s.process_id == process_id);
+                if valid {
+                    optimistic = Some((session_id, process_id.clone()));
+                }
                 process_id
             }
             ConfirmAction::CloseProcess { process_id, .. } => process_id,
         };
         if let Some(net) = self.net.clone() {
             if !process_id.is_empty() {
+                let token = self.next_close_token();
                 net.send(NetCommand::HttpPost {
-                    id: "close_process".into(),
+                    id: format!("close_process:{token}"),
                     path: format!(
                         "/api/processes/{}/close",
                         super::url_encode_component(&process_id)
                     ),
                     body: None,
                 });
+                if let Some((session_id, process_id)) = optimistic {
+                    // The close's unsubscribe above already covers this process; don't let
+                    // the selection fallback send it a second time.
+                    if self.subscribed_agent_process.as_deref() == Some(process_id.as_str()) {
+                        self.subscribed_agent_process = None;
+                    }
+                    self.shell.pending_closes.push(PendingClose {
+                        token: token.to_string(),
+                        session_id,
+                        process_id,
+                        acked: false,
+                        restore_selection: None,
+                    });
+                    let index = self.shell.pending_closes.len() - 1;
+                    self.optimistic_selection_after_close(index);
+                }
             }
         }
+    }
+
+    fn next_close_token(&mut self) -> u64 {
+        self.shell.next_close_token = self.shell.next_close_token.wrapping_add(1);
+        if self.shell.next_close_token == 0 {
+            self.shell.next_close_token = 1;
+        }
+        self.shell.next_close_token
+    }
+
+    fn pending_close_target_present(&self, pending: &PendingClose) -> bool {
+        self.sessions.iter().any(|s| {
+            s.id == pending.session_id
+                && (pending.process_id.is_empty() || s.process_id == pending.process_id)
+        })
+    }
+
+    /// Sessions the sidebar, phone list and wait counts treat as already gone while
+    /// their close is in flight. Derived each time from the authoritative list, so
+    /// patches and stale reads never corrupt the real records.
+    pub(crate) fn closing_sessions(&self) -> HashSet<String> {
+        if self.shell.pending_closes.is_empty() {
+            return HashSet::new();
+        }
+        let mut hidden = HashSet::new();
+        for pending in &self.shell.pending_closes {
+            for s in &self.sessions {
+                if s.id == pending.session_id
+                    && (pending.process_id.is_empty() || s.process_id == pending.process_id)
+                {
+                    hidden.insert(s.id.clone());
+                }
+            }
+        }
+        if hidden.is_empty() {
+            return hidden;
+        }
+        loop {
+            let before = hidden.len();
+            for s in &self.sessions {
+                if s.parent_id
+                    .as_deref()
+                    .is_some_and(|parent| hidden.contains(parent))
+                {
+                    hidden.insert(s.id.clone());
+                }
+            }
+            if hidden.len() == before {
+                break;
+            }
+        }
+        // A stopped ancestor is listed only to hold live descendants under it. When
+        // everything below it is closing, it leaves too; a recently failed agent is
+        // listed on its own and stays.
+        loop {
+            let mut pruned = Vec::new();
+            for s in &self.sessions {
+                if hidden.contains(&s.id)
+                    || !crate::state::conversation::session_ended(&s.status)
+                    || s.status == "failed"
+                {
+                    continue;
+                }
+                let mut children = self
+                    .sessions
+                    .iter()
+                    .filter(|c| c.parent_id.as_deref() == Some(s.id.as_str()))
+                    .peekable();
+                if children.peek().is_some() && children.all(|c| hidden.contains(&c.id)) {
+                    pruned.push(s.id.clone());
+                }
+            }
+            if pruned.is_empty() {
+                break;
+            }
+            hidden.extend(pruned);
+        }
+        hidden
+    }
+
+    /// Drop optimistic closes the workbench has now confirmed: the target session is
+    /// no longer an authoritative row (closed, removed, or replaced by a new process).
+    pub(super) fn reconcile_pending_closes(&mut self) {
+        if self.shell.pending_closes.is_empty() {
+            return;
+        }
+        let sessions = &self.sessions;
+        self.shell.pending_closes.retain(|p| {
+            sessions.iter().any(|s| {
+                s.id == p.session_id && (p.process_id.is_empty() || s.process_id == p.process_id)
+            })
+        });
+    }
+
+    pub(super) fn clear_pending_closes(&mut self) {
+        self.shell.pending_closes.clear();
+    }
+
+    /// A success reply keeps the optimistic row hidden until the workbench lists its
+    /// removal (the patch may arrive before or after the HTTP reply). A refusal puts
+    /// the row, and the selection only if no newer one exists, back cleanly. An
+    /// unknown outcome clears the guesses and asks for the authoritative read rather
+    /// than retrying the write.
+    pub(super) fn on_close_reply(&mut self, token: &str, ok: bool, error: Option<String>) {
+        let Some(index) = self
+            .shell
+            .pending_closes
+            .iter()
+            .position(|p| p.token == token)
+        else {
+            return;
+        };
+        if ok {
+            self.shell.pending_closes[index].acked = true;
+            let present = {
+                let pending = &self.shell.pending_closes[index];
+                self.pending_close_target_present(pending)
+            };
+            if !present {
+                self.shell.pending_closes.remove(index);
+            } else if self.conn == ConnState::Live {
+                self.request_workbench_sync(false);
+            }
+            return;
+        }
+        let unknown =
+            self.conn != ConnState::Live || error.as_deref().is_some_and(close_delivery_unknown);
+        let removed = self.shell.pending_closes.remove(index);
+        if unknown {
+            self.shell.pending_closes.clear();
+            if self.conn == ConnState::Live {
+                self.request_workbench_sync(false);
+            }
+        } else {
+            self.restore_close_selection(removed.restore_selection);
+        }
+    }
+
+    fn optimistic_selection_after_close(&mut self, index: usize) {
+        let hidden = self.closing_sessions();
+        let Some(original) = self.selected_session_id.clone() else {
+            return;
+        };
+        if !hidden.contains(&original) {
+            return;
+        }
+        let Some(project_id) = self
+            .sessions
+            .iter()
+            .find(|s| s.id == original)
+            .map(|s| s.project_id.clone())
+        else {
+            return;
+        };
+        let project_id = self.selected_project_id.clone().unwrap_or(project_id);
+        let next = self
+            .sessions
+            .iter()
+            .find(|s| {
+                s.project_id == project_id && s.status == "running" && !hidden.contains(&s.id)
+            })
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .find(|s| s.project_id == project_id && !hidden.contains(&s.id))
+            })
+            .map(|s| s.id.clone());
+        self.apply_close_selection(next.clone());
+        let epoch = self.shell.selection_epoch;
+        if let Some(pending) = self.shell.pending_closes.get_mut(index) {
+            pending.restore_selection = Some(CloseSelection {
+                original,
+                auto: next,
+                epoch,
+            });
+        }
+    }
+
+    fn apply_close_selection(&mut self, next: Option<String>) {
+        let phone_home =
+            self.startup.phone.get() == Some(true) && self.mobile_screen != MobileScreen::Detail;
+        if self.tab == Tab::Conversation
+            && !phone_home
+            && let Some(id) = next.as_deref()
+        {
+            self.select_session(id);
+        } else {
+            self.switch_session(next);
+            self.shell.selection_epoch = self.shell.selection_epoch.wrapping_add(1);
+        }
+    }
+
+    fn restore_close_selection(&mut self, restore: Option<CloseSelection>) {
+        let Some(restore) = restore else { return };
+        if self.shell.selection_epoch != restore.epoch || self.selected_session_id != restore.auto {
+            return;
+        }
+        let hidden = self.closing_sessions();
+        if hidden.contains(&restore.original)
+            || !self.sessions.iter().any(|s| s.id == restore.original)
+        {
+            return;
+        }
+        self.apply_close_selection(Some(restore.original));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_close_reply_ids(&self) -> Vec<String> {
+        self.shell
+            .pending_closes
+            .iter()
+            .map(|p| format!("close_process:{}", p.token))
+            .collect()
     }
 
     fn notifications_live(&self) -> bool {
@@ -2474,9 +2777,12 @@ impl AppState {
 
     /// Families waiting on the user across every project (the Threads rail badge).
     pub fn threads_waiting_count(&self) -> usize {
+        let hidden = self.closing_sessions();
         self.sessions
             .iter()
-            .filter(|sess| !sess.is_snoozed() && session_waiting(sess))
+            .filter(|sess| {
+                !hidden.contains(&sess.id) && !sess.is_snoozed() && session_waiting(sess)
+            })
             .count()
     }
 
@@ -2869,7 +3175,10 @@ impl AppState {
                 }
                 true
             }
-            "close_process" => true,
+            "close_process" => {
+                self.on_close_reply(tag, ok, error);
+                true
+            }
             "spawn_terminal" => {
                 if ok {
                     let pty = result
@@ -3646,5 +3955,391 @@ mod project_tests {
                 .iter()
                 .any(|s| s.project_id == "proj_patterm")
         );
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use crate::state::workbench::HeldWorkbench;
+    use patterm_protocol::workbench::WorkbenchSnapshot;
+
+    fn session_json(
+        id: &str,
+        parent: Option<&str>,
+        process: &str,
+        status: &str,
+        exited: Option<&str>,
+        activity: &str,
+    ) -> Value {
+        json!({
+            "id": id,
+            "parentId": parent,
+            "processId": process,
+            "processStatus": status,
+            "sessionRole": "agent",
+            "resumeStatus": "resumable",
+            "activity": activity,
+            "backgroundTasks": 0,
+            "startedAt": "2026-12-14T09:00:00Z",
+            "exitedAt": exited,
+            "title": id
+        })
+    }
+
+    fn held(sessions: Vec<Value>, version: u64) -> HeldWorkbench {
+        let project = json!({
+            "project": {
+                "id": "proj_a", "name": "A", "path": "/a",
+                "kind": "workspace", "snoozedUntil": null, "contextRevision": 0
+            },
+            "projectSessions": sessions,
+            "processes": [], "worktrees": [], "timers": []
+        });
+        HeldWorkbench {
+            epoch: "e".into(),
+            version,
+            snapshot: WorkbenchSnapshot {
+                projects: vec![serde_json::from_value(project).expect("project")],
+                harnesses: Vec::new(),
+                sidebar_state: Default::default(),
+                terminal_available: false,
+            },
+        }
+    }
+
+    fn live_app(sessions: Vec<Value>) -> AppState {
+        let mut state = AppState::live();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = ConnState::Live;
+        state.held_workbench = Some(held(sessions, 1));
+        state.sync_from_held_workbench();
+        state.nav.sidebar.all_agents = false;
+        state
+    }
+
+    fn apply_snapshot(state: &mut AppState, sessions: Vec<Value>, version: u64) {
+        state.held_workbench = Some(held(sessions, version));
+        state.sync_from_held_workbench();
+    }
+
+    fn visible(state: &AppState) -> Vec<String> {
+        state
+            .sidebar_scope()
+            .into_iter()
+            .map(|s| s.id.clone())
+            .collect()
+    }
+
+    fn close(state: &mut AppState, session: &str) -> String {
+        state.ask_close_session(session);
+        assert!(
+            state.shell.confirm.is_some(),
+            "{session} can be asked to close"
+        );
+        state.accept_confirm();
+        assert!(state.shell.confirm.is_none());
+        state
+            .pending_close_reply_ids()
+            .last()
+            .cloned()
+            .expect("optimistic close dispatched")
+    }
+
+    #[test]
+    fn close_hides_subtree_and_selection_restores_only_without_newer_choice() {
+        let mut state = live_app(vec![
+            session_json("a", None, "proc_a", "running", None, "working"),
+            session_json("b", Some("a"), "proc_b", "running", None, "working"),
+            session_json("c", Some("b"), "proc_c", "running", None, "idle"),
+            session_json("d", None, "proc_d", "running", None, "idle"),
+            session_json("e", None, "proc_e", "running", None, "idle"),
+        ]);
+        state.select_session("a");
+        assert_eq!(visible(&state), ["a", "b", "c", "d", "e"]);
+        assert_eq!(state.sessions.len(), 5, "authoritative rows stay intact");
+
+        let first = close(&mut state, "a");
+        assert_eq!(
+            state.sessions.len(),
+            5,
+            "optimism never edits authoritative sessions"
+        );
+        assert_eq!(
+            visible(&state),
+            ["d", "e"],
+            "root, children and grandchildren leave immediately"
+        );
+        assert_eq!(
+            state.selected_session_id.as_deref(),
+            Some("d"),
+            "next running sibling is selected"
+        );
+        assert_eq!(state.closing_sessions().len(), 3);
+        assert!(!state.closing_sessions().contains("d"));
+        assert_eq!(state.pending_close_reply_ids(), [first.clone()]);
+
+        // A second confirmation for the same target cannot add another optimistic close.
+        state.ask_close_session("a");
+        state.accept_confirm();
+        assert_eq!(state.pending_close_reply_ids(), [first.clone()]);
+
+        // Refusal restores the row and, with no newer choice, the original selection.
+        state.apply_shell_rpc(&first, false, None, Some("refused".into()));
+        assert_eq!(visible(&state), ["a", "b", "c", "d", "e"]);
+        assert_eq!(state.selected_session_id.as_deref(), Some("a"));
+        assert!(state.closing_sessions().is_empty());
+
+        // A newer selection during the in-flight close wins over refusal rollback.
+        let second = close(&mut state, "a");
+        assert_eq!(state.selected_session_id.as_deref(), Some("d"));
+        state.select_session("e");
+        state.apply_shell_rpc(&second, false, None, Some("refused".into()));
+        assert_eq!(visible(&state), ["a", "b", "c", "d", "e"]);
+        assert_eq!(
+            state.selected_session_id.as_deref(),
+            Some("e"),
+            "newer selection is kept"
+        );
+
+        // Closing a non-selected child hides only its branch and leaves selection alone.
+        let third = close(&mut state, "b");
+        assert_eq!(visible(&state), ["a", "d", "e"]);
+        assert_eq!(state.selected_session_id.as_deref(), Some("e"));
+        state.apply_shell_rpc(&third, false, None, Some("refused".into()));
+        assert_eq!(visible(&state), ["a", "b", "c", "d", "e"]);
+    }
+
+    #[test]
+    fn stopped_ancestor_prunes_with_its_closing_descendant_but_failed_agents_stay() {
+        let stale = Some("2020-01-01T00:00:00Z");
+        let recent = Some("2999-01-01T00:00:00Z");
+        let mut state = live_app(vec![
+            session_json("p", None, "proc_p", "exited", stale, "idle"),
+            session_json("c1", Some("p"), "proc_c1", "running", None, "working"),
+            session_json("c2", Some("p"), "proc_c2", "running", None, "idle"),
+            session_json("f", None, "proc_f", "failed", recent, "idle"),
+            session_json("q", None, "proc_q", "exited", stale, "idle"),
+            session_json("q1", Some("q"), "proc_q1", "running", None, "idle"),
+        ]);
+        assert_eq!(visible(&state), ["p", "c1", "c2", "f", "q", "q1"]);
+        state.select_session("f");
+
+        let c1 = close(&mut state, "c1");
+        assert_eq!(
+            visible(&state),
+            ["p", "c2", "f", "q", "q1"],
+            "p still holds c2"
+        );
+        let c2 = close(&mut state, "c2");
+        assert_eq!(
+            visible(&state),
+            ["f", "q", "q1"],
+            "p leaves once every child below it is closing"
+        );
+        assert_eq!(state.selected_session_id.as_deref(), Some("f"));
+
+        // Refusals restore the stopped ancestor safely too.
+        state.apply_shell_rpc(&c1, false, None, Some("refused".into()));
+        assert_eq!(visible(&state), ["p", "c1", "f", "q", "q1"]);
+        state.apply_shell_rpc(&c2, false, None, Some("refused".into()));
+        assert_eq!(visible(&state), ["p", "c1", "c2", "f", "q", "q1"]);
+
+        // Closing a stopped parent hides its whole active subtree; closing a failed
+        // agent hides only that agent.
+        state.ask_close_session("q");
+        state.accept_confirm();
+        assert_eq!(visible(&state), ["p", "c1", "c2", "f"]);
+        state.clear_pending_closes();
+        assert_eq!(visible(&state), ["p", "c1", "c2", "f", "q", "q1"]);
+        let failed = close(&mut state, "f");
+        assert_eq!(visible(&state), ["p", "c1", "c2", "q", "q1"]);
+        state.apply_shell_rpc(&failed, false, None, Some("refused".into()));
+        assert_eq!(visible(&state), ["p", "c1", "c2", "f", "q", "q1"]);
+    }
+
+    #[test]
+    fn host_qualified_ids_and_process_role_stay_exact() {
+        let mut state = live_app(vec![
+            session_json("box:sess_1", None, "box:proc_1", "running", None, "working"),
+            session_json(
+                "box:sess_2",
+                Some("box:sess_1"),
+                "box:proc_2",
+                "running",
+                None,
+                "idle",
+            ),
+            session_json("sess_1", None, "proc_1", "running", None, "idle"),
+            session_json("sess_2", Some("sess_1"), "proc_2", "running", None, "idle"),
+        ]);
+        assert_eq!(
+            visible(&state),
+            ["box:sess_1", "box:sess_2", "sess_1", "sess_2"]
+        );
+        let remote = close(&mut state, "box:sess_1");
+        assert_eq!(
+            visible(&state),
+            ["sess_1", "sess_2"],
+            "only the qualified host's branch closes"
+        );
+        state.apply_shell_rpc(&remote, false, None, Some("refused".into()));
+        assert_eq!(
+            visible(&state),
+            ["box:sess_1", "box:sess_2", "sess_1", "sess_2"]
+        );
+
+        // Closing a command process is not an agent close and hides no thread row.
+        state.processes.push(super::super::ProcessEntry {
+            id: "cmd_1".into(),
+            owner_process_id: Some("proc_1".into()),
+            project_id: "proj_a".into(),
+            name: "shell".into(),
+            command: "zsh".into(),
+            status: "running".into(),
+            activity: "idle".into(),
+            pty_process_id: "pty_1".into(),
+            worktree_id: None,
+            host: None,
+        });
+        state.ask_close_process("cmd_1");
+        state.accept_confirm();
+        assert!(state.pending_close_reply_ids().is_empty());
+        assert!(state.closing_sessions().is_empty());
+        assert_eq!(
+            visible(&state),
+            ["box:sess_1", "box:sess_2", "sess_1", "sess_2"]
+        );
+    }
+
+    #[test]
+    fn stale_snapshots_keep_optimistic_rows_and_success_events_settle_either_order() {
+        let sessions = || {
+            vec![
+                session_json("a", None, "proc_a", "running", None, "working"),
+                session_json("b", None, "proc_b", "running", None, "idle"),
+                session_json("c", None, "proc_c", "running", None, "idle"),
+            ]
+        };
+        let mut state = live_app(sessions());
+        state.select_session("a");
+        let id = close(&mut state, "a");
+        assert_eq!(visible(&state), ["b", "c"]);
+
+        // Reply success first: still hidden while an in-flight/stale snapshot includes a.
+        state.apply_shell_rpc(&id, true, Some(json!({"closed": ["proc_a"]})), None);
+        assert_eq!(state.shell.pending_closes.len(), 1);
+        assert!(state.shell.pending_closes[0].acked);
+        apply_snapshot(&mut state, sessions(), 2);
+        assert_eq!(
+            visible(&state),
+            ["b", "c"],
+            "stale snapshot does not reveal the closing row"
+        );
+        assert_eq!(state.shell.pending_closes.len(), 1);
+
+        // Authoritative removal settles it; late errors for the old token do nothing.
+        apply_snapshot(
+            &mut state,
+            vec![
+                session_json("b", None, "proc_b", "running", None, "idle"),
+                session_json("c", None, "proc_c", "running", None, "idle"),
+            ],
+            3,
+        );
+        assert!(state.shell.pending_closes.is_empty());
+        assert_eq!(visible(&state), ["b", "c"]);
+        assert_eq!(state.selected_session_id.as_deref(), Some("b"));
+        state.apply_shell_rpc(&id, false, None, Some("delivery unknown".into()));
+        assert_eq!(visible(&state), ["b", "c"]);
+
+        // Success event first, reply later: removal prunes before the reply arrives.
+        let mut state = live_app(sessions());
+        state.select_session("b");
+        let b = close(&mut state, "b");
+        let c = close(&mut state, "c");
+        assert_ne!(b, c, "simultaneous closes have distinct reply ids");
+        assert_eq!(visible(&state), ["a"]);
+        // Only b is removed by this snapshot: c's optimistic close stays pending.
+        apply_snapshot(
+            &mut state,
+            vec![
+                session_json("a", None, "proc_a", "running", None, "working"),
+                session_json("c", None, "proc_c", "running", None, "idle"),
+            ],
+            2,
+        );
+        assert_eq!(state.shell.pending_closes.len(), 1);
+        assert_eq!(state.shell.pending_closes[0].session_id, "c");
+        state.apply_shell_rpc(&b, false, None, Some("delivery unknown".into()));
+        assert_eq!(
+            state.shell.pending_closes.len(),
+            1,
+            "settled attempt's late error is ignored"
+        );
+        assert_eq!(visible(&state), ["a"], "c stays hidden");
+        state.apply_shell_rpc(&c, true, None, None);
+        apply_snapshot(
+            &mut state,
+            vec![session_json(
+                "a", None, "proc_a", "running", None, "working",
+            )],
+            3,
+        );
+        assert!(state.shell.pending_closes.is_empty());
+        assert_eq!(visible(&state), ["a"]);
+    }
+
+    #[test]
+    fn refusal_restores_only_its_close_and_unknown_outcome_clears_and_reconciles() {
+        let sessions = || {
+            vec![
+                session_json("a", None, "proc_a", "running", None, "working"),
+                session_json("b", None, "proc_b", "running", None, "idle"),
+                session_json("c", None, "proc_c", "running", None, "idle"),
+            ]
+        };
+        let mut state = live_app(sessions());
+        state.select_session("a");
+        let a = close(&mut state, "a");
+        let b = close(&mut state, "b");
+        assert_eq!(visible(&state), ["c"]);
+        assert_eq!(state.selected_session_id.as_deref(), Some("c"));
+        state.apply_shell_rpc(&a, false, None, Some("conflict".into()));
+        assert_eq!(
+            visible(&state),
+            ["a", "c"],
+            "only the refused close restores"
+        );
+        assert_eq!(state.shell.pending_closes.len(), 1);
+        assert_eq!(state.selected_session_id.as_deref(), Some("c"));
+        state.apply_shell_rpc(&b, false, None, Some("refused".into()));
+        assert_eq!(visible(&state), ["a", "b", "c"]);
+        assert_eq!(
+            state.selected_session_id.as_deref(),
+            Some("b"),
+            "refused selected thread restores"
+        );
+
+        // Unknown delivery: clear guesses, restore rows, and ask for one authoritative read.
+        state.workbench_fetch_in_flight = false;
+        let c = close(&mut state, "c");
+        assert_eq!(visible(&state), ["a", "b"]);
+        state.apply_shell_rpc(
+            &c,
+            false,
+            None,
+            Some("Connection lost. Delivery unknown. Check before retrying.".into()),
+        );
+        assert!(state.shell.pending_closes.is_empty());
+        assert_eq!(visible(&state), ["a", "b", "c"]);
+        assert!(
+            state.workbench_fetch_in_flight,
+            "unknown outcome reconciles via a read, not a close retry"
+        );
+        assert_eq!(state.pending_close_reply_ids(), Vec::<String>::new());
     }
 }

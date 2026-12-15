@@ -1111,6 +1111,7 @@ impl AppState {
     }
 
     pub fn select_session(&mut self, session_id: &str) {
+        self.shell.selection_epoch = self.shell.selection_epoch.wrapping_add(1);
         self.drawer_open = false;
         self.project_menu_open = false;
         self.tab = Tab::Conversation;
@@ -1328,6 +1329,7 @@ impl AppState {
             NetEvent::CacheSaved { seq, ok } => self.checkpoint_settled(seq, ok),
             NetEvent::AuthRequired { detail } => {
                 self.link_menu = None;
+                self.clear_pending_closes();
                 self.startup = PhoneStartup::default();
                 #[cfg(target_os = "android")]
                 {
@@ -1368,6 +1370,7 @@ impl AppState {
             }
             NetEvent::Connected => {
                 self.startup.licences = false;
+                self.clear_pending_closes();
                 self.conn = ConnState::Live;
                 self.conn_detail = "Connected".into();
                 self.auth_error = None;
@@ -1404,6 +1407,7 @@ impl AppState {
             }
             NetEvent::Disconnected { reason } => {
                 if self.conn == ConnState::AuthRequired { return; }
+                self.clear_pending_closes();
                 self.notifications_on_disconnect();
                 #[cfg(any(target_arch = "wasm32", target_os = "android"))]
                 self.warm.suspend();
@@ -1682,7 +1686,8 @@ impl AppState {
                         | "create_project"
                         | "close_process"
                         | "spawn_terminal"
-                ) || id.starts_with("project_")
+                ) || id.starts_with("close_process:")
+                    || id.starts_with("project_")
                     || id.starts_with("notifications:")
                     || id.starts_with("notification_read:") || id.starts_with("notification_read_all:")
                 {
@@ -1850,6 +1855,7 @@ impl AppState {
     /// guaranteeing zero demo composer text, transcripts, notifications, bots, or context leak.
     fn clear_demo_state_for_live(&mut self) {
         self.live_hydrated = true;
+        self.clear_pending_closes();
         self.hosts_requested = false;
         self.reset_mention_presets();
         self.projects.clear();
@@ -1930,6 +1936,7 @@ impl AppState {
             .collect();
         self.projects = projects;
         self.sessions = sessions;
+        self.reconcile_pending_closes();
         #[cfg(target_os = "android")]
         if self.conn == ConnState::Live { self.save_workspace(); }
         #[cfg(target_os = "android")]

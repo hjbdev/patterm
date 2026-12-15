@@ -2766,14 +2766,16 @@ impl AppState {
     /// The sessions the sidebar lists: the selected project's, or every project's in All agents.
     pub fn sidebar_scope(&self) -> Vec<&SessionEntry> {
         let pid = self.selected_project_id.as_deref();
+        let hidden = self.closing_sessions();
         self.sessions
             .iter()
             .filter(|s| {
-                if self.nav.sidebar.all_agents {
-                    !self.project_snoozed(&s.project_id)
-                } else {
-                    pid.is_none_or(|p| s.project_id == p)
-                }
+                !hidden.contains(&s.id)
+                    && if self.nav.sidebar.all_agents {
+                        !self.project_snoozed(&s.project_id)
+                    } else {
+                        pid.is_none_or(|p| s.project_id == p)
+                    }
             })
             .collect()
     }

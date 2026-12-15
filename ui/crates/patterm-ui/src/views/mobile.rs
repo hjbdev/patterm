@@ -921,6 +921,8 @@ fn member_tree(s: &AppState, scope: &[&SessionEntry], parent: &SessionEntry, dep
     Some(
         col()
             .key(format!("m-tree-{}", parent.id))
+            .animated_changes()
+            .growth(rune::GrowthSpec::default())
             .w_full()
             .pl(if indent { 16.0 } else { 0.0 })
             .children(kids.into_iter().enumerate().map(|(i, kid)| {
@@ -950,7 +952,7 @@ fn member_tree(s: &AppState, scope: &[&SessionEntry], parent: &SessionEntry, dep
                 if !folded {
                     member = member.children(member_tree(s, scope, kid, depth + 1));
                 }
-                member
+                crate::motion::apply_accordion(member)
             })),
     )
 }
@@ -1196,15 +1198,17 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let all = s.nav.sidebar.all_agents || s.active_project().is_none();
     let only = s.nav.sidebar.only_waiting;
     let pid = s.active_project().map(|p| p.id.clone());
+    let hidden = s.closing_sessions();
     let scope: Vec<&SessionEntry> = s
         .sessions
         .iter()
         .filter(|sess| {
-            if all {
-                !s.project_snoozed(&sess.project_id)
-            } else {
-                pid.as_deref() == Some(sess.project_id.as_str())
-            }
+            !hidden.contains(&sess.id)
+                && if all {
+                    !s.project_snoozed(&sess.project_id)
+                } else {
+                    pid.as_deref() == Some(sess.project_id.as_str())
+                }
         })
         .collect();
     let waiting = AppState::family_roots(&scope)
