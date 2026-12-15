@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The paperclip in Rune's desktop app on Linux now opens the native file picker instead of silently doing nothing, in threads, new conversations and bot chats. Cancelling stays silent, and a picker that cannot open shows a short, actionable notice rather than raw system details. Files from a picker left open while you change draft, project, bot, tab or connection are discarded instead of attaching to another draft.
+- You can drop files onto a Rune composer in a thread, a new conversation or a bot chat, including over its text input and existing attachment chips. Single and multiple files of any supported type attach with previews, disabled and observing composers refuse them, and dropping text into the input still inserts the text. Repeat drops are separate attachments, and one drop is handled once.
+
 ## [0.9.0-beta.6] - 2026-12-15
 
 ### Added

@@ -3450,6 +3450,7 @@ impl AppState {
 
     /// The `NewConversation` hero: a project with nothing open starts its next agent here.
     pub fn open_new_conversation(&mut self) {
+        self.invalidate_attachment_picker();
         self.tab = Tab::NewConversation;
         self.shell.notification_tray_open = false;
         self.shell.launch_error = None;

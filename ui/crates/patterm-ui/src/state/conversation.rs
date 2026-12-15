@@ -14,7 +14,7 @@ use patterm_protocol::conversation::{
     Task, TaskStatus, Usage, UsageLimit,
 };
 use patterm_protocol::notifications::CloseRequestDecision;
-use rune::{FileDialogOptions, FileHandle, Key, KeyEvent, TextEdit, Tx};
+use rune::{FileDialogError, FileDialogOptions, FileHandle, Key, KeyEvent, TextEdit, Tx};
 use rune_kit::list_nav::{NavAction, NavPolicy};
 use rune_kit::{ComboboxState, SelectState};
 use serde_json::{Map, Value};
@@ -98,6 +98,7 @@ impl AppState {
             self.ensure_mention_host_data();
             return;
         }
+        self.invalidate_attachment_picker();
         // Leaving a thread keeps what streamed since the last checkpoint.
         #[cfg(target_os = "android")]
         self.checkpoint();
@@ -4127,7 +4128,72 @@ pub(super) enum UploadOwner {
     Launch(String),
 }
 
+/// The draft a file picker was opened for. Attachments and picker errors are ignored if the
+/// composer, project, thread, bot or agent route changes while the picker is open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AttachmentPickerScope {
+    epoch: u64,
+    tab: super::Tab,
+    owner: Option<UploadOwner>,
+    session: Option<String>,
+    project: Option<String>,
+    route: Option<String>,
+}
+
+fn picker_unavailable_error() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "File picker unavailable. Check xdg-desktop-portal."
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "File picker unavailable. Try again."
+    }
+}
+
+fn picker_generic_error() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "Couldn't open the file picker. Check your desktop portal."
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "Couldn't open the file picker. Try again."
+    }
+}
+
+/// A safe, actionable message for a file picker failure. Provider details may include local
+/// paths or D-Bus addresses, so never show the raw error.
+pub fn attachment_picker_error(message: &str) -> &'static str {
+    let error = message.to_ascii_lowercase();
+    if error.contains("already open") {
+        "A file picker is already open. Finish or close it first."
+    } else if error.contains("native-file-dialog") || error.contains("not supported") {
+        "File picker isn't available in this build. Update Patterm, then try again."
+    } else if error.contains("no xdg desktop portal") || error.contains("portal filechooser") {
+        picker_unavailable_error()
+    } else if error.contains("timed out") {
+        "The file picker timed out. Try again."
+    } else if error.contains("disconnected") || error.contains("worker stopped") {
+        "The file picker closed unexpectedly. Try again."
+    } else if error.contains("window is hidden") || error.contains("offscreen") {
+        "Show the Patterm window, then try again."
+    } else if error.contains("non-local") || error.contains("non local") || error.contains("local filesystem paths") {
+        "Choose a local file, then try again."
+    } else if error.contains("portal response") {
+        "The file picker returned an unexpected response. Try again."
+    } else {
+        picker_generic_error()
+    }
+}
+
 impl AppState {
+    /// Any composer, project, thread, tab or connection change invalidates a pending picker.
+    /// Its result and errors then belong to no current draft and are dropped.
+    pub(super) fn invalidate_attachment_picker(&mut self) {
+        self.attachment_picker_epoch = self.attachment_picker_epoch.wrapping_add(1);
+    }
+
     fn upload_owner(&self) -> Option<UploadOwner> {
         match self.tab {
             super::Tab::Bots => self.bots.selected().map(|b| UploadOwner::Bot(b.id.clone())),
@@ -4135,6 +4201,17 @@ impl AppState {
                 self.selected_project_id.clone().map(UploadOwner::Launch)
             }
             _ => None,
+        }
+    }
+
+    fn attachment_picker_scope(&self) -> AttachmentPickerScope {
+        AttachmentPickerScope {
+            epoch: self.attachment_picker_epoch,
+            tab: self.tab,
+            owner: self.upload_owner(),
+            session: self.selected_session_id.clone(),
+            project: self.selected_project_id.clone(),
+            route: self.upload_route().map(str::to_owned),
         }
     }
 
@@ -4178,27 +4255,45 @@ impl AppState {
 
     /// Opens the platform file picker (`<input type="file">` on the web).
     pub fn pick_attachments(&mut self, tx: &mut Tx) {
+        if !self.composer_takes_attachments() {
+            return;
+        }
         let options = FileDialogOptions {
             title: "Attach files".into(),
             // Any file: the server checks its content and says why it refuses one.
             filters: Vec::new(),
             ..FileDialogOptions::default()
         };
-        let owner = (
-            self.tab,
-            self.upload_owner(),
-            self.selected_session_id.clone(),
-        );
+        let scope = self.attachment_picker_scope();
         tx.pick_files(options, move |st: &mut AppState, result, _tx| {
-            if owner != (st.tab, st.upload_owner(), st.selected_session_id.clone()) {
-                return;
-            }
-            if let Ok(Some(handles)) = result {
+            st.finish_attachment_picker(&scope, result);
+        });
+    }
+
+    fn finish_attachment_picker(
+        &mut self,
+        scope: &AttachmentPickerScope,
+        result: Result<Option<Vec<FileHandle>>, FileDialogError>,
+    ) {
+        if scope != &self.attachment_picker_scope() || !self.composer_takes_attachments() {
+            return;
+        }
+        match result {
+            Ok(Some(handles)) => {
                 for handle in handles {
-                    st.add_attachment(handle);
+                    self.add_attachment(handle);
                 }
             }
-        });
+            Ok(None) => {}
+            Err(error) => self.picker_failed(&error),
+        }
+    }
+
+    fn picker_failed(&mut self, error: &FileDialogError) {
+        self.shell.feedback = Some((
+            super::shell::Feedback::ActionFailed(attachment_picker_error(&error.0).into()),
+            None,
+        ));
     }
 
     pub fn add_attachment(&mut self, file: FileHandle) {
@@ -4272,13 +4367,24 @@ impl AppState {
         false
     }
 
-    /// Whether the composer on screen accepts attachments now, as its paste handler checks:
-    /// the thread composer while this client controls a running agent outside goal mode, and the
-    /// new-conversation composer until its launch is sent (`views/composer.rs`, `new_conversation.rs`).
-    fn composer_takes_attachments(&self) -> bool {
+    /// Whether the composer on screen accepts attachments now, as its paste, drop and picker
+    /// handlers check: the thread composer while this client controls a running agent outside
+    /// goal mode, a live bot composer this client can write to, and the new-conversation composer
+    /// until its launch is sent (`views/composer.rs`, `views/bots.rs`, `new_conversation.rs`).
+    pub(crate) fn composer_takes_attachments(&self) -> bool {
         match self.tab {
             super::Tab::NewConversation => !self.shell.launch_pending,
-            _ => self.conversation_controlling() && !self.conversation_ended() && !self.goal_mode(),
+            super::Tab::Bots => self.bots.selected().is_some_and(|bot| {
+                bot.enabled
+                    && (bot.remote || bot.process_id.is_some() || self.conn == super::types::ConnState::Demo)
+                    && !self.bot_observing()
+            }),
+            super::Tab::Conversation => {
+                self.conversation_controlling()
+                    && !self.conversation_ended()
+                    && !self.goal_mode()
+            }
+            _ => false,
         }
     }
 
@@ -5210,6 +5316,172 @@ mod upload_tests {
         );
         app.select_bot("assistant");
         assert_eq!(app.ready_files()[0].path, "/stored/bot");
+    }
+
+    #[test]
+    fn picker_results_are_scoped_to_the_draft_and_errors_are_safe() {
+        use crate::state::shell::Feedback;
+
+        let mut app = AppState::demo();
+        let first = app.selected_project_id.clone().unwrap();
+        let second = app
+            .projects
+            .iter()
+            .find(|p| p.id != first)
+            .unwrap()
+            .id
+            .clone();
+        let first_session = app.selected_session_id.clone().unwrap();
+        let other_session = app
+            .sessions
+            .iter()
+            .find(|s| s.id != first_session)
+            .unwrap()
+            .id
+            .clone();
+        let picked = || FileHandle::from_bytes("notes.txt", b"one".to_vec());
+
+        // A result attaches to the thread that opened the picker.
+        let scope = app.attachment_picker_scope();
+        app.finish_attachment_picker(&scope, Ok(Some(vec![picked()])));
+        assert_eq!(app.composer_files().len(), 1);
+        app.finish_attachment_picker(&scope, Ok(Some(vec![picked()])));
+        assert_eq!(app.composer_files().len(), 2, "separate picks are not silently blocked");
+
+        // Cancellation is silent.
+        app.shell.feedback = None;
+        app.finish_attachment_picker(&scope, Ok(None));
+        assert_eq!(app.composer_files().len(), 2);
+        assert!(app.shell.feedback.is_none());
+
+        // Picker failures show a safe, actionable notice, never raw provider details.
+        app.finish_attachment_picker(
+            &scope,
+            Err(FileDialogError("no XDG desktop portal FileChooser is available".into())),
+        );
+        assert!(matches!(
+            &app.shell.feedback,
+            Some((Feedback::ActionFailed(message), _))
+                if message == "File picker unavailable. Check xdg-desktop-portal."
+        ));
+        app.shell.feedback = None;
+        app.finish_attachment_picker(
+            &scope,
+            Err(FileDialogError(
+                "D-Bus error: file dialog returned a non-local URI: file:///home/private/secret.pdf"
+                    .into(),
+            )),
+        );
+        let Some((Feedback::ActionFailed(message), _)) = &app.shell.feedback else {
+            panic!("picker error shown");
+        };
+        assert_eq!(message, "Choose a local file, then try again.");
+        assert!(!message.contains("private") && !message.contains("file://"));
+        assert_eq!(
+            attachment_picker_error("a file dialog is already open"),
+            "A file picker is already open. Finish or close it first."
+        );
+        assert_eq!(
+            attachment_picker_error("file dialogs need Rune's native-file-dialog feature"),
+            "File picker isn't available in this build. Update Patterm, then try again."
+        );
+        assert!(attachment_picker_error("zbus: something opaque").starts_with("Couldn't open"));
+        app.shell.feedback = None;
+
+        // A result from a picker opened for another thread is dropped, not attached to this one.
+        app.select_session(&other_session);
+        app.shell.feedback = None;
+        let stale = scope.clone();
+        app.finish_attachment_picker(&stale, Ok(Some(vec![picked()])));
+        app.finish_attachment_picker(
+            &stale,
+            Err(FileDialogError("no XDG desktop portal FileChooser is available".into())),
+        );
+        assert!(app.composer_files().is_empty());
+        assert!(app.shell.feedback.is_none(), "stale picker errors do not surface");
+        app.select_session(&first_session);
+        app.finish_attachment_picker(&stale, Ok(Some(vec![picked()])));
+        assert_eq!(app.composer_files().len(), 2, "original draft is unchanged");
+
+        // Changing the session's agent route invalidates an open picker too.
+        let route_scope = app.attachment_picker_scope();
+        app.sessions
+            .iter_mut()
+            .find(|s| s.id == first_session)
+            .unwrap()
+            .process_id = "agent_restarted".into();
+        app.finish_attachment_picker(&route_scope, Ok(Some(vec![FileHandle::from_bytes("route.txt", b"x".to_vec())])));
+        assert_eq!(app.composer_files().len(), 2);
+
+        // New conversation: a project change while the picker is open drops the result.
+        app.open_new_conversation();
+        let project_scope = app.attachment_picker_scope();
+        app.select_project(&second);
+        app.finish_attachment_picker(&project_scope, Ok(Some(vec![FileHandle::from_bytes("launch.txt", b"x".to_vec())])));
+        assert!(app.composer_files().is_empty());
+        app.select_project(&first);
+        assert!(app.composer_files().is_empty());
+        let project_scope = app.attachment_picker_scope();
+        app.shell.launch_pending = true;
+        app.finish_attachment_picker(&project_scope, Ok(Some(vec![FileHandle::from_bytes("late.txt", b"x".to_vec())])));
+        assert!(app.composer_files().is_empty(), "launched composer ignores late picks");
+        app.shell.launch_pending = false;
+
+        // Bots: switching bots while the picker is open drops the result.
+        app.select_bot("assistant");
+        let bot_scope = app.attachment_picker_scope();
+        app.select_bot("catwalk");
+        app.finish_attachment_picker(&bot_scope, Ok(Some(vec![FileHandle::from_bytes("bot.txt", b"x".to_vec())])));
+        assert!(app.composer_files().is_empty());
+        app.select_bot("assistant");
+        assert!(app.composer_files().is_empty());
+        assert!(app.composer_takes_attachments(), "demo bot accepts attachments");
+        app.conn = ConnState::Live;
+        assert!(app.bot_observing(), "bot without control observes");
+        assert!(!app.composer_takes_attachments(), "observing bot refuses attachments");
+        app.conn = ConnState::Demo;
+        app.bots
+            .bots
+            .iter_mut()
+            .find(|b| b.id == "assistant")
+            .unwrap()
+            .enabled = false;
+        assert!(!app.composer_takes_attachments(), "disabled bot refuses attachments");
+
+        // Sign-out and disconnects invalidate an open picker even after reconnecting.
+        let mut linked = AppState::demo();
+        let mut tx = rune::Tx::default();
+        let stale = linked.attachment_picker_scope();
+        linked.on_net_event(
+            crate::net::NetEvent::Disconnected { reason: "lost".into() },
+            &mut tx,
+        );
+        assert_ne!(linked.attachment_picker_epoch, stale.epoch);
+        linked.conn = ConnState::Demo;
+        linked.conversation.observing = false;
+        linked.finish_attachment_picker(
+            &stale,
+            Ok(Some(vec![FileHandle::from_bytes("stale.txt", b"x".to_vec())])),
+        );
+        assert!(linked.composer_files().is_empty(), "reconnected draft ignores old picker");
+        let stale = linked.attachment_picker_scope();
+        linked.on_net_event(
+            crate::net::NetEvent::AuthRequired { detail: "Sign in again".into() },
+            &mut tx,
+        );
+        assert_ne!(linked.attachment_picker_epoch, stale.epoch);
+        assert_eq!(attachment_picker_error("timed out"), "The file picker timed out. Try again.");
+        assert_eq!(
+            attachment_picker_error("not supported"),
+            "File picker isn't available in this build. Update Patterm, then try again."
+        );
+        assert_eq!(attachment_picker_error("something else"), picker_generic_error());
+        if cfg!(target_os = "linux") {
+            assert!(picker_generic_error().contains("desktop portal"));
+        } else {
+            assert!(!picker_generic_error().contains("portal"));
+            assert!(!picker_unavailable_error().contains("portal"));
+        }
     }
 
     fn chip(name: &str, size: Option<u64>) -> ComposerAttachment {

@@ -512,6 +512,7 @@ fn composer_card(
         card = card.child(working_border(still));
     }
     card.on_drop_file_handles(|st: &mut AppState, files, _| st.drop_attachments(files))
+        .accepts_drag(|st: &AppState, _| st.composer_takes_attachments())
 }
 
 /// `IntegratedComposer.vue:186-200`: the `h-8` ghost `Target` toggle. At rest it is the icon
@@ -1866,6 +1867,298 @@ mod tests {
         });
         let text = rt.state.composer_files().last().unwrap().clone();
         assert!(text.thumbnail.is_none());
+    }
+
+    #[test]
+    fn attachments_drop_on_thread_hero_and_bots_with_previews_and_guards() {
+        use crate::state::conversation::AttachmentStatus;
+        use rune::FileHandle;
+
+        let rgba_png = |rgba: [u8; 4]| -> Vec<u8> {
+            let bytes: Vec<u8> = (0..4 * 4).flat_map(|_| rgba).collect();
+            rune::ClipboardImage::from_rgba(4, 4, &bytes)
+                .expect("synthetic png")
+                .png()
+                .to_vec()
+        };
+        let wait_thumbnail = |attachment: &crate::state::conversation::ComposerAttachment| {
+            let image = attachment.thumbnail.clone().expect("image attachment thumbnail");
+            assert!(image.wait().is_ok(), "thumbnail decodes from a local synthetic image");
+        };
+        let drop_point = |rt: &Runtime<AppState>, key: &str| -> (f32, f32) {
+            let [x, y, w, h] = rect(rt, key);
+            (x + w / 2.0, y + h / 2.0)
+        };
+        let focus = |rt: &mut Runtime<AppState>, point: (f32, f32)| {
+            rt.pointer_down(point.0, point.1);
+            rt.pointer_up(point.0, point.1);
+            settle(rt);
+        };
+        let fixture = std::env::temp_dir().join(format!(
+            "patterm-drop-{}.png",
+            crate::state::uuid::new_v4()
+        ));
+        let orange = [255, 128, 0, 255];
+        std::fs::write(&fixture, rgba_png(orange)).expect("write synthetic drop fixture");
+
+        // Thread: one multi-file drop over the text input accepts every type as one dispatch,
+        // keeps distinct files with matching metadata, previews images, and ignores drops when
+        // another client controls the thread.
+        let mut rt = desk();
+        let input = drop_point(&rt, "conv-composer-input-wrap");
+        let blue = [0, 0, 255, 255];
+        let png = rgba_png(blue);
+        rt.drop_file_handles(
+            vec![
+                FileHandle::from_bytes("picked.png", png.clone()).with_mime("image/png"),
+                FileHandle::from_bytes("notes.txt", b"hello".to_vec()),
+                FileHandle::from_bytes("brief.pdf", b"%PDF-1.4\n".to_vec()),
+                FileHandle::from_bytes("clip.mp4", b"synthetic video".to_vec())
+                    .with_mime("video/mp4"),
+                FileHandle::from_bytes("Makefile", b"all:\n".to_vec()),
+                FileHandle::from_bytes("same.txt", b"one".to_vec()),
+                FileHandle::from_bytes("same.txt", b"two".to_vec()),
+            ],
+            Some(input),
+        );
+        settle(&mut rt);
+        let names: Vec<String> = rt
+            .state
+            .composer_files()
+            .iter()
+            .map(|file| file.name.clone())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "picked.png",
+                "notes.txt",
+                "brief.pdf",
+                "clip.mp4",
+                "Makefile",
+                "same.txt",
+                "same.txt"
+            ],
+            "one drop dispatches once and keeps distinct files with matching metadata"
+        );
+        let mimes: Vec<&str> = rt.state.composer_files().iter().map(|f| f.mime.as_str()).collect();
+        assert_eq!(
+            mimes,
+            [
+                "image/png",
+                "application/octet-stream",
+                "application/pdf",
+                "video/mp4",
+                "application/octet-stream",
+                "application/octet-stream",
+                "application/octet-stream"
+            ]
+        );
+        assert!(rt.state.composer_files().iter().all(|f| f.status == AttachmentStatus::Ready));
+        let picked = rt.state.composer_files()[0].clone();
+        wait_thumbnail(&picked);
+        settle(&mut rt);
+        assert!(live(&rt, &format!("conv-att-thumb-{}", picked.id)));
+
+        // A native path drop is dispatched once per drop. A later drop of the same path is a
+        // separate intentional attachment (the file may have changed), and drops over existing
+        // chips on the composer card work too.
+        let before = rt.state.composer_files().len();
+        let input = drop_point(&rt, "conv-composer-input-wrap");
+        rt.drop_files(vec![fixture.clone()], Some(input));
+        settle(&mut rt);
+        assert_eq!(rt.state.composer_files().len(), before + 1);
+        let dropped = rt.state.composer_files().last().unwrap().clone();
+        wait_thumbnail(&dropped);
+        settle(&mut rt);
+        rt.drop_files(vec![fixture.clone()], Some(drop_point(&rt, "conv-composer-card")));
+        settle(&mut rt);
+        assert_eq!(rt.state.composer_files().len(), before + 2);
+        rt.drop_file_handles(
+            vec![FileHandle::from_bytes("strip.txt", b"strip".to_vec())],
+            Some(drop_point(&rt, "conv-attachments")),
+        );
+        settle(&mut rt);
+        assert_eq!(rt.state.composer_files().len(), before + 3);
+
+        // A plain-text drop still reaches the focused input and is not consumed by the file
+        // drop target.
+        let before = rt.state.composer_files().len();
+        let input = drop_point(&rt, "conv-composer-input-wrap");
+        rt.drop_text("plain drop text", Some(input));
+        settle(&mut rt);
+        assert!(rt.state.composer.text.contains("plain drop text"));
+        assert_eq!(rt.state.composer_files().len(), before);
+
+        // Observing another client's thread refuses drops.
+        rt.update(|s, _| s.conversation.observing = true);
+        settle(&mut rt);
+        let input = drop_point(&rt, "conv-composer-input-wrap");
+        rt.drop_file_handles(
+            vec![FileHandle::from_bytes("blocked.txt", b"no".to_vec())],
+            Some(input),
+        );
+        rt.drop_files(vec![fixture.clone()], Some(input));
+        settle(&mut rt);
+        assert_eq!(rt.state.composer_files().len(), before);
+        rt.update(|s, _| s.conversation.observing = false);
+        settle(&mut rt);
+
+        // New conversation: the whole composer, including its text input and attachment strip,
+        // takes drops; a pending launch refuses new files and plain text still reaches the input.
+        let mut hero_state = AppState::demo();
+        hero_state.open_new_conversation();
+        let mut hero = Runtime::new(hero_state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut hero);
+        let hero_input = drop_point(&hero, "hero-input");
+        hero.drop_files(vec![fixture.clone()], Some(hero_input));
+        settle(&mut hero);
+        assert_eq!(hero.state.composer_files().len(), 1);
+        let hero_picked = hero.state.composer_files()[0].clone();
+        wait_thumbnail(&hero_picked);
+        settle(&mut hero);
+        assert!(live(&hero, &format!("conv-att-thumb-{}", hero_picked.id)));
+        hero.drop_file_handles(
+            vec![FileHandle::from_bytes("strip.txt", b"strip".to_vec())],
+            Some(drop_point(&hero, "conv-attachments")),
+        );
+        settle(&mut hero);
+        assert_eq!(hero.state.composer_files().len(), 2);
+        let hero_input = drop_point(&hero, "hero-input");
+        focus(&mut hero, hero_input);
+        hero.drop_text("hero plain text", Some(hero_input));
+        settle(&mut hero);
+        assert!(hero.state.shell.launch_prompt.text.contains("hero plain text"));
+        assert_eq!(hero.state.composer_files().len(), 2);
+        hero.update(|s, _| s.shell.launch_pending = true);
+        settle(&mut hero);
+        let hero_input = drop_point(&hero, "hero-input");
+        hero.drop_file_handles(
+            vec![FileHandle::from_bytes("late.txt", b"late".to_vec())],
+            Some(hero_input),
+        );
+        hero.drop_files(vec![fixture.clone()], Some(hero_input));
+        settle(&mut hero);
+        assert_eq!(hero.state.composer_files().len(), 2);
+
+        // Bots: the chat composer takes drops over its text input and existing chips, scopes them
+        // to the selected bot, previews images, keeps plain text drops and refuses a disabled bot.
+        let mut bot_state = AppState::demo();
+        bot_state.tab = Tab::Bots;
+        bot_state.bots.selected_bot_id = Some("assistant".into());
+        let mut bot = Runtime::new(bot_state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut bot);
+        let bot_input = drop_point(&bot, "bot-composer-input");
+        bot.drop_files(vec![fixture.clone()], Some(bot_input));
+        settle(&mut bot);
+        assert_eq!(bot.state.composer_files().len(), 1);
+        let bot_picked = bot.state.composer_files()[0].clone();
+        wait_thumbnail(&bot_picked);
+        settle(&mut bot);
+        assert!(live(&bot, &format!("conv-att-thumb-{}", bot_picked.id)));
+        bot.drop_file_handles(
+            vec![FileHandle::from_bytes("strip.txt", b"strip".to_vec())],
+            Some(drop_point(&bot, "conv-attachments")),
+        );
+        settle(&mut bot);
+        assert_eq!(bot.state.composer_files().len(), 2);
+        let bot_input = drop_point(&bot, "bot-composer-input");
+        focus(&mut bot, bot_input);
+        bot.drop_text("bot plain text", Some(bot_input));
+        settle(&mut bot);
+        assert!(bot.state.bots.composer.text.contains("bot plain text"));
+        assert_eq!(bot.state.composer_files().len(), 2);
+        bot.update(|s, _| s.select_bot("catwalk"));
+        settle(&mut bot);
+        assert!(bot.state.composer_files().is_empty(), "another bot has no attachment");
+        let catwalk_input = drop_point(&bot, "bot-composer-input");
+        bot.drop_file_handles(
+            vec![FileHandle::from_bytes("catwalk.txt", b"cat".to_vec())],
+            Some(catwalk_input),
+        );
+        settle(&mut bot);
+        assert_eq!(bot.state.composer_files().len(), 1);
+        bot.update(|s, _| s.select_bot("assistant"));
+        settle(&mut bot);
+        assert_eq!(bot.state.composer_files()[0].name, bot_picked.name);
+        bot.update(|s, _| {
+            s.bots
+                .bots
+                .iter_mut()
+                .find(|b| b.id == "assistant")
+                .unwrap()
+                .enabled = false;
+        });
+        settle(&mut bot);
+        let bot_input = drop_point(&bot, "bot-composer-input");
+        bot.drop_file_handles(
+            vec![FileHandle::from_bytes("disabled.txt", b"no".to_vec())],
+            Some(bot_input),
+        );
+        settle(&mut bot);
+        assert_eq!(bot.state.composer_files().len(), 2);
+
+        let _ = std::fs::remove_file(&fixture);
+    }
+
+    #[test]
+    fn attachment_picker_works_in_thread_hero_and_bots() {
+        use rune::FileHandle;
+
+        // Thread composer paperclip.
+        let mut thread = desk();
+        thread.click("conv-attach-btn");
+        settle(&mut thread);
+        thread
+            .resolve_file_dialog_handles(Some(vec![FileHandle::from_bytes(
+                "thread.txt",
+                b"thread".to_vec(),
+            )]))
+            .expect("answer thread picker");
+        settle(&mut thread);
+        assert_eq!(thread.state.composer_files().last().unwrap().name, "thread.txt");
+        thread.click("conv-attach-btn");
+        settle(&mut thread);
+        thread.resolve_file_dialog_handles(None).expect("cancel thread picker");
+        settle(&mut thread);
+        assert_eq!(thread.state.composer_files().len(), 1);
+
+        // New conversation composer paperclip.
+        let mut state = AppState::demo();
+        state.open_new_conversation();
+        let mut hero = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut hero);
+        hero.click("hero-attach");
+        settle(&mut hero);
+        hero.resolve_file_dialog_handles(Some(vec![FileHandle::from_bytes(
+            "hero.txt",
+            b"hero".to_vec(),
+        )]))
+        .expect("answer hero picker");
+        settle(&mut hero);
+        assert_eq!(hero.state.composer_files().last().unwrap().name, "hero.txt");
+
+        // Bot composer paperclip.
+        let mut bot_state = AppState::demo();
+        bot_state.tab = Tab::Bots;
+        bot_state.bots.selected_bot_id = Some("assistant".into());
+        let mut bot = Runtime::new(bot_state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut bot);
+        bot.click("bot-attach-btn");
+        settle(&mut bot);
+        bot.resolve_file_dialog_handles(Some(vec![FileHandle::from_bytes(
+            "bot.txt",
+            b"bot".to_vec(),
+        )]))
+        .expect("answer bot picker");
+        settle(&mut bot);
+        assert_eq!(bot.state.composer_files().last().unwrap().name, "bot.txt");
+        bot.click("bot-attach-btn");
+        settle(&mut bot);
+        bot.resolve_file_dialog_handles(None).expect("cancel bot picker");
+        settle(&mut bot);
+        assert_eq!(bot.state.composer_files().len(), 1);
+        assert!(bot.state.shell.feedback.is_none(), "cancellation stays silent");
     }
 
     /// A phone at 390×844 with a long model name, idle and then working.
