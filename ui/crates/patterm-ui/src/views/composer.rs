@@ -1691,6 +1691,28 @@ mod tests {
         settle(&mut rt);
         assert_color(center_pixel(&mut rt, &format!("conv-att-thumb-{}", dropped.id)), green);
 
+        // A picked path-backed image decodes on the cache worker from the local file.
+        let orange = [255, 128, 0, 255];
+        let path = std::env::temp_dir().join(format!(
+            "patterm-composer-thumb-{}.png",
+            crate::state::uuid::new_v4()
+        ));
+        std::fs::write(&path, rgba_png(orange)).expect("write synthetic fixture");
+        rt.update(|s, _| {
+            s.add_attachment(
+                rune::FileHandle::from_path(path.clone()).with_mime("image/png"),
+            );
+        });
+        settle(&mut rt);
+        let picked_path = rt.state.conversation.attachments.last().unwrap().clone();
+        wait_thumbnail(&picked_path);
+        settle(&mut rt);
+        assert_color(
+            center_pixel(&mut rt, &format!("conv-att-thumb-{}", picked_path.id)),
+            orange,
+        );
+        let _ = std::fs::remove_file(&path);
+
         // Switching threads keeps the thumbnail with its own draft and shows none in the other.
         rt.update(|s, _| s.select_session("sess_review"));
         settle(&mut rt);
