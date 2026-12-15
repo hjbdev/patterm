@@ -98,6 +98,10 @@ both. If your server has a password, sign in once more after updating from the
 old web window. The app keeps that sign-in in the system keyring, such as GNOME
 Keyring or KWallet. Without a keyring you sign in each time you open the app.
 
+The app updates with the Patterm install on this machine. If it opens a server
+on another machine, update that server separately. Pairing hosts doesn't change
+which interface opens.
+
 The native app doesn't do everything the web window did yet. It shows no system
 notifications and no unread badge on its icon, so use the browser if you rely on
 alerts. It also has no voice calls or project logo upload, forgets the sidebar
