@@ -1659,6 +1659,10 @@ impl AppState {
                     self.retry_at = None;
                     if changed {
                         self.sync_from_held_workbench();
+                    } else {
+                        // A Current reply still advances the post-ack generation; let an
+                        // acknowledged rename settle from an authoritative snapshot it pins.
+                        self.palette_reconcile_renames();
                     }
                     self.finish_workbench_rebind();
                     if self.workbench_fetch_dirty && self.conn == ConnState::Live {

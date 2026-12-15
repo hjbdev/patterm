@@ -1543,7 +1543,16 @@ impl AppState {
             let keep = match &rename.target {
                 RenameTarget::Session { session_id, .. } => {
                     match self.authoritative_session_title(session_id) {
-                        Some(title) if title == rename.requested_name => false,
+                        Some(title) if title == rename.requested_name => {
+                            if let Some(session) = self
+                                .sessions
+                                .iter_mut()
+                                .find(|session| session.id == *session_id)
+                            {
+                                session.title = title;
+                            }
+                            false
+                        }
                         Some(title)
                             if rename.acked
                                 && (title != rename.previous_name
@@ -1575,7 +1584,16 @@ impl AppState {
                 }
                 RenameTarget::Process { process_id } => {
                     match self.authoritative_process_name(process_id) {
-                        Some(name) if name == rename.requested_name => false,
+                        Some(name) if name == rename.requested_name => {
+                            if let Some(process) = self
+                                .processes
+                                .iter_mut()
+                                .find(|process| process.id == *process_id)
+                            {
+                                process.name = name;
+                            }
+                            false
+                        }
                         Some(name)
                             if rename.acked
                                 && (name != rename.previous_name
@@ -4909,6 +4927,134 @@ mod sidebar_view_tests {
         app.sync_from_held_workbench();
         assert_eq!(app.processes[0].name, "Build");
         assert!(app.nav.palette.pending_renames.is_empty());
+    }
+
+    #[test]
+    fn acked_rename_settles_on_dirty_current_reply_while_fetch_in_flight() {
+        use patterm_protocol::workbench::{WorkbenchRead, WorkbenchSnapshot};
+        let snapshot = |title: &str, version: u64| {
+            let project = serde_json::json!({
+                "project": {
+                    "id": "workstation:proj_remote", "name": "Remote", "path": "/srv/remote",
+                    "kind": "workspace", "snoozedUntil": null, "contextRevision": 0,
+                    "host": "workstation", "hostId": "host_original"
+                },
+                "projectSessions": [{
+                    "id": "workstation:session_1",
+                    "parentId": null,
+                    "processId": "workstation:process_7",
+                    "processStatus": "running",
+                    "sessionRole": "agent",
+                    "resumeStatus": "resumable",
+                    "activity": "idle",
+                    "backgroundTasks": 0,
+                    "startedAt": "2026-12-15T09:00:00Z",
+                    "exitedAt": null,
+                    "title": title,
+                    "harness": "claude",
+                    "host": "workstation"
+                }],
+                "processes": [], "worktrees": [], "timers": []
+            });
+            WorkbenchRead::Snapshot {
+                epoch: "e1".into(),
+                version,
+                snapshot: WorkbenchSnapshot {
+                    projects: vec![serde_json::from_value(project).unwrap()],
+                    harnesses: Vec::new(),
+                    sidebar_state: Default::default(),
+                    terminal_available: false,
+                },
+            }
+        };
+        let mut app = AppState::live();
+        app.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        app.conn = ConnState::Live;
+        let mut held = None;
+        crate::state::workbench::apply_read(&mut held, snapshot("Old", 1));
+        app.held_workbench = held;
+        app.sync_from_held_workbench();
+        assert!(app.open_agent_rename("workstation:session_1"));
+        let draft = app.nav.palette.rename_draft.clone().expect("draft");
+        let command = app
+            .prepare_session_rename(&draft, "New")
+            .unwrap()
+            .expect("request");
+        let id = match command {
+            NetCommand::HttpPut { id, .. } => id,
+            other => panic!("expected PUT, got {other:?}"),
+        };
+        let mut held = app.held_workbench.take();
+        crate::state::workbench::apply_read(&mut held, snapshot("Old", 2));
+        app.held_workbench = held;
+        app.sync_from_held_workbench();
+        assert_eq!(app.sessions[0].title, "New");
+
+        // A workbench fetch is already in flight when the acknowledgement arrives: the
+        // post-ack sync only marks dirty and keeps generation N.
+        app.workbench_generation = 5;
+        app.workbench_fetch_in_flight = true;
+        app.workbench_fetch_dirty = false;
+        app.palette_on_reply(
+            &id,
+            true,
+            Some(serde_json::json!({ "name": "New" })),
+            None,
+        );
+        assert_eq!(app.workbench_generation, 5);
+        assert!(app.workbench_fetch_in_flight);
+        assert!(app.workbench_fetch_dirty);
+        assert!(app.nav.palette.pending_renames[0].acked);
+
+        // Another client reverts B -> A in an authoritative snapshot before fetch N lands.
+        let mut held = app.held_workbench.take();
+        crate::state::workbench::apply_read(&mut held, snapshot("Old", 3));
+        app.held_workbench = held;
+        app.sync_from_held_workbench();
+        assert_eq!(app.sessions[0].title, "New");
+        assert_eq!(app.nav.palette.pending_renames.len(), 1);
+
+        let mut rt = rune::Runtime::new(
+            app,
+            crate::views::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        let current = serde_json::json!({ "epoch": "e1", "version": 3, "current": true });
+        rt.update(|state, tx| {
+            state.on_net_event(
+                crate::net::NetEvent::RpcReply {
+                    id: "workbench:5".into(),
+                    ok: true,
+                    result: Some(current.clone()),
+                    error: None,
+                },
+                tx,
+            );
+        });
+        // Fetch N's Current advances nothing yet; it queues dirty fetch N+1.
+        assert_eq!(rt.state.sessions[0].title, "New");
+        assert_eq!(rt.state.nav.palette.pending_renames.len(), 1);
+        assert_eq!(rt.state.workbench_generation, 6);
+        assert!(rt.state.workbench_fetch_in_flight);
+        rt.update(|state, tx| {
+            state.on_net_event(
+                crate::net::NetEvent::RpcReply {
+                    id: "workbench:6".into(),
+                    ok: true,
+                    result: Some(current.clone()),
+                    error: None,
+                },
+                tx,
+            );
+        });
+        // Dirty fetch N+1 is Current too (no changed sync), but its later generation
+        // settles the acknowledged overlay and restores the authoritative title.
+        assert_eq!(rt.state.sessions[0].title, "Old");
+        assert!(rt.state.nav.palette.pending_renames.is_empty());
     }
 
     #[test]
