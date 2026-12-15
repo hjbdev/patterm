@@ -1933,7 +1933,7 @@ fn split_half(h: &PatchHunk, line: Option<usize>, side: kdiff::Side, gutter: f32
 
 /// A section's floating actions (`.tool-section-actions`), shown on hover (always on phones).
 fn section_actions(actions: El, ctx: &Ctx<'_>) -> El {
-    let a = actions.mt(4.0).mr(4.0).hover_alone();
+    let a = actions.mt(4.0).mr(4.0);
     if ctx.mobile {
         a
     } else {
@@ -1968,10 +1968,7 @@ fn text_action(key: String, label: &str) -> El {
 
 /// Copy action that shows on its section's hover (always on touch screens).
 fn copy_action(key: String, content: String, label: &str, ctx: &Ctx<'_>) -> El {
-    let b = copy_button(ctx, key, content, label)
-        .mt(4.0)
-        .mr(4.0)
-        .hover_alone();
+    let b = copy_button(ctx, key, content, label).mt(4.0).mr(4.0);
     if ctx.mobile {
         b
     } else {
@@ -2673,7 +2670,7 @@ fn footer(
     let c = theme::c();
     let time = created_at.map(message_time).filter(|t| !t.is_empty());
     let copy =
-        copy_button(ctx, format!("{key}-copy"), copy_text.to_owned(), "Copy message").hover_alone();
+        copy_button(ctx, format!("{key}-copy"), copy_text.to_owned(), "Copy message");
     let mut bits: Vec<El> = Vec::new();
     if let Some(t) = time {
         bits.push(

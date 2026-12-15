@@ -3609,6 +3609,75 @@ mod verification {
     }
 
     #[test]
+    fn message_copy_stays_shown_under_the_pointer_and_copies_once() {
+        use patterm_protocol::conversation::Role;
+        let mut rt = demo_rt(1280.0, 800.0);
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.update(|s, _| {
+            s.messages = [("ask", Role::User), ("answer", Role::Assistant)].map(|(id, role)| crate::state::ChatRow {
+                id: id.into(), role, text: format!("The {id}"),
+                created_at: Some("2026-01-01T10:00:00Z".into()), ..Default::default()
+            }).into();
+        });
+        settle(&mut rt);
+        for id in ["ask", "answer"] {
+            let copy = rt.elements().into_iter()
+                .filter_map(|e| e.key.filter(|k| k.contains(id) && k.ends_with("-copy")))
+                .next().unwrap_or_else(|| panic!("{id} copy"));
+            let footer = copy.strip_suffix("-copy").unwrap();
+            let shown = |rt: &Runtime<AppState>| find_live(rt, footer).expect("footer").opacity;
+            let hover = |rt: &mut Runtime<AppState>, x: f32, y: f32| {
+                rt.pointer_move(x, y);
+                frames(rt, 30);
+            };
+            hover(&mut rt, 5.0, 5.0);
+            assert_eq!(shown(&rt), 0.0, "{id}: hidden until hovered");
+            let [fx, fy, fw, fh] = find_live(&rt, footer).unwrap().rect;
+            hover(&mut rt, fx + fw * 0.5, fy + fh * 0.5);
+            assert_eq!(shown(&rt), 1.0, "{id}: shown over the message");
+            let [x, y, w, h] = find_live(&rt, &copy).unwrap().rect;
+            hover(&mut rt, x + w * 0.5, y + h * 0.5);
+            assert_eq!(shown(&rt), 1.0, "{id}: shown over Copy");
+            clipboard.set_text("before");
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            frames(&mut rt, 30);
+            assert_eq!(clipboard.text().unwrap().as_str(), format!("The {id}"));
+            assert_eq!(shown(&rt), 1.0, "{id}: still shown after copying");
+            hover(&mut rt, 5.0, 5.0);
+            assert_eq!(shown(&rt), 0.0, "{id}: hidden again");
+            for _ in 0..200 {
+                send_key(&mut rt, Key::Tab);
+                if find_live(&rt, &copy).unwrap().focused { break; }
+            }
+            assert!(find_live(&rt, &copy).unwrap().focus_visible, "{id}: Tab reaches Copy");
+            assert_eq!(shown(&rt), 1.0, "{id}: shown for keyboard focus");
+        }
+
+        // The Copy that floats over an open command behaves the same.
+        rt.update(|s, _| {
+            s.messages = vec![crate::state::ChatRow {
+                id: "run".into(), kind: patterm_protocol::conversation::MessageKind::Tool,
+                role: Role::Assistant, tool_command: Some("cargo test".into()), ..Default::default()
+            }];
+            for key in ["grp-run", "run"] { s.expanded_rows.insert(key.into()); }
+        });
+        settle(&mut rt);
+        let [x, y, w, h] = find_live(&rt, "copy-cmd-run").expect("command Copy").rect;
+        rt.pointer_move(x - 40.0, y + h * 0.5);
+        frames(&mut rt, 30);
+        assert_eq!(find_live(&rt, "copy-cmd-run").unwrap().opacity, 1.0);
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        frames(&mut rt, 30);
+        assert_eq!(find_live(&rt, "copy-cmd-run").unwrap().opacity, 1.0, "shown under the pointer");
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+        frames(&mut rt, 30);
+        assert_eq!(clipboard.text().unwrap().as_str(), "cargo test");
+    }
+
+    #[test]
     fn transcript_shows_jump_to_end_once_scrolled_up() {
         let mut rt = demo_rt(1280.0, 800.0);
         rt.update(|s, _| {
