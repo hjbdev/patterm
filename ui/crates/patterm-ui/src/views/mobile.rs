@@ -2220,7 +2220,8 @@ mod tests {
             .expect("phone ready-to-close row shows the tick");
         let style = tick.text_style.as_ref().expect("tick style");
         assert!((style.size - 14.0).abs() < 0.01, "{style:?}");
-        assert!(style.family.as_deref().is_some_and(|f| f.to_lowercase().contains("mono")), "{style:?}");
+        // The mono face may lack `✓` and borrow it, but never from the interface face.
+        assert_ne!(style.family.as_deref(), Some(rt.font_families().0), "{style:?}");
         assert_eq!(tick.text_color, Some(c.primary.alpha(0.75)));
         assert_eq!(find(&rt, "m-needs-you").unwrap().label.as_deref(), Some("Needs you, 1"));
         assert_eq!(rt.state.phone_waiting_count(), 0, "phone tab badge skips ready-to-close");

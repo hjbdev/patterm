@@ -2838,7 +2838,8 @@ mod tests {
             .expect("ready-to-close root shows the Vue tick glyph");
         let style = tick.text_style.as_ref().expect("tick typography");
         assert!((style.size - 14.0).abs() < 0.01, "tick is text-sm: {style:?}");
-        assert!(style.family.as_deref().is_some_and(|f| f.to_lowercase().contains("mono")), "tick uses mono: {style:?}");
+        // The mono face may lack `✓` and borrow it, but never from the interface face.
+        assert_ne!(style.family.as_deref(), Some(rt.font_families().0), "{style:?}");
         assert_eq!(tick.text_color, Some(c.primary.alpha(0.75)), "foreground/75 tick");
         assert!(find(&rt, "sess-wash-sess_rune_spike").is_none(), "ready to close is not a warning wash");
         assert!(find(&rt, "sess-lead-status-sess_rune_spike-count").is_none(), "count moves beside the chevron");

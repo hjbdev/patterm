@@ -27,7 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The time and Copy button under a Rune message, and the buttons that float over commands and diffs, no longer vanish when the pointer reaches them.
 - Images and videos sent in Rune conversations show as thumbnails and attachment chips, including those from paired hosts.
 - The Rune composer's working comet runs clockwise again, as in the web app, and its tail fades smoothly instead of in steps.
-- Rune's `@` menu lists the presets and installed harnesses of the paired host the agent runs on. It no longer offers this host's presets when the paired host is offline.
+- A Rune thread that is ready to close shows a tick in the sidebar, instead of counting as one that needs you. A thread waiting on your answer still shows a yellow question mark.
+- Rune's `@` menu lists the presets and installed harnesses of the paired host the agent runs on, read each time you open it. It no longer offers this host's presets when the paired host is offline.
 - Queued prompts and collapsed tool calls in Rune keep to one line when their text has several. Opening or copying a tool call still gives the whole command.
 
 ## [0.9.0-beta.5] - 2026-12-15
