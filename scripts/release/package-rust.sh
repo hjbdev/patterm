@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Stages a Linux release tarball for the Rust server, host, shell and MCP
-# helper, plus the current renderer build. It packages existing artefacts
-# only: it never downloads, builds, signs, uploads or installs anything.
+# Stages a Linux release tarball for the Rust server, host and MCP helper, the
+# native Rune desktop app and the browser renderer build. It packages existing
+# artefacts only: it never downloads, builds, signs, uploads or installs anything.
 # Usage: package-rust.sh --version VERSION --arch x64|arm64 --repo OWNER/NAME --out DIR [--root DIR] [--commit SHA]
 set -euo pipefail
 
@@ -41,10 +41,15 @@ BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 DIRTY=false
 if [[ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null || true)" ]]; then DIRTY=true; fi
 
-BINARIES=(patterm-server patterm-host patterm-shell patterm-mcp)
+# The desktop app builds in its own workspace, so it has its own target directory.
+BINARIES=(patterm-server patterm-host patterm-ui patterm-mcp)
+built() {
+  case "$1" in patterm-ui) printf 'ui/target/release/%s' "$1" ;; *) printf 'target/release/%s' "$1" ;; esac
+}
 for name in "${BINARIES[@]}"; do
-  [[ -f "$ROOT/target/release/$name" ]] || fail "missing target/release/$name; build the Rust binaries first"
-  [[ -x "$ROOT/target/release/$name" ]] || fail "target/release/$name is not executable"
+  binary="$(built "$name")"
+  [[ -f "$ROOT/$binary" ]] || fail "missing $binary; build the Rust binaries first"
+  [[ -x "$ROOT/$binary" ]] || fail "$binary is not executable"
 done
 for file in dist/renderer/index.html LICENSE THIRD_PARTY_NOTICES.md scripts/release/minisign.pub \
   scripts/release/install-rust.sh scripts/release/patterm-rust.sh; do
@@ -98,7 +103,7 @@ cp -a "$ROOT/dist/renderer" "$STAGE/dist/"
 special="$(find "$STAGE/dist/renderer" ! -type f ! -type d -print -quit)"
 [[ -z "$special" ]] || fail "the staged renderer contains an unsupported member: $special"
 for name in "${BINARIES[@]}"; do
-  install -m 0755 "$ROOT/target/release/$name" "$STAGE/target/release/$name"
+  install -m 0755 "$ROOT/$(built "$name")" "$STAGE/target/release/$name"
 done
 install -m 0644 "$ROOT/LICENSE" "$STAGE/LICENSE"
 install -m 0644 "$ROOT/THIRD_PARTY_NOTICES.md" "$STAGE/THIRD_PARTY_NOTICES.md"

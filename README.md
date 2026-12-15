@@ -85,8 +85,27 @@ Install and sign in to the agent CLIs you want to use separately. Add a project
 folder, then use **+** to open a new conversation (or Ctrl+N in the desktop
 app and installed browser app). Choose a CLI, project and
 model, attach files if needed, and send the first message. Linux releases ship
-the native Rust binaries and desktop shell (using the system WebKitGTK); check
-for updates in Settings › About.
+the native Rust server and Rune desktop app. To update, open Patterm in the
+browser and go to Settings › About, because the Linux app has no update controls
+yet. Reopen the app afterwards.
+
+On Linux, `patterm` and the Patterm desktop entry open the native Rune app. The
+browser at `http://localhost:8787` still opens Vue. The app needs libxkbcommon
+and either Wayland or X11, and no longer uses WebKitGTK. It opens the server on
+this machine unless `~/.config/patterm-shell/config.json` names another, such as
+`{"server_url": "https://patterm.example.com/"}`. `PATTERM_SERVER_URL` overrides
+both. If your server has a password, sign in once more after updating from the
+old web window. The app keeps that sign-in in the system keyring, such as GNOME
+Keyring or KWallet. Without a keyring you sign in each time you open the app.
+
+The app updates with the Patterm install on this machine. If it opens a server
+on another machine, update that server separately. Pairing hosts doesn't change
+which interface opens.
+
+The native app doesn't do everything the web window did yet. It shows no system
+notifications and no unread badge on its icon, so use the browser if you rely on
+alerts. It also has no voice calls or project logo upload, forgets the sidebar
+width when it closes, and says nothing if a link can't open.
 
 For Antigravity, install the [official CLI](https://antigravity.google/docs/install/)
 and run `agy acp --login` on the machine hosting Patterm, then choose

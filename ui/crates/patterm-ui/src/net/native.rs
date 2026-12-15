@@ -26,6 +26,9 @@ use super::{
 
 #[path = "schedule.rs"]
 mod schedule;
+#[cfg(not(target_os = "android"))]
+#[path = "saved_session.rs"]
+mod saved_session;
 
 use schedule::GetScheduler;
 
@@ -127,9 +130,9 @@ struct SharedHttp {
     http: reqwest::Client,
     sink: EventSink,
     timings: Timings,
-    /// The session cookie for this server, restored from the Keystore on Android. It is kept
-    /// here rather than in reqwest's jar so HTTP and the WebSocket share one value and can
-    /// forget it, on `401` or a cleared `Set-Cookie`, in one place.
+    /// The session cookie for this server, restored from the Android Keystore or the desktop
+    /// keyring. Kept here, not in reqwest's jar, so HTTP and the WebSocket share and forget it
+    /// together.
     cookie: Mutex<Option<String>>,
     auth: tokio::sync::watch::Sender<()>,
     /// Queued and running `GET`s. Locked only for bookkeeping, never across an await or a sink call.
@@ -220,6 +223,18 @@ impl SharedHttp {
     }
 }
 
+/// How long the keyring may take before the sign-in form is shown.
+const RESTORE_GRACE: Duration = Duration::from_millis(500);
+
+/// The saved session, once its read finishes. Cancelling leaves the read running.
+async fn read_back(
+    reading: &mut Option<tokio::task::JoinHandle<Option<String>>>,
+) -> Option<String> {
+    let found = reading.as_mut()?.await;
+    *reading = None;
+    found.ok().flatten()
+}
+
 async fn run_loop(
     server_url: String,
     mut rx: UnboundedReceiver<(u64, NetCommand)>,
@@ -229,29 +244,43 @@ async fn run_loop(
 ) {
     let origin = origin_of(&server_url);
     let ws_url = ws_url_of(&server_url);
-    let redirect_origin = origin.clone();
-    let http = reqwest::Client::builder()
-        // Never hand the session to another origin, and never follow a redirect that would.
-        .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-            if attempt.previous().len() >= 10 {
-                return attempt.error(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "too many redirects",
-                ));
-            }
-            if same_origin(&redirect_origin, attempt.url()) {
-                attempt.follow()
-            } else {
-                attempt.error(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "refused a redirect off the server origin",
-                ))
-            }
-        }))
-        .timeout(Duration::from_secs(15))
-        .build()
-        .expect("reqwest client");
-    let restored = load_persisted_cookie(&origin);
+    let http_client = || {
+        let redirect_origin = origin.clone();
+        reqwest::Client::builder()
+            // Never hand the session to another origin, and never follow a redirect that would.
+            .redirect(reqwest::redirect::Policy::custom(move |attempt| {
+                if attempt.previous().len() >= 10 {
+                    return attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "too many redirects",
+                    ));
+                }
+                if same_origin(&redirect_origin, attempt.url()) {
+                    attempt.follow()
+                } else {
+                    attempt.error(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refused a redirect off the server origin",
+                    ))
+                }
+            }))
+            .timeout(Duration::from_secs(15))
+    };
+    let http = http_client().build();
+    // A system store with no readable certificate fails the build; the bundled roots still work.
+    #[cfg(not(target_os = "android"))]
+    let http = http.or_else(|_| http_client().tls_built_in_native_certs(false).build());
+    let http = http.expect("reqwest client");
+    #[cfg(target_os = "android")]
+    let restored = crate::android::load_cookie(&origin);
+    // The keyring can ask to be unlocked, so it is read only once the server wants a sign-in.
+    #[cfg(not(target_os = "android"))]
+    let restored = None;
+    #[cfg(not(target_os = "android"))]
+    let saved = saved_session::SavedSession::new(origin.clone());
+    #[cfg(not(target_os = "android"))]
+    let mut unread = Some(saved.clone());
+    let mut restoring: Option<tokio::task::JoinHandle<Option<String>>> = None;
     let shared = std::sync::Arc::new(SharedHttp {
         #[cfg(target_os = "android")]
         launch,
@@ -264,6 +293,18 @@ async fn run_loop(
         cookie: Mutex::new(restored),
         gets: Mutex::new(GetScheduler::default()),
     });
+
+    // Keeps the keyring in step with each sign-in, rotation and expiry, in order.
+    #[cfg(not(target_os = "android"))]
+    {
+        let (shared, saved) = (shared.clone(), saved.clone());
+        let mut changes = shared.auth.subscribe();
+        tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                saved.save(shared.cookie_header()).await;
+            }
+        });
+    }
 
     // One background writer keeps Keystore and disk work off the UI and socket threads.
     // If workbench updates arrive faster than storage, only the newest summary matters.
@@ -307,14 +348,43 @@ async fn run_loop(
         };
         match probe {
             Ok(Some(session)) if session.password_set && !session.signed_in => {
+                // A sign-in made since launch is newer than the saved one.
+                if sent.is_some() {
+                    restoring = None;
+                }
+                #[cfg(not(target_os = "android"))]
+                if let Some(saved) = unread.take()
+                    && sent.is_none()
+                {
+                    restoring = Some(tokio::spawn(async move { saved.load().await }));
+                }
                 // A saved cookie the server no longer accepts has expired or been revoked.
                 if !shared.replace_cookie(sent.as_deref(), None) {
                     continue;
                 }
-                (sink)(NetEvent::AuthRequired {
-                    detail: "Sign in to connect to Patterm".to_owned(),
-                });
-                while let Some((_, cmd)) = rx.recv().await {
+                // An unlocked keyring answers at once, without flashing the sign-in form. A
+                // locked one can wait on its prompt for minutes, so the form is shown meanwhile.
+                let mut cookie = tokio::time::timeout(RESTORE_GRACE, read_back(&mut restoring))
+                    .await
+                    .ok()
+                    .flatten();
+                if cookie.is_none() {
+                    (sink)(NetEvent::AuthRequired {
+                        detail: "Sign in to connect to Patterm".to_owned(),
+                    });
+                }
+                while cookie.is_none() {
+                    let cmd = tokio::select! {
+                        biased;
+                        cmd = rx.recv() => cmd,
+                        found = read_back(&mut restoring), if restoring.is_some() => {
+                            cookie = found;
+                            continue;
+                        }
+                    };
+                    let Some((_, cmd)) = cmd else {
+                        break;
+                    };
                     match cmd {
                         NetCommand::SignIn { password } => {
                             if let Some(new_cookie) = perform_sign_in(&shared, &password).await {
@@ -326,6 +396,10 @@ async fn run_loop(
                         NetCommand::Reconnect => break,
                         cmd => reject_unsent(cmd, &sink),
                     }
+                }
+                if cookie.is_some() {
+                    *shared.cookie.lock().unwrap_or_else(|e| e.into_inner()) = cookie;
+                    continue;
                 }
                 // Sign-in time is the user's, not the connection's.
                 connection_started = shared.timings.start();
@@ -1033,6 +1107,13 @@ fn parse_session_cookie(raw: &str) -> Option<SessionCookie<'_>> {
     }
 }
 
+/// Whether a stored value is exactly one session cookie that a request can carry.
+#[cfg(not(target_os = "android"))]
+fn is_session_cookie(raw: &str) -> bool {
+    matches!(parse_session_cookie(raw), Some(SessionCookie::Set(pair)) if pair == raw)
+        && HeaderValue::from_str(raw).is_ok()
+}
+
 fn session_cookie_from_headers(headers: &reqwest::header::HeaderMap) -> Option<String> {
     headers
         .get_all(SET_COOKIE)
@@ -1058,18 +1139,6 @@ fn same_origin_url(shared: &SharedHttp, url: &str) -> bool {
     reqwest::Url::parse(url)
         .map(|parsed| same_origin(&shared.origin, &parsed))
         .unwrap_or(false)
-}
-
-fn load_persisted_cookie(origin: &str) -> Option<String> {
-    #[cfg(target_os = "android")]
-    {
-        crate::android::load_cookie(origin)
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = origin;
-        None
-    }
 }
 
 #[cfg(test)]

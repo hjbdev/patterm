@@ -41,6 +41,20 @@ jobs:
       - uses: ./.github/actions/cache-typecheck
       - run: pnpm run check:ci
 
+  # The Linux desktop app. Releases build it optimised, for x64 and arm64.
+  build-linux-desktop:
+    # Gitea Actions also runs .github/workflows; its mirror must not.
+    if: github.server_url == 'https://github.com'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the native Rune desktop app
+        run: |
+          rustup update stable --no-self-update
+          cargo build --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui
+          ui/target/debug/patterm-ui --version # Loads, and opens no window.
+
   check-windows:
     # Gitea Actions also runs .github/workflows; its mirror must not.
     if: github.server_url == 'https://github.com'

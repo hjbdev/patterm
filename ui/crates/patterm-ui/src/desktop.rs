@@ -1,0 +1,202 @@
+//! How the native desktop app starts: which server it opens, the one window it keeps, and the
+//! flags that only print.
+
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use reqwest::Url;
+use rune::{App, AppSpec, Cx, El, Key, KeyEvent, Tx, col, text};
+use serde::Deserialize;
+
+use crate::components::forms::primary_button;
+use crate::ds::ty;
+use crate::theme;
+
+/// The server a default install runs on this machine (`PATTERM_PORT`).
+const LOCAL_SERVER: &str = "http://127.0.0.1:8787";
+const SERVER_ENV: &str = "PATTERM_SERVER_URL";
+const APP_ID: &str = "patterm";
+const INSTANCE_ID: &str = "com.patterm.Patterm";
+
+static SERVER: OnceLock<String> = OnceLock::new();
+static PROBLEM: OnceLock<String> = OnceLock::new();
+
+/// The server chosen by [`prepare`]. Demo and snapshot runs never choose one, so they show the
+/// local server without reading the person's settings.
+pub(crate) fn server_url() -> String {
+    SERVER
+        .get()
+        .cloned()
+        .unwrap_or_else(|| LOCAL_SERVER.to_owned())
+}
+
+/// Handles flags that only print. Returns true when the process should exit.
+pub(crate) fn print_info() -> bool {
+    match std::env::args_os()
+        .nth(1)
+        .as_ref()
+        .and_then(|arg| arg.to_str())
+    {
+        Some("--version" | "-V") => {
+            println!("{}", installed_version().as_deref().unwrap_or("unknown"));
+        }
+        Some("--help" | "-h") => println!(
+            "Usage: patterm-ui [--version]\n\n\
+             Opens the Patterm desktop window.\n\n\
+             The server comes from {SERVER_ENV}, then server_url in\n\
+             $XDG_CONFIG_HOME/patterm-shell/config.json, then {LOCAL_SERVER}."
+        ),
+        _ => return false,
+    }
+    true
+}
+
+/// An installed binary sits three levels below its release's BUILD file.
+fn installed_version() -> Option<String> {
+    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let build = std::fs::read_to_string(exe.ancestors().nth(3)?.join("BUILD")).ok()?;
+    build
+        .lines()
+        .find_map(|line| line.strip_prefix("version="))
+        .map(str::to_owned)
+}
+
+/// Chooses the server and claims the single window. Returns false when a running Patterm was
+/// brought forward instead. Exits after showing the problem when the choice is invalid, so a
+/// broken setting never connects to a different server.
+pub(crate) fn prepare() -> bool {
+    let explicit = std::env::var_os(SERVER_ENV)
+        .filter(|value| value.to_str().is_none_or(|text| !text.trim().is_empty()));
+    // A window for a server named at launch runs beside the everyday one.
+    let shares_window = explicit.is_none();
+    let server = match explicit {
+        Some(value) => value
+            .to_str()
+            .ok_or_else(|| "it is not valid text".to_owned())
+            .and_then(server_root)
+            .map_err(|why| format!("{SERVER_ENV} can't be used: {why}.")),
+        None => configured_server(),
+    };
+    match server {
+        Ok(server) => {
+            let _ = SERVER.set(server);
+        }
+        Err(problem) => {
+            eprintln!("patterm-ui: {problem}");
+            let _ = PROBLEM.set(problem);
+            show_problem();
+            std::process::exit(1);
+        }
+    }
+    !shares_window || rune::single_instance(INSTANCE_ID)
+}
+
+/// The settings file the previous desktop window used, so an existing choice carries over.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    server_url: Option<String>,
+}
+
+fn configured_server() -> Result<String, String> {
+    let path = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
+        .ok_or("The settings folder can't be found because HOME is not set.")?
+        .join("patterm-shell/config.json");
+    let shown = path.display();
+    let file: File = match std::fs::read(&path) {
+        Ok(bytes) => {
+            serde_json::from_slice(&bytes).map_err(|why| format!("{shown} is not valid: {why}."))?
+        }
+        Err(why) if why.kind() == ErrorKind::NotFound => File::default(),
+        Err(why) => return Err(format!("{shown} could not be read: {why}.")),
+    };
+    match file.server_url {
+        Some(url) => {
+            server_root(&url).map_err(|why| format!("server_url in {shown} can't be used: {why}."))
+        }
+        None => Ok(LOCAL_SERVER.to_owned()),
+    }
+}
+
+/// The server's origin, as its Origin check expects it. Any path, such as the `/experimental/`
+/// page the previous window could open, belongs to the browser app and is dropped.
+fn server_root(raw: &str) -> Result<String, String> {
+    let url = Url::parse(raw).map_err(|why| format!("it is not a URL ({why})"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("it must start with http:// or https://".to_owned());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("it must not contain a user name or password".to_owned());
+    }
+    Ok(url.origin().ascii_serialization())
+}
+
+fn show_problem() {
+    name_window();
+    App::new(AppSpec {
+        title: "Patterm",
+        size: (560.0, 320.0),
+        min_size: Some((320.0, 240.0)),
+        init: || (),
+        view: problem_view,
+        scenes: &[],
+        fonts: rune_theme_opencode::FONTS,
+        families: rune_theme_opencode::FAMILIES,
+        setup: None,
+        poll: None,
+        on_key: Some(|_: &mut (), ev: &KeyEvent, tx: &mut Tx| {
+            let close = ev.key == Key::Escape;
+            if close {
+                tx.quit();
+            }
+            close
+        }),
+    })
+    // However the window closes, the launch failed.
+    .on_quit(|_: &mut (), _: &mut Tx| std::process::exit(1))
+    .run();
+}
+
+fn problem_view(_: &(), cx: &mut Cx<()>) -> El {
+    let kit = theme::patterm_kit();
+    let c = theme::c();
+    cx.foreground(kit.c.text_base);
+    col()
+        .role("alert")
+        .w_full()
+        .h_full()
+        .fill(c.frame)
+        .center()
+        .gap(12.0)
+        .padding(24.0)
+        .child(
+            text("Patterm can’t open your server")
+                .font(ty::dialog_title())
+                .color(c.primary),
+        )
+        .child(
+            text(PROBLEM.get().cloned().unwrap_or_default())
+                .color(c.primary)
+                .wrap(),
+        )
+        .child(
+            text("Nothing was connected. Fix the setting, then open Patterm again.")
+                .color(c.text_muted)
+                .wrap(),
+        )
+        .child(primary_button(
+            "Close",
+            false,
+            |_: &mut ()| std::process::exit(1),
+            kit,
+        ))
+}
+
+/// Names the window for the desktop entry's `StartupWMClass`.
+pub(crate) fn name_window() {
+    rune::set_app_id(APP_ID);
+}

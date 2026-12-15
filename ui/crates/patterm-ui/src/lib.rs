@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+mod desktop;
 
 pub mod components;
 pub mod ds;
@@ -533,12 +535,24 @@ rune::android_main!(run_native);
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
+    #[cfg(not(target_os = "android"))]
+    if desktop::print_info() {
+        return;
+    }
     #[cfg(target_os = "android")]
     let demo_mode = false;
     #[cfg(not(target_os = "android"))]
     let demo_mode = std::env::args().any(|arg| {
         matches!(arg.as_str(), "--snap" | "--snap-all" | "--demo")
     });
+    #[cfg(not(target_os = "android"))]
+    {
+        // Demo and snapshot runs never read the person's settings, sign-in or running window.
+        if !demo_mode && !rune::is_headless() && !desktop::prepare() {
+            return;
+        }
+        desktop::name_window();
+    }
     let init = if demo_mode {
         AppState::demo
     } else {
@@ -547,14 +561,17 @@ pub fn run_native() {
     let app = App::new(app_spec(init))
         .compositor(TerminalCompositor::new())
         .on_focus(|s: &mut AppState, focused, tx| s.notifications_on_focus(focused, tx));
-    // Desktop Linux scrolls like a desktop app: wheel notches move at once instead of easing,
-    // and a touchpad follows the fingers without Rune's synthesized coast or edge rubber-band.
-    // Touchscreens keep their momentum, and notch distance stays Rune's default.
+    // On desktop Linux a touchpad follows the fingers without Rune's synthesized coast or edge
+    // rubber-band. Touchscreens keep their momentum. Wheel notches keep Rune's glide, since a
+    // 120 pt notch landing in one frame reads as stutter, but ease out only: the default
+    // ease-in holds the first visible movement back by several frames on a fast display.
     #[cfg(all(
         unix,
         not(any(target_os = "macos", target_os = "ios", target_os = "android"))
     ))]
-    let app = app.wheel_glide(false).trackpad_momentum(false);
+    let app = app
+        .trackpad_momentum(false)
+        .wheel_curve(rune::WheelCurve::CubicBezier(0.0, 0.0, 0.58, 1.0));
     let handle = app.handle();
     #[cfg(target_os = "android")]
     android::start_reader(handle.clone());
