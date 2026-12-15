@@ -1298,6 +1298,7 @@ impl AppState {
         complete_mention_in(edit, token, label);
         self.conversation.mention_active = 0;
         self.conversation.mention_dismissed_query = None;
+        self.ensure_mention_host_data();
     }
 
     /// The active `@` mention query when the popup should be shown (returns `None` when the
@@ -1327,15 +1328,14 @@ impl AppState {
             self.conversation.slash_dismissed_query = None;
             self.conversation.slash_active = 0;
         }
-        if current.is_some() {
-            self.ensure_mention_host_data();
-        }
+        self.ensure_mention_host_data();
     }
 
     /// Dismiss the inline `@` mention popup for the current `@query` token.
     pub fn dismiss_mentions(&mut self) {
         self.conversation.mention_dismissed_query = self.composer_mention_query();
         self.conversation.mention_active = 0;
+        self.ensure_mention_host_data();
     }
 
     /// `mentionLaunchers`: presets for the installed harnesses, in their saved order, then the

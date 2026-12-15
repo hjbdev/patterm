@@ -163,10 +163,9 @@ pub fn host_from_value(value: &str) -> Option<String> {
 pub struct MentionPresetsState {
     epoch: u32,
     hosts_checked: bool,
-    active_known: bool,
-    /// The mention target's host when presets were last ensured; changing it fences replies
-    /// still owed to the previous target.
-    active_host: Option<String>,
+    /// The paired host whose `@` menu is open. Opening one reads that host's presets again;
+    /// closing it or moving to another host fences replies still owed.
+    open_for: Option<String>,
     hosts: HashMap<String, MentionHostPresets>,
 }
 
@@ -179,6 +178,9 @@ struct MentionHostPresets {
     harnesses: Option<Vec<HarnessInstallation>>,
     presets_pending: bool,
     harnesses_pending: bool,
+    /// Loaded before this `@` menu opened: still shown, and read again once.
+    presets_stale: bool,
+    harnesses_stale: bool,
     presets_failed: bool,
     harnesses_failed: bool,
 }
@@ -187,8 +189,7 @@ impl MentionPresetsState {
     pub(crate) fn reset(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.hosts_checked = false;
-        self.active_known = false;
-        self.active_host = None;
+        self.open_for = None;
         self.hosts.clear();
     }
 
@@ -247,8 +248,7 @@ impl MentionPresetsState {
         Self {
             epoch: 0,
             hosts_checked: true,
-            active_known: false,
-            active_host: None,
+            open_for: None,
             hosts,
         }
     }
@@ -342,17 +342,20 @@ impl AppState {
         }
     }
 
-    /// Read the mention target host's presets and harnesses when live and missing. A local
-    /// target keeps the launch menu's existing settings reads.
+    /// Read the paired host's presets and harnesses when its `@` menu opens, and once per
+    /// opening: that host doesn't say when its presets change. What was loaded before stays
+    /// listed meanwhile. Safe to call on any change that may open, close or move the menu. A
+    /// local target keeps the launch menu's existing settings reads.
     pub(crate) fn ensure_mention_host_data(&mut self) {
-        let target = self.mention_target_host();
-        let changed = self.mention_hosts.active_known
-            && self.mention_hosts.active_host != target;
-        if !self.mention_hosts.active_known || changed {
-            self.mention_hosts.active_known = true;
-            self.mention_hosts.active_host = target.clone();
-            if changed {
-                self.invalidate_mention_requests();
+        let target = self
+            .mention_target_host()
+            .filter(|_| self.active_mention_query().is_some());
+        if self.mention_hosts.open_for != target {
+            self.invalidate_mention_requests();
+            self.mention_hosts.open_for = target.clone();
+            if let Some(entry) = target.as_ref().and_then(|host| self.mention_hosts.hosts.get_mut(host)) {
+                entry.presets_stale = true;
+                entry.harnesses_stale = true;
             }
         }
         if self.conn != ConnState::Live {
@@ -385,11 +388,16 @@ impl AppState {
             if entry.bound_id.is_none() {
                 entry.bound_id = bound;
             }
-            if entry.presets.is_none() && !entry.presets_pending && !entry.presets_failed {
+            if (entry.presets.is_none() || entry.presets_stale) && !entry.presets_pending && !entry.presets_failed {
+                entry.presets_stale = false;
                 entry.presets_pending = true;
                 want_presets = true;
             }
-            if entry.harnesses.is_none() && !entry.harnesses_pending && !entry.harnesses_failed {
+            if (entry.harnesses.is_none() || entry.harnesses_stale)
+                && !entry.harnesses_pending
+                && !entry.harnesses_failed
+            {
+                entry.harnesses_stale = false;
                 entry.harnesses_pending = true;
                 want_harnesses = true;
             }
@@ -551,7 +559,12 @@ impl AppState {
     /// page's chosen host to its `host_id`, voiding pins if the name now names another host.
     pub(crate) fn hosts_on_reply(&mut self) {
         self.hosts_requested = false;
-        self.mention_hosts.hosts_checked = true;
+        // A change during the read may be newer than its answer, so one more read follows.
+        let again = std::mem::take(&mut self.hosts_changed);
+        self.mention_hosts.hosts_checked = !again;
+        if again && matches!(self.tab, super::Tab::Usage | super::Tab::Routines) {
+            self.ensure_hosts_loaded();
+        }
         let Some(peers) = self.settings.hosts.as_ref().map(|h| h.peers.clone()) else {
             return;
         };
@@ -574,12 +587,11 @@ impl AppState {
         if !settings {
             return;
         }
+        self.hosts_changed |= self.hosts_requested;
         self.reset_mention_presets();
         if matches!(self.tab, super::Tab::Usage | super::Tab::Routines) {
             self.ensure_hosts_loaded();
-        } else if matches!(self.tab, super::Tab::Conversation | super::Tab::NewConversation)
-            && self.mention_target_host().is_some()
-        {
+        } else if matches!(self.tab, super::Tab::Conversation | super::Tab::NewConversation) {
             self.ensure_mention_host_data();
         }
     }
@@ -820,6 +832,10 @@ mod tests {
         assert_eq!(outgoing_text(&s.composer), "[patterm_preset:Opus deep]");
 
         // Switching to this host's thread fences a read still owed to the paired host.
+        s.composer = TextEdit::new("@");
+        s.composer.anchor = 1;
+        s.composer.focus = 1;
+        s.on_composer_changed();
         let switched = mention_presets_request_id("presets", s.mention_hosts.epoch, "mac-studio");
         s.select_session("sess_rune_spike");
         s.composer = TextEdit::new("@");
@@ -873,6 +889,62 @@ mod tests {
             None,
         );
         assert!(s.mention_hosts.hosts["mac-studio"].presets.is_none());
+    }
+
+    #[test]
+    fn paired_presets_are_read_once_each_time_the_menu_opens() {
+        let mut s = AppState::demo();
+        s.attach_net(crate::net::NetClient::connect("http://127.0.0.1:9".into(), std::sync::Arc::new(|_| {})));
+        s.conn = ConnState::Live;
+        let pending = |s: &AppState| {
+            let entry = s.mention_hosts.hosts.get("mac-studio");
+            entry.map(|e| (e.presets_pending, e.harnesses_pending))
+        };
+        let write = |s: &mut AppState, text: &str| {
+            s.composer = TextEdit::new(text);
+            (s.composer.anchor, s.composer.focus) = (text.len(), text.len());
+            s.on_composer_changed();
+        };
+
+        // Opening the thread and typing prose read nothing.
+        s.select_session("sess_mobile");
+        write(&mut s, "Hello");
+        assert_eq!(pending(&s), Some((false, false)));
+
+        // `@` reads the peer again and lists what it had meanwhile; more keys read nothing.
+        write(&mut s, "@");
+        assert_eq!(pending(&s), Some((true, true)));
+        assert!(s.mention_candidates().iter().any(|c| c.id == "preset:preset_remote_opus"));
+        let epoch = s.mention_hosts.epoch;
+        for (kind, reply) in [
+            ("presets", json!({ "presets": [{ "id": "renamed", "harness": "claude", "name": "Renamed" }], "defaultPresetIdByHarness": {} })),
+            ("harnesses", json!({ "harnesses": [] })),
+        ] {
+            s.on_mention_presets_reply(&mention_presets_request_id(kind, epoch, "mac-studio"), true, Some(reply), None);
+        }
+        assert_eq!(s.mention_presets_for(Some("mac-studio"))[0].name, "Renamed");
+        write(&mut s, "@r");
+        write(&mut s, "@re");
+        assert_eq!(pending(&s), Some((false, false)), "one read per opening");
+        write(&mut s, "");
+        write(&mut s, "@");
+        assert_eq!(pending(&s), Some((true, true)), "the next opening reads again");
+        write(&mut s, "");
+
+        // A settings change with the menu shut reads nothing. During a hosts read, however many
+        // changes arrive, one more read follows it.
+        s.hosts_requested = false;
+        s.hosts_on_data_changed(&json!({ "topics": ["settings"] }));
+        assert!(!s.hosts_requested && s.mention_hosts.hosts.is_empty());
+        write(&mut s, "@");
+        assert!(s.hosts_requested);
+        s.hosts_on_data_changed(&json!({ "topics": ["settings"] }));
+        s.hosts_on_data_changed(&json!({ "topics": ["settings"] }));
+        s.hosts_on_reply();
+        assert!(s.hosts_requested, "the answer may predate the change");
+        s.hosts_on_reply();
+        assert!(!s.hosts_requested, "two changes, one more read");
+        assert_eq!(pending(&s), Some((true, true)));
     }
 
     #[test]

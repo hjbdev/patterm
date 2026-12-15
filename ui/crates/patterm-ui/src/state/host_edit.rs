@@ -75,13 +75,9 @@ impl PeerSnapshotKey {
 
 #[derive(Clone, Debug)]
 enum WriteOp {
-    ShowAgents { show_agents: bool },
-    Link {
-        project_id: String,
-        remote_project_id: String,
-        from_form: bool,
-    },
-    Unlink { project_id: String },
+    ShowAgents,
+    Link { from_form: bool },
+    Unlink,
 }
 
 #[derive(Clone, Debug)]
@@ -112,7 +108,6 @@ pub(crate) struct LinkForm {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PeerUi {
     pub(crate) identity: Option<PeerIdentity>,
-    pub(crate) snapshot: Option<PeerSnapshotKey>,
     pub(crate) expanded: bool,
     pub(crate) error: Option<String>,
     pub(crate) link_error: Option<String>,
@@ -129,12 +124,34 @@ impl PeerUi {
         self.pending_write.is_some()
     }
 
-    pub(crate) fn projects_loading(&self) -> bool {
-        self.pending_projects.is_some()
-    }
-
     pub(crate) fn loading_link_form(&self) -> bool {
         self.projects_want_form && self.pending_projects.is_some()
+    }
+
+    /// The owner is choosing, or waiting to choose, projects to link.
+    fn linking(&self) -> bool {
+        self.link_form.is_some() || self.projects_want_form
+    }
+
+    /// Give up on linking, and say why when the owner had asked for it.
+    fn stop_linking(&mut self, why: String) {
+        if self.linking() {
+            self.expanded = true;
+            self.error = Some(why);
+        }
+        self.link_form = None;
+        self.link_error = None;
+        self.projects_want_form = false;
+    }
+
+    /// Clear choices that are gone or that another link took, and keep the rest.
+    fn prune_link_form(&mut self, peer: &PeerHost) {
+        let (Some(form), Some(projects)) = (&mut self.link_form, &self.projects) else {
+            return;
+        };
+        let free = |id: &String, options: Vec<&LinkableProject>| options.iter().any(|p| &p.id == id);
+        form.local.take_if(|id| !free(id, link_local_options(peer, projects)));
+        form.remote.take_if(|id| !free(id, link_remote_options(peer, projects)));
     }
 
     /// Valid, still-unlinked suggestions from the loaded project lists.
@@ -216,13 +233,11 @@ impl PeerEditState {
 
     pub(crate) fn peer_mut_for(&mut self, peer: &PeerHost) -> &mut PeerUi {
         let identity = PeerIdentity::of(peer);
-        let snapshot = PeerSnapshotKey::of(peer);
         let entry = self.peers.entry(peer.host_id.clone()).or_default();
         if entry.identity.as_ref().is_some_and(|old| old != &identity) {
             *entry = PeerUi::default();
         }
         entry.identity = Some(identity);
-        entry.snapshot.get_or_insert(snapshot);
         entry
     }
 
@@ -439,19 +454,25 @@ impl AppState {
                     .as_ref()
                     .is_some_and(|old| old != &identity)
                 {
+                    let linking = entry.linking();
                     *entry = PeerUi::default();
+                    if linking {
+                        entry.expanded = true;
+                        entry.error = Some(format!("The pairing with {} changed. Try linking again.", peer.name));
+                    }
                 }
                 entry.identity = Some(identity.clone());
-                if entry.snapshot.as_ref() != Some(&snapshot) {
-                    entry.snapshot = Some(snapshot.clone());
+                if peer.link.state == PeerLinkState::Connected {
+                    // Links changed elsewhere: keep the form and its list until the new one lands.
+                    entry.prune_link_form(peer);
+                } else {
+                    // Its return reads the projects again, even with the same links.
                     entry.projects = None;
-                    entry.link_form = None;
-                    entry.link_error = None;
-                    entry.projects_want_form = false;
+                    entry.pending_projects = None;
+                    entry.projects_attempted_for = None;
+                    entry.stop_linking(format!("Connect to {} to link projects.", peer.name));
                 }
-                if peer.link.state != PeerLinkState::Connected {
-                    entry.link_form = None;
-                    entry.link_error = None;
+                if !can_send && entry.pending_projects.is_none() {
                     entry.projects_want_form = false;
                 }
                 if can_send
@@ -472,7 +493,6 @@ impl AppState {
                         snapshot: snapshot.clone(),
                     });
                     entry.projects_attempted_for = Some(snapshot);
-                    entry.projects_want_form = false;
                     commands.push(projects_command(seq, &host_id));
                 }
             }
@@ -512,10 +532,6 @@ impl AppState {
             ui.link_form = None;
             ui.link_error = None;
         }
-    }
-
-    pub(crate) fn host_edit_modal_open(&self) -> bool {
-        self.settings.peer_edit.confirm_unlink.is_some()
     }
 
     fn apply_overview_from_hosts(&mut self, overview: HostOverview) {
@@ -590,7 +606,7 @@ impl AppState {
                 let message = error.unwrap_or_else(|| "The request failed.".into());
                 if let Some(ui) = self.settings.peer_edit.peers.get_mut(&host_id) {
                     match pending.op {
-                        WriteOp::ShowAgents { .. } | WriteOp::Unlink { .. } => {
+                        WriteOp::ShowAgents | WriteOp::Unlink => {
                             ui.error = Some(message);
                         }
                         WriteOp::Link { from_form, .. } => {
@@ -608,7 +624,7 @@ impl AppState {
                 return;
             }
             match pending.op {
-                WriteOp::ShowAgents { .. } => {
+                WriteOp::ShowAgents => {
                     let parsed = result
                         .and_then(|value| serde_json::from_value::<HostOverview>(value).ok());
                     let Some(overview) = parsed else {
@@ -638,7 +654,7 @@ impl AppState {
                     }
                     self.apply_overview_from_hosts(overview);
                 }
-                WriteOp::Link { .. } | WriteOp::Unlink { .. } => {
+                WriteOp::Link { .. } | WriteOp::Unlink => {
                     let parsed = result
                         .and_then(|value| serde_json::from_value::<Vec<ProjectLink>>(value).ok());
                     let Some(links) = parsed.filter(|links| {
@@ -686,7 +702,9 @@ impl AppState {
         };
         if pending.identity != identity || pending.snapshot != snapshot {
             // The connectivity or links changed while the read was in flight; its list is
-            // for a snapshot that no longer exists.
+            // for a snapshot that no longer exists. Read the current one; a form the owner
+            // asked for opens with it.
+            self.host_edit_sync_overview();
             return;
         }
         let want_form = self
@@ -732,6 +750,7 @@ impl AppState {
                 .expect("peer state");
             ui.projects = Some(projects.clone());
             ui.projects_want_form = false;
+            ui.prune_link_form(&peer);
             if want_form && peer.link.state == PeerLinkState::Connected {
                 let suggestion = first_suggestion(&peer, &projects);
                 ui.link_form = Some(LinkForm {
@@ -791,7 +810,7 @@ impl AppState {
             ui.error = None;
             ui.pending_write = Some(PendingWrite {
                 seq,
-                op: WriteOp::ShowAgents { show_agents: show },
+                op: WriteOp::ShowAgents,
                 identity,
             });
         }
@@ -973,11 +992,7 @@ impl AppState {
             ui.link_error = None;
             ui.pending_write = Some(PendingWrite {
                 seq,
-                op: WriteOp::Link {
-                    project_id: local.clone(),
-                    remote_project_id: remote.clone(),
-                    from_form: true,
-                },
+                op: WriteOp::Link { from_form: true },
                 identity,
             });
             link_command(seq, host_id, &local, &remote)
@@ -1026,11 +1041,7 @@ impl AppState {
             ui.link_error = None;
             ui.pending_write = Some(PendingWrite {
                 seq,
-                op: WriteOp::Link {
-                    project_id: project_id.to_owned(),
-                    remote_project_id: remote_project_id.to_owned(),
-                    from_form: false,
-                },
+                op: WriteOp::Link { from_form: false },
                 identity,
             });
             link_command(seq, host_id, project_id, remote_project_id)
@@ -1100,9 +1111,7 @@ impl AppState {
             ui.error = None;
             ui.pending_write = Some(PendingWrite {
                 seq,
-                op: WriteOp::Unlink {
-                    project_id: project_id.clone(),
-                },
+                op: WriteOp::Unlink,
                 identity,
             });
         }
@@ -1201,7 +1210,7 @@ mod tests {
             Some("remote offline".into()),
         );
         let ui = s.settings.peer_edit.peer("host_mac").unwrap();
-        assert!(ui.projects.is_none() && !ui.projects_loading());
+        assert!(ui.projects.is_none() && ui.pending_projects.is_none());
         assert!(ui.error.is_none(), "background suggestion errors stay quiet");
 
         s.host_edit_sync_overview();
@@ -1263,6 +1272,74 @@ mod tests {
     }
 
     #[test]
+    fn a_returning_or_relinked_peer_keeps_suggestions_and_the_link_form() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.open_settings(SettingsSection::Hosts);
+        let project = |id: &str| LinkableProject { id: id.into(), name: id.into(), path: String::new(), git_remote: None };
+        let projects = serde_json::to_value(HostProjects {
+            host_id: "host_mac".into(),
+            local: vec![project("proj_a"), project("proj_b")],
+            remote: vec![project("remote_a"), project("remote_b")],
+            links: Vec::new(),
+            suggestions: Vec::new(),
+        })
+        .unwrap();
+        let seq = |s: &AppState| s.settings.peer_edit.peers["host_mac"].pending_projects.as_ref().map(|p| p.seq);
+        let connected = s.settings.hosts.clone().unwrap();
+        let mut offline = connected.clone();
+        offline.peers[0].link.state = PeerLinkState::Offline;
+
+        // The peer drops and returns with the same links: its projects are read again.
+        s.host_edit_sync_overview();
+        let first = seq(&s).expect("a read for the connected peer");
+        s.host_edit_on_reply(&format!("host_edit:{first}"), true, Some(projects.clone()), None);
+        s.settings.hosts = Some(offline.clone());
+        s.host_edit_sync_overview();
+        assert!(seq(&s).is_none());
+        s.settings.hosts = Some(connected.clone());
+        s.host_edit_sync_overview();
+        let second = seq(&s).expect("a read after the peer returns");
+
+        // Links change while the owner waits for the form: it opens from the current read.
+        s.host_edit_start_linking("host_mac");
+        let mut link = connected.peers[0].projects[0].clone();
+        (link.project_id, link.remote_project_id) = ("proj_a".into(), "remote_a".into());
+        s.settings.hosts.as_mut().unwrap().peers[0].projects.push(link.clone());
+        s.host_edit_sync_overview();
+        s.host_edit_on_reply(&format!("host_edit:{second}"), true, Some(projects.clone()), None);
+        let third = seq(&s).expect("the old answer asks for the current one");
+        assert!(third != second && s.settings.peer_edit.peers["host_mac"].loading_link_form());
+        s.host_edit_on_reply(&format!("host_edit:{third}"), true, Some(projects.clone()), None);
+        assert!(s.settings.peer_edit.peers["host_mac"].link_form.is_some());
+
+        // Another link takes one choice: the other stays picked in the same open form.
+        s.settings.hosts = Some(connected.clone());
+        s.host_edit_sync_overview();
+        s.host_edit_pick_local("host_mac", "proj_a");
+        s.host_edit_pick_remote("host_mac", "remote_b");
+        s.settings.hosts.as_mut().unwrap().peers[0].projects.push(link);
+        s.host_edit_sync_overview();
+        let form = s.settings.peer_edit.peers["host_mac"].link_form.as_ref().expect("the form stays open");
+        assert_eq!((form.local.as_deref(), form.remote.as_deref()), (None, Some("remote_b")));
+
+        // Losing the peer, or its pairing, says why the form went away.
+        s.settings.hosts = Some(offline);
+        s.host_edit_sync_overview();
+        let ui = &s.settings.peer_edit.peers["host_mac"];
+        assert!(ui.link_form.is_none());
+        assert_eq!(ui.error.as_deref(), Some("Connect to mac-studio to link projects."));
+        s.settings.hosts = Some(connected);
+        s.host_edit_sync_overview();
+        s.host_edit_start_linking("host_mac");
+        s.settings.hosts.as_mut().unwrap().peers[0].created_at = "2026-12-15T00:00:00Z".into();
+        s.host_edit_sync_overview();
+        let ui = &s.settings.peer_edit.peers["host_mac"];
+        assert!(ui.error.as_deref().is_some_and(|e| e.contains("pairing with mac-studio changed")));
+        assert!(!ui.linking());
+    }
+
+    #[test]
     fn show_agents_is_busy_guarded_and_ignores_stale_identity_replies() {
         let mut s = AppState::demo();
         s.conn = ConnState::Live;
@@ -1280,7 +1357,7 @@ mod tests {
         assert!(ui.busy());
         assert!(matches!(
             ui.pending_write.as_ref().unwrap().op,
-            WriteOp::ShowAgents { show_agents: false }
+            WriteOp::ShowAgents
         ));
         s.host_edit_toggle_show_agents("host_mac");
         assert_eq!(
@@ -1588,11 +1665,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .op,
-            WriteOp::Link {
-                ref project_id,
-                ref remote_project_id,
-                from_form: true
-            } if project_id == "proj_b" && remote_project_id == "remote_b"
+            WriteOp::Link { from_form: true }
         ));
         s.host_edit_submit_link("host_mac");
         s.host_edit_link_suggestion("host_mac", "proj_alpha", "remote_alpha");
@@ -1790,13 +1863,13 @@ mod tests {
         assert_eq!(confirm.project_name, "project-0");
         assert_eq!(confirm.remote_project_name, "project-0");
         assert_eq!(confirm.peer_name, "mac-studio");
-        assert!(s.host_edit_modal_open());
+        assert!(s.settings.peer_edit.confirm_unlink.is_some());
         s.host_edit_cancel_unlink();
-        assert!(!s.host_edit_modal_open());
+        assert!(s.settings.peer_edit.confirm_unlink.is_none());
 
         s.host_edit_ask_unlink("host_mac", "proj_0");
         s.host_edit_confirm_unlink();
-        assert!(!s.host_edit_modal_open());
+        assert!(s.settings.peer_edit.confirm_unlink.is_none());
         let seq = s
             .settings
             .peer_edit
@@ -1815,7 +1888,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .op,
-            WriteOp::Unlink { ref project_id } if project_id == "proj_0"
+            WriteOp::Unlink
         ));
         s.host_edit_on_reply(
             &format!("host_edit:{seq}"),
@@ -1941,8 +2014,8 @@ mod tests {
         s.conn = ConnState::Disconnected;
         s.host_edit_on_disconnect();
         let ui = s.settings.peer_edit.peer("host_mac").unwrap();
-        assert!(!ui.busy() && !ui.projects_loading() && ui.link_form.is_none());
-        assert!(!s.host_edit_modal_open());
+        assert!(!ui.busy() && ui.pending_projects.is_none() && ui.link_form.is_none());
+        assert!(s.settings.peer_edit.confirm_unlink.is_none());
 
         let mut stale_overview = s.settings.hosts.clone().unwrap();
         stale_overview.peers[0].show_agents = false;

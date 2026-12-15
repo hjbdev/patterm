@@ -213,6 +213,8 @@ pub struct AppState {
     pub usage: usage::UsageUiState,
     /// `/api/hosts` has been asked for a page's host picker (`state::hosts`).
     pub(crate) hosts_requested: bool,
+    /// A `settings` change arrived during that read.
+    hosts_changed: bool,
     import_notices: import_notices::ImportNotices,
     pub typefaces: typefaces::Typefaces,
     /// Paired hosts' presets and harnesses for the `@` composer (`state::hosts`).
@@ -390,6 +392,7 @@ impl AppState {
             routines: routines::RoutinesUiState::live(),
             usage: usage::UsageUiState::live(),
             hosts_requested: false,
+            hosts_changed: false,
             import_notices: Default::default(),
             typefaces: Default::default(),
             mention_hosts: hosts::MentionPresetsState::default(),
@@ -677,6 +680,7 @@ impl AppState {
             routines: routines::RoutinesUiState::demo(),
             usage: usage::UsageUiState::demo(),
             hosts_requested: false,
+            hosts_changed: false,
             import_notices: Default::default(),
             typefaces: Default::default(),
             mention_hosts: hosts::MentionPresetsState::demo(),
@@ -1453,6 +1457,7 @@ impl AppState {
                 self.usage.host.refence();
                 // The hosts read died with the socket; the next page entry reads them again.
                 self.hosts_requested = false;
+                self.hosts_changed = false;
                 self.reset_mention_presets();
                 self.host_edit_on_disconnect();
                 self.routines.loading = false;
@@ -1859,6 +1864,7 @@ impl AppState {
         self.live_hydrated = true;
         self.clear_pending_closes();
         self.hosts_requested = false;
+        self.hosts_changed = false;
         self.reset_mention_presets();
         self.projects.clear();
         self.sessions.clear();
