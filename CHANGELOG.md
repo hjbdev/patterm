@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Rune's Settings › Hosts now edits paired hosts as Vue does. Choose whether a host's agents show here, see the linked projects on both sides, accept links suggested from matching git remotes, link projects by hand, and unlink them after a confirmation.
+- Images you paste, drop or pick in a Rune composer show a small thumbnail before you send, in threads and in the new conversation page.
+- The Rune desktop app shows a notice when a conversation history import fails. You can turn this off in Settings › Conversations.
+
+### Changed
+
+- Short threads in Rune sit just above the composer instead of at the top of the page, so earlier messages load in above them.
+- Rune's interface and terminal font settings now change the fonts the desktop app draws, including fonts installed on your computer. If a font isn't available, Settings says which one is shown instead. The default terminal font is now JetBrains Mono instead of IBM Plex Mono.
+- Rune's conversation settings are now called Wide tables and media, Tool names and Import notices. Wide tables and media is turned off while conversations use the full width.
+- Closing a thread in Rune's sidebar takes its row away at once and slides the others up. If the close is refused or can't be confirmed, the row comes back.
+
+### Fixed
+
+- Scrolling up in a Rune conversation no longer jumps to the top of the earlier messages when they load. What you're reading stays where it is, including while you scroll or drag.
+- Switching threads in Rune no longer makes a short conversation step down the page as its saved preview, live messages and earlier messages load.
+- The time and Copy button under a Rune message, and the buttons that float over commands and diffs, no longer vanish when the pointer reaches them.
+- Images and videos sent in Rune conversations show as thumbnails and attachment chips, including those from paired hosts.
+- The Rune composer's working comet runs clockwise again, as in the web app, and its tail fades smoothly instead of in steps.
+- Rune's `@` menu lists the presets and installed harnesses of the paired host the agent runs on. It no longer offers this host's presets when the paired host is offline.
+- Queued prompts and collapsed tool calls in Rune keep to one line when their text has several. Opening or copying a tool call still gives the whole command.
+
 ## [0.9.0-beta.5] - 2026-12-15
 
 ### Changed
