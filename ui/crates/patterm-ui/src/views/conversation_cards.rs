@@ -53,7 +53,7 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
         if let Some(card) = close_card(s, k) {
             out.push(card);
         }
-        if let Some(list) = queue_list(s) {
+        if let Some(list) = queue_list(s, mobile) {
             out.push(list);
         }
     }
@@ -1795,7 +1795,7 @@ fn snooze_card(s: &AppState) -> Option<El> {
 // Held prompts (`IntegratedConversation.vue:208-218`)
 // ---------------------------------------------------------------------------
 
-fn queue_list(s: &AppState) -> Option<El> {
+fn queue_list(s: &AppState, mobile: bool) -> Option<El> {
     let c = theme::c();
     let held = s.conversation.held_queue();
     if held.is_empty() {
@@ -1813,37 +1813,120 @@ fn queue_list(s: &AppState) -> Option<El> {
             .gap(4.0)
             .radius(r::LG)
             .border(1.0, c.border_60)
-            .children(held.into_iter().map(|entry| queue_row(s, entry))),
+            .children(held.into_iter().map(|entry| queue_row(s, entry, mobile))),
     )
 }
 
-fn queue_row(s: &AppState, entry: &QueuedMessage) -> El {
+/// One compact, aligned single line for a queued prompt. Explicit line breaks and control
+/// whitespace in timer notifications would otherwise render as multiple lines above the row;
+/// the original `QueuedMessage::text` is never changed and is what delivery uses.
+pub(crate) fn queue_summary(value: &str) -> String {
+    let mut summary = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !summary.is_empty() && !summary.ends_with(' ') {
+                summary.push(' ');
+            }
+        } else {
+            summary.push(ch);
+        }
+    }
+    while summary.ends_with(' ') {
+        summary.pop();
+    }
+    summary
+}
+
+fn queue_row(s: &AppState, entry: &QueuedMessage, mobile: bool) -> El {
     let c = theme::c();
     let busy = s.conversation.is_responding(&format!("queue:{}", entry.id));
     let cannot_reply = s.conversation.observing || s.conversation_ended();
     let unconfirmed = entry.delivery == QueueDelivery::Unconfirmed;
-    let mut line = row()
-        .key(format!("queue-row-{}", entry.id))
-        .role("listitem")
-        .w_full()
-        .min_w(0.0)
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(queue_label(entry))
-                .key(format!("queue-label-{}", entry.id))
-                .font(ty::caption())
-                .color(if entry.error.is_some() { c.danger } else { c.text_muted })
-                .single_line(),
-        )
-        .child(
-            text(entry.text.clone())
-                .font(ty::caption())
-                .color(c.primary)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate(),
-        );
+    let action_h = if mobile { 44.0 } else { 24.0 };
+    let status = || {
+        text(queue_label(entry))
+            .key(format!("queue-label-{}", entry.id))
+            .font(ty::caption())
+            .color(if entry.error.is_some() { c.danger } else { c.text_muted })
+    };
+    let summary = || {
+        text(queue_summary(&entry.text))
+            .key(format!("queue-text-{}", entry.id))
+            .font(ty::caption())
+            .color(c.primary)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
+    };
+    let mut buttons = Vec::new();
+    if unconfirmed {
+        let id = entry.id.clone();
+        buttons.push(button(
+            format!("queue-check-{}", entry.id),
+            "Check delivery",
+            Tone::Ghost,
+            action_h,
+            busy,
+            move |st: &mut AppState| st.check_queue_delivery(&id),
+        ));
+    } else if entry.error.is_some() {
+        let id = entry.id.clone();
+        buttons.push(button(
+            format!("queue-steer-{}", entry.id),
+            "Send now",
+            Tone::Ghost,
+            action_h,
+            busy || cannot_reply,
+            move |st: &mut AppState| st.update_queue(&id, QueueAction::Steer),
+        ));
+    }
+    let id = entry.id.clone();
+    buttons.push(button(
+        format!("queue-remove-{}", entry.id),
+        if unconfirmed { "Dismiss" } else { "Cancel" },
+        Tone::Ghost,
+        action_h,
+        busy || cannot_reply,
+        move |st: &mut AppState| st.update_queue(&id, QueueAction::Cancel),
+    ));
+    let mut line = if mobile {
+        col()
+            .key(format!("queue-row-{}", entry.id))
+            .role("listitem")
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .child(
+                row()
+                    .key(format!("queue-summary-{}", entry.id))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(status())
+                    .child(summary()),
+            )
+            .child(
+                row()
+                    .key(format!("queue-actions-{}", entry.id))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .children(buttons.into_iter().map(|action| action.grow(1.0))),
+            )
+    } else {
+        row()
+            .key(format!("queue-row-{}", entry.id))
+            .role("listitem")
+            .w_full()
+            .min_w(0.0)
+            .min_h(24.0)
+            .gap(8.0)
+            .center_y()
+            .child(status())
+            .child(summary())
+            .children(buttons)
+    };
     if let Some(error) = &entry.error {
         line = line.help(if unconfirmed {
             format!("{error} It may already have reached the agent; check before sending it again.")
@@ -1851,36 +1934,7 @@ fn queue_row(s: &AppState, entry: &QueuedMessage) -> El {
             error.clone()
         });
     }
-    if unconfirmed {
-        let id = entry.id.clone();
-        line = line.child(button(
-            format!("queue-check-{}", entry.id),
-            "Check delivery",
-            Tone::Ghost,
-            24.0,
-            busy,
-            move |st: &mut AppState| st.check_queue_delivery(&id),
-        ));
-    } else if entry.error.is_some() {
-        let id = entry.id.clone();
-        line = line.child(button(
-            format!("queue-steer-{}", entry.id),
-            "Send now",
-            Tone::Ghost,
-            24.0,
-            busy || cannot_reply,
-            move |st: &mut AppState| st.update_queue(&id, QueueAction::Steer),
-        ));
-    }
-    let id = entry.id.clone();
-    line.child(button(
-        format!("queue-remove-{}", entry.id),
-        if unconfirmed { "Dismiss" } else { "Cancel" },
-        Tone::Ghost,
-        24.0,
-        busy || cannot_reply,
-        move |st: &mut AppState| st.update_queue(&id, QueueAction::Cancel),
-    ))
+    line
 }
 
 /// `Delivery uncertain` (`IntegratedConversation.vue:220-228`).
@@ -2640,6 +2694,93 @@ mod tests {
         assert_eq!(label("queue-label-queued_demo_3"), "Not confirmed");
         assert!(live(&rt, "queue-check-queued_demo_3") && live(&rt, "queue-remove-queued_demo_3"));
         assert!(live(&rt, "queue-remove-queued_demo_2"));
+    }
+
+    #[test]
+    fn queued_timer_prompt_is_one_aligned_line_with_accessible_actions() {
+        let original = "[Patterm timer timer_0123456789ab (Wait for Smartypants Round 1 review): condition met]\nSecond line\nThird line";
+        let summary = super::queue_summary(original);
+        assert_eq!(summary, "[Patterm timer timer_0123456789ab (Wait for Smartypants Round 1 review): condition met] Second line Third line");
+        assert!(!summary.contains(['\n', '\r']));
+        for (width, mobile) in [(648.0, false), (390.0, true)] {
+            let mut conversation = ConversationUiState::demo_shell();
+            conversation
+                .snapshot
+                .as_mut()
+                .unwrap()
+                .queue
+                .iter_mut()
+                .find(|entry| entry.id == "queued_demo_3")
+                .unwrap()
+                .text = original.into();
+            let mut rt = open(conversation, (width, 1800.0));
+            for &font in rune_theme_opencode::FONTS {
+                rt.add_font(font);
+            }
+            let (sans, mono) = rune_theme_opencode::FAMILIES;
+            rt.set_font_families(sans, mono);
+            settle(&mut rt);
+            let element = |key: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                    .unwrap_or_else(|| panic!("{key} mounted at {width}"))
+            };
+            let status = element("queue-label-queued_demo_3");
+            let text = element("queue-text-queued_demo_3");
+            let check = element("queue-check-queued_demo_3");
+            let dismiss = element("queue-remove-queued_demo_3");
+            assert_eq!(status.text.as_deref(), Some("Not confirmed"));
+            assert_eq!(text.text.as_deref(), Some(summary.as_str()));
+            assert_eq!(text.text.as_deref().unwrap().lines().count(), 1);
+            assert!(text.target[3] <= 20.5, "one line tall at {width}: {:?}", text.target);
+            assert!(
+                text.text_cut,
+                "ellipsis trims the long summary at {width}: target={:?} text_size={:?} truncate={}",
+                text.target, text.text_size, text.truncate
+            );
+            assert!(text.target[0] + text.target[2] <= width + 0.5);
+            let center = |r: [f32; 4]| r[1] + r[3] / 2.0;
+            assert!(
+                (center(status.target) - center(text.target)).abs() <= 0.6,
+                "status and summary are aligned at {width}"
+            );
+            if mobile {
+                assert!(check.target[3] >= 44.0, "Check delivery is a touch target: {:?}", check.target);
+                assert!(dismiss.target[3] >= 44.0, "Dismiss is a touch target: {:?}", dismiss.target);
+                assert!(check.target[0] >= 0.0 && check.target[0] + check.target[2] <= width + 0.5);
+                assert!(dismiss.target[0] >= 0.0 && dismiss.target[0] + dismiss.target[2] <= width + 0.5);
+                assert!(
+                    text.target[1] + text.target[3] <= check.target[1] + 0.5,
+                    "actions sit below the single-line summary"
+                );
+            } else {
+                assert!(check.target[3] <= 24.5, "compact desktop action: {:?}", check.target);
+                assert!(
+                    (center(status.target) - center(check.target)).abs() <= 0.6
+                        && (center(status.target) - center(dismiss.target)).abs() <= 0.6,
+                    "status, summary and actions share one line at {width}"
+                );
+                assert!(dismiss.target[0] + dismiss.target[2] <= width + 0.5);
+            }
+            // Display summarising never rewrites the prompt kept for delivery.
+            assert_eq!(
+                rt.state
+                    .conversation
+                    .queue()
+                    .iter()
+                    .find(|entry| entry.id == "queued_demo_3")
+                    .unwrap()
+                    .text,
+                original
+            );
+            rt.click("queue-remove-queued_demo_3");
+            settle(&mut rt);
+            assert!(
+                !rt.state.conversation.queue().iter().any(|entry| entry.id == "queued_demo_3"),
+                "the action works at {width}"
+            );
+        }
     }
 
     #[test]
