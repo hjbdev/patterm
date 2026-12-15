@@ -1406,6 +1406,23 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             .unwrap_or_default()
     };
     let breakout_labels: Vec<&str> = CONVERSATION_BREAKOUTS.iter().map(|(_, l, _)| *l).collect();
+    // The saved choice stays, and applies again once the column is narrower than the pane.
+    let breakout = if full {
+        forms::segmented_disabled(&breakout_labels, breakout_idx, "Wide tables and media", k)
+    } else {
+        forms::segmented(
+            &breakout_labels,
+            None,
+            breakout_idx,
+            "Wide tables and media",
+            |st: &mut AppState, i, _| {
+                if let Some((b, _, _)) = CONVERSATION_BREAKOUTS.get(i) {
+                    st.settings_set_conversation_breakout(*b);
+                }
+            },
+            k,
+        )
+    };
     vec![settings_section(
         "conversation-text",
         "Text and width",
@@ -1434,19 +1451,7 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             .child(settings_row(
                 "Wide tables and media",
                 Some(breakout_desc.into()),
-                forms::segmented(
-                    &breakout_labels,
-                    None,
-                    breakout_idx,
-                    "Wide tables and media",
-                    |st: &mut AppState, i, _| {
-                        if let Some((b, _, _)) = CONVERSATION_BREAKOUTS.get(i) {
-                            st.settings_set_conversation_breakout(*b);
-                        }
-                    },
-                    k,
-                )
-                .key("settings-conversation-breakout"),
+                breakout.key("settings-conversation-breakout"),
                 false,
                 fit,
             ))
@@ -3314,6 +3319,28 @@ mod verification {
                 }
             }
         }
+    }
+
+    /// Full width leaves breakout nothing to widen: its control is off, and keeps its choice.
+    #[test]
+    fn full_width_disables_breakout_without_changing_it() {
+        use patterm_protocol::settings::{ConversationBreakout, ConversationWidth};
+        let mut s = settings_state(SettingsSection::Conversations);
+        s.settings.appearance.conversation_breakout = ConversationBreakout::Wider;
+        s.settings_set_conversation_width(ConversationWidth::Full);
+        let mut rt = Runtime::new(s, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        // Presses Off, the first segment.
+        let press_off = |rt: &mut Runtime<AppState>| {
+            settle(rt);
+            let [x, y, w, h] = find(rt, "settings-conversation-breakout").expect("breakout control").rect;
+            rt.pointer_down(x + w / 6.0, y + h / 2.0);
+            rt.pointer_up(x + w / 6.0, y + h / 2.0);
+            settle(rt);
+            rt.state.settings.appearance.conversation_breakout
+        };
+        assert_eq!(press_off(&mut rt), ConversationBreakout::Wider);
+        rt.update(|s, _| s.settings_set_conversation_width(ConversationWidth::Default));
+        assert_eq!(press_off(&mut rt), ConversationBreakout::Off);
     }
 
     #[test]

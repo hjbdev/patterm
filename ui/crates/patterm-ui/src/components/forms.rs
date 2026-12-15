@@ -5,7 +5,7 @@
 use rune::{El, Icon, Tx, row, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, Kit, RadioGroup, RadioItem, RadioSurface,
-    SegmentedControl, Switch,
+    SegmentedControl, State, Switch,
 };
 
 use crate::ds::{self, r, sz, ty};
@@ -382,6 +382,20 @@ pub fn segmented<S: 'static, L: AsRef<str>>(
         ctrl = ctrl.icons(ic);
     }
     ctrl.build(k)
+}
+
+/// A segmented control that shows its choice dimmed and can't be changed for now.
+pub fn segmented_disabled<L: AsRef<str>>(
+    labels: &[L],
+    selected: Option<usize>,
+    accessible_label: impl Into<String>,
+    k: &Kit,
+) -> El {
+    (0..labels.len())
+        .fold(SegmentedControl::new(labels, selected), |ctrl, i| ctrl.segment_state(i, State::Disabled))
+        .label(accessible_label)
+        .fit()
+        .build(k)
 }
 
 /// Icon-only segmented control for narrow widths; each label stays as the segment's
