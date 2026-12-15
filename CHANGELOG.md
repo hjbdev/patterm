@@ -24,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Scrolling up in a Rune conversation no longer jumps to the top of the earlier messages when they load. What you're reading stays where it is, including while you scroll or drag.
 - Switching threads in Rune no longer makes a short conversation step down the page as its saved preview, live messages and earlier messages load.
+- A Rune thread left while its reply was still streaming no longer flashes raw Markdown markers from the saved preview before the live transcript arrives.
 - The time and Copy button under a Rune message, and the buttons that float over commands and diffs, no longer vanish when the pointer reaches them.
 - Images and videos sent in Rune conversations show as thumbnails and attachment chips, including those from paired hosts.
 - The Rune composer's working comet runs clockwise again, as in the web app, and its tail fades smoothly instead of in steps.

@@ -73,10 +73,15 @@ pub fn view(
                 && !item.row.text.is_empty()
         }).map(|item| {
             // Replies render as the Markdown they will be once live, from the same parse
-            // cache, so the first frame never shows raw source. A preview holds at most 16
-            // short rows. Prompts stay plain text, with their mentions as pills.
+            // cache, so the first frame never shows raw source. The tail keeps its streaming
+            // parse even if the process reports idle meanwhile, or a cut-off span would show
+            // its markers. A preview holds at most 16 short rows. Prompts stay plain text,
+            // with their mentions as pills.
+            let streaming = items.last().is_some_and(|last| last.row.id == item.row.id)
+                && (working || item.row.streaming);
             let body = if item.row.role == Role::Assistant {
                 transcript::with_mentions(rune_kit::Markdown::new(&item.row.text), &item.row.text, Some(s))
+                    .streaming(streaming)
                     .scroll_wide(true)
                     .wrap_anywhere(true)
                     .render(&md_style)
@@ -88,7 +93,6 @@ pub fn view(
                     }),
                 )
             };
-            let streaming = working && items.last().is_some_and(|last| last.row.id == item.row.id);
             col().w_full().pb(transcript::preview_row_pb(item.row, streaming, &md_style)).child(body)
         }).collect()
     } else {

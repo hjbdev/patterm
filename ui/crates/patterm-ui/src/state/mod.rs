@@ -2350,6 +2350,64 @@ mod tests {
         assert!(shown.iter().any(|t| t == "Ship bold work and keep **literal** as typed."), "{shown:?}");
         assert!(shown.iter().any(|t| t.contains("echo *.rs")), "the fence shows its code");
         assert!(!shown.iter().any(|t| t.contains("# Saved") || t.contains("**bold") || t.contains("```")));
+
+        // A tail caught mid-stream draws the text as it will be, not its source markers,
+        // on this host and a paired one alike.
+        use patterm_protocol::conversation::DeliveryStatus;
+        for (label, partial, marker, paired, idle_after) in [
+            ("open emphasis", "Draft **unfinished", "**unfinished", false, false),
+            ("open code span", "Run `cargo test", "`cargo", false, false),
+            ("open fence", "Run:\n\n```sh\ncargo test", "```", false, false),
+            ("open table", "| File | Change |\n|---", "|---", false, false),
+            ("paired open emphasis", "Draft **unfinished", "**unfinished", true, false),
+            ("idle after a streamed tail", "Draft **unfinished", "**unfinished", false, true),
+        ] {
+            let mut app = AppState::demo();
+            app.conn = ConnState::Live;
+            app.tab = Tab::Conversation;
+            app.mobile_screen = MobileScreen::Detail;
+            let id = app.active_session().unwrap().id.clone();
+            let index = app.sessions.iter().position(|s| s.id == id).unwrap();
+            app.sessions[index].activity = "working".into();
+            if paired {
+                let session = &mut app.sessions[index];
+                session.host = Some("workstation".into());
+                session.process_id = format!("workstation:{}", session.process_id);
+            }
+            let mut snapshot = ConversationUiState::demo_interactive().snapshot.unwrap();
+            snapshot.status = DeliveryStatus::Working;
+            snapshot.messages = vec![patterm_protocol::conversation::Message::new(
+                "md2", Role::Assistant, MessageKind::Text, partial,
+            )];
+            app.apply_conversation(AgentConversation {
+                process_id: app.active_session().unwrap().process_id.clone(),
+                epoch: "origin".into(),
+                harness: "codex".into(),
+                capabilities: None,
+                snapshot,
+            });
+            app.switch_session(None);
+            app.switch_session(Some(id));
+            if idle_after {
+                app.sessions[index].activity = "idle".into();
+            }
+            app.conversation_loading = true;
+            assert!(app.messages.is_empty());
+            let mut rt = rune::Runtime::new(app, crate::views::view, (1280.0, 900.0), rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            let shown: Vec<String> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| !e.exiting)
+                .filter_map(|e| e.text)
+                .map(|t| t.replace(['\u{2066}', '\u{2069}', '\u{202f}'], ""))
+                .collect();
+            assert!(rt.state.messages.is_empty(), "{label}: still the preview");
+            assert!(
+                !shown.iter().any(|t| t.contains(marker)),
+                "{label}: raw markers in {shown:?}"
+            );
+        }
     }
 
     #[test]
