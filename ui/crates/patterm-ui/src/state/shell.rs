@@ -2075,7 +2075,14 @@ impl AppState {
     /// target. A renamed or re-paired host that reuses a display name does not match.
     fn host_identity_matches(&self, host: Option<&str>, host_id: Option<&str>) -> bool {
         match host {
-            Some(name) => self.peers.get(name).map(String::as_str) == host_id,
+            // A remote action or confirmation needs a known permanent host id; an absent
+            // mapping never matches, just as a rename target cannot pin an unknown host.
+            Some(name) => {
+                let Some(expected) = host_id else {
+                    return false;
+                };
+                self.peers.get(name).map(String::as_str) == Some(expected)
+            }
             None => host_id.is_none(),
         }
     }
@@ -5413,6 +5420,7 @@ mod close_tests {
         ));
         state.conn = ConnState::Live;
         state.nav.sidebar.all_agents = true;
+        state.peers.insert("mac-studio".into(), "host_a".into());
         state.sessions.iter_mut().find(|s| s.id == "sess_mobile").unwrap().id = "mac-studio:sess_mobile".into();
         state.ask_close_session("mac-studio:sess_mobile");
         state.accept_confirm();
@@ -5679,6 +5687,42 @@ mod sidebar_action_tests {
     #[test]
     fn sidebar_targets_revalidate_permanent_host_id_and_wake_replies_report_failures() {
         let mut state = live_demo();
+        // An absent remote peer mapping refuses remote actions and confirmations.
+        state
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == "sess_mobile")
+            .unwrap()
+            .status = "running".into();
+        let unmapped = open_session_menu(&mut state, "sess_mobile");
+        assert!(matches!(
+            &unmapped,
+            SidebarMenuTarget::Session { host: Some(host), host_id: None, .. } if host == "mac-studio"
+        ));
+        assert!(!state.sidebar_target_valid(&unmapped));
+        let unmapped_project = {
+            assert!(state.open_sidebar_project_menu(
+                "proj_rune",
+                PointerPress { x: 1.0, y: 2.0 },
+                false,
+            ));
+            let target = state.shell.sidebar_menu.clone().unwrap().target;
+            state.close_sidebar_menu();
+            target
+        };
+        assert!(!state.sidebar_target_valid(&unmapped_project));
+        let local = open_session_menu(&mut state, "sess_review");
+        assert!(state.sidebar_target_valid(&local), "local actions need no peer mapping");
+        state.ask_close_session("sess_mobile");
+        assert!(matches!(
+            state.shell.confirm.as_ref(),
+            Some(ConfirmDialog { action: ConfirmAction::CloseSession { host_id: None, .. }, .. })
+        ));
+        state.accept_confirm();
+        assert!(state.shell.confirm.is_none());
+        assert_eq!(state.shell.next_close_token, 0, "unmapped remote close is refused");
+        assert!(state.shell.pending_closes.is_empty());
+
         state.peers.insert("mac-studio".into(), "host_a".into());
         state
             .sessions

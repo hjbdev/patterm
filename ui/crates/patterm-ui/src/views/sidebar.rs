@@ -2732,7 +2732,7 @@ mod tests {
 
     #[test]
     fn row_snooze_timer_and_stale_or_remote_targets() {
-        use crate::state::shell::{ConfirmAction, ProjectAction, SidebarMenuTarget};
+        use crate::state::shell::{ProjectAction, SidebarMenuTarget};
 
         let mut state = AppState::demo();
         state.tab = Tab::Conversation;
@@ -2832,7 +2832,9 @@ mod tests {
         tap(&mut rt, "sb-ctx-rename");
         assert!(!rt.state.nav.palette.open, "a replaced row never opens rename");
 
-        // Remote sessions keep identity-safe actions and omit unrelayed snooze/wake.
+        // Remote sessions keep identity-safe actions and omit unrelayed snooze/wake. With no
+        // known permanent host id, actions and close confirmations are refused rather than
+        // guessing the host.
         rt.update(|s, _| {
             s.nav.sidebar.all_agents = true;
             let target = s
@@ -2845,7 +2847,7 @@ mod tests {
         });
         settle(&mut rt);
         let menu = rt.state.shell.sidebar_menu.clone().unwrap();
-        assert!(matches!(&menu.target, SidebarMenuTarget::Session { process_id, host: Some(host), .. } if process_id == "mac-studio:agent_9" && host == "mac-studio"));
+        assert!(matches!(&menu.target, SidebarMenuTarget::Session { process_id, host: Some(host), host_id: None, .. } if process_id == "mac-studio:agent_9" && host == "mac-studio"));
         assert!(find(&rt, "sb-ctx-rename").is_some());
         assert!(find(&rt, "sb-ctx-copy-id").is_some());
         assert!(find(&rt, "sb-ctx-close").is_some());
@@ -2855,7 +2857,7 @@ mod tests {
         assert!(surface.target[2] > 0.0 && surface.target[3] > 0.0);
         rt.state.close_sidebar_menu();
         settle(&mut rt);
-        // Copy keeps the host-qualified id intact.
+        let before_copy = clipboard.text();
         rt.update(|s, _| {
             s.open_sidebar_session_menu(
                 "sess_mobile",
@@ -2865,7 +2867,7 @@ mod tests {
         });
         settle(&mut rt);
         tap(&mut rt, "sb-ctx-copy-id");
-        assert_eq!(clipboard.text().unwrap().as_str(), "mac-studio:agent_9");
+        assert_eq!(clipboard.text(), before_copy, "unmapped remote copy is refused");
         rt.update(|s, _| {
             s.open_sidebar_session_menu(
                 "sess_mobile",
@@ -2875,15 +2877,7 @@ mod tests {
         });
         settle(&mut rt);
         tap(&mut rt, "sb-ctx-close");
-        match &rt.state.shell.confirm {
-            Some(crate::state::shell::ConfirmDialog {
-                action: ConfirmAction::CloseSession { host: Some(host), .. },
-                ..
-            }) => assert_eq!(host, "mac-studio", "confirmation pins the remote host"),
-            other => panic!("expected remote close confirmation, got {other:?}"),
-        }
-        rt.state.cancel_confirm();
-        settle(&mut rt);
+        assert!(rt.state.shell.confirm.is_none(), "unmapped remote close is refused");
         // A stale remote target cannot be woken or snoozed either.
         assert!(!rt.state.wake_sidebar_session(&menu.target));
         rt.update(|s, _| {
