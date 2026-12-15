@@ -286,6 +286,11 @@ pub(crate) fn link_remote_options<'a>(
         .collect()
 }
 
+/// Why the link form closed when its peer dropped. Cleared once the peer is back.
+fn link_lost_notice(peer: &PeerHost) -> String {
+    format!("{} disconnected. Try linking again once it returns.", peer.name)
+}
+
 fn first_suggestion(peer: &PeerHost, projects: &HostProjects) -> Option<(String, String)> {
     let linked_local: HashSet<&str> = peer
         .projects
@@ -465,12 +470,13 @@ impl AppState {
                 if peer.link.state == PeerLinkState::Connected {
                     // Links changed elsewhere: keep the form and its list until the new one lands.
                     entry.prune_link_form(peer);
+                    entry.error.take_if(|error| *error == link_lost_notice(peer));
                 } else {
                     // Its return reads the projects again, even with the same links.
                     entry.projects = None;
                     entry.pending_projects = None;
                     entry.projects_attempted_for = None;
-                    entry.stop_linking(format!("{} disconnected. Try linking again once it returns.", peer.name));
+                    entry.stop_linking(link_lost_notice(peer));
                 }
                 if !can_send && entry.pending_projects.is_none() {
                     entry.projects_want_form = false;
@@ -1329,8 +1335,16 @@ mod tests {
         let ui = &s.settings.peer_edit.peers["host_mac"];
         assert!(ui.link_form.is_none());
         assert_eq!(ui.error.as_deref(), Some("mac-studio disconnected. Try linking again once it returns."));
+        s.settings.hosts = Some(connected.clone());
+        s.host_edit_sync_overview();
+        assert!(s.settings.peer_edit.peers["host_mac"].error.is_none(), "the peer is back");
+        // Any other error outlasts a reconnect.
+        s.settings.peer_edit.peers.get_mut("host_mac").unwrap().error = Some("Other host refused".into());
+        s.settings.hosts.as_mut().unwrap().peers[0].link.state = PeerLinkState::Offline;
+        s.host_edit_sync_overview();
         s.settings.hosts = Some(connected);
         s.host_edit_sync_overview();
+        assert_eq!(s.settings.peer_edit.peers["host_mac"].error.as_deref(), Some("Other host refused"));
         s.host_edit_start_linking("host_mac");
         s.settings.hosts.as_mut().unwrap().peers[0].created_at = "2026-12-15T00:00:00Z".into();
         s.host_edit_sync_overview();
