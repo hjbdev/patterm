@@ -109,6 +109,7 @@ impl HistoryEntry {
             .clone()
             .or_else(|| self.native_title.clone())
             .filter(|t| !t.trim().is_empty())
+            .map(|t| super::video_notes::title(&t).unwrap_or(t))
             .unwrap_or_else(|| "Untitled conversation".into())
     }
 
@@ -273,6 +274,10 @@ impl HistoryMessage {
         if kind != MessageKind::Tool && self.text.trim().is_empty() {
             return None;
         }
+        let mut attachments = Vec::new();
+        let typed = (role == Role::User && kind == MessageKind::Text)
+            .then(|| super::video_notes::take(&self.text, &mut attachments))
+            .flatten();
         Some(ChatRow {
             id: self.id.clone(),
             role,
@@ -280,8 +285,9 @@ impl HistoryMessage {
             text: if kind == MessageKind::Tool {
                 self.tool_output_summary.clone().unwrap_or_else(|| self.text.clone())
             } else {
-                self.text.clone()
+                typed.unwrap_or_else(|| self.text.clone())
             },
+            attachments,
             tool_name: self.tool_name.clone(),
             tool_target: self.tool_input_summary.clone(),
             tool_failed: matches!(self.tool_status.as_deref(), Some("error" | "failed")),

@@ -9,7 +9,9 @@ use rune_kit::{Kit, Placement, TextInput};
 
 use crate::components;
 use crate::components::chips::context_chip_state;
-use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
+use crate::components::transcript::{
+    self, SendDelivery, TRANSCRIPT_SCROLL, TranscriptHooks, TranscriptItem,
+};
 use crate::ds::{r, sz, ty};
 use crate::state::images::{MediaStatus, conversation_media};
 use crate::state::palette::{AddStep, ContextPopover};
@@ -20,8 +22,8 @@ use crate::views::composer;
 use crate::views::context_sidebar::{self as ctx, icons as ctx_icons};
 use crate::views::conversation_cards;
 
-/// Key of the transcript's scroll viewport, for the jump-to-end button.
-const TRANSCRIPT_SCROLL: &str = "conv-transcript-scroll";
+/// Height a transcript row counts for until it's first laid out.
+const ROW_ESTIMATE: f32 = 80.0;
 
 /// `ConversationTranscript.vue`'s `px-4` on the reading column.
 const TRANSCRIPT_GUTTER: f32 = 16.0;
@@ -64,16 +66,22 @@ pub fn view(
     // is pending. Never mount Markdown links, media or action handlers here.
     let grouped_rows = if preview {
         use patterm_protocol::conversation::{MessageKind, Role};
+        let working = s.active_session().is_some_and(|s| matches!(s.activity.as_str(), "working" | "thinking"));
         items.iter().filter(|item| {
             item.row.kind == MessageKind::Text
                 && matches!(item.row.role, Role::User | Role::Assistant)
                 && !item.row.text.is_empty()
         }).map(|item| {
             // Replies render as the Markdown they will be once live, from the same parse
-            // cache, so the first frame never shows raw source. A preview holds at most 16
-            // short rows. Prompts stay plain text, with their mentions as pills.
+            // cache, so the first frame never shows raw source. The tail keeps its streaming
+            // parse even if the process reports idle meanwhile, or a cut-off span would show
+            // its markers. A preview holds at most 16 short rows. Prompts stay plain text,
+            // with their mentions as pills.
+            let streaming = items.last().is_some_and(|last| last.row.id == item.row.id)
+                && (working || item.row.streaming);
             let body = if item.row.role == Role::Assistant {
                 transcript::with_mentions(rune_kit::Markdown::new(&item.row.text), &item.row.text, Some(s))
+                    .streaming(streaming)
                     .scroll_wide(true)
                     .wrap_anywhere(true)
                     .render(&md_style)
@@ -85,7 +93,7 @@ pub fn view(
                     }),
                 )
             };
-            col().w_full().pb(16.0).child(body)
+            col().w_full().pb(transcript::preview_row_pb(item.row, streaming, &md_style)).child(body)
         }).collect()
     } else {
         transcript::render_grouped(
@@ -133,7 +141,9 @@ pub fn view(
     let column = if preview {
         column.instant_changes()
     } else {
-        column.animated_changes().growth(GrowthSpec::default())
+        // Virtual rows hold the row being read while an earlier page lands above it, at the
+        // very top and under a moving wheel or finger too, where `El::scroll_anchor` lets go.
+        column.animated_changes().growth(GrowthSpec::default()).virtualize(ROW_ESTIMATE)
     };
     let scroll =
         col()
@@ -151,6 +161,8 @@ pub fn view(
                 st.nav.transcript_far = far;
                 changed
             })
+            // A short thread sits by the composer, so earlier rows only ever arrive above it.
+            .child(el().key("conv-transcript-lead").grow(1.0))
             .child(
                 column
                     .w_full()
@@ -172,14 +184,16 @@ pub fn view(
                     .children(error_notice.map(prose))
                     .children(s.conversation.older.cursor.as_ref().map(|_| {
                         let older = &s.conversation.older;
+                        // The error shares the one line, so a failure moves nothing.
                         let label = if older.pending.is_some() {
-                            "Loading earlier messages…"
-                        } else if older.error.is_some() {
-                            "Retry loading earlier messages"
+                            "Loading earlier messages…".to_owned()
+                        } else if let Some(error) = &older.error {
+                            format!("Retry loading earlier messages: {error}")
                         } else {
-                            "Load earlier messages"
+                            "Load earlier messages".to_owned()
                         };
-                        list_row("conv-earlier".into(), label.into(), mobile)
+                        let color = if older.error.is_some() { c.danger } else { c.text_muted };
+                        let button = list_row("conv-earlier".into(), label.clone(), mobile)
                             .center()
                             .on_visible(|st: &mut AppState, visible, _| {
                                 if visible && st.conversation.older.error.is_none() {
@@ -187,13 +201,11 @@ pub fn view(
                                 }
                             })
                             .on_press(|st: &mut AppState| st.load_older_rows())
-                            .child(row_label(label.into(), c.text_muted))
+                            .child(row_label(label, color));
+                        // A new element per page: one that stays in view reports again, so a
+                        // short page is followed by the next.
+                        col().key(format!("conv-earlier-{}", older.pages)).child(button)
                     }).map(prose))
-                    .children(
-                        s.conversation.older.error.as_ref().map(|message| {
-                            prose(text(message.clone()).role("alert").color(c.danger).wrap())
-                        }),
-                    )
                     .children(if preview { grouped_rows.into_iter().map(prose).collect() } else { grouped_rows })
                     .children(figure_notice(s).map(prose)),
             );
@@ -535,7 +547,13 @@ fn agent_menu_sheet(s: &AppState, sess: &SessionEntry) -> El {
     rows.push(agent_menu_row("conv-more-close", &icons::CLOSE, "Close agent", true, move |st| {
         st.ask_close_session(&session_id)
     }));
-    components::bottom_sheet("conv-more", &sess.title, 0.0, close_agent_menu, rows)
+    components::bottom_sheet(
+        "conv-more",
+        &sess.title,
+        s.sheet_bottom_inset(),
+        close_agent_menu,
+        rows,
+    )
 }
 
 /// `counted(n, one, many)`.
@@ -579,7 +597,16 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
             // `CHIP` `max-sm:h-8 max-sm:rounded-lg max-sm:px-3`.
             trigger = trigger.h(32.0).radius(r::LG).px(12.0);
         }
-        context_popover(which, is_open, trigger, rows, k, mobile, layer)
+        context_popover(
+            which,
+            is_open,
+            trigger,
+            rows,
+            k,
+            mobile,
+            s.sheet_bottom_inset(),
+            layer,
+        )
     };
 
     if !ctx_state.session_worktrees.is_empty() {
@@ -680,6 +707,7 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
         add_rows,
         k,
         mobile,
+        s.sheet_bottom_inset(),
         layer,
     ));
     if !mobile {
@@ -1200,6 +1228,7 @@ fn context_popover(
     rows: Vec<El>,
     k: &Kit,
     mobile: bool,
+    bottom_pad: f32,
     layer: &mut Vec<El>,
 ) -> El {
     let c = theme::c();
@@ -1210,7 +1239,7 @@ fn context_popover(
             layer.push(components::bottom_sheet(
                 key,
                 title,
-                0.0,
+                bottom_pad,
                 AppState::close_context_popover,
                 rows,
             ));
@@ -1284,7 +1313,7 @@ fn figure_notice(s: &AppState) -> Option<El> {
             .child(icon(&icons::CUBE, 14.0).color(c.text_muted))
             .child(
                 text(format!(
-                    "{} HTML {} in this conversation. Rune never runs agent HTML in this client; open the conversation in Patterm's desktop or browser app to view {}.",
+                    "{} HTML {} in this conversation. Open Patterm in a web browser to view {}.",
                     figures,
                     if figures == 1 { "figure" } else { "figures" },
                     if figures == 1 { "it" } else { "them" },
@@ -1777,6 +1806,53 @@ mod tests {
         assert!(find(&rt, "conv-media-viewer").is_some());
         tap(&mut rt, "conv-media-close");
         assert!(find(&rt, "conv-media-viewer").is_none());
+    }
+
+    #[test]
+    fn images_on_earlier_pages_show_as_thumbnails() {
+        use patterm_protocol::conversation::{Message, MessageKind, Role};
+        for (size, mobile, side) in [((1280.0, 800.0), false, 112.0), ((390.0, 844.0), true, 96.0)] {
+            let mut app = AppState::demo();
+            app.tab = Tab::Conversation;
+            if mobile {
+                app.mobile_screen = MobileScreen::Detail;
+            }
+            let mut message = Message::new("old", Role::User, MessageKind::Text, "look");
+            for name in ["kept.png", "unstored.png"] {
+                let mut image = serde_json::json!({ "type": "image", "name": name });
+                if name == "kept.png" {
+                    image["sha256"] = format!("workstation:{}", "a".repeat(64)).into();
+                }
+                message.attachments.push(image.as_object().unwrap().clone());
+            }
+            app.messages.clear();
+            app.conversation.older.rows = vec![crate::state::chat_row::from_message(message, false)];
+            let mut rt = Runtime::new(app, crate::views::view, size, Env::new(true, 1.0));
+            settle(&mut rt);
+            let [.., w, h] = find(&rt, "attachment-old-0").expect("thumbnail").rect;
+            assert_eq!((w, h), (side, side), "its place is fixed before it loads");
+            let [.., h] = find(&rt, "attachment-old-1").expect("chip").rect;
+            assert!(h < side, "an image the server never stored keeps its name chip");
+        }
+    }
+
+    #[test]
+    fn copying_a_prompt_leaves_out_its_video_note_but_not_a_quoted_one() {
+        use patterm_protocol::conversation::{Message, MessageKind, Role};
+        let note = "[Attached video \"clip.mp4\" (video/mp4, 18 KiB) is saved at /data/uploads/0123abcd-0123-4abc-8abc-0123456789ab-clip.mp4. Patterm can't pass video to you directly, so open that file with your own tools, such as ffprobe for its details or ffmpeg to extract frames to look at.]";
+        let quoted = format!("why does it say {note} here?");
+        for (text, copied) in [(format!("watch this {note}"), "watch this"), (quoted.clone(), quoted.as_str())] {
+            let mut app = AppState::demo();
+            app.tab = Tab::Conversation;
+            let message = Message::new("sent", Role::User, MessageKind::Text, text);
+            app.messages = vec![crate::state::chat_row::from_message(message, false)];
+            let mut rt = Runtime::new(app, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+            let clipboard = rune::clipboard::memory();
+            rt.use_clipboard(&clipboard);
+            settle(&mut rt);
+            tap(&mut rt, "footer-sent-copy");
+            assert_eq!(clipboard.text().as_ref().map(|t| t.as_str()), Some(copied));
+        }
     }
 
     #[test]

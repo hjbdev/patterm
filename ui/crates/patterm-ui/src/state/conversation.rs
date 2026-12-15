@@ -95,6 +95,7 @@ impl AppState {
 
     pub(super) fn switch_session(&mut self, next: Option<String>) {
         if self.selected_session_id == next {
+            self.ensure_mention_host_data();
             return;
         }
         // Leaving a thread keeps what streamed since the last checkpoint.
@@ -156,6 +157,7 @@ impl AppState {
         self.conversation_status = "idle".into();
         self.expanded_rows.clear();
         self.clear_session_context();
+        self.ensure_mention_host_data();
     }
 
     pub(super) fn mark_delivery_interrupted(&mut self) {
@@ -194,6 +196,8 @@ pub(crate) struct OlderRows {
     pub cursor: Option<String>,
     pub pending: Option<String>,
     pub error: Option<String>,
+    /// Pages received so far.
+    pub pages: usize,
     loaded: bool,
 }
 
@@ -265,12 +269,40 @@ impl AppState {
             .collect();
         let mut unique = HashSet::new();
         rows.retain(|row| !seen.contains(row.id.as_str()) && unique.insert(row.id.clone()));
+        let added = rows.len();
         rows.append(&mut older.rows);
         older.rows = rows;
+        let all: Vec<_> = older.rows.iter().chain(&self.messages).collect();
+        if let Some((old, new)) = crate::components::transcript::renamed_group(&all, added)
+            && self.expanded_rows.remove(&old)
+        {
+            self.expanded_rows.insert(new);
+        }
         older.loaded = true;
+        older.pages += 1;
         older.cursor = page
             .cursor
             .filter(|c| !c.is_empty() && Some(c) != older.cursor.as_ref());
+    }
+}
+
+/// The row a prompt shows as until the harness's own arrives. Its attachments leave out the
+/// upload paths, as the harness's do.
+fn sent_row(id: &str, text: &str, attachments: &Value) -> ChatRow {
+    let attachments = attachments.as_array().into_iter().flatten();
+    ChatRow {
+        id: id.to_owned(),
+        role: Role::User,
+        kind: MessageKind::Text,
+        text: text.to_owned(),
+        attachments: attachments
+            .filter_map(|sent| {
+                let mut named = sent.as_object()?.clone();
+                named.remove("path");
+                super::chat_row::attachment(&named)
+            })
+            .collect(),
+        ..ChatRow::default()
     }
 }
 
@@ -1231,6 +1263,19 @@ impl AppState {
         }
     }
 
+    /// The paired host the `@` menu's presets and harnesses belong to: the active agent's
+    /// host in a thread, or the chosen project's host in the new-agent composer. `None` is
+    /// this host.
+    pub fn mention_target_host(&self) -> Option<String> {
+        match self.mention_target() {
+            MentionTarget::Hero => self.active_project().and_then(|project| project.host.clone()),
+            MentionTarget::Composer => match self.active_session() {
+                Some(session) => session.host.clone(),
+                None => self.active_project().and_then(|project| project.host.clone()),
+            },
+        }
+    }
+
     fn mention_editor(&self) -> &TextEdit {
         match self.mention_target() {
             MentionTarget::Composer => &self.composer,
@@ -1253,6 +1298,7 @@ impl AppState {
         complete_mention_in(edit, token, label);
         self.conversation.mention_active = 0;
         self.conversation.mention_dismissed_query = None;
+        self.ensure_mention_host_data();
     }
 
     /// The active `@` mention query when the popup should be shown (returns `None` when the
@@ -1282,20 +1328,23 @@ impl AppState {
             self.conversation.slash_dismissed_query = None;
             self.conversation.slash_active = 0;
         }
+        self.ensure_mention_host_data();
     }
 
     /// Dismiss the inline `@` mention popup for the current `@query` token.
     pub fn dismiss_mentions(&mut self) {
         self.conversation.mention_dismissed_query = self.composer_mention_query();
         self.conversation.mention_active = 0;
+        self.ensure_mention_host_data();
     }
 
     /// `mentionLaunchers`: presets for the installed harnesses, in their saved order, then the
     /// harnesses. A preset name that another preset shares (any harness, any case) is sent as
     /// `harness/name`, since spawn_agent needs the harness to tell them apart.
     fn mention_launchers(&self) -> Vec<MentionCandidate> {
-        let installed = self.launch_harnesses();
-        let presets = &self.settings.presets.presets;
+        let host = self.mention_target_host();
+        let installed = self.mention_installed_harnesses(host.as_deref());
+        let presets = self.mention_presets_for(host.as_deref());
         let shared = |index: usize, name: &str| {
             let name = name.to_lowercase();
             presets
@@ -1536,7 +1585,9 @@ impl AppState {
             .iter()
             .any(|p| project.is_none_or(|id| p.project_id == id))
             || self.bots.bots.iter().any(|b| b.enabled && b.process_id.is_some() && !b.remote)
-            || !self.launch_harnesses().is_empty()
+            || !self
+                .mention_installed_harnesses(self.mention_target_host().as_deref())
+                .is_empty()
     }
 
     /// Keyboard handler attached to the composer `TextArea::on_key_preview`: drives Up/Down,
@@ -1622,6 +1673,7 @@ impl AppState {
             }
             if is_patterm_command(&name) {
                 self.composer = TextEdit::new("");
+                self.ensure_mention_host_data();
                 self.run_patterm_command(&name, &text);
             } else {
                 self.send_native_command(name, text, raw);
@@ -1653,18 +1705,13 @@ impl AppState {
         );
         self.conversation.attachments.clear();
         self.composer = TextEdit::new("");
+        self.ensure_mention_host_data();
 
         self.next_msg_seq += 1;
         let message_id = uuid::new_v4();
 
         // The sent row shows at once, pending until the harness accepts it.
-        self.messages.push(ChatRow {
-            id: message_id.clone(),
-            role: Role::User,
-            kind: MessageKind::Text,
-            text: raw.clone(),
-            ..ChatRow::default()
-        });
+        self.messages.push(sent_row(&message_id, &raw, &attachments));
 
         self.conversation
             .sent_attachments
@@ -2280,13 +2327,8 @@ impl AppState {
         self.conversation.optimistic.remove(&uncertain.message_id);
         self.messages.retain(|row| row.id != uncertain.message_id);
         let message_id = uuid::new_v4();
-        self.messages.push(ChatRow {
-            id: message_id.clone(),
-            role: Role::User,
-            kind: MessageKind::Text,
-            text: uncertain.text.clone(),
-            ..ChatRow::default()
-        });
+        self.messages
+            .push(sent_row(&message_id, &uncertain.text, &attachments));
         self.conversation
             .optimistic
             .insert(message_id.clone(), None);
@@ -2435,6 +2477,13 @@ impl AppState {
                 "text_deltas": true,
             }),
         });
+    }
+
+    /// A thread's first live window replaces its saved tail in one step, rather than growing in.
+    pub(super) fn land_first_window(&self, tx: &mut rune::Tx) {
+        if self.messages.is_empty() {
+            tx.instant();
+        }
     }
 
     pub(crate) fn apply_conversation(&mut self, conv: AgentConversation) {
@@ -3002,6 +3051,7 @@ impl ConversationUiState {
                 path: Some(format!("/uploads/demo/{name}")),
                 route: None,
                 file: None,
+                thumbnail: None,
             }
         };
         vec![
@@ -3988,6 +4038,9 @@ pub struct ComposerAttachment {
     pub route: Option<String>,
     /// Kept so a failed upload can be retried.
     pub file: Option<crate::net::UploadFile>,
+    /// A small bounded local preview decoded once when the attachment was added. It belongs to
+    /// this attachment/draft and needs no network request.
+    pub thumbnail: Option<rune::Image>,
 }
 
 impl ComposerAttachment {
@@ -4152,7 +4205,17 @@ impl AppState {
         let name = file.name().to_owned();
         let size = file.size();
         let mime = file.mime().map(str::to_owned);
-        self.add_upload(name, mime, size, crate::net::UploadFile::Handle(file));
+        self.add_upload(name, mime, size, crate::net::UploadFile::Handle(file), None);
+    }
+
+    /// Attach files dropped onto a composer, under the same conditions as Attach and paste.
+    pub fn drop_attachments(&mut self, files: &[FileHandle]) {
+        if !self.composer_takes_attachments() {
+            return;
+        }
+        for file in files {
+            self.add_attachment(file.clone());
+        }
     }
 
     /// `onPaste`: files on the clipboard become attachments, as Attach makes them, and the
@@ -4164,7 +4227,13 @@ impl AppState {
             for file in web {
                 let mime = Some(file.mime().to_owned());
                 let upload = crate::net::UploadFile::Web(file.clone());
-                self.add_upload(file.name().to_owned(), mime, Some(file.size()), upload);
+                self.add_upload(
+                    file.name().to_owned(),
+                    mime,
+                    Some(file.size()),
+                    upload,
+                    None,
+                );
             }
             return true;
         }
@@ -4175,8 +4244,16 @@ impl AppState {
             return true;
         }
         if let Some(image) = content.image() {
-            let file = FileHandle::from_bytes("image.png", image.png().to_vec()).with_mime("image/png");
-            self.add_attachment(file);
+            let bytes = image.png().to_vec();
+            let size = Some(bytes.len() as u64);
+            let file = FileHandle::from_bytes("image.png", bytes.clone()).with_mime("image/png");
+            self.add_upload(
+                "image.png".into(),
+                Some("image/png".into()),
+                size,
+                crate::net::UploadFile::Handle(file),
+                Some(bytes),
+            );
             return true;
         }
         // WebKitGTK hands a page an empty paste for an image-only clipboard, so the desktop
@@ -4223,8 +4300,17 @@ impl AppState {
             }
             match pasted {
                 crate::shell_clipboard::Pasted::Image { mime, bytes } => {
-                    let name = crate::shell_clipboard::file_name(&mime);
-                    self.add_attachment(FileHandle::from_bytes(name, bytes).with_mime(mime));
+                    let name = crate::shell_clipboard::file_name(&mime).to_owned();
+                    let size = Some(bytes.len() as u64);
+                    let file = FileHandle::from_bytes(name.clone(), bytes.clone())
+                        .with_mime(mime.clone());
+                    self.add_upload(
+                        name,
+                        Some(mime),
+                        size,
+                        crate::net::UploadFile::Handle(file),
+                        Some(bytes),
+                    );
                 }
                 crate::shell_clipboard::Pasted::TooLarge => {
                     self.shell.feedback = Some((super::shell::Feedback::PasteTooLarge, None));
@@ -4241,12 +4327,18 @@ impl AppState {
         mime: Option<String>,
         size: Option<u64>,
         file: crate::net::UploadFile,
+        preview_bytes: Option<Vec<u8>>,
     ) {
         let id = uuid::new_v4();
         let mime = mime
             .filter(|mime| !mime.is_empty())
             .unwrap_or_else(|| attachment_mime(&name));
         let too_large = attachment_too_large(size);
+        let thumbnail = if too_large {
+            None
+        } else {
+            self.prepare_upload_thumbnail(&id, &mime, size, &file, preview_bytes)
+        };
         let route = self.upload_route().map(str::to_owned);
         self.composer_files_mut().push(ComposerAttachment {
             id: id.clone(),
@@ -4261,6 +4353,7 @@ impl AppState {
             path: None,
             route,
             file: Some(file),
+            thumbnail,
         });
         if !too_large {
             self.upload_attachment(&id);
@@ -4308,6 +4401,22 @@ impl AppState {
 
     pub fn remove_attachment(&mut self, id: &str) {
         self.composer_files_mut().retain(|a| a.id != id);
+    }
+
+    /// Find an attachment by its unique id in the current composer, supplemental drafts, or
+    /// per-thread drafts. Used to deliver async web preview results to the draft that owns them.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn composer_attachment_mut(&mut self, id: &str) -> Option<&mut ComposerAttachment> {
+        self.conversation
+            .attachments
+            .iter_mut()
+            .chain(self.supplemental_files.values_mut().flatten())
+            .chain(
+                self.drafts
+                    .values_mut()
+                    .flat_map(|draft| draft.ui.attachments.iter_mut()),
+            )
+            .find(|attachment| attachment.id == id)
     }
 
     /// `POST /api/upload` answered with `{ path }`, or failed.
@@ -5113,6 +5222,7 @@ mod upload_tests {
             path: None,
             route: None,
             file: None,
+            thumbnail: None,
         }
     }
 

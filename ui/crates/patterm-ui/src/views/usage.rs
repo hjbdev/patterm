@@ -32,20 +32,35 @@ pub fn header_subtitle(_s: &AppState) -> Option<&'static str> {
 }
 
 /// `UsagePage.vue:11`: the Host select, shown when a paired host is connected.
-pub fn host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
-    components::host_picker(
-        "usage-host",
-        s,
-        HostList::Connected,
-        &s.usage.host,
-        |st: &mut AppState| &mut st.usage.host,
-        |st: &mut AppState, host, tx: &mut rune::Tx| {
-            tx.instant();
-            st.select_usage_host(host);
-        },
-        k,
-        layer,
-    )
+pub fn host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool) -> Option<El> {
+    let choose = |st: &mut AppState, host, tx: &mut rune::Tx| {
+        tx.instant();
+        st.select_usage_host(host);
+    };
+    if mobile {
+        components::host_picker_mobile(
+            "usage-host",
+            s,
+            HostList::Connected,
+            &s.usage.host,
+            |st: &mut AppState| &mut st.usage.host,
+            choose,
+            k,
+            layer,
+            s.sheet_bottom_inset(),
+        )
+    } else {
+        components::host_picker(
+            "usage-host",
+            s,
+            HostList::Connected,
+            &s.usage.host,
+            |st: &mut AppState| &mut st.usage.host,
+            choose,
+            k,
+            layer,
+        )
+    }
 }
 
 /// `text-xl font-semibold` figures in the token strip.
@@ -122,7 +137,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
         .w_full()
         .h_full()
         .fill(c.surface)
-        .children(mobile.then(|| mobile_header(host_picker(s, k, layer))))
+        .children(mobile.then(|| mobile_header(host_picker(s, k, layer, mobile))))
         .child(
             col()
                 .key("usage-scroll")

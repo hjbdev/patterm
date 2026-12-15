@@ -12,7 +12,7 @@ use patterm_protocol::conversation::{MessageKind, NoticeLevel, Role};
 use patterm_protocol::settings::ConversationBreakout;
 use patterm_protocol::tool_family::ToolFamily;
 use rune::{
-    Align, Color, El, GrowthSpec, LoopSpec, PillStyle, ScrollSpec, Span, SurfaceFit, TextHighlight, TextStyle, col, el, icon,
+    Align, Color, El, GrowthSpec, IntersectionSpec, LoopSpec, PillStyle, ScrollSpec, Span, SurfaceFit, TextHighlight, TextStyle, col, el, icon,
     rich, row, spacer, text,
 };
 use rune_kit::diff as kdiff;
@@ -25,6 +25,10 @@ use crate::state::images::{MediaItem, MediaStatus};
 use crate::state::types::{AttachmentKind, ChatAttachment, PattermIcon, RowSender};
 use crate::state::{AppState, ChatRow};
 use crate::theme::{self, icons};
+
+/// Key of the conversation transcript's scroll viewport, for the jump-to-end button and for
+/// loading images as they come near it.
+pub const TRANSCRIPT_SCROLL: &str = "conv-transcript-scroll";
 
 /// Delivery status of a single transcript row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,11 +190,7 @@ pub fn render_grouped(
 
     for node in &nodes {
         let m = node.item.row;
-        // Empty or redacted assistant blocks and quiet memory checks are not shown.
-        if m.role == Role::Assistant && m.kind != MessageKind::Tool && m.text.trim().is_empty() {
-            continue;
-        }
-        if m.kind == MessageKind::Tool && m.is_quiet_memory {
+        if hidden(m) {
             continue;
         }
         if node.item.send == SendDelivery::Sent && groupable(m, &node.children) {
@@ -208,10 +208,25 @@ pub fn render_grouped(
     out
 }
 
+/// Height of a message's time/copy footer.
+const FOOTER_H: f32 = 24.0;
+/// Padding above and below a prompt's text in its bubble.
+const BUBBLE_PY: f32 = 9.1;
 /// Bottom padding after a row that ends in a time/copy footer (`0.85em` of 14px).
 const ROW_PB_FOOTED: f32 = 12.0;
 /// Bottom padding after any other row (`1.45em` of 14px).
 const ROW_PB_BARE: f32 = 20.0;
+
+/// Room a saved row leaves below its text, so the live row that replaces it ends level.
+pub fn preview_row_pb(row: &ChatRow, streaming: bool, md_style: &MarkdownStyle) -> f32 {
+    let _em = EmScope::set(md_style.body_text_style().size);
+    let footer = match row.role {
+        Role::User => em(BUBBLE_PY) + FOOTER_H + 4.0,
+        _ if streaming => 0.0,
+        _ => FOOTER_H + 4.0,
+    };
+    footer + em(ROW_PB_FOOTED)
+}
 
 /// `hasFooter`: prompts and replies with text get a hover footer; Patterm messages, tools,
 /// thoughts, notices and unsent prompts do not.
@@ -237,6 +252,24 @@ fn groupable(m: &ChatRow, children: &[&ChatRow]) -> bool {
         }
         _ => false,
     }
+}
+
+/// Empty or redacted assistant blocks and quiet memory checks are not shown.
+fn hidden(m: &ChatRow) -> bool {
+    match m.kind {
+        MessageKind::Tool => m.is_quiet_memory,
+        _ => m.role == Role::Assistant && m.text.trim().is_empty(),
+    }
+}
+
+/// A group is keyed by its first row, so an earlier page that ends in tool calls renames the
+/// group the thread started with. The old and new keys, when `added` rows before it do that.
+pub fn renamed_group(rows: &[&ChatRow], added: usize) -> Option<(String, String)> {
+    let shown = |m: &&&ChatRow| !hidden(m);
+    let joins = |m: &&&ChatRow| groupable(m, &[]);
+    let old = rows[added..].iter().find(shown).filter(joins)?;
+    let new = rows[..added].iter().rev().filter(shown).take_while(joins).last()?;
+    Some((format!("grp-{}", old.id), format!("grp-{}", new.id)))
 }
 
 /// Subagent rows move under the tool row that spawned them (`nestSubagentMessages`). A row
@@ -536,10 +569,33 @@ fn group_name(m: &ChatRow) -> Option<String> {
 }
 
 fn tool_title(m: &ChatRow) -> String {
-    m.title
+    let raw = m
+        .title
         .clone()
         .or_else(|| m.tool_name.clone())
-        .unwrap_or_else(|| "Tool".into())
+        .unwrap_or_else(|| "Tool".into());
+    tool_summary(&raw)
+}
+
+/// Collapse line breaks, control characters and repeated whitespace into one line, as CSS
+/// `white-space: nowrap` does, so Rune's text ellipsis cuts the whole summary. Only display
+/// strings are summarised: the row's original target/command stay intact for expanded detail
+/// and copying.
+fn tool_summary(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            if !out.is_empty() && !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
 }
 
 fn is_thinking(m: &ChatRow, ctx: &Ctx<'_>) -> bool {
@@ -705,6 +761,7 @@ fn render_tool_row(m: &ChatRow, children: &[&ChatRow], breakout: bool, ctx: &Ctx
     }
     header = header.child(quiet(
         text(title)
+            .key(format!("{p}tool-title-{}", m.id))
             .font(tool_text_440())
             .color(if m.tool_failed { c.danger } else { c.primary })
             .single_line(),
@@ -715,6 +772,7 @@ fn render_tool_row(m: &ChatRow, children: &[&ChatRow], breakout: bool, ctx: &Ctx
     }
     if !target.is_empty() {
         let mut t = text(target)
+            .key(format!("{p}tool-target-{}", m.id))
             .font(tool_text())
             .color(if open { c.tool_target } else { c.text_muted })
             .shrink()
@@ -752,7 +810,7 @@ fn render_tool_row(m: &ChatRow, children: &[&ChatRow], breakout: bool, ctx: &Ctx
     }
     header = header.child(spacer());
 
-    let mut meta = row().gap(8.0).pl(12.0).center_y();
+    let mut meta = row().gap(8.0).pl(12.0).center_y().min_w(0.0).shrink();
     let mut has_meta = false;
     if steps > 0 {
         has_meta = true;
@@ -769,11 +827,12 @@ fn render_tool_row(m: &ChatRow, children: &[&ChatRow], breakout: bool, ctx: &Ctx
     for (i, arg) in m.tool_args.iter().enumerate() {
         has_meta = true;
         meta = meta.child(
-            text(arg.clone())
+            text(tool_summary(arg))
                 .key(format!("{p}tool-arg-{}-{i}", m.id))
                 .font(tool_meta())
                 .color(c.text_muted)
-                .single_line(),
+                .min_w(0.0)
+                .truncate(),
         );
     }
     let adds = m.tool_diff_add.unwrap_or(0);
@@ -846,13 +905,16 @@ fn render_tool_row(m: &ChatRow, children: &[&ChatRow], breakout: bool, ctx: &Ctx
     container
 }
 
-/// File tools show the file name with the full path as its tooltip.
+/// File tools show the file name with the full path as its tooltip. Every display target is
+/// collapsed to one line; a multiline shell command stays whole in its tooltip, expanded
+/// command block and Copy action.
 fn display_target(m: &ChatRow) -> (String, Option<String>) {
     let Some(target) = m.tool_target.clone() else {
         return (String::new(), None);
     };
+    let shown = tool_summary(&target);
     if let Some(full) = &m.tool_full_path {
-        return (target, Some(full.clone()));
+        return (shown, Some(full.clone()));
     }
     let path_tool = match m.tool_family {
         Some(f) => matches!(
@@ -872,23 +934,23 @@ fn display_target(m: &ChatRow) -> (String, Option<String>) {
         let trimmed = target.trim_end_matches(['/', '\\']);
         if let Some(base) = trimmed.rsplit(['/', '\\']).next().filter(|b| !b.is_empty()) {
             if base != target {
-                return (base.to_owned(), Some(target.clone()));
+                return (tool_summary(base), Some(target.clone()));
             }
         }
     }
-    let tip = (target.chars().count() > 48).then(|| target.clone());
-    (target, tip)
+    let tip = (shown != target || shown.chars().count() > 48).then(|| target.clone());
+    (shown, tip)
 }
 
 /// One-line summary of a subagent's latest step (`subagentSummary`).
 fn subagent_summary(children: &[&ChatRow]) -> Option<String> {
     children.iter().rev().find_map(|child| match child.kind {
-        MessageKind::Tool => Some(match &child.tool_target {
+        MessageKind::Tool => Some(tool_summary(&match &child.tool_target {
             Some(t) => format!("{} {t}", tool_title(child)),
             None => tool_title(child),
-        }),
+        })),
         MessageKind::Text if child.role == Role::Assistant && !child.text.trim().is_empty() => {
-            child.text.trim().lines().next().map(str::to_owned)
+            child.text.trim().lines().next().map(tool_summary)
         }
         _ => None,
     })
@@ -1904,7 +1966,7 @@ fn split_half(h: &PatchHunk, line: Option<usize>, side: kdiff::Side, gutter: f32
 
 /// A section's floating actions (`.tool-section-actions`), shown on hover (always on phones).
 fn section_actions(actions: El, ctx: &Ctx<'_>) -> El {
-    let a = actions.mt(4.0).mr(4.0).hover_alone();
+    let a = actions.mt(4.0).mr(4.0);
     if ctx.mobile {
         a
     } else {
@@ -1939,10 +2001,7 @@ fn text_action(key: String, label: &str) -> El {
 
 /// Copy action that shows on its section's hover (always on touch screens).
 fn copy_action(key: String, content: String, label: &str, ctx: &Ctx<'_>) -> El {
-    let b = copy_button(ctx, key, content, label)
-        .mt(4.0)
-        .mr(4.0)
-        .hover_alone();
+    let b = copy_button(ctx, key, content, label).mt(4.0).mr(4.0);
     if ctx.mobile {
         b
     } else {
@@ -2249,25 +2308,32 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
         content = motion::reveal(content, 4.0);
     }
     if !m.attachments.is_empty() {
+        // The conversation's gallery covers the loaded tail up to a limit. Images past it,
+        // such as those on earlier pages, open with their own message's.
+        let own: Vec<MediaItem> = m.attachments.iter().filter_map(attached_image).collect();
         content = content.child(
             row()
                 .key(format!("{p}attachments-{}", m.id))
                 .max_w(max_w)
                 .min_w(0.0)
-                .wrap()
+                .flex_wrap()
                 .justify_end()
+                .items_end()
                 .gap(8.0)
                 .children(m.attachments.iter().enumerate().map(|(i, a)| {
                     let key = format!("{p}attachment-{}-{i}", m.id);
                     if let Some((state, gallery)) = ctx.hooks.media
-                        && matches!(a.kind, AttachmentKind::Image)
-                        && let Some(hash) = &a.sha256
-                        && let Some((index, item)) = gallery
-                            .iter()
-                            .enumerate()
-                            .find(|(_, item)| &item.sha256 == hash)
+                        && let Some(image) = attached_image(a)
+                        && let Some((items, index)) = [gallery, own.as_slice()].into_iter().find_map(|items| {
+                            let index = items.iter().position(|item| item.sha256 == image.sha256)?;
+                            Some((items, index))
+                        })
                     {
-                        return media_tile(key, state, item, index, gallery, ctx.mobile, None);
+                        return media_tile(key, state, &items[index], index, items, ctx.mobile, None);
+                    }
+                    // The server names the stored image once it has the prompt. Hold its place.
+                    if pending && ctx.hooks.media.is_some() && a.kind == AttachmentKind::Image {
+                        return pending_image(key, a, ctx.mobile);
                     }
                     attachment_chip(key, a)
                 })),
@@ -2278,7 +2344,7 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
             .min_w(0.0)
             .max_w(max_w)
             .px(em(13.3))
-            .py(em(9.1))
+            .py(em(BUBBLE_PY))
             .fill(if ctx.hooks.bot_bubbles {
                 c.bot_user_bubble
             } else {
@@ -2442,11 +2508,33 @@ fn breakout_images(key: String, images: &[MediaItem], breakout: bool, ctx: &Ctx<
     Some(strip)
 }
 
+/// Side of the filled square a user's image attachment shows in, whatever its state.
+fn attachment_size(mobile: bool) -> f32 {
+    if mobile { 96.0 } else { 112.0 }
+}
+
+/// An image in a prompt still being sent.
+fn pending_image(key: String, a: &ChatAttachment, mobile: bool) -> El {
+    let c = theme::c();
+    let size = attachment_size(mobile);
+    el().key(key)
+        .w(size)
+        .h(size)
+        .role("img")
+        .label(a.name.clone())
+        .help(a.name.clone())
+        .radius(r::MD)
+        .fill(c.muted.alpha(0.30))
+        .border(1.0, c.border_60)
+        .center()
+        .child(icon(&icons::IMAGE, 16.0).color(c.text_muted.alpha(0.60)))
+}
+
 /// `TranscriptImage.vue`'s frame: the image's own shape within `bounds`, or 4:3 while its
 /// size is unknown. Without bounds, the filled square attachments use.
 fn media_size(s: &AppState, item: &MediaItem, bounds: Option<(f32, f32)>, mobile: bool) -> (f32, f32) {
     let Some((max_w, max_h)) = bounds else {
-        let size = if mobile { 96.0 } else { 112.0 };
+        let size = attachment_size(mobile);
         return (size, size);
     };
     let known = item
@@ -2464,6 +2552,14 @@ fn media_size(s: &AppState, item: &MediaItem, bounds: Option<(f32, f32)>, mobile
         }
         None => ((max_h * 4.0 / 3.0).round(), max_h),
     }
+}
+
+/// The stored image behind an attachment, when the server kept one.
+fn attached_image(a: &ChatAttachment) -> Option<MediaItem> {
+    if a.kind != AttachmentKind::Image {
+        return None;
+    }
+    MediaItem::new(a.sha256.as_deref()?, Some(a.name.clone()), None, None, None)
 }
 
 fn media_tile(
@@ -2484,6 +2580,9 @@ fn media_tile(
     // it. Its own column gives `aspect_fit` a definite width to fit.
     col().key(format!("{key}-slot")).w(w).shrink().min_w(0.0).child(tile)
 }
+
+/// How far outside the transcript's viewport a tile starts loading its image.
+const MEDIA_LOOKAHEAD: f32 = 600.0;
 
 fn media_frame(
     key: String,
@@ -2511,8 +2610,18 @@ fn media_frame(
         .clone()
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "Image".to_owned());
+    let image = s.transcript_tile_image(&key, item);
+    let (tile, hash) = (key.clone(), item.sha256.clone());
     let mut frame = sized(el())
         .key(key)
+        .on_intersection(
+            IntersectionSpec::new()
+                .root(TRANSCRIPT_SCROLL)
+                .root_margin([MEDIA_LOOKAHEAD, 0.0, MEDIA_LOOKAHEAD, 0.0]),
+            move |st: &mut AppState, entry, _| {
+                st.media_tile_near(&tile, &hash, entry.is_intersecting);
+            },
+        )
         .role("button")
         .label(format!("View {label}"))
         .help(label.clone())
@@ -2521,7 +2630,7 @@ fn media_frame(
         .clip_rounded(r::MD)
         .fill(c.muted.alpha(0.30))
         .border(1.0, c.border_60);
-    match s.transcript_image(&item.sha256, item.name.as_deref()) {
+    match image {
         Some(image) if image.error().is_none() => {
             let gallery = gallery.to_vec();
             frame
@@ -2578,6 +2687,7 @@ fn attachment_chip(key: String, a: &ChatAttachment) -> El {
     let glyph = match a.kind {
         AttachmentKind::Image => &icons::IMAGE,
         AttachmentKind::Mention => &icons::BOT,
+        AttachmentKind::File if a.video => &icons::VIDEO,
         AttachmentKind::File => &icons::FILE,
     };
     row()
@@ -2644,7 +2754,7 @@ fn footer(
     let c = theme::c();
     let time = created_at.map(message_time).filter(|t| !t.is_empty());
     let copy =
-        copy_button(ctx, format!("{key}-copy"), copy_text.to_owned(), "Copy message").hover_alone();
+        copy_button(ctx, format!("{key}-copy"), copy_text.to_owned(), "Copy message");
     let mut bits: Vec<El> = Vec::new();
     if let Some(t) = time {
         bits.push(
@@ -2673,7 +2783,7 @@ fn footer(
     }
     let mut f = row()
         .key(key)
-        .h(24.0)
+        .h(FOOTER_H)
         .gap(6.0)
         .center_y()
         .group_opacity(0.0, 1.0);
@@ -3462,6 +3572,142 @@ mod tests {
         assert!(top(&rt, "tool-block-s1").is_some());
         assert!(top(&rt, "tool-cmd-s1").is_some());
         assert!(top(&rt, "tool-earlier-s1").is_some());
+    }
+
+    #[test]
+    fn multiline_shell_targets_summarise_on_one_line_and_keep_full_command() {
+        let script = [
+            "cat <<'EOF' > /tmp/patterm-heredoc.txt",
+            "first line",
+            "second  spaced line",
+            "  indented",
+            "EOF",
+            "printf 'done\\n'",
+        ]
+        .join("\n");
+        let expected = "cat <<'EOF' > /tmp/patterm-heredoc.txt first line second spaced line indented EOF printf 'done\\n'";
+        assert_eq!(tool_summary(&script), expected);
+        assert_eq!(tool_summary("a\r\nb\u{2028}c\u{0085}d\t e"), "a b c d e");
+        assert_eq!(tool_summary("Bash\nTool"), "Bash Tool");
+
+        let shell = |id: &str| {
+            let mut row = tool(id, "Bash");
+            row.tool_family = Some(ToolFamily::Shell);
+            row.tool_running = true;
+            row.tool_target = Some(script.clone());
+            row.tool_command = Some(script.clone());
+            row.tool_args = vec![format!("note with\nbreak and {}", "x".repeat(80))];
+            row
+        };
+        let (shown, tip) = display_target(&shell("probe"));
+        assert_eq!(shown, expected);
+        assert_eq!(tip.as_deref(), Some(script.as_str()), "tooltip keeps the full target");
+
+        // Build each runtime with an isolated TextSystem carrying the shipped fonts, so real
+        // metrics are used without mutating the process-wide font collection other tests share.
+        let runtime_with_text = |rows: Vec<ChatRow>, mobile: bool| -> Runtime<AppState> {
+            let fonts: &'static [&'static [u8]] = rune_theme_opencode::FONTS;
+            let families = rune_theme_opencode::FAMILIES;
+            let text = {
+                let _scope = rune::text::with_fonts(fonts, families);
+                rune::text::TextSystem::new(fonts, families)
+            };
+            let mut state = AppState::demo();
+            state.messages = rows;
+            let (view, size): (fn(&AppState, &mut Cx<AppState>) -> El, (f32, f32)) = if mobile {
+                (phone_view, (390.0, 4000.0))
+            } else {
+                (test_view, (1024.0, 4000.0))
+            };
+            let mut rt = Runtime::with_text(state, view, size, Env::new(true, 1.0), text);
+            settle(&mut rt);
+            rt
+        };
+        let check_row = |rt: &mut Runtime<AppState>, id: &str, width: f32| {
+            let element = |key: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                    .unwrap_or_else(|| panic!("{key} mounted at {width}"))
+            };
+            let header = element(&format!("tool-hdr-{id}"));
+            let title = element(&format!("tool-title-{id}"));
+            let target = element(&format!("tool-target-{id}"));
+            let arg = element(&format!("tool-arg-{id}-0"));
+            assert_eq!(title.text.as_deref(), Some("Bash"));
+            assert_eq!(target.text.as_deref(), Some(expected));
+            assert_eq!(target.text.as_deref().unwrap().lines().count(), 1);
+            assert!(target.text_cut, "long heredoc target ends with an ellipsis at {width}");
+            assert!(target.target[3] <= 20.5, "target is one line tall at {width}: {:?}", target.target);
+            assert!(header.target[3] <= 30.0, "tool row stays compact at {width}: {:?}", header.target);
+            let center = |r: [f32; 4]| r[1] + r[3] / 2.0;
+            assert!(
+                (center(title.target) - center(header.target)).abs() <= 0.8
+                    && (center(target.target) - center(header.target)).abs() <= 0.8,
+                "title, spinner and target share the header's centre at {width}"
+            );
+            assert_eq!(
+                arg.text.as_deref().map(|text| text.lines().count()),
+                Some(1),
+                "meta argument stays on one line at {width}"
+            );
+            assert!(arg.target[3] <= 16.5, "argument one meta line tall at {width}: {:?}", arg.target);
+            assert!(target.target[0] >= 0.0 && target.target[0] + target.target[2] <= width + 0.5);
+        };
+
+        // Standalone tool row: no group, opened directly to exercise command and copy.
+        let standalone = shell("s1");
+        let child = ChatRow {
+            parent_id: Some("s1".into()),
+            ..tool("c1", "Read")
+        };
+        for mobile in [false, true] {
+            let mut rt = runtime_with_text(vec![standalone.clone(), child.clone()], mobile);
+            let width = if mobile { 390.0 } else { 1024.0 };
+            assert!(top(&rt, "tool-hdr-s1").is_some(), "standalone row mounted");
+            check_row(&mut rt, "s1", width);
+
+            rt.update(|s, _| s.toggle_row_expanded("s1"));
+            settle(&mut rt);
+            assert!(top(&rt, "tool-cmd-s1").is_some());
+            assert!(
+                rt.elements().into_iter().any(|e| {
+                    e.text
+                        .as_deref()
+                        .is_some_and(|text| text.contains("second  spaced line") && text.contains('\n'))
+                }),
+                "expanded command shows the original multiline script at {width}"
+            );
+            let clipboard = rune::clipboard::memory();
+            rt.use_clipboard(&clipboard);
+            rt.click("copy-cmd-s1");
+            settle(&mut rt);
+            assert_eq!(
+                clipboard.text().unwrap().as_str(),
+                script.as_str(),
+                "Copy command keeps the full multiline script"
+            );
+            assert_eq!(rt.state.messages[0].tool_command.as_deref(), Some(script.as_str()));
+            assert_eq!(rt.state.messages[0].tool_target.as_deref(), Some(script.as_str()));
+        }
+
+        // Grouped: open "Using 2 Bash" and check its collapsed running Bash row.
+        let second = {
+            let mut row = tool("g2", "Bash");
+            row.tool_family = Some(ToolFamily::Shell);
+            row.tool_target = Some("echo second".into());
+            row.tool_command = Some("echo second".into());
+            row
+        };
+        for mobile in [false, true] {
+            let mut rt = runtime_with_text(vec![shell("g1"), second.clone()], mobile);
+            let width = if mobile { 390.0 } else { 1024.0 };
+            rt.update(|s, _| s.toggle_row_expanded("grp-g1"));
+            settle(&mut rt);
+            assert!(top(&rt, "steps-grp-g1").is_some(), "group open at {width}");
+            check_row(&mut rt, "g1", width);
+            assert!(top(&rt, "tool-cmd-g1").is_none(), "the individual row stays collapsed");
+        }
     }
 
     #[test]

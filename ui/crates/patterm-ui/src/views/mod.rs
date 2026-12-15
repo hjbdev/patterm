@@ -10,6 +10,7 @@ pub mod conversation_cards;
 pub mod diff;
 pub mod figure;
 pub mod gallery;
+pub mod host_edit;
 pub mod launch;
 pub mod mobile;
 pub mod new_conversation;
@@ -58,6 +59,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let (w, h) = cx.window_size();
     let mobile = w < 640.0 || (cfg!(target_os = "android") && h < 480.0);
     s.startup.phone.set(Some(mobile));
+    s.sheet_bottom
+        .set(cx.safe_area()[2].max(cx.keyboard_inset()));
     let waiting = s.reconnecting() || s.starting() || s.workbench_retrying();
     if waiting && (mobile || cfg!(target_os = "android")) {
         if !s.startup.ready || s.startup.licences {
@@ -139,6 +142,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     use crate::state::shell::Feedback;
     let notice = match &s.shell.feedback {
         Some((Feedback::LinkCopied, _)) => Some(("Link copied", &icons::CHECK)),
+        Some((Feedback::ImportFailed(notice), _))
+        | Some((Feedback::ActionFailed(notice), _)) => {
+            Some((notice.as_str(), &icons::ALERT_TRIANGLE))
+        }
         Some((Feedback::PasteTooLarge, _)) => {
             Some(("That image is too large to paste", &icons::ALERT_TRIANGLE))
         }
@@ -147,19 +154,24 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     };
     if let Some((label, glyph)) = notice {
         let c = theme::c();
+        let failed = matches!(
+            s.shell.feedback,
+            Some((Feedback::ImportFailed(_) | Feedback::ActionFailed(_), _))
+        );
         layer.push(motion::reveal(
             row().key(format!("feedback-{label}"))
                 .pin(None, Some(cx.safe_area()[0] + 12.0), Some(cx.safe_area()[1] + 16.0), None)
-                .role("status").label(label).inert()
-                .radius(r::FULL).fill(c.popover).border(1.0, c.border)
-                .px(12.0).h(32.0).center_y().gap(6.0)
+                .role(if failed { "alert" } else { "status" }).label(label.to_owned()).inert()
+                .radius(if failed { r::LG } else { r::FULL }).fill(c.popover).border(1.0, c.border)
+                .max_w((w - 32.0).min(420.0))
+                .px(12.0).py(6.0).min_h(32.0).center_y().gap(6.0)
                 .child(icon(glyph, 14.0).color(c.primary))
-                .child(text(label).font(ty::compact()).color(c.primary)),
+                .child(text(label.to_owned()).font(ty::compact()).color(c.primary).min_w(0.0).wrap()),
             -3.0,
         ));
     }
     if let Some(url) = &s.link_menu {
-        layer.push(components::overlay::link_sheet(url, cx.safe_area()[2]));
+        layer.push(components::overlay::link_sheet(url, s.sheet_bottom_inset()));
         return rune_kit::root(root, layer);
     }
     // `Cmd+K` / `Ctrl+K` reaches the palette even while a text field holds focus.
@@ -232,7 +244,7 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
         Tab::Usage => (
             s.tab.standalone_title(),
             usage::header_subtitle(s),
-            usage::host_picker(s, k, layer).into_iter().collect(),
+            usage::host_picker(s, k, layer, false).into_iter().collect(),
         ),
         _ => (
             routines::header_title(s),
@@ -777,9 +789,14 @@ mod verification {
             let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
             settle(&mut rt);
 
-            let content = find_live(&rt, "conv-sel-model-content")
-                .expect("model combobox popover should be mounted");
-            assert_in_viewport(&content, vw, vh, 360.0, &format!("model combobox ({vw}x{vh})"));
+            let (content_key, max_h) = if vw < 640.0 {
+                ("conv-sel-model-sheet", 460.0)
+            } else {
+                ("conv-sel-model-content", 360.0)
+            };
+            let content = find_live(&rt, content_key)
+                .expect("model combobox picker should be mounted");
+            assert_in_viewport(&content, vw, vh, max_h, &format!("model combobox ({vw}x{vh})"));
 
             // Filter by typing "haiku" and confirm with Enter.
             send_key(&mut rt, Key::Text("haiku".into()));
@@ -1499,6 +1516,234 @@ mod verification {
     }
 
     #[test]
+    fn hero_dropdowns_use_sheets_on_phones_and_popovers_on_desktop() {
+        use patterm_protocol::harnesses::HarnessId;
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut state = AppState::demo();
+            state.open_new_conversation();
+            state.choose_launch_harness(HarnessId::Codex);
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+
+            click(&mut rt, "hero-model-trigger");
+            if vw < 640.0 {
+                let sheet = find_live(&rt, "hero-model-sheet")
+                    .unwrap_or_else(|| panic!("hero model sheet at {vw}"));
+                assert_in_viewport(&sheet, vw, vh, vh * 0.9, "hero model sheet");
+                assert!(find_live(&rt, "hero-model-content").is_none());
+                assert!(find_live(&rt, "hero-model-search").is_some());
+
+                // Backdrop dismisses; reopening lifts the content above the keyboard inset.
+                click(&mut rt, "hero-model-backdrop");
+                assert!(!rt.state.nav.launcher.model_combo.is_open());
+                assert!(find_live(&rt, "hero-model-sheet").is_none());
+                click(&mut rt, "hero-model-trigger");
+                rt.set_keyboard_inset(300.0);
+                settle(&mut rt);
+                let sheet = find_live(&rt, "hero-model-sheet").expect("sheet with keyboard inset");
+                assert_in_viewport(&sheet, vw, vh, vh, "hero model sheet with keyboard");
+                let search = find_live(&rt, "hero-model-search").expect("sheet search");
+                assert!(
+                    search.target[1] + search.target[3] <= vh - 300.0 + 0.5,
+                    "search stays above the keyboard: {:?}",
+                    search.target
+                );
+                rt.set_keyboard_inset(0.0);
+                settle(&mut rt);
+            } else {
+                let pop = find_live(&rt, "hero-model-content")
+                    .expect("desktop hero model popover");
+                assert_in_viewport(&pop, vw, vh, 360.0, "hero model popover");
+                assert!(find_live(&rt, "hero-model-sheet").is_none());
+            }
+            click(&mut rt, "hero-model-option-gpt-5.4-mini");
+            assert_eq!(
+                rt.state.launch_selection().model.as_deref(),
+                Some("gpt-5.4-mini")
+            );
+            assert!(find_live(&rt, "hero-model-sheet").is_none());
+            assert!(find_live(&rt, "hero-model-content").is_none());
+
+            click(&mut rt, "hero-thinking-trigger");
+            if vw < 640.0 {
+                assert!(find_live(&rt, "hero-thinking-sheet").is_some());
+                assert_in_viewport(
+                    &find_live(&rt, "hero-thinking-sheet").unwrap(),
+                    vw,
+                    vh,
+                    vh * 0.9,
+                    "hero thinking sheet",
+                );
+            } else {
+                assert!(find_live(&rt, "hero-thinking-content").is_some());
+            }
+            send_key(&mut rt, Key::Escape);
+            assert!(find_live(&rt, "hero-thinking-sheet").is_none());
+            assert!(find_live(&rt, "hero-thinking-content").is_none());
+        }
+    }
+
+    #[test]
+    fn new_agent_worktree_picker_uses_sheet_on_phone_and_popover_on_desktop() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut state = AppState::demo();
+            state.open_new_agent();
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            click(&mut rt, "launch-worktree-picker-trigger");
+            if vw < 640.0 {
+                let sheet = find_live(&rt, "launch-worktree-picker-sheet")
+                    .expect("worktree sheet on phone");
+                assert_in_viewport(&sheet, vw, vh, vh * 0.9, "worktree sheet");
+                assert!(find_live(&rt, "launch-worktree-picker-content").is_none());
+                send_key(&mut rt, Key::Escape);
+                assert!(
+                    rt.state.shell.new_agent_open,
+                    "Escape closes the picker sheet, not the dialog behind it"
+                );
+            } else {
+                let pop = find_live(&rt, "launch-worktree-picker-content")
+                    .expect("desktop worktree popover");
+                assert_in_viewport(&pop, vw, vh, 360.0, "worktree popover");
+                assert!(find_live(&rt, "launch-worktree-picker-sheet").is_none());
+                send_key(&mut rt, Key::Escape);
+            }
+            assert!(find_live(&rt, "launch-worktree-picker-sheet").is_none());
+            assert!(find_live(&rt, "launch-worktree-picker-content").is_none());
+        }
+    }
+
+    #[test]
+    fn form_select_uses_choice_sheet_on_phone_and_inline_menu_on_desktop() {
+        use patterm_protocol::conversation::{FormField, FormFieldType, FormOption};
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut state = AppState::demo();
+            state.tab = Tab::Conversation;
+            state.mobile_screen = MobileScreen::Detail;
+            state.conversation = ConversationUiState::demo_form();
+            state.conversation_status = "question".into();
+            if let Some(snapshot) = state.conversation.snapshot.as_mut() {
+                snapshot.permissions.clear();
+                snapshot.questions.clear();
+                snapshot.forms.truncate(1);
+                snapshot.forms[0].fields = vec![FormField {
+                    key: "mode".into(),
+                    kind: FormFieldType::String,
+                    title: Some("Mode".into()),
+                    description: None,
+                    required: true,
+                    options: vec![
+                        FormOption {
+                            value: "fast".into(),
+                            label: "Fast".into(),
+                            description: None,
+                        },
+                        FormOption {
+                            value: "careful".into(),
+                            label: "Careful".into(),
+                            description: None,
+                        },
+                    ],
+                    custom: false,
+                    placeholder: None,
+                    format: None,
+                    minimum: None,
+                    maximum: None,
+                    min_items: None,
+                    max_items: None,
+                    default_value: None,
+                    when: Vec::new(),
+                    url: None,
+                }];
+            }
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            click(&mut rt, "fselect-trigger-form_demo_1:mode");
+            if vw < 640.0 {
+                let sheet = find_live(&rt, "fselect-form_demo_1:mode-sheet")
+                    .expect("form select sheet");
+                assert_in_viewport(&sheet, vw, vh, vh * 0.9, "form select sheet");
+                assert!(find_live(&rt, "fselect-list-form_demo_1:mode").is_none());
+                click(&mut rt, "fselect-form_demo_1:mode-option-fast");
+            } else {
+                assert!(find_live(&rt, "fselect-list-form_demo_1:mode").is_some());
+                assert!(find_live(&rt, "fselect-form_demo_1:mode-sheet").is_none());
+                click(&mut rt, "fselect-opt-form_demo_1:mode-fast");
+            }
+            assert_eq!(
+                rt.state
+                    .conversation
+                    .answers
+                    .get("form_demo_1:mode")
+                    .and_then(|v| v.first())
+                    .map(String::as_str),
+                Some("fast")
+            );
+            assert!(find_live(&rt, "fselect-form_demo_1:mode-sheet").is_none());
+            assert!(find_live(&rt, "fselect-list-form_demo_1:mode").is_none());
+        }
+    }
+
+    #[test]
+    fn browser_tab_select_uses_sheet_on_phone_and_popover_on_desktop() {
+        use patterm_protocol::browser::{BrowserState, BrowserTab, ChromeInstallState};
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut state = AppState::demo();
+            state.tab = Tab::Conversation;
+            state.mobile_screen = MobileScreen::Detail;
+            state.shell.mobile_section = MobileSection::Threads;
+            let process = state.active_agent_process_id().expect("demo agent").to_owned();
+            state.browser.watched = Some(process);
+            state.browser.state = Some(BrowserState {
+                running: true,
+                headed: false,
+                version: Some("140".into()),
+                install: ChromeInstallState::Installed {
+                    version: "140".into(),
+                },
+                tabs: vec![
+                    BrowserTab {
+                        target_id: "t1".into(),
+                        url: "https://example.test/".into(),
+                        title: "Example".into(),
+                    },
+                    BrowserTab {
+                        target_id: "t2".into(),
+                        url: "about:blank".into(),
+                        title: String::new(),
+                    },
+                ],
+                active_target_id: Some("t1".into()),
+                help: None,
+            });
+            state.open_browser_peek(None);
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            click(&mut rt, "browser-tabs-trigger");
+            if vw < 640.0 {
+                let sheet = find_live(&rt, "browser-tabs-sheet")
+                    .expect("browser tabs sheet on phone");
+                assert_in_viewport(&sheet, vw, vh, vh * 0.9, "browser tabs sheet");
+                assert!(find_live(&rt, "browser-tabs-content").is_none());
+                click(&mut rt, "browser-tabs-option-t2");
+            } else {
+                let pop = find_live(&rt, "browser-tabs-content")
+                    .expect("desktop browser tabs popover");
+                assert_in_viewport(&pop, vw, vh, 320.0, "browser tabs popover");
+                assert!(find_live(&rt, "browser-tabs-sheet").is_none());
+                click(&mut rt, "browser-tabs-option-t2");
+            }
+            assert!(!rt.state.browser.tabs_select.is_open());
+            assert!(find_live(&rt, "browser-tabs-sheet").is_none());
+            assert!(find_live(&rt, "browser-tabs-content").is_none());
+        }
+    }
+
+    #[test]
     fn live_constructor_starts_completely_empty_and_renders_cleanly() {
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
             let state = AppState::live();
@@ -1804,6 +2049,7 @@ mod verification {
                 path: Some("/uploads/shot.png".into()),
                 route,
                 file: None,
+                thumbnail: None,
             }];
         });
         settle(&mut rt);
@@ -3299,6 +3545,263 @@ mod verification {
         rt.update(|s, _| s.set_bot_pinned("catwalk", false));
         settle(&mut rt);
         assert!(find_live(&rt, "rail-bot-btn-catwalk").is_none());
+    }
+
+    /// What `row-live-3` does as a page lands is what it does when none lands: at the very top,
+    /// where the load row is in view, at rest and under a moving wheel, touchpad or finger.
+    #[test]
+    fn earlier_pages_land_above_without_moving_what_is_read() {
+        use patterm_protocol::conversation::{Message, MessageKind, Role};
+        use rune::{TouchPhase, WheelEvent};
+        let scroller = "conv-transcript-scroll";
+        for (width, input, cursor) in [
+            (1280.0, "still", Some("c1")), (1280.0, "still", None), (1280.0, "wheel", Some("c1")),
+            (1280.0, "touchpad", Some("c1")), (390.0, "still", None), (390.0, "drag", Some("c1")),
+            (390.0, "fling", Some("c1")),
+        ] {
+            let mut runs: [Vec<f32>; 2] = Default::default();
+            for (page, ys) in runs.iter_mut().enumerate() {
+                let mut rt = demo_rt(width, 844.0);
+                rt.update(|s, tx| {
+                    s.attach_net(crate::net::NetClient::connect("http://127.0.0.1:9".into(), std::sync::Arc::new(|_| {})));
+                    s.conn = crate::state::ConnState::Live;
+                    // The thread starts with tool calls, and so does the page's end.
+                    s.messages = (0..20).map(|i| crate::state::ChatRow {
+                        id: format!("live-{i}"), role: Role::Assistant,
+                        kind: if i < 3 { MessageKind::Tool } else { MessageKind::Text },
+                        text: "Some words to wrap. ".repeat(1 + i * 7 % 23), ..Default::default()
+                    }).collect();
+                    s.conversation.older.cursor = Some("c0".into());
+                    s.toggle_row_expanded("grp-live-0");
+                    tx.scroll_to_instant(scroller, 0.0, 0.0);
+                });
+                for _ in 0..30 { rt.frame(1.0 / 60.0); }
+                rt.update(|_, tx| tx.scroll_to_instant(scroller, 0.0, 0.0));
+                for _ in 0..10 { rt.frame(1.0 / 60.0); }
+                // A failure moves nothing either, and waits to be retried.
+                for failed in [true, false] {
+                    let y = find_live(&rt, "row-live-3").unwrap().rect[1];
+                    let pending = rt.state.conversation.older.pending.clone().expect("a page was asked for");
+                    if failed {
+                        rt.update(|s, tx| s.on_net_event(NetEvent::RpcReply {
+                            id: format!("older:{pending}"), ok: false, result: None, error: Some("Server busy".into()),
+                        }, tx));
+                        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+                        assert!((find_live(&rt, "row-live-3").unwrap().rect[1] - y).abs() <= 0.6);
+                        assert!(rt.state.conversation.older.pending.is_none());
+                        rt.update(|s, _| s.load_older_rows());
+                        continue;
+                    }
+                    for f in 0..50 {
+                        if f == 10 && page == 1 {
+                            let messages: Vec<_> = (0..12).map(|i| Message::new(
+                                format!("old-{i}"), Role::Assistant,
+                                if i < 9 { MessageKind::Text } else { MessageKind::Tool }, "Earlier words. ".repeat(1 + i * 5 % 17),
+                            )).collect();
+                            rt.update(|s, tx| s.on_net_event(NetEvent::RpcReply {
+                                id: format!("older:{pending}"), ok: true, error: None,
+                                result: Some(serde_json::json!({ "messages": messages, "cursor": cursor })),
+                            }, tx));
+                        }
+                        let (x, t) = (width * 0.6, 100.0 + f as f64 / 60.0);
+                        let (step, last) = if input == "fling" { (-14.0, 6) } else { (-5.0, 30) };
+                        let y = 500.0 + step * f.min(last) as f32;
+                        match (input, f) {
+                            ("wheel", 0 | 6 | 10 | 18) | ("touchpad", 0..30) => {
+                                let mut e = WheelEvent::new(0.0, if input == "wheel" { -120.0 } else { -8.0 });
+                                (e.x, e.y, e.notch, e.precise) = (x, 400.0, input == "wheel", input != "wheel");
+                                e.ticks = e.notch.then_some(-1.0);
+                                rt.wheel_event(e);
+                            }
+                            ("drag" | "fling", 0) => rt.touch(9, TouchPhase::Started, x, y, t),
+                            ("drag" | "fling", f) if f < last => rt.touch(9, TouchPhase::Moved, x, y, t),
+                            ("drag" | "fling", f) if f == last => rt.touch(9, TouchPhase::Ended, x, y, t),
+                            _ => {}
+                        }
+                        rt.frame(1.0 / 60.0);
+                        ys.push(find_live(&rt, "row-live-3").expect("the row being read").rect[1]);
+                    }
+                }
+                if page == 1 {
+                    assert!(rt.state.expanded_rows.contains("grp-old-9"), "the joined group keeps its fold");
+                }
+                // An image above the view that decodes late changes its row's height like this.
+                if page == 1 && input == "still" {
+                    let y = *ys.last().unwrap();
+                    rt.update(|s, _| s.conversation.older.rows[2].text.push_str(&" More words.".repeat(80)));
+                    for _ in 0..20 { rt.frame(1.0 / 60.0); }
+                    assert!((find_live(&rt, "row-live-3").unwrap().rect[1] - y).abs() <= 0.6);
+                }
+            }
+            let [without, with] = runs;
+            for (f, (a, b)) in without.iter().zip(&with).enumerate() {
+                assert!((a - b).abs() <= 0.6, "{input} at {width}, {cursor:?}, frame {f}: {b}, not {a}");
+            }
+            if input != "still" {
+                assert!(with[0] - with[49] > 100.0, "{input} scrolled: {with:?}");
+            }
+        }
+    }
+
+    /// A thread switch shows a saved tail, then the live window, then earlier pages. Its last
+    /// reply stays where the first frame drew it.
+    #[test]
+    fn switching_threads_holds_the_end_from_preview_to_filled_thread() {
+        use patterm_protocol::conversation::{Message, MessageKind, Role};
+        let reply = "The last reply of this thread.";
+        use patterm_protocol::conversation::DeliveryStatus;
+        for (size, working) in [
+            ((1280.0, 1304.0), false), ((1280.0, 1304.0), true), ((390.0, 844.0), false), ((390.0, 844.0), true),
+        ] {
+            let mut rt = demo_rt(size.0, size.1);
+            let target = rt.state.active_session().expect("a session").clone();
+            rt.update(|s, _| for x in &mut s.sessions {
+                if x.id == target.id { x.activity = if working { "working" } else { "idle" }.into(); }
+            });
+            let other = rt.state.sessions.iter().find(|s| s.id != target.id && s.process_id != target.process_id)
+                .expect("another session").id.clone();
+            let mut snapshot = crate::state::conversation::ConversationUiState::demo_interactive().snapshot.unwrap();
+            (snapshot.permissions, snapshot.questions, snapshot.forms, snapshot.queue) = Default::default();
+            // The composer keeps its height, so only the transcript can move the reply.
+            (snapshot.tasks, snapshot.goal, snapshot.status_detail) = Default::default();
+            snapshot.status = if working { DeliveryStatus::Working } else { DeliveryStatus::Idle };
+            snapshot.messages = (0..5)
+                .map(|i| Message::new(format!("tool-{i}"), Role::Assistant, MessageKind::Tool, "ok"))
+                .chain([Message::new("reply", Role::Assistant, MessageKind::Text, reply)])
+                .collect();
+            snapshot.history_cursor = Some("c0".into());
+            let conv = patterm_protocol::agents::AgentConversation {
+                process_id: target.process_id.clone(),
+                epoch: "live".into(),
+                harness: "codex".into(),
+                capabilities: None,
+                snapshot,
+            };
+            rt.update(|s, _| {
+                s.attach_net(crate::net::NetClient::connect("http://127.0.0.1:9".into(), std::sync::Arc::new(|_| {})));
+                s.conn = crate::state::ConnState::Live;
+            });
+            let saved = conv.clone();
+            rt.update(move |s, _| s.apply_conversation(saved));
+            rt.update(move |s, _| s.select_session(&other));
+            settle(&mut rt);
+
+            let id = target.id.clone();
+            rt.update(move |s, _| s.select_session(&id));
+            let end = |rt: &Runtime<AppState>| {
+                let drawn: Vec<_> = rt.elements().into_iter()
+                    .filter(|e| !e.exiting && e.text.as_ref().is_some_and(|t| t.contains("last reply of this")))
+                    .collect();
+                assert_eq!(drawn.len(), 1, "the reply is drawn once");
+                assert_eq!(drawn[0].layer_opacity, 1.0, "the reply never fades");
+                drawn[0].rect[1]
+            };
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.messages.is_empty(), "the saved tail is on screen");
+            let y = end(&rt);
+            let view = find_live(&rt, "conv-transcript-scroll").unwrap().rect;
+            assert!(view[1] + view[3] - y < 110.0, "the saved tail sits by the composer: {y} in {view:?}");
+            let hold = |rt: &mut Runtime<AppState>, what: &str| {
+                for f in 0..40 {
+                    rt.frame(1.0 / 60.0);
+                    let moved = end(rt) - y;
+                    assert!(moved.abs() <= 0.6, "{what}, frame {f}: reply moved {moved} px ({size:?}, working {working})");
+                }
+            };
+            hold(&mut rt, "preview");
+            let reply = serde_json::to_value(&conv).unwrap();
+            let key = format!("conv:{}:{}", rt.state.conversation_read, target.process_id);
+            rt.update(|s, tx| s.on_net_event(
+                NetEvent::RpcReply { id: key, ok: true, result: Some(reply), error: None }, tx,
+            ));
+            assert_eq!(rt.state.messages.len(), 6, "the live window landed");
+            hold(&mut rt, "live");
+            // Short pages keep coming until the view is full, all without a scroll.
+            let mut pages = 0;
+            while let Some(pending) = rt.state.conversation.older.pending.clone() {
+                pages += 1;
+                assert!(pages < 60, "loading stops once the view is full");
+                let messages = [0, 1].map(|i| Message::new(
+                    format!("p{pages}-{i}"), Role::Assistant, MessageKind::Text, "Earlier words. ".repeat(12),
+                ));
+                rt.update(|s, tx| s.on_net_event(NetEvent::RpcReply {
+                    id: format!("older:{pending}"), ok: true, error: None,
+                    result: Some(serde_json::json!({ "messages": messages, "cursor": format!("c{pages}") })),
+                }, tx));
+                hold(&mut rt, "an earlier page");
+            }
+            assert!(pages >= 2, "{size:?} asked for {pages} pages");
+            assert!(!rt.state.nav.transcript_far);
+        }
+    }
+
+    #[test]
+    fn message_copy_stays_shown_under_the_pointer_and_copies_once() {
+        use patterm_protocol::conversation::Role;
+        let mut rt = demo_rt(1280.0, 800.0);
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        rt.update(|s, _| {
+            s.messages = [("ask", Role::User), ("answer", Role::Assistant)].map(|(id, role)| crate::state::ChatRow {
+                id: id.into(), role, text: format!("The {id}"),
+                created_at: Some("2026-01-01T10:00:00Z".into()), ..Default::default()
+            }).into();
+        });
+        settle(&mut rt);
+        for id in ["ask", "answer"] {
+            let copy = rt.elements().into_iter()
+                .filter_map(|e| e.key.filter(|k| k.contains(id) && k.ends_with("-copy")))
+                .next().unwrap_or_else(|| panic!("{id} copy"));
+            let footer = copy.strip_suffix("-copy").unwrap();
+            let shown = |rt: &Runtime<AppState>| find_live(rt, footer).expect("footer").opacity;
+            let hover = |rt: &mut Runtime<AppState>, x: f32, y: f32| {
+                rt.pointer_move(x, y);
+                for _ in 0..30 { rt.frame(1.0 / 60.0); }
+            };
+            hover(&mut rt, 5.0, 5.0);
+            assert_eq!(shown(&rt), 0.0, "{id}: hidden until hovered");
+            let [fx, fy, fw, fh] = find_live(&rt, footer).unwrap().rect;
+            hover(&mut rt, fx + fw * 0.5, fy + fh * 0.5);
+            assert_eq!(shown(&rt), 1.0, "{id}: shown over the message");
+            let [x, y, w, h] = find_live(&rt, &copy).unwrap().rect;
+            hover(&mut rt, x + w * 0.5, y + h * 0.5);
+            assert_eq!(shown(&rt), 1.0, "{id}: shown over Copy");
+            clipboard.set_text("before");
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
+            assert_eq!(clipboard.text().unwrap().as_str(), format!("The {id}"));
+            assert_eq!(shown(&rt), 1.0, "{id}: still shown after copying");
+            hover(&mut rt, 5.0, 5.0);
+            assert_eq!(shown(&rt), 0.0, "{id}: hidden again");
+            for _ in 0..200 {
+                send_key(&mut rt, Key::Tab);
+                if find_live(&rt, &copy).unwrap().focused { break; }
+            }
+            assert!(find_live(&rt, &copy).unwrap().focus_visible, "{id}: Tab reaches Copy");
+            assert_eq!(shown(&rt), 1.0, "{id}: shown for keyboard focus");
+        }
+
+        // The Copy that floats over an open command behaves the same.
+        rt.update(|s, _| {
+            s.messages = vec![crate::state::ChatRow {
+                id: "run".into(), kind: patterm_protocol::conversation::MessageKind::Tool,
+                role: Role::Assistant, tool_command: Some("cargo test".into()), ..Default::default()
+            }];
+            for key in ["grp-run", "run"] { s.expanded_rows.insert(key.into()); }
+        });
+        settle(&mut rt);
+        let [x, y, w, h] = find_live(&rt, "copy-cmd-run").expect("command Copy").rect;
+        rt.pointer_move(x - 40.0, y + h * 0.5);
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        assert_eq!(find_live(&rt, "copy-cmd-run").unwrap().opacity, 1.0);
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        assert_eq!(find_live(&rt, "copy-cmd-run").unwrap().opacity, 1.0, "shown under the pointer");
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
+        assert_eq!(clipboard.text().unwrap().as_str(), "cargo test");
     }
 
     #[test]

@@ -38,7 +38,7 @@ pub fn view(s: &AppState, k: &Kit) -> El {
     components::bottom_sheet(
         "control-drawer",
         "Agent settings",
-        0.0,
+        s.sheet_bottom_inset(),
         |st: &mut AppState| st.close_control_drawer(),
         body,
     )

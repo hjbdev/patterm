@@ -540,7 +540,7 @@ fn header(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool, layer: &mut Vec<El
         // The bot's own browser, once it runs (`BotPage.vue`); a dot while it needs the user.
         .children(crate::views::browser::chip(s, mobile))
         .children(voice_button(s, bot))
-        .child(actions_menu(s, k, bot, layer));
+        .child(actions_menu(s, k, bot, mobile, layer));
 
     col()
         .key("bot-header")
@@ -802,7 +802,13 @@ fn back_to_picker() -> El {
 }
 
 /// The `⋯` (`h-8 w-8 rounded-tab`) bot actions menu (`DropdownMenuContent w-48`).
-fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, layer: &mut Vec<El>) -> El {
+fn actions_menu(
+    s: &AppState,
+    k: &Kit,
+    bot: &BotItem,
+    mobile: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let c = ds::c();
     let open = s.bots.menu_open;
     let busy = s.bots.busy;
@@ -826,16 +832,16 @@ fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, layer: &mut Vec<El>) -> El
         .child(icon(&icons::MORE, 16.0).color(c.text_muted));
 
     let item = |key: &'static str, label: String, enabled: bool| {
-        row()
+        let row = row()
             .key(key)
             .role("menuitem")
             .label(label.clone())
             .focusable(enabled)
             .w_full()
-            .h(sz::BTN_SM)
-            .px(8.0)
+            .h(if mobile { 44.0 } else { sz::BTN_SM })
+            .px(if mobile { 12.0 } else { 8.0 })
             .gap(8.0)
-            .radius(r::SM)
+            .radius(if mobile { r::MD } else { r::SM })
             .center_y()
             .opacity(if enabled { 1.0 } else { 0.5 })
             .fill(Color::TRANSPARENT)
@@ -847,7 +853,8 @@ fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, layer: &mut Vec<El>) -> El
                     .grow(1.0)
                     .min_w(0.0)
                     .single_line(),
-            )
+            );
+        if mobile { row.press_fill(c.row_active) } else { row }
     };
     let separator = |key: &'static str| {
         el().key(key)
@@ -859,20 +866,19 @@ fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, layer: &mut Vec<El>) -> El
     };
 
     let (focus_allowed, focus_on) = s.bots.focus.get(&bot.id).copied().unwrap_or_default();
-    let mut body = col().key("bot-menu-body").w_full().gap(1.0);
+    let mut items: Vec<El> = Vec::new();
     if focus_allowed {
-        body = body
-            .child(
-                item("bot-menu-focus", "Focus mode".into(), true)
-                    .role("menuitemcheckbox")
-                    .checked(focus_on)
-                    .children(focus_on.then(|| icon(&icons::CHECK, 16.0).color(c.text_muted)))
-                    .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-                        tx.instant();
-                        st.toggle_bot_focus();
-                    }),
-            )
-            .child(separator("bot-menu-sep-focus"));
+        items.push(
+            item("bot-menu-focus", "Focus mode".into(), true)
+                .role("menuitemcheckbox")
+                .checked(focus_on)
+                .children(focus_on.then(|| icon(&icons::CHECK, 16.0).color(c.text_muted)))
+                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+                    tx.instant();
+                    st.toggle_bot_focus();
+                }),
+        );
+        items.push(separator("bot-menu-sep-focus"));
     }
     let mut restart = item("bot-menu-restart", "Restart".into(), !busy);
     let mut fresh = item("bot-menu-new", "New conversation".into(), !busy);
@@ -894,48 +900,63 @@ fn actions_menu(s: &AppState, k: &Kit, bot: &BotItem, layer: &mut Vec<El>) -> El
             st.open_bot_work_log();
         });
     }
-    body = body
-        .child(restart)
-        .child(fresh)
-        .child(separator("bot-menu-sep"))
-        .child(work_log)
-        .child(
-            item("bot-menu-context", "Session context".into(), true).on_press(
+    items.push(restart);
+    items.push(fresh);
+    items.push(separator("bot-menu-sep"));
+    items.push(work_log);
+    items.push(
+        item("bot-menu-context", "Session context".into(), true).on_press(
+            |st: &mut AppState, tx: &mut rune::Tx| {
+                tx.instant();
+                st.open_bot_context();
+            },
+        ),
+    );
+    // A paired host's bot is set up and pinned on that host.
+    if bot.host.is_none() {
+        items.push(
+            item(
+                "bot-menu-pin",
+                if bot.pinned {
+                    "Unpin from rail"
+                } else {
+                    "Pin to rail"
+                }
+                .into(),
+                true,
+            )
+            .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+                tx.instant();
+                st.toggle_selected_bot_pinned();
+            }),
+        );
+        items.push(
+            item("bot-menu-settings", "Bot settings".into(), true).on_press(
                 |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
-                    st.open_bot_context();
+                    st.open_bot_settings();
                 },
             ),
         );
-    // A paired host's bot is set up and pinned on that host.
-    if bot.host.is_none() {
-        body = body
-            .child(
-                item(
-                    "bot-menu-pin",
-                    if bot.pinned {
-                        "Unpin from rail"
-                    } else {
-                        "Pin to rail"
-                    }
-                    .into(),
-                    true,
-                )
-                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
-                    tx.instant();
-                    st.toggle_selected_bot_pinned();
-                }),
-            )
-            .child(
-                item("bot-menu-settings", "Bot settings".into(), true).on_press(
-                    |st: &mut AppState, tx: &mut rune::Tx| {
-                        tx.instant();
-                        st.open_bot_settings();
-                    },
-                ),
-            );
     }
 
+    if mobile {
+        if open {
+            layer.push(crate::components::bottom_sheet(
+                "bot-menu",
+                "Bot actions",
+                s.sheet_bottom_inset(),
+                |st: &mut AppState| st.bots.menu_open = false,
+                items,
+            ));
+        }
+        return trigger;
+    }
+    let body = col()
+        .key("bot-menu-body")
+        .w_full()
+        .gap(1.0)
+        .children(items);
     crate::components::overlay::popover(
         "bot-menu",
         trigger,
@@ -2908,6 +2929,47 @@ mod tests {
         assert!(!live_key(&rt, "bot-voice-pane"));
         assert!(rt.state.bots.voice.is_none());
         assert!(live_key(&rt, "bot-composer-input"), "chat returns");
+    }
+
+    #[test]
+    fn phone_bot_actions_menu_opens_as_a_bottom_sheet() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Bots;
+        state.mobile_screen = crate::state::MobileScreen::Detail;
+        state.shell.mobile_section = crate::state::shell::MobileSection::Bots;
+        state.bots.selected_bot_id = Some("assistant".into());
+        let mut rt = Runtime::new(state, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        click(&mut rt, "bot-menu-trigger");
+        let sheet = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("bot-menu-sheet") && !e.exiting)
+            .expect("bot actions sheet on phone");
+        let [x, y, w, h] = sheet.target;
+        assert!(
+            x >= -0.5 && x + w <= 390.5 && y >= -0.5 && y + h <= 844.5,
+            "bot menu sheet stays in viewport: {:?}",
+            sheet.target
+        );
+        assert!(!live_key(&rt, "bot-menu-content"), "no anchored menu on a phone");
+        assert!(live_key(&rt, "bot-menu-focus") && live_key(&rt, "bot-menu-work-log"));
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
+        settle(&mut rt);
+        assert!(!rt.state.bots.menu_open && !live_key(&rt, "bot-menu-sheet"));
+        click(&mut rt, "bot-menu-trigger");
+        click(&mut rt, "bot-menu-work-log");
+        assert!(rt.state.bots.work_log_open && !rt.state.bots.menu_open);
+        assert!(!live_key(&rt, "bot-menu-sheet"));
+
+        let desktop = bots_rt();
+        let mut desktop = desktop;
+        click(&mut desktop, "bot-menu-trigger");
+        assert!(live_key(&desktop, "bot-menu-content"));
+        assert!(!live_key(&desktop, "bot-menu-sheet"));
     }
 
     #[test]

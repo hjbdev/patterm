@@ -32,7 +32,8 @@ const IMAGE_SCALE: f32 = 2.0;
 /// UI a format the decoder was not audited for. Deliberately excludes SVG and HTML.
 const TRANSCRIPT_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
-/// Transcript images decode at a lightbox-sized budget; all smaller uses mipped down.
+/// Still transcript images decode at a lightbox-sized budget, at most 2048 device pixels a
+/// side; all smaller uses mipped down.
 const TRANSCRIPT_DECODE_PT: f32 = 1024.0;
 
 /// Base64 payload guard, so an enormous or hostile reply cannot exhaust memory before the
@@ -42,6 +43,9 @@ const MAX_BASE64_LEN: usize = (10_usize * 1024 * 1024).div_ceil(3) * 4;
 /// A few conversations' worth of images stay decoded. `ImageCache` itself deduplicates by
 /// content; this bounds the request bookkeeping and handle set.
 const CACHE_LIMIT: usize = 64;
+
+/// Decoded pixels kept for images away from the viewport. Those near it always stay.
+const CACHE_BYTES: usize = 192 * 1024 * 1024;
 
 /// Images a gallery may collect from one conversation.
 const GALLERY_LIMIT: usize = 40;
@@ -64,7 +68,29 @@ impl AppState {
 
     /// A loaded transcript image's pixel size, without asking the server for it.
     pub fn media_ready_size(&self, sha256: &str) -> Option<[u32; 2]> {
-        self.media.ready(sha256)?.size()
+        self.media.size(sha256)
+    }
+
+    /// A transcript tile came near the viewport, or left it.
+    pub fn media_tile_near(&self, tile: &str, sha256: &str, near: bool) {
+        self.media
+            .set_near(self.selected_session_id.as_deref(), tile, sha256, near);
+    }
+
+    /// [`Self::transcript_image`] for a transcript tile, which asks the server only once the
+    /// tile is near the viewport. Away from it, an image already decoded still shows.
+    pub fn transcript_tile_image(&self, tile: &str, item: &MediaItem) -> Option<Image> {
+        if self.media.is_near(tile) {
+            return self.transcript_image(&item.sha256, item.name.as_deref());
+        }
+        self.media
+            .peek(&item.sha256)
+            .filter(|image| image.error().is_none())
+    }
+
+    /// A decoder wakes the app without changing its state: whether the view needs another run.
+    pub(super) fn poll_media(&self) -> bool {
+        self.media.decoded()
     }
 
     /// The decoded handle for a stored transcript image, asking the server for it once.
@@ -72,9 +98,9 @@ impl AppState {
     /// A view may call this on every frame: the first call sends `GET
     /// /api/transcript-images/{sha256}`, later calls read the cache, and the reply wakes the
     /// app so the tile paints. `None` while the image is loading, after it failed, or for a
-    /// hash that is not a SHA-256.
+    /// hash that is not a stored image's.
     pub fn transcript_image(&self, sha256: &str, _name: Option<&str>) -> Option<Image> {
-        if !valid_sha256(sha256) {
+        if !valid_image_hash(sha256) {
             return None;
         }
         if let Some(image) = self.media.ready(sha256) {
@@ -167,7 +193,7 @@ impl AppState {
     }
 
     fn on_media_reply(&self, sha256: &str, ok: bool, result: Option<&Value>, error: Option<&str>) {
-        if !valid_sha256(sha256) {
+        if !valid_image_hash(sha256) {
             return;
         }
         if !ok {
@@ -191,9 +217,13 @@ impl AppState {
             self.media.fail(sha256, "This image is no longer stored");
             return;
         }
-        let image = self
-            .images
-            .load_mime(bytes, &mime, TRANSCRIPT_DECODE_PT, IMAGE_SCALE);
+        // `load_scaled` keeps only an animation's first frame.
+        let image = if matches!(mime.as_str(), "image/gif" | "image/webp") {
+            self.images.load(bytes)
+        } else {
+            self.images
+                .load_scaled(bytes, TRANSCRIPT_DECODE_PT, IMAGE_SCALE)
+        };
         self.media.accept(sha256, image);
     }
 }
@@ -217,7 +247,7 @@ impl MediaItem {
         height: Option<u32>,
         caption: Option<String>,
     ) -> Option<Self> {
-        valid_sha256(sha256).then(|| Self {
+        valid_image_hash(sha256).then(|| Self {
             sha256: sha256.to_owned(),
             name: name.filter(|n| !n.trim().is_empty()),
             width,
@@ -324,17 +354,32 @@ struct MediaInner {
     entries: HashMap<String, MediaEntry>,
     viewer: Option<MediaViewer>,
     viewer_owner: Option<String>,
+    /// Transcript tiles near the viewport and the image each shows, for the session
+    /// `near_owner`, whose transcript they are mounted in.
+    near: HashMap<String, String>,
+    near_owner: Option<String>,
+    /// Sizes of images decoded so far. They outlive the pixels, so a tile keeps its shape.
+    sizes: HashMap<String, [u32; 2]>,
     tick: u64,
 }
 
 struct MediaEntry {
     image: Option<Image>,
+    /// The image's decoder has yet to finish, or [`MediaStore::decoded`] to notice.
+    decoding: bool,
     status: MediaStatus,
     /// Why it failed, for the tile's tooltip.
     error: Option<String>,
     /// Failed only because this client was offline, so a later connection may retry.
     offline: bool,
     used: u64,
+}
+
+impl MediaEntry {
+    /// Downloading, or decoding with its memory use still unknown.
+    fn in_flight(&self) -> bool {
+        self.decoding || self.status == MediaStatus::Loading
+    }
 }
 
 impl Default for MediaStore {
@@ -347,6 +392,20 @@ impl Default for MediaStore {
 }
 
 impl MediaStore {
+    /// A new connection's store. Tiles still mounted won't report coming near again, so it
+    /// remembers which are.
+    pub(super) fn emptied(&self) -> Self {
+        let inner = self.lock();
+        Self {
+            inner: Mutex::new(MediaInner {
+                near: inner.near.clone(),
+                near_owner: inner.near_owner.clone(),
+                ..MediaInner::default()
+            }),
+            ..Self::default()
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, MediaInner> {
         self.inner
             .lock()
@@ -362,6 +421,40 @@ impl MediaStore {
         }
         entry.used = used;
         entry.image.clone()
+    }
+
+    /// A decoded image, without marking it used.
+    fn peek(&self, sha256: &str) -> Option<Image> {
+        self.lock().entries.get(sha256)?.image.clone()
+    }
+
+    fn size(&self, sha256: &str) -> Option<[u32; 2]> {
+        let mut inner = self.lock();
+        if let Some(size) = inner.sizes.get(sha256) {
+            return Some(*size);
+        }
+        let size = inner.entries.get(sha256)?.image.as_ref()?.size()?;
+        inner.sizes.insert(sha256.to_owned(), size);
+        Some(size)
+    }
+
+    fn set_near(&self, owner: Option<&str>, tile: &str, sha256: &str, near: bool) {
+        let mut inner = self.lock();
+        // Tiles unmounted with their conversation never report leaving.
+        if inner.near_owner.as_deref() != owner {
+            inner.near.clear();
+            inner.near_owner = owner.map(str::to_owned);
+        }
+        if near {
+            inner.near.insert(tile.to_owned(), sha256.to_owned());
+        } else {
+            inner.near.remove(tile);
+            inner.trim();
+        }
+    }
+
+    fn is_near(&self, tile: &str) -> bool {
+        self.lock().near.contains_key(tile)
     }
 
     fn status(&self, sha256: &str) -> MediaStatus {
@@ -386,7 +479,7 @@ impl MediaStore {
             && inner
                 .entries
                 .values()
-                .filter(|e| e.status == MediaStatus::Loading)
+                .filter(|e| e.in_flight())
                 .take(2)
                 .count()
                 == 2
@@ -417,6 +510,7 @@ impl MediaStore {
             sha256.to_owned(),
             MediaEntry {
                 image: None,
+                decoding: false,
                 status: MediaStatus::Loading,
                 error: None,
                 offline: false,
@@ -447,6 +541,7 @@ impl MediaStore {
             .entry(sha256.to_owned())
             .or_insert(MediaEntry {
                 image: None,
+                decoding: false,
                 status: MediaStatus::Loading,
                 error: None,
                 offline: false,
@@ -463,7 +558,25 @@ impl MediaStore {
         self.settle(sha256, MediaStatus::Ready, None, false);
         if let Some(entry) = self.lock().entries.get_mut(sha256) {
             entry.image = Some(image);
+            entry.decoding = true;
         }
+    }
+
+    /// Whether an image finished decoding since the last call, so the next can be asked for.
+    fn decoded(&self) -> bool {
+        let mut inner = self.lock();
+        let mut any = false;
+        for entry in inner.entries.values_mut().filter(|entry| entry.decoding) {
+            let done = |image: &Image| image.size().is_some() || image.error().is_some();
+            if entry.image.as_ref().is_none_or(done) {
+                entry.decoding = false;
+                any = true;
+            }
+        }
+        if any {
+            inner.trim();
+        }
+        any
     }
 
     fn viewer(&self, owner: Option<&str>) -> Option<MediaViewer> {
@@ -512,33 +625,35 @@ impl MediaInner {
         self.tick
     }
 
+    /// Drop the images used longest ago, never one near the viewport or open in the viewer.
     fn trim(&mut self) {
-        if self.entries.len() <= CACHE_LIMIT {
+        let bytes = |entry: &MediaEntry| entry.image.as_ref().map_or(0, Image::decoded_bytes);
+        let mut count = self.entries.len();
+        let mut total: usize = self.entries.values().map(bytes).sum();
+        if count <= CACHE_LIMIT && total <= CACHE_BYTES {
             return;
         }
-        let keep: HashSet<String> = self
-            .viewer
-            .as_ref()
-            .map(|viewer| {
-                viewer
-                    .items
-                    .iter()
-                    .map(|item| item.sha256.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut by_use: Vec<(String, u64)> = self
+        let viewed = self.viewer.as_ref().and_then(|v| v.items.get(v.index));
+        let keep: HashSet<&str> = self
+            .near
+            .values()
+            .map(String::as_str)
+            .chain(viewed.map(|item| item.sha256.as_str()))
+            .collect();
+        let mut by_use: Vec<(String, u64, usize)> = self
             .entries
             .iter()
-            .filter(|(key, _)| !keep.contains(*key))
-            .map(|(key, entry)| (key.clone(), entry.used))
+            .filter(|(key, _)| !keep.contains(key.as_str()))
+            .map(|(key, entry)| (key.clone(), entry.used, bytes(entry)))
             .collect();
-        by_use.sort_by_key(|(_, used)| *used);
-        for (key, _) in by_use {
-            if self.entries.len() <= CACHE_LIMIT {
+        by_use.sort_by_key(|(_, used, _)| *used);
+        for (key, _, size) in by_use {
+            if count <= CACHE_LIMIT && total <= CACHE_BYTES {
                 break;
             }
             self.entries.remove(&key);
+            count -= 1;
+            total -= size;
         }
     }
 }
@@ -549,6 +664,24 @@ pub fn valid_sha256(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A stored image's hash as a row names it: bare, or `host:hash` for one on a paired host,
+/// which this server relays. Nothing else reaches a request path.
+pub fn valid_image_hash(value: &str) -> bool {
+    match value.split_once(':') {
+        Some((host, hash)) => {
+            // `valid_host_name` in the server's `pairing/hosts.rs`.
+            (1..=32).contains(&host.len())
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !host.starts_with('-')
+                && !host.ends_with('-')
+                && valid_sha256(hash)
+        }
+        None => valid_sha256(value),
+    }
 }
 
 /// `integrated_image`'s `{ mime, data }`, with the MIME allow-listed.
@@ -723,6 +856,74 @@ mod tests {
         assert!(!valid_sha256(&"A".repeat(64)));
         assert!(!valid_sha256(&"g".repeat(64)));
         assert!(!valid_sha256("../etc/passwd"));
+    }
+
+    #[test]
+    fn a_paired_hosts_images_keep_its_name() {
+        for host in ["workstation", "gpu-1", "a", &"h".repeat(32)] {
+            assert!(valid_image_hash(&format!("{host}:{IMAGE_SHA}")), "{host}");
+        }
+        assert!(valid_image_hash(IMAGE_SHA));
+        for host in ["", "-gpu", "gpu-", "GPU", "a/b", "..", "a%2f", "a?b", "a b", "a:b", "é", &"h".repeat(33)] {
+            assert!(!valid_image_hash(&format!("{host}:{IMAGE_SHA}")), "{host}");
+        }
+        for hash in ["", "aaa", &"A".repeat(64), &"a".repeat(65)] {
+            assert!(!valid_image_hash(&format!("workstation:{hash}")), "{hash}");
+        }
+
+        let s = AppState::live();
+        let hash = format!("workstation:{IMAGE_SHA}");
+        let reply = json!({ "mime": "image/png", "data": png_payload() });
+        s.media_response(&format!("{}:{hash}", s.media.generation), true, Some(&reply), None);
+        assert!(s.transcript_image(&hash, None).is_some());
+        assert!(s.media.peek(IMAGE_SHA).is_none(), "this host's own image is another one");
+    }
+
+    #[test]
+    fn images_away_from_the_viewport_are_dropped_first() {
+        let store = MediaStore::default();
+        let hash = |i: usize| format!("{i:064x}");
+        let viewed = MediaItem::new(&hash(1), None, None, None, None).unwrap();
+        store.set_near(Some("thread"), "tile", &hash(0), true);
+        store.open(None, vec![viewed], 0);
+        for i in 0..CACHE_LIMIT + 10 {
+            store.fail(&hash(i), "gone");
+        }
+        let held = |i: usize| store.lock().entries.contains_key(&hash(i));
+        assert_eq!(store.lock().entries.len(), CACHE_LIMIT);
+        assert!(held(0) && held(1), "near the viewport, or open in the viewer");
+        assert!(!held(2), "the oldest of the rest");
+
+        store.set_near(Some("thread"), "tile", &hash(0), false);
+        store.fail(&hash(999), "gone");
+        assert!(!held(0), "out of range, it goes like any other");
+    }
+
+    #[test]
+    fn stills_decode_within_the_viewers_budget() {
+        // A white PNG, 3000 pixels by 2.
+        let wide = "iVBORw0KGgoAAAANSUhEUgAAC7gAAAACAQAAAADgOKw9AAAAE0lEQVR42mP4PwoGAjCMBsGAAACFp+sxdo7cjwAAAABJRU5ErkJggg==";
+        let s = AppState::live();
+        let reply = json!({ "mime": "image/png", "data": wide });
+        s.on_media_reply(IMAGE_SHA, true, Some(&reply), None);
+        let image = s.transcript_image(IMAGE_SHA, None).expect("accepted");
+        assert_eq!(image.wait().expect("decodes")[0], 2048);
+    }
+
+    #[test]
+    fn two_images_load_at_a_time() {
+        let s = AppState::live();
+        let hash = |i: usize| format!("{i:064x}");
+        s.media.mark_requested(&hash(0));
+        s.media.mark_requested(&hash(1));
+        assert!(!s.media.should_request(&hash(2), true));
+        let image = s.decode_data_url(RED_PNG, 32.0).expect("png");
+        assert!(image.wait().is_ok());
+        s.media.accept(&hash(0), image);
+        assert!(!s.media.should_request(&hash(2), true), "its memory use is uncounted");
+        assert!(s.poll_media(), "a finished decode runs the view again");
+        assert!(s.media.should_request(&hash(2), true));
+        assert!(!s.poll_media(), "once");
     }
 
     #[test]

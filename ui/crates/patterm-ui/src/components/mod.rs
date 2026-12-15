@@ -19,10 +19,14 @@ pub use notifications::{
     tray_items, tray_items_prefixed, tray_list as notification_list,
     tray_sentinel as notification_sentinel,
 };
-pub use overlay::{bottom_sheet, popover_card};
+pub use overlay::{
+    bottom_sheet, bottom_sheet_passive, bottom_sheet_with_body, popover_card,
+};
 pub use rows::{empty_state, section_label, session_subtitle};
 pub use select::{
-    SEARCH_SELECT_MAX_H, host_picker, inline_select, inline_trigger, mention_popup, searchable_select,
+    SEARCH_SELECT_MAX_H, choice_sheet, host_picker, host_picker_mobile, inline_select,
+    inline_select_mobile, inline_trigger, mention_popup, mention_popup_mobile, searchable_select,
+    searchable_select_mobile,
 };
 pub use status::{
     avatar_tile, host_badge, initials, next_waiting_pill, project_logo, snooze_indicator,

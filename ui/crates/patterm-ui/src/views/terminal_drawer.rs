@@ -8,7 +8,7 @@ use crate::components;
 use crate::ds::{r, ty};
 use crate::state::AppState;
 use crate::state::palette::command_port;
-use crate::terminal::{TERM_SLOT, cell_metrics_pt};
+use crate::terminal::TERM_SLOT;
 use crate::theme::{self, icons};
 
 /// The drawer's height (`useTerminalDrawer.ts:5` `DEFAULT_HEIGHT`).
@@ -33,6 +33,7 @@ pub fn view(s: &AppState) -> El {
             let selected = active.is_some_and(|a| a.id == p.id);
             let pty = p.pty_process_id.clone();
             let close_id = p.id.clone();
+            let menu_id = p.id.clone();
             // The agent that started it, by name (`ownerOf`).
             let owner = p
                 .owner_process_id
@@ -56,6 +57,9 @@ pub fn view(s: &AppState) -> El {
                 .center_y()
                 .fill(if selected { c.primary.alpha(0.10) } else { Color::TRANSPARENT })
                 .hover_fill(if selected { c.primary.alpha(0.10) } else { c.muted.alpha(0.50) })
+                .on_secondary_press_local(move |st: &mut AppState, ev, _| {
+                    st.open_sidebar_process_menu(&menu_id, ev.window(), ev.touch());
+                })
                 .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.select_drawer_pty(&pty);
@@ -162,10 +166,7 @@ pub fn view(s: &AppState) -> El {
             .effect(TERM_SLOT)
             .effect_fallback(c.surface)
             .on_layout(move |st: &mut AppState, rect| {
-                let (cw, ch) = cell_metrics_pt(st.terminal_size(false));
-                let cols = ((rect[2] - 20.0) / cw).floor().max(10.0) as u16;
-                let rows = ((rect[3] - 16.0) / ch).floor().max(4.0) as u16;
-                st.update_terminal_layout(cols, rows);
+                st.fit_terminal(rect[2], rect[3], false);
             })
             .on_key(|st: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
                 super::terminal::handle_terminal_key(st, ev, tx, false)

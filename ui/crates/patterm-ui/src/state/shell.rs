@@ -11,9 +11,10 @@ use patterm_protocol::notifications::{
     NotificationAudience, NotificationChange, NotificationKind, NotificationRecord,
     NotificationState, NotificationUnread, NotificationUrgency,
 };
-use patterm_protocol::projects::{LogoCandidate, Project};
-use patterm_protocol::snooze::{ProjectSnoozed, ProjectWoke, SnoozeProject};
-use rune::TextEdit;
+use patterm_protocol::projects::{LogoCandidate, Project, ProjectKind};
+use patterm_protocol::snooze::{AgentSnooze, AgentSnoozed, ProjectSnoozed, ProjectWoke, SnoozeAgent, SnoozeProject};
+use patterm_protocol::timers::Timer;
+use rune::{PointerPress, TextEdit};
 use rune_kit::ComboboxState;
 use serde_json::{Value, json};
 
@@ -22,9 +23,13 @@ use std::collections::{HashMap, HashSet};
 use patterm_protocol::automations::AutomationRunRecord;
 
 use super::settings::SettingsSection;
-use super::types::{BotEntry, MobileScreen, ProjectEntry, SessionEntry, SidebarMode};
+use super::types::{BotEntry, MobileScreen, ProcessEntry, ProjectEntry, SessionEntry, SidebarMode};
 use super::{AppState, ConnState, Tab};
 use crate::net::NetCommand;
+
+/// Request IDs for sidebar row actions (snooze, timer, wake) handled by
+/// [`AppState::sidebar_action_on_reply`].
+pub const SIDEBAR_ACTION_ID: &str = "sidebar_action:";
 
 /// The mobile bottom navigation's sections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -261,20 +266,74 @@ pub enum ConfirmAction {
     CloseSession {
         session_id: String,
         process_id: String,
+        /// The host the row belonged to when confirmed; never close another host's record.
+        host: Option<String>,
+        /// The paired host's permanent id when confirmed, so a same-name replacement is refused.
+        host_id: Option<String>,
         label: String,
     },
     CloseProcess {
         process_id: String,
+        /// The host the row belonged to when confirmed.
+        host: Option<String>,
+        /// The paired host's permanent id when confirmed.
+        host_id: Option<String>,
         label: String,
     },
 }
 
-/// The one project dialog a menu has open (`ProjectActionDialogs.vue`).
+/// One confirmed session close whose write is still in flight. The authoritative
+/// session list is never edited: the sidebar hides this target and its subtree until
+/// a success reply and/or the workbench confirm it left.
+#[derive(Clone, Debug)]
+pub(super) struct PendingClose {
+    pub(super) token: String,
+    pub(super) session_id: String,
+    /// Host-qualified when the session comes from a paired host.
+    pub(super) process_id: String,
+    /// The close HTTP reply reported success; keep hiding until workbench catches up.
+    pub(super) acked: bool,
+    /// Hide the row optimistically. An unknown outcome clears this while the attempt
+    /// remains as a duplicate-dispatch guard until the workbench confirms it left.
+    pub(super) hiding: bool,
+    restore_selection: Option<CloseSelection>,
+}
+
+/// The selection change made when optimistically closing the selected thread, so a
+/// refusal can put it back only while no newer selection has happened.
+#[derive(Clone, Debug)]
+struct CloseSelection {
+    original: String,
+    auto: Option<String>,
+    epoch: u64,
+}
+
+/// Whether a failed close reply leaves delivery unknown rather than a definite refusal.
+fn close_delivery_unknown(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    error.contains("delivery unknown")
+        || error.contains("connection lost")
+        || error.contains("connection or session changed")
+        || error.contains("failed to fetch")
+        || error.contains("fetch failed")
+        || error.contains("load failed")
+        || error.contains("json decode error")
+        || error.contains("network")
+        || error.contains("error sending request")
+        || error.contains("timed out")
+        || error.contains("timeout")
+        || error.contains("aborted")
+}
+
+/// The one dialog a sidebar menu has open (`ProjectActionDialogs.vue`), including the
+/// agent snooze and timer prompts reached from a row's context menu.
 pub enum ProjectAction {
     Rename(ProjectRenameUi),
     Logo(ProjectLogoUi),
     Snooze(ProjectSnoozeUi),
     Remove(ProjectRemoveUi),
+    AgentSnooze(AgentSnoozeUi),
+    AgentTimer(AgentTimerUi),
 }
 
 impl ProjectAction {
@@ -284,8 +343,129 @@ impl ProjectAction {
             Self::Logo(form) => &form.project_id,
             Self::Snooze(form) => &form.project_id,
             Self::Remove(form) => &form.project_id,
+            Self::AgentSnooze(_) | Self::AgentTimer(_) => "",
         }
     }
+}
+
+/// What a sidebar row context menu was opened on. The identity captured at open (including
+/// the host it belongs to) is checked again before every action, so a stale, replaced or
+/// re-labelled row can never act on a different record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SidebarMenuTarget {
+    Session {
+        session_id: String,
+        process_id: String,
+        host: Option<String>,
+        /// The paired host's permanent id when the row was captured, so a same-name
+        /// replacement cannot receive the action later.
+        host_id: Option<String>,
+        label: String,
+        snoozed: bool,
+        ended: bool,
+        members: usize,
+        members_shown: bool,
+    },
+    Process {
+        process_id: String,
+        host: Option<String>,
+        host_id: Option<String>,
+        label: String,
+    },
+    Project {
+        project_id: String,
+        host: Option<String>,
+        host_id: Option<String>,
+        label: String,
+        path: String,
+        personal: bool,
+        snoozed: bool,
+    },
+}
+
+impl SidebarMenuTarget {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Session { label, .. } | Self::Process { label, .. } | Self::Project { label, .. } => label,
+        }
+    }
+
+    pub fn host(&self) -> Option<&str> {
+        match self {
+            Self::Session { host, .. } | Self::Process { host, .. } | Self::Project { host, .. } => {
+                host.as_deref()
+            }
+        }
+    }
+}
+
+/// The open sidebar row context menu: a desktop right-click menu at `point`, or the phone
+/// bottom drawer when `drawer` is set by a long press or secondary touch press.
+#[derive(Clone, Debug)]
+pub struct SidebarContextMenu {
+    pub target: SidebarMenuTarget,
+    pub point: PointerPress,
+    pub drawer: bool,
+}
+
+/// `Snooze <agent>` from a row's context menu. The optional reminder shows when it wakes.
+pub struct AgentSnoozeUi {
+    pub target: SidebarMenuTarget,
+    pub session_label: String,
+    pub reminder: TextEdit,
+    pub busy: bool,
+    /// The in-flight request token for this dialog; replies carry it so an older
+    /// answer can never edit a dialog opened afterwards.
+    pub attempt: Option<u64>,
+    pub error: Option<String>,
+}
+
+/// `Set timer` from a row's context menu: a delay and an optional message for the agent.
+pub struct AgentTimerUi {
+    pub target: SidebarMenuTarget,
+    pub session_label: String,
+    pub duration: TextEdit,
+    pub message: TextEdit,
+    pub busy: bool,
+    /// The in-flight request token for this dialog.
+    pub attempt: Option<u64>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SidebarRequestKind {
+    Snooze,
+    Timer,
+    Wake,
+}
+
+impl SidebarRequestKind {
+    fn tag(self) -> &'static str {
+        match self {
+            Self::Snooze => "snooze",
+            Self::Timer => "timer",
+            Self::Wake => "wake",
+        }
+    }
+
+    fn parse(tag: &str) -> Option<Self> {
+        match tag {
+            "snooze" => Some(Self::Snooze),
+            "timer" => Some(Self::Timer),
+            "wake" => Some(Self::Wake),
+            _ => None,
+        }
+    }
+}
+
+/// One dispatched sidebar action awaiting its single reply. Its target identity stays
+/// pinned until the reply arrives; nothing is replayed after a disconnect.
+#[derive(Clone, Debug)]
+struct PendingSidebarAction {
+    kind: SidebarRequestKind,
+    target: SidebarMenuTarget,
+    /// The trimmed reminder sent with a snooze, applied only once the server confirms.
+    reminder: Option<String>,
 }
 
 /// `Rename project`: changes the name Patterm shows, never the folder.
@@ -335,12 +515,27 @@ pub struct ProjectRemoveUi {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Feedback {
     Copied(String),
     LinkCopied,
     Saved,
     /// A pasted image over the desktop shell's limit (`shell_clipboard`).
     PasteTooLarge,
+    /// A conversation history import that failed (`import_notices`).
+    ImportFailed(String),
+    /// A sidebar row action was refused or its delivery is unknown.
+    ActionFailed(String),
+}
+
+impl Feedback {
+    /// How long it stays: longer when there is a sentence to read.
+    pub fn seconds(&self) -> f64 {
+        match self {
+            Self::ImportFailed(_) | Self::ActionFailed(_) => 8.0,
+            _ => 1.3,
+        }
+    }
 }
 
 impl ShellUiState {
@@ -391,9 +586,26 @@ pub struct ShellUiState {
     pub project_pending: bool,
 
     pub confirm: Option<ConfirmDialog>,
+    /// Session closes confirmed in this connection but not yet confirmed by the workbench.
+    pub(super) pending_closes: Vec<PendingClose>,
+    /// Monotonic close-attempt token; never reset while the connection lives so a stale
+    /// reply cannot settle a newer attempt.
+    next_close_token: u64,
+    /// Bumped by every selection change, to tell a refusal from a newer user choice.
+    pub(super) selection_epoch: u64,
 
     /// The open project action dialog (`ProjectActionDialogs.vue`).
     pub project_action: Option<ProjectAction>,
+    /// The open sidebar row context menu or phone bottom drawer.
+    pub sidebar_menu: Option<SidebarContextMenu>,
+    /// Projects switched off in Threads from a project menu or row context menu.
+    /// Local to this UI, like Vue's `allAgents.hidden` preference.
+    pub projects_hidden_in_threads: HashSet<String>,
+    /// Dispatched sidebar actions awaiting one reply, by request token.
+    sidebar_pending: HashMap<u64, PendingSidebarAction>,
+    /// Monotonic token for sidebar action requests; never reset while the app lives, so
+    /// a late reply cannot settle a newer attempt.
+    sidebar_action_seq: u64,
     /// The optimistic rename awaiting its server reply, if any.
     pending_project_rename: Option<PendingProjectRename>,
     /// Projects snoozed until a time, keyed by project id. The server holds the canonical
@@ -454,7 +666,14 @@ impl ShellUiState {
             project_error: None,
             project_pending: false,
             confirm: None,
+            pending_closes: Vec::new(),
+            next_close_token: 0,
+            selection_epoch: 0,
             project_action: None,
+            sidebar_menu: None,
+            projects_hidden_in_threads: HashSet::new(),
+            sidebar_pending: HashMap::new(),
+            sidebar_action_seq: 0,
             pending_project_rename: None,
             project_snoozes: HashMap::new(),
             project_dialog_id: String::new(),
@@ -585,7 +804,14 @@ impl ShellUiState {
             project_error: None,
             project_pending: false,
             confirm: None,
+            pending_closes: Vec::new(),
+            next_close_token: 0,
+            selection_epoch: 0,
             project_action: None,
+            sidebar_menu: None,
+            projects_hidden_in_threads: HashSet::new(),
+            sidebar_pending: HashMap::new(),
+            sidebar_action_seq: 0,
             pending_project_rename: None,
             project_snoozes: HashMap::new(),
             project_dialog_id: String::new(),
@@ -621,7 +847,11 @@ impl ShellUiState {
         self.project_error = None;
         self.project_pending = false;
         self.confirm = None;
+        self.pending_closes.clear();
         self.project_action = None;
+        self.sidebar_menu = None;
+        self.projects_hidden_in_threads.clear();
+        self.sidebar_pending.clear();
         self.pending_project_rename = None;
         self.project_snoozes.clear();
         self.project_dialog_id.clear();
@@ -933,11 +1163,48 @@ fn window_focused() -> bool {
     true
 }
 
-/// Whether an agent row needs the user.
+/// Whether an agent asks for real input: a permission or a question.
+pub fn session_awaiting_input(sess: &SessionEntry) -> bool {
+    sess.asking.is_some() || matches!(sess.activity.as_str(), "permission" | "question")
+}
+
+/// Whether an agent needs the user in the sidebar: real input or a close request.
 pub fn session_waiting(sess: &SessionEntry) -> bool {
-    sess.close_request.is_some()
-        || sess.asking.is_some()
-        || matches!(sess.activity.as_str(), "permission" | "question")
+    sess.close_request.is_some() || session_awaiting_input(sess)
+}
+
+/// Whether an agent genuinely needs the user: real input, error or stopped.
+/// A ready-to-close request alone is a tick, not Needs you, for counts, filters
+/// and project summaries.
+pub fn session_attention(sess: &SessionEntry) -> bool {
+    session_awaiting_input(sess)
+        || sess.activity == "error"
+        || crate::state::conversation::session_ended(&sess.status)
+}
+
+/// The `/api/agents` body a launch sends: the target host's selected harness, real preset
+/// (if any), and explicit model/reasoning overrides.
+pub(crate) fn launch_agent_payload(
+    harness: HarnessId,
+    selection: super::settings::LaunchSelection,
+    project_id: String,
+    worktree_id: Option<String>,
+    prompt: String,
+    hero: bool,
+    files: Vec<patterm_protocol::agents::AgentAttachment>,
+) -> LaunchAgent {
+    LaunchAgent {
+        harness: Some(harness),
+        preset: selection.preset_id,
+        model: selection.model,
+        reasoning: selection.reasoning,
+        service_tier: selection.service_tier,
+        project_id,
+        worktree_id,
+        name: None,
+        initial_prompt: (!prompt.is_empty()).then_some(prompt),
+        initial_attachments: if hero { files } else { Vec::new() },
+    }
 }
 
 impl AppState {
@@ -953,6 +1220,7 @@ impl AppState {
     pub fn open_new_agent(&mut self) {
         self.shell.new_agent_open = true;
         self.shell.launch_error = None;
+        self.ensure_launch_host_data();
         self.normalise_launch_harness();
         self.shell.launch_preset = 0;
         self.shell.launch_worktree = self
@@ -1004,7 +1272,7 @@ impl AppState {
         };
         let harness = self.shell.launch_harness;
         let selection = self.launch_selection();
-        let model = selection.model;
+        let model = selection.model.clone();
         // The hero's mention pills go out as their tokens (`outgoingText`).
         let prompt = match palette_prompt {
             Some(text) => text.trim().to_owned(),
@@ -1027,18 +1295,16 @@ impl AppState {
                         .collect(),
                 )
             });
-            let payload = LaunchAgent {
-                harness: Some(harness),
-                preset: selection.preset_id,
-                model,
-                reasoning: selection.reasoning,
-                service_tier: selection.service_tier,
-                project_id: project_id.clone(),
-                worktree_id: worktree_id.clone(),
-                name: None,
-                initial_prompt: (!prompt.is_empty()).then_some(prompt),
-                initial_attachments: if hero { self.ready_files() } else { Vec::new() },
-            };
+            let files = if hero { self.ready_files() } else { Vec::new() };
+            let payload = launch_agent_payload(
+                harness,
+                selection,
+                project_id.clone(),
+                worktree_id.clone(),
+                prompt,
+                hero,
+                files,
+            );
             let body = serde_json::to_value(&payload).unwrap_or(Value::Null);
             net.send(NetCommand::HttpPost {
                 id: "launch_agent".into(),
@@ -1688,7 +1954,837 @@ impl AppState {
                 form.busy = false;
                 form.error = Some(message);
             }
+            Some(ProjectAction::AgentSnooze(form)) => {
+                form.busy = false;
+                form.error = Some(message);
+            }
+            Some(ProjectAction::AgentTimer(form)) => {
+                form.busy = false;
+                form.error = Some(message);
+            }
             None => {}
+        }
+    }
+
+    // ── Sidebar row context menu and mobile drawer ─────────────────────────
+
+    /// Open the row context menu for a session (family root or subagent).
+    pub fn open_sidebar_session_menu(
+        &mut self,
+        session_id: &str,
+        point: PointerPress,
+        drawer: bool,
+    ) -> bool {
+        let Some(sess) = self.sessions.iter().find(|s| s.id == session_id) else {
+            return false;
+        };
+        let members = self.session_descendant_count(&sess.id);
+        let host = sess.host.clone();
+        let host_id = self.host_id_for(host.as_deref());
+        let target = SidebarMenuTarget::Session {
+            session_id: sess.id.clone(),
+            process_id: sess.process_id.clone(),
+            host,
+            host_id,
+            label: sess.title.clone(),
+            snoozed: sess.is_snoozed(),
+            ended: super::conversation::session_ended(&sess.status),
+            members,
+            members_shown: self.nav.sidebar.folded_families.contains(&sess.id),
+        };
+        self.shell.sidebar_menu = Some(SidebarContextMenu { target, point, drawer });
+        true
+    }
+
+    /// Open the row context menu for a process row.
+    pub fn open_sidebar_process_menu(
+        &mut self,
+        process_id: &str,
+        point: PointerPress,
+        drawer: bool,
+    ) -> bool {
+        let Some(process) = self.processes.iter().find(|p| p.id == process_id) else {
+            return false;
+        };
+        let host = process.host.clone();
+        let host_id = self.host_id_for(host.as_deref());
+        let target = SidebarMenuTarget::Process {
+            process_id: process.id.clone(),
+            host,
+            host_id,
+            label: process.name.clone(),
+        };
+        self.shell.sidebar_menu = Some(SidebarContextMenu { target, point, drawer });
+        true
+    }
+
+    /// Open the row context menu for a project row.
+    pub fn open_sidebar_project_menu(
+        &mut self,
+        project_id: &str,
+        point: PointerPress,
+        drawer: bool,
+    ) -> bool {
+        let Some(project) = self.projects.iter().find(|p| p.id == project_id) else {
+            return false;
+        };
+        let host = project.host.clone();
+        let host_id = self.host_id_for(host.as_deref());
+        let target = SidebarMenuTarget::Project {
+            project_id: project.id.clone(),
+            host,
+            host_id,
+            label: self.display_project_name(project).to_owned(),
+            path: project.path.clone(),
+            personal: project.kind == ProjectKind::Personal,
+            snoozed: self.project_snoozed(&project.id),
+        };
+        self.shell.sidebar_menu = Some(SidebarContextMenu { target, point, drawer });
+        true
+    }
+
+    pub fn close_sidebar_menu(&mut self) {
+        self.shell.sidebar_menu = None;
+    }
+
+    fn session_descendant_count(&self, parent: &str) -> usize {
+        let mut count = 0;
+        let mut stack = vec![parent.to_owned()];
+        let mut seen = HashSet::new();
+        while let Some(id) = stack.pop() {
+            for child in self
+                .sessions
+                .iter()
+                .filter(|s| s.parent_id.as_deref() == Some(id.as_str()))
+            {
+                if seen.insert(child.id.clone()) {
+                    count += 1;
+                    stack.push(child.id.clone());
+                }
+            }
+        }
+        count
+    }
+
+    /// The paired host's permanent id under its current display name, if known.
+    fn host_id_for(&self, host: Option<&str>) -> Option<String> {
+        host.and_then(|name| self.peers.get(name).cloned())
+    }
+
+    /// Whether the permanent host behind `host` is still the same one captured with the
+    /// target. A renamed or re-paired host that reuses a display name does not match.
+    fn host_identity_matches(&self, host: Option<&str>, host_id: Option<&str>) -> bool {
+        match host {
+            // A remote action or confirmation needs a known permanent host id; an absent
+            // mapping never matches, just as a rename target cannot pin an unknown host.
+            Some(name) => {
+                let Some(expected) = host_id else {
+                    return false;
+                };
+                self.peers.get(name).map(String::as_str) == Some(expected)
+            }
+            None => host_id.is_none(),
+        }
+    }
+
+    fn sidebar_host_changed(&self, target: &SidebarMenuTarget) -> bool {
+        let (host, host_id) = match target {
+            SidebarMenuTarget::Session { host, host_id, .. }
+            | SidebarMenuTarget::Process { host, host_id, .. }
+            | SidebarMenuTarget::Project { host, host_id, .. } => (host, host_id),
+        };
+        !self.host_identity_matches(host.as_deref(), host_id.as_deref())
+    }
+
+    /// Whether the record a context menu captured still exists with the same identity,
+    /// including its host and permanent host id, so a stale menu never touches another record.
+    pub(crate) fn sidebar_target_valid(&self, target: &SidebarMenuTarget) -> bool {
+        match target {
+            SidebarMenuTarget::Session {
+                session_id,
+                process_id,
+                host,
+                host_id,
+                ..
+            } => {
+                self.host_identity_matches(host.as_deref(), host_id.as_deref())
+                    && self.sessions.iter().any(|s| {
+                        &s.id == session_id && &s.process_id == process_id && &s.host == host
+                    })
+            }
+            SidebarMenuTarget::Process {
+                process_id,
+                host,
+                host_id,
+                ..
+            } => {
+                self.host_identity_matches(host.as_deref(), host_id.as_deref())
+                    && self.processes.iter().any(|p| &p.id == process_id && &p.host == host)
+            }
+            SidebarMenuTarget::Project {
+                project_id,
+                host,
+                host_id,
+                ..
+            } => {
+                self.host_identity_matches(host.as_deref(), host_id.as_deref())
+                    && self.projects.iter().any(|p| &p.id == project_id && &p.host == host)
+            }
+        }
+    }
+
+    pub(crate) fn sidebar_target_session(&self, target: &SidebarMenuTarget) -> Option<&SessionEntry> {
+        let SidebarMenuTarget::Session {
+            session_id,
+            process_id,
+            host,
+            host_id,
+            ..
+        } = target
+        else {
+            return None;
+        };
+        if !self.host_identity_matches(host.as_deref(), host_id.as_deref()) {
+            return None;
+        }
+        self.sessions
+            .iter()
+            .find(|s| &s.id == session_id && &s.process_id == process_id && &s.host == host)
+    }
+
+    pub(crate) fn sidebar_target_process(&self, target: &SidebarMenuTarget) -> Option<&ProcessEntry> {
+        let SidebarMenuTarget::Process {
+            process_id,
+            host,
+            host_id,
+            ..
+        } = target
+        else {
+            return None;
+        };
+        if !self.host_identity_matches(host.as_deref(), host_id.as_deref()) {
+            return None;
+        }
+        self.processes
+            .iter()
+            .find(|p| &p.id == process_id && &p.host == host)
+    }
+
+    fn sidebar_target_invalid_message(&self, target: &SidebarMenuTarget) -> String {
+        if self.sidebar_host_changed(target) {
+            return "This paired host changed while this was open. Reopen it to try again.".into();
+        }
+        match target {
+            SidebarMenuTarget::Session { .. } => "This agent is no longer available.".into(),
+            SidebarMenuTarget::Process { .. } => "This process is no longer available.".into(),
+            SidebarMenuTarget::Project { .. } => "This project is no longer available.".into(),
+        }
+    }
+
+    fn sidebar_stale_reply_message(&self, target: &SidebarMenuTarget) -> String {
+        if self.sidebar_host_changed(target) {
+            return "This paired host changed before the server answered. Refresh to see the current state.".into();
+        }
+        match target {
+            SidebarMenuTarget::Session { .. } => {
+                "This agent changed before the server answered. Refresh to see the current state."
+                    .into()
+            }
+            SidebarMenuTarget::Process { .. } => {
+                "This process changed before the server answered. Refresh to see the current state."
+                    .into()
+            }
+            SidebarMenuTarget::Project { .. } => {
+                "This project changed before the server answered. Refresh to see the current state."
+                    .into()
+            }
+        }
+    }
+
+    fn next_sidebar_action_token(&mut self) -> u64 {
+        self.shell.sidebar_action_seq = self.shell.sidebar_action_seq.wrapping_add(1).max(1);
+        self.shell.sidebar_action_seq
+    }
+
+    fn sidebar_action_id(kind: SidebarRequestKind, token: u64) -> String {
+        format!("{SIDEBAR_ACTION_ID}{}:{token}", kind.tag())
+    }
+
+    fn sidebar_action_in_flight(&self, kind: SidebarRequestKind, target: &SidebarMenuTarget) -> bool {
+        self.shell
+            .sidebar_pending
+            .values()
+            .any(|pending| pending.kind == kind && pending.target == *target)
+    }
+
+    fn sidebar_dialog_attempt(&self, kind: SidebarRequestKind, token: u64) -> bool {
+        match (kind, self.shell.project_action.as_ref()) {
+            (SidebarRequestKind::Snooze, Some(ProjectAction::AgentSnooze(form))) => {
+                form.attempt == Some(token)
+            }
+            (SidebarRequestKind::Timer, Some(ProjectAction::AgentTimer(form))) => {
+                form.attempt == Some(token)
+            }
+            _ => false,
+        }
+    }
+
+    /// Show an error on the still-open dialog for this exact attempt. Returns false when
+    /// that dialog was dismissed or replaced, leaving the newer dialog untouched.
+    fn sidebar_set_dialog_failure(
+        &mut self,
+        kind: SidebarRequestKind,
+        token: u64,
+        message: &str,
+    ) -> bool {
+        match (kind, self.shell.project_action.as_mut()) {
+            (SidebarRequestKind::Snooze, Some(ProjectAction::AgentSnooze(form)))
+                if form.attempt == Some(token) =>
+            {
+                form.busy = false;
+                form.attempt = None;
+                form.error = Some(message.to_owned());
+                true
+            }
+            (SidebarRequestKind::Timer, Some(ProjectAction::AgentTimer(form)))
+                if form.attempt == Some(token) =>
+            {
+                form.busy = false;
+                form.attempt = None;
+                form.error = Some(message.to_owned());
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Drop stale menus, confirmations and dialogs on disconnect, and report any sidebar
+    /// action whose delivery is now unknown. Its reply, if one arrives, is ignored by token.
+    pub(crate) fn sidebar_on_disconnect(&mut self) {
+        let pending = std::mem::take(&mut self.shell.sidebar_pending);
+        let mut messages: Vec<&'static str> = Vec::new();
+        for (_, action) in pending {
+            let message = match action.kind {
+                SidebarRequestKind::Snooze => {
+                    "Delivery unknown. Check whether the agent was snoozed after reconnecting."
+                }
+                SidebarRequestKind::Timer => {
+                    "Delivery unknown. Check whether the timer was set after reconnecting."
+                }
+                SidebarRequestKind::Wake => {
+                    "Delivery unknown. Check whether the agent woke after reconnecting."
+                }
+            };
+            if !messages.contains(&message) {
+                messages.push(message);
+            }
+        }
+        if !messages.is_empty() {
+            self.shell.feedback = Some((Feedback::ActionFailed(messages.join(" ")), None));
+        }
+        self.shell.sidebar_menu = None;
+        self.shell.confirm = None;
+        self.close_project_action();
+    }
+
+    /// Handle the single reply to a sidebar snooze, timer or wake request. A reply for a
+    /// dismissed or replaced dialog never edits the dialog now showing; success closes only
+    /// the matching attempt, failures stay visible, and nothing is retried.
+    pub(crate) fn sidebar_action_on_reply(
+        &mut self,
+        id: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        let Some(rest) = id.strip_prefix(SIDEBAR_ACTION_ID) else {
+            return;
+        };
+        let Some((tag, token)) = rest.split_once(':') else {
+            return;
+        };
+        let Some(kind) = SidebarRequestKind::parse(tag) else {
+            return;
+        };
+        let Ok(token) = token.parse::<u64>() else {
+            return;
+        };
+        let Some(pending) = self.shell.sidebar_pending.remove(&token) else {
+            return;
+        };
+        if pending.kind != kind {
+            return;
+        }
+        let unknown = self.conn != ConnState::Live || error.as_deref().is_some_and(close_delivery_unknown);
+        let target_valid = self.sidebar_target_valid(&pending.target);
+        let refusal = error
+            .as_deref()
+            .map(str::trim)
+            .filter(|message| !message.is_empty())
+            .map(str::to_owned);
+        match pending.kind {
+            SidebarRequestKind::Wake => {
+                if ok {
+                    let confirmed = result
+                        .and_then(|value| serde_json::from_value::<AgentSnoozed>(value).ok())
+                        .is_some_and(|answer| !answer.snoozed);
+                    if confirmed && target_valid {
+                        if let SidebarMenuTarget::Session {
+                            session_id,
+                            process_id,
+                            host,
+                            ..
+                        } = &pending.target
+                            && let Some(sess) = self.sessions.iter_mut().find(|s| {
+                                &s.id == session_id && &s.process_id == process_id && &s.host == host
+                            })
+                        {
+                            sess.snooze = None;
+                        }
+                        if self.conn == ConnState::Live {
+                            self.request_workbench_sync(false);
+                        }
+                    } else {
+                        let message = if !target_valid {
+                            self.sidebar_stale_reply_message(&pending.target)
+                        } else {
+                            "Waking the agent succeeded, but the server's answer was unexpected. Refresh to check its state."
+                                .into()
+                        };
+                        self.shell.feedback = Some((Feedback::ActionFailed(message), None));
+                        if self.conn == ConnState::Live {
+                            self.request_workbench_sync(false);
+                        }
+                    }
+                } else {
+                    let message = if !target_valid {
+                        self.sidebar_stale_reply_message(&pending.target)
+                    } else if unknown {
+                        "Delivery unknown. Check whether the agent woke before trying again.".into()
+                    } else {
+                        refusal.unwrap_or_else(|| "Could not wake the agent.".into())
+                    };
+                    self.shell.feedback = Some((Feedback::ActionFailed(message), None));
+                    if self.conn == ConnState::Live {
+                        self.request_workbench_sync(false);
+                    }
+                }
+            }
+            SidebarRequestKind::Snooze | SidebarRequestKind::Timer => {
+                let same_dialog = self.sidebar_dialog_attempt(pending.kind, token);
+                if ok {
+                    let confirmed = match pending.kind {
+                        SidebarRequestKind::Snooze => result
+                            .and_then(|value| serde_json::from_value::<AgentSnoozed>(value).ok())
+                            .is_some_and(|answer| answer.snoozed),
+                        SidebarRequestKind::Timer => {
+                            let expected = match &pending.target {
+                                SidebarMenuTarget::Session { process_id, .. } => process_id.as_str(),
+                                _ => "",
+                            };
+                            result
+                                .and_then(|value| serde_json::from_value::<Timer>(value).ok())
+                                .is_some_and(|timer| {
+                                    timer.owner_process_id.as_deref() == Some(expected)
+                                })
+                        }
+                        SidebarRequestKind::Wake => false,
+                    };
+                    if confirmed && target_valid {
+                        if pending.kind == SidebarRequestKind::Snooze
+                            && let SidebarMenuTarget::Session {
+                                session_id,
+                                process_id,
+                                host,
+                                ..
+                            } = &pending.target
+                            && let Some(sess) = self.sessions.iter_mut().find(|s| {
+                                &s.id == session_id && &s.process_id == process_id && &s.host == host
+                            })
+                        {
+                            sess.snooze = Some(AgentSnooze {
+                                snoozed_at: Some(project_now().to_string()),
+                                reminder: pending.reminder.clone(),
+                            });
+                        }
+                        if same_dialog {
+                            self.shell.project_action = None;
+                        }
+                        if self.conn == ConnState::Live {
+                            self.request_workbench_sync(false);
+                        }
+                    } else {
+                        let message = if !target_valid {
+                            self.sidebar_stale_reply_message(&pending.target)
+                        } else {
+                            match pending.kind {
+                                SidebarRequestKind::Snooze => {
+                                    "Snoozed, but the server's answer was unexpected. Refresh before trying again."
+                                }
+                                SidebarRequestKind::Timer => {
+                                    "Timer set, but the server's answer was unexpected. Refresh before trying again."
+                                }
+                                SidebarRequestKind::Wake => "",
+                            }
+                            .into()
+                        };
+                        if !self.sidebar_set_dialog_failure(pending.kind, token, &message) {
+                            self.shell.feedback = Some((Feedback::ActionFailed(message), None));
+                        }
+                        if self.conn == ConnState::Live {
+                            self.request_workbench_sync(false);
+                        }
+                    }
+                } else {
+                    let message = if !target_valid {
+                        self.sidebar_stale_reply_message(&pending.target)
+                    } else if unknown {
+                        match pending.kind {
+                            SidebarRequestKind::Snooze => {
+                                "Delivery unknown. Check whether the agent was snoozed before trying again."
+                            }
+                            SidebarRequestKind::Timer => {
+                                "Delivery unknown. Check whether the timer was set before trying again."
+                            }
+                            SidebarRequestKind::Wake => "",
+                        }
+                        .into()
+                    } else {
+                        refusal.unwrap_or_else(|| match pending.kind {
+                            SidebarRequestKind::Snooze => "Could not snooze the agent.".into(),
+                            SidebarRequestKind::Timer => "Could not set the timer.".into(),
+                            SidebarRequestKind::Wake => "Could not wake the agent.".into(),
+                        })
+                    };
+                    if unknown {
+                        // A disconnect may close the dialog before this reply is painted, so
+                        // the unknown outcome also gets the window alert.
+                        self.shell.feedback = Some((Feedback::ActionFailed(message.clone()), None));
+                    }
+                    let edited = self.sidebar_set_dialog_failure(pending.kind, token, &message);
+                    if !edited && !unknown {
+                        self.shell.feedback = Some((Feedback::ActionFailed(message), None));
+                    }
+                    if self.conn == ConnState::Live {
+                        self.request_workbench_sync(false);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `projectShown(allAgents, id)`: whether a project's agents list in Threads.
+    pub fn project_shown_in_threads(&self, project_id: &str) -> bool {
+        !self.shell.projects_hidden_in_threads.contains(project_id)
+    }
+
+    pub fn toggle_project_shown_in_threads(&mut self, project_id: &str) -> bool {
+        if self.shell.projects_hidden_in_threads.remove(project_id) {
+            true
+        } else {
+            self.shell.projects_hidden_in_threads.insert(project_id.to_owned());
+            false
+        }
+    }
+
+    /// Wake one snoozed agent by its captured identity. Remote snooze routes are not relayed,
+    /// so only this host's agents are woken. The success reply clears the snooze; a refusal
+    /// or unknown delivery is shown instead of being retried.
+    pub fn wake_sidebar_session(&mut self, target: &SidebarMenuTarget) -> bool {
+        let SidebarMenuTarget::Session {
+            process_id, host, ..
+        } = target
+        else {
+            return false;
+        };
+        if host.is_some() || process_id.is_empty() || !self.sidebar_target_valid(target) {
+            return false;
+        }
+        let Some(sess) = self.sidebar_target_session(target) else {
+            return false;
+        };
+        if !sess.is_snoozed() {
+            return false;
+        }
+        if self.sidebar_action_in_flight(SidebarRequestKind::Wake, target) {
+            return false;
+        }
+        match self.conn {
+            ConnState::Live => {
+                let Some(net) = self.net.clone() else {
+                    return false;
+                };
+                let token = self.next_sidebar_action_token();
+                self.shell.sidebar_pending.insert(
+                    token,
+                    PendingSidebarAction {
+                        kind: SidebarRequestKind::Wake,
+                        target: target.clone(),
+                        reminder: None,
+                    },
+                );
+                net.send(NetCommand::HttpDelete {
+                    id: Self::sidebar_action_id(SidebarRequestKind::Wake, token),
+                    path: format!(
+                        "/api/processes/{}/snooze",
+                        super::url_encode_component(process_id)
+                    ),
+                });
+            }
+            ConnState::Demo => {
+                if let SidebarMenuTarget::Session { session_id, .. } = target
+                    && let Some(sess) = self.sessions.iter_mut().find(|s| &s.id == session_id)
+                {
+                    sess.snooze = None;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Open `Snooze <agent>` for a captured session row.
+    pub fn open_sidebar_agent_snooze(&mut self, target: SidebarMenuTarget) -> bool {
+        let SidebarMenuTarget::Session {
+            process_id,
+            host,
+            label,
+            ended,
+            ..
+        } = &target
+        else {
+            return false;
+        };
+        let session_label = label.clone();
+        if host.is_some() || process_id.is_empty() || *ended || !self.sidebar_target_valid(&target) {
+            return false;
+        }
+        if self
+            .sidebar_target_session(&target)
+            .is_some_and(|s| super::conversation::session_ended(&s.status) || s.is_snoozed())
+        {
+            return false;
+        }
+        self.close_project_action();
+        self.shell.project_dialog_id = super::uuid::new_v4();
+        self.shell.project_action = Some(ProjectAction::AgentSnooze(AgentSnoozeUi {
+            target,
+            session_label,
+            reminder: TextEdit::new(""),
+            busy: false,
+            attempt: None,
+            error: None,
+        }));
+        true
+    }
+
+    pub fn submit_sidebar_agent_snooze(&mut self) {
+        let Some(ProjectAction::AgentSnooze(form)) = self.shell.project_action.as_ref() else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let target = form.target.clone();
+        let reminder = form.reminder.text.trim().to_owned();
+        let SidebarMenuTarget::Session {
+            session_id,
+            process_id,
+            ..
+        } = &target
+        else {
+            return;
+        };
+        let valid = self.sidebar_target_valid(&target)
+            && target.host().is_none()
+            && self.sidebar_target_session(&target).is_some_and(|s| {
+                !s.process_id.is_empty()
+                    && !super::conversation::session_ended(&s.status)
+                    && !s.is_snoozed()
+            });
+        if !valid {
+            let message = self.sidebar_target_invalid_message(&target);
+            if let Some(ProjectAction::AgentSnooze(form)) = self.shell.project_action.as_mut() {
+                form.busy = false;
+                form.attempt = None;
+                form.error = Some(message);
+            }
+            return;
+        }
+        if self.sidebar_action_in_flight(SidebarRequestKind::Snooze, &target) {
+            if let Some(ProjectAction::AgentSnooze(form)) = self.shell.project_action.as_mut() {
+                form.error = Some("Still waiting for the earlier snooze request.".into());
+            }
+            return;
+        }
+        let reminder = (!reminder.is_empty()).then_some(reminder);
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else {
+                if let Some(ProjectAction::AgentSnooze(form)) = self.shell.project_action.as_mut() {
+                    form.error = Some("No connection to the server.".into());
+                }
+                return;
+            };
+            let token = self.next_sidebar_action_token();
+            self.shell.sidebar_pending.insert(
+                token,
+                PendingSidebarAction {
+                    kind: SidebarRequestKind::Snooze,
+                    target: target.clone(),
+                    reminder: reminder.clone(),
+                },
+            );
+            if let Some(ProjectAction::AgentSnooze(form)) = self.shell.project_action.as_mut() {
+                form.busy = true;
+                form.attempt = Some(token);
+                form.error = None;
+            }
+            // `SnoozeAgent { reminder?: string }` on `POST /api/processes/{id}/snooze`.
+            let body = serde_json::to_value(SnoozeAgent {
+                reminder: reminder.clone(),
+            })
+            .unwrap_or_else(|_| json!({}));
+            net.send(NetCommand::HttpPost {
+                id: Self::sidebar_action_id(SidebarRequestKind::Snooze, token),
+                path: format!(
+                    "/api/processes/{}/snooze",
+                    super::url_encode_component(process_id)
+                ),
+                body: Some(body),
+            });
+            return;
+        }
+        if self.conn == ConnState::Demo {
+            if let Some(sess) = self.sessions.iter_mut().find(|s| &s.id == session_id) {
+                sess.snooze = Some(AgentSnooze {
+                    snoozed_at: Some(project_now().to_string()),
+                    reminder,
+                });
+            }
+            self.shell.project_action = None;
+            return;
+        }
+        if let Some(ProjectAction::AgentSnooze(form)) = self.shell.project_action.as_mut() {
+            form.error = Some("No connection to the server.".into());
+        }
+    }
+
+    /// Open `Set timer` for a captured session row. `POST /api/timers` is relayed for a paired
+    /// host's qualified owner id, so remote agents can take timers too.
+    pub fn open_sidebar_agent_timer(&mut self, target: SidebarMenuTarget) -> bool {
+        let SidebarMenuTarget::Session {
+            process_id,
+            label,
+            ended,
+            ..
+        } = &target
+        else {
+            return false;
+        };
+        let session_label = label.clone();
+        if process_id.is_empty() || *ended || !self.sidebar_target_valid(&target) {
+            return false;
+        }
+        if self
+            .sidebar_target_session(&target)
+            .is_some_and(|s| s.process_id.is_empty() || super::conversation::session_ended(&s.status))
+        {
+            return false;
+        }
+        self.close_project_action();
+        self.shell.project_dialog_id = super::uuid::new_v4();
+        self.shell.project_action = Some(ProjectAction::AgentTimer(AgentTimerUi {
+            target,
+            session_label,
+            duration: TextEdit::new(""),
+            message: TextEdit::new(""),
+            busy: false,
+            attempt: None,
+            error: None,
+        }));
+        true
+    }
+
+    pub fn submit_sidebar_agent_timer(&mut self) {
+        let Some(ProjectAction::AgentTimer(form)) = self.shell.project_action.as_ref() else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let target = form.target.clone();
+        let raw = form.duration.text.trim().to_owned();
+        let message = form.message.text.trim().to_owned();
+        let Some(seconds) = parse_timer_seconds(&raw).filter(|seconds| *seconds > 0.0) else {
+            if let Some(ProjectAction::AgentTimer(form)) = self.shell.project_action.as_mut() {
+                form.error = Some("Enter a duration like 30s, 5m, or 1h.".into());
+            }
+            return;
+        };
+        let process_id = match &target {
+            SidebarMenuTarget::Session { process_id, .. } => process_id.clone(),
+            _ => return,
+        };
+        let valid = self.sidebar_target_valid(&target)
+            && !process_id.is_empty()
+            && self.sidebar_target_session(&target).is_some_and(|s| {
+                !s.process_id.is_empty() && !super::conversation::session_ended(&s.status)
+            });
+        if !valid {
+            let message = self.sidebar_target_invalid_message(&target);
+            if let Some(ProjectAction::AgentTimer(form)) = self.shell.project_action.as_mut() {
+                form.busy = false;
+                form.attempt = None;
+                form.error = Some(message);
+            }
+            return;
+        }
+        if self.sidebar_action_in_flight(SidebarRequestKind::Timer, &target) {
+            if let Some(ProjectAction::AgentTimer(form)) = self.shell.project_action.as_mut() {
+                form.error = Some("Still waiting for the earlier timer request.".into());
+            }
+            return;
+        }
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else {
+                if let Some(ProjectAction::AgentTimer(form)) = self.shell.project_action.as_mut() {
+                    form.error = Some("No connection to the server.".into());
+                }
+                return;
+            };
+            let token = self.next_sidebar_action_token();
+            self.shell.sidebar_pending.insert(
+                token,
+                PendingSidebarAction {
+                    kind: SidebarRequestKind::Timer,
+                    target: target.clone(),
+                    reminder: None,
+                },
+            );
+            if let Some(ProjectAction::AgentTimer(form)) = self.shell.project_action.as_mut() {
+                form.busy = true;
+                form.attempt = Some(token);
+                form.error = None;
+            }
+            // `SetTimer { seconds, owner_process_id, label?, body? }` on `POST /api/timers`.
+            let mut body = json!({ "seconds": seconds, "owner_process_id": process_id });
+            if !message.is_empty() {
+                body["label"] = Value::String(message.clone());
+                body["body"] = Value::String(message);
+            }
+            net.send(NetCommand::HttpPost {
+                id: Self::sidebar_action_id(SidebarRequestKind::Timer, token),
+                path: "/api/timers".into(),
+                body: Some(body),
+            });
+            return;
+        }
+        if self.conn == ConnState::Demo {
+            self.shell.project_action = None;
+            return;
+        }
+        if let Some(ProjectAction::AgentTimer(form)) = self.shell.project_action.as_mut() {
+            form.error = Some("No connection to the server.".into());
         }
     }
 
@@ -1696,6 +2792,8 @@ impl AppState {
         let Some(sess) = self.sessions.iter().find(|s| s.id == session_id) else {
             return;
         };
+        let host = sess.host.clone();
+        let host_id = self.host_id_for(host.as_deref());
         self.shell.confirm = Some(ConfirmDialog {
             heading: format!("Close {}?", sess.title),
             body: "This stops the agent and any subagents and processes it started.".into(),
@@ -1703,6 +2801,8 @@ impl AppState {
             action: ConfirmAction::CloseSession {
                 session_id: sess.id.clone(),
                 process_id: sess.process_id.clone(),
+                host,
+                host_id,
                 label: sess.title.clone(),
             },
         });
@@ -1712,12 +2812,16 @@ impl AppState {
         let Some(proc) = self.processes.iter().find(|p| p.id == process_id) else {
             return;
         };
+        let host = proc.host.clone();
+        let host_id = self.host_id_for(host.as_deref());
         self.shell.confirm = Some(ConfirmDialog {
             heading: format!("Close {}?", proc.name),
             body: "This stops the process.".into(),
             confirm_label: "Close process".into(),
             action: ConfirmAction::CloseProcess {
                 process_id: proc.id.clone(),
+                host,
+                host_id,
                 label: proc.name.clone(),
             },
         });
@@ -1735,12 +2839,38 @@ impl AppState {
             // Demo fixtures are never closed for real.
             return;
         }
+        let mut optimistic: Option<(String, String)> = None;
         let process_id = match dialog.action {
             ConfirmAction::CloseSession {
                 session_id,
                 process_id,
+                host,
+                host_id,
                 ..
             } => {
+                // Refuse stale, replaced or disconnected targets before the unsubscribe
+                // or close request is sent; a same-name host replacement does not match.
+                let valid = self.conn == ConnState::Live
+                    && self.net.is_some()
+                    && !process_id.is_empty()
+                    && self.host_identity_matches(host.as_deref(), host_id.as_deref())
+                    && self
+                        .sessions
+                        .iter()
+                        .any(|s| s.id == session_id && s.process_id == process_id && s.host == host);
+                if !valid {
+                    return;
+                }
+                // One dispatch per close: a target already closing or awaiting
+                // reconciliation after an unknown delivery is not sent again.
+                if self
+                    .shell
+                    .pending_closes
+                    .iter()
+                    .any(|p| p.session_id == session_id && p.process_id == process_id)
+                {
+                    return;
+                }
                 if let Some(net) = &self.net {
                     net.send(NetCommand::Rpc {
                         id: format!("agent_unsub:{session_id}"),
@@ -1751,22 +2881,268 @@ impl AppState {
                         }),
                     });
                 }
+                optimistic = Some((session_id, process_id.clone()));
                 process_id
             }
-            ConfirmAction::CloseProcess { process_id, .. } => process_id,
+            ConfirmAction::CloseProcess {
+                process_id,
+                host,
+                host_id,
+                ..
+            } => {
+                let valid = self.conn == ConnState::Live
+                    && self.net.is_some()
+                    && !process_id.is_empty()
+                    && self.host_identity_matches(host.as_deref(), host_id.as_deref())
+                    && self
+                        .processes
+                        .iter()
+                        .any(|p| p.id == process_id && p.host == host);
+                if !valid {
+                    return;
+                }
+                process_id
+            }
         };
         if let Some(net) = self.net.clone() {
             if !process_id.is_empty() {
+                let token = self.next_close_token();
                 net.send(NetCommand::HttpPost {
-                    id: "close_process".into(),
+                    id: format!("close_process:{token}"),
                     path: format!(
                         "/api/processes/{}/close",
                         super::url_encode_component(&process_id)
                     ),
                     body: None,
                 });
+                if let Some((session_id, process_id)) = optimistic {
+                    // The close's unsubscribe above already covers this process; don't let
+                    // the selection fallback send it a second time.
+                    if self.subscribed_agent_process.as_deref() == Some(process_id.as_str()) {
+                        self.subscribed_agent_process = None;
+                    }
+                    self.shell.pending_closes.push(PendingClose {
+                        token: token.to_string(),
+                        session_id,
+                        process_id,
+                        acked: false,
+                        hiding: true,
+                        restore_selection: None,
+                    });
+                    let index = self.shell.pending_closes.len() - 1;
+                    self.optimistic_selection_after_close(index);
+                }
             }
         }
+    }
+
+    fn next_close_token(&mut self) -> u64 {
+        self.shell.next_close_token = self.shell.next_close_token.wrapping_add(1);
+        if self.shell.next_close_token == 0 {
+            self.shell.next_close_token = 1;
+        }
+        self.shell.next_close_token
+    }
+
+    fn pending_close_target_present(&self, pending: &PendingClose) -> bool {
+        self.sessions.iter().any(|s| {
+            s.id == pending.session_id
+                && (pending.process_id.is_empty() || s.process_id == pending.process_id)
+        })
+    }
+
+    /// Sessions the sidebar, phone list and wait counts treat as already gone while
+    /// their close is in flight. Derived each time from the authoritative list, so
+    /// patches and stale reads never corrupt the real records.
+    pub(crate) fn closing_sessions(&self) -> HashSet<String> {
+        if self.shell.pending_closes.is_empty() {
+            return HashSet::new();
+        }
+        let mut hidden = HashSet::new();
+        for pending in self.shell.pending_closes.iter().filter(|p| p.hiding) {
+            for s in &self.sessions {
+                if s.id == pending.session_id
+                    && (pending.process_id.is_empty() || s.process_id == pending.process_id)
+                {
+                    hidden.insert(s.id.clone());
+                }
+            }
+        }
+        if hidden.is_empty() {
+            return hidden;
+        }
+        loop {
+            let before = hidden.len();
+            for s in &self.sessions {
+                if s.parent_id
+                    .as_deref()
+                    .is_some_and(|parent| hidden.contains(parent))
+                {
+                    hidden.insert(s.id.clone());
+                }
+            }
+            if hidden.len() == before {
+                break;
+            }
+        }
+        // A stopped ancestor is listed only to hold live descendants under it. When
+        // everything below it is closing, it leaves too; a recently failed agent is
+        // listed on its own and stays.
+        loop {
+            let mut pruned = Vec::new();
+            for s in &self.sessions {
+                if hidden.contains(&s.id)
+                    || !crate::state::conversation::session_ended(&s.status)
+                    || s.status == "failed"
+                {
+                    continue;
+                }
+                let mut children = self
+                    .sessions
+                    .iter()
+                    .filter(|c| c.parent_id.as_deref() == Some(s.id.as_str()))
+                    .peekable();
+                if children.peek().is_some() && children.all(|c| hidden.contains(&c.id)) {
+                    pruned.push(s.id.clone());
+                }
+            }
+            if pruned.is_empty() {
+                break;
+            }
+            hidden.extend(pruned);
+        }
+        hidden
+    }
+
+    /// Drop optimistic closes the workbench has now confirmed: the target session is
+    /// no longer an authoritative row (closed, removed, or replaced by a new process).
+    pub(super) fn reconcile_pending_closes(&mut self) {
+        if self.shell.pending_closes.is_empty() {
+            return;
+        }
+        let sessions = &self.sessions;
+        self.shell.pending_closes.retain(|p| {
+            sessions.iter().any(|s| {
+                s.id == p.session_id && (p.process_id.is_empty() || s.process_id == p.process_id)
+            })
+        });
+    }
+
+    pub(super) fn clear_pending_closes(&mut self) {
+        self.shell.pending_closes.clear();
+    }
+
+    /// A success reply keeps the optimistic row hidden until the workbench lists its
+    /// removal (the patch may arrive before or after the HTTP reply). A refusal puts
+    /// the row, and the selection only if no newer one exists, back cleanly. An
+    /// unknown outcome clears the guesses and asks for the authoritative read rather
+    /// than retrying the write.
+    pub(super) fn on_close_reply(&mut self, token: &str, ok: bool, error: Option<String>) {
+        let Some(index) = self
+            .shell
+            .pending_closes
+            .iter()
+            .position(|p| p.token == token)
+        else {
+            return;
+        };
+        if ok {
+            self.shell.pending_closes[index].acked = true;
+            let present = {
+                let pending = &self.shell.pending_closes[index];
+                self.pending_close_target_present(pending)
+            };
+            if !present {
+                self.shell.pending_closes.remove(index);
+            } else if self.conn == ConnState::Live {
+                self.request_workbench_sync(false);
+            }
+            return;
+        }
+        let unknown =
+            self.conn != ConnState::Live || error.as_deref().is_some_and(close_delivery_unknown);
+        if unknown {
+            // Clear only this attempt's optimistic hide, keep unrelated closes, and keep
+            // this target guarded against duplicate dispatch until reconciliation.
+            let pending = &mut self.shell.pending_closes[index];
+            pending.hiding = false;
+            pending.acked = false;
+            pending.restore_selection = None;
+            if self.conn == ConnState::Live {
+                self.request_workbench_sync(false);
+            }
+        } else {
+            let removed = self.shell.pending_closes.remove(index);
+            self.restore_close_selection(removed.restore_selection);
+        }
+    }
+
+    fn optimistic_selection_after_close(&mut self, index: usize) {
+        let hidden = self.closing_sessions();
+        let Some(original) = self.selected_session_id.clone() else {
+            return;
+        };
+        if !hidden.contains(&original) {
+            return;
+        }
+        let Some(project_id) = self
+            .sessions
+            .iter()
+            .find(|s| s.id == original)
+            .map(|s| s.project_id.clone())
+        else {
+            return;
+        };
+        let project_id = self.selected_project_id.clone().unwrap_or(project_id);
+        let next = self
+            .sessions
+            .iter()
+            .find(|s| {
+                s.project_id == project_id && s.status == "running" && !hidden.contains(&s.id)
+            })
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .find(|s| s.project_id == project_id && !hidden.contains(&s.id))
+            })
+            .map(|s| s.id.clone());
+        self.apply_close_selection(next.clone());
+        let epoch = self.shell.selection_epoch;
+        if let Some(pending) = self.shell.pending_closes.get_mut(index) {
+            pending.restore_selection = Some(CloseSelection {
+                original,
+                auto: next,
+                epoch,
+            });
+        }
+    }
+
+    fn apply_close_selection(&mut self, next: Option<String>) {
+        let phone_home =
+            self.startup.phone.get() == Some(true) && self.mobile_screen != MobileScreen::Detail;
+        if self.tab == Tab::Conversation
+            && !phone_home
+            && let Some(id) = next.as_deref()
+        {
+            self.select_session(id);
+        } else {
+            self.switch_session(next);
+            self.shell.selection_epoch = self.shell.selection_epoch.wrapping_add(1);
+        }
+    }
+
+    fn restore_close_selection(&mut self, restore: Option<CloseSelection>) {
+        let Some(restore) = restore else { return };
+        if self.shell.selection_epoch != restore.epoch || self.selected_session_id != restore.auto {
+            return;
+        }
+        let hidden = self.closing_sessions();
+        if hidden.contains(&restore.original)
+            || !self.sessions.iter().any(|s| s.id == restore.original)
+        {
+            return;
+        }
+        self.apply_close_selection(Some(restore.original));
     }
 
     fn notifications_live(&self) -> bool {
@@ -2459,12 +3835,56 @@ impl AppState {
         self.shell.sidebar_collapsed = !self.shell.sidebar_collapsed;
     }
 
-    /// Families waiting on the user across every project (the Threads rail badge).
+    /// Families waiting on the user across shown projects (the Threads rail badge).
     pub fn threads_waiting_count(&self) -> usize {
-        self.sessions
+        let hidden = self.closing_sessions();
+        let scope: Vec<&SessionEntry> = self
+            .sessions
             .iter()
-            .filter(|sess| !sess.is_snoozed() && session_waiting(sess))
+            .filter(|sess| {
+                !hidden.contains(&sess.id)
+                    && !self.project_snoozed(&sess.project_id)
+                    && self.project_shown_in_threads(&sess.project_id)
+            })
+            .collect();
+        Self::family_roots(&scope)
+            .into_iter()
+            .filter(|root| !root.is_snoozed() && Self::family_waiting(&scope, root))
             .count()
+    }
+
+    /// Project-overview waiting families for the phone Threads tab badge:
+    /// real input, error or stopped, never a ready-to-close agent alone.
+    pub fn phone_waiting_count(&self) -> usize {
+        let hidden = self.closing_sessions();
+        let mut waiting = 0;
+        for project in &self.projects {
+            if self.project_snoozed(&project.id) {
+                continue;
+            }
+            let scope: Vec<&SessionEntry> = self
+                .sessions
+                .iter()
+                .filter(|sess| sess.project_id == project.id && !hidden.contains(&sess.id))
+                .collect();
+            for root in Self::family_roots(&scope) {
+                let mut stack = vec![root.id.as_str()];
+                let mut family_waiting = session_attention(root);
+                while let Some(id) = stack.pop() {
+                    for member in scope
+                        .iter()
+                        .filter(|sess| sess.parent_id.as_deref() == Some(id))
+                    {
+                        family_waiting |= session_attention(member);
+                        stack.push(&member.id);
+                    }
+                }
+                if family_waiting {
+                    waiting += 1;
+                }
+            }
+        }
+        waiting
     }
 
     /// The Bots rail dot: `Some(true)` amber when a bot waits on the user, `Some(false)` for an
@@ -2856,7 +4276,10 @@ impl AppState {
                 }
                 true
             }
-            "close_process" => true,
+            "close_process" => {
+                self.on_close_reply(tag, ok, error);
+                true
+            }
             "spawn_terminal" => {
                 if ok {
                     let pty = result
@@ -3012,6 +4435,27 @@ fn parse_logo_candidates(value: &Value) -> Option<Vec<LogoCandidate>> {
             })
         })
         .collect()
+}
+
+/// Durations for the sidebar's timer prompt: `30s`, `5m`, `1.5h`, `250ms`, or a bare
+/// number of seconds, matching the palette's `parseDurationSeconds`.
+pub(crate) fn parse_timer_seconds(value: &str) -> Option<f64> {
+    let value = value.trim().to_ascii_lowercase();
+    let (amount, unit) = match value.find(|c: char| !c.is_ascii_digit() && c != '.') {
+        Some(at) => (&value[..at], &value[at..]),
+        None => (value.as_str(), ""),
+    };
+    let amount: f64 = amount.parse().ok()?;
+    if !amount.is_finite() {
+        return None;
+    }
+    match unit.trim() {
+        "" | "s" => Some(amount),
+        "ms" => Some(amount / 1000.0),
+        "m" => Some(amount * 60.0),
+        "h" => Some(amount * 3600.0),
+        _ => None,
+    }
 }
 
 pub(crate) fn project_now() -> jiff::Timestamp {
@@ -3633,5 +5077,761 @@ mod project_tests {
                 .iter()
                 .any(|s| s.project_id == "proj_patterm")
         );
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use crate::state::workbench::HeldWorkbench;
+    use patterm_protocol::workbench::WorkbenchSnapshot;
+
+    #[test]
+    fn close_confirmation_refuses_stale_replaced_and_disconnected_targets_before_dispatch() {
+        let live_demo = || {
+            let mut state = AppState::demo();
+            state.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            state.conn = ConnState::Live;
+            state.subscribed_agent_process = Some("agent_1".into());
+            state.nav.sidebar.all_agents = false;
+            state.selected_project_id = Some("proj_patterm".into());
+            state.selected_session_id = Some("sess_rune_spike".into());
+            state
+        };
+
+        let mut state = live_demo();
+        state.ask_close_session("sess_rune_spike");
+        state.sessions.retain(|s| s.id != "sess_rune_spike");
+        state.accept_confirm();
+        assert!(state.shell.confirm.is_none());
+        assert_eq!(state.shell.next_close_token, 0, "stale session sends no command");
+        assert!(state.shell.pending_closes.is_empty());
+        assert!(state.closing_sessions().is_empty());
+        assert_eq!(state.subscribed_agent_process.as_deref(), Some("agent_1"));
+
+        let mut state = live_demo();
+        state.ask_close_session("sess_rune_spike");
+        state.sessions.iter_mut().find(|s| s.id == "sess_rune_spike").unwrap().process_id = "agent_replaced".into();
+        state.accept_confirm();
+        assert_eq!(state.shell.next_close_token, 0, "replaced process sends no command");
+        assert!(state.shell.pending_closes.is_empty());
+        assert!(state.closing_sessions().is_empty());
+        assert_eq!(state.subscribed_agent_process.as_deref(), Some("agent_1"));
+
+        let mut state = live_demo();
+        state.ask_close_session("sess_rune_spike");
+        state.conn = ConnState::Disconnected;
+        state.accept_confirm();
+        assert_eq!(state.shell.next_close_token, 0, "disconnected confirmation sends no command");
+        assert!(state.shell.pending_closes.is_empty());
+        assert!(state.closing_sessions().is_empty());
+        assert_eq!(state.subscribed_agent_process.as_deref(), Some("agent_1"));
+
+        let mut state = live_demo();
+        state.ask_close_process("proc_watch");
+        state.processes.retain(|p| p.id != "proc_watch");
+        state.accept_confirm();
+        assert_eq!(state.shell.next_close_token, 0, "stale process sends no command");
+        assert!(state.shell.pending_closes.is_empty());
+
+        let mut state = live_demo();
+        state.ask_close_process("proc_watch");
+        state.accept_confirm();
+        assert_eq!(state.shell.next_close_token, 1, "valid process close dispatches once");
+        assert!(state.shell.pending_closes.is_empty(), "closing a process does not hide an agent row");
+        assert!(state.closing_sessions().is_empty());
+        assert_eq!(state.sessions.len(), 6);
+
+        let mut state = live_demo();
+        state.ask_close_session("sess_rune_spike");
+        state.accept_confirm();
+        assert_eq!(state.shell.next_close_token, 1, "valid thread close dispatches once");
+        assert_eq!(state.shell.pending_closes.len(), 1);
+        assert!(state.closing_sessions().contains("sess_rune_spike"));
+    }
+
+    #[test]
+    fn optimistic_close_hides_subtree_and_refusal_restores_without_undoing_newer_selection() {
+        let live_demo = || {
+            let mut state = AppState::demo();
+            state.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            state.conn = ConnState::Live;
+            state.nav.sidebar.all_agents = false;
+            state.selected_project_id = Some("proj_patterm".into());
+            state
+        };
+        let mut state = live_demo();
+        state.select_session("sess_rune_spike");
+        state.ask_close_session("sess_rune_spike");
+        state.accept_confirm();
+        assert_eq!(state.sessions.len(), 6, "authoritative sessions are untouched");
+        let hidden = state.closing_sessions();
+        assert!(hidden.contains("sess_rune_spike") && hidden.contains("sess_review") && hidden.contains("sess_snap"));
+        assert!(!hidden.contains("sess_protocol") && !hidden.contains("sess_tokens"));
+        assert_eq!(
+            state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["sess_protocol", "sess_tokens"],
+        );
+        assert_eq!(state.selected_session_id.as_deref(), Some("sess_protocol"));
+        let first = format!("close_process:{}", state.shell.pending_closes[0].token);
+        let token = state.shell.next_close_token;
+
+        // A second confirmation for the same target is refused before unsubscribe or POST.
+        state.ask_close_session("sess_rune_spike");
+        state.accept_confirm();
+        assert_eq!(state.shell.next_close_token, token);
+        assert_eq!(state.shell.pending_closes.len(), 1);
+
+        state.apply_shell_rpc(&first, false, None, Some("refused".into()));
+        assert!(state.closing_sessions().is_empty());
+        assert_eq!(state.sidebar_scope().len(), 5);
+        assert_eq!(state.selected_session_id.as_deref(), Some("sess_rune_spike"));
+
+        state.ask_close_session("sess_rune_spike");
+        state.accept_confirm();
+        let second = format!("close_process:{}", state.shell.pending_closes[0].token);
+        state.select_session("sess_tokens");
+        state.apply_shell_rpc(&second, false, None, Some("refused".into()));
+        assert_eq!(state.selected_session_id.as_deref(), Some("sess_tokens"), "newer selection is kept");
+        assert!(state.closing_sessions().is_empty());
+
+        state.ask_close_session("sess_review");
+        state.accept_confirm();
+        let hidden = state.closing_sessions();
+        assert!(hidden.contains("sess_review"));
+        assert!(!hidden.contains("sess_rune_spike") && !hidden.contains("sess_snap"));
+        assert_eq!(state.selected_session_id.as_deref(), Some("sess_tokens"));
+        let third = format!("close_process:{}", state.shell.pending_closes[0].token);
+        state.apply_shell_rpc(&third, false, None, Some("refused".into()));
+        assert!(state.closing_sessions().is_empty());
+    }
+
+    #[test]
+    fn stopped_ancestor_and_failed_agent_optimistic_close_follow_hierarchy() {
+        let row = |id: &str, parent: Option<&str>, process: &str, status: &str, activity: &str| SessionEntry {
+            id: id.into(),
+            project_id: "proj_a".into(),
+            title: id.into(),
+            process_id: process.into(),
+            status: status.into(),
+            activity: activity.into(),
+            harness: "claude".into(),
+            model: None,
+            host: None,
+            status_label: None,
+            asking: None,
+            close_request: None,
+            snooze: None,
+            parent_id: parent.map(str::to_owned),
+            activity_at: Some("2026-12-14T09:00:00Z".into()),
+            goal: None,
+        };
+        let mut state = AppState::live();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = ConnState::Live;
+        state.selected_project_id = Some("proj_a".into());
+        state.selected_session_id = Some("f".into());
+        state.nav.sidebar.all_agents = false;
+        state.sessions = vec![
+            row("p", None, "proc_p", "exited", "idle"),
+            row("c1", Some("p"), "proc_c1", "running", "working"),
+            row("c2", Some("p"), "proc_c2", "running", "idle"),
+            row("f", None, "proc_f", "failed", "idle"),
+            row("q", None, "proc_q", "exited", "idle"),
+            row("q1", Some("q"), "proc_q1", "running", "idle"),
+        ];
+        state.ask_close_session("c1");
+        state.accept_confirm();
+        let c1 = format!("close_process:{}", state.shell.pending_closes[0].token);
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p", "c2", "f", "q", "q1"]);
+        state.ask_close_session("c2");
+        state.accept_confirm();
+        let c2 = format!("close_process:{}", state.shell.pending_closes[1].token);
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["f", "q", "q1"]);
+        state.apply_shell_rpc(&c1, false, None, Some("refused".into()));
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p", "c1", "f", "q", "q1"]);
+        state.apply_shell_rpc(&c2, false, None, Some("refused".into()));
+        assert!(state.closing_sessions().is_empty());
+
+        state.ask_close_session("q");
+        state.accept_confirm();
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p", "c1", "c2", "f"]);
+        state.clear_pending_closes();
+        assert_eq!(state.sidebar_scope().len(), 6);
+        state.ask_close_session("f");
+        state.accept_confirm();
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["p", "c1", "c2", "q", "q1"]);
+        let failed = format!("close_process:{}", state.shell.pending_closes[0].token);
+        state.apply_shell_rpc(&failed, false, None, Some("refused".into()));
+        assert_eq!(state.sidebar_scope().len(), 6);
+    }
+
+    #[test]
+    fn close_reconciles_reply_and_workbench_events_in_either_order_ignoring_stale_snapshots() {
+        let session = |id: &str| serde_json::json!({
+            "id": id,
+            "parentId": null,
+            "processId": format!("proc_{id}"),
+            "processStatus": "running",
+            "sessionRole": "agent",
+            "resumeStatus": "resumable",
+            "activity": "idle",
+            "backgroundTasks": 0,
+            "startedAt": "2026-12-14T09:00:00Z",
+            "exitedAt": null,
+            "title": id
+        });
+        let held = |version: u64, ids: &[&str]| HeldWorkbench {
+            epoch: "e".into(),
+            version,
+            snapshot: WorkbenchSnapshot {
+                projects: vec![serde_json::from_value(serde_json::json!({
+                    "project": {
+                        "id": "proj_a", "name": "A", "path": "/a",
+                        "kind": "workspace", "snoozedUntil": null, "contextRevision": 0
+                    },
+                    "projectSessions": ids.iter().map(|id| session(id)).collect::<Vec<_>>(),
+                    "processes": [], "worktrees": [], "timers": []
+                })).unwrap()],
+                harnesses: Vec::new(),
+                sidebar_state: Default::default(),
+                terminal_available: false,
+            },
+        };
+        let live = |held: HeldWorkbench| {
+            let mut state = AppState::live();
+            state.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            state.conn = ConnState::Live;
+            state.held_workbench = Some(held);
+            state.sync_from_held_workbench();
+            state.nav.sidebar.all_agents = false;
+            state
+        };
+
+        let mut state = live(held(1, &["a", "b", "c"]));
+        state.select_session("a");
+        state.ask_close_session("a");
+        state.accept_confirm();
+        let first = format!("close_process:{}", state.shell.pending_closes[0].token);
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+        state.apply_shell_rpc(&first, true, Some(json!({"closed": ["proc_a"]})), None);
+        assert_eq!(state.shell.pending_closes.len(), 1);
+        assert!(state.shell.pending_closes[0].acked);
+        state.held_workbench = Some(held(2, &["a", "b", "c"]));
+        state.sync_from_held_workbench();
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "c"], "stale snapshot keeps the hide");
+        assert_eq!(state.shell.pending_closes.len(), 1);
+        state.held_workbench = Some(held(3, &["b", "c"]));
+        state.sync_from_held_workbench();
+        assert!(state.shell.pending_closes.is_empty());
+        assert_eq!(state.selected_session_id.as_deref(), Some("b"));
+        state.apply_shell_rpc(&first, false, None, Some("delivery unknown".into()));
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+
+        let mut state = live(held(1, &["a", "b", "c"]));
+        state.select_session("b");
+        state.ask_close_session("b");
+        state.accept_confirm();
+        let b = format!("close_process:{}", state.shell.pending_closes[0].token);
+        state.ask_close_session("c");
+        state.accept_confirm();
+        let c = format!("close_process:{}", state.shell.pending_closes[1].token);
+        assert_ne!(b, c, "simultaneous closes have distinct reply ids");
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a"]);
+        state.held_workbench = Some(held(2, &["a", "c"]));
+        state.sync_from_held_workbench();
+        assert_eq!(state.shell.pending_closes.len(), 1);
+        assert_eq!(state.shell.pending_closes[0].session_id, "c");
+        state.apply_shell_rpc(&b, false, None, Some("delivery unknown".into()));
+        assert_eq!(state.shell.pending_closes.len(), 1, "settled attempt's late error is ignored");
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a"]);
+        state.apply_shell_rpc(&c, true, None, None);
+        state.held_workbench = Some(held(3, &["a"]));
+        state.sync_from_held_workbench();
+        assert!(state.shell.pending_closes.is_empty());
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["a"]);
+    }
+
+    #[test]
+    fn unknown_delivery_clears_only_its_hide_keeps_other_closes_and_blocks_duplicate_dispatch() {
+        let live_demo = || {
+            let mut state = AppState::demo();
+            state.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            state.conn = ConnState::Live;
+            state.nav.sidebar.all_agents = false;
+            state.selected_project_id = Some("proj_patterm".into());
+            state
+        };
+        let mut state = live_demo();
+        state.select_session("sess_rune_spike");
+        state.ask_close_session("sess_rune_spike");
+        state.accept_confirm();
+        let a = format!("close_process:{}", state.shell.pending_closes[0].token);
+        state.ask_close_session("sess_protocol");
+        state.accept_confirm();
+        let b = format!("close_process:{}", state.shell.pending_closes[1].token);
+        assert_eq!(state.sidebar_scope().iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["sess_tokens"]);
+        state.workbench_fetch_in_flight = false;
+        state.apply_shell_rpc(&a, false, None, Some("Connection lost. Delivery unknown. Check before retrying.".into()));
+        assert!(state.workbench_fetch_in_flight, "unknown outcome reconciles via a read");
+        assert_eq!(state.shell.pending_closes.len(), 2, "unrelated close is still tracked");
+        assert!(!state.shell.pending_closes[0].hiding);
+        assert!(state.shell.pending_closes[1].hiding);
+        let hidden = state.closing_sessions();
+        assert!(!hidden.contains("sess_rune_spike") && hidden.contains("sess_protocol"));
+        assert_eq!(state.selected_session_id.as_deref(), Some("sess_tokens"));
+
+        let token = state.shell.next_close_token;
+        state.ask_close_session("sess_rune_spike");
+        state.accept_confirm();
+        assert_eq!(state.shell.next_close_token, token, "unknown target cannot dispatch a duplicate");
+        assert_eq!(state.shell.pending_closes.len(), 2);
+
+        state.apply_shell_rpc(&b, false, None, Some("refused".into()));
+        assert_eq!(state.shell.pending_closes.len(), 1);
+        assert!(!state.shell.pending_closes[0].hiding);
+        assert_eq!(state.sidebar_scope().len(), 5, "refused b and unknown a are both visible");
+        state.sessions.retain(|s| !matches!(s.id.as_str(), "sess_rune_spike" | "sess_review" | "sess_snap"));
+        state.reconcile_pending_closes();
+        assert!(state.shell.pending_closes.is_empty(), "authoritative removal clears the guard");
+    }
+
+    #[test]
+    fn host_qualified_close_uses_exact_ids_and_only_hides_that_branch() {
+        let mut state = AppState::demo();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = ConnState::Live;
+        state.nav.sidebar.all_agents = true;
+        state.peers.insert("mac-studio".into(), "host_a".into());
+        state.sessions.iter_mut().find(|s| s.id == "sess_mobile").unwrap().id = "mac-studio:sess_mobile".into();
+        state.ask_close_session("mac-studio:sess_mobile");
+        state.accept_confirm();
+        assert_eq!(state.shell.pending_closes[0].process_id, "mac-studio:agent_9");
+        let hidden = state.closing_sessions();
+        assert!(hidden.contains("mac-studio:sess_mobile"));
+        assert_eq!(hidden.len(), 1);
+        let id = format!("close_process:{}", state.shell.pending_closes[0].token);
+        state.apply_shell_rpc(&id, false, None, Some("refused".into()));
+        assert!(state.closing_sessions().is_empty());
+        assert_eq!(state.sessions.len(), 6);
+    }
+}
+
+
+#[cfg(test)]
+mod sidebar_action_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn live_demo() -> AppState {
+        let mut state = AppState::demo();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = ConnState::Live;
+        state.tab = Tab::Conversation;
+        state.shell.sidebar_mode = SidebarMode::Projects;
+        state.nav.sidebar.folded_families.insert("sess_rune_spike".into());
+        state
+    }
+
+    fn timer_answer(owner: &str) -> Value {
+        json!({
+            "id": "timer_1",
+            "kind": "delay",
+            "status": "pending",
+            "ownerProcessId": owner,
+            "watched": [],
+            "body": "Check the build",
+            "label": "Check the build",
+            "firesAtUnixMs": 1000,
+            "pausedRemainingMs": null,
+            "createdAtUnixMs": 1
+        })
+    }
+
+    fn open_session_menu(state: &mut AppState, session_id: &str) -> SidebarMenuTarget {
+        assert!(state.open_sidebar_session_menu(
+            session_id,
+            PointerPress { x: 10.0, y: 10.0 },
+            false,
+        ));
+        let target = state.shell.sidebar_menu.clone().unwrap().target;
+        state.close_sidebar_menu();
+        target
+    }
+
+    fn form_attempt(state: &AppState) -> u64 {
+        match state.shell.project_action.as_ref() {
+            Some(ProjectAction::AgentTimer(form)) => form.attempt.expect("timer attempt"),
+            Some(ProjectAction::AgentSnooze(form)) => form.attempt.expect("snooze attempt"),
+            _ => panic!("no agent dialog open"),
+        }
+    }
+
+    #[test]
+    fn sidebar_timer_and_snooze_replies_keep_dialogs_and_never_edit_a_newer_one() {
+        let mut state = live_demo();
+        let target = open_session_menu(&mut state, "sess_review");
+        assert!(state.open_sidebar_agent_timer(target.clone()));
+        if let Some(ProjectAction::AgentTimer(form)) = state.shell.project_action.as_mut() {
+            form.duration.replace_text("5m");
+            form.message.replace_text("Check the build");
+        }
+        state.submit_sidebar_agent_timer();
+        let first = form_attempt(&state);
+        assert!(matches!(
+            state.shell.project_action,
+            Some(ProjectAction::AgentTimer(AgentTimerUi { busy: true, error: None, .. }))
+        ));
+        assert_eq!(state.shell.sidebar_pending.len(), 1);
+        // A duplicate submit while in flight is refused, not dispatched.
+        state.submit_sidebar_agent_timer();
+        assert_eq!(form_attempt(&state), first);
+        assert_eq!(state.shell.sidebar_pending.len(), 1);
+
+        // A refusal stays in the dialog with the server's reason and no local mutation.
+        state.sidebar_action_on_reply(
+            &format!("{SIDEBAR_ACTION_ID}timer:{first}"),
+            false,
+            None,
+            Some("Only a running agent can be snoozed".into()),
+        );
+        match state.shell.project_action.as_ref() {
+            Some(ProjectAction::AgentTimer(form)) => {
+                assert!(!form.busy && form.attempt.is_none());
+                assert_eq!(form.error.as_deref(), Some("Only a running agent can be snoozed"));
+            }
+            _ => panic!("timer dialog should stay open after refusal"),
+        }
+        assert!(state.shell.sidebar_pending.is_empty());
+        assert!(state.shell.feedback.is_none(), "inline refusal needs no toast");
+
+        // A retry is a new request token; an unexpected answer keeps the prompt with an error.
+        state.submit_sidebar_agent_timer();
+        let second = form_attempt(&state);
+        assert_ne!(second, first);
+        state.sidebar_action_on_reply(
+            &format!("{SIDEBAR_ACTION_ID}timer:{second}"),
+            true,
+            Some(timer_answer("agent_other")),
+            None,
+        );
+        match state.shell.project_action.as_ref() {
+            Some(ProjectAction::AgentTimer(form)) => {
+                assert!(form.error.as_deref().unwrap_or("").contains("unexpected"));
+                assert!(!form.busy && form.attempt.is_none());
+            }
+            _ => panic!("unexpected timer answer keeps dialog"),
+        }
+
+        // Success closes the matching attempt.
+        state.submit_sidebar_agent_timer();
+        let third = form_attempt(&state);
+        state.sidebar_action_on_reply(
+            &format!("{SIDEBAR_ACTION_ID}timer:{third}"),
+            true,
+            Some(timer_answer("agent_3")),
+            None,
+        );
+        assert!(state.shell.project_action.is_none());
+        assert!(state.shell.sidebar_pending.is_empty());
+
+        // A reply for an older attempt never edits a dialog opened afterwards.
+        assert!(state.open_sidebar_agent_timer(target.clone()));
+        if let Some(ProjectAction::AgentTimer(form)) = state.shell.project_action.as_mut() {
+            form.duration.replace_text("1m");
+        }
+        state.submit_sidebar_agent_timer();
+        let old = form_attempt(&state);
+        state.close_project_action();
+        assert!(state.open_sidebar_agent_timer(target.clone()));
+        state.sidebar_action_on_reply(
+            &format!("{SIDEBAR_ACTION_ID}timer:{old}"),
+            false,
+            None,
+            Some("server refused the old request".into()),
+        );
+        match state.shell.project_action.as_ref() {
+            Some(ProjectAction::AgentTimer(form)) => {
+                assert!(form.attempt.is_none() && !form.busy);
+                assert!(form.error.is_none(), "the newer dialog is untouched");
+                assert_eq!(form.duration.text, "");
+            }
+            _ => panic!("new timer dialog should remain open"),
+        }
+        assert!(matches!(
+            state.shell.feedback,
+            Some((Feedback::ActionFailed(ref message), _)) if message == "server refused the old request"
+        ));
+        state.close_project_action();
+
+        // Snooze refusal keeps the dialog and leaves the agent awake; success applies the reminder.
+        assert!(state.open_sidebar_agent_snooze(target.clone()));
+        if let Some(ProjectAction::AgentSnooze(form)) = state.shell.project_action.as_mut() {
+            form.reminder.replace_text("After lunch");
+        }
+        state.submit_sidebar_agent_snooze();
+        let snooze_refused = form_attempt(&state);
+        state.sidebar_action_on_reply(
+            &format!("{SIDEBAR_ACTION_ID}snooze:{snooze_refused}"),
+            false,
+            None,
+            Some("Only a running agent can be snoozed".into()),
+        );
+        match state.shell.project_action.as_ref() {
+            Some(ProjectAction::AgentSnooze(form)) => {
+                assert!(form.error.as_deref().unwrap_or("").contains("Only a running agent"));
+                assert!(!form.busy && form.attempt.is_none());
+            }
+            _ => panic!("snooze dialog stays open after refusal"),
+        }
+        assert!(!state.sessions.iter().find(|s| s.id == "sess_review").unwrap().is_snoozed());
+        state.submit_sidebar_agent_snooze();
+        let snooze_ok = form_attempt(&state);
+        state.sidebar_action_on_reply(
+            &format!("{SIDEBAR_ACTION_ID}snooze:{snooze_ok}"),
+            true,
+            Some(json!({ "snoozed": true })),
+            None,
+        );
+        assert!(state.shell.project_action.is_none());
+        let review = state.sessions.iter().find(|s| s.id == "sess_review").unwrap();
+        assert!(review.is_snoozed());
+        assert_eq!(review.snooze.as_ref().and_then(|s| s.reminder.as_deref()), Some("After lunch"));
+    }
+
+    #[test]
+    fn sidebar_unknown_delivery_and_disconnect_invalidate_without_replay() {
+        let mut state = live_demo();
+        let target = open_session_menu(&mut state, "sess_review");
+        assert!(state.open_sidebar_agent_snooze(target.clone()));
+        if let Some(ProjectAction::AgentSnooze(form)) = state.shell.project_action.as_mut() {
+            form.reminder.replace_text("After lunch");
+        }
+        state.submit_sidebar_agent_snooze();
+        let token = form_attempt(&state);
+        // A rejected pending write carries Delivery unknown; the dialog keeps the message and
+        // the window alert survives the disconnect that follows.
+        state.sidebar_action_on_reply(
+            &format!("{SIDEBAR_ACTION_ID}snooze:{token}"),
+            false,
+            None,
+            Some("Connection lost. Delivery unknown. Check before retrying.".into()),
+        );
+        match state.shell.project_action.as_ref() {
+            Some(ProjectAction::AgentSnooze(form)) => {
+                assert!(form.error.as_deref().unwrap_or("").contains("Delivery unknown"));
+                assert!(!form.busy && form.attempt.is_none());
+            }
+            _ => panic!("snooze dialog stays open on unknown delivery"),
+        }
+        assert!(matches!(
+            state.shell.feedback,
+            Some((Feedback::ActionFailed(ref message), _)) if message.contains("Delivery unknown")
+        ));
+        assert!(!state.sessions.iter().find(|s| s.id == "sess_review").unwrap().is_snoozed());
+        assert!(state.shell.sidebar_pending.is_empty(), "no retry was dispatched");
+        state.close_project_action();
+
+        // Disconnecting with an action in flight reports unknown delivery, then clears stale
+        // menu, confirmation and dialog state. A late reply does nothing.
+        assert!(state.open_sidebar_agent_timer(target.clone()));
+        if let Some(ProjectAction::AgentTimer(form)) = state.shell.project_action.as_mut() {
+            form.duration.replace_text("5m");
+        }
+        state.submit_sidebar_agent_timer();
+        let late = form_attempt(&state);
+        state.open_sidebar_session_menu("sess_review", PointerPress { x: 1.0, y: 2.0 }, false);
+        state.ask_close_session("sess_review");
+        state.shell.feedback = None;
+        state.sidebar_on_disconnect();
+        assert!(state.shell.sidebar_menu.is_none());
+        assert!(state.shell.confirm.is_none());
+        assert!(state.shell.project_action.is_none());
+        assert!(state.shell.sidebar_pending.is_empty());
+        assert!(matches!(
+            state.shell.feedback,
+            Some((Feedback::ActionFailed(ref message), _)) if message.contains("Delivery unknown")
+        ));
+        let before = state.shell.feedback.clone();
+        state.sidebar_action_on_reply(
+            &format!("{SIDEBAR_ACTION_ID}timer:{late}"),
+            true,
+            Some(timer_answer("agent_3")),
+            None,
+        );
+        assert!(state.shell.project_action.is_none());
+        assert_eq!(state.shell.feedback, before, "late reply is ignored");
+    }
+
+    #[test]
+    fn sidebar_targets_revalidate_permanent_host_id_and_wake_replies_report_failures() {
+        let mut state = live_demo();
+        // An absent remote peer mapping refuses remote actions and confirmations.
+        state
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == "sess_mobile")
+            .unwrap()
+            .status = "running".into();
+        let unmapped = open_session_menu(&mut state, "sess_mobile");
+        assert!(matches!(
+            &unmapped,
+            SidebarMenuTarget::Session { host: Some(host), host_id: None, .. } if host == "mac-studio"
+        ));
+        assert!(!state.sidebar_target_valid(&unmapped));
+        let unmapped_project = {
+            assert!(state.open_sidebar_project_menu(
+                "proj_rune",
+                PointerPress { x: 1.0, y: 2.0 },
+                false,
+            ));
+            let target = state.shell.sidebar_menu.clone().unwrap().target;
+            state.close_sidebar_menu();
+            target
+        };
+        assert!(!state.sidebar_target_valid(&unmapped_project));
+        let local = open_session_menu(&mut state, "sess_review");
+        assert!(state.sidebar_target_valid(&local), "local actions need no peer mapping");
+        state.ask_close_session("sess_mobile");
+        assert!(matches!(
+            state.shell.confirm.as_ref(),
+            Some(ConfirmDialog { action: ConfirmAction::CloseSession { host_id: None, .. }, .. })
+        ));
+        state.accept_confirm();
+        assert!(state.shell.confirm.is_none());
+        assert_eq!(state.shell.next_close_token, 0, "unmapped remote close is refused");
+        assert!(state.shell.pending_closes.is_empty());
+
+        state.peers.insert("mac-studio".into(), "host_a".into());
+        state
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == "sess_mobile")
+            .unwrap()
+            .status = "running".into();
+        let target = open_session_menu(&mut state, "sess_mobile");
+        assert!(matches!(
+            &target,
+            SidebarMenuTarget::Session { host: Some(host), host_id: Some(id), .. }
+                if host == "mac-studio" && id == "host_a"
+        ));
+        assert!(state.sidebar_target_valid(&target));
+        // A same-name host replacement invalidates the menu target.
+        state.peers.insert("mac-studio".into(), "host_b".into());
+        assert!(!state.sidebar_target_valid(&target));
+
+        // A confirmation pins the permanent host id and refuses after replacement.
+        state.peers.insert("mac-studio".into(), "host_a".into());
+        state.ask_close_session("sess_mobile");
+        assert!(matches!(
+            state.shell.confirm.as_ref(),
+            Some(ConfirmDialog { action: ConfirmAction::CloseSession { host_id: Some(id), .. }, .. })
+                if id == "host_a"
+        ));
+        state.peers.insert("mac-studio".into(), "host_b".into());
+        state.accept_confirm();
+        assert!(state.shell.confirm.is_none());
+        assert_eq!(state.shell.next_close_token, 0, "replaced host sends no close");
+        assert!(state.shell.pending_closes.is_empty());
+
+        // A dialog opened before replacement refuses to dispatch, and its reply cannot touch
+        // a replacement target if the host changes while in flight.
+        state.peers.insert("mac-studio".into(), "host_a".into());
+        let target = open_session_menu(&mut state, "sess_mobile");
+        assert!(state.open_sidebar_agent_timer(target));
+        if let Some(ProjectAction::AgentTimer(form)) = state.shell.project_action.as_mut() {
+            form.duration.replace_text("5m");
+        }
+        state.peers.insert("mac-studio".into(), "host_b".into());
+        state.submit_sidebar_agent_timer();
+        match state.shell.project_action.as_ref() {
+            Some(ProjectAction::AgentTimer(form)) => {
+                assert!(form.error.as_deref().unwrap_or("").contains("paired host changed"));
+                assert!(!form.busy && form.attempt.is_none());
+            }
+            _ => panic!("stale host timer stays open with an error"),
+        }
+        assert!(state.shell.sidebar_pending.is_empty());
+        state.close_project_action();
+
+        state.peers.insert("mac-studio".into(), "host_a".into());
+        let target = open_session_menu(&mut state, "sess_mobile");
+        assert!(state.open_sidebar_agent_timer(target));
+        if let Some(ProjectAction::AgentTimer(form)) = state.shell.project_action.as_mut() {
+            form.duration.replace_text("5m");
+        }
+        state.submit_sidebar_agent_timer();
+        let token = form_attempt(&state);
+        state.peers.insert("mac-studio".into(), "host_b".into());
+        state.sidebar_action_on_reply(
+            &format!("{SIDEBAR_ACTION_ID}timer:{token}"),
+            true,
+            Some(timer_answer("mac-studio:agent_9")),
+            None,
+        );
+        match state.shell.project_action.as_ref() {
+            Some(ProjectAction::AgentTimer(form)) => {
+                assert!(form.error.as_deref().unwrap_or("").contains("paired host changed"));
+            }
+            _ => panic!("stale reply edits the same dialog with a host-changed error"),
+        }
+        state.close_project_action();
+
+        // Wake uses the server's reply and surfaces refusal without clearing the snooze.
+        let mut state = live_demo();
+        let target = open_session_menu(&mut state, "sess_protocol");
+        assert!(matches!(
+            &target,
+            SidebarMenuTarget::Session { snoozed: true, .. }
+        ));
+        assert!(state.wake_sidebar_session(&target));
+        assert!(state.sessions.iter().find(|s| s.id == "sess_protocol").unwrap().is_snoozed(),
+            "wake waits for its reply");
+        assert_eq!(state.shell.sidebar_pending.len(), 1);
+        assert!(!state.wake_sidebar_session(&target), "a duplicate wake is not sent");
+        let token = *state.shell.sidebar_pending.keys().next().unwrap();
+        state.sidebar_action_on_reply(
+            &format!("{SIDEBAR_ACTION_ID}wake:{token}"),
+            false,
+            None,
+            Some("The agent’s snooze changed before this request could clear it".into()),
+        );
+        assert!(state.sessions.iter().find(|s| s.id == "sess_protocol").unwrap().is_snoozed());
+        assert!(matches!(
+            state.shell.feedback,
+            Some((Feedback::ActionFailed(ref message), _)) if message.contains("snooze changed")
+        ));
+        state.shell.feedback = None;
+        assert!(state.wake_sidebar_session(&target));
+        let token = *state.shell.sidebar_pending.keys().next().unwrap();
+        state.sidebar_action_on_reply(
+            &format!("{SIDEBAR_ACTION_ID}wake:{token}"),
+            true,
+            Some(json!({ "snoozed": false })),
+            None,
+        );
+        assert!(!state.sessions.iter().find(|s| s.id == "sess_protocol").unwrap().is_snoozed());
+        assert!(state.shell.feedback.is_none());
     }
 }

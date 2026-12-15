@@ -102,6 +102,8 @@ fn store(s: &SessionEntry, conv: &AgentConversation) {
             || m.id.len() > 512
             || m.text.is_empty()
             || m.text.len() > 16384
+            // Its upload's path stays out of browser storage.
+            || super::video_notes::take(&m.text, &mut Vec::new()).is_some()
         {
             continue;
         }

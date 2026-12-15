@@ -14,8 +14,8 @@
 
 use patterm_protocol::conversation::{ControlSelector, GoalStatus};
 use rune::{
-    Color, El, GrowthSpec, LineCap, LoopSpec, PillStyle, ScrollSpec, Shape, TextStyle, col, el,
-    icon, row, spacer, text,
+    Color, El, GrowthSpec, LineCap, LoopSpec, PillStyle, ScrollSpec, Shape, SurfaceFit, TextStyle,
+    col, el, icon, row, spacer, text,
 };
 use rune_kit::{ComboboxOption, Kit, Placement, PopupItem, TextArea};
 use rune_theme_opencode::icons as glyphs;
@@ -31,6 +31,8 @@ use crate::views::conversation_cards::{self, compact_tokens, context_percent, us
 
 /// The `@` and `/` menus span the composer card less `inset-x-2`.
 const MENU_W: f32 = sz::CONVERSATION_MAX_W - 2.0 * 16.0 - 2.0 * 8.0;
+/// Height of the phone composer area a passive mention/command drawer clears at the bottom.
+const MENTION_SHEET_LIFT: f32 = 176.0;
 
 /// The composer column: interactive cards, the docked task shelf, the prompt card, its
 /// toolbar, and any open selector / `@` mention overlays pushed into `layer`.
@@ -43,7 +45,7 @@ pub fn region(
     still: bool,
     layer: &mut Vec<El>,
 ) -> El {
-    let cards = conversation_cards::cards(s, k, mobile);
+    let cards = conversation_cards::cards(s, k, mobile, layer);
     let mut column = col()
         .key("conv-composer-region")
         .w_full()
@@ -252,7 +254,7 @@ fn composer_card(
             continue;
         }
         toolbar = toolbar.child(
-            selector_control(s, selector, selectors_disabled, k, layer)
+            selector_control(s, selector, selectors_disabled, k, layer, mobile)
                 .min_w(0.0)
                 .shrink(),
         );
@@ -463,8 +465,16 @@ fn composer_card(
         toolbar = toolbar.child(send);
     }
 
-    mount_mention_popup(s, "conv-mentions", "conv-composer-anchor", MENU_W, k, layer);
-    mount_slash_popup(s, k, layer);
+    mount_mention_popup(
+        s,
+        "conv-mentions",
+        "conv-composer-anchor",
+        MENU_W,
+        mobile,
+        k,
+        layer,
+    );
+    mount_slash_popup(s, k, mobile, layer);
     mount_resume_picker(s, k, mobile, layer);
     if mobile && s.conversation.drawer.open {
         layer.push(super::control_drawer::view(s, k));
@@ -501,7 +511,7 @@ fn composer_card(
     if working {
         card = card.child(working_border(still));
     }
-    card
+    card.on_drop_file_handles(|st: &mut AppState, files, _| st.drop_attachments(files))
 }
 
 /// `IntegratedComposer.vue:186-200`: the `h-8` ghost `Target` toggle. At rest it is the icon
@@ -786,100 +796,52 @@ fn goal_chip(
         body = body.child(actions.child(action("conv-goal-clear", "Clear", "clear")));
     }
 
-    Some(
-        crate::components::overlay::popover(
-            "conv-goal",
-            chip,
-            open,
-            |st: &mut AppState| st.conversation.goal_open = false,
+    if mobile {
+        if open {
+            layer.push(components::bottom_sheet(
+                "conv-goal",
+                "Goal",
+                s.sheet_bottom_inset(),
+                |st: &mut AppState| st.conversation.goal_open = false,
+                [body],
+            ));
+        }
+        Some(chip)
+    } else {
+        Some(
+            crate::components::overlay::popover(
+                "conv-goal",
+                chip,
+                open,
+                |st: &mut AppState| st.conversation.goal_open = false,
+            )
+                .placement(Placement::TopStart)
+                .gutter(6.0)
+                .width(320.0)
+                .padding(12.0)
+                .surface_fill(c.popover)
+                .backdrop_blur(0.0)
+                .label("Goal")
+                .child(body)
+                .build(k, layer),
         )
-            .placement(Placement::TopStart)
-            .gutter(6.0)
-            .width(320.0)
-            .padding(12.0)
-            .surface_fill(c.popover)
-            .backdrop_blur(0.0)
-            .label("Goal")
-            .child(body)
-            .build(k, layer),
-    )
+    }
 }
 
-/// One lap of the working comet, in seconds (`ComposerWorkingBorder.vue`).
-const COMET_LAP: f64 = 3.6;
-/// The comet's dash pattern period, in points. It is far longer than any composer's border, so
-/// the dashed-ring shader fits exactly one period to the ring and scales it to the ring's own
-/// length: a band's dash is then the same share of every border, and the
-/// [`LoopSpec::dash_phase`] loop moves it one ring length per lap.
-const COMET_PERIOD: f32 = 100_000.0;
-/// The crisp 1px trail, as `ComposerWorkingBorder.vue` had it before its conic rewrite: 0.18 of
-/// the lap, fading quadratically from 0.95 at the head, here in 8 bands.
-const COMET_TRAIL: (f32, f32, usize) = (0.18, 0.95, 8);
-/// The short, wider, fainter glow at the head: 3px, 0.03 of the lap, 0.25 at the head.
-const COMET_GLOW: (f32, f32, usize) = (0.03, 0.25, 2);
-
-/// A comet's quadratic fade as `steps` stacked dashes that share its head: each band's length as
-/// a share of the lap and its alpha. The bands break where the fade crosses equal steps of
-/// opacity, so the head steps finely and the faint tail coarsely, and each band's alpha is chosen
-/// so the stack composites to the fade's mid-step value: `1 - Π(1 - a)` over the bands covering
-/// a point.
-fn comet_bands((tail, peak, steps): (f32, f32, usize)) -> Vec<(f32, f32)> {
-    let n = steps as f32;
-    let target = |j: usize| if j > steps { 0.0 } else { peak * (1.0 - (j as f32 - 0.5) / n) };
-    (1..=steps)
-        .map(|j| {
-            let reach = 1.0 - (1.0 - j as f32 / n).max(0.0).sqrt();
-            let alpha = 1.0 - (1.0 - target(j)) / (1.0 - target(j + 1));
-            (reach * tail, alpha)
-        })
-        .collect()
-}
-
-/// `ComposerWorkingBorder.vue`: while the agent works, a comet runs anticlockwise round the
-/// composer's border at one constant speed along it, corners included, one lap every 3.6s
-/// whatever the composer's size. Vue now turns a conic gradient, which sweeps a constant angle
-/// and so races along the far ends of a wide box and crawls round the corners; this follows the
-/// constant-speed comet it had before.
-///
-/// Each band is a dashed copy of the border ring whose dash is a share of the ring's centre line,
-/// measured along its arcs; the dash-phase loop advances along that line on the render clock, so
-/// neither a lap nor a change in the composer's height rebuilds or re-lays out anything. The
-/// shader marches dashes anticlockwise, the reverse of Vue's comet; turning it round would take
-/// a mirror, which draws the whole comet through an offscreen layer every frame. The glow's
-/// 3px ring sits 1px outside with a 1px larger radius, so its centre line, and the arc lengths
-/// along it, are the trail's.
+/// `ComposerWorkingBorder.vue`: while the agent works, a comet runs clockwise round the
+/// composer's border at one speed along it, corners included, one lap every 3.6s whatever the
+/// composer's size. This only reserves its place: [`crate::comet`] draws it from the render clock,
+/// so moving it rebuilds nothing here.
 ///
 /// Under reduced motion the border brightens to `primary/30` and stays still, as in Vue.
 fn working_border(still: bool) -> El {
     let c = ds::c();
+    let bright = c.primary.alpha(0.30);
+    let edge = el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(r::XL).a11y_hidden();
     if still {
-        return el()
-            .key("conv-working-border")
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .radius(r::XL)
-            .border(1.0, c.primary.alpha(0.30))
-            .a11y_hidden();
+        return edge.key("conv-working-border").border(1.0, bright);
     }
-    let band = |key: String, inset: f32, width: f32, (reach, alpha): (f32, f32)| {
-        el().key(key)
-            .pin(Some(inset), Some(inset), Some(inset), Some(inset))
-            .radius(r::XL + 1.0 - inset)
-            .border(width, c.primary.alpha(alpha))
-            .border_dash(reach * COMET_PERIOD, (1.0 - reach) * COMET_PERIOD)
-            .looping(LoopSpec::dash_phase(COMET_LAP))
-    };
-    let glow = comet_bands(COMET_GLOW)
-        .into_iter()
-        .enumerate()
-        .map(|(i, b)| band(format!("conv-working-comet-glow-{i}"), 0.0, 3.0, b));
-    let trail = comet_bands(COMET_TRAIL)
-        .into_iter()
-        .enumerate()
-        .map(|(i, b)| band(format!("conv-working-comet-trail-{i}"), 1.0, 1.0, b));
-    el().key("conv-working-comet")
-        .pin(Some(-1.0), Some(-1.0), Some(-1.0), Some(-1.0))
-        .a11y_hidden()
-        .children(glow.chain(trail))
+    crate::comet::slot(edge.key("conv-working-comet"), c.primary, bright)
 }
 
 /// The attachment strip (`flex flex-wrap items-center gap-2 px-2 pt-2`).
@@ -925,15 +887,31 @@ fn attachment_chip(attachment: &ComposerAttachment, remote: bool) -> El {
         .fill(if failed { Color::TRANSPARENT } else { c.muted.alpha(0.30) });
 
     if attachment.image() && !failed {
-        chip = chip.child(
-            col()
-                .w(44.0)
-                .h(36.0)
-                .radius(r::BASE)
-                .fill(c.muted)
-                .center()
-                .child(icon(&icons::IMAGE, 14.0).color(c.text_muted)),
-        );
+        let mut tile = col()
+            .key(format!("conv-att-thumb-{}", attachment.id))
+            .w(44.0)
+            .h(36.0)
+            .radius(r::BASE)
+            .clip_rounded(r::BASE)
+            .fill(c.muted)
+            .center()
+            .a11y_hidden();
+        tile = match attachment
+            .thumbnail
+            .as_ref()
+            .filter(|image| image.error().is_none())
+        {
+            Some(image) => tile
+                .child(icon(&icons::IMAGE, 14.0).color(c.text_muted))
+                .child(
+                    el()
+                        .key(format!("conv-att-thumb-image-{}", attachment.id))
+                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .pixels_fit(image.pixels(), SurfaceFit::Fill),
+                ),
+            None => tile.child(icon(&icons::IMAGE, 14.0).color(c.text_muted)),
+        };
+        chip = chip.child(tile);
     }
 
     chip = chip.child(
@@ -1022,6 +1000,7 @@ fn selector_control(
     disabled: bool,
     k: &Kit,
     layer: &mut Vec<El>,
+    mobile: bool,
 ) -> El {
     let key = format!("conv-sel-{}", selector.id);
     let current_label = selector
@@ -1055,29 +1034,55 @@ fn selector_control(
     let access_id = selector.id.clone();
     let choose_id = selector.id.clone();
     let current = selector.value.clone();
-    components::searchable_select(
-        key,
-        state,
-        &options,
-        move |st: &mut AppState| st.conversation.combo_mut(&access_id),
-        Some(selector.value.as_str()),
-        selector.label.clone(),
-        format!("Search {}…", selector.label.to_lowercase()),
-        sz::CONTROL_PICKER_W,
-        Placement::TopStart,
-        Some(trigger),
-        None,
-        move |st: &mut AppState, val, _| {
-            // `choose`: picking the current value only closes the menu.
-            if val == current {
-                st.conversation.close_all_pickers();
-            } else {
-                st.configure_selector(&choose_id, val);
-            }
-        },
-        k,
-        layer,
-    )
+    if mobile {
+        components::searchable_select_mobile(
+            key,
+            state,
+            &options,
+            move |st: &mut AppState| st.conversation.combo_mut(&access_id),
+            Some(selector.value.as_str()),
+            selector.label.clone(),
+            format!("Search {}…", selector.label.to_lowercase()),
+            sz::CONTROL_PICKER_W,
+            Placement::TopStart,
+            Some(trigger),
+            None,
+            move |st: &mut AppState, val, _| {
+                if val == current {
+                    st.conversation.close_all_pickers();
+                } else {
+                    st.configure_selector(&choose_id, val);
+                }
+            },
+            k,
+            layer,
+            s.sheet_bottom_inset(),
+        )
+    } else {
+        components::searchable_select(
+            key,
+            state,
+            &options,
+            move |st: &mut AppState| st.conversation.combo_mut(&access_id),
+            Some(selector.value.as_str()),
+            selector.label.clone(),
+            format!("Search {}…", selector.label.to_lowercase()),
+            sz::CONTROL_PICKER_W,
+            Placement::TopStart,
+            Some(trigger),
+            None,
+            move |st: &mut AppState, val, _| {
+                // `choose`: picking the current value only closes the menu.
+                if val == current {
+                    st.conversation.close_all_pickers();
+                } else {
+                    st.configure_selector(&choose_id, val);
+                }
+            },
+            k,
+            layer,
+        )
+    }
 }
 
 /// `mentionRuns`: the name with its matched characters in `font-semibold text-primary`.
@@ -1125,6 +1130,7 @@ pub(crate) fn mount_mention_popup(
     key: &str,
     anchor: &str,
     width: f32,
+    mobile: bool,
     k: &Kit,
     layer: &mut Vec<El>,
 ) {
@@ -1169,6 +1175,27 @@ pub(crate) fn mount_mention_popup(
             .mention_active
             .min(items.len().saturating_sub(1)),
     );
+    if mobile {
+        components::mention_popup_mobile(
+            key,
+            open,
+            items,
+            active,
+            "No matching agents, bots, or processes",
+            "Mentions",
+            s.sheet_bottom_inset() + MENTION_SHEET_LIFT,
+            |st: &mut AppState, i| st.conversation.mention_active = i,
+            |st: &mut AppState, id, _| {
+                if let Some(entry) = st.mention_candidates().into_iter().find(|e| e.id == id) {
+                    st.complete_mention(&entry.token, &entry.label);
+                }
+            },
+            |st: &mut AppState| st.dismiss_mentions(),
+            k,
+            layer,
+        );
+        return;
+    }
     components::mention_popup(
         key,
         anchor,
@@ -1191,7 +1218,7 @@ pub(crate) fn mount_mention_popup(
 
 /// Mounts the inline `/` command menu above the composer while the draft is a single
 /// leading `/query` token and the harness offers commands.
-fn mount_slash_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+fn mount_slash_popup(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     let open = s.active_slash_query().is_some();
     let commands = if open {
         s.slash_candidates()
@@ -1213,6 +1240,23 @@ fn mount_slash_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             .slash_active
             .min(items.len().saturating_sub(1)),
     );
+    if mobile {
+        components::mention_popup_mobile(
+            "conv-slash",
+            open,
+            items,
+            active,
+            "No matching commands",
+            "Commands",
+            s.sheet_bottom_inset() + MENTION_SHEET_LIFT,
+            |st: &mut AppState, i| st.conversation.slash_active = i,
+            |st: &mut AppState, name, _| st.complete_slash(name),
+            |st: &mut AppState| st.dismiss_slash(),
+            k,
+            layer,
+        );
+        return;
+    }
     components::mention_popup(
         "conv-slash",
         "conv-composer-anchor",
@@ -1662,6 +1706,168 @@ mod tests {
             .target
     }
 
+    #[test]
+    fn pasted_picked_and_dropped_images_show_local_thumbnails_in_both_composers() {
+        use crate::state::conversation::AttachmentStatus;
+
+        let rgba_png = |rgba: [u8; 4]| {
+            let bytes: Vec<u8> = (0..4 * 4).flat_map(|_| rgba).collect();
+            rune::ClipboardImage::from_rgba(4, 4, &bytes)
+                .expect("synthetic png")
+                .png()
+                .to_vec()
+        };
+        let center_pixel = |rt: &mut Runtime<AppState>, key: &str| -> [u8; 4] {
+            let pixels = rt
+                .capture_subtree_pixels(key)
+                .unwrap_or_else(|err| panic!("capture {key}: {err}"));
+            let (w, h, rgba) = pixels.to_rgba().expect("rgba");
+            let i = (((h / 2) * w + w / 2) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        let wait_thumbnail = |attachment: &crate::state::conversation::ComposerAttachment| {
+            let image = attachment.thumbnail.clone().expect("image attachment thumbnail");
+            assert!(image.wait().is_ok(), "thumbnail decodes from a local synthetic image");
+        };
+        let assert_color = |pixel: [u8; 4], want: [u8; 4]| {
+            assert!(
+                pixel[0].abs_diff(want[0]) < 40
+                    && pixel[1].abs_diff(want[1]) < 40
+                    && pixel[2].abs_diff(want[2]) < 40
+                    && pixel[3] > 200,
+                "thumbnail shows the image itself: got {pixel:?}, want {want:?}"
+            );
+        };
+
+        // Thread composer: pasted image shows its thumbnail while uploading and ready.
+        let mut rt = desk();
+        let red = [255, 0, 0, 255];
+        let pasted = rune::ClipboardImage::from_rgba(4, 4, &(0..16).flat_map(|_| red).collect::<Vec<u8>>())
+            .expect("pasted png");
+        rt.paste_content(rune::ClipboardContent::new("").with_image(pasted));
+        settle(&mut rt);
+        let attachment = rt.state.conversation.attachments.last().unwrap().clone();
+        let pasted_id = attachment.id.clone();
+        wait_thumbnail(&attachment);
+        settle(&mut rt);
+        assert_color(center_pixel(&mut rt, &format!("conv-att-thumb-{pasted_id}")), red);
+        rt.update(|s, _| {
+            let entry = s
+                .conversation
+                .attachments
+                .iter_mut()
+                .find(|a| a.id == pasted_id)
+                .expect("pasted attachment");
+            entry.status = AttachmentStatus::Uploading;
+        });
+        settle(&mut rt);
+        assert!(live(&rt, &format!("conv-att-thumb-{pasted_id}")));
+        assert_color(center_pixel(&mut rt, &format!("conv-att-thumb-{pasted_id}")), red);
+
+        // Dropped onto the thread composer card: a bounded read and decode, never from the view.
+        let green = [0, 255, 0, 255];
+        let [x, y, w, h] = rect(&rt, "conv-composer-card");
+        rt.drop_file_handles(
+            vec![
+                rune::FileHandle::from_bytes("dropped.png", rgba_png(green)).with_mime("image/png"),
+            ],
+            Some((x + w / 2.0, y + h / 2.0)),
+        );
+        settle(&mut rt);
+        let dropped = rt.state.conversation.attachments.last().unwrap().clone();
+        assert_eq!(dropped.name, "dropped.png");
+        wait_thumbnail(&dropped);
+        settle(&mut rt);
+        assert_color(center_pixel(&mut rt, &format!("conv-att-thumb-{}", dropped.id)), green);
+
+        // A picked path-backed image decodes on the cache worker from the local file.
+        let orange = [255, 128, 0, 255];
+        let path = std::env::temp_dir().join(format!(
+            "patterm-composer-thumb-{}.png",
+            crate::state::uuid::new_v4()
+        ));
+        std::fs::write(&path, rgba_png(orange)).expect("write synthetic fixture");
+        rt.update(|s, _| {
+            s.add_attachment(
+                rune::FileHandle::from_path(path.clone()).with_mime("image/png"),
+            );
+        });
+        settle(&mut rt);
+        let picked_path = rt.state.conversation.attachments.last().unwrap().clone();
+        wait_thumbnail(&picked_path);
+        settle(&mut rt);
+        assert_color(
+            center_pixel(&mut rt, &format!("conv-att-thumb-{}", picked_path.id)),
+            orange,
+        );
+        let _ = std::fs::remove_file(&path);
+
+        // Switching threads keeps the thumbnail with its own draft and shows none in the other.
+        rt.update(|s, _| s.select_session("sess_review"));
+        settle(&mut rt);
+        assert!(!live(&rt, &format!("conv-att-thumb-{pasted_id}")));
+        assert!(rt.state.conversation.attachments.is_empty());
+        rt.update(|s, _| s.select_session("sess_rune_spike"));
+        settle(&mut rt);
+        assert!(rt.state.conversation.attachments.iter().any(|a| a.id == pasted_id));
+        assert!(live(&rt, &format!("conv-att-thumb-{pasted_id}")));
+        assert_color(center_pixel(&mut rt, &format!("conv-att-thumb-{pasted_id}")), red);
+
+        // Blank hero composer: picked and dropped images show thumbnails too, scoped to project.
+        let mut state = AppState::demo();
+        state.open_new_conversation();
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        rt.click("hero-attach");
+        settle(&mut rt);
+        let blue = [0, 0, 255, 255];
+        rt.resolve_file_dialog_handles(Some(vec![
+            rune::FileHandle::from_bytes("picked.png", rgba_png(blue)).with_mime("image/png"),
+        ]))
+        .expect("answer the picker");
+        settle(&mut rt);
+        let picked = rt.state.composer_files().last().unwrap().clone();
+        assert_eq!(picked.name, "picked.png");
+        wait_thumbnail(&picked);
+        settle(&mut rt);
+        assert_color(center_pixel(&mut rt, &format!("conv-att-thumb-{}", picked.id)), blue);
+
+        let yellow = [255, 255, 0, 255];
+        let [x, y, w, h] = rect(&rt, "hero-card");
+        rt.drop_file_handles(
+            vec![
+                rune::FileHandle::from_bytes("hero-drop.png", rgba_png(yellow))
+                    .with_mime("image/png"),
+            ],
+            Some((x + w / 2.0, y + h / 2.0)),
+        );
+        settle(&mut rt);
+        let hero_dropped = rt.state.composer_files().last().unwrap().clone();
+        assert_eq!(hero_dropped.name, "hero-drop.png");
+        wait_thumbnail(&hero_dropped);
+        settle(&mut rt);
+        assert_color(
+            center_pixel(&mut rt, &format!("conv-att-thumb-{}", hero_dropped.id)),
+            yellow,
+        );
+
+        rt.update(|s, _| s.select_project("proj_rune"));
+        settle(&mut rt);
+        assert!(rt.state.composer_files().is_empty(), "a host/project draft does not leak");
+        assert!(!live(&rt, &format!("conv-att-thumb-{}", picked.id)));
+        rt.update(|s, _| s.select_project("proj_patterm"));
+        settle(&mut rt);
+        assert!(rt.state.composer_files().iter().any(|a| a.id == picked.id));
+        assert_color(center_pixel(&mut rt, &format!("conv-att-thumb-{}", picked.id)), blue);
+
+        // Unsupported formats stay on the generic icon and never decode.
+        rt.update(|s, _| {
+            s.add_attachment(rune::FileHandle::from_bytes("notes.txt", b"hello".to_vec()));
+        });
+        let text = rt.state.composer_files().last().unwrap().clone();
+        assert!(text.thumbnail.is_none());
+    }
+
     /// A phone at 390×844 with a long model name, idle and then working.
     fn phone(status: &str) -> Runtime<AppState> {
         let mut state = AppState::demo();
@@ -1680,6 +1886,101 @@ mod tests {
         let mut rt = Runtime::new(state, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
         settle(&mut rt);
         rt
+    }
+
+    #[test]
+    fn phone_slash_and_mention_menus_are_passive_bottom_drawers() {
+        let mut rt = phone("idle");
+        // Focus the composer as a phone tap does.
+        let field = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.label.as_deref() == Some("Message composer"))
+            .expect("composer field");
+        let [x, y, w, h] = field.target;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+
+        draft(&mut rt, "/co");
+        assert!(!live(&rt, "conv-slash-content"), "desktop popover is not mounted on a phone");
+        let sheet = rect(&rt, "conv-slash-sheet");
+        assert!(
+            sheet[0] >= -0.5 && sheet[0] + sheet[2] <= 390.5 && sheet[1] >= -0.5 && sheet[1] + sheet[3] <= 844.5,
+            "slash sheet stays in viewport: {sheet:?}"
+        );
+        let composer = rect(&rt, "conv-composer-card");
+        assert!(
+            sheet[1] + sheet[3] <= composer[1] + 1.0,
+            "slash drawer sits above the composer: sheet {sheet:?} composer {composer:?}"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("conv-slash-option-"))),
+            "slash commands keep their option rows"
+        );
+        assert!(rt.has_focus(), "composer keeps focus while the drawer is passive");
+        press(&mut rt, Key::Down);
+        let second = rt.state.slash_candidates().into_iter().nth(1).unwrap().name;
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.composer.text, format!("/{second} "));
+        assert!(!live(&rt, "conv-slash-sheet"), "choosing closes the slash drawer");
+
+        draft(&mut rt, "@car");
+        assert!(live(&rt, "conv-mentions-sheet"), "mention drawer opens");
+        assert!(!live(&rt, "conv-mentions-content"), "no anchored mention popup on a phone");
+        let sheet = rect(&rt, "conv-mentions-sheet");
+        assert!(
+            sheet[0] >= -0.5 && sheet[0] + sheet[2] <= 390.5 && sheet[1] >= -0.5 && sheet[1] + sheet[3] <= 844.5,
+            "mention sheet stays in viewport: {sheet:?}"
+        );
+        let composer = rect(&rt, "conv-composer-card");
+        assert!(
+            sheet[1] + sheet[3] <= composer[1] + 1.0,
+            "mention drawer sits above the composer: sheet {sheet:?} composer {composer:?}"
+        );
+        assert!(rt.has_focus(), "composer keeps focus for typing while mentions show");
+        rt.set_keyboard_inset(300.0);
+        settle(&mut rt);
+        let sheet = rect(&rt, "conv-mentions-sheet");
+        let composer = rect(&rt, "conv-composer-card");
+        assert!(
+            sheet[1] >= -0.5 && sheet[1] + sheet[3] <= 844.5 && sheet[1] + sheet[3] <= composer[1] + 1.0,
+            "mention drawer clears keyboard and composer: sheet {sheet:?} composer {composer:?}"
+        );
+        rt.set_keyboard_inset(0.0);
+        settle(&mut rt);
+        press(&mut rt, Key::Escape);
+        assert!(!live(&rt, "conv-mentions-sheet"), "Escape dismisses the mention drawer");
+        assert_eq!(rt.state.composer.text, "@car", "Escape keeps the draft");
+
+        draft(&mut rt, "@");
+        assert!(live(&rt, "conv-mentions-sheet"));
+        let backdrop = rect(&rt, "conv-mentions-backdrop");
+        rt.pointer_down(backdrop[0] + 8.0, backdrop[1] + 8.0);
+        rt.pointer_up(backdrop[0] + 8.0, backdrop[1] + 8.0);
+        settle(&mut rt);
+        assert!(rt.state.active_mention_query().is_none(), "outside press dismisses mentions");
+        assert!(!live(&rt, "conv-mentions-sheet"));
+    }
+
+    #[test]
+    fn phone_goal_chip_opens_a_bottom_sheet() {
+        let mut rt = phone("idle");
+        assert!(live(&rt, "conv-goal-chip"), "demo agent has an open goal");
+        rt.click("conv-goal-chip");
+        settle(&mut rt);
+        assert!(!live(&rt, "conv-goal-content"), "no anchored goal popover on a phone");
+        let sheet = rect(&rt, "conv-goal-sheet");
+        assert!(
+            sheet[0] >= -0.5 && sheet[0] + sheet[2] <= 390.5 && sheet[1] >= -0.5 && sheet[1] + sheet[3] <= 844.5,
+            "goal sheet stays in viewport: {sheet:?}"
+        );
+        assert!(live(&rt, "conv-goal-body") && live(&rt, "conv-goal-actions"));
+        press(&mut rt, Key::Escape);
+        assert!(!rt.state.conversation.goal_open, "Escape closes the goal drawer");
+        assert!(!live(&rt, "conv-goal-sheet"));
     }
 
     #[test]
@@ -2005,131 +2306,25 @@ mod tests {
         );
     }
 
-    /// Rune's dashed-ring coverage (`rune-render` `shader.wgsl` `dash_cov`): the period stretches
-    /// to a whole number of dashes round the ring, the phase scaling with it.
-    fn dash_cov(s: f32, total: f32, [dash, gap, phase]: [f32; 3]) -> (f32, f32) {
-        let nominal = dash + gap;
-        let fits = (total / nominal + 0.5).floor().max(1.0);
-        let k = total.max(0.001) / (fits * nominal);
-        let (period, dash) = (nominal * k, dash * k);
-        let a = s + phase * k - dash * 0.5;
-        let m = a - period * (a / period + 0.5).floor();
-        ((dash * 0.5 - m.abs() + 0.5).clamp(0.0, 1.0), fits)
-    }
-
-    /// The border's centre line (inset 0.5, radius 11.5) walked in `step`-long pieces, straight
-    /// sides and quarter arcs alike, with the true distance travelled to each point.
-    fn centre_line(w: f32, h: f32, step: f32) -> (Vec<f32>, f32) {
-        let (rc, e) = (11.5_f32, 12.0_f32);
-        let corner = rc * std::f32::consts::FRAC_PI_2;
-        let pieces = [w - 2.0 * e, corner, h - 2.0 * e, corner];
-        let mut at = Vec::new();
-        let mut travelled = 0.0;
-        for length in pieces.iter().cycle().take(8) {
-            let n = (length / step).ceil().max(1.0) as usize;
-            for _ in 0..n {
-                at.push(travelled);
-                travelled += length / n as f32;
-            }
-        }
-        (at, travelled)
-    }
-
-    #[test]
-    fn working_comet_covers_equal_border_distances_in_equal_times() {
-        // A phone, a desktop, a tall draft and an ultrawide composer, at 1×, 1.25× and 3×.
-        for (w, h) in [(358.0, 104.0), (744.0, 120.0), (744.0, 300.0), (1600.0, 96.0)] {
-            for scale in [1.0_f32, 1.25, 3.0] {
-                let (at, total) = centre_line(w * scale, h * scale, 0.05 * scale);
-                let (reach, _) = super::comet_bands(super::COMET_TRAIL)[0];
-                let dash = reach * super::COMET_PERIOD * scale;
-                let gap = (1.0 - reach) * super::COMET_PERIOD * scale;
-                let samples = 48;
-                // Where the head is: the leading end of the shortest band's dash.
-                let heads: Vec<f32> = (0..samples)
-                    .map(|i| {
-                        let phase = i as f32 / samples as f32 * (dash + gap);
-                        let mut was = dash_cov(at[at.len() - 1], total, [dash, gap, phase]).0 >= 0.5;
-                        let mut head = None;
-                        for &s in &at {
-                            let (cov, fits) = dash_cov(s, total, [dash, gap, phase]);
-                            assert_eq!(fits, 1.0, "{w}×{h}@{scale}: one comet per lap");
-                            if cov >= 0.5 && !was {
-                                head = Some(s);
-                            }
-                            was = cov >= 0.5;
-                        }
-                        head.expect("the head is on the ring")
-                    })
-                    .collect();
-                let expected = total / samples as f32;
-                for i in 0..samples {
-                    let moved = (heads[i] - heads[(i + 1) % samples]).rem_euclid(total);
-                    assert!(
-                        (moved - expected).abs() <= 0.1 * scale,
-                        "{w}×{h}@{scale}: step {i} moved {moved}, not {expected}"
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn working_comet_bands_composite_to_a_quadratic_fade() {
-        for spec @ (tail, peak, steps) in [super::COMET_TRAIL, super::COMET_GLOW] {
-            let bands = super::comet_bands(spec);
-            assert_eq!(bands.len(), steps);
-            assert!((bands[steps - 1].0 - tail).abs() < 1e-6, "the longest band is the tail");
-            for i in 1..1000 {
-                let x = i as f32 / 1000.0;
-                let clear: f32 =
-                    bands.iter().filter(|(reach, _)| x * tail < *reach).map(|(_, a)| 1.0 - a).product();
-                let want = peak * (1.0 - x).powi(2);
-                assert!(
-                    (1.0 - clear - want).abs() <= peak / steps as f32 / 2.0 + 1e-3,
-                    "{tail}: at {x} the stack shows {} for {want}",
-                    1.0 - clear
-                );
-            }
-        }
-    }
-
     #[test]
     fn working_comet_follows_the_composer_and_stills_under_reduced_motion() {
         let mut rt = phone("working");
         let card = rect(&rt, "conv-composer-card");
-        let bands = |rt: &Runtime<AppState>| {
-            rt.elements()
-                .into_iter()
-                .filter(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("conv-working-comet-")))
-                .map(|e| (e.key.unwrap(), e.target))
-                .collect::<Vec<_>>()
-        };
-        let check = |rt: &Runtime<AppState>, card: [f32; 4]| {
-            let found = bands(rt);
-            assert_eq!(found.len(), 10, "eight trail bands and two glow bands");
-            for (key, [x, y, w, h]) in found {
-                let out = if key.contains("glow") { 1.0 } else { 0.0 };
-                let want = [card[0] - out, card[1] - out, card[2] + 2.0 * out, card[3] + 2.0 * out];
-                for (got, want) in [x, y, w, h].into_iter().zip(want) {
-                    assert!((got - want).abs() < 0.01, "{key} [{x}, {y}, {w}, {h}] off {want:?}");
-                }
-            }
-        };
-        check(&rt, card);
+        assert_eq!(rect(&rt, "conv-working-comet"), card, "the comet's box is the card's border box");
+        assert_eq!(rt.effect_slots().filter(|s| s.mark == crate::comet::COMET_SLOT).count(), 1);
         assert!(!live(&rt, "conv-working-border"));
 
-        // The attachment strip grows the composer; the bands follow without a new spec.
+        // The attachment strip grows the composer; the comet follows.
         rt.update(|s, _| s.conversation.attachments = ConversationUiState::demo_attachments());
         settle(&mut rt);
         let taller = rect(&rt, "conv-composer-card");
         assert!(taller[3] > card[3] + 20.0, "attachments grow the composer ({} → {})", card[3], taller[3]);
-        check(&rt, taller);
+        assert_eq!(rect(&rt, "conv-working-comet"), taller);
 
         rt.set_system_reduced_motion(true);
         rt.update(|_, _| {});
         settle(&mut rt);
-        assert!(bands(&rt).is_empty(), "no comet under reduced motion");
+        assert!(!live(&rt, "conv-working-comet"), "no comet under reduced motion");
         assert_eq!(rect(&rt, "conv-working-border"), taller, "the border brightens instead");
     }
 }

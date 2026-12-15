@@ -274,6 +274,7 @@ pub struct ChatAttachment {
     pub name: String,
     pub detail: Option<String>,
     pub kind: AttachmentKind,
+    pub video: bool,
 }
 
 #[derive(Clone, Debug)]

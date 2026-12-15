@@ -1,5 +1,6 @@
 //! Modular application state, navigation, demo fixtures, and live event dispatch.
 
+pub(crate) mod attachment_preview;
 pub mod bots;
 pub mod chat_row;
 pub mod context;
@@ -7,8 +8,10 @@ pub mod conversation;
 pub mod diff;
 pub mod browser;
 pub mod gallery;
+pub mod host_edit;
 pub mod hosts;
 pub mod images;
+pub mod import_notices;
 pub mod palette;
 pub mod routines;
 pub mod settings;
@@ -16,9 +19,11 @@ pub mod shell;
 pub mod sidebar_width;
 pub mod task_drawer;
 pub mod terminal;
+pub mod typefaces;
 pub mod types;
 pub mod usage;
 pub mod uuid;
+mod video_notes;
 #[cfg(any(target_arch = "wasm32", target_os = "android"))]
 mod warm;
 mod wire;
@@ -174,6 +179,8 @@ pub struct AppState {
     warm: warm::Warm,
     pub startup: PhoneStartup,
     pub link_menu: Option<String>,
+    /// Safe-area bottom plus keyboard inset for mobile bottom sheets (set by `views::view`).
+    pub sheet_bottom: std::cell::Cell<f32>,
     /// An image paste the desktop shell is reading for a composer (`shell_clipboard`).
     pub shell_paste: Option<crate::shell_clipboard::Pending>,
     pub server_url: String,
@@ -208,6 +215,12 @@ pub struct AppState {
     pub usage: usage::UsageUiState,
     /// `/api/hosts` has been asked for a page's host picker (`state::hosts`).
     pub(crate) hosts_requested: bool,
+    /// A `settings` change arrived during that read.
+    hosts_changed: bool,
+    import_notices: import_notices::ImportNotices,
+    pub typefaces: typefaces::Typefaces,
+    /// Paired hosts' presets and harnesses for the `@` composer (`state::hosts`).
+    pub(crate) mention_hosts: hosts::MentionPresetsState,
 
     pub messages: Vec<ChatRow>,
     pub expanded_rows: HashSet<String>,
@@ -236,6 +249,8 @@ pub struct AppState {
     pub(crate) conversation_read: u64,
     pub terminal_resize_seq: u32,
     pub terminal_cols_rows: (u16, u16),
+    /// The terminal pane last laid out: its width and height in points, and whether it is a phone's.
+    terminal_pane: Option<(f32, f32, bool)>,
 
     pub diff_state: DiffState,
     pub diff_scope: DiffScope,
@@ -295,6 +310,11 @@ impl PhoneStartup {
 }
 
 impl AppState {
+    /// Bottom inset (safe area and software keyboard) mobile bottom sheets clear.
+    pub fn sheet_bottom_inset(&self) -> f32 {
+        self.sheet_bottom.get()
+    }
+
     // Only an explicit tap may carry navigation across the first live snapshot.
     #[cfg(any(target_os = "android", test))]
     fn restore_opened_thread(&mut self) -> bool {
@@ -349,6 +369,7 @@ impl AppState {
         Self {
             startup: PhoneStartup::default(),
             link_menu: None,
+            sheet_bottom: Default::default(),
             shell_paste: None,
             server_url: default_server_url(),
             conn: ConnState::Connecting,
@@ -379,6 +400,10 @@ impl AppState {
             routines: routines::RoutinesUiState::live(),
             usage: usage::UsageUiState::live(),
             hosts_requested: false,
+            hosts_changed: false,
+            import_notices: Default::default(),
+            typefaces: Default::default(),
+            mention_hosts: hosts::MentionPresetsState::default(),
             messages: Vec::new(),
             expanded_rows: HashSet::new(),
             conversation_status: "idle".into(),
@@ -401,6 +426,7 @@ impl AppState {
             conversation_read: 0,
             terminal_resize_seq: 1,
             terminal_cols_rows: (92, 26),
+            terminal_pane: None,
             diff_state,
             diff_scope: DiffScope::Branch,
             diff_mode: DiffMode::Split,
@@ -632,6 +658,7 @@ impl AppState {
         Self {
             startup: PhoneStartup::default(),
             link_menu: None,
+            sheet_bottom: Default::default(),
             shell_paste: None,
             server_url: default_server_url(),
             conn: ConnState::Demo,
@@ -662,6 +689,10 @@ impl AppState {
             routines: routines::RoutinesUiState::demo(),
             usage: usage::UsageUiState::demo(),
             hosts_requested: false,
+            hosts_changed: false,
+            import_notices: Default::default(),
+            typefaces: Default::default(),
+            mention_hosts: hosts::MentionPresetsState::demo(),
             messages,
             expanded_rows: HashSet::new(),
             conversation_status: "streaming".into(),
@@ -684,6 +715,7 @@ impl AppState {
             conversation_read: 0,
             terminal_resize_seq: 1,
             terminal_cols_rows: (92, 26),
+            terminal_pane: None,
             diff_state,
             diff_scope: DiffScope::Branch,
             diff_mode: DiffMode::Split,
@@ -783,8 +815,12 @@ impl AppState {
             }
         }
         changed |= self.shell_paste_poll();
-        if let Some((_, deadline)) = &mut self.shell.feedback {
-            let until = *deadline.get_or_insert(now + 1.3);
+        changed |= self.attachment_preview_poll();
+        changed |= self.poll_media();
+        changed |= self.typefaces_poll(tx);
+        self.import_notices_poll(now, tx);
+        if let Some((feedback, deadline)) = &mut self.shell.feedback {
+            let until = *deadline.get_or_insert(now + feedback.seconds());
             if now >= until {
                 self.shell.feedback = None;
                 changed = true;
@@ -1002,6 +1038,9 @@ impl AppState {
             Tab::Routines => self.ensure_routines_loaded(),
             Tab::Usage => self.ensure_usage_loaded(),
         }
+        if matches!(tab, Tab::Conversation | Tab::NewConversation) {
+            self.ensure_mention_host_data();
+        }
     }
 
     pub fn open_mobile_tab(&mut self, tab: Tab) {
@@ -1082,9 +1121,11 @@ impl AppState {
         if self.tab == Tab::ProjectPages {
             self.ensure_context_loaded();
         }
+        self.ensure_mention_host_data();
     }
 
     pub fn select_session(&mut self, session_id: &str) {
+        self.shell.selection_epoch = self.shell.selection_epoch.wrapping_add(1);
         self.drawer_open = false;
         self.project_menu_open = false;
         self.tab = Tab::Conversation;
@@ -1302,6 +1343,8 @@ impl AppState {
             NetEvent::CacheSaved { seq, ok } => self.checkpoint_settled(seq, ok),
             NetEvent::AuthRequired { detail } => {
                 self.link_menu = None;
+                self.clear_pending_closes();
+                self.palette_on_disconnect();
                 self.startup = PhoneStartup::default();
                 #[cfg(target_os = "android")]
                 {
@@ -1313,16 +1356,18 @@ impl AppState {
                 self.workbench_rebind = false;
                 self.location_ready = false;
                 self.notifications_on_disconnect();
+                self.import_notices_on_disconnect();
                 #[cfg(any(target_arch = "wasm32", target_os = "android"))]
                 { self.warm = Default::default(); }
                 self.end_bot_voice();
                 self.close_project_action();
+                self.sidebar_on_disconnect();
                 self.shell.waking.clear();
                 self.shell.wake_error = None;
                 self.gallery = gallery::Gallery::default();
                 self.browser_on_disconnect();
                 self.routines_on_disconnect();
-                self.media = images::MediaStore::default();
+                self.media = self.media.emptied();
                 self.conversation.older = Default::default();
                 self.mark_delivery_interrupted();
                 #[cfg(target_arch = "wasm32")]
@@ -1331,6 +1376,7 @@ impl AppState {
                 self.conversation.snapshot_owner = None;
                 self.wire = wire::Windows::default();
                 self.context_invalidate();
+                self.reset_mention_presets();
                 self.conn = ConnState::AuthRequired;
                 self.conn_detail = if detail.is_empty() {
                     "Sign in required".into()
@@ -1340,6 +1386,7 @@ impl AppState {
             }
             NetEvent::Connected => {
                 self.startup.licences = false;
+                self.clear_pending_closes();
                 self.conn = ConnState::Live;
                 self.conn_detail = "Connected".into();
                 self.auth_error = None;
@@ -1359,8 +1406,10 @@ impl AppState {
                 self.workbench_failures = 0;
                 self.retry_at = None;
                 self.workbench_rebind = true;
+                self.reset_mention_presets();
                 self.request_workbench_sync(false);
                 self.settings_on_connected();
+                self.ensure_mention_host_data();
                 self.bots_on_connected();
                 self.routines.loaded = false;
                 self.usage.loaded_days = None;
@@ -1374,6 +1423,7 @@ impl AppState {
             }
             NetEvent::Disconnected { reason } => {
                 if self.conn == ConnState::AuthRequired { return; }
+                self.clear_pending_closes();
                 self.notifications_on_disconnect();
                 #[cfg(any(target_arch = "wasm32", target_os = "android"))]
                 self.warm.suspend();
@@ -1389,12 +1439,14 @@ impl AppState {
                 }
                 self.end_bot_voice();
                 self.close_project_action();
+                self.palette_on_disconnect();
+                self.sidebar_on_disconnect();
                 self.shell.waking.clear();
                 self.shell.wake_error = None;
                 self.gallery = gallery::Gallery::default();
                 self.browser_on_disconnect();
                 self.routines_on_disconnect();
-                self.media = images::MediaStore::default();
+                self.media = self.media.emptied();
                 self.conversation.older = Default::default();
                 self.mark_delivery_interrupted();
                 self.conversation_read = self.conversation_read.wrapping_add(1);
@@ -1418,6 +1470,9 @@ impl AppState {
                 self.usage.host.refence();
                 // The hosts read died with the socket; the next page entry reads them again.
                 self.hosts_requested = false;
+                self.hosts_changed = false;
+                self.reset_mention_presets();
+                self.host_edit_on_disconnect();
                 self.routines.loading = false;
                 self.bots.loading = false;
                 self.bots.work_log_loading = false;
@@ -1441,6 +1496,9 @@ impl AppState {
                 result,
                 error,
             } => {
+                if self.import_notices_on_reply(&id, ok, result.as_ref()) {
+                    return;
+                }
                 #[cfg(any(target_arch = "wasm32", target_os = "android"))]
                 if id.starts_with("preview:warm:") {
                     self.warm_reply(&id, result.filter(|_| ok));
@@ -1457,6 +1515,7 @@ impl AppState {
                 }
                 if let Some(request) = id.strip_prefix("older:") {
                     self.older_reply(request, result.filter(|_| ok), error);
+                    tx.instant();
                     return;
                 }
                 if let Some(key) = id.strip_prefix("task_output:") {
@@ -1479,6 +1538,7 @@ impl AppState {
                         .and_then(|v| serde_json::from_value::<AgentConversation>(v).ok())
                         .filter(|conv| conv.process_id == process)
                     {
+                        self.land_first_window(tx);
                         self.apply_conversation(conv);
                     } else {
                         self.conversation_loading = false;
@@ -1502,6 +1562,7 @@ impl AppState {
                         }
                         let process = self.active_agent_process_id().map(str::to_owned);
                         if let Some(conv) = process.and_then(|id| self.wire.restore(&id, sub)) {
+                            self.land_first_window(tx);
                             self.apply_conversation(conv);
                             self.finish_conversation_read();
                         } else {
@@ -1541,6 +1602,10 @@ impl AppState {
                 }
                 if id.starts_with("browser:") {
                     self.browser_on_net_reply(&id, ok, result, error);
+                    return;
+                }
+                if id.starts_with("mention_presets:") {
+                    self.on_mention_presets_reply(&id, ok, result, error);
                     return;
                 }
                 if id.starts_with("settings:") {
@@ -1594,6 +1659,10 @@ impl AppState {
                     self.retry_at = None;
                     if changed {
                         self.sync_from_held_workbench();
+                    } else {
+                        // A Current reply still advances the post-ack generation; let an
+                        // acknowledged rename settle from an authoritative snapshot it pins.
+                        self.palette_reconcile_renames();
                     }
                     self.finish_workbench_rebind();
                     if self.workbench_fetch_dirty && self.conn == ConnState::Live {
@@ -1601,7 +1670,14 @@ impl AppState {
                     }
                     return;
                 }
-                if id.starts_with(palette::PALETTE_LIST_ID) || id == palette::PALETTE_RUN_ID {
+                if id.starts_with(shell::SIDEBAR_ACTION_ID) {
+                    self.sidebar_action_on_reply(&id, ok, result, error);
+                    return;
+                }
+                if id.starts_with(palette::PALETTE_LIST_ID)
+                    || id == palette::PALETTE_RUN_ID
+                    || id.starts_with(palette::PALETTE_RENAME_ID)
+                {
                     self.palette_on_reply(&id, ok, result, error);
                     // A server copy action completes after the initiating key or tap.
                     if id == palette::PALETTE_RUN_ID && ok
@@ -1641,7 +1717,8 @@ impl AppState {
                         | "create_project"
                         | "close_process"
                         | "spawn_terminal"
-                ) || id.starts_with("project_")
+                ) || id.starts_with("close_process:")
+                    || id.starts_with("project_")
                     || id.starts_with("notifications:")
                     || id.starts_with("notification_read:") || id.starts_with("notification_read_all:")
                 {
@@ -1809,7 +1886,10 @@ impl AppState {
     /// guaranteeing zero demo composer text, transcripts, notifications, bots, or context leak.
     fn clear_demo_state_for_live(&mut self) {
         self.live_hydrated = true;
+        self.clear_pending_closes();
         self.hosts_requested = false;
+        self.hosts_changed = false;
+        self.reset_mention_presets();
         self.projects.clear();
         self.sessions.clear();
         self.processes.clear();
@@ -1888,6 +1968,7 @@ impl AppState {
             .collect();
         self.projects = projects;
         self.sessions = sessions;
+        self.reconcile_pending_closes();
         #[cfg(target_os = "android")]
         if self.conn == ConnState::Live { self.save_workspace(); }
         #[cfg(target_os = "android")]
@@ -1913,6 +1994,7 @@ impl AppState {
         self.startup.ready = true;
         self.processes = processes;
         self.worktrees = worktrees;
+        self.palette_reconcile_renames();
         self.bots_sync_sessions(bot_sessions);
         self.shell.sync_bots(shell_bots);
         // Avatars and every bot's face come from bot settings, which every sidebar mode shows.
@@ -2003,6 +2085,7 @@ impl AppState {
             }
         }
         self.rebind_live_subscriptions();
+        self.ensure_mention_host_data();
     }
 
     /// Resubscribe a reconnect that found no workbench change to apply.
@@ -2292,6 +2375,64 @@ mod tests {
         assert!(shown.iter().any(|t| t == "Ship bold work and keep **literal** as typed."), "{shown:?}");
         assert!(shown.iter().any(|t| t.contains("echo *.rs")), "the fence shows its code");
         assert!(!shown.iter().any(|t| t.contains("# Saved") || t.contains("**bold") || t.contains("```")));
+
+        // A tail caught mid-stream draws the text as it will be, not its source markers,
+        // on this host and a paired one alike.
+        use patterm_protocol::conversation::DeliveryStatus;
+        for (label, partial, marker, paired, idle_after) in [
+            ("open emphasis", "Draft **unfinished", "**unfinished", false, false),
+            ("open code span", "Run `cargo test", "`cargo", false, false),
+            ("open fence", "Run:\n\n```sh\ncargo test", "```", false, false),
+            ("open table", "| File | Change |\n|---", "|---", false, false),
+            ("paired open emphasis", "Draft **unfinished", "**unfinished", true, false),
+            ("idle after a streamed tail", "Draft **unfinished", "**unfinished", false, true),
+        ] {
+            let mut app = AppState::demo();
+            app.conn = ConnState::Live;
+            app.tab = Tab::Conversation;
+            app.mobile_screen = MobileScreen::Detail;
+            let id = app.active_session().unwrap().id.clone();
+            let index = app.sessions.iter().position(|s| s.id == id).unwrap();
+            app.sessions[index].activity = "working".into();
+            if paired {
+                let session = &mut app.sessions[index];
+                session.host = Some("workstation".into());
+                session.process_id = format!("workstation:{}", session.process_id);
+            }
+            let mut snapshot = ConversationUiState::demo_interactive().snapshot.unwrap();
+            snapshot.status = DeliveryStatus::Working;
+            snapshot.messages = vec![patterm_protocol::conversation::Message::new(
+                "md2", Role::Assistant, MessageKind::Text, partial,
+            )];
+            app.apply_conversation(AgentConversation {
+                process_id: app.active_session().unwrap().process_id.clone(),
+                epoch: "origin".into(),
+                harness: "codex".into(),
+                capabilities: None,
+                snapshot,
+            });
+            app.switch_session(None);
+            app.switch_session(Some(id));
+            if idle_after {
+                app.sessions[index].activity = "idle".into();
+            }
+            app.conversation_loading = true;
+            assert!(app.messages.is_empty());
+            let mut rt = rune::Runtime::new(app, crate::views::view, (1280.0, 900.0), rune::Env::new(true, 1.0));
+            rt.frame(0.0);
+            let shown: Vec<String> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| !e.exiting)
+                .filter_map(|e| e.text)
+                .map(|t| t.replace(['\u{2066}', '\u{2069}', '\u{202f}'], ""))
+                .collect();
+            assert!(rt.state.messages.is_empty(), "{label}: still the preview");
+            assert!(
+                !shown.iter().any(|t| t.contains(marker)),
+                "{label}: raw markers in {shown:?}"
+            );
+        }
     }
 
     #[test]

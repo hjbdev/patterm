@@ -5,9 +5,11 @@ mod android;
 #[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
 mod desktop;
 
+pub mod comet;
 pub mod components;
 pub mod ds;
 pub mod figure;
+pub mod fonts;
 pub mod history;
 pub mod motion;
 pub mod net;
@@ -407,6 +409,7 @@ fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
         families: rune_theme_opencode::FAMILIES,
         setup: Some(|s: &mut AppState, waker: Waker| {
             s.images = rune::ImageCache::new(waker.clone());
+            crate::state::attachment_preview::set_waker(waker.clone());
             shell_clipboard::set_waker(waker.clone());
             s.figure.set_waker(waker);
         }),
