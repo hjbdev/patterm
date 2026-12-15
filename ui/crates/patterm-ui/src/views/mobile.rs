@@ -324,6 +324,12 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
     if s.context.mobile_sheet_open {
         root = root.child(context_sidebar::mobile_sheet(s, k, bottom_pad));
     }
+    if s.nav.sidebar.view_options_open {
+        root = root.child(super::sidebar::view_options_sheet(s, bottom_pad));
+    }
+    if let Some(sheet) = super::sidebar::sidebar_menu_sheet(s, bottom_pad) {
+        root = root.child(sheet);
+    }
     root
 }
 
@@ -353,6 +359,12 @@ fn android_back(root: El, keyboard_visible: bool) -> El {
 fn handle_back(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.key != Key::Escape || ev.mods.ctrl || ev.mods.alt || ev.mods.cmd || ev.mods.logo {
         return false;
+    }
+    // A row drawer closes on Back before navigation sees it.
+    if s.shell.sidebar_menu.is_some() {
+        tx.instant();
+        s.close_sidebar_menu();
+        return true;
     }
     // These close on the same Escape in `app_on_key`, after this handler declines.
     if overlay_open(s) {
@@ -416,6 +428,7 @@ fn handle_back(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 /// surfaces or the window keymap (`app_on_key`). Back must not navigate behind one of them.
 fn overlay_open(s: &AppState) -> bool {
     s.has_blocking_modal()
+        || s.shell.sidebar_menu.is_some()
         || s.project_menu_open
         || s.shell.bot_picker_open
         || s.shell.notification_tray_open
@@ -856,6 +869,7 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
         .child(unread_slot(&sess.id, row_urgency(s, sess, &below, folded)));
 
     let id = sess.id.clone();
+    let menu_id = sess.id.clone();
     let row_el = row()
         .key(format!("m-thread-{}", sess.id))
         .role("button")
@@ -873,6 +887,10 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.50))
         .press_fill(c.row_active)
+        .on_secondary_press_local(move |st: &mut AppState, ev, _| {
+            // A stationary touch hold opens the row drawer; Rune cancels the tap.
+            st.open_sidebar_session_menu(&menu_id, ev.window(), true);
+        })
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.animated();
             st.select_session(&id);
@@ -976,6 +994,7 @@ fn member_row(
     let working = is_working(own) || below.iter().any(|x| is_working(row_activity(x)));
     let in_ring = count_in_ring(own);
     let id = sess.id.clone();
+    let menu_id = sess.id.clone();
     row()
         .key(format!("m-thread-{}", sess.id))
         .role("button")
@@ -992,6 +1011,10 @@ fn member_row(
         .fill(Color::TRANSPARENT)
         .hover_fill(c.muted.alpha(0.50))
         .press_fill(c.row_active)
+        .on_secondary_press_local(move |st: &mut AppState, ev, _| {
+            // A stationary touch hold opens the row drawer; Rune cancels the tap.
+            st.open_sidebar_session_menu(&menu_id, ev.window(), true);
+        })
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.animated();
             st.select_session(&id);
@@ -1206,6 +1229,7 @@ fn threads_section(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
             !hidden.contains(&sess.id)
                 && if all {
                     !s.project_snoozed(&sess.project_id)
+                        && s.project_shown_in_threads(&sess.project_id)
                 } else {
                     pid.as_deref() == Some(sess.project_id.as_str())
                 }
@@ -1416,6 +1440,7 @@ fn project_row(s: &AppState, p: &ProjectEntry) -> El {
         sessions.iter().filter_map(|x| s.unread_urgency(&x.process_id)).max()
     };
     let id = p.id.clone();
+    let menu_id = p.id.clone();
     row()
         .key(format!("m-proj-{}", p.id))
         .role("button")
@@ -1431,6 +1456,9 @@ fn project_row(s: &AppState, p: &ProjectEntry) -> El {
         .fill(Color::TRANSPARENT)
         .hover_fill(c.row_hover)
         .press_fill(c.row_active)
+        .on_secondary_press_local(move |st: &mut AppState, ev, _| {
+            st.open_sidebar_project_menu(&menu_id, ev.window(), true);
+        })
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.animated();
             st.show_mobile_library();
@@ -1539,10 +1567,12 @@ fn terminals_section(s: &AppState) -> El {
     } else {
         list = list.children(s.processes.iter().map(|proc| {
             let pty_id = proc.pty_process_id.clone();
+            let menu_id = proc.id.clone();
             row()
                 .key(format!("m-term-{}", proc.id))
                 .role("button")
                 .label(proc.name.clone())
+                .focusable(true)
                 .w_full()
                 .min_h(52.0)
                 .px(10.0)
@@ -1553,6 +1583,9 @@ fn terminals_section(s: &AppState) -> El {
                 .fill(rune::Color::TRANSPARENT)
                 .hover_fill(c.row_hover)
                 .press_fill(c.row_active)
+                .on_secondary_press_local(move |st: &mut AppState, ev, _| {
+                    st.open_sidebar_process_menu(&menu_id, ev.window(), true);
+                })
                 .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.animated();
                     st.select_pty(&pty_id);
@@ -2396,6 +2429,251 @@ mod tests {
             find(&rt, "m-day-today").is_none(),
             "Group by day off flattens the list"
         );
+    }
+
+    fn touch_hold(rt: &mut Runtime<AppState>, key: &str) {
+        use rune::TouchPhase;
+        let [x, y, w, h] = find(rt, key).unwrap_or_else(|| panic!("{key}")).target;
+        let (x, y) = (x + w * 0.5, y + h * 0.5);
+        rt.touch(1, TouchPhase::Started, x, y, 1.0);
+        for _ in 0..40 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.touch(1, TouchPhase::Ended, x, y, 1.7);
+        settle(rt);
+    }
+
+    #[test]
+    fn mobile_long_press_opens_the_row_drawer_without_activating_the_row() {
+        let clipboard = rune::clipboard::memory();
+        let mut rt = threads();
+        rt.use_clipboard(&clipboard);
+        rt.set_touch_controls(true);
+        rt.on_key = Some(crate::app_on_key);
+        let selected = rt.state.selected_session_id.clone();
+        assert_eq!(rt.state.mobile_screen, MobileScreen::Home);
+
+        // Holding the family toggle opens the row drawer without folding the family.
+        touch_hold(&mut rt, "m-fam-sess_rune_spike");
+        assert!(rt.state.shell.sidebar_menu.is_some());
+        assert!(find(&rt, "m-thread-sess_review").is_none(), "the toggle was not activated");
+        tap(&mut rt, "sb-ctx-backdrop");
+
+        touch_hold(&mut rt, "m-thread-sess_rune_spike");
+        assert_eq!(rt.state.mobile_screen, MobileScreen::Home, "long press does not open the thread");
+        assert_eq!(rt.state.selected_session_id, selected, "long press does not select");
+        assert!(find(&rt, "sb-ctx-sheet").is_some(), "a bottom drawer opens");
+        for key in [
+            "sb-ctx-rename",
+            "sb-ctx-snooze",
+            "sb-ctx-timer",
+            "sb-ctx-members",
+            "sb-ctx-copy-id",
+            "sb-ctx-close",
+        ] {
+            let r = find(&rt, key).unwrap_or_else(|| panic!("{key} in the drawer")).target;
+            assert!(r[0] >= 0.0 && r[0] + r[2] <= 390.5 && r[1] >= 0.0 && r[1] + r[3] <= 844.5, "{key}: {r:?}");
+            assert!(r[3] >= 44.0, "{key} is a touch target: {r:?}");
+        }
+        tap(&mut rt, "sb-ctx-copy-id");
+        assert_eq!(clipboard.text().unwrap().as_str(), "agent_1");
+        assert!(rt.state.shell.sidebar_menu.is_none(), "choosing an action closes the drawer");
+        assert_eq!(rt.state.mobile_screen, MobileScreen::Home);
+
+        // A short tap still selects the row.
+        tap(&mut rt, "m-thread-sess_rune_spike");
+        assert_eq!(rt.state.mobile_screen, MobileScreen::Detail);
+        assert_eq!(rt.state.selected_session_id.as_deref(), Some("sess_rune_spike"));
+
+        // A drag scrolls rather than opening the drawer or selecting.
+        rt.update(|s, _| {
+            s.mobile_screen = MobileScreen::Home;
+            s.shell.mobile_section = MobileSection::Threads;
+            s.nav.sidebar.all_agents = true;
+            s.selected_session_id = None;
+        });
+        settle(&mut rt);
+        use rune::TouchPhase;
+        let [x, y, w, h] = find(&rt, "m-thread-sess_rune_spike").unwrap().target;
+        let (x, y) = (x + w * 0.5, y + h * 0.5);
+        rt.touch(2, TouchPhase::Started, x, y, 2.0);
+        for n in 1..=5 {
+            rt.touch(2, TouchPhase::Moved, x, y + 18.0 * n as f32, 2.0 + n as f64 / 60.0);
+            rt.frame(1.0 / 60.0);
+        }
+        rt.touch(2, TouchPhase::Ended, x, y + 90.0, 2.1);
+        settle(&mut rt);
+        assert!(rt.state.shell.sidebar_menu.is_none(), "a swipe never opens the drawer");
+        assert_eq!(rt.state.mobile_screen, MobileScreen::Home);
+        assert_eq!(rt.state.selected_session_id, None);
+
+        // Secondary press and Back/outside dismissal.
+        rt.update(|s, _| {
+            s.mobile_screen = MobileScreen::Home;
+            s.shell.mobile_section = MobileSection::Threads;
+            s.nav.sidebar.all_agents = true;
+        });
+        settle(&mut rt);
+        let [x, y, w, h] = find(&rt, "m-thread-sess_rune_spike").unwrap().target;
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        rt.secondary_down(x + w * 0.5, y + h * 0.5);
+        rt.secondary_up(x + w * 0.5, y + h * 0.5);
+        settle(&mut rt);
+        assert!(rt.state.shell.sidebar_menu.is_some(), "secondary press opens the phone drawer");
+        tap(&mut rt, "sb-ctx-backdrop");
+        assert!(rt.state.shell.sidebar_menu.is_none(), "tapping outside closes the drawer");
+
+        touch_hold(&mut rt, "m-thread-sess_rune_spike");
+        assert!(rt.state.shell.sidebar_menu.is_some());
+        rt.key(rune::KeyEvent { key: rune::Key::Escape, mods: rune::Mods::default() });
+        settle(&mut rt);
+        assert!(rt.state.shell.sidebar_menu.is_none(), "Escape closes the drawer");
+    }
+
+    #[test]
+    fn mobile_back_closes_the_row_drawer_before_navigating() {
+        use rune::{Key, KeyEvent, Mods};
+        use crate::state::shell::MobileSection;
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.mobile_screen = MobileScreen::Home;
+        state.shell.mobile_section = MobileSection::Threads;
+        state.nav.sidebar.all_agents = true;
+        let mut rt = Runtime::new(
+            state,
+            |s, cx| super::android_back(crate::views::view(s, cx), cx.keyboard_inset() > 0.0),
+            (390.0, 844.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        touch_hold(&mut rt, "m-thread-sess_rune_spike");
+        assert!(rt.state.shell.sidebar_menu.is_some());
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        settle(&mut rt);
+        assert!(rt.state.shell.sidebar_menu.is_none(), "Back closes the drawer");
+        assert_eq!(rt.state.mobile_screen, MobileScreen::Home, "and stays on the same page");
+    }
+
+    #[test]
+    fn mobile_subagent_project_and_process_rows_offer_their_own_actions() {
+        use crate::state::shell::ConfirmAction;
+        use crate::state::MobileScreen;
+
+        let clipboard = rune::clipboard::memory();
+        let mut rt = threads();
+        rt.use_clipboard(&clipboard);
+        rt.set_touch_controls(true);
+
+        // Subagent: same agent actions, no members action for a leaf.
+        tap(&mut rt, "m-fam-sess_rune_spike");
+        settle(&mut rt);
+        let selected = rt.state.selected_session_id.clone();
+        touch_hold(&mut rt, "m-thread-sess_review");
+        assert!(find(&rt, "sb-ctx-members").is_none());
+        tap(&mut rt, "sb-ctx-close");
+        assert_eq!(rt.state.selected_session_id, selected, "closing asks without changing selection");
+        match &rt.state.shell.confirm {
+            Some(crate::state::shell::ConfirmDialog {
+                action: ConfirmAction::CloseSession { session_id, .. },
+                ..
+            }) => assert_eq!(session_id, "sess_review"),
+            other => panic!("expected close confirmation, got {other:?}"),
+        }
+        rt.state.cancel_confirm();
+        settle(&mut rt);
+
+        // Snooze asks in the modal prompt on a phone too, with selection still untouched.
+        touch_hold(&mut rt, "m-thread-sess_review");
+        tap(&mut rt, "sb-ctx-snooze");
+        assert!(find(&rt, "agent-snooze-reminder").is_some());
+        assert_eq!(rt.state.selected_session_id, selected);
+        rt.state.close_project_action();
+        settle(&mut rt);
+
+        // Rename opens the globally mounted palette on its rename page, leaving selection alone.
+        touch_hold(&mut rt, "m-thread-sess_review");
+        tap(&mut rt, "sb-ctx-rename");
+        assert!(rt.state.nav.palette.open, "rename opens the palette");
+        assert!(matches!(rt.state.nav.palette.page(), crate::state::palette::PalettePage::Rename));
+        assert_eq!(rt.state.selected_session_id, selected);
+        rt.state.close_palette();
+        settle(&mut rt);
+
+        // Project row: project actions; Copy path, then hide from Threads.
+        rt.update(|s, _| {
+            s.shell.mobile_section = MobileSection::Projects;
+        });
+        settle(&mut rt);
+        touch_hold(&mut rt, "m-proj-proj_patterm");
+        for key in [
+            "sb-ctx-new-conversation",
+            "sb-ctx-toggle-threads",
+            "sb-ctx-project-rename",
+            "sb-ctx-project-logo",
+            "sb-ctx-project-snooze",
+            "sb-ctx-copy-path",
+            "sb-ctx-project-remove",
+        ] {
+            assert!(find(&rt, key).is_some(), "{key} in the project drawer");
+        }
+        tap(&mut rt, "sb-ctx-copy-path");
+        assert_eq!(clipboard.text().unwrap().as_str(), "~/Dev/patterm-desktop");
+        assert_eq!(rt.state.selected_project_id.as_deref(), Some("proj_patterm"));
+        assert_eq!(rt.state.shell.mobile_section, MobileSection::Projects, "the row did not open");
+        assert_eq!(rt.state.mobile_screen, MobileScreen::Home);
+        touch_hold(&mut rt, "m-proj-proj_patterm");
+        tap(&mut rt, "sb-ctx-toggle-threads");
+        assert!(!rt.state.project_shown_in_threads("proj_patterm"));
+        rt.update(|s, _| {
+            s.shell.mobile_section = MobileSection::Threads;
+            s.nav.sidebar.all_agents = true;
+        });
+        settle(&mut rt);
+        assert!(find(&rt, "m-thread-sess_rune_spike").is_none(), "hidden project leaves Threads");
+        assert!(find(&rt, "m-thread-sess_mobile").is_some(), "other projects remain");
+
+        // Process row: rename, copy id and close with confirmation.
+        rt.update(|s, _| {
+            s.shell.mobile_section = MobileSection::Terminals;
+            s.mobile_screen = MobileScreen::Home;
+        });
+        settle(&mut rt);
+        let tab = rt.state.tab;
+        touch_hold(&mut rt, "m-term-proc_shell");
+        assert_eq!(rt.state.tab, tab, "long press does not open the terminal");
+        assert_eq!(rt.state.mobile_screen, MobileScreen::Home);
+        for key in ["sb-ctx-rename", "sb-ctx-copy-id", "sb-ctx-close"] {
+            assert!(find(&rt, key).is_some(), "{key} in the process drawer");
+        }
+        tap(&mut rt, "sb-ctx-copy-id");
+        assert_eq!(clipboard.text().unwrap().as_str(), "proc_shell");
+        touch_hold(&mut rt, "m-term-proc_shell");
+        tap(&mut rt, "sb-ctx-close");
+        match &rt.state.shell.confirm {
+            Some(crate::state::shell::ConfirmDialog {
+                action: ConfirmAction::CloseProcess { process_id, .. },
+                ..
+            }) => assert_eq!(process_id, "proc_shell"),
+            other => panic!("expected process close confirmation, got {other:?}"),
+        }
+        rt.state.cancel_confirm();
+        settle(&mut rt);
+    }
+
+    #[test]
+    fn mobile_view_options_and_row_drawers_are_bottom_sheets() {
+        let mut rt = threads();
+        rt.set_touch_controls(true);
+        tap(&mut rt, "m-view-options");
+        assert!(find(&rt, "m-view-options-sheet").is_some(), "view options is a bottom drawer");
+        assert!(find(&rt, "m-view-options-pop-menu").is_none(), "no desktop popover on a phone");
+        for key in ["m-vo-day", "m-vo-project", "m-vo-sort", "m-vo-hide-working"] {
+            let r = find(&rt, key).unwrap_or_else(|| panic!("{key} in the sheet")).target;
+            assert!(r[3] >= 44.0, "{key} is a touch row: {r:?}");
+        }
+        tap(&mut rt, "m-view-options-backdrop");
+        assert!(!rt.state.nav.sidebar.view_options_open, "outside tap closes the view options");
+        assert!(find(&rt, "m-view-options-sheet").is_none());
     }
 
     #[test]

@@ -6,7 +6,7 @@ use rune::{
     Color, Cursor, Drag, El, LoopSpec, Orientation, Phase, ScrollSpec, SurfaceFit, TextStyle, Tx,
     col, el, icon, row, spacer, text,
 };
-use rune_kit::{ComboboxOption, Kit, Placement, TextInput};
+use rune_kit::{ComboboxOption, Kit, MenuItem, Placement, TextInput, context_menu};
 
 use crate::components;
 use crate::ds::{r, sz, ty};
@@ -15,8 +15,9 @@ use crate::components::status::{ProjectAgentState, WashSide};
 use crate::state::palette::{DayGroup, SidebarSection, SidebarViewOption, command_port};
 use crate::state::settings::SettingsSection;
 use crate::state::shell::{
-    ProjectAction, ProjectLogoUi, ProjectRemoveUi, ProjectRenameUi, ProjectSnoozeUi,
-    describe_project_wake, next_workday_start, session_attention, session_waiting,
+    AgentSnoozeUi, AgentTimerUi, ProjectAction, ProjectLogoUi, ProjectRemoveUi, ProjectRenameUi,
+    ProjectSnoozeUi, SidebarContextMenu, SidebarMenuTarget, describe_project_wake,
+    next_workday_start, parse_timer_seconds, session_attention, session_waiting,
 };
 use crate::state::{AppState, SessionEntry, SidebarMode, Tab, sidebar_width};
 use crate::theme::{self, icons};
@@ -49,7 +50,24 @@ pub fn view(s: &AppState, k: &Kit, window_w: f32, layer: &mut Vec<El>) -> El {
             .child(scroll_list(agents_list(s))),
         SidebarMode::Bots => panel.child(bots_header()).child(scroll_list(bots_list(s))),
     };
-    panel.child(footer(s))
+    let panel = panel.child(footer(s));
+    match s.shell.sidebar_menu.as_ref() {
+        Some(menu) if menu.drawer => {
+            // A touch long-press on an Android tablet's docked sidebar gets the same bottom
+            // drawer as the phone shell.
+            if let Some(sheet) = sidebar_menu_sheet(s, s.sheet_bottom_inset()) {
+                layer.push(sheet);
+            }
+            panel
+        }
+        Some(menu) => {
+            // The point-anchored menu mounts in the window overlay layer; its focus return
+            // targets the row itself, so no zero-height trigger can shift the sidebar.
+            let _ = desktop_context_menu(s, menu, k, layer);
+            panel
+        }
+        None => panel,
+    }
 }
 
 /// `WorkbenchSidebar.vue`'s resize handle on the sidebar's right edge: drag it, step it with
@@ -285,14 +303,20 @@ fn project_header(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     .grow(1.0)
     .min_w(0.0);
 
-    row()
+    let header = row()
         .key("sb-proj-header")
         .w_full()
         .h(44.0)
         .gap(2.0)
         .center_y()
         .child(proj_picker)
-        .children(active_project.map(|_| project_menu(s, k, layer)))
+        .children(active_project.map(|_| project_menu(s, k, layer)));
+    match active_project.map(|p| p.id.clone()) {
+        Some(project_id) => header.on_secondary_press_local(move |st: &mut AppState, ev, _| {
+            st.open_sidebar_project_menu(&project_id, ev.window(), ev.touch());
+        }),
+        None => header,
+    }
 }
 
 /// `ProjectMenu.vue`: the `MoreHorizontal` (`h-8 w-8`) menu of the project's own actions.
@@ -411,6 +435,12 @@ pub fn mount_project_dialogs(s: &AppState, k: &Kit, mobile: bool, layer: &mut Ve
             snooze_dialog(s, form, narrow, error_line(&form.error), k, layer)
         }
         ProjectAction::Remove(form) => remove_dialog(form, wide, error_line(&form.error), k, layer),
+        ProjectAction::AgentSnooze(form) => {
+            agent_snooze_dialog(form, narrow, error_line(&form.error), k, layer)
+        }
+        ProjectAction::AgentTimer(form) => {
+            agent_timer_dialog(form, narrow, error_line(&form.error), k, layer)
+        }
     }
 }
 
@@ -765,6 +795,147 @@ fn remove_dialog(
     );
 }
 
+/// `Snooze <agent>` from a sidebar row's context menu: an optional reminder shown when the
+/// agent wakes on its next message.
+fn agent_snooze_dialog(
+    form: &AgentSnoozeUi,
+    width: f32,
+    error: Option<El>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let body = col()
+        .w_full()
+        .gap(12.0)
+        .child(components::forms::field_label("Reminder (optional)"))
+        .child(
+            TextInput::new(&form.reminder)
+                .placeholder("Re-run the tests after lunch")
+                .label("Reminder")
+                .width(None)
+                .height(sz::BTN_DEFAULT)
+                .on_edit(|st: &mut AppState| {
+                    if let Some(ProjectAction::AgentSnooze(form)) = st.shell.project_action.as_mut()
+                    {
+                        &mut form.reminder
+                    } else {
+                        unreachable!()
+                    }
+                })
+                .on_submit(|st: &mut AppState, _| st.submit_sidebar_agent_snooze())
+                .build(k)
+                .key("agent-snooze-reminder"),
+        )
+        .children(error);
+    let footer = row()
+        .gap(8.0)
+        .child(components::forms::compact_secondary_button(
+            "Cancel",
+            form.busy,
+            |st: &mut AppState| st.close_project_action(),
+            k,
+        ))
+        .child(components::forms::compact_primary_button(
+            "Snooze",
+            form.busy,
+            |st: &mut AppState| st.submit_sidebar_agent_snooze(),
+            k,
+        ));
+    components::modal_dialog(
+        "agent-snooze-dialog",
+        format!("Snooze {}", form.session_label),
+        Some("It sleeps until its next message. Your reminder waits until it wakes.".into()),
+        true,
+        width,
+        body,
+        Some(footer),
+        |st: &mut AppState| st.close_project_action(),
+        k,
+        layer,
+    );
+}
+
+/// `Set timer` from a sidebar row's context menu: a delay and an optional message for the
+/// agent (`POST /api/timers`).
+fn agent_timer_dialog(
+    form: &AgentTimerUi,
+    width: f32,
+    error: Option<El>,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) {
+    let valid = parse_timer_seconds(&form.duration.text).is_some_and(|seconds| seconds > 0.0);
+    let body = col()
+        .w_full()
+        .gap(12.0)
+        .child(components::forms::field_label("Delay"))
+        .child(
+            TextInput::new(&form.duration)
+                .placeholder("30s, 5m, 1h")
+                .label("Delay")
+                .width(None)
+                .height(sz::BTN_DEFAULT)
+                .on_edit(|st: &mut AppState| {
+                    if let Some(ProjectAction::AgentTimer(form)) = st.shell.project_action.as_mut() {
+                        &mut form.duration
+                    } else {
+                        unreachable!()
+                    }
+                })
+                .on_submit(|st: &mut AppState, _| st.submit_sidebar_agent_timer())
+                .build(k)
+                .key("agent-timer-duration"),
+        )
+        .child(components::forms::field_label("Message (optional)"))
+        .child(
+            TextInput::new(&form.message)
+                .placeholder("Check the deploy window")
+                .label("Message")
+                .width(None)
+                .height(sz::BTN_DEFAULT)
+                .on_edit(|st: &mut AppState| {
+                    if let Some(ProjectAction::AgentTimer(form)) = st.shell.project_action.as_mut() {
+                        &mut form.message
+                    } else {
+                        unreachable!()
+                    }
+                })
+                .on_submit(|st: &mut AppState, _| st.submit_sidebar_agent_timer())
+                .build(k)
+                .key("agent-timer-message"),
+        )
+        .children(error);
+    let footer = row()
+        .gap(8.0)
+        .child(components::forms::compact_secondary_button(
+            "Cancel",
+            form.busy,
+            |st: &mut AppState| st.close_project_action(),
+            k,
+        ))
+        .child(components::forms::compact_primary_button(
+            "Set timer",
+            form.busy || !valid,
+            |st: &mut AppState| st.submit_sidebar_agent_timer(),
+            k,
+        ));
+    components::modal_dialog(
+        "agent-timer-dialog",
+        "Set timer",
+        Some(format!(
+            "Calls {} back after the delay with your message.",
+            form.session_label
+        )),
+        true,
+        width,
+        body,
+        Some(footer),
+        |st: &mut AppState| st.close_project_action(),
+        k,
+        layer,
+    );
+}
+
 /// `ProjectHomePanel.vue` page links: compact `h-7` chips under the switcher.
 fn page_links(s: &AppState) -> El {
     let c = theme::c();
@@ -835,7 +1006,15 @@ fn page_links(s: &AppState) -> El {
 fn threads_header(s: &AppState, k: &Kit, layer: &mut Vec<El>, title: &str) -> El {
     let c = theme::c();
     let pressed = s.nav.sidebar.only_waiting;
-    let waiting = s.sidebar_waiting_count();
+    let waiting = if s.nav.sidebar.all_agents {
+        let scope = visible_sidebar_scope(s);
+        AppState::family_roots(&scope)
+            .into_iter()
+            .filter(|root| !root.is_snoozed() && AppState::family_waiting(&scope, root))
+            .count()
+    } else {
+        s.sidebar_waiting_count()
+    };
 
     let mut needs = row()
         .key("sb-needs-you")
@@ -930,6 +1109,36 @@ pub fn view_options(
         )
         .child(icon(&icons::CHEVRON_DOWN, 14.0).color(c.text_muted.alpha(0.6)));
 
+    if prefix == "m" {
+        // Phones show the same options in a bottom drawer, mounted by the phone shell.
+        return trigger;
+    }
+    let body = col()
+        .key(format!("{prefix}-vo-body"))
+        .w_full()
+        .gap(1.0)
+        .children(view_options_rows(s, prefix, false));
+
+    crate::components::overlay::popover(
+        format!("{prefix}-view-options-pop"),
+        trigger,
+        open,
+        |st: &mut AppState| st.close_sidebar_view_options(),
+    )
+        .placement(Placement::BottomStart)
+        .gutter(4.0)
+        .width(256.0)
+        .padding(4.0)
+        .surface_fill(c.popover)
+        .backdrop_blur(0.0)
+        .label("View options")
+        .child(body)
+        .build(k, layer)
+}
+
+/// View-options rows shared by the desktop popover and the phone bottom drawer.
+fn view_options_rows(s: &AppState, prefix: &'static str, mobile: bool) -> Vec<El> {
+    let c = theme::c();
     let item = |option: SidebarViewOption,
                 key: &'static str,
                 glyph: &'static rune::Icon,
@@ -938,12 +1147,12 @@ pub fn view_options(
         let on = s.sidebar_view_option(option);
         row()
             .key(format!("{prefix}-vo-{key}"))
-            .role("menuitemcheckbox")
+            .role(if mobile { "button" } else { "menuitemcheckbox" })
             .label(label)
             .checked(on)
             .focusable(true)
             .w_full()
-            .h(32.0)
+            .h(if mobile { 44.0 } else { 32.0 })
             .pl(if indent { 32.0 } else { 8.0 })
             .pr(8.0)
             .gap(8.0)
@@ -951,6 +1160,7 @@ pub fn view_options(
             .center_y()
             .fill(Color::TRANSPARENT)
             .hover_fill(c.muted.alpha(0.60))
+            .press_fill(c.row_active)
             .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                 // `SidebarList.vue` slides rows a new sort or grouping moves; anything else lands.
                 tx.instant();
@@ -970,9 +1180,9 @@ pub fn view_options(
             .children(on.then(|| icon(&icons::CHECK, 14.0).color(c.primary)))
     };
     let threads = s.nav.sidebar.all_agents || (prefix == "m" && s.active_project().is_none());
-    let mut body = col().key(format!("{prefix}-vo-body")).w_full().gap(1.0);
+    let mut rows = Vec::new();
     if threads {
-        body = body.child(item(
+        rows.push(item(
             SidebarViewOption::GroupByDay,
             "day",
             &icons::CALENDAR_CLOCK,
@@ -980,7 +1190,7 @@ pub fn view_options(
             false,
         ));
         if s.nav.sidebar.group_by_day {
-            body = body.child(item(
+            rows.push(item(
                 SidebarViewOption::GroupByProject,
                 "project",
                 &icons::FOLDERS,
@@ -989,37 +1199,32 @@ pub fn view_options(
             ));
         }
     }
-    body = body
-        .child(item(
-            SidebarViewOption::SortByActivity,
-            "sort",
-            &icons::ARROW_DOWN,
-            "Sort by recent activity",
-            false,
-        ))
-        .child(item(
-            SidebarViewOption::HideWorking,
-            "hide-working",
-            &icons::CIRCLE_SLASH,
-            "Hide working",
-            false,
-        ));
+    rows.push(item(
+        SidebarViewOption::SortByActivity,
+        "sort",
+        &icons::ARROW_DOWN,
+        "Sort by recent activity",
+        false,
+    ));
+    rows.push(item(
+        SidebarViewOption::HideWorking,
+        "hide-working",
+        &icons::CIRCLE_SLASH,
+        "Hide working",
+        false,
+    ));
+    rows
+}
 
-    crate::components::overlay::popover(
-        format!("{prefix}-view-options-pop"),
-        trigger,
-        open,
+/// The phone's view options drawer (`SidebarViewOptions.vue` as a bottom sheet).
+pub(super) fn view_options_sheet(s: &AppState, bottom_pad: f32) -> El {
+    components::bottom_sheet(
+        "m-view-options",
+        "View options",
+        bottom_pad,
         |st: &mut AppState| st.close_sidebar_view_options(),
+        view_options_rows(s, "m", true),
     )
-        .placement(Placement::BottomStart)
-        .gutter(4.0)
-        .width(256.0)
-        .padding(4.0)
-        .surface_fill(c.popover)
-        .backdrop_blur(0.0)
-        .label("View options")
-        .child(body)
-        .build(k, layer)
 }
 
 /// A project sub-heading inside a day (Then by project): compact logo and name.
@@ -1621,6 +1826,7 @@ fn member_row(
     let lit = selected || holds_selection;
     let dimmed = path.is_some_and(|p| !p.iter().any(|id| id == &sess.id));
     let id = sess.id.clone();
+    let menu_id = sess.id.clone();
     let close_id = sess.id.clone();
     let working = matches!(own, "working" | "thinking")
         || below
@@ -1666,6 +1872,11 @@ fn member_row(
         .on_focus_change({
             let id = id.clone();
             move |st: &mut AppState, focused, tx| st.thread_intent(&id, focused, tx)
+        })
+        .on_secondary_press_local(move |st: &mut AppState, ev, _| {
+            // Touch holds (Android tablets) get the bottom drawer; a mouse or pen keeps the
+            // desktop menu at the pointer. Rune cancels the row press on a hold.
+            st.open_sidebar_session_menu(&menu_id, ev.window(), ev.touch());
         })
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
@@ -1808,6 +2019,7 @@ fn session_row(
     let family_selected = path.is_some_and(|p| p.iter().any(|id| in_family(id)));
     let selected = selected_self || (folded && family_selected);
     let id = sess.id.clone();
+    let menu_id = sess.id.clone();
     let close_id = sess.id.clone();
     let waiting = session_waiting(sess);
     let own = row_activity(sess);
@@ -1968,6 +2180,11 @@ fn session_row(
             let id = id.clone();
             move |st: &mut AppState, focused, tx| st.thread_intent(&id, focused, tx)
         })
+        .on_secondary_press_local(move |st: &mut AppState, ev, _| {
+            // Touch holds (Android tablets) get the bottom drawer; a mouse or pen keeps the
+            // desktop menu at the pointer. Rune cancels the row press on a hold.
+            st.open_sidebar_session_menu(&menu_id, ev.window(), ev.touch());
+        })
         .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
             tx.instant();
             st.select_session(&id);
@@ -2123,7 +2340,7 @@ fn list_rows(s: &AppState, scope: &[&SessionEntry], all: bool) -> Vec<String> {
 }
 
 pub(crate) fn agent_list_order(s: &AppState) -> AgentListOrder {
-    let desktop = list_rows(s, &s.sidebar_scope(), s.nav.sidebar.all_agents);
+    let desktop = list_rows(s, &visible_sidebar_scope(s), s.nav.sidebar.all_agents);
     // `mobile::threads_section`: with no project open the phone lists every project's agents.
     let phone = if s.nav.sidebar.all_agents || s.active_project().is_some() {
         Vec::new()
@@ -2132,7 +2349,11 @@ pub(crate) fn agent_list_order(s: &AppState) -> AgentListOrder {
         let scope: Vec<&SessionEntry> = s
             .sessions
             .iter()
-            .filter(|x| !hidden.contains(&x.id) && !s.project_snoozed(&x.project_id))
+            .filter(|x| {
+                !hidden.contains(&x.id)
+                    && !s.project_snoozed(&x.project_id)
+                    && s.project_shown_in_threads(&x.project_id)
+            })
             .collect();
         list_rows(s, &scope, true)
     };
@@ -2170,10 +2391,19 @@ pub(crate) fn animate_agent_reorder(before: &AgentListOrder, s: &AppState, tx: &
 
 /// The Agents list: project families, or All agents by day; "Needs you" narrows it to the
 /// families waiting on the user (leaving out snoozed ones), each with its tree.
+/// The sessions the sidebar lists, leaving out projects switched off in Threads.
+fn visible_sidebar_scope(s: &AppState) -> Vec<&SessionEntry> {
+    let mut scope = s.sidebar_scope();
+    if s.nav.sidebar.all_agents {
+        scope.retain(|sess| s.project_shown_in_threads(&sess.project_id));
+    }
+    scope
+}
+
 fn agents_list(s: &AppState) -> El {
     let c = theme::c();
     let view = &s.nav.sidebar;
-    let scope = s.sidebar_scope();
+    let scope = visible_sidebar_scope(s);
 
     let mut list = col().key("sb-sessions")
         .animated_changes().growth(rune::GrowthSpec::default())
@@ -2406,6 +2636,338 @@ mod tests {
             !rt.state.nav.sidebar.view_options_open,
             "Escape closes the menu"
         );
+    }
+
+    fn right_click(rt: &mut Runtime<AppState>, key: &str) {
+        let [x, y, w, h] = find(rt, key).unwrap_or_else(|| panic!("{key}")).target;
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        rt.secondary_down(x + w * 0.5, y + h * 0.5);
+        rt.secondary_up(x + w * 0.5, y + h * 0.5);
+        settle(rt);
+    }
+
+    #[test]
+    fn desktop_row_context_menu_actions_keep_selection_and_dismiss_cleanly() {
+        use crate::state::shell::ConfirmAction;
+
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.shell.sidebar_mode = SidebarMode::Projects;
+        state.nav.sidebar.folded_families.insert("sess_rune_spike".into());
+        let clipboard = rune::clipboard::memory();
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(false, 1.0));
+        rt.use_clipboard(&clipboard);
+        rt.on_key = Some(crate::app_on_key);
+        settle(&mut rt);
+        let selected = rt.state.selected_session_id.clone();
+        let tab = rt.state.tab;
+
+        right_click(&mut rt, "sess-sess_rune_spike");
+        assert!(rt.state.shell.sidebar_menu.is_some(), "right-click opens the row menu");
+        assert_eq!(rt.state.selected_session_id, selected, "opening a menu never selects");
+        assert_eq!(rt.state.tab, tab);
+        for key in [
+            "sb-ctx-rename",
+            "sb-ctx-snooze",
+            "sb-ctx-timer",
+            "sb-ctx-members",
+            "sb-ctx-copy-id",
+            "sb-ctx-close",
+        ] {
+            let r = find(&rt, key).unwrap_or_else(|| panic!("{key} in the row menu")).target;
+            assert!(inside(r, 1280.0, 800.0), "{key} inside the desktop viewport: {r:?}");
+        }
+        tap(&mut rt, "sb-ctx-copy-id");
+        assert_eq!(clipboard.text().unwrap().as_str(), "agent_1");
+        assert!(rt.state.shell.sidebar_menu.is_none(), "choosing an item closes the menu");
+        assert_eq!(rt.state.selected_session_id, selected);
+
+        // Hide subagents here folds the family without selecting it.
+        right_click(&mut rt, "sess-sess_rune_spike");
+        assert!(find(&rt, "sess-sess_review").is_some(), "family is open");
+        tap(&mut rt, "sb-ctx-members");
+        assert!(find(&rt, "sess-sess_review").is_none(), "subagents folded from the menu");
+        assert_eq!(rt.state.selected_session_id, selected);
+        rt.update(|s, _| {
+            s.nav.sidebar.folded_families.insert("sess_rune_spike".into());
+        });
+        settle(&mut rt);
+
+        // A subagent row has the same actions; Close asks first and leaves selection alone.
+        right_click(&mut rt, "sess-sess_review");
+        assert!(find(&rt, "sb-ctx-rename").is_some());
+        assert!(find(&rt, "sb-ctx-members").is_none(), "a leaf subagent has no members action");
+        tap(&mut rt, "sb-ctx-close");
+        assert!(rt.state.shell.sidebar_menu.is_none());
+        assert_eq!(rt.state.selected_session_id, selected);
+        match &rt.state.shell.confirm {
+            Some(crate::state::shell::ConfirmDialog {
+                action: ConfirmAction::CloseSession { session_id, .. },
+                ..
+            }) => assert_eq!(session_id, "sess_review"),
+            other => panic!("expected close confirmation, got {other:?}"),
+        }
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        settle(&mut rt);
+        assert!(rt.state.shell.confirm.is_none(), "Escape cancels the close confirmation");
+        assert_eq!(rt.state.selected_session_id, selected);
+
+        // Escape closes the menu and returns focus to its row; outside presses dismiss too.
+        tap(&mut rt, "sess-sess_review");
+        settle(&mut rt);
+        let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+        assert_eq!(focused.as_deref(), Some("sess-sess_review"));
+        rt.key(KeyEvent { key: Key::ContextMenu, mods: Mods::default() });
+        settle(&mut rt);
+        assert!(rt.state.shell.sidebar_menu.is_some(), "the Menu key opens the focused row's menu");
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        settle(&mut rt);
+        assert!(rt.state.shell.sidebar_menu.is_none());
+        let focused = rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key);
+        assert_eq!(focused.as_deref(), Some("sess-sess_review"), "focus returns to the row");
+
+        let after_menu = rt.state.selected_session_id.clone();
+        right_click(&mut rt, "sess-sess_review");
+        assert!(rt.state.shell.sidebar_menu.is_some());
+        rt.pointer_down(700.0, 500.0);
+        rt.pointer_up(700.0, 500.0);
+        settle(&mut rt);
+        assert!(rt.state.shell.sidebar_menu.is_none(), "outside press dismisses the menu");
+        assert_eq!(rt.state.selected_session_id, after_menu);
+    }
+
+    #[test]
+    fn row_snooze_timer_and_stale_or_remote_targets() {
+        use crate::state::shell::{ConfirmAction, ProjectAction, SidebarMenuTarget};
+
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.shell.sidebar_mode = SidebarMode::Projects;
+        state.nav.sidebar.folded_families.insert("sess_rune_spike".into());
+        let clipboard = rune::clipboard::memory();
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(false, 1.0));
+        rt.use_clipboard(&clipboard);
+        rt.on_key = Some(crate::app_on_key);
+        settle(&mut rt);
+
+        // Set timer asks in a dialog and validates its duration inline.
+        right_click(&mut rt, "sess-sess_review");
+        tap(&mut rt, "sb-ctx-timer");
+        assert!(rt.state.shell.sidebar_menu.is_none());
+        assert!(find(&rt, "agent-timer-duration").is_some());
+        rt.state.submit_sidebar_agent_timer();
+        settle(&mut rt);
+        assert!(find(&rt, "agent-timer-duration").is_some(), "a bad duration keeps the dialog open");
+        if let Some(ProjectAction::AgentTimer(form)) = rt.state.shell.project_action.as_mut() {
+            form.duration.replace_text("5m");
+            form.message.replace_text("Check the build");
+        }
+        rt.state.submit_sidebar_agent_timer();
+        settle(&mut rt);
+        assert!(rt.state.shell.project_action.is_none(), "demo timer closes the prompt");
+
+        // A prompt left open over a replaced record refuses to submit.
+        right_click(&mut rt, "sess-sess_review");
+        tap(&mut rt, "sb-ctx-timer");
+        if let Some(ProjectAction::AgentTimer(form)) = rt.state.shell.project_action.as_mut() {
+            form.duration.replace_text("1m");
+        }
+        rt.update(|s, _| {
+            if let Some(sess) = s.sessions.iter_mut().find(|s| s.id == "sess_review") {
+                sess.process_id = "agent_other".into();
+            }
+        });
+        rt.state.submit_sidebar_agent_timer();
+        assert!(matches!(rt.state.shell.project_action, Some(ProjectAction::AgentTimer(_))));
+        if let Some(ProjectAction::AgentTimer(form)) = rt.state.shell.project_action.as_ref() {
+            assert!(form.error.as_deref().unwrap_or("").contains("no longer available"));
+        }
+        rt.state.close_project_action();
+        rt.update(|s, _| {
+            if let Some(sess) = s.sessions.iter_mut().find(|s| s.id == "sess_review") {
+                sess.process_id = "agent_3".into();
+            }
+        });
+        settle(&mut rt);
+
+        // Snooze sleeps the agent and offers Wake next time.
+        right_click(&mut rt, "sess-sess_review");
+        tap(&mut rt, "sb-ctx-snooze");
+        assert!(find(&rt, "agent-snooze-reminder").is_some());
+        if let Some(ProjectAction::AgentSnooze(form)) = rt.state.shell.project_action.as_mut() {
+            form.reminder.replace_text("After lunch");
+        }
+        rt.state.submit_sidebar_agent_snooze();
+        settle(&mut rt);
+        assert!(rt.state.shell.project_action.is_none());
+        let review = rt.state.sessions.iter().find(|s| s.id == "sess_review").unwrap();
+        assert!(review.is_snoozed());
+        assert_eq!(review.snooze.as_ref().and_then(|s| s.reminder.as_deref()), Some("After lunch"));
+        right_click(&mut rt, "sess-sess_review");
+        assert!(find(&rt, "sb-ctx-wake").is_some(), "snoozed rows offer Wake");
+        tap(&mut rt, "sb-ctx-wake");
+        assert!(!rt.state.sessions.iter().find(|s| s.id == "sess_review").unwrap().is_snoozed());
+
+        // A stale menu is built from the row's snapshot, but its action refuses a replaced target.
+        right_click(&mut rt, "sess-sess_review");
+        rt.update(|s, _| {
+            if let Some(sess) = s.sessions.iter_mut().find(|s| s.id == "sess_review") {
+                sess.process_id = "agent_replaced".into();
+            }
+        });
+        settle(&mut rt);
+        tap(&mut rt, "sb-ctx-copy-id");
+        assert!(clipboard.text().is_none(), "a replaced process is never copied");
+        assert!(rt.state.shell.sidebar_menu.is_none());
+        right_click(&mut rt, "sess-sess_review");
+        rt.update(|s, _| {
+            if let Some(sess) = s.sessions.iter_mut().find(|s| s.id == "sess_review") {
+                sess.process_id = "agent_replaced_again".into();
+            }
+        });
+        settle(&mut rt);
+        tap(&mut rt, "sb-ctx-close");
+        assert!(rt.state.shell.confirm.is_none(), "a replaced session is never closed");
+        right_click(&mut rt, "sess-sess_review");
+        rt.update(|s, _| {
+            if let Some(sess) = s.sessions.iter_mut().find(|s| s.id == "sess_review") {
+                sess.process_id = "agent_replaced_third".into();
+            }
+        });
+        settle(&mut rt);
+        tap(&mut rt, "sb-ctx-rename");
+        assert!(!rt.state.nav.palette.open, "a replaced row never opens rename");
+
+        // Remote sessions keep identity-safe actions and omit unrelayed snooze/wake.
+        rt.update(|s, _| {
+            s.nav.sidebar.all_agents = true;
+            let target = s
+                .open_sidebar_session_menu(
+                    "sess_mobile",
+                    rune::PointerPress { x: 20.0, y: 20.0 },
+                    false,
+                );
+            assert!(target);
+        });
+        settle(&mut rt);
+        let menu = rt.state.shell.sidebar_menu.clone().unwrap();
+        assert!(matches!(&menu.target, SidebarMenuTarget::Session { process_id, host: Some(host), .. } if process_id == "mac-studio:agent_9" && host == "mac-studio"));
+        assert!(find(&rt, "sb-ctx-rename").is_some());
+        assert!(find(&rt, "sb-ctx-copy-id").is_some());
+        assert!(find(&rt, "sb-ctx-close").is_some());
+        assert!(find(&rt, "sb-ctx-snooze").is_none() && find(&rt, "sb-ctx-wake").is_none());
+        assert!(find(&rt, "sb-ctx-timer").is_some());
+        let surface = find(&rt, "sb-ctx-menu").expect("menu surface");
+        assert!(surface.target[2] > 0.0 && surface.target[3] > 0.0);
+        rt.state.close_sidebar_menu();
+        settle(&mut rt);
+        // Copy keeps the host-qualified id intact.
+        rt.update(|s, _| {
+            s.open_sidebar_session_menu(
+                "sess_mobile",
+                rune::PointerPress { x: 20.0, y: 20.0 },
+                false,
+            );
+        });
+        settle(&mut rt);
+        tap(&mut rt, "sb-ctx-copy-id");
+        assert_eq!(clipboard.text().unwrap().as_str(), "mac-studio:agent_9");
+        rt.update(|s, _| {
+            s.open_sidebar_session_menu(
+                "sess_mobile",
+                rune::PointerPress { x: 20.0, y: 20.0 },
+                false,
+            );
+        });
+        settle(&mut rt);
+        tap(&mut rt, "sb-ctx-close");
+        match &rt.state.shell.confirm {
+            Some(crate::state::shell::ConfirmDialog {
+                action: ConfirmAction::CloseSession { host: Some(host), .. },
+                ..
+            }) => assert_eq!(host, "mac-studio", "confirmation pins the remote host"),
+            other => panic!("expected remote close confirmation, got {other:?}"),
+        }
+        rt.state.cancel_confirm();
+        settle(&mut rt);
+        // A stale remote target cannot be woken or snoozed either.
+        assert!(!rt.state.wake_sidebar_session(&menu.target));
+        rt.update(|s, _| {
+            let mut remote = menu.target.clone();
+            if let SidebarMenuTarget::Session { host, .. } = &mut remote {
+                *host = None;
+            }
+            assert!(!s.wake_sidebar_session(&remote), "identity includes the host");
+        });
+    }
+
+    #[test]
+    fn project_context_menu_hides_threads_and_copies_the_path() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.shell.sidebar_mode = SidebarMode::Projects;
+        let clipboard = rune::clipboard::memory();
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(false, 1.0));
+        rt.use_clipboard(&clipboard);
+        rt.on_key = Some(crate::app_on_key);
+        settle(&mut rt);
+        let selected = rt.state.selected_project_id.clone();
+
+        right_click(&mut rt, "sb-proj-toggle");
+        assert!(rt.state.shell.sidebar_menu.is_some());
+        for key in [
+            "sb-ctx-new-conversation",
+            "sb-ctx-toggle-threads",
+            "sb-ctx-project-rename",
+            "sb-ctx-project-logo",
+            "sb-ctx-project-snooze",
+            "sb-ctx-copy-path",
+            "sb-ctx-project-remove",
+        ] {
+            assert!(find(&rt, key).is_some(), "{key} in the project menu");
+        }
+        tap(&mut rt, "sb-ctx-copy-path");
+        assert_eq!(clipboard.text().unwrap().as_str(), "~/Dev/patterm-desktop");
+        assert!(rt.state.shell.sidebar_menu.is_none());
+
+        right_click(&mut rt, "sb-proj-toggle");
+        tap(&mut rt, "sb-ctx-toggle-threads");
+        assert_eq!(rt.state.selected_project_id, selected, "hiding does not change selection");
+        assert!(!rt.state.project_shown_in_threads("proj_patterm"));
+        rt.update(|s, _| s.choose_sidebar_mode(SidebarMode::Threads));
+        settle(&mut rt);
+        assert!(find(&rt, "sess-sess_rune_spike").is_none(), "hidden project leaves Threads");
+        assert!(find(&rt, "sess-sess_mobile").is_some(), "other projects stay");
+        rt.update(|s, _| {
+            s.toggle_project_shown_in_threads("proj_patterm");
+        });
+        settle(&mut rt);
+        assert!(find(&rt, "sess-sess_rune_spike").is_some());
+
+        // A project row's Remove opens the existing confirmation, not an immediate delete.
+        rt.update(|s, _| s.choose_sidebar_mode(SidebarMode::Projects));
+        settle(&mut rt);
+        right_click(&mut rt, "sb-proj-toggle");
+        tap(&mut rt, "sb-ctx-project-remove");
+        assert!(matches!(
+            rt.state.shell.project_action,
+            Some(crate::state::shell::ProjectAction::Remove(_))
+        ));
+        assert!(rt.state.projects.iter().any(|p| p.id == "proj_patterm"));
+
+        // A paired host's project omits unrelayed snooze/wake but keeps safe actions.
+        rt.state.cancel_confirm();
+        rt.state.close_project_action();
+        rt.update(|s, _| {
+            s.select_project("proj_rune");
+        });
+        settle(&mut rt);
+        right_click(&mut rt, "sb-proj-toggle");
+        assert!(find(&rt, "sb-ctx-project-snooze").is_none());
+        assert!(find(&rt, "sb-ctx-project-wake").is_none());
+        assert!(find(&rt, "sb-ctx-project-rename").is_some());
+        assert!(find(&rt, "sb-ctx-copy-path").is_some());
+        assert!(find(&rt, "sb-ctx-project-remove").is_some());
     }
 
     #[test]
@@ -2941,6 +3503,467 @@ mod tests {
 
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SidebarMenuActionKind {
+    Rename,
+    Snooze,
+    Wake,
+    Timer,
+    ToggleMembers,
+    CopyProcessId,
+    Close,
+    NewConversation,
+    ToggleThreads,
+    ProjectRename,
+    ProjectLogo,
+    ProjectSnooze,
+    ProjectWake,
+    ProjectRemove,
+    CopyPath,
+}
+
+#[derive(Clone)]
+pub(super) struct SidebarMenuAction {
+    pub key: &'static str,
+    pub label: String,
+    pub icon: &'static rune::Icon,
+    pub danger: bool,
+    pub disabled: bool,
+    pub separator_before: bool,
+    pub target: SidebarMenuTarget,
+    pub kind: SidebarMenuActionKind,
+}
+
+fn sidebar_menu_action(
+    target: &SidebarMenuTarget,
+    key: &'static str,
+    label: impl Into<String>,
+    icon: &'static rune::Icon,
+    kind: SidebarMenuActionKind,
+) -> SidebarMenuAction {
+    SidebarMenuAction {
+        key,
+        label: label.into(),
+        icon,
+        danger: false,
+        disabled: false,
+        separator_before: false,
+        target: target.clone(),
+        kind,
+    }
+}
+
+/// The actions a sidebar row offers, matching Vue's `SidebarItemMenu` and
+/// `ProjectContextMenu` where this client has the action. Remote snooze/wake routes are not
+/// relayed, so paired hosts do not offer them.
+pub(super) fn sidebar_menu_actions(s: &AppState, menu: &SidebarContextMenu) -> Vec<SidebarMenuAction> {
+    let target = &menu.target;
+    let mut actions = Vec::new();
+    match target {
+        SidebarMenuTarget::Session {
+            process_id,
+            host,
+            snoozed,
+            ended,
+            members,
+            members_shown,
+            ..
+        } => {
+            actions.push(sidebar_menu_action(
+                target,
+                "sb-ctx-rename",
+                "Rename",
+                &icons::PENCIL,
+                SidebarMenuActionKind::Rename,
+            ));
+            if host.is_none() {
+                if *snoozed {
+                    actions.push(sidebar_menu_action(
+                        target,
+                        "sb-ctx-wake",
+                        "Wake",
+                        &icons::ROTATE_CW,
+                        SidebarMenuActionKind::Wake,
+                    ));
+                } else {
+                    let mut snooze = sidebar_menu_action(
+                        target,
+                        "sb-ctx-snooze",
+                        "Snooze…",
+                        &icons::MOON,
+                        SidebarMenuActionKind::Snooze,
+                    );
+                    snooze.disabled = *ended;
+                    actions.push(snooze);
+                }
+            }
+            let mut timer = sidebar_menu_action(
+                target,
+                "sb-ctx-timer",
+                "Set timer",
+                &icons::TIMER,
+                SidebarMenuActionKind::Timer,
+            );
+            timer.disabled = process_id.is_empty() || *ended;
+            actions.push(timer);
+            if *members > 0 {
+                actions.push(sidebar_menu_action(
+                    target,
+                    "sb-ctx-members",
+                    if *members_shown {
+                        "Hide subagents here"
+                    } else {
+                        "Show subagents here"
+                    },
+                    &icons::LIST_TREE,
+                    SidebarMenuActionKind::ToggleMembers,
+                ));
+            }
+            let mut copy = sidebar_menu_action(
+                target,
+                "sb-ctx-copy-id",
+                "Copy process ID",
+                &icons::COPY,
+                SidebarMenuActionKind::CopyProcessId,
+            );
+            copy.disabled = process_id.is_empty();
+            actions.push(copy);
+            let mut close = sidebar_menu_action(
+                target,
+                "sb-ctx-close",
+                "Close",
+                &icons::CLOSE,
+                SidebarMenuActionKind::Close,
+            );
+            close.danger = true;
+            close.separator_before = true;
+            actions.push(close);
+        }
+        SidebarMenuTarget::Process { process_id, .. } => {
+            actions.push(sidebar_menu_action(
+                target,
+                "sb-ctx-rename",
+                "Rename",
+                &icons::PENCIL,
+                SidebarMenuActionKind::Rename,
+            ));
+            let mut copy = sidebar_menu_action(
+                target,
+                "sb-ctx-copy-id",
+                "Copy process ID",
+                &icons::COPY,
+                SidebarMenuActionKind::CopyProcessId,
+            );
+            copy.disabled = process_id.is_empty();
+            actions.push(copy);
+            let mut close = sidebar_menu_action(
+                target,
+                "sb-ctx-close",
+                "Close",
+                &icons::CLOSE,
+                SidebarMenuActionKind::Close,
+            );
+            close.danger = true;
+            close.separator_before = true;
+            actions.push(close);
+        }
+        SidebarMenuTarget::Project {
+            project_id,
+            host,
+            personal,
+            snoozed,
+            ..
+        } => {
+            actions.push(sidebar_menu_action(
+                target,
+                "sb-ctx-new-conversation",
+                "New conversation",
+                &icons::MESSAGE_SQUARE_PLUS,
+                SidebarMenuActionKind::NewConversation,
+            ));
+            let shown = s.project_shown_in_threads(project_id);
+            actions.push(sidebar_menu_action(
+                target,
+                "sb-ctx-toggle-threads",
+                if shown { "Hide from Threads" } else { "Show in Threads" },
+                if shown { &icons::CIRCLE_SLASH } else { &icons::FOLDERS },
+                SidebarMenuActionKind::ToggleThreads,
+            ));
+            let mut rename = sidebar_menu_action(
+                target,
+                "sb-ctx-project-rename",
+                "Rename…",
+                &icons::PENCIL,
+                SidebarMenuActionKind::ProjectRename,
+            );
+            rename.separator_before = true;
+            actions.push(rename);
+            actions.push(sidebar_menu_action(
+                target,
+                "sb-ctx-project-logo",
+                "Change logo…",
+                &icons::IMAGE,
+                SidebarMenuActionKind::ProjectLogo,
+            ));
+            if host.is_none() {
+                if *snoozed {
+                    actions.push(sidebar_menu_action(
+                        target,
+                        "sb-ctx-project-wake",
+                        "Wake",
+                        &icons::ROTATE_CW,
+                        SidebarMenuActionKind::ProjectWake,
+                    ));
+                } else {
+                    actions.push(sidebar_menu_action(
+                        target,
+                        "sb-ctx-project-snooze",
+                        "Snooze…",
+                        &icons::MOON,
+                        SidebarMenuActionKind::ProjectSnooze,
+                    ));
+                }
+            }
+            actions.push(sidebar_menu_action(
+                target,
+                "sb-ctx-copy-path",
+                "Copy path",
+                &icons::COPY,
+                SidebarMenuActionKind::CopyPath,
+            ));
+            if !*personal {
+                let mut remove = sidebar_menu_action(
+                    target,
+                    "sb-ctx-project-remove",
+                    "Remove…",
+                    &icons::TRASH_2,
+                    SidebarMenuActionKind::ProjectRemove,
+                );
+                remove.danger = true;
+                remove.separator_before = true;
+                actions.push(remove);
+            }
+        }
+    }
+    actions
+}
+
+/// Run one context action against the identity it captured. A stale or replaced record does
+/// nothing, so a menu left open over a workbench update cannot act on another row.
+pub(super) fn apply_sidebar_menu_action(
+    st: &mut AppState,
+    action: &SidebarMenuAction,
+    tx: &mut rune::Tx,
+) {
+    if action.disabled {
+        return;
+    }
+    st.close_sidebar_menu();
+    tx.instant();
+    if !st.sidebar_target_valid(&action.target) {
+        return;
+    }
+    let target = action.target.clone();
+    match action.kind {
+        SidebarMenuActionKind::Rename => match &target {
+            SidebarMenuTarget::Session { session_id, .. } => {
+                st.open_agent_rename(session_id);
+            }
+            SidebarMenuTarget::Process { process_id, .. } => {
+                st.open_process_rename(process_id);
+            }
+            SidebarMenuTarget::Project { .. } => {}
+        },
+        SidebarMenuActionKind::Snooze => {
+            st.open_sidebar_agent_snooze(target);
+        }
+        SidebarMenuActionKind::Wake => {
+            st.wake_sidebar_session(&target);
+        }
+        SidebarMenuActionKind::Timer => {
+            st.open_sidebar_agent_timer(target);
+        }
+        SidebarMenuActionKind::ToggleMembers => {
+            if let SidebarMenuTarget::Session { session_id, .. } = &target {
+                st.toggle_family(session_id);
+            }
+        }
+        SidebarMenuActionKind::CopyProcessId => match &target {
+            SidebarMenuTarget::Session { process_id, .. }
+            | SidebarMenuTarget::Process { process_id, .. }
+                if !process_id.is_empty() =>
+            {
+                tx.copy(process_id.clone());
+            }
+            _ => {}
+        },
+        SidebarMenuActionKind::Close => match &target {
+            SidebarMenuTarget::Session { session_id, .. } => st.ask_close_session(session_id),
+            SidebarMenuTarget::Process { process_id, .. } => st.ask_close_process(process_id),
+            SidebarMenuTarget::Project { .. } => {}
+        },
+        SidebarMenuActionKind::NewConversation => {
+            if let SidebarMenuTarget::Project { project_id, .. } = &target {
+                if st.selected_project_id.as_deref() != Some(project_id.as_str()) {
+                    st.select_project(project_id);
+                }
+                st.open_new_conversation();
+            }
+        }
+        SidebarMenuActionKind::ToggleThreads => {
+            if let SidebarMenuTarget::Project { project_id, .. } = &target {
+                st.toggle_project_shown_in_threads(project_id);
+            }
+        }
+        SidebarMenuActionKind::ProjectRename => {
+            if let SidebarMenuTarget::Project { project_id, .. } = &target {
+                st.open_project_rename(project_id);
+            }
+        }
+        SidebarMenuActionKind::ProjectLogo => {
+            if let SidebarMenuTarget::Project { project_id, .. } = &target {
+                st.open_project_logo(project_id);
+            }
+        }
+        SidebarMenuActionKind::ProjectSnooze => {
+            if let SidebarMenuTarget::Project { project_id, .. } = &target
+                && target.host().is_none()
+            {
+                st.open_project_snooze(project_id);
+            }
+        }
+        SidebarMenuActionKind::ProjectWake => {
+            if let SidebarMenuTarget::Project { project_id, .. } = &target
+                && target.host().is_none()
+            {
+                st.wake_project(project_id);
+            }
+        }
+        SidebarMenuActionKind::ProjectRemove => {
+            if let SidebarMenuTarget::Project { project_id, .. } = &target {
+                st.open_project_remove(project_id);
+            }
+        }
+        SidebarMenuActionKind::CopyPath => {
+            if let SidebarMenuTarget::Project { path, .. } = &target {
+                tx.copy(path.clone());
+            }
+        }
+    }
+}
+
+fn sidebar_menu_focus_key(target: &SidebarMenuTarget) -> String {
+    match target {
+        SidebarMenuTarget::Session { session_id, .. } => format!("sess-{session_id}"),
+        SidebarMenuTarget::Process { process_id, .. } => format!("m-term-{process_id}"),
+        SidebarMenuTarget::Project { .. } => "sb-proj-toggle".into(),
+    }
+}
+
+/// The desktop right-click menu (also opened by the Menu key and Shift+F10 on a focused row).
+fn desktop_context_menu(
+    s: &AppState,
+    menu: &SidebarContextMenu,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let c = theme::c();
+    let mut built = context_menu("sb-ctx", el().w(0.0).h(0.0), Some(menu.point))
+        .label("Row actions")
+        .min_width(208.0)
+        .surface_fill(c.popover)
+        .backdrop_blur(0.0)
+        .focus_return(sidebar_menu_focus_key(&menu.target))
+        .on_close(|st: &mut AppState| st.close_sidebar_menu());
+    for action in sidebar_menu_actions(s, menu) {
+        if action.separator_before {
+            built = built.separator();
+        }
+        let picked = action.clone();
+        built = built.item(
+            MenuItem::new(action.label.clone())
+                .key(action.key)
+                .icon(action.icon)
+                .danger(action.danger)
+                .disabled(action.disabled)
+                .on_select_tx(move |st: &mut AppState, tx: &mut rune::Tx| {
+                    apply_sidebar_menu_action(st, &picked, tx);
+                }),
+        );
+    }
+    built.build(k, layer)
+}
+
+fn sidebar_menu_sheet_row(action: &SidebarMenuAction) -> El {
+    let c = theme::c();
+    let tone = if action.danger { c.danger } else { c.primary };
+    let mut row_el = row()
+        .key(action.key)
+        .role("button")
+        .label(action.label.clone())
+        .focusable(true)
+        .w_full()
+        .min_h(sz::PHONE_ROW_H)
+        .px(12.0)
+        .gap(12.0)
+        .radius(r::LG)
+        .center_y()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(c.row_hover)
+        .press_fill(c.row_active)
+        .child(
+            icon(action.icon, 18.0).color(if action.danger {
+                c.danger
+            } else {
+                c.text_muted
+            }),
+        )
+        .child(
+            text(action.label.clone())
+                .font(TextStyle::new(15.0, 400.0).lh(20.0))
+                .color(tone)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    if action.disabled {
+        row_el = row_el.disabled(true).opacity(0.5);
+    } else {
+        let picked = action.clone();
+        row_el = row_el.on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+            apply_sidebar_menu_action(st, &picked, tx);
+        });
+    }
+    row_el
+}
+
+/// The phone (and touch tablet) row drawer with the same actions as the desktop context menu.
+pub(super) fn sidebar_menu_sheet(s: &AppState, bottom_pad: f32) -> Option<El> {
+    let menu = s.shell.sidebar_menu.as_ref()?;
+    let c = theme::c();
+    let mut rows = Vec::new();
+    for action in sidebar_menu_actions(s, menu) {
+        if action.separator_before {
+            rows.push(
+                el().key(format!("sb-ctx-sep-{}", action.key))
+                    .w_full()
+                    .my(6.0)
+                    .h(1.0)
+                    .fill(c.border_shell)
+                    .a11y_hidden(),
+            );
+        }
+        rows.push(sidebar_menu_sheet_row(&action));
+    }
+    Some(components::bottom_sheet(
+        "sb-ctx",
+        menu.target.label(),
+        bottom_pad,
+        |st: &mut AppState| st.close_sidebar_menu(),
+        rows,
+    ))
+}
+
 fn project_item(
     key: &'static str,
     glyph: &'static rune::Icon,
@@ -2979,6 +4002,7 @@ pub(super) fn project_actions(s: &AppState, mobile: bool) -> El {
     let project_id = project.id.clone();
     let personal = project.kind == ProjectKind::Personal;
     let snoozed = s.project_snoozed(&project_id);
+    let remote = project.host.is_some();
     let mut body = col().w_full().gap(1.);
     let rename_id = project_id.clone();
     body = body.child(item("sb-pm-rename", &icons::PENCIL, "Rename…").on_press(
@@ -2996,24 +4020,51 @@ pub(super) fn project_actions(s: &AppState, mobile: bool) -> El {
             },
         ),
     );
-    if snoozed {
-        let wake_id = project_id.clone();
-        body = body.child(item("sb-pm-wake", &icons::ROTATE_CW, "Wake").on_press(
+    // A paired host's snooze routes are not relayed; only local projects offer sleep/wake.
+    if !remote {
+        if snoozed {
+            let wake_id = project_id.clone();
+            body = body.child(item("sb-pm-wake", &icons::ROTATE_CW, "Wake").on_press(
+                move |st: &mut AppState, tx: &mut rune::Tx| {
+                    tx.instant();
+                    st.project_menu_open = false;
+                    st.wake_project(&wake_id);
+                },
+            ));
+        } else {
+            let snooze_id = project_id.clone();
+            body = body.child(item("sb-pm-snooze", &icons::MOON, "Snooze…").on_press(
+                move |st: &mut AppState, tx: &mut rune::Tx| {
+                    tx.instant();
+                    st.open_project_snooze(&snooze_id);
+                },
+            ));
+        }
+    }
+    let shown = s.project_shown_in_threads(&project_id);
+    let threads_id = project_id.clone();
+    body = body.child(
+        item(
+            "sb-pm-threads",
+            if shown { &icons::CIRCLE_SLASH } else { &icons::FOLDERS },
+            if shown { "Hide from Threads" } else { "Show in Threads" },
+        )
+        .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+            tx.instant();
+            st.project_menu_open = false;
+            st.toggle_project_shown_in_threads(&threads_id);
+        }),
+    );
+    let path = project.path.clone();
+    body = body.child(
+        item("sb-pm-copy-path", &icons::COPY, "Copy path").on_press(
             move |st: &mut AppState, tx: &mut rune::Tx| {
                 tx.instant();
                 st.project_menu_open = false;
-                st.wake_project(&wake_id);
+                tx.copy(path.clone());
             },
-        ));
-    } else {
-        let snooze_id = project_id.clone();
-        body = body.child(item("sb-pm-snooze", &icons::MOON, "Snooze…").on_press(
-            move |st: &mut AppState, tx: &mut rune::Tx| {
-                tx.instant();
-                st.open_project_snooze(&snooze_id);
-            },
-        ));
-    }
+        ),
+    );
     if !personal {
         let remove_id = project_id.clone();
         body = body

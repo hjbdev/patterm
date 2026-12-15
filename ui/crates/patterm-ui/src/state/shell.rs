@@ -11,9 +11,9 @@ use patterm_protocol::notifications::{
     NotificationAudience, NotificationChange, NotificationKind, NotificationRecord,
     NotificationState, NotificationUnread, NotificationUrgency,
 };
-use patterm_protocol::projects::{LogoCandidate, Project};
-use patterm_protocol::snooze::{ProjectSnoozed, ProjectWoke, SnoozeProject};
-use rune::TextEdit;
+use patterm_protocol::projects::{LogoCandidate, Project, ProjectKind};
+use patterm_protocol::snooze::{AgentSnooze, ProjectSnoozed, ProjectWoke, SnoozeProject};
+use rune::{PointerPress, TextEdit};
 use rune_kit::ComboboxState;
 use serde_json::{Value, json};
 
@@ -261,10 +261,14 @@ pub enum ConfirmAction {
     CloseSession {
         session_id: String,
         process_id: String,
+        /// The host the row belonged to when confirmed; never close another host's record.
+        host: Option<String>,
         label: String,
     },
     CloseProcess {
         process_id: String,
+        /// The host the row belonged to when confirmed.
+        host: Option<String>,
         label: String,
     },
 }
@@ -312,12 +316,15 @@ fn close_delivery_unknown(error: &str) -> bool {
         || error.contains("aborted")
 }
 
-/// The one project dialog a menu has open (`ProjectActionDialogs.vue`).
+/// The one dialog a sidebar menu has open (`ProjectActionDialogs.vue`), including the
+/// agent snooze and timer prompts reached from a row's context menu.
 pub enum ProjectAction {
     Rename(ProjectRenameUi),
     Logo(ProjectLogoUi),
     Snooze(ProjectSnoozeUi),
     Remove(ProjectRemoveUi),
+    AgentSnooze(AgentSnoozeUi),
+    AgentTimer(AgentTimerUi),
 }
 
 impl ProjectAction {
@@ -327,8 +334,83 @@ impl ProjectAction {
             Self::Logo(form) => &form.project_id,
             Self::Snooze(form) => &form.project_id,
             Self::Remove(form) => &form.project_id,
+            Self::AgentSnooze(_) | Self::AgentTimer(_) => "",
         }
     }
+}
+
+/// What a sidebar row context menu was opened on. The identity captured at open (including
+/// the host it belongs to) is checked again before every action, so a stale, replaced or
+/// re-labelled row can never act on a different record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SidebarMenuTarget {
+    Session {
+        session_id: String,
+        process_id: String,
+        host: Option<String>,
+        label: String,
+        snoozed: bool,
+        ended: bool,
+        members: usize,
+        members_shown: bool,
+    },
+    Process {
+        process_id: String,
+        host: Option<String>,
+        label: String,
+    },
+    Project {
+        project_id: String,
+        host: Option<String>,
+        label: String,
+        path: String,
+        personal: bool,
+        snoozed: bool,
+    },
+}
+
+impl SidebarMenuTarget {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Session { label, .. } | Self::Process { label, .. } | Self::Project { label, .. } => label,
+        }
+    }
+
+    pub fn host(&self) -> Option<&str> {
+        match self {
+            Self::Session { host, .. } | Self::Process { host, .. } | Self::Project { host, .. } => {
+                host.as_deref()
+            }
+        }
+    }
+}
+
+/// The open sidebar row context menu: a desktop right-click menu at `point`, or the phone
+/// bottom drawer when `drawer` is set by a long press or secondary touch press.
+#[derive(Clone, Debug)]
+pub struct SidebarContextMenu {
+    pub target: SidebarMenuTarget,
+    pub point: PointerPress,
+    pub drawer: bool,
+}
+
+/// `Snooze <agent>` from a row's context menu. The optional reminder shows when it wakes.
+pub struct AgentSnoozeUi {
+    pub target: SidebarMenuTarget,
+    pub session_label: String,
+    pub reminder: TextEdit,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+/// `Set timer` from a row's context menu: a delay and an optional message for the agent.
+pub struct AgentTimerUi {
+    pub target: SidebarMenuTarget,
+    pub session_label: String,
+    pub duration: TextEdit,
+    pub message: TextEdit,
+    pub busy: bool,
+    pub error: Option<String>,
 }
 
 /// `Rename project`: changes the name Patterm shows, never the folder.
@@ -457,6 +539,11 @@ pub struct ShellUiState {
 
     /// The open project action dialog (`ProjectActionDialogs.vue`).
     pub project_action: Option<ProjectAction>,
+    /// The open sidebar row context menu or phone bottom drawer.
+    pub sidebar_menu: Option<SidebarContextMenu>,
+    /// Projects switched off in Threads from a project menu or row context menu.
+    /// Local to this UI, like Vue's `allAgents.hidden` preference.
+    pub projects_hidden_in_threads: HashSet<String>,
     /// The optimistic rename awaiting its server reply, if any.
     pending_project_rename: Option<PendingProjectRename>,
     /// Projects snoozed until a time, keyed by project id. The server holds the canonical
@@ -521,6 +608,8 @@ impl ShellUiState {
             next_close_token: 0,
             selection_epoch: 0,
             project_action: None,
+            sidebar_menu: None,
+            projects_hidden_in_threads: HashSet::new(),
             pending_project_rename: None,
             project_snoozes: HashMap::new(),
             project_dialog_id: String::new(),
@@ -655,6 +744,8 @@ impl ShellUiState {
             next_close_token: 0,
             selection_epoch: 0,
             project_action: None,
+            sidebar_menu: None,
+            projects_hidden_in_threads: HashSet::new(),
             pending_project_rename: None,
             project_snoozes: HashMap::new(),
             project_dialog_id: String::new(),
@@ -692,6 +783,8 @@ impl ShellUiState {
         self.confirm = None;
         self.pending_closes.clear();
         self.project_action = None;
+        self.sidebar_menu = None;
+        self.projects_hidden_in_threads.clear();
         self.pending_project_rename = None;
         self.project_snoozes.clear();
         self.project_dialog_id.clear();
@@ -1770,7 +1863,393 @@ impl AppState {
                 form.busy = false;
                 form.error = Some(message);
             }
+            Some(ProjectAction::AgentSnooze(form)) => {
+                form.busy = false;
+                form.error = Some(message);
+            }
+            Some(ProjectAction::AgentTimer(form)) => {
+                form.busy = false;
+                form.error = Some(message);
+            }
             None => {}
+        }
+    }
+
+    // ── Sidebar row context menu and mobile drawer ─────────────────────────
+
+    /// Open the row context menu for a session (family root or subagent).
+    pub fn open_sidebar_session_menu(
+        &mut self,
+        session_id: &str,
+        point: PointerPress,
+        drawer: bool,
+    ) -> bool {
+        let Some(sess) = self.sessions.iter().find(|s| s.id == session_id) else {
+            return false;
+        };
+        let members = self.session_descendant_count(&sess.id);
+        let target = SidebarMenuTarget::Session {
+            session_id: sess.id.clone(),
+            process_id: sess.process_id.clone(),
+            host: sess.host.clone(),
+            label: sess.title.clone(),
+            snoozed: sess.is_snoozed(),
+            ended: super::conversation::session_ended(&sess.status),
+            members,
+            members_shown: self.nav.sidebar.folded_families.contains(&sess.id),
+        };
+        self.shell.sidebar_menu = Some(SidebarContextMenu { target, point, drawer });
+        true
+    }
+
+    /// Open the row context menu for a process row.
+    pub fn open_sidebar_process_menu(
+        &mut self,
+        process_id: &str,
+        point: PointerPress,
+        drawer: bool,
+    ) -> bool {
+        let Some(process) = self.processes.iter().find(|p| p.id == process_id) else {
+            return false;
+        };
+        let target = SidebarMenuTarget::Process {
+            process_id: process.id.clone(),
+            host: process.host.clone(),
+            label: process.name.clone(),
+        };
+        self.shell.sidebar_menu = Some(SidebarContextMenu { target, point, drawer });
+        true
+    }
+
+    /// Open the row context menu for a project row.
+    pub fn open_sidebar_project_menu(
+        &mut self,
+        project_id: &str,
+        point: PointerPress,
+        drawer: bool,
+    ) -> bool {
+        let Some(project) = self.projects.iter().find(|p| p.id == project_id) else {
+            return false;
+        };
+        let target = SidebarMenuTarget::Project {
+            project_id: project.id.clone(),
+            host: project.host.clone(),
+            label: self.display_project_name(project).to_owned(),
+            path: project.path.clone(),
+            personal: project.kind == ProjectKind::Personal,
+            snoozed: self.project_snoozed(&project.id),
+        };
+        self.shell.sidebar_menu = Some(SidebarContextMenu { target, point, drawer });
+        true
+    }
+
+    pub fn close_sidebar_menu(&mut self) {
+        self.shell.sidebar_menu = None;
+    }
+
+    fn session_descendant_count(&self, parent: &str) -> usize {
+        let mut count = 0;
+        let mut stack = vec![parent.to_owned()];
+        let mut seen = HashSet::new();
+        while let Some(id) = stack.pop() {
+            for child in self
+                .sessions
+                .iter()
+                .filter(|s| s.parent_id.as_deref() == Some(id.as_str()))
+            {
+                if seen.insert(child.id.clone()) {
+                    count += 1;
+                    stack.push(child.id.clone());
+                }
+            }
+        }
+        count
+    }
+
+    /// Whether the record a context menu captured still exists with the same identity,
+    /// including its host, so a stale menu never touches another record.
+    pub(crate) fn sidebar_target_valid(&self, target: &SidebarMenuTarget) -> bool {
+        match target {
+            SidebarMenuTarget::Session {
+                session_id,
+                process_id,
+                host,
+                ..
+            } => self.sessions.iter().any(|s| {
+                &s.id == session_id && &s.process_id == process_id && &s.host == host
+            }),
+            SidebarMenuTarget::Process {
+                process_id, host, ..
+            } => self.processes.iter().any(|p| &p.id == process_id && &p.host == host),
+            SidebarMenuTarget::Project {
+                project_id, host, ..
+            } => self.projects.iter().any(|p| &p.id == project_id && &p.host == host),
+        }
+    }
+
+    pub(crate) fn sidebar_target_session(&self, target: &SidebarMenuTarget) -> Option<&SessionEntry> {
+        let SidebarMenuTarget::Session {
+            session_id,
+            process_id,
+            host,
+            ..
+        } = target
+        else {
+            return None;
+        };
+        self.sessions
+            .iter()
+            .find(|s| &s.id == session_id && &s.process_id == process_id && &s.host == host)
+    }
+
+    /// `projectShown(allAgents, id)`: whether a project's agents list in Threads.
+    pub fn project_shown_in_threads(&self, project_id: &str) -> bool {
+        !self.shell.projects_hidden_in_threads.contains(project_id)
+    }
+
+    pub fn toggle_project_shown_in_threads(&mut self, project_id: &str) -> bool {
+        if self.shell.projects_hidden_in_threads.remove(project_id) {
+            true
+        } else {
+            self.shell.projects_hidden_in_threads.insert(project_id.to_owned());
+            false
+        }
+    }
+
+    /// Wake one snoozed agent by its captured identity. Remote snooze routes are not relayed,
+    /// so only this host's agents are woken.
+    pub fn wake_sidebar_session(&mut self, target: &SidebarMenuTarget) -> bool {
+        let SidebarMenuTarget::Session {
+            process_id, host, ..
+        } = target
+        else {
+            return false;
+        };
+        if host.is_some() || process_id.is_empty() {
+            return false;
+        }
+        let Some(sess) = self.sidebar_target_session(target) else {
+            return false;
+        };
+        if !sess.is_snoozed() {
+            return false;
+        }
+        match self.conn {
+            ConnState::Live => {
+                let Some(net) = self.net.clone() else {
+                    return false;
+                };
+                net.send(NetCommand::HttpDelete {
+                    id: format!("sidebar_wake:{}", super::uuid::new_v4()),
+                    path: format!(
+                        "/api/processes/{}/snooze",
+                        super::url_encode_component(process_id)
+                    ),
+                });
+            }
+            ConnState::Demo => {}
+            _ => return false,
+        }
+        if let SidebarMenuTarget::Session { session_id, .. } = target
+            && let Some(sess) = self.sessions.iter_mut().find(|s| &s.id == session_id)
+        {
+            sess.snooze = None;
+        }
+        true
+    }
+
+    /// Open `Snooze <agent>` for a captured session row.
+    pub fn open_sidebar_agent_snooze(&mut self, target: SidebarMenuTarget) -> bool {
+        let SidebarMenuTarget::Session {
+            process_id,
+            host,
+            label,
+            ended,
+            ..
+        } = &target
+        else {
+            return false;
+        };
+        let session_label = label.clone();
+        if host.is_some() || process_id.is_empty() || *ended || !self.sidebar_target_valid(&target) {
+            return false;
+        }
+        if self
+            .sidebar_target_session(&target)
+            .is_some_and(|s| super::conversation::session_ended(&s.status) || s.is_snoozed())
+        {
+            return false;
+        }
+        self.close_project_action();
+        self.shell.project_dialog_id = super::uuid::new_v4();
+        self.shell.project_action = Some(ProjectAction::AgentSnooze(AgentSnoozeUi {
+            target,
+            session_label,
+            reminder: TextEdit::new(""),
+            busy: false,
+            error: None,
+        }));
+        true
+    }
+
+    pub fn submit_sidebar_agent_snooze(&mut self) {
+        let Some(ProjectAction::AgentSnooze(form)) = self.shell.project_action.as_ref() else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let target = form.target.clone();
+        let reminder = form.reminder.text.trim().to_owned();
+        let valid = self.sidebar_target_valid(&target)
+            && target.host().is_none()
+            && self
+                .sidebar_target_session(&target)
+                .is_some_and(|s| !s.process_id.is_empty() && !super::conversation::session_ended(&s.status));
+        let SidebarMenuTarget::Session {
+            session_id,
+            process_id,
+            ..
+        } = &target
+        else {
+            return;
+        };
+        if !valid {
+            if let Some(ProjectAction::AgentSnooze(form)) = self.shell.project_action.as_mut() {
+                form.error = Some("This agent is no longer available.".into());
+            }
+            return;
+        }
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else {
+                if let Some(ProjectAction::AgentSnooze(form)) = self.shell.project_action.as_mut() {
+                    form.error = Some("No connection to the server.".into());
+                }
+                return;
+            };
+            let body = if reminder.is_empty() {
+                json!({})
+            } else {
+                json!({ "reminder": reminder })
+            };
+            net.send(NetCommand::HttpPost {
+                id: format!("sidebar_snooze:{}", self.shell.project_dialog_id),
+                path: format!(
+                    "/api/processes/{}/snooze",
+                    super::url_encode_component(process_id)
+                ),
+                body: Some(body),
+            });
+            self.shell.project_action = None;
+            return;
+        }
+        if self.conn == ConnState::Demo {
+            if let Some(sess) = self.sessions.iter_mut().find(|s| &s.id == session_id) {
+                sess.snooze = Some(AgentSnooze {
+                    snoozed_at: Some(project_now().to_string()),
+                    reminder: (!reminder.is_empty()).then_some(reminder),
+                });
+            }
+            self.shell.project_action = None;
+            return;
+        }
+        if let Some(ProjectAction::AgentSnooze(form)) = self.shell.project_action.as_mut() {
+            form.error = Some("No connection to the server.".into());
+        }
+    }
+
+    /// Open `Set timer` for a captured session row. `POST /api/timers` is relayed for a paired
+    /// host's qualified owner id, so remote agents can take timers too.
+    pub fn open_sidebar_agent_timer(&mut self, target: SidebarMenuTarget) -> bool {
+        let SidebarMenuTarget::Session {
+            process_id,
+            label,
+            ended,
+            ..
+        } = &target
+        else {
+            return false;
+        };
+        let session_label = label.clone();
+        if process_id.is_empty() || *ended || !self.sidebar_target_valid(&target) {
+            return false;
+        }
+        if self
+            .sidebar_target_session(&target)
+            .is_some_and(|s| s.process_id.is_empty() || super::conversation::session_ended(&s.status))
+        {
+            return false;
+        }
+        self.close_project_action();
+        self.shell.project_dialog_id = super::uuid::new_v4();
+        self.shell.project_action = Some(ProjectAction::AgentTimer(AgentTimerUi {
+            target,
+            session_label,
+            duration: TextEdit::new(""),
+            message: TextEdit::new(""),
+            busy: false,
+            error: None,
+        }));
+        true
+    }
+
+    pub fn submit_sidebar_agent_timer(&mut self) {
+        let Some(ProjectAction::AgentTimer(form)) = self.shell.project_action.as_ref() else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let target = form.target.clone();
+        let raw = form.duration.text.trim().to_owned();
+        let message = form.message.text.trim().to_owned();
+        let Some(seconds) = parse_timer_seconds(&raw).filter(|seconds| *seconds > 0.0) else {
+            if let Some(ProjectAction::AgentTimer(form)) = self.shell.project_action.as_mut() {
+                form.error = Some("Enter a duration like 30s, 5m, or 1h.".into());
+            }
+            return;
+        };
+        let process_id = match &target {
+            SidebarMenuTarget::Session { process_id, .. } => process_id.clone(),
+            _ => return,
+        };
+        let valid = self.sidebar_target_valid(&target)
+            && !process_id.is_empty()
+            && self.sidebar_target_session(&target).is_some_and(|s| {
+                !s.process_id.is_empty() && !super::conversation::session_ended(&s.status)
+            });
+        if !valid {
+            if let Some(ProjectAction::AgentTimer(form)) = self.shell.project_action.as_mut() {
+                form.error = Some("This agent is no longer available.".into());
+            }
+            return;
+        }
+        if self.conn == ConnState::Live {
+            let Some(net) = self.net.clone() else {
+                if let Some(ProjectAction::AgentTimer(form)) = self.shell.project_action.as_mut() {
+                    form.error = Some("No connection to the server.".into());
+                }
+                return;
+            };
+            let mut body = json!({ "seconds": seconds, "owner_process_id": process_id });
+            if !message.is_empty() {
+                body["label"] = Value::String(message.clone());
+                body["body"] = Value::String(message);
+            }
+            net.send(NetCommand::HttpPost {
+                id: format!("sidebar_timer:{}", self.shell.project_dialog_id),
+                path: "/api/timers".into(),
+                body: Some(body),
+            });
+            self.shell.project_action = None;
+            return;
+        }
+        if self.conn == ConnState::Demo {
+            self.shell.project_action = None;
+            return;
+        }
+        if let Some(ProjectAction::AgentTimer(form)) = self.shell.project_action.as_mut() {
+            form.error = Some("No connection to the server.".into());
         }
     }
 
@@ -1785,6 +2264,7 @@ impl AppState {
             action: ConfirmAction::CloseSession {
                 session_id: sess.id.clone(),
                 process_id: sess.process_id.clone(),
+                host: sess.host.clone(),
                 label: sess.title.clone(),
             },
         });
@@ -1800,6 +2280,7 @@ impl AppState {
             confirm_label: "Close process".into(),
             action: ConfirmAction::CloseProcess {
                 process_id: proc.id.clone(),
+                host: proc.host.clone(),
                 label: proc.name.clone(),
             },
         });
@@ -1822,6 +2303,7 @@ impl AppState {
             ConfirmAction::CloseSession {
                 session_id,
                 process_id,
+                host,
                 ..
             } => {
                 // Refuse stale, replaced or disconnected targets before the unsubscribe
@@ -1832,7 +2314,7 @@ impl AppState {
                     && self
                         .sessions
                         .iter()
-                        .any(|s| s.id == session_id && s.process_id == process_id);
+                        .any(|s| s.id == session_id && s.process_id == process_id && s.host == host);
                 if !valid {
                     return;
                 }
@@ -1859,11 +2341,18 @@ impl AppState {
                 optimistic = Some((session_id, process_id.clone()));
                 process_id
             }
-            ConfirmAction::CloseProcess { process_id, .. } => {
+            ConfirmAction::CloseProcess {
+                process_id,
+                host,
+                ..
+            } => {
                 let valid = self.conn == ConnState::Live
                     && self.net.is_some()
                     && !process_id.is_empty()
-                    && self.processes.iter().any(|p| p.id == process_id);
+                    && self
+                        .processes
+                        .iter()
+                        .any(|p| p.id == process_id && p.host == host);
                 if !valid {
                     return;
                 }
@@ -2808,7 +3297,9 @@ impl AppState {
             .sessions
             .iter()
             .filter(|sess| {
-                !hidden.contains(&sess.id) && !self.project_snoozed(&sess.project_id)
+                !hidden.contains(&sess.id)
+                    && !self.project_snoozed(&sess.project_id)
+                    && self.project_shown_in_threads(&sess.project_id)
             })
             .collect();
         Self::family_roots(&scope)
@@ -3399,6 +3890,27 @@ fn parse_logo_candidates(value: &Value) -> Option<Vec<LogoCandidate>> {
             })
         })
         .collect()
+}
+
+/// Durations for the sidebar's timer prompt: `30s`, `5m`, `1.5h`, `250ms`, or a bare
+/// number of seconds, matching the palette's `parseDurationSeconds`.
+pub(crate) fn parse_timer_seconds(value: &str) -> Option<f64> {
+    let value = value.trim().to_ascii_lowercase();
+    let (amount, unit) = match value.find(|c: char| !c.is_ascii_digit() && c != '.') {
+        Some(at) => (&value[..at], &value[at..]),
+        None => (value.as_str(), ""),
+    };
+    let amount: f64 = amount.parse().ok()?;
+    if !amount.is_finite() {
+        return None;
+    }
+    match unit.trim() {
+        "" | "s" => Some(amount),
+        "ms" => Some(amount / 1000.0),
+        "m" => Some(amount * 60.0),
+        "h" => Some(amount * 3600.0),
+        _ => None,
+    }
 }
 
 pub(crate) fn project_now() -> jiff::Timestamp {
