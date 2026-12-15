@@ -10,7 +10,7 @@ use crate::state::AppState;
 /// - Working/thinking: monochrome 16px rotating comet ring (`#FAFAFA` over `#D4D4D8 @ 22%`)
 /// - Permission/question: warning `?` glyph (`#F6A823`)
 /// - Error: destructive `×` glyph (`#F87171`)
-/// - Closing: primary `✓` glyph (`#FAFAFA`)
+/// - Closing: `foreground/75` `✓` glyph (`font-mono text-sm leading-none`), Vue `CLOSING_MARK`
 /// - Dead (a stopped agent kept for its subagents): muted circle-slash (`DEAD_MARK`)
 /// - Idle: monochrome 16px hollow ring (`#D4D4D8 @ 22%`): a 14px circle with a 1.25px stroke,
 ///   as `StatusRing.vue`'s mask draws it.
@@ -24,7 +24,16 @@ pub fn status_dot(activity: &str) -> El {
             .looping(LoopSpec::rotation(1.1)),
         "permission" | "question" => icon(&icons::QUESTION_MARK, 16.0).color(p.warning),
         "error" => icon(&icons::CLOSE, 16.0).color(p.danger),
-        "closing" => icon(&icons::CHECK, 14.0).color(p.primary),
+        "closing" => row()
+            .w(14.0)
+            .h(14.0)
+            .center()
+            .child(
+                text("✓")
+                    .font(rune::TextStyle::new(14.0, 400.0).mono().lh(14.0))
+                    .color(p.primary.alpha(0.75))
+                    .single_line(),
+            ),
         "dead" => icon(&icons::CIRCLE_SLASH, 16.0).color(p.text_muted),
         _ => el()
             .w(IDLE_RING_D)

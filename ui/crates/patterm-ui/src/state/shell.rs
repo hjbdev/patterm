@@ -1003,11 +1003,29 @@ fn window_focused() -> bool {
     true
 }
 
-/// Whether an agent row needs the user.
+/// Whether an agent asks for real input: a permission or a question.
+pub fn session_awaiting_input(sess: &SessionEntry) -> bool {
+    sess.asking.is_some() || matches!(sess.activity.as_str(), "permission" | "question")
+}
+
+/// Whether an agent needs the user in the sidebar: real input or a close request.
 pub fn session_waiting(sess: &SessionEntry) -> bool {
-    sess.close_request.is_some()
-        || sess.asking.is_some()
-        || matches!(sess.activity.as_str(), "permission" | "question")
+    sess.close_request.is_some() || session_awaiting_input(sess)
+}
+
+/// Vue `sessionAttention`: real input, error, stopped, or ready to close.
+pub fn session_attention(sess: &SessionEntry) -> bool {
+    session_waiting(sess)
+        || sess.activity == "error"
+        || crate::state::conversation::session_ended(&sess.status)
+}
+
+/// Vue `projectOverview.ts` `agentState`: real input, error or stopped. A
+/// ready-to-close agent is idle for project summaries and logos.
+pub fn session_project_waiting(sess: &SessionEntry) -> bool {
+    session_awaiting_input(sess)
+        || sess.activity == "error"
+        || crate::state::conversation::session_ended(&sess.status)
 }
 
 impl AppState {
@@ -2789,15 +2807,54 @@ impl AppState {
         self.shell.sidebar_collapsed = !self.shell.sidebar_collapsed;
     }
 
-    /// Families waiting on the user across every project (the Threads rail badge).
+    /// Families waiting on the user across shown projects (the Threads rail badge).
     pub fn threads_waiting_count(&self) -> usize {
         let hidden = self.closing_sessions();
-        self.sessions
+        let scope: Vec<&SessionEntry> = self
+            .sessions
             .iter()
             .filter(|sess| {
-                !hidden.contains(&sess.id) && !sess.is_snoozed() && session_waiting(sess)
+                !hidden.contains(&sess.id) && !self.project_snoozed(&sess.project_id)
             })
+            .collect();
+        Self::family_roots(&scope)
+            .into_iter()
+            .filter(|root| !root.is_snoozed() && Self::family_waiting(&scope, root))
             .count()
+    }
+
+    /// Project-overview waiting families for the phone Threads tab badge:
+    /// real input, error or stopped, never a ready-to-close agent alone.
+    pub fn phone_waiting_count(&self) -> usize {
+        let hidden = self.closing_sessions();
+        let mut waiting = 0;
+        for project in &self.projects {
+            if self.project_snoozed(&project.id) {
+                continue;
+            }
+            let scope: Vec<&SessionEntry> = self
+                .sessions
+                .iter()
+                .filter(|sess| sess.project_id == project.id && !hidden.contains(&sess.id))
+                .collect();
+            for root in Self::family_roots(&scope) {
+                let mut stack = vec![root.id.as_str()];
+                let mut family_waiting = session_project_waiting(root);
+                while let Some(id) = stack.pop() {
+                    for member in scope
+                        .iter()
+                        .filter(|sess| sess.parent_id.as_deref() == Some(id))
+                    {
+                        family_waiting |= session_project_waiting(member);
+                        stack.push(&member.id);
+                    }
+                }
+                if family_waiting {
+                    waiting += 1;
+                }
+            }
+        }
+        waiting
     }
 
     /// The Bots rail dot: `Some(true)` amber when a bot waits on the user, `Some(false)` for an

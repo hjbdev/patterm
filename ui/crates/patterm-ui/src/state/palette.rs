@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::context::ProjectPageKind;
-use super::shell::{MobileSection, session_waiting};
+use super::shell::{MobileSection, session_attention, session_waiting};
 use super::types::SessionEntry;
 use super::{AppState, ConnState, MobileScreen, Tab, url_encode_component};
 use crate::net::NetCommand;
@@ -2797,7 +2797,7 @@ impl AppState {
     /// counting a stopped member that is kept for its subagents.
     pub fn family_waiting(scope: &[&SessionEntry], root: &SessionEntry) -> bool {
         fn needs(x: &SessionEntry) -> bool {
-            session_waiting(x) || super::conversation::session_ended(&x.status)
+            session_attention(x)
         }
         fn any_below(scope: &[&SessionEntry], id: &str) -> bool {
             scope.iter().any(|x| {

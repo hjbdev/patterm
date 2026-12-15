@@ -17,7 +17,9 @@ use crate::state::context::ProjectPageKind;
 use crate::state::palette::DayGroup;
 use crate::state::routines::AutomationStatus;
 use crate::state::settings::SettingsSection;
-use crate::state::shell::{MobileSection, session_waiting};
+use crate::state::shell::{
+    MobileSection, session_attention, session_project_waiting, session_waiting,
+};
 use crate::state::{AppState, MobileScreen, ProjectEntry, SessionEntry, Tab};
 use crate::theme::{self, icons};
 use patterm_protocol::projects::ProjectKind;
@@ -632,16 +634,16 @@ fn phone_card(key: &'static str, body: El) -> El {
 
 // ── Threads: the sidebar's family tree on a phone ─────────────────────────
 
-/// A row's own activity as the list shows it: waiting agents read as their prompt, an agent
-/// asking to close as `closing`.
+/// A row's own activity as the list shows it: an agent asking to close is `closing` even at
+/// a prompt; real input stays permission/question.
 fn row_activity(sess: &SessionEntry) -> &str {
     if crate::state::conversation::session_ended(&sess.status) {
         // `sessionPulse`: a stopped member, kept for its subagents, shows `DEAD_MARK`.
         "dead"
-    } else if session_waiting(sess) {
-        if sess.activity == "permission" { "permission" } else { "question" }
     } else if sess.close_request.is_some() {
         "closing"
+    } else if session_waiting(sess) {
+        if sess.activity == "permission" { "permission" } else { "question" }
     } else {
         sess.activity.as_str()
     }
@@ -707,7 +709,7 @@ fn row_urgency(
     if !folded {
         return s.unread_urgency(&sess.process_id);
     }
-    if below.iter().any(|x| session_waiting(x)) {
+    if session_attention(sess) || below.iter().any(|x| session_attention(x)) {
         return Some(NotificationUrgency::High);
     }
     std::iter::once(sess)
@@ -792,7 +794,7 @@ fn family_row(s: &AppState, scope: &[&SessionEntry], sess: &SessionEntry, all: b
     let members = below.len();
     let own = row_activity(sess);
     let pulse = subagent_pulse(&below);
-    let working = is_working(own) || below.iter().any(|x| is_working(&x.activity));
+    let working = is_working(own) || below.iter().any(|x| is_working(row_activity(x)));
     let in_ring = count_in_ring(own);
     let project = all
         .then(|| s.projects.iter().find(|p| p.id == sess.project_id))
@@ -973,7 +975,7 @@ fn member_row(
     let members = below.len();
     let own = row_activity(sess);
     let pulse = subagent_pulse(&below);
-    let working = is_working(own) || below.iter().any(|x| is_working(&x.activity));
+    let working = is_working(own) || below.iter().any(|x| is_working(row_activity(x)));
     let in_ring = count_in_ring(own);
     let id = sess.id.clone();
     row()
@@ -1349,14 +1351,12 @@ fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usiz
 }
 
 /// `projectOverview.ts` `agentState` folded over a project's agents for its logo's bar: any
-/// agent at a prompt or failed makes the project wait; otherwise any working agent works it.
+/// agent at a prompt, failed or stopped makes the project wait; otherwise any working agent
+/// works it. A ready-to-close agent is idle for the project summary.
 fn project_agent_state(sessions: &[&SessionEntry]) -> Option<ProjectAgentState> {
     let mut working = false;
     for sess in sessions {
-        if session_waiting(sess)
-            || sess.activity == "error"
-            || crate::state::conversation::session_ended(&sess.status)
-        {
+        if session_project_waiting(sess) {
             return Some(ProjectAgentState::Waiting);
         }
         working |= is_working(&sess.activity);
@@ -1369,13 +1369,26 @@ fn project_agent_state(sessions: &[&SessionEntry]) -> Option<ProjectAgentState> 
 /// its agent count and a chevron, in a `rounded-xl` row.
 fn project_row(s: &AppState, p: &ProjectEntry) -> El {
     let c = theme::c();
-    let sessions: Vec<&SessionEntry> = s.sessions.iter().filter(|x| x.project_id == p.id).collect();
-    let waiting = sessions.iter().filter(|x| session_waiting(x)).count();
-    let working = sessions
+    let hidden = s.closing_sessions();
+    let sessions: Vec<&SessionEntry> = s
+        .sessions
         .iter()
-        .filter(|x| !session_waiting(x) && is_working(&x.activity))
-        .count();
-    let idle = sessions.len() - waiting - working;
+        .filter(|x| x.project_id == p.id && !hidden.contains(&x.id))
+        .collect();
+    let roots = AppState::family_roots(&sessions);
+    let mut waiting = 0;
+    let mut working = 0;
+    for root in &roots {
+        let mut members = vec![*root];
+        members.extend(descendants(&sessions, &root.id));
+        let family_waiting = members.iter().any(|x| session_project_waiting(x));
+        if family_waiting {
+            waiting += 1;
+        } else if members.iter().any(|x| is_working(&x.activity)) {
+            working += 1;
+        }
+    }
+    let idle = roots.len() - waiting - working;
     let font = TextStyle::new(13.5, 400.0).lh(18.0);
     let mut summary = row().min_w(0.0).center_y();
     if sessions.is_empty() {
@@ -1901,7 +1914,7 @@ fn bottom_nav(s: &AppState, bottom_pad: f32) -> El {
             } else {
                 c.text_muted
             }),
-            s.threads_waiting_count(),
+            s.phone_waiting_count(),
             |st, tx| {
                 tx.animated();
                 st.project_menu_open = false;
@@ -2170,6 +2183,79 @@ mod tests {
         assert!(find(&rt, "mobile-nav").is_some());
         assert_eq!(rt.state.composer.text, draft);
         assert!(!rt.state.composer.focused);
+    }
+
+    #[test]
+    fn ready_to_close_shows_the_vue_tick_and_counts_on_a_phone() {
+        let mut rt = threads();
+        rt.update(|s, _| {
+            for sess in &mut s.sessions {
+                sess.close_request = None;
+                sess.asking = None;
+                sess.activity = "idle".into();
+                sess.snooze = None;
+                if crate::state::conversation::session_ended(&sess.status) || sess.status == "exited" {
+                    sess.status = "running".into();
+                }
+            }
+            let root = s.sessions.iter_mut().find(|s| s.id == "sess_rune_spike").unwrap();
+            root.close_request = Some(patterm_protocol::workbench::CloseRequestDto {
+                summary: "Done".into(),
+                requested_at: "2026-12-15T09:00:00Z".into(),
+            });
+        });
+        settle(&mut rt);
+        let c = crate::theme::c();
+        let status = find(&rt, "m-thread-status-sess_rune_spike").expect("phone root status");
+        let elements = rt.elements();
+        let tick = elements
+            .iter()
+            .find(|e| {
+                e.text.as_deref() == Some("✓")
+                    && e.rect[0] >= status.target[0] - 0.5
+                    && e.rect[1] >= status.target[1] - 0.5
+                    && e.rect[0] + e.rect[2] <= status.target[0] + status.target[2] + 0.5
+                    && e.rect[1] + e.rect[3] <= status.target[1] + status.target[3] + 0.5
+            })
+            .expect("phone ready-to-close row shows the tick");
+        let style = tick.text_style.as_ref().expect("tick style");
+        assert!((style.size - 14.0).abs() < 0.01, "{style:?}");
+        assert!(style.family.as_deref().is_some_and(|f| f.to_lowercase().contains("mono")), "{style:?}");
+        assert_eq!(tick.text_color, Some(c.primary.alpha(0.75)));
+        assert_eq!(find(&rt, "m-needs-you").unwrap().label.as_deref(), Some("Needs you, 1"));
+        assert_eq!(rt.state.phone_waiting_count(), 0, "phone tab badge skips ready-to-close");
+        assert!(find(&rt, "mobile-nav-Threads-badge").is_none());
+        assert_eq!(rt.state.threads_waiting_count(), 1, "desktop rail badge counts the family once");
+
+        // A waiting child shows the real question and the phone tab badge counts it, once.
+        rt.update(|s, _| {
+            let kid = s.sessions.iter_mut().find(|s| s.id == "sess_review").unwrap();
+            kid.activity = "question".into();
+            kid.asking = Some("Which branch?".into());
+        });
+        settle(&mut rt);
+        tap(&mut rt, "m-fam-sess_rune_spike");
+        assert_eq!(find(&rt, "m-needs-you").unwrap().label.as_deref(), Some("Needs you, 1"));
+        assert_eq!(rt.state.phone_waiting_count(), 1);
+        let badge = find(&rt, "mobile-nav-Threads-badge").expect("phone Threads badge");
+        assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("1")
+            && e.rect[0] >= badge.target[0] - 0.5
+            && e.rect[1] >= badge.target[1] - 0.5
+            && e.rect[0] + e.rect[2] <= badge.target[0] + badge.target[2] + 0.5
+            && e.rect[1] + e.rect[3] <= badge.target[1] + badge.target[3] + 0.5));
+        let child_status = find(&rt, "m-thread-status-sess_review").expect("child status");
+        let elements = rt.elements();
+        assert!(!elements.iter().any(|e| e.text.as_deref() == Some("✓")
+            && e.rect[0] >= child_status.target[0] - 0.5
+            && e.rect[1] >= child_status.target[1] - 0.5
+            && e.rect[0] + e.rect[2] <= child_status.target[0] + child_status.target[2] + 0.5
+            && e.rect[1] + e.rect[3] <= child_status.target[1] + child_status.target[3] + 0.5), "child question is not a tick");
+        let root_status = find(&rt, "m-thread-status-sess_rune_spike").expect("root status");
+        assert!(elements.iter().any(|e| e.text.as_deref() == Some("✓")
+            && e.rect[0] >= root_status.target[0] - 0.5
+            && e.rect[1] >= root_status.target[1] - 0.5
+            && e.rect[0] + e.rect[2] <= root_status.target[0] + root_status.target[2] + 0.5
+            && e.rect[1] + e.rect[3] <= root_status.target[1] + root_status.target[3] + 0.5));
     }
 
     #[test]

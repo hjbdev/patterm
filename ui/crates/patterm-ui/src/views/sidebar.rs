@@ -16,7 +16,8 @@ use crate::state::palette::{DayGroup, SidebarSection, SidebarViewOption, command
 use crate::state::settings::SettingsSection;
 use crate::state::shell::{
     ProjectAction, ProjectLogoUi, ProjectRemoveUi, ProjectRenameUi, ProjectSnoozeUi,
-    describe_project_wake, next_workday_start, session_waiting,
+    describe_project_wake, next_workday_start, session_attention, session_project_waiting,
+    session_waiting,
 };
 use crate::state::{AppState, SessionEntry, SidebarMode, Tab, sidebar_width};
 use crate::theme::{self, icons};
@@ -1320,16 +1321,16 @@ fn descendants<'a>(scope: &[&'a SessionEntry], parent: &str) -> Vec<&'a SessionE
     out
 }
 
-/// A row's own activity as the sidebar shows it (`sidebar.activity`): waiting agents read as
-/// their prompt, an agent asking to close as `closing`.
+/// A row's own activity as the sidebar shows it (`sidebar.activity` / `sessionPulse`): an
+/// agent asking to close is `closing` even at a prompt; real input stays permission/question.
 fn row_activity(sess: &SessionEntry) -> &str {
     if crate::state::conversation::session_ended(&sess.status) {
         // `sessionPulse`: a stopped member, kept for its subagents, shows `DEAD_MARK`.
         "dead"
-    } else if session_waiting(sess) {
-        if sess.activity == "permission" { "permission" } else { "question" }
     } else if sess.close_request.is_some() {
         "closing"
+    } else if session_waiting(sess) {
+        if sess.activity == "permission" { "permission" } else { "question" }
     } else {
         sess.activity.as_str()
     }
@@ -1346,10 +1347,7 @@ fn project_agent_state(s: &AppState, project_id: &str) -> Option<ProjectAgentSta
         .filter(|x| x.project_id == project_id && !hidden.contains(&x.id));
     let mut working = false;
     for sess in agents {
-        if session_waiting(sess)
-            || sess.activity == "error"
-            || crate::state::conversation::session_ended(&sess.status)
-        {
+        if session_project_waiting(sess) {
             return Some(ProjectAgentState::Waiting);
         }
         working |= matches!(sess.activity.as_str(), "working" | "thinking");
@@ -1407,7 +1405,7 @@ fn folded_urgency(
     if !folded {
         return own;
     }
-    if below.iter().any(|x| session_waiting(x)) {
+    if session_attention(sess) || below.iter().any(|x| session_attention(x)) {
         return Some(NotificationUrgency::High);
     }
     std::iter::once(sess)
@@ -1626,7 +1624,9 @@ fn member_row(
     let id = sess.id.clone();
     let close_id = sess.id.clone();
     let working = matches!(own, "working" | "thinking")
-        || below.iter().any(|x| matches!(x.activity.as_str(), "working" | "thinking"));
+        || below
+            .iter()
+            .any(|x| matches!(row_activity(x), "working" | "thinking"));
     let dot_activity = if matches!(own, "permission" | "question" | "error" | "closing" | "dead") {
         own
     } else if working {
@@ -1814,7 +1814,9 @@ fn session_row(
     let own = row_activity(sess);
     let pulse = subagent_pulse(&below);
     let working = matches!(own, "working" | "thinking")
-        || below.iter().any(|x| matches!(x.activity.as_str(), "working" | "thinking"));
+        || below
+            .iter()
+            .any(|x| matches!(row_activity(x), "working" | "thinking"));
     // Matches `countInRing` in `lib/rowActivity.ts` + `logoSlot` in `SidebarFamily.vue:157`.
     let count_in_ring = !matches!(own, "permission" | "question" | "error" | "closing" | "dead");
     let project = s
@@ -2792,6 +2794,135 @@ mod tests {
         assert!(rt.state.closing_sessions().is_empty());
         assert_eq!(rt.state.sessions.len(), 4);
         assert_eq!(rt.state.sidebar_scope().len(), 4);
+    }
+
+
+    #[test]
+    fn ready_to_close_shows_the_vue_tick_and_keeps_needs_you_counts() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.shell.sidebar_mode = SidebarMode::Projects;
+        state.nav.sidebar.all_agents = false;
+        state.selected_project_id = Some("proj_patterm".into());
+        for sess in &mut state.sessions {
+            sess.close_request = None;
+            sess.asking = None;
+            sess.activity = "idle".into();
+            sess.snooze = None;
+            if crate::state::conversation::session_ended(&sess.status)
+                || sess.status == "exited"
+            {
+                sess.status = "running".into();
+            }
+        }
+        let root = state.sessions.iter_mut().find(|s| s.id == "sess_rune_spike").unwrap();
+        root.close_request = Some(patterm_protocol::workbench::CloseRequestDto {
+            summary: "Done".into(),
+            requested_at: "2026-12-15T09:00:00Z".into(),
+        });
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(false, 1.0));
+        settle(&mut rt);
+
+        let c = crate::theme::c();
+        let status = find(&rt, "sess-lead-status-sess_rune_spike").expect("root status mark");
+        let elements = rt.elements();
+        let tick = elements
+            .iter()
+            .find(|e| {
+                e.text.as_deref() == Some("✓")
+                    && e.rect[0] >= status.target[0] - 0.5
+                    && e.rect[1] >= status.target[1] - 0.5
+                    && e.rect[0] + e.rect[2] <= status.target[0] + status.target[2] + 0.5
+                    && e.rect[1] + e.rect[3] <= status.target[1] + status.target[3] + 0.5
+            })
+            .expect("ready-to-close root shows the Vue tick glyph");
+        let style = tick.text_style.as_ref().expect("tick typography");
+        assert!((style.size - 14.0).abs() < 0.01, "tick is text-sm: {style:?}");
+        assert!(style.family.as_deref().is_some_and(|f| f.to_lowercase().contains("mono")), "tick uses mono: {style:?}");
+        assert_eq!(tick.text_color, Some(c.primary.alpha(0.75)), "foreground/75 tick");
+        assert!(find(&rt, "sess-wash-sess_rune_spike").is_none(), "ready to close is not a warning wash");
+        assert!(find(&rt, "sess-lead-status-sess_rune_spike-count").is_none(), "count moves beside the chevron");
+        assert_eq!(
+            find(&rt, "sess-fam-sess_rune_spike").unwrap().label.as_deref(),
+            Some("Show 2 subagents")
+        );
+        assert_eq!(rt.state.sidebar_waiting_count(), 1, "ready-to-close family counts once");
+        assert_eq!(rt.state.threads_waiting_count(), 1, "rail badge counts the family once");
+        assert_eq!(rt.state.phone_waiting_count(), 0, "phone project overview excludes ready-to-close");
+        assert!(find(&rt, "sb-proj-status-waiting").is_none(), "project logo stays idle for ready-to-close");
+
+        // A genuinely waiting child keeps its own question mark and makes the family still count once.
+        rt.update(|s, _| {
+            let kid = s.sessions.iter_mut().find(|s| s.id == "sess_review").unwrap();
+            kid.activity = "question".into();
+            kid.asking = Some("Which branch?".into());
+        });
+        settle(&mut rt);
+        tap(&mut rt, "sess-fam-sess_rune_spike");
+        let root_status = find(&rt, "sess-lead-status-sess_rune_spike").expect("root status");
+        let elements = rt.elements();
+        assert!(elements.iter().any(|e| e.text.as_deref() == Some("✓")
+            && e.rect[0] >= root_status.target[0] - 0.5
+            && e.rect[1] >= root_status.target[1] - 0.5
+            && e.rect[0] + e.rect[2] <= root_status.target[0] + root_status.target[2] + 0.5
+            && e.rect[1] + e.rect[3] <= root_status.target[1] + root_status.target[3] + 0.5));
+        assert!(find(&rt, "sess-wash-sess_rune_spike").is_some(), "child question washes from the end");
+        assert!(find(&rt, "sess-lead-status-sess_review").is_some());
+        let child_status = find(&rt, "sess-lead-status-sess_review").unwrap();
+        assert!(!elements.iter().any(|e| e.text.as_deref() == Some("✓")
+            && e.rect[0] >= child_status.target[0] - 0.5
+            && e.rect[1] >= child_status.target[1] - 0.5
+            && e.rect[0] + e.rect[2] <= child_status.target[0] + child_status.target[2] + 0.5
+            && e.rect[1] + e.rect[3] <= child_status.target[1] + child_status.target[3] + 0.5), "real question stays a question mark");
+        assert_eq!(rt.state.sidebar_waiting_count(), 1, "one family counts once");
+        assert_eq!(rt.state.threads_waiting_count(), 1);
+        assert_eq!(rt.state.phone_waiting_count(), 1);
+
+        // A ready-to-close child ticks without tinting the parent's count as a prompt.
+        rt.update(|s, _| {
+            let root = s.sessions.iter_mut().find(|s| s.id == "sess_rune_spike").unwrap();
+            root.close_request = None;
+            for kid in s.sessions.iter_mut().filter(|s| s.parent_id.as_deref() == Some("sess_rune_spike")) {
+                kid.activity = "idle".into();
+                kid.asking = None;
+                kid.close_request = None;
+            }
+            s.sessions.iter_mut().find(|s| s.id == "sess_review").unwrap().close_request =
+                Some(patterm_protocol::workbench::CloseRequestDto {
+                    summary: "Done".into(),
+                    requested_at: "2026-12-15T09:00:00Z".into(),
+                });
+        });
+        settle(&mut rt);
+        assert!(find(&rt, "sess-wash-sess_rune_spike").is_none(), "closing child does not count as a prompt");
+        assert_eq!(rt.state.sidebar_waiting_count(), 1);
+        assert_eq!(rt.state.threads_waiting_count(), 1);
+        assert_eq!(rt.state.phone_waiting_count(), 0);
+        let child_status = find(&rt, "sess-lead-status-sess_review").expect("child tick");
+        let elements = rt.elements();
+        assert!(elements.iter().any(|e| e.text.as_deref() == Some("✓")
+            && e.rect[0] >= child_status.target[0] - 0.5
+            && e.rect[1] >= child_status.target[1] - 0.5
+            && e.rect[0] + e.rect[2] <= child_status.target[0] + child_status.target[2] + 0.5
+            && e.rect[1] + e.rect[3] <= child_status.target[1] + child_status.target[3] + 0.5));
+
+        // Without a close request, real permission input still shows and washes as before.
+        rt.update(|s, _| {
+            let root = s.sessions.iter_mut().find(|s| s.id == "sess_rune_spike").unwrap();
+            root.activity = "permission".into();
+            root.asking = Some("Allow?".into());
+        });
+        settle(&mut rt);
+        let root_status = find(&rt, "sess-lead-status-sess_rune_spike").expect("permission mark");
+        let elements = rt.elements();
+        assert!(!elements.iter().any(|e| e.text.as_deref() == Some("✓")
+            && e.rect[0] >= root_status.target[0] - 0.5
+            && e.rect[1] >= root_status.target[1] - 0.5
+            && e.rect[0] + e.rect[2] <= root_status.target[0] + root_status.target[2] + 0.5
+            && e.rect[1] + e.rect[3] <= root_status.target[1] + root_status.target[3] + 0.5), "real permission is not a tick");
+        assert!(find(&rt, "sess-wash-sess_rune_spike").is_some());
+        assert_eq!(rt.state.sidebar_waiting_count(), 1);
+        assert_eq!(rt.state.phone_waiting_count(), 1);
     }
 
 }
