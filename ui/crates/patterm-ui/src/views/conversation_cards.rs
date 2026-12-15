@@ -14,7 +14,7 @@ use patterm_protocol::conversation::{
 };
 use patterm_protocol::notifications::CloseRequestDecision;
 use rune::{Color, El, LoopSpec, ScrollSpec, TextStyle, col, el, icon, row, spacer, text};
-use rune_kit::{Kit, TextInput};
+use rune_kit::{Kit, SelectOption, TextInput};
 
 use crate::components::forms;
 use crate::ds::{r, ty};
@@ -30,7 +30,7 @@ use crate::theme::{self, icons};
 /// Every card above the composer, in Vue's order (`IntegratedConversation.vue:14-228`):
 /// recovery → permission → questions → forms → snooze → close → held queue → reconnecting →
 /// delivery uncertain. The task shelf docks onto the composer itself ([`task_shelf`]).
-pub fn cards(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
+pub fn cards(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> Vec<El> {
     let ended = s.conversation_ended();
     let mut out = Vec::new();
     if let Some(block) = recovery_block(s, k) {
@@ -44,7 +44,7 @@ pub fn cards(s: &AppState, k: &Kit, mobile: bool) -> Vec<El> {
         out.push(crate::motion::reveal(question_card(s, k, request, mobile), 5.0));
     }
     for form in s.conversation.forms() {
-        out.push(crate::motion::reveal(form_card(s, k, form), 5.0));
+        out.push(crate::motion::reveal(form_card(s, k, form, mobile, layer), 5.0));
     }
     if !ended {
         if let Some(card) = snooze_card(s) {
@@ -1290,7 +1290,13 @@ pub fn notify_card(request: &NotifyRequest, k: &Kit) -> El {
 // Forms (`IntegratedConversation.vue:103-202`)
 // ---------------------------------------------------------------------------
 
-fn form_card(s: &AppState, k: &Kit, form: &FormRequest) -> El {
+fn form_card(
+    s: &AppState,
+    k: &Kit,
+    form: &FormRequest,
+    mobile: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let c = theme::c();
     let busy = s.conversation.is_responding(&form.id) || s.conversation.observing;
     let mut body: Vec<El> = vec![
@@ -1310,7 +1316,7 @@ fn form_card(s: &AppState, k: &Kit, form: &FormRequest) -> El {
         if !s.conversation.field_visible(form, field) {
             continue;
         }
-        body.push(form_field(s, k, form, field));
+        body.push(form_field(s, k, form, field, mobile, layer));
     }
 
     if let Some(error) = s.conversation.form_errors.get(&form.id) {
@@ -1365,7 +1371,14 @@ fn form_card(s: &AppState, k: &Kit, form: &FormRequest) -> El {
 
 /// One field: `text-xs font-medium` label with a red `*` when required, a muted description,
 /// then its control (`h-8 rounded-md border border-input px-2.5 text-sm`).
-fn form_field(s: &AppState, k: &Kit, form: &FormRequest, field: &FormField) -> El {
+fn form_field(
+    s: &AppState,
+    k: &Kit,
+    form: &FormRequest,
+    field: &FormField,
+    mobile: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let c = theme::c();
     let key = field_key(&form.id, &field.key);
     let title = field.title.clone().unwrap_or_else(|| field.key.clone());
@@ -1471,7 +1484,9 @@ fn form_field(s: &AppState, k: &Kit, form: &FormRequest, field: &FormField) -> E
             .color(c.primary)
             .wrap()
             .selectable(true),
-        _ if !field.options.is_empty() && !field.custom => form_select(s, field, &key),
+        _ if !field.options.is_empty() && !field.custom => {
+            form_select(s, field, &key, mobile, layer)
+        }
         _ => {
             let draft = s.conversation.drafts.get(&key).cloned().unwrap_or_default();
             let edit_key = key.clone();
@@ -1522,7 +1537,13 @@ fn small_check(chosen: bool) -> El {
 
 /// The native `<select>`: an `h-8` field reading `Select an answer` until chosen; its options
 /// open beneath it.
-fn form_select(s: &AppState, field: &FormField, key: &str) -> El {
+fn form_select(
+    s: &AppState,
+    field: &FormField,
+    key: &str,
+    mobile: bool,
+    layer: &mut Vec<El>,
+) -> El {
     let c = theme::c();
     let chosen = s
         .conversation
@@ -1567,7 +1588,34 @@ fn form_select(s: &AppState, field: &FormField, key: &str) -> El {
             )
             .child(icon(&icons::CHEVRONS_UP_DOWN, 12.0).color(c.text_muted.alpha(0.60))),
     );
-    if open {
+    if open && mobile {
+        let options: Vec<SelectOption> = field
+            .options
+            .iter()
+            .map(|option| SelectOption::new(option.value.clone(), option.label.clone()))
+            .collect();
+        let current = chosen.map(|option| option.value.as_str());
+        let title = field.title.clone().unwrap_or_else(|| field.key.clone());
+        let choose_key = key.to_owned();
+        let close_key = key.to_owned();
+        layer.push(crate::components::choice_sheet(
+            &format!("fselect-{key}"),
+            &title,
+            s.sheet_bottom_inset(),
+            &options,
+            current,
+            move |st: &mut AppState| {
+                if st.conversation.form_select_open.as_deref() == Some(close_key.as_str()) {
+                    st.conversation.form_select_open = None;
+                }
+            },
+            move |st: &mut AppState, value: &str, _tx: &mut rune::Tx| {
+                let key = choose_key.clone();
+                st.conversation.choose_only(&key, value);
+                st.conversation.form_select_open = None;
+            },
+        ));
+    } else if open {
         out = out.child(
             col()
                 .key(format!("fselect-list-{key}"))

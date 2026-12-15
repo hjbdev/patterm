@@ -59,6 +59,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let (w, h) = cx.window_size();
     let mobile = w < 640.0 || (cfg!(target_os = "android") && h < 480.0);
     s.startup.phone.set(Some(mobile));
+    s.sheet_bottom
+        .set(cx.safe_area()[2].max(cx.keyboard_inset()));
     let waiting = s.reconnecting() || s.starting() || s.workbench_retrying();
     if waiting && (mobile || cfg!(target_os = "android")) {
         if !s.startup.ready || s.startup.licences {
@@ -163,7 +165,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         ));
     }
     if let Some(url) = &s.link_menu {
-        layer.push(components::overlay::link_sheet(url, cx.safe_area()[2]));
+        layer.push(components::overlay::link_sheet(url, s.sheet_bottom_inset()));
         return rune_kit::root(root, layer);
     }
     // `Cmd+K` / `Ctrl+K` reaches the palette even while a text field holds focus.
@@ -236,7 +238,7 @@ fn standalone_page(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec
         Tab::Usage => (
             s.tab.standalone_title(),
             usage::header_subtitle(s),
-            usage::host_picker(s, k, layer).into_iter().collect(),
+            usage::host_picker(s, k, layer, false).into_iter().collect(),
         ),
         _ => (
             routines::header_title(s),
@@ -781,9 +783,14 @@ mod verification {
             let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
             settle(&mut rt);
 
-            let content = find_live(&rt, "conv-sel-model-content")
-                .expect("model combobox popover should be mounted");
-            assert_in_viewport(&content, vw, vh, 360.0, &format!("model combobox ({vw}x{vh})"));
+            let (content_key, max_h) = if vw < 640.0 {
+                ("conv-sel-model-sheet", 460.0)
+            } else {
+                ("conv-sel-model-content", 360.0)
+            };
+            let content = find_live(&rt, content_key)
+                .expect("model combobox picker should be mounted");
+            assert_in_viewport(&content, vw, vh, max_h, &format!("model combobox ({vw}x{vh})"));
 
             // Filter by typing "haiku" and confirm with Enter.
             send_key(&mut rt, Key::Text("haiku".into()));
@@ -1500,6 +1507,234 @@ mod verification {
         let content = find_live(&rt, "conv-sel-agent-content")
             .expect("> 6 options must automatically upgrade to searchable Combobox");
         assert_in_viewport(&content, 1280.0, 800.0, 360.0, "agent combobox");
+    }
+
+    #[test]
+    fn hero_dropdowns_use_sheets_on_phones_and_popovers_on_desktop() {
+        use patterm_protocol::harnesses::HarnessId;
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut state = AppState::demo();
+            state.open_new_conversation();
+            state.choose_launch_harness(HarnessId::Codex);
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+
+            click(&mut rt, "hero-model-trigger");
+            if vw < 640.0 {
+                let sheet = find_live(&rt, "hero-model-sheet")
+                    .unwrap_or_else(|| panic!("hero model sheet at {vw}"));
+                assert_in_viewport(&sheet, vw, vh, vh * 0.9, "hero model sheet");
+                assert!(find_live(&rt, "hero-model-content").is_none());
+                assert!(find_live(&rt, "hero-model-search").is_some());
+
+                // Backdrop dismisses; reopening lifts the content above the keyboard inset.
+                click(&mut rt, "hero-model-backdrop");
+                assert!(!rt.state.nav.launcher.model_combo.is_open());
+                assert!(find_live(&rt, "hero-model-sheet").is_none());
+                click(&mut rt, "hero-model-trigger");
+                rt.set_keyboard_inset(300.0);
+                settle(&mut rt);
+                let sheet = find_live(&rt, "hero-model-sheet").expect("sheet with keyboard inset");
+                assert_in_viewport(&sheet, vw, vh, vh, "hero model sheet with keyboard");
+                let search = find_live(&rt, "hero-model-search").expect("sheet search");
+                assert!(
+                    search.target[1] + search.target[3] <= vh - 300.0 + 0.5,
+                    "search stays above the keyboard: {:?}",
+                    search.target
+                );
+                rt.set_keyboard_inset(0.0);
+                settle(&mut rt);
+            } else {
+                let pop = find_live(&rt, "hero-model-content")
+                    .expect("desktop hero model popover");
+                assert_in_viewport(&pop, vw, vh, 360.0, "hero model popover");
+                assert!(find_live(&rt, "hero-model-sheet").is_none());
+            }
+            click(&mut rt, "hero-model-option-gpt-5.4-mini");
+            assert_eq!(
+                rt.state.launch_selection().model.as_deref(),
+                Some("gpt-5.4-mini")
+            );
+            assert!(find_live(&rt, "hero-model-sheet").is_none());
+            assert!(find_live(&rt, "hero-model-content").is_none());
+
+            click(&mut rt, "hero-thinking-trigger");
+            if vw < 640.0 {
+                assert!(find_live(&rt, "hero-thinking-sheet").is_some());
+                assert_in_viewport(
+                    &find_live(&rt, "hero-thinking-sheet").unwrap(),
+                    vw,
+                    vh,
+                    vh * 0.9,
+                    "hero thinking sheet",
+                );
+            } else {
+                assert!(find_live(&rt, "hero-thinking-content").is_some());
+            }
+            send_key(&mut rt, Key::Escape);
+            assert!(find_live(&rt, "hero-thinking-sheet").is_none());
+            assert!(find_live(&rt, "hero-thinking-content").is_none());
+        }
+    }
+
+    #[test]
+    fn new_agent_worktree_picker_uses_sheet_on_phone_and_popover_on_desktop() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut state = AppState::demo();
+            state.open_new_agent();
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            click(&mut rt, "launch-worktree-picker-trigger");
+            if vw < 640.0 {
+                let sheet = find_live(&rt, "launch-worktree-picker-sheet")
+                    .expect("worktree sheet on phone");
+                assert_in_viewport(&sheet, vw, vh, vh * 0.9, "worktree sheet");
+                assert!(find_live(&rt, "launch-worktree-picker-content").is_none());
+                send_key(&mut rt, Key::Escape);
+                assert!(
+                    rt.state.shell.new_agent_open,
+                    "Escape closes the picker sheet, not the dialog behind it"
+                );
+            } else {
+                let pop = find_live(&rt, "launch-worktree-picker-content")
+                    .expect("desktop worktree popover");
+                assert_in_viewport(&pop, vw, vh, 360.0, "worktree popover");
+                assert!(find_live(&rt, "launch-worktree-picker-sheet").is_none());
+                send_key(&mut rt, Key::Escape);
+            }
+            assert!(find_live(&rt, "launch-worktree-picker-sheet").is_none());
+            assert!(find_live(&rt, "launch-worktree-picker-content").is_none());
+        }
+    }
+
+    #[test]
+    fn form_select_uses_choice_sheet_on_phone_and_inline_menu_on_desktop() {
+        use patterm_protocol::conversation::{FormField, FormFieldType, FormOption};
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut state = AppState::demo();
+            state.tab = Tab::Conversation;
+            state.mobile_screen = MobileScreen::Detail;
+            state.conversation = ConversationUiState::demo_form();
+            state.conversation_status = "question".into();
+            if let Some(snapshot) = state.conversation.snapshot.as_mut() {
+                snapshot.permissions.clear();
+                snapshot.questions.clear();
+                snapshot.forms.truncate(1);
+                snapshot.forms[0].fields = vec![FormField {
+                    key: "mode".into(),
+                    kind: FormFieldType::String,
+                    title: Some("Mode".into()),
+                    description: None,
+                    required: true,
+                    options: vec![
+                        FormOption {
+                            value: "fast".into(),
+                            label: "Fast".into(),
+                            description: None,
+                        },
+                        FormOption {
+                            value: "careful".into(),
+                            label: "Careful".into(),
+                            description: None,
+                        },
+                    ],
+                    custom: false,
+                    placeholder: None,
+                    format: None,
+                    minimum: None,
+                    maximum: None,
+                    min_items: None,
+                    max_items: None,
+                    default_value: None,
+                    when: Vec::new(),
+                    url: None,
+                }];
+            }
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            click(&mut rt, "fselect-trigger-form_demo_1:mode");
+            if vw < 640.0 {
+                let sheet = find_live(&rt, "fselect-form_demo_1:mode-sheet")
+                    .expect("form select sheet");
+                assert_in_viewport(&sheet, vw, vh, vh * 0.9, "form select sheet");
+                assert!(find_live(&rt, "fselect-list-form_demo_1:mode").is_none());
+                click(&mut rt, "fselect-form_demo_1:mode-option-fast");
+            } else {
+                assert!(find_live(&rt, "fselect-list-form_demo_1:mode").is_some());
+                assert!(find_live(&rt, "fselect-form_demo_1:mode-sheet").is_none());
+                click(&mut rt, "fselect-opt-form_demo_1:mode-fast");
+            }
+            assert_eq!(
+                rt.state
+                    .conversation
+                    .answers
+                    .get("form_demo_1:mode")
+                    .and_then(|v| v.first())
+                    .map(String::as_str),
+                Some("fast")
+            );
+            assert!(find_live(&rt, "fselect-form_demo_1:mode-sheet").is_none());
+            assert!(find_live(&rt, "fselect-list-form_demo_1:mode").is_none());
+        }
+    }
+
+    #[test]
+    fn browser_tab_select_uses_sheet_on_phone_and_popover_on_desktop() {
+        use patterm_protocol::browser::{BrowserState, BrowserTab, ChromeInstallState};
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut state = AppState::demo();
+            state.tab = Tab::Conversation;
+            state.mobile_screen = MobileScreen::Detail;
+            state.shell.mobile_section = MobileSection::Threads;
+            let process = state.active_agent_process_id().expect("demo agent").to_owned();
+            state.browser.watched = Some(process);
+            state.browser.state = Some(BrowserState {
+                running: true,
+                headed: false,
+                version: Some("140".into()),
+                install: ChromeInstallState::Installed {
+                    version: "140".into(),
+                },
+                tabs: vec![
+                    BrowserTab {
+                        target_id: "t1".into(),
+                        url: "https://example.test/".into(),
+                        title: "Example".into(),
+                    },
+                    BrowserTab {
+                        target_id: "t2".into(),
+                        url: "about:blank".into(),
+                        title: String::new(),
+                    },
+                ],
+                active_target_id: Some("t1".into()),
+                help: None,
+            });
+            state.open_browser_peek(None);
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            click(&mut rt, "browser-tabs-trigger");
+            if vw < 640.0 {
+                let sheet = find_live(&rt, "browser-tabs-sheet")
+                    .expect("browser tabs sheet on phone");
+                assert_in_viewport(&sheet, vw, vh, vh * 0.9, "browser tabs sheet");
+                assert!(find_live(&rt, "browser-tabs-content").is_none());
+                click(&mut rt, "browser-tabs-option-t2");
+            } else {
+                let pop = find_live(&rt, "browser-tabs-content")
+                    .expect("desktop browser tabs popover");
+                assert_in_viewport(&pop, vw, vh, 320.0, "browser tabs popover");
+                assert!(find_live(&rt, "browser-tabs-sheet").is_none());
+                click(&mut rt, "browser-tabs-option-t2");
+            }
+            assert!(!rt.state.browser.tabs_select.is_open());
+            assert!(find_live(&rt, "browser-tabs-sheet").is_none());
+            assert!(find_live(&rt, "browser-tabs-content").is_none());
+        }
     }
 
     #[test]

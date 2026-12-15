@@ -46,27 +46,42 @@ pub fn header_subtitle(s: &AppState) -> Option<&'static str> {
 /// The Host select when a paired host shares its agents, then `Reports` (ghost, `h-7`)
 /// and `+ New` (primary, `h-7`) at the header's right edge (`RoutinesPage.vue`).
 pub fn header_actions(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
-    let mut actions: Vec<El> = host_picker(s, k, layer).into_iter().collect();
+    let mut actions: Vec<El> = host_picker(s, k, layer, false).into_iter().collect();
     actions.push(reports_button(s, k, false));
     actions.push(new_button(k));
     actions
 }
 
 /// This host or a connected paired host; choosing one shows its automations and reports.
-fn host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
-    components::host_picker(
-        "routines-host",
-        s,
-        ROUTINE_HOSTS,
-        &s.routines.host,
-        |st: &mut AppState| &mut st.routines.host,
-        |st: &mut AppState, host, tx: &mut rune::Tx| {
-            tx.instant();
-            st.select_routines_host(host);
-        },
-        k,
-        layer,
-    )
+fn host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>, mobile: bool) -> Option<El> {
+    let choose = |st: &mut AppState, host, tx: &mut rune::Tx| {
+        tx.instant();
+        st.select_routines_host(host);
+    };
+    if mobile {
+        components::host_picker_mobile(
+            "routines-host",
+            s,
+            ROUTINE_HOSTS,
+            &s.routines.host,
+            |st: &mut AppState| &mut st.routines.host,
+            choose,
+            k,
+            layer,
+            s.sheet_bottom_inset(),
+        )
+    } else {
+        components::host_picker(
+            "routines-host",
+            s,
+            ROUTINE_HOSTS,
+            &s.routines.host,
+            |st: &mut AppState| &mut st.routines.host,
+            choose,
+            k,
+            layer,
+        )
+    }
 }
 
 fn reports_button(s: &AppState, k: &Kit, mobile: bool) -> El {
@@ -176,7 +191,7 @@ fn mobile_toolbar(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], c.border_shell)
         .child(lead)
-        .children(host_picker(s, k, layer))
+        .children(host_picker(s, k, layer, true))
         .child(reports_button(s, k, true))
         .child(new_button(k))
 }
@@ -1753,24 +1768,45 @@ pub fn mount_dialogs(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         .and_then(|pid| s.projects.iter().find(|p| p.id == pid))
         .and_then(|p| p.host.clone());
     let mut picker_layer = Vec::new();
-    let project_picker = components::searchable_select(
-        "routine-project-picker",
-        &s.routines.project_combo,
-        &project_options,
-        |st: &mut AppState| &mut st.routines.project_combo,
-        Some(current_project),
-        "Project scope",
-        "Search projects…",
-        if mobile { 300.0 } else { 420.0 },
-        Placement::BottomStart,
-        None,
-        None,
-        |st: &mut AppState, val, _| {
-            st.routines.draft.project_id = (!val.is_empty()).then(|| val.to_owned());
-        },
-        k,
-        &mut picker_layer,
-    );
+    let choose_project = |st: &mut AppState, val: &str, _: &mut rune::Tx| {
+        st.routines.draft.project_id = (!val.is_empty()).then(|| val.to_owned());
+    };
+    let project_picker = if mobile {
+        components::searchable_select_mobile(
+            "routine-project-picker",
+            &s.routines.project_combo,
+            &project_options,
+            |st: &mut AppState| &mut st.routines.project_combo,
+            Some(current_project),
+            "Project scope",
+            "Search projects…",
+            300.0,
+            Placement::BottomStart,
+            None,
+            None,
+            choose_project,
+            k,
+            &mut picker_layer,
+            s.sheet_bottom_inset(),
+        )
+    } else {
+        components::searchable_select(
+            "routine-project-picker",
+            &s.routines.project_combo,
+            &project_options,
+            |st: &mut AppState| &mut st.routines.project_combo,
+            Some(current_project),
+            "Project scope",
+            "Search projects…",
+            420.0,
+            Placement::BottomStart,
+            None,
+            None,
+            choose_project,
+            k,
+            &mut picker_layer,
+        )
+    };
     let project_row = row()
         .w_full()
         .min_w(0.0)
@@ -2143,6 +2179,94 @@ mod tests {
             });
             settle(&mut rt);
             assert!(shows(&rt, "New automation"));
+        }
+    }
+
+    #[test]
+    fn mobile_host_and_project_pickers_open_bottom_sheets() {
+        fn tap(rt: &mut Runtime<AppState>, key: &str) {
+            let [x, y, w, h] = find(rt, key)
+                .unwrap_or_else(|| panic!("{key} not mounted"))
+                .target;
+            rt.pointer_move(x + w * 0.5, y + h * 0.5);
+            settle(rt);
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            settle(rt);
+        }
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mobile = vw < 640.0;
+            let mut state = AppState::demo();
+            state.settings.hosts = serde_json::from_value(serde_json::json!({
+                "self": { "host_id": "h_me", "name": "desk" },
+                "accepts_pairing": false, "pairing_blocked": null, "password_set": false,
+                "peers": [{
+                    "host_id": "h_work", "name": "work", "direction": "outbound", "url": null,
+                    "grant_id": null, "show_agents": true, "created_at": "2026-12-01T00:00:00Z",
+                    "last_connected_at": null, "last_error": null,
+                    "link": { "state": "connected", "error": null, "since": "2026-12-01T00:00:00Z" },
+                    "projects": [],
+                }],
+            }))
+            .ok();
+            state.mobile_screen = MobileScreen::Detail;
+            state.open_tab(Tab::Routines);
+            let mut rt = Runtime::new(state, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            tap(&mut rt, "routines-host-trigger");
+            if mobile {
+                let sheet = find(&rt, "routines-host-sheet").expect("host sheet");
+                assert!(sheet.target[0] >= -0.5 && sheet.target[0] + sheet.target[2] <= vw + 0.5
+                    && sheet.target[1] + sheet.target[3] <= vh + 0.5);
+                assert!(find(&rt, "routines-host-content").is_none());
+            } else {
+                assert!(find(&rt, "routines-host-content").is_some());
+                assert!(find(&rt, "routines-host-sheet").is_none());
+            }
+            tap(&mut rt, "routines-host-option-work");
+            assert_eq!(rt.state.routines.host.selected(), Some("work"));
+            assert!(find(&rt, "routines-host-sheet").is_none());
+            assert!(find(&rt, "routines-host-content").is_none());
+
+            let mut state = AppState::demo();
+            state.mobile_screen = MobileScreen::Detail;
+            state.open_tab(Tab::Routines);
+            state.open_new_routine();
+            let mut rt = Runtime::new(state, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            tap(&mut rt, "routine-project-picker-trigger");
+            if mobile {
+                let sheet = find(&rt, "routine-project-picker-sheet").expect("project sheet");
+                assert!(sheet.target[0] >= -0.5 && sheet.target[0] + sheet.target[2] <= vw + 0.5
+                    && sheet.target[1] + sheet.target[3] <= vh + 0.5);
+                assert!(find(&rt, "routine-project-picker-content").is_none());
+            } else {
+                assert!(find(&rt, "routine-project-picker-content").is_some());
+                assert!(find(&rt, "routine-project-picker-sheet").is_none());
+            }
+            let option_key = rt
+                .elements()
+                .into_iter()
+                .find(|e| {
+                    !e.exiting
+                        && e.key
+                            .as_deref()
+                            .is_some_and(|k| k.starts_with("routine-project-picker-option-"))
+                })
+                .and_then(|e| e.key)
+                .expect("project option");
+            let project_id = option_key
+                .trim_start_matches("routine-project-picker-option-")
+                .to_owned();
+            tap(&mut rt, &option_key);
+            assert_eq!(
+                rt.state.routines.draft.project_id.as_deref(),
+                (!project_id.is_empty()).then_some(project_id.as_str())
+            );
+            assert!(find(&rt, "routine-project-picker-sheet").is_none());
+            assert!(find(&rt, "routine-project-picker-content").is_none());
         }
     }
 

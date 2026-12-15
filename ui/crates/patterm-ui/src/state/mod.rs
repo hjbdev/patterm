@@ -179,6 +179,8 @@ pub struct AppState {
     warm: warm::Warm,
     pub startup: PhoneStartup,
     pub link_menu: Option<String>,
+    /// Safe-area bottom plus keyboard inset for mobile bottom sheets (set by `views::view`).
+    pub sheet_bottom: std::cell::Cell<f32>,
     /// An image paste the desktop shell is reading for a composer (`shell_clipboard`).
     pub shell_paste: Option<crate::shell_clipboard::Pending>,
     pub server_url: String,
@@ -308,6 +310,11 @@ impl PhoneStartup {
 }
 
 impl AppState {
+    /// Bottom inset (safe area and software keyboard) mobile bottom sheets clear.
+    pub fn sheet_bottom_inset(&self) -> f32 {
+        self.sheet_bottom.get()
+    }
+
     // Only an explicit tap may carry navigation across the first live snapshot.
     #[cfg(any(target_os = "android", test))]
     fn restore_opened_thread(&mut self) -> bool {
@@ -362,6 +369,7 @@ impl AppState {
         Self {
             startup: PhoneStartup::default(),
             link_menu: None,
+            sheet_bottom: Default::default(),
             shell_paste: None,
             server_url: default_server_url(),
             conn: ConnState::Connecting,
@@ -650,6 +658,7 @@ impl AppState {
         Self {
             startup: PhoneStartup::default(),
             link_menu: None,
+            sheet_bottom: Default::default(),
             shell_paste: None,
             server_url: default_server_url(),
             conn: ConnState::Demo,

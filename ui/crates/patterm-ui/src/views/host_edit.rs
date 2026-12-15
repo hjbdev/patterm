@@ -192,7 +192,7 @@ pub(crate) fn peer_item(
 
 #[allow(clippy::too_many_arguments)]
 fn links_area(
-    _s: &AppState,
+    s: &AppState,
     overview: &HostOverview,
     peer: &PeerHost,
     ui: Option<&PeerUi>,
@@ -242,7 +242,16 @@ fn links_area(
 
     let body = expanded.then(|| {
         links_body(
-            overview, peer, ui, busy, suggestions, roomy, mobile, k, layer,
+            overview,
+            peer,
+            ui,
+            busy,
+            suggestions,
+            roomy,
+            mobile,
+            s.sheet_bottom_inset(),
+            k,
+            layer,
         )
     });
     col()
@@ -265,6 +274,7 @@ fn links_body(
     suggestions: Vec<crate::state::host_edit::SuggestionRow<'_>>,
     roomy: bool,
     mobile: bool,
+    bottom_pad: f32,
     k: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
@@ -370,7 +380,7 @@ fn links_body(
 
     if let Some(form) = form {
         body = body.child(link_form(
-            overview, peer, ui, form, busy, roomy, mobile, k, layer,
+            overview, peer, ui, form, busy, roomy, mobile, bottom_pad, k, layer,
         ));
     } else if peer.link.state == PeerLinkState::Connected {
         let loading = ui.is_some_and(PeerUi::loading_link_form);
@@ -408,6 +418,7 @@ fn link_form(
     busy: bool,
     roomy: bool,
     mobile: bool,
+    bottom_pad: f32,
     k: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
@@ -463,67 +474,140 @@ fn link_form(
     let local_id = peer.host_id.clone();
     let local_access = peer.host_id.clone();
     let local_key = format!("settings-peer-{}-link-local", peer.host_id);
-    let local_select = components::searchable_select(
-        &local_key,
-        &form.local_combo,
-        &local_options,
-        move |st: &mut AppState| {
-            &mut st
-                .settings
-                .peer_edit
-                .peers
-                .get_mut(&local_access)
-                .and_then(|ui| ui.link_form.as_mut())
-                .expect("link form")
-                .local_combo
-        },
-        local_current.as_deref(),
-        "Project on this host",
-        "Search projects…",
-        menu_w,
-        Placement::BottomStart,
-        Some(choice_trigger(
-            local_label,
-            local_current.is_none(),
-            choice_w,
-        )),
-        None,
-        move |st: &mut AppState, value: &str, _| st.host_edit_pick_local(&local_id, value),
-        k,
-        layer,
-    );
+    let choose_local = move |st: &mut AppState, value: &str, _: &mut rune::Tx| {
+        st.host_edit_pick_local(&local_id, value);
+    };
+    let local_select = if mobile {
+        components::searchable_select_mobile(
+            &local_key,
+            &form.local_combo,
+            &local_options,
+            move |st: &mut AppState| {
+                &mut st
+                    .settings
+                    .peer_edit
+                    .peers
+                    .get_mut(&local_access)
+                    .and_then(|ui| ui.link_form.as_mut())
+                    .expect("link form")
+                    .local_combo
+            },
+            local_current.as_deref(),
+            "Project on this host",
+            "Search projects…",
+            menu_w,
+            Placement::BottomStart,
+            Some(choice_trigger(
+                local_label,
+                local_current.is_none(),
+                choice_w,
+            )),
+            None,
+            choose_local,
+            k,
+            layer,
+            bottom_pad,
+        )
+    } else {
+        components::searchable_select(
+            &local_key,
+            &form.local_combo,
+            &local_options,
+            move |st: &mut AppState| {
+                &mut st
+                    .settings
+                    .peer_edit
+                    .peers
+                    .get_mut(&local_access)
+                    .and_then(|ui| ui.link_form.as_mut())
+                    .expect("link form")
+                    .local_combo
+            },
+            local_current.as_deref(),
+            "Project on this host",
+            "Search projects…",
+            menu_w,
+            Placement::BottomStart,
+            Some(choice_trigger(
+                local_label,
+                local_current.is_none(),
+                choice_w,
+            )),
+            None,
+            choose_local,
+            k,
+            layer,
+        )
+    };
     let remote_id = peer.host_id.clone();
     let remote_access = peer.host_id.clone();
     let remote_key = format!("settings-peer-{}-link-remote", peer.host_id);
-    let remote_select = components::searchable_select(
-        &remote_key,
-        &form.remote_combo,
-        &remote_options,
-        move |st: &mut AppState| {
-            &mut st
-                .settings
-                .peer_edit
-                .peers
-                .get_mut(&remote_access)
-                .and_then(|ui| ui.link_form.as_mut())
-                .expect("link form")
-                .remote_combo
-        },
-        remote_current.as_deref(),
-        format!("Project on {}", peer.name).as_str(),
-        "Search projects…",
-        menu_w,
-        Placement::BottomStart,
-        Some(choice_trigger(
-            remote_label,
-            remote_current.is_none(),
-            choice_w,
-        )),
-        None,
-        move |st: &mut AppState, value: &str, _| st.host_edit_pick_remote(&remote_id, value),
-        k,
-        layer,
-    );
+    let remote_label_text = format!("Project on {}", peer.name);
+    let choose_remote = move |st: &mut AppState, value: &str, _: &mut rune::Tx| {
+        st.host_edit_pick_remote(&remote_id, value);
+    };
+    let remote_select = if mobile {
+        components::searchable_select_mobile(
+            &remote_key,
+            &form.remote_combo,
+            &remote_options,
+            move |st: &mut AppState| {
+                &mut st
+                    .settings
+                    .peer_edit
+                    .peers
+                    .get_mut(&remote_access)
+                    .and_then(|ui| ui.link_form.as_mut())
+                    .expect("link form")
+                    .remote_combo
+            },
+            remote_current.as_deref(),
+            remote_label_text.clone(),
+            "Search projects…",
+            menu_w,
+            Placement::BottomStart,
+            Some(choice_trigger(
+                remote_label,
+                remote_current.is_none(),
+                choice_w,
+            )),
+            None,
+            choose_remote,
+            k,
+            layer,
+            bottom_pad,
+        )
+    } else {
+        components::searchable_select(
+            &remote_key,
+            &form.remote_combo,
+            &remote_options,
+            move |st: &mut AppState| {
+                &mut st
+                    .settings
+                    .peer_edit
+                    .peers
+                    .get_mut(&remote_access)
+                    .and_then(|ui| ui.link_form.as_mut())
+                    .expect("link form")
+                    .remote_combo
+            },
+            remote_current.as_deref(),
+            remote_label_text.as_str(),
+            "Search projects…",
+            menu_w,
+            Placement::BottomStart,
+            Some(choice_trigger(
+                remote_label,
+                remote_current.is_none(),
+                choice_w,
+            )),
+            None,
+            choose_remote,
+            k,
+            layer,
+        )
+    };
 
     let choices = if side {
         row()

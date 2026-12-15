@@ -250,17 +250,37 @@ fn shown_sections(s: &AppState) -> Vec<SettingsSection> {
 
 /// `SettingsPage.vue`'s Host select: This host, each connected paired host, and the chosen
 /// host marked offline. `None` without paired hosts.
-fn settings_host_picker(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
-    components::host_picker(
-        "settings-host",
-        s,
-        HostList::Connected,
-        &s.settings.host,
-        |st: &mut AppState| &mut st.settings.host,
-        |st: &mut AppState, host, _: &mut Tx| st.settings_choose_host(host),
-        k,
-        layer,
-    )
+fn settings_host_picker(
+    s: &AppState,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    mobile: bool,
+) -> Option<El> {
+    let choose = |st: &mut AppState, host, _: &mut Tx| st.settings_choose_host(host);
+    if mobile {
+        components::host_picker_mobile(
+            "settings-host",
+            s,
+            HostList::Connected,
+            &s.settings.host,
+            |st: &mut AppState| &mut st.settings.host,
+            choose,
+            k,
+            layer,
+            s.sheet_bottom_inset(),
+        )
+    } else {
+        components::host_picker(
+            "settings-host",
+            s,
+            HostList::Connected,
+            &s.settings.host,
+            |st: &mut AppState| &mut st.settings.host,
+            choose,
+            k,
+            layer,
+        )
+    }
 }
 
 fn header(s: &AppState, mobile: bool, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -307,7 +327,7 @@ fn header(s: &AppState, mobile: bool, k: &Kit, layer: &mut Vec<El>) -> El {
             .min_w(0.0)
             .truncate(),
     )
-    .children(settings_host_picker(s, k, layer))
+    .children(settings_host_picker(s, k, layer, mobile))
     .children(conn_hint(s).map(|hint| {
         text(hint)
             .font(ty::caption())
@@ -359,7 +379,7 @@ fn nav_rail(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .fill(c.surface)
         .border_sides([0.0, 1.0, 0.0, 0.0], Color::WHITE.alpha(0.05))
         .sticky_top(0.0)
-        .children(settings_host_picker(s, k, layer))
+        .children(settings_host_picker(s, k, layer, false))
         .child(search_field(s, k))
         .child(list)
 }
@@ -1043,22 +1063,44 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
         .map(|(_, l)| *l)
         .unwrap_or("Inter");
     let ui_current = wire_name(&a.ui_font.preset);
-    let ui_select = components::searchable_select(
-        "settings-ui-font",
-        &s.settings.ui_font_combo,
-        &ui_options,
-        |st: &mut AppState| &mut st.settings.ui_font_combo,
-        Some(ui_current.as_str()),
-        "Interface font",
-        "Search fonts…",
-        trigger_w,
-        Placement::BottomEnd,
-        Some(field_trigger(ui_label, trigger_w)),
-        None,
-        |st: &mut AppState, val, _| st.settings_set_ui_font(val),
-        k,
-        layer,
-    );
+    let ui_trigger = field_trigger(ui_label, trigger_w);
+    let choose_ui_font = |st: &mut AppState, val: &str, _: &mut Tx| st.settings_set_ui_font(val);
+    let ui_select = if fit.mobile {
+        components::searchable_select_mobile(
+            "settings-ui-font",
+            &s.settings.ui_font_combo,
+            &ui_options,
+            |st: &mut AppState| &mut st.settings.ui_font_combo,
+            Some(ui_current.as_str()),
+            "Interface font",
+            "Search fonts…",
+            trigger_w,
+            Placement::BottomEnd,
+            Some(ui_trigger),
+            None,
+            choose_ui_font,
+            k,
+            layer,
+            s.sheet_bottom_inset(),
+        )
+    } else {
+        components::searchable_select(
+            "settings-ui-font",
+            &s.settings.ui_font_combo,
+            &ui_options,
+            |st: &mut AppState| &mut st.settings.ui_font_combo,
+            Some(ui_current.as_str()),
+            "Interface font",
+            "Search fonts…",
+            trigger_w,
+            Placement::BottomEnd,
+            Some(ui_trigger),
+            None,
+            choose_ui_font,
+            k,
+            layer,
+        )
+    };
     // `SettingsSection` content is `space-y-5`.
     let mut ui_col = col().w_full().gap(20.0).child(settings_row(
         "Font",
@@ -1205,22 +1247,45 @@ fn terminal_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Ve
         .map(|(_, l)| *l)
         .unwrap_or("JetBrains Mono");
     let term_current = wire_name(&a.terminal_font.preset);
-    let term_select = components::searchable_select(
-        "settings-terminal-font",
-        &s.settings.terminal_font_combo,
-        &term_options,
-        |st: &mut AppState| &mut st.settings.terminal_font_combo,
-        Some(term_current.as_str()),
-        "Terminal font",
-        "Search fonts…",
-        trigger_w,
-        Placement::BottomEnd,
-        Some(field_trigger(term_label, trigger_w)),
-        None,
-        |st: &mut AppState, val, _| st.settings_set_terminal_font(val),
-        k,
-        layer,
-    );
+    let term_trigger = field_trigger(term_label, trigger_w);
+    let choose_term_font =
+        |st: &mut AppState, val: &str, _: &mut Tx| st.settings_set_terminal_font(val);
+    let term_select = if fit.mobile {
+        components::searchable_select_mobile(
+            "settings-terminal-font",
+            &s.settings.terminal_font_combo,
+            &term_options,
+            |st: &mut AppState| &mut st.settings.terminal_font_combo,
+            Some(term_current.as_str()),
+            "Terminal font",
+            "Search fonts…",
+            trigger_w,
+            Placement::BottomEnd,
+            Some(term_trigger),
+            None,
+            choose_term_font,
+            k,
+            layer,
+            s.sheet_bottom_inset(),
+        )
+    } else {
+        components::searchable_select(
+            "settings-terminal-font",
+            &s.settings.terminal_font_combo,
+            &term_options,
+            |st: &mut AppState| &mut st.settings.terminal_font_combo,
+            Some(term_current.as_str()),
+            "Terminal font",
+            "Search fonts…",
+            trigger_w,
+            Placement::BottomEnd,
+            Some(term_trigger),
+            None,
+            choose_term_font,
+            k,
+            layer,
+        )
+    };
     let mut term_col = col().w_full().gap(20.0).child(settings_row(
         "Font",
         font_note(s.typefaces.terminal(), a.terminal_font.preset == TerminalFontPreset::Custom),
@@ -2868,29 +2933,59 @@ fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     let catalog_model = (ed.model_choice != CUSTOM_MODEL && !ed.model_choice.is_empty())
         .then_some(ed.model_choice.as_str());
     let model_options = s.settings.model_choices(harness);
-    let model_select = components::searchable_select(
-        "preset-model-select",
-        &ed.model_combo,
-        &model_options,
-        |st: &mut AppState| {
-            &mut st
-                .settings
-                .preset_editor
-                .as_mut()
-                .expect("preset editor")
-                .model_combo
-        },
-        Some(ed.model_choice.as_str()),
-        "Model",
-        "Search models…",
-        if mobile { 300.0 } else { 360.0 },
-        Placement::BottomStart,
-        None,
-        None,
-        |st: &mut AppState, value, _| st.settings_preset_model_chosen(value),
-        k,
-        layer,
-    );
+    let mut picker_layer = Vec::new();
+    let choose_model =
+        |st: &mut AppState, value: &str, _: &mut Tx| st.settings_preset_model_chosen(value);
+    let model_select = if mobile {
+        components::searchable_select_mobile(
+            "preset-model-select",
+            &ed.model_combo,
+            &model_options,
+            |st: &mut AppState| {
+                &mut st
+                    .settings
+                    .preset_editor
+                    .as_mut()
+                    .expect("preset editor")
+                    .model_combo
+            },
+            Some(ed.model_choice.as_str()),
+            "Model",
+            "Search models…",
+            300.0,
+            Placement::BottomStart,
+            None,
+            None,
+            choose_model,
+            k,
+            &mut picker_layer,
+            s.sheet_bottom_inset(),
+        )
+    } else {
+        components::searchable_select(
+            "preset-model-select",
+            &ed.model_combo,
+            &model_options,
+            |st: &mut AppState| {
+                &mut st
+                    .settings
+                    .preset_editor
+                    .as_mut()
+                    .expect("preset editor")
+                    .model_combo
+            },
+            Some(ed.model_choice.as_str()),
+            "Model",
+            "Search models…",
+            360.0,
+            Placement::BottomStart,
+            None,
+            None,
+            choose_model,
+            k,
+            &mut picker_layer,
+        )
+    };
 
     let levels = s.settings.reasoning_levels(harness, catalog_model);
     let mut reasoning_options = vec![ComboboxOption::new("", "Model default")];
@@ -2905,29 +3000,58 @@ fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             ed.reasoning.clone(),
         ));
     }
-    let reasoning_select = components::searchable_select(
-        "preset-reasoning-select",
-        &ed.reasoning_combo,
-        &reasoning_options,
-        |st: &mut AppState| {
-            &mut st
-                .settings
-                .preset_editor
-                .as_mut()
-                .expect("preset editor")
-                .reasoning_combo
-        },
-        Some(ed.reasoning.as_str()),
-        "Reasoning",
-        "Search levels…",
-        if mobile { 300.0 } else { 360.0 },
-        Placement::BottomStart,
-        None,
-        None,
-        |st: &mut AppState, value, _| st.settings_preset_reasoning_chosen(value),
-        k,
-        layer,
-    );
+    let choose_reasoning =
+        |st: &mut AppState, value: &str, _: &mut Tx| st.settings_preset_reasoning_chosen(value);
+    let reasoning_select = if mobile {
+        components::searchable_select_mobile(
+            "preset-reasoning-select",
+            &ed.reasoning_combo,
+            &reasoning_options,
+            |st: &mut AppState| {
+                &mut st
+                    .settings
+                    .preset_editor
+                    .as_mut()
+                    .expect("preset editor")
+                    .reasoning_combo
+            },
+            Some(ed.reasoning.as_str()),
+            "Reasoning",
+            "Search levels…",
+            300.0,
+            Placement::BottomStart,
+            None,
+            None,
+            choose_reasoning,
+            k,
+            &mut picker_layer,
+            s.sheet_bottom_inset(),
+        )
+    } else {
+        components::searchable_select(
+            "preset-reasoning-select",
+            &ed.reasoning_combo,
+            &reasoning_options,
+            |st: &mut AppState| {
+                &mut st
+                    .settings
+                    .preset_editor
+                    .as_mut()
+                    .expect("preset editor")
+                    .reasoning_combo
+            },
+            Some(ed.reasoning.as_str()),
+            "Reasoning",
+            "Search levels…",
+            360.0,
+            Placement::BottomStart,
+            None,
+            None,
+            choose_reasoning,
+            k,
+            &mut picker_layer,
+        )
+    };
 
     let mut speed_options = vec![
         ComboboxOption::new("", "Harness default"),
@@ -2948,29 +3072,58 @@ fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
             ed.service_tier.clone(),
         ));
     }
-    let speed_select = components::searchable_select(
-        "preset-speed-select",
-        &ed.service_tier_combo,
-        &speed_options,
-        |st: &mut AppState| {
-            &mut st
-                .settings
-                .preset_editor
-                .as_mut()
-                .expect("preset editor")
-                .service_tier_combo
-        },
-        Some(ed.service_tier.as_str()),
-        "Speed",
-        "Search speeds…",
-        if mobile { 300.0 } else { 360.0 },
-        Placement::BottomStart,
-        None,
-        None,
-        |st: &mut AppState, value, _| st.settings_preset_service_tier_chosen(value),
-        k,
-        layer,
-    );
+    let choose_speed =
+        |st: &mut AppState, value: &str, _: &mut Tx| st.settings_preset_service_tier_chosen(value);
+    let speed_select = if mobile {
+        components::searchable_select_mobile(
+            "preset-speed-select",
+            &ed.service_tier_combo,
+            &speed_options,
+            |st: &mut AppState| {
+                &mut st
+                    .settings
+                    .preset_editor
+                    .as_mut()
+                    .expect("preset editor")
+                    .service_tier_combo
+            },
+            Some(ed.service_tier.as_str()),
+            "Speed",
+            "Search speeds…",
+            300.0,
+            Placement::BottomStart,
+            None,
+            None,
+            choose_speed,
+            k,
+            &mut picker_layer,
+            s.sheet_bottom_inset(),
+        )
+    } else {
+        components::searchable_select(
+            "preset-speed-select",
+            &ed.service_tier_combo,
+            &speed_options,
+            |st: &mut AppState| {
+                &mut st
+                    .settings
+                    .preset_editor
+                    .as_mut()
+                    .expect("preset editor")
+                    .service_tier_combo
+            },
+            Some(ed.service_tier.as_str()),
+            "Speed",
+            "Search speeds…",
+            360.0,
+            Placement::BottomStart,
+            None,
+            None,
+            choose_speed,
+            k,
+            &mut picker_layer,
+        )
+    };
 
     let mut body = col().key("preset-editor").w_full().gap(14.0);
     if ed.id.is_none() {
@@ -3065,6 +3218,7 @@ fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         k,
         layer,
     );
+    layer.extend(picker_layer);
 }
 
 fn mcp_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
@@ -3564,6 +3718,98 @@ mod verification {
     }
 
     #[test]
+    fn mobile_font_and_preset_selects_open_bottom_sheets_and_desktop_keeps_popovers() {
+        fn tap(rt: &mut Runtime<AppState>, key: &str) {
+            let [x, y, w, h] = find(rt, key)
+                .unwrap_or_else(|| panic!("{key} not mounted"))
+                .target;
+            rt.pointer_move(x + w * 0.5, y + h * 0.5);
+            settle(rt);
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            settle(rt);
+        }
+        let escape = |rt: &mut Runtime<AppState>| {
+            rt.key(KeyEvent {
+                key: Key::Escape,
+                mods: Mods::default(),
+            });
+            settle(rt);
+        };
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mobile = vw < 640.0;
+            let mut s = settings_state(SettingsSection::LookAndFeel);
+            s.settings.mobile_list_open = false;
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            tap(&mut rt, "settings-ui-font-trigger");
+            let layer_key = if mobile {
+                assert!(find(&rt, "settings-ui-font-content").is_none());
+                "settings-ui-font-sheet"
+            } else {
+                assert!(find(&rt, "settings-ui-font-sheet").is_none());
+                "settings-ui-font-content"
+            };
+            within(&rt, layer_key, vw, vh);
+            let old = rt.state.settings.appearance.ui_font.preset;
+            let current = format!("settings-ui-font-option-{}", super::wire_name(&old));
+            let option_key = rt
+                .elements()
+                .into_iter()
+                .filter(|e| !e.exiting)
+                .filter_map(|e| e.key)
+                .find(|key| {
+                    key.starts_with("settings-ui-font-option-") && key != &current
+                })
+                .expect("another font option");
+            tap(&mut rt, &option_key);
+            assert_ne!(rt.state.settings.appearance.ui_font.preset, old);
+            assert!(find(&rt, "settings-ui-font-sheet").is_none());
+            assert!(find(&rt, "settings-ui-font-content").is_none());
+
+            let mut s = settings_state(SettingsSection::Terminal);
+            s.settings.mobile_list_open = false;
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            tap(&mut rt, "settings-terminal-font-trigger");
+            if mobile {
+                within(&rt, "settings-terminal-font-sheet", vw, vh);
+                assert!(find(&rt, "settings-terminal-font-content").is_none());
+            } else {
+                within(&rt, "settings-terminal-font-content", vw, vh);
+                assert!(find(&rt, "settings-terminal-font-sheet").is_none());
+            }
+            escape(&mut rt);
+            assert!(find(&rt, "settings-terminal-font-sheet").is_none());
+            assert!(find(&rt, "settings-terminal-font-content").is_none());
+
+            let mut s = settings_state(SettingsSection::Harnesses);
+            s.settings.mobile_list_open = false;
+            s.settings_edit_preset("preset_codex_fast");
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            tap(&mut rt, "preset-model-select-trigger");
+            if mobile {
+                within(&rt, "preset-model-select-sheet", vw, vh);
+                assert!(find(&rt, "preset-model-select-content").is_none());
+            } else {
+                within(&rt, "preset-model-select-content", vw, vh);
+                assert!(find(&rt, "preset-model-select-sheet").is_none());
+            }
+            escape(&mut rt);
+            assert!(
+                rt.state.settings.preset_editor.is_some(),
+                "closing the picker leaves the preset dialog open at {vw}"
+            );
+            assert!(find(&rt, "preset-model-select-sheet").is_none());
+            assert!(find(&rt, "preset-model-select-content").is_none());
+        }
+    }
+
+    #[test]
     fn live_hydration_clears_demo_settings() {
         let mut rt = Runtime::new(
             settings_state(SettingsSection::Bots),
@@ -3643,7 +3889,7 @@ mod verification {
     #[test]
     fn hosts_page_edits_pairs_at_desktop_and_phone_sizes() {
         use patterm_protocol::hosts::{HostProjects, LinkSuggestion, LinkableProject};
-        for (vw, vh) in [(1280.0, 800.0), (760.0, 800.0), (390.0, 844.0)] {
+        let seed = || {
             let mut s = settings_state(SettingsSection::Hosts);
             s.conn = crate::state::ConnState::Live;
             s.host_edit_toggle_peer("host_mac");
@@ -3693,7 +3939,10 @@ mod verification {
                 ui.projects = Some(projects);
                 ui.projects_want_form = false;
             }
-            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            s
+        };
+        for (vw, vh) in [(1280.0, 800.0), (760.0, 800.0), (390.0, 844.0)] {
+            let mut rt = Runtime::new(seed(), crate::views::view, (vw, vh), Env::new(true, 1.0));
             settle(&mut rt);
             within(&rt, "settings-peer-host_mac", vw, vh);
             within(&rt, "settings-peer-host_mac-show", vw, vh);
@@ -3713,6 +3962,46 @@ mod verification {
             within(&rt, "settings-peer-host_mac-link-remote-trigger", vw, vh);
             within(&rt, "settings-peer-host_mac-link-submit", vw, vh);
             within(&rt, "settings-peer-host_mac-link-cancel", vw, vh);
+
+            for peer_key in [
+                "settings-peer-host_mac-link-local",
+                "settings-peer-host_mac-link-remote",
+            ] {
+                let mut picker = Runtime::new(
+                    seed(),
+                    crate::views::view,
+                    (vw, vh),
+                    Env::new(true, 1.0),
+                );
+                picker.on_key = Some(crate::app_on_key);
+                settle(&mut picker);
+                picker.update(|st, _| st.host_edit_start_linking("host_mac"));
+                settle(&mut picker);
+                let trigger_key = format!("{peer_key}-trigger");
+                picker.update(|_, tx| tx.scroll_into_view(trigger_key.clone()));
+                settle(&mut picker);
+                let [x, y, w, h] = find(&picker, &trigger_key).unwrap().rect;
+                picker.pointer_move(x + w * 0.5, y + h * 0.5);
+                settle(&mut picker);
+                picker.pointer_down(x + w * 0.5, y + h * 0.5);
+                picker.pointer_up(x + w * 0.5, y + h * 0.5);
+                settle(&mut picker);
+                let (sheet_key, pop_key) = (format!("{peer_key}-sheet"), format!("{peer_key}-content"));
+                if vw < 640.0 {
+                    within(&picker, &sheet_key, vw, vh);
+                    assert!(find(&picker, &pop_key).is_none(), "no anchored picker on a phone");
+                } else {
+                    within(&picker, &pop_key, vw, vh);
+                    assert!(find(&picker, &sheet_key).is_none(), "no bottom sheet on desktop");
+                }
+                picker.key(rune::KeyEvent {
+                    key: rune::Key::Escape,
+                    mods: rune::Mods::default(),
+                });
+                settle(&mut picker);
+                assert!(find(&picker, &sheet_key).is_none() && find(&picker, &pop_key).is_none());
+                assert!(find(&picker, "settings-peer-host_mac-link-form").is_some());
+            }
 
             rt.update(|st, _| st.host_edit_ask_unlink("host_mac", "proj_0"));
             settle(&mut rt);

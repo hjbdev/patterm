@@ -31,6 +31,8 @@ use crate::views::conversation_cards::{self, compact_tokens, context_percent, us
 
 /// The `@` and `/` menus span the composer card less `inset-x-2`.
 const MENU_W: f32 = sz::CONVERSATION_MAX_W - 2.0 * 16.0 - 2.0 * 8.0;
+/// Height of the phone composer area a passive mention/command drawer clears at the bottom.
+const MENTION_SHEET_LIFT: f32 = 176.0;
 
 /// The composer column: interactive cards, the docked task shelf, the prompt card, its
 /// toolbar, and any open selector / `@` mention overlays pushed into `layer`.
@@ -43,7 +45,7 @@ pub fn region(
     still: bool,
     layer: &mut Vec<El>,
 ) -> El {
-    let cards = conversation_cards::cards(s, k, mobile);
+    let cards = conversation_cards::cards(s, k, mobile, layer);
     let mut column = col()
         .key("conv-composer-region")
         .w_full()
@@ -252,7 +254,7 @@ fn composer_card(
             continue;
         }
         toolbar = toolbar.child(
-            selector_control(s, selector, selectors_disabled, k, layer)
+            selector_control(s, selector, selectors_disabled, k, layer, mobile)
                 .min_w(0.0)
                 .shrink(),
         );
@@ -463,8 +465,16 @@ fn composer_card(
         toolbar = toolbar.child(send);
     }
 
-    mount_mention_popup(s, "conv-mentions", "conv-composer-anchor", MENU_W, k, layer);
-    mount_slash_popup(s, k, layer);
+    mount_mention_popup(
+        s,
+        "conv-mentions",
+        "conv-composer-anchor",
+        MENU_W,
+        mobile,
+        k,
+        layer,
+    );
+    mount_slash_popup(s, k, mobile, layer);
     mount_resume_picker(s, k, mobile, layer);
     if mobile && s.conversation.drawer.open {
         layer.push(super::control_drawer::view(s, k));
@@ -786,23 +796,36 @@ fn goal_chip(
         body = body.child(actions.child(action("conv-goal-clear", "Clear", "clear")));
     }
 
-    Some(
-        crate::components::overlay::popover(
-            "conv-goal",
-            chip,
-            open,
-            |st: &mut AppState| st.conversation.goal_open = false,
+    if mobile {
+        if open {
+            layer.push(components::bottom_sheet(
+                "conv-goal",
+                "Goal",
+                s.sheet_bottom_inset(),
+                |st: &mut AppState| st.conversation.goal_open = false,
+                [body],
+            ));
+        }
+        Some(chip)
+    } else {
+        Some(
+            crate::components::overlay::popover(
+                "conv-goal",
+                chip,
+                open,
+                |st: &mut AppState| st.conversation.goal_open = false,
+            )
+                .placement(Placement::TopStart)
+                .gutter(6.0)
+                .width(320.0)
+                .padding(12.0)
+                .surface_fill(c.popover)
+                .backdrop_blur(0.0)
+                .label("Goal")
+                .child(body)
+                .build(k, layer),
         )
-            .placement(Placement::TopStart)
-            .gutter(6.0)
-            .width(320.0)
-            .padding(12.0)
-            .surface_fill(c.popover)
-            .backdrop_blur(0.0)
-            .label("Goal")
-            .child(body)
-            .build(k, layer),
-    )
+    }
 }
 
 /// `ComposerWorkingBorder.vue`: while the agent works, a comet runs clockwise round the
@@ -977,6 +1000,7 @@ fn selector_control(
     disabled: bool,
     k: &Kit,
     layer: &mut Vec<El>,
+    mobile: bool,
 ) -> El {
     let key = format!("conv-sel-{}", selector.id);
     let current_label = selector
@@ -1010,29 +1034,55 @@ fn selector_control(
     let access_id = selector.id.clone();
     let choose_id = selector.id.clone();
     let current = selector.value.clone();
-    components::searchable_select(
-        key,
-        state,
-        &options,
-        move |st: &mut AppState| st.conversation.combo_mut(&access_id),
-        Some(selector.value.as_str()),
-        selector.label.clone(),
-        format!("Search {}…", selector.label.to_lowercase()),
-        sz::CONTROL_PICKER_W,
-        Placement::TopStart,
-        Some(trigger),
-        None,
-        move |st: &mut AppState, val, _| {
-            // `choose`: picking the current value only closes the menu.
-            if val == current {
-                st.conversation.close_all_pickers();
-            } else {
-                st.configure_selector(&choose_id, val);
-            }
-        },
-        k,
-        layer,
-    )
+    if mobile {
+        components::searchable_select_mobile(
+            key,
+            state,
+            &options,
+            move |st: &mut AppState| st.conversation.combo_mut(&access_id),
+            Some(selector.value.as_str()),
+            selector.label.clone(),
+            format!("Search {}…", selector.label.to_lowercase()),
+            sz::CONTROL_PICKER_W,
+            Placement::TopStart,
+            Some(trigger),
+            None,
+            move |st: &mut AppState, val, _| {
+                if val == current {
+                    st.conversation.close_all_pickers();
+                } else {
+                    st.configure_selector(&choose_id, val);
+                }
+            },
+            k,
+            layer,
+            s.sheet_bottom_inset(),
+        )
+    } else {
+        components::searchable_select(
+            key,
+            state,
+            &options,
+            move |st: &mut AppState| st.conversation.combo_mut(&access_id),
+            Some(selector.value.as_str()),
+            selector.label.clone(),
+            format!("Search {}…", selector.label.to_lowercase()),
+            sz::CONTROL_PICKER_W,
+            Placement::TopStart,
+            Some(trigger),
+            None,
+            move |st: &mut AppState, val, _| {
+                // `choose`: picking the current value only closes the menu.
+                if val == current {
+                    st.conversation.close_all_pickers();
+                } else {
+                    st.configure_selector(&choose_id, val);
+                }
+            },
+            k,
+            layer,
+        )
+    }
 }
 
 /// `mentionRuns`: the name with its matched characters in `font-semibold text-primary`.
@@ -1080,6 +1130,7 @@ pub(crate) fn mount_mention_popup(
     key: &str,
     anchor: &str,
     width: f32,
+    mobile: bool,
     k: &Kit,
     layer: &mut Vec<El>,
 ) {
@@ -1124,6 +1175,27 @@ pub(crate) fn mount_mention_popup(
             .mention_active
             .min(items.len().saturating_sub(1)),
     );
+    if mobile {
+        components::mention_popup_mobile(
+            key,
+            open,
+            items,
+            active,
+            "No matching agents, bots, or processes",
+            "Mentions",
+            s.sheet_bottom_inset() + MENTION_SHEET_LIFT,
+            |st: &mut AppState, i| st.conversation.mention_active = i,
+            |st: &mut AppState, id, _| {
+                if let Some(entry) = st.mention_candidates().into_iter().find(|e| e.id == id) {
+                    st.complete_mention(&entry.token, &entry.label);
+                }
+            },
+            |st: &mut AppState| st.dismiss_mentions(),
+            k,
+            layer,
+        );
+        return;
+    }
     components::mention_popup(
         key,
         anchor,
@@ -1146,7 +1218,7 @@ pub(crate) fn mount_mention_popup(
 
 /// Mounts the inline `/` command menu above the composer while the draft is a single
 /// leading `/query` token and the harness offers commands.
-fn mount_slash_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
+fn mount_slash_popup(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     let open = s.active_slash_query().is_some();
     let commands = if open {
         s.slash_candidates()
@@ -1168,6 +1240,23 @@ fn mount_slash_popup(s: &AppState, k: &Kit, layer: &mut Vec<El>) {
             .slash_active
             .min(items.len().saturating_sub(1)),
     );
+    if mobile {
+        components::mention_popup_mobile(
+            "conv-slash",
+            open,
+            items,
+            active,
+            "No matching commands",
+            "Commands",
+            s.sheet_bottom_inset() + MENTION_SHEET_LIFT,
+            |st: &mut AppState, i| st.conversation.slash_active = i,
+            |st: &mut AppState, name, _| st.complete_slash(name),
+            |st: &mut AppState| st.dismiss_slash(),
+            k,
+            layer,
+        );
+        return;
+    }
     components::mention_popup(
         "conv-slash",
         "conv-composer-anchor",
@@ -1797,6 +1886,101 @@ mod tests {
         let mut rt = Runtime::new(state, crate::views::view, (390.0, 844.0), Env::new(true, 1.0));
         settle(&mut rt);
         rt
+    }
+
+    #[test]
+    fn phone_slash_and_mention_menus_are_passive_bottom_drawers() {
+        let mut rt = phone("idle");
+        // Focus the composer as a phone tap does.
+        let field = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.label.as_deref() == Some("Message composer"))
+            .expect("composer field");
+        let [x, y, w, h] = field.target;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+
+        draft(&mut rt, "/co");
+        assert!(!live(&rt, "conv-slash-content"), "desktop popover is not mounted on a phone");
+        let sheet = rect(&rt, "conv-slash-sheet");
+        assert!(
+            sheet[0] >= -0.5 && sheet[0] + sheet[2] <= 390.5 && sheet[1] >= -0.5 && sheet[1] + sheet[3] <= 844.5,
+            "slash sheet stays in viewport: {sheet:?}"
+        );
+        let composer = rect(&rt, "conv-composer-card");
+        assert!(
+            sheet[1] + sheet[3] <= composer[1] + 1.0,
+            "slash drawer sits above the composer: sheet {sheet:?} composer {composer:?}"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.key.as_deref().is_some_and(|k| k.starts_with("conv-slash-option-"))),
+            "slash commands keep their option rows"
+        );
+        assert!(rt.has_focus(), "composer keeps focus while the drawer is passive");
+        press(&mut rt, Key::Down);
+        let second = rt.state.slash_candidates().into_iter().nth(1).unwrap().name;
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.composer.text, format!("/{second} "));
+        assert!(!live(&rt, "conv-slash-sheet"), "choosing closes the slash drawer");
+
+        draft(&mut rt, "@car");
+        assert!(live(&rt, "conv-mentions-sheet"), "mention drawer opens");
+        assert!(!live(&rt, "conv-mentions-content"), "no anchored mention popup on a phone");
+        let sheet = rect(&rt, "conv-mentions-sheet");
+        assert!(
+            sheet[0] >= -0.5 && sheet[0] + sheet[2] <= 390.5 && sheet[1] >= -0.5 && sheet[1] + sheet[3] <= 844.5,
+            "mention sheet stays in viewport: {sheet:?}"
+        );
+        let composer = rect(&rt, "conv-composer-card");
+        assert!(
+            sheet[1] + sheet[3] <= composer[1] + 1.0,
+            "mention drawer sits above the composer: sheet {sheet:?} composer {composer:?}"
+        );
+        assert!(rt.has_focus(), "composer keeps focus for typing while mentions show");
+        rt.set_keyboard_inset(300.0);
+        settle(&mut rt);
+        let sheet = rect(&rt, "conv-mentions-sheet");
+        let composer = rect(&rt, "conv-composer-card");
+        assert!(
+            sheet[1] >= -0.5 && sheet[1] + sheet[3] <= 844.5 && sheet[1] + sheet[3] <= composer[1] + 1.0,
+            "mention drawer clears keyboard and composer: sheet {sheet:?} composer {composer:?}"
+        );
+        rt.set_keyboard_inset(0.0);
+        settle(&mut rt);
+        press(&mut rt, Key::Escape);
+        assert!(!live(&rt, "conv-mentions-sheet"), "Escape dismisses the mention drawer");
+        assert_eq!(rt.state.composer.text, "@car", "Escape keeps the draft");
+
+        draft(&mut rt, "@");
+        assert!(live(&rt, "conv-mentions-sheet"));
+        let backdrop = rect(&rt, "conv-mentions-backdrop");
+        rt.pointer_down(backdrop[0] + 8.0, backdrop[1] + 8.0);
+        rt.pointer_up(backdrop[0] + 8.0, backdrop[1] + 8.0);
+        settle(&mut rt);
+        assert!(rt.state.active_mention_query().is_none(), "outside press dismisses mentions");
+        assert!(!live(&rt, "conv-mentions-sheet"));
+    }
+
+    #[test]
+    fn phone_goal_chip_opens_a_bottom_sheet() {
+        let mut rt = phone("idle");
+        assert!(live(&rt, "conv-goal-chip"), "demo agent has an open goal");
+        rt.click("conv-goal-chip");
+        settle(&mut rt);
+        assert!(!live(&rt, "conv-goal-content"), "no anchored goal popover on a phone");
+        let sheet = rect(&rt, "conv-goal-sheet");
+        assert!(
+            sheet[0] >= -0.5 && sheet[0] + sheet[2] <= 390.5 && sheet[1] >= -0.5 && sheet[1] + sheet[3] <= 844.5,
+            "goal sheet stays in viewport: {sheet:?}"
+        );
+        assert!(live(&rt, "conv-goal-body") && live(&rt, "conv-goal-actions"));
+        press(&mut rt, Key::Escape);
+        assert!(!rt.state.conversation.goal_open, "Escape closes the goal drawer");
+        assert!(!live(&rt, "conv-goal-sheet"));
     }
 
     #[test]

@@ -698,7 +698,7 @@ fn files_sheet(s: &AppState) -> El {
     components::bottom_sheet(
         "diff-files",
         "Changed files",
-        0.0,
+        s.sheet_bottom_inset(),
         |st: &mut AppState| st.diff_review.sheet_open = false,
         children,
     )

@@ -547,7 +547,13 @@ fn agent_menu_sheet(s: &AppState, sess: &SessionEntry) -> El {
     rows.push(agent_menu_row("conv-more-close", &icons::CLOSE, "Close agent", true, move |st| {
         st.ask_close_session(&session_id)
     }));
-    components::bottom_sheet("conv-more", &sess.title, 0.0, close_agent_menu, rows)
+    components::bottom_sheet(
+        "conv-more",
+        &sess.title,
+        s.sheet_bottom_inset(),
+        close_agent_menu,
+        rows,
+    )
 }
 
 /// `counted(n, one, many)`.
@@ -591,7 +597,16 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
             // `CHIP` `max-sm:h-8 max-sm:rounded-lg max-sm:px-3`.
             trigger = trigger.h(32.0).radius(r::LG).px(12.0);
         }
-        context_popover(which, is_open, trigger, rows, k, mobile, layer)
+        context_popover(
+            which,
+            is_open,
+            trigger,
+            rows,
+            k,
+            mobile,
+            s.sheet_bottom_inset(),
+            layer,
+        )
     };
 
     if !ctx_state.session_worktrees.is_empty() {
@@ -692,6 +707,7 @@ fn chips(s: &AppState, sess: &SessionEntry, k: &Kit, mobile: bool, layer: &mut V
         add_rows,
         k,
         mobile,
+        s.sheet_bottom_inset(),
         layer,
     ));
     if !mobile {
@@ -1212,6 +1228,7 @@ fn context_popover(
     rows: Vec<El>,
     k: &Kit,
     mobile: bool,
+    bottom_pad: f32,
     layer: &mut Vec<El>,
 ) -> El {
     let c = theme::c();
@@ -1222,7 +1239,7 @@ fn context_popover(
             layer.push(components::bottom_sheet(
                 key,
                 title,
-                0.0,
+                bottom_pad,
                 AppState::close_context_popover,
                 rows,
             ));

@@ -206,18 +206,35 @@ pub fn peek(
                     .detail(short_url(&tab.url).to_owned())
             })
             .collect();
-        header = header.child(components::select::inline_select(
-            "browser-tabs",
-            &browser.tabs_select,
-            &options,
-            |st: &mut AppState| &mut st.browser.tabs_select,
-            state.and_then(|s| s.active_target_id.as_deref()),
-            format!("{} tabs", tabs.len()),
-            Placement::BottomEnd,
-            |st: &mut AppState, id: &str, _tx: &mut Tx| st.browser_select_tab(id),
-            k,
-            layer,
-        ));
+        let choose_tab = |st: &mut AppState, id: &str, _tx: &mut Tx| st.browser_select_tab(id);
+        header = header.child(if mobile {
+            components::select::inline_select_mobile(
+                "browser-tabs",
+                &browser.tabs_select,
+                &options,
+                |st: &mut AppState| &mut st.browser.tabs_select,
+                state.and_then(|s| s.active_target_id.as_deref()),
+                format!("{} tabs", tabs.len()),
+                Placement::BottomEnd,
+                choose_tab,
+                k,
+                layer,
+                s.sheet_bottom_inset(),
+            )
+        } else {
+            components::select::inline_select(
+                "browser-tabs",
+                &browser.tabs_select,
+                &options,
+                |st: &mut AppState| &mut st.browser.tabs_select,
+                state.and_then(|s| s.active_target_id.as_deref()),
+                format!("{} tabs", tabs.len()),
+                Placement::BottomEnd,
+                choose_tab,
+                k,
+                layer,
+            )
+        });
     }
     if let Some(url) = browser.page_url().map(str::to_owned) {
         let button = action(
