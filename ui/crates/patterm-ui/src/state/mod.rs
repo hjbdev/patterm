@@ -183,6 +183,9 @@ pub struct AppState {
     pub sheet_bottom: std::cell::Cell<f32>,
     /// An image paste the desktop shell is reading for a composer (`shell_clipboard`).
     pub shell_paste: Option<crate::shell_clipboard::Pending>,
+    /// Bumped by every composer, project, thread or tab change so a picker opened for an older
+    /// draft cannot attach files or show errors after the user returns to the same draft.
+    pub(super) attachment_picker_epoch: u64,
     pub server_url: String,
     pub conn: ConnState,
     pub conn_detail: String,
@@ -371,6 +374,7 @@ impl AppState {
             link_menu: None,
             sheet_bottom: Default::default(),
             shell_paste: None,
+            attachment_picker_epoch: 0,
             server_url: default_server_url(),
             conn: ConnState::Connecting,
             conn_detail: "Connecting...".into(),
@@ -660,6 +664,7 @@ impl AppState {
             link_menu: None,
             sheet_bottom: Default::default(),
             shell_paste: None,
+            attachment_picker_epoch: 0,
             server_url: default_server_url(),
             conn: ConnState::Demo,
             conn_detail: "Offline Demo".into(),
@@ -937,6 +942,9 @@ impl AppState {
         if self.passive_library() {
             self.release_library_agent();
         }
+        if self.tab != Tab::Conversation {
+            self.invalidate_attachment_picker();
+        }
         self.tab = Tab::Conversation;
         if self.selected_project_id.as_ref() == Some(&location.project) {
             self.switch_session(session);
@@ -1000,6 +1008,9 @@ impl AppState {
     }
 
     pub fn open_tab(&mut self, tab: Tab) {
+        if tab != self.tab {
+            self.invalidate_attachment_picker();
+        }
         if tab.is_standalone() && !self.tab.is_standalone() {
             self.shell.last_workbench_tab = self.tab;
         }
@@ -1069,6 +1080,7 @@ impl AppState {
 
     fn bind_project(&mut self, project_id: &str, session: Option<String>) {
         if self.selected_project_id.as_deref() != Some(project_id) {
+            self.invalidate_attachment_picker();
             if let Some(previous) = &self.selected_project_id {
                 self.shell.launch_drafts.insert(
                     previous.clone(),
@@ -1126,6 +1138,9 @@ impl AppState {
 
     pub fn select_session(&mut self, session_id: &str) {
         self.shell.selection_epoch = self.shell.selection_epoch.wrapping_add(1);
+        if self.tab != Tab::Conversation {
+            self.invalidate_attachment_picker();
+        }
         self.drawer_open = false;
         self.project_menu_open = false;
         self.tab = Tab::Conversation;
@@ -1171,6 +1186,9 @@ impl AppState {
     pub fn select_pty(&mut self, pty_id: &str) {
         self.drawer_open = false;
         self.project_menu_open = false;
+        if self.tab != Tab::Terminal {
+            self.invalidate_attachment_picker();
+        }
         self.tab = Tab::Terminal;
         self.shell.terminal_drawer_open = false;
         self.bind_pty(pty_id);
@@ -1198,6 +1216,9 @@ impl AppState {
     pub fn select_worktree(&mut self, worktree_id: &str) {
         self.drawer_open = false;
         self.project_menu_open = false;
+        if self.tab != Tab::Diff {
+            self.invalidate_attachment_picker();
+        }
         self.tab = Tab::Diff;
         self.bind_worktree(worktree_id);
         self.enter_mobile_detail();
@@ -1342,6 +1363,7 @@ impl AppState {
             #[cfg(target_os = "android")]
             NetEvent::CacheSaved { seq, ok } => self.checkpoint_settled(seq, ok),
             NetEvent::AuthRequired { detail } => {
+                self.invalidate_attachment_picker();
                 self.link_menu = None;
                 self.clear_pending_closes();
                 self.palette_on_disconnect();
@@ -1423,6 +1445,7 @@ impl AppState {
             }
             NetEvent::Disconnected { reason } => {
                 if self.conn == ConnState::AuthRequired { return; }
+                self.invalidate_attachment_picker();
                 self.clear_pending_closes();
                 self.notifications_on_disconnect();
                 #[cfg(any(target_arch = "wasm32", target_os = "android"))]
@@ -1594,6 +1617,7 @@ impl AppState {
                         self.conn = ConnState::Connecting;
                         self.conn_detail = "Signed in".into();
                     } else {
+                        self.invalidate_attachment_picker();
                         self.previews.clear();
                         self.conn = ConnState::AuthRequired;
                         self.auth_error = Some(error.unwrap_or_else(|| "Sign-in failed".into()));

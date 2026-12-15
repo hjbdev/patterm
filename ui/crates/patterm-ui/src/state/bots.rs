@@ -1435,6 +1435,7 @@ impl AppState {
 
     /// Open a bot's conversation, switching tabs and subscribing when live.
     pub fn select_bot(&mut self, bot_id: &str) {
+        self.invalidate_attachment_picker();
         self.bots.arrival = None;
         self.drawer_open = false;
         self.project_menu_open = false;

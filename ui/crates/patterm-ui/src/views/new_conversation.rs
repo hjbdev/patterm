@@ -657,17 +657,12 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                 }),
             )
             .child(editor)
-            .child(send)
-            .on_drop_file_handles(|st: &mut AppState, files, _| st.drop_attachments(files));
+            .child(send);
 
-        form = form
-            // `pb-3.5` under the fan; the floating name sits in the form's top padding.
-            .child(
-                col()
-                    .w_full()
-                    .pb(14.0)
-                    .child(harness_fan(current, &harnesses)),
-            )
+        let composer = col()
+            .key("hero-composer")
+            .w_full()
+            .min_w(0.0)
             .children(
                 (!s.composer_files().is_empty()).then(|| super::composer::attachment_strip(s)),
             )
@@ -678,6 +673,18 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             // The `@` menu anchors here, spanning the card (`inset-x-2 bottom-full mb-2`).
             .child(el().key("hero-composer-anchor").w_full().h(0.0).px(8.0).a11y_hidden())
             .child(card)
+            .on_drop_file_handles(|st: &mut AppState, files, _| st.drop_attachments(files))
+            .accepts_drag(|st: &AppState, _| st.composer_takes_attachments());
+
+        form = form
+            // `pb-3.5` under the fan; the floating name sits in the form's top padding.
+            .child(
+                col()
+                    .w_full()
+                    .pb(14.0)
+                    .child(harness_fan(current, &harnesses)),
+            )
+            .child(composer)
             .children(
                 s.shell
                     .launch_error

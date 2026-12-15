@@ -1817,6 +1817,7 @@ fn composer(s: &AppState, bot: &BotItem, mobile: bool, live: bool) -> El {
         && (!draft.text.trim().is_empty() || !s.composer_files().is_empty())
         && s.attachments_block_send().is_none();
     let observing = live && s.bot_observing();
+    let can_attach = live && !observing;
     let can_send = can_send && !observing;
     let working = live && s.bots.is_working(bot);
     // Only the controller stops a turn (`action`: `working && controlling && !canSend`).
@@ -1832,7 +1833,7 @@ fn composer(s: &AppState, bot: &BotItem, mobile: bool, live: bool) -> El {
         .role("button")
         .label("Attach file")
         .help("Attach file")
-        .focusable(live)
+        .focusable(can_attach)
         .w(sz::BTN_LG)
         .h(sz::BTN_LG)
         .radius(r::FULL)
@@ -1840,11 +1841,13 @@ fn composer(s: &AppState, bot: &BotItem, mobile: bool, live: bool) -> El {
         .fill(c.composer_bg)
         .hover_fill(c.muted)
         .press_scale(0.96)
-        .opacity(if live { 1.0 } else { 0.5 })
+        .opacity(if can_attach { 1.0 } else { 0.5 })
         .child(icon(&icons::PLUS, 20.0).color(c.text_muted));
 
-    if live {
+    if can_attach {
         attach = attach.on_press(|st: &mut AppState, tx: &mut rune::Tx| st.pick_attachments(tx));
+    } else {
+        attach = attach.disabled(true);
     }
     let action = if stop {
         row()
@@ -1942,6 +1945,8 @@ fn composer(s: &AppState, bot: &BotItem, mobile: bool, live: bool) -> El {
                 .child(attach)
                 .child(field),
         )
+        .on_drop_file_handles(|st: &mut AppState, files, _| st.drop_attachments(files))
+        .accepts_drag(|st: &AppState, _| st.composer_takes_attachments())
 }
 
 // ---------------------------------------------------------------------------

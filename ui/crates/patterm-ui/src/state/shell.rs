@@ -3772,6 +3772,9 @@ impl AppState {
             MobileSection::Bots => {
                 let already = self.shell.mobile_section == section;
                 self.shell.mobile_section = section;
+                if self.tab != Tab::Bots {
+                    self.invalidate_attachment_picker();
+                }
                 self.tab = Tab::Bots;
                 // Stop controlling the thread the Bots tab now hides.
                 if self.passive_library() && self.subscribed_agent_process.is_some() {
@@ -3794,6 +3797,9 @@ impl AppState {
                 if let Some(pty_id) = self.selected_pty_id.clone() {
                     self.select_pty(&pty_id);
                 } else {
+                    if self.tab != Tab::Terminal {
+                        self.invalidate_attachment_picker();
+                    }
                     self.tab = Tab::Terminal;
                     self.show_mobile_library();
                 }
