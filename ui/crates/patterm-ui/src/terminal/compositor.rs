@@ -14,6 +14,7 @@ use super::protocol::{
     FLAG_DIM, FLAG_HIDDEN, FLAG_INVERSE, FLAG_UNDERLINE, FLAG_WIDE_SPACER, FLAG_LEADING_WIDE_SPACER,
     TermCursorShape, TerminalGrid, dim_rgb, rgb_to_srgb_vec4,
 };
+use crate::comet::{COMET_SLOT, CometPainter};
 
 /// `El::effect` slot mark reserving the terminal canvas rectangle.
 pub const TERM_SLOT: u32 = 1;
@@ -304,6 +305,7 @@ pub struct TerminalCompositor {
     last_scale_key: u32,
     last_font_pt: f32,
     last_origin: [i32; 2],
+    comet: CometPainter,
 }
 
 impl TerminalCompositor {
@@ -666,6 +668,9 @@ impl<S: TerminalProvider + 'static> Compositor<S> for TerminalCompositor {
             }
         }
         self.drew_terminal = active;
+        let comet = f.effect_slot(COMET_SLOT).is_some();
+        let clock = f.paint_frame().clock();
+        self.comet.begin(device, device_key, clock, comet);
 
         let clear = f.rt.clear_color();
         f.ui.set_fade_stops(f.rt.fade_stops());
@@ -673,6 +678,8 @@ impl<S: TerminalProvider + 'static> Compositor<S> for TerminalCompositor {
         f.ui.draw_with(f.encoder, f.target, clear, &mut |pass, site| {
             if active && site.mark == TERM_SLOT {
                 self.draw_slot(device, queue, pass, site);
+            } else if site.mark == COMET_SLOT {
+                self.comet.draw(device, queue, pass, site);
             }
         });
     }
@@ -683,14 +690,15 @@ impl<S: TerminalProvider + 'static> Compositor<S> for TerminalCompositor {
         self.last_ui_rev = 0;
         self.instance_count = 0;
         self.drew_terminal = false;
+        self.comet.release_gpu();
     }
 
     fn animating(&self) -> bool {
-        false
+        self.comet.shown()
     }
 
     fn draws_own(&self) -> bool {
-        self.drew_terminal
+        self.drew_terminal || self.comet.shown()
     }
 }
 
