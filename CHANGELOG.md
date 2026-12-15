@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0-beta.6] - 2026-12-15
+
 ### Added
 
 - Rune's Settings › Hosts now edits paired hosts as Vue does. Choose whether a host's agents show here, see the linked projects on both sides, accept links suggested from matching git remotes, link projects by hand, and unlink them after a confirmation.
