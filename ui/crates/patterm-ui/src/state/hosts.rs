@@ -14,8 +14,8 @@
 use std::collections::HashMap;
 
 use patterm_protocol::harnesses::{
-    DefaultPresetIds, HarnessId, HarnessInstallation, HarnessList, HarnessPreset,
-    HarnessPresetSettings, HarnessStatus,
+    DefaultPresetIds, HarnessId, HarnessInstallation, HarnessList, HarnessModelCatalog,
+    HarnessPreset, HarnessPresetSettings, HarnessStatus,
 };
 use patterm_protocol::hosts::{PeerHost, PeerLinkState};
 use rune_kit::{SelectOption, SelectState};
@@ -176,13 +176,16 @@ struct MentionHostPresets {
     bound_id: Option<String>,
     presets: Option<HarnessPresetSettings>,
     harnesses: Option<Vec<HarnessInstallation>>,
+    catalog: Option<HarnessModelCatalog>,
     presets_pending: bool,
     harnesses_pending: bool,
+    catalog_pending: bool,
     /// Loaded before this `@` menu opened: still shown, and read again once.
     presets_stale: bool,
     harnesses_stale: bool,
     presets_failed: bool,
     harnesses_failed: bool,
+    catalog_failed: bool,
 }
 
 impl MentionPresetsState {
@@ -342,11 +345,90 @@ impl AppState {
         }
     }
 
+    /// Read a paired launch target's harnesses, presets and model catalogue once. Nothing
+    /// falls back to this host's records when the read fails or is still pending.
+    pub(crate) fn ensure_launch_host_data(&mut self) {
+        if self.tab != super::Tab::NewConversation
+            && !self.shell.new_agent_open
+            && !self.nav.palette.open
+        {
+            return;
+        }
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let Some(host) = self.active_project().and_then(|project| project.host.clone()) else {
+            return;
+        };
+        if !self.mention_hosts.hosts_checked {
+            self.ensure_hosts_loaded();
+        }
+        if !self.mention_host_allowed(&host) {
+            self.remove_mention_host(&host);
+            return;
+        }
+        let Some(net) = self.net.clone() else {
+            return;
+        };
+        let bound = self
+            .settings
+            .hosts
+            .as_ref()
+            .and_then(|overview| overview.peers.iter().find(|peer| peer.name == host))
+            .map(|peer| peer.host_id.clone());
+        let epoch = self.mention_hosts.epoch;
+        let mut want_presets = false;
+        let mut want_harnesses = false;
+        let mut want_catalog = false;
+        {
+            let entry = self.mention_hosts.hosts.entry(host.clone()).or_default();
+            if entry.bound_id.is_none() {
+                entry.bound_id = bound;
+            }
+            if entry.presets.is_none() && !entry.presets_pending && !entry.presets_failed {
+                entry.presets_pending = true;
+                want_presets = true;
+            }
+            if entry.harnesses.is_none() && !entry.harnesses_pending && !entry.harnesses_failed {
+                entry.harnesses_pending = true;
+                want_harnesses = true;
+            }
+            if entry.catalog.is_none() && !entry.catalog_pending && !entry.catalog_failed {
+                entry.catalog_pending = true;
+                want_catalog = true;
+            }
+        }
+        if want_presets {
+            net.send(crate::net::NetCommand::HttpGet {
+                id: mention_presets_request_id("presets", epoch, &host),
+                path: on_host("/api/settings/harness-presets", Some(&host)),
+            });
+        }
+        if want_harnesses {
+            net.send(crate::net::NetCommand::HttpGet {
+                id: mention_presets_request_id("harnesses", epoch, &host),
+                path: on_host("/api/harnesses", Some(&host)),
+            });
+        }
+        if want_catalog {
+            net.send(crate::net::NetCommand::HttpGet {
+                id: mention_presets_request_id("models", epoch, &host),
+                path: on_host("/api/harnesses/models", Some(&host)),
+            });
+        }
+    }
+
     /// Read the paired host's presets and harnesses when its `@` menu opens, and once per
     /// opening: that host doesn't say when its presets change. What was loaded before stays
     /// listed meanwhile. Safe to call on any change that may open, close or move the menu. A
     /// local target keeps the launch menu's existing settings reads.
     pub(crate) fn ensure_mention_host_data(&mut self) {
+        if self.tab == super::Tab::NewConversation
+            || self.shell.new_agent_open
+            || self.nav.palette.open
+        {
+            self.ensure_launch_host_data();
+        }
         let target = self
             .mention_target_host()
             .filter(|_| self.active_mention_query().is_some());
@@ -449,6 +531,45 @@ impl AppState {
         self.invalidate_mention_requests();
     }
 
+    /// The paired launch target's real presets, harnesses and model catalogue. `None` here
+    /// means local settings; a paired host with no loaded data offers none of its own.
+    pub(crate) fn launch_host_presets(&self, host: Option<&str>) -> Option<&HarnessPresetSettings> {
+        match host {
+            None => Some(&self.settings.presets),
+            Some(host) => self
+                .mention_host_entry(host)
+                .and_then(|entry| entry.presets.as_ref()),
+        }
+    }
+
+    pub(crate) fn launch_host_catalog(&self, host: Option<&str>) -> Option<&HarnessModelCatalog> {
+        match host {
+            None => Some(&self.settings.catalog),
+            Some(host) => self
+                .mention_host_entry(host)
+                .and_then(|entry| entry.catalog.as_ref()),
+        }
+    }
+
+    pub(crate) fn launch_host_harnesses(&self, host: &str) -> Option<Vec<HarnessId>> {
+        let harnesses = self.mention_host_entry(host)?.harnesses.as_deref()?;
+        Some(
+            HarnessId::ALL
+                .into_iter()
+                .filter(|id| {
+                    harnesses.iter().any(|installation| {
+                        installation.harness == *id
+                            && installation.status == HarnessStatus::Available
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    pub(crate) fn launch_target_host(&self) -> Option<String> {
+        self.active_project().and_then(|project| project.host.clone())
+    }
+
     fn remove_mention_host(&mut self, host: &str) {
         if self.mention_hosts.hosts.remove(host).is_some() {
             self.invalidate_mention_requests();
@@ -460,8 +581,10 @@ impl AppState {
         for entry in self.mention_hosts.hosts.values_mut() {
             entry.presets_pending = false;
             entry.harnesses_pending = false;
+            entry.catalog_pending = false;
             entry.presets_failed = false;
             entry.harnesses_failed = false;
+            entry.catalog_failed = false;
         }
     }
 
@@ -535,7 +658,26 @@ impl AppState {
                     entry.harnesses_failed = true;
                 }
             }
+            "models" => {
+                entry.catalog_pending = false;
+                let parsed = payload
+                    .and_then(|value| serde_json::from_value::<HarnessModelCatalog>(value).ok());
+                if let Some(catalog) = parsed {
+                    entry.catalog = Some(catalog);
+                    entry.catalog_failed = false;
+                } else {
+                    entry.catalog = None;
+                    entry.catalog_failed = true;
+                }
+            }
             _ => {}
+        }
+        if kind == "harnesses"
+            && (self.tab == super::Tab::NewConversation
+                || self.shell.new_agent_open
+                || self.nav.palette.open)
+        {
+            self.normalise_launch_harness();
         }
     }
 
@@ -593,6 +735,12 @@ impl AppState {
             self.ensure_hosts_loaded();
         } else if matches!(self.tab, super::Tab::Conversation | super::Tab::NewConversation) {
             self.ensure_mention_host_data();
+        }
+        if self.tab == super::Tab::NewConversation
+            || self.shell.new_agent_open
+            || self.nav.palette.open
+        {
+            self.ensure_launch_host_data();
         }
     }
 
@@ -1083,5 +1231,195 @@ mod tests {
         let recovered = s.mention_candidates();
         assert!(recovered.iter().any(|c| c.name == "New Remote"));
         assert!(recovered.iter().all(|c| c.name != "Old Remote"));
+    }
+
+    #[test]
+    fn paired_launch_uses_only_the_target_hosts_presets_and_catalog() {
+        let mut s = AppState::demo();
+        s.settings.presets = HarnessPresetSettings::seeded();
+        s.selected_project_id = Some("proj_rune".into());
+        s.shell.launch_harness = HarnessId::Agy;
+        s.shell.launch_preset = 0;
+        s.tab = Tab::NewConversation;
+        s.shell.new_agent_open = false;
+
+        // The remote demo host has no Agy preset; never borrow this host's seeded default.
+        let profiles = s.launch_profiles(HarnessId::Agy);
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].host.as_deref(), Some("mac-studio"));
+        assert_eq!(profiles[0].id, None);
+        assert_eq!(s.launch_selection().preset_id, None);
+        assert!(!s.launch_harnesses().contains(&HarnessId::Agy));
+
+        let mut defaults = DefaultPresetIds::default();
+        defaults.set(HarnessId::Agy, Some("remote_agy_default".into()));
+        let presets = HarnessPresetSettings {
+            presets: vec![HarnessPreset {
+                id: "remote_agy_default".into(),
+                harness: HarnessId::Agy,
+                name: "Remote Agy".into(),
+                model: None,
+                reasoning: None,
+                service_tier: None,
+                look: None,
+            }],
+            default_preset_id_by_harness: defaults,
+        };
+        let mut catalog = HarnessModelCatalog::default();
+        catalog.providers.set(
+            HarnessId::Agy,
+            Some(patterm_protocol::harnesses::HarnessProviderCatalog {
+                harness: HarnessId::Agy,
+                source: patterm_protocol::harnesses::CatalogSource::Cli,
+                refreshed_at: None,
+                error: None,
+                models: vec![patterm_protocol::harnesses::HarnessModel {
+                    id: "gemini-4-neon".into(),
+                    label: "Gemini 4 Neon".into(),
+                    reasoning: vec!["low".into(), "medium".into(), "high".into()],
+                    default_reasoning: Some("high".into()),
+                    provider: None,
+                    service_tiers: None,
+                }],
+            }),
+        );
+        let harnesses = vec![HarnessInstallation {
+            id: "h_agy".into(),
+            harness: HarnessId::Agy,
+            executable_path: "/usr/bin/agy".into(),
+            version: Some("1".into()),
+            status: HarnessStatus::Available,
+            discovered_at: "2026-12-01T00:00:00Z".into(),
+            last_checked_at: "2026-12-01T00:00:00Z".into(),
+            capabilities: None,
+        }];
+        let entry = s
+            .mention_hosts
+            .hosts
+            .entry("mac-studio".into())
+            .or_default();
+        entry.presets = Some(presets);
+        entry.harnesses = Some(harnesses);
+        entry.catalog = Some(catalog);
+
+        assert_eq!(
+            s.launch_profiles(HarnessId::Agy)[0].id.as_deref(),
+            Some("remote_agy_default")
+        );
+        assert!(s.launch_harnesses().contains(&HarnessId::Agy));
+        assert_eq!(
+            s.launch_selection().preset_id.as_deref(),
+            Some("remote_agy_default")
+        );
+        s.open_palette();
+        s.palette_push(crate::state::palette::PalettePage::Launch);
+        assert!(
+            s.palette_visible()
+                .iter()
+                .any(|row| row.label == "Preset" && row.hint.as_deref() == Some("Remote Agy")),
+            "the palette launch page reads the target host's real preset"
+        );
+        s.close_palette();
+
+        s.choose_launch_model("gemini-4-neon");
+        s.choose_launch_reasoning("high");
+        let selection = s.launch_selection();
+        assert_eq!(selection.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(selection.reasoning.as_deref(), Some("high"));
+        assert_eq!(selection.preset_id, None, "direct model launch sends no preset");
+        assert_ne!(selection.preset_id.as_deref(), Some("preset_default_agy"));
+        let payload = crate::state::shell::launch_agent_payload(
+            HarnessId::Agy,
+            selection.clone(),
+            "proj_rune".into(),
+            None,
+            "hello".into(),
+            true,
+            Vec::new(),
+        );
+        assert_eq!(payload.preset, None);
+        assert_eq!(payload.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(payload.reasoning.as_deref(), Some("high"));
+
+        // Losing the remote presets must not replace the chosen model or fall back to local.
+        s.mention_hosts
+            .hosts
+            .get_mut("mac-studio")
+            .unwrap()
+            .presets = None;
+        let profiles = s.launch_profiles(HarnessId::Agy);
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, None);
+        let selection = s.launch_selection();
+        assert_eq!(selection.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(selection.reasoning.as_deref(), Some("high"));
+        assert_eq!(selection.preset_id, None);
+    }
+
+    #[test]
+    fn launch_host_data_loads_the_remote_catalogue_and_drops_stale_replies() {
+        let mut s = AppState::demo();
+        s.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        s.conn = ConnState::Live;
+        s.selected_project_id = Some("proj_rune".into());
+        s.tab = Tab::NewConversation;
+        s.shell.new_agent_open = false;
+        s.shell.launch_harness = HarnessId::Agy;
+        s.settings.presets = HarnessPresetSettings::seeded();
+        s.reset_mention_presets();
+        s.ensure_launch_host_data();
+        let epoch = s.mention_hosts.epoch;
+        {
+            let entry = &s.mention_hosts.hosts["mac-studio"];
+            assert!(entry.presets_pending);
+            assert!(entry.harnesses_pending);
+            assert!(entry.catalog_pending);
+        }
+        s.on_mention_presets_reply(
+            &mention_presets_request_id("models", epoch, "mac-studio"),
+            true,
+            Some(json!({
+                "providers": {
+                    "agy": {
+                        "harness": "agy",
+                        "source": "cli",
+                        "models": [{
+                            "id": "gemini-4-neon",
+                            "label": "Gemini 4 Neon",
+                            "reasoning": ["high"],
+                            "defaultReasoning": "high"
+                        }]
+                    }
+                }
+            })),
+            None,
+        );
+        assert_eq!(
+            s.launch_models_for(HarnessId::Agy)[0].id,
+            "gemini-4-neon"
+        );
+        assert_eq!(
+            s.launch_model_display(HarnessId::Agy, Some("gemini-4-neon")),
+            "Gemini 4 Neon"
+        );
+        assert_eq!(
+            s.launch_reasoning_levels(HarnessId::Agy, Some("gemini-4-neon")),
+            vec!["high".to_owned()]
+        );
+        let stale = mention_presets_request_id("harnesses", epoch, "mac-studio");
+        s.mention_hosts.epoch = epoch.wrapping_add(1);
+        s.on_mention_presets_reply(
+            &stale,
+            true,
+            Some(json!({ "harnesses": [] })),
+            None,
+        );
+        assert!(
+            s.mention_hosts.hosts["mac-studio"].harnesses.is_none(),
+            "a reply from the previous epoch is dropped"
+        );
     }
 }

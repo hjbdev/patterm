@@ -1059,6 +1059,7 @@ impl AppState {
         p.rename_draft = None;
         p.rename_attempt = None;
         self.nav.popover = None;
+        self.ensure_launch_host_data();
         self.request_palette_commands();
     }
 
@@ -2400,9 +2401,7 @@ impl AppState {
     /// `Launch agent…`: the launch, then the settings it uses (`launchPageCommands`).
     fn palette_launch_rows(&self) -> Vec<PaletteRow> {
         let harness = self.shell.launch_harness;
-        let profile = self
-            .settings
-            .selected_launch_profile(harness, self.shell.launch_preset);
+        let profile = self.selected_launch_profile(harness, self.shell.launch_preset);
         let row = |id: String, label: String, hint: Option<String>, glyph, action| PaletteRow {
             id,
             label,
@@ -3421,6 +3420,7 @@ impl AppState {
         self.tab = Tab::NewConversation;
         self.shell.notification_tray_open = false;
         self.shell.launch_error = None;
+        self.shell.launch_preset = 0;
         self.shell.launch_worktree = self.selected_worktree_id.clone().filter(|id| {
             self.worktrees
                 .iter()
@@ -3433,11 +3433,16 @@ impl AppState {
         }
         self.shell.mobile_section = MobileSection::Threads;
         self.ensure_mention_host_data();
+        self.normalise_launch_harness();
     }
 
-    /// The agent CLIs the HarnessFan offers, in `claude, codex, opencode, agy` order: the
-    /// server's available installations once a snapshot arrives, else every harness (demo).
+    /// The agent CLIs the HarnessFan offers, in `claude, codex, opencode, agy` order: a
+    /// paired project's own installations once read, else this host's snapshot, else every
+    /// harness (demo).
     pub fn launch_harnesses(&self) -> Vec<HarnessId> {
+        if let Some(host) = self.launch_target_host() {
+            return self.launch_host_harnesses(&host).unwrap_or_default();
+        }
         let installed: Vec<HarnessId> = self
             .held_workbench
             .as_ref()

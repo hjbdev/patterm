@@ -285,11 +285,88 @@ pub struct LaunchSelection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchProfile {
     pub harness: HarnessId,
+    /// The paired host whose presets supplied this profile; `None` is this host.
+    pub host: Option<String>,
     pub id: Option<String>,
     pub name: String,
     pub model: Option<String>,
     pub reasoning: Option<String>,
     pub service_tier: Option<String>,
+}
+
+/// The launch profiles one host's real presets offer, default first, or one CLI-default
+/// entry with no preset id. A paired host with no loaded presets never falls back to local
+/// ones: its profile list is just the CLI default.
+pub fn launch_profiles_from(
+    presets: Option<&HarnessPresetSettings>,
+    harness: HarnessId,
+    host: Option<&str>,
+) -> Vec<LaunchProfile> {
+    let mut profiles: Vec<LaunchProfile> = presets
+        .map(|presets| {
+            let default_id = presets.default_preset_id_by_harness.get(harness);
+            let mut profiles: Vec<LaunchProfile> = presets
+                .presets
+                .iter()
+                .filter(|preset| preset.harness == harness)
+                .map(|preset| LaunchProfile {
+                    harness,
+                    host: host.map(str::to_owned),
+                    id: Some(preset.id.clone()),
+                    name: preset.name.clone(),
+                    model: preset.model.clone(),
+                    reasoning: preset.reasoning.clone(),
+                    service_tier: preset.service_tier.clone(),
+                })
+                .collect();
+            profiles.sort_by_key(|profile| profile.id.as_deref() != default_id);
+            profiles
+        })
+        .unwrap_or_default();
+    if profiles.is_empty() {
+        profiles.push(LaunchProfile {
+            harness,
+            host: host.map(str::to_owned),
+            id: None,
+            name: "Default model".into(),
+            model: None,
+            reasoning: None,
+            service_tier: None,
+        });
+    }
+    profiles
+}
+
+fn model_display_from(models: &[HarnessModel], model: Option<&str>) -> String {
+    let Some(model) = model else {
+        return "Harness default".into();
+    };
+    match models.iter().find(|entry| entry.id == model) {
+        Some(entry) => match &entry.provider {
+            Some(provider) => format!("{} ({provider})", entry.label),
+            None => entry.label.clone(),
+        },
+        None => model.to_owned(),
+    }
+}
+
+fn reasoning_levels_from(models: &[HarnessModel], model: Option<&str>) -> Vec<String> {
+    let chosen: Vec<String> = model
+        .and_then(|id| models.iter().find(|entry| entry.id == id))
+        .map(|entry| entry.reasoning.clone())
+        .unwrap_or_default();
+    if !chosen.is_empty() {
+        return chosen;
+    }
+    let mut levels: Vec<String> = Vec::new();
+    for entry in models {
+        for level in &entry.reasoning {
+            if !levels.contains(level) {
+                levels.push(level.clone());
+            }
+        }
+    }
+    levels
 }
 
 /// The Add/Edit model preset dialog. Choices are bounded by the cached model
@@ -699,20 +776,7 @@ impl SettingsUiState {
 
     /// A model's name, with the provider that serves it when the catalogue says.
     pub fn model_display(&self, harness: HarnessId, model: Option<&str>) -> String {
-        let Some(model) = model else {
-            return "Harness default".into();
-        };
-        match self
-            .models_for(harness)
-            .iter()
-            .find(|entry| entry.id == model)
-        {
-            Some(entry) => match &entry.provider {
-                Some(provider) => format!("{} ({provider})", entry.label),
-                None => entry.label.clone(),
-            },
-            None => model.to_owned(),
-        }
+        model_display_from(self.models_for(harness), model)
     }
 
     /// A Codex speed's label, as a preset's summary shows it.
@@ -731,22 +795,7 @@ impl SettingsUiState {
     /// The levels a chosen model offers; with no chosen model, every listed
     /// level (the same fallback `profileFields.ts` uses).
     pub fn reasoning_levels(&self, harness: HarnessId, model: Option<&str>) -> Vec<String> {
-        let chosen: Vec<String> = model
-            .and_then(|id| self.models_for(harness).iter().find(|entry| entry.id == id))
-            .map(|entry| entry.reasoning.clone())
-            .unwrap_or_default();
-        if !chosen.is_empty() {
-            return chosen;
-        }
-        let mut levels: Vec<String> = Vec::new();
-        for entry in self.models_for(harness) {
-            for level in &entry.reasoning {
-                if !levels.contains(level) {
-                    levels.push(level.clone());
-                }
-            }
-        }
-        levels
+        reasoning_levels_from(self.models_for(harness), model)
     }
 
     /// Speed choices for a model, or every listed tier when no model is chosen.
@@ -832,35 +881,9 @@ impl SettingsUiState {
         line
     }
 
-    /// The presets the launch menu offers, default first, or one CLI-default entry.
+    /// The local presets the launch menu offers, default first, or one CLI-default entry.
     pub fn launch_profiles(&self, harness: HarnessId) -> Vec<LaunchProfile> {
-        let default_id = self.presets.default_preset_id_by_harness.get(harness);
-        let mut profiles: Vec<LaunchProfile> = self
-            .presets
-            .presets
-            .iter()
-            .filter(|preset| preset.harness == harness)
-            .map(|preset| LaunchProfile {
-                harness,
-                id: Some(preset.id.clone()),
-                name: preset.name.clone(),
-                model: preset.model.clone(),
-                reasoning: preset.reasoning.clone(),
-                service_tier: preset.service_tier.clone(),
-            })
-            .collect();
-        profiles.sort_by_key(|profile| profile.id.as_deref() != default_id);
-        if profiles.is_empty() {
-            profiles.push(LaunchProfile {
-                harness,
-                id: None,
-                name: "Default model".into(),
-                model: None,
-                reasoning: None,
-                service_tier: None,
-            });
-        }
-        profiles
+        launch_profiles_from(Some(&self.presets), harness, None)
     }
 
     /// The preset or model the launch would use, by its index in `launch_profiles`.
@@ -1881,6 +1904,7 @@ impl AppState {
         }
         let val = result.unwrap_or(Value::Null);
         let mut hosts_changed = false;
+        let local_launch = self.launch_target_host().is_none();
         let st = &mut self.settings;
         match kind {
             "appearance" | "appearance_save" => {
@@ -1921,9 +1945,12 @@ impl AppState {
             "presets" | "presets_save" => {
                 if let Ok(p) = serde_json::from_value::<HarnessPresetSettings>(val) {
                     let harness = self.shell.launch_harness;
-                    let selected = st
-                        .selected_launch_profile(harness, self.shell.launch_preset)
-                        .id;
+                    let selected = local_launch
+                        .then(|| {
+                            st.selected_launch_profile(harness, self.shell.launch_preset)
+                                .id
+                        })
+                        .flatten();
                     st.presets = p;
                     if let Some(id) = selected {
                         self.shell.launch_preset = st
@@ -2502,58 +2529,172 @@ impl AppState {
         });
     }
 
-    /// The presets the launch menu offers for one harness, default first.
+    /// The presets the launch menu offers for one harness on the active project's host,
+    /// default first. A paired host never borrows this host's presets.
     pub fn launch_profiles(&self, harness: HarnessId) -> Vec<LaunchProfile> {
-        self.settings.launch_profiles(harness)
+        let host = self.launch_target_host();
+        let presets = self.launch_host_presets(host.as_deref());
+        launch_profiles_from(presets, harness, host.as_deref())
     }
 
-    /// The preset and overrides the selected launch index resolves to. The shell
-    /// keeps the index across harness switches, so this clamps safely while
-    /// `launch_profiles` is still empty and late catalogue replies arrive.
+    /// The preset or model the launch would use, by its index in `launch_profiles`.
+    pub fn selected_launch_profile(&self, harness: HarnessId, index: usize) -> LaunchProfile {
+        let profiles = self.launch_profiles(harness);
+        let index = index.min(profiles.len().saturating_sub(1));
+        profiles[index].clone()
+    }
+
+    fn launch_host_preset_is_real(&self, harness: HarnessId, id: &str) -> bool {
+        let host = self.launch_target_host();
+        self.launch_host_presets(host.as_deref())
+            .is_some_and(|presets| {
+                presets
+                    .presets
+                    .iter()
+                    .any(|preset| preset.harness == harness && preset.id == id)
+            })
+    }
+
+    /// The target host's model catalogue; empty until a paired host's read lands.
+    pub fn launch_models_for(&self, harness: HarnessId) -> &[HarnessModel] {
+        match self.launch_target_host() {
+            None => self.settings.models_for(harness),
+            Some(host) => self
+                .launch_host_catalog(Some(&host))
+                .and_then(|catalog| catalog.providers.get(harness))
+                .map(|provider| provider.models.as_slice())
+                .unwrap_or(&[]),
+        }
+    }
+
+    pub fn launch_model_display(&self, harness: HarnessId, model: Option<&str>) -> String {
+        model_display_from(self.launch_models_for(harness), model)
+    }
+
+    pub fn launch_reasoning_levels(&self, harness: HarnessId, model: Option<&str>) -> Vec<String> {
+        reasoning_levels_from(self.launch_models_for(harness), model)
+    }
+
+    /// The same model · reasoning · speed line as a local preset row, from the target host's
+    /// catalogue.
+    pub fn launch_summary(&self, profile: &LaunchProfile) -> String {
+        let models = self.launch_models_for(profile.harness);
+        let mut summary = model_display_from(models, profile.model.as_deref());
+        if let Some(reasoning) = &profile.reasoning {
+            summary.push_str(" · ");
+            summary.push_str(reasoning);
+        }
+        if let Some(tier) = &profile.service_tier {
+            summary.push_str(" · ");
+            let label = if tier == "default" {
+                "Standard".to_owned()
+            } else {
+                models
+                    .iter()
+                    .flat_map(|model| model.service_tiers.iter().flatten())
+                    .find(|entry| entry.id == *tier)
+                    .map(|entry| entry.label.clone())
+                    .unwrap_or_else(|| tier.clone())
+            };
+            summary.push_str(&label);
+        }
+        summary
+    }
+
+    /// The preset and overrides the selected launch index resolves to. Only a preset on the
+    /// target host's real list is ever sent; a direct model/reasoning override keeps no
+    /// preset unless its real preset carries a service tier (Codex speed).
     pub fn launch_selection(&self) -> LaunchSelection {
-        let mut profile = self.settings.selected_launch_profile(
-            self.shell.launch_harness, self.shell.launch_preset,
-        );
-        if self.tab == super::Tab::NewConversation && !self.shell.new_agent_open
-            && let Some(chosen) = &self.nav.launcher.overrides
-            && chosen.harness == profile.harness && chosen.id == profile.id
+        let harness = self.shell.launch_harness;
+        let host = self.launch_target_host();
+        let mut profile = self.selected_launch_profile(harness, self.shell.launch_preset);
+        if self.tab == super::Tab::NewConversation
+            && !self.shell.new_agent_open
+            && let Some(chosen) = self.nav.launcher.overrides.as_ref()
+            && chosen.harness == profile.harness
+            && chosen.host.as_deref() == host.as_deref()
         {
             profile.model.clone_from(&chosen.model);
             profile.reasoning.clone_from(&chosen.reasoning);
+            profile.service_tier.clone_from(&chosen.service_tier);
+            profile.id.clone_from(&chosen.id);
+            profile.name.clone_from(&chosen.name);
         }
+        let real_preset = profile
+            .id
+            .as_deref()
+            .is_some_and(|id| self.launch_host_preset_is_real(harness, id));
         LaunchSelection {
-            preset_id: profile.id,
+            preset_id: if real_preset {
+                profile.id
+            } else {
+                None
+            },
             model: profile.model,
             reasoning: profile.reasoning,
-            service_tier: profile.service_tier,
+            service_tier: if real_preset {
+                profile.service_tier
+            } else {
+                None
+            },
         }
     }
 
     /// One conversation only. The saved profile still supplies its identity and speed.
     pub fn choose_launch_model(&mut self, id: &str) {
         let harness = self.shell.launch_harness;
-        let mut chosen = self.settings.selected_launch_profile(harness, self.shell.launch_preset);
-        if id.is_empty() || chosen.model.as_deref() == Some(id) {
+        let base = self.selected_launch_profile(harness, self.shell.launch_preset);
+        let mut chosen = base.clone();
+        if id.is_empty() || base.model.as_deref() == Some(id) {
             self.nav.launcher.overrides = None;
             return;
         }
-        let Some(model) = self.settings.models_for(harness).iter().find(|m| m.id == id) else {
+        let model = self
+            .launch_models_for(harness)
+            .iter()
+            .find(|model| model.id == id)
+            .cloned();
+        let Some(model) = model else {
             return;
         };
         chosen.model = Some(model.id.clone());
         chosen.reasoning = self.launch_selection().reasoning;
-        if chosen.reasoning.as_ref().is_some_and(|r| !model.reasoning.contains(r)) {
+        if chosen
+            .reasoning
+            .as_ref()
+            .is_some_and(|reasoning| !model.reasoning.contains(reasoning))
+        {
             chosen.reasoning.clone_from(&model.default_reasoning);
+        }
+        let real = chosen
+            .id
+            .as_deref()
+            .is_some_and(|id| self.launch_host_preset_is_real(harness, id));
+        if !real || chosen.service_tier.is_none() {
+            chosen.id = None;
+            chosen.service_tier = None;
         }
         self.nav.launcher.overrides = Some(chosen);
     }
 
     pub fn choose_launch_reasoning(&mut self, level: &str) {
-        let mut chosen = self.settings.selected_launch_profile(
-            self.shell.launch_harness, self.shell.launch_preset,
-        );
+        let harness = self.shell.launch_harness;
+        let base = self.selected_launch_profile(harness, self.shell.launch_preset);
+        let mut chosen = base.clone();
         chosen.model = self.launch_selection().model;
         chosen.reasoning = (!level.is_empty()).then(|| level.to_owned());
+        if chosen.model == base.model && chosen.reasoning == base.reasoning {
+            self.nav.launcher.overrides = None;
+            return;
+        }
+        let real = chosen
+            .id
+            .as_deref()
+            .is_some_and(|id| self.launch_host_preset_is_real(harness, id));
+        if !real || chosen.service_tier.is_none() {
+            chosen.id = None;
+            chosen.service_tier = None;
+        }
         self.nav.launcher.overrides = Some(chosen);
     }
 
@@ -4103,6 +4244,149 @@ mod tests {
         assert_eq!(profiles[0].name, "Default model");
         assert_eq!(profiles[0].id, None);
         assert_eq!(live.launch_selection().preset_id, None);
+    }
+
+    #[test]
+    fn direct_model_launch_omits_seeded_preset_and_keeps_the_chosen_model_on_refresh() {
+        let mut s = AppState::demo();
+        s.settings.presets = HarnessPresetSettings::seeded();
+        let mut catalog = HarnessModelCatalog::default();
+        catalog.providers.set(
+            HarnessId::Agy,
+            Some(demo_provider(
+                HarnessId::Agy,
+                CatalogSource::Cli,
+                vec![demo_model(
+                    "gemini-4-neon",
+                    "Gemini 4 Neon",
+                    &["low", "medium", "high"],
+                    Some("high"),
+                    None,
+                    None,
+                )],
+            )),
+        );
+        s.settings.catalog = catalog;
+        s.open_new_conversation();
+        s.choose_launch_harness(HarnessId::Agy);
+        assert_eq!(
+            s.launch_profiles(HarnessId::Agy)[0].id.as_deref(),
+            Some("preset_default_agy"),
+            "the seeded local preset is real and still offered"
+        );
+        assert_eq!(
+            s.launch_selection().preset_id.as_deref(),
+            Some("preset_default_agy")
+        );
+        let preset_payload = crate::state::shell::launch_agent_payload(
+            HarnessId::Agy,
+            s.launch_selection(),
+            "proj_patterm".into(),
+            None,
+            "hello".into(),
+            false,
+            Vec::new(),
+        );
+        assert_eq!(preset_payload.preset.as_deref(), Some("preset_default_agy"));
+
+        s.choose_launch_model("gemini-4-neon");
+        s.choose_launch_reasoning("high");
+        let selection = s.launch_selection();
+        assert_eq!(selection.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(selection.reasoning.as_deref(), Some("high"));
+        assert_eq!(selection.preset_id, None, "a direct model launch needs no seeded preset id");
+        assert_eq!(selection.service_tier, None);
+        let payload = crate::state::shell::launch_agent_payload(
+            HarnessId::Agy,
+            selection.clone(),
+            "proj_patterm".into(),
+            None,
+            "hello".into(),
+            false,
+            Vec::new(),
+        );
+        assert_eq!(payload.harness, Some(HarnessId::Agy));
+        assert_eq!(payload.preset, None);
+        assert_eq!(payload.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(payload.reasoning.as_deref(), Some("high"));
+
+        // Clearing the model returns to the real preset; an unknown model changes nothing.
+        s.choose_launch_model("");
+        assert_eq!(
+            s.launch_selection().preset_id.as_deref(),
+            Some("preset_default_agy")
+        );
+        s.choose_launch_model("gemini-4-neon");
+        s.choose_launch_reasoning("high");
+        s.choose_launch_model("missing-model");
+        assert_eq!(
+            s.launch_selection().model.as_deref(),
+            Some("gemini-4-neon")
+        );
+
+        // A later preset list change must not silently replace the explicit model.
+        s.settings_on_net_reply(
+            "settings:presets",
+            true,
+            Some(json!({ "presets": [], "defaultPresetIdByHarness": {} })),
+            None,
+        );
+        let selection = s.launch_selection();
+        assert_eq!(selection.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(selection.reasoning.as_deref(), Some("high"));
+        assert_eq!(selection.preset_id, None);
+    }
+
+    #[test]
+    fn failed_launch_keeps_the_draft_and_direct_model_without_a_retry() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.settings.presets = HarnessPresetSettings::seeded();
+        let mut catalog = HarnessModelCatalog::default();
+        catalog.providers.set(
+            HarnessId::Agy,
+            Some(demo_provider(
+                HarnessId::Agy,
+                CatalogSource::Cli,
+                vec![demo_model(
+                    "gemini-4-neon",
+                    "Gemini 4 Neon",
+                    &["low", "high"],
+                    Some("high"),
+                    None,
+                    None,
+                )],
+            )),
+        );
+        s.settings.catalog = catalog;
+        s.open_new_conversation();
+        s.choose_launch_harness(HarnessId::Agy);
+        s.choose_launch_model("gemini-4-neon");
+        s.choose_launch_reasoning("high");
+        let project = s.selected_project_id.clone().expect("project");
+        s.shell.launch_prompt = TextEdit::new("Draft stays");
+        s.shell.launch_pending = true;
+        s.shell.launch_origin = Some((project, "Draft stays".into(), Vec::new()));
+
+        s.launcher_on_launch_reply(false, None);
+        s.apply_shell_rpc(
+            "launch_agent",
+            false,
+            None,
+            Some("unknown preset 'preset_default_agy'. Available presets: none".into()),
+        );
+        assert_eq!(s.shell.launch_prompt.text, "Draft stays");
+        assert!(!s.shell.launch_pending);
+        assert!(s.shell.launch_origin.is_none());
+        assert_eq!(
+            s.shell.launch_error.as_deref(),
+            Some("unknown preset 'preset_default_agy'. Available presets: none")
+        );
+        let selection = s.launch_selection();
+        assert_eq!(selection.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(selection.reasoning.as_deref(), Some("high"));
+        assert_eq!(selection.preset_id, None);
+        assert!(!s.shell.launch_pending, "a failed launch is never retried");
     }
 
     #[test]

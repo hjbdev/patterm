@@ -218,7 +218,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             .enumerate()
             .map(|(i, profile)| {
                 ComboboxOption::new(i.to_string(), profile.name.clone())
-                    .detail(s.settings.launch_summary(profile))
+                    .detail(s.launch_summary(profile))
             })
             .collect();
         let label = presets[current].name.clone();
@@ -274,7 +274,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
     if profile.model.is_none() {
         options.push(ComboboxOption::new("", "Default model"));
     }
-    for entry in s.settings.models_for(harness) {
+    for entry in s.launch_models_for(harness) {
         let mut option = ComboboxOption::new(&entry.id, &entry.label);
         if let Some(provider) = &entry.provider {
             option = option.detail(provider);
@@ -286,7 +286,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             options.push(ComboboxOption::new(id, id));
         }
     }
-    let label = model.map_or_else(|| "Default model".into(), |_| s.settings.model_display(harness, model));
+    let label = model.map_or_else(|| "Default model".into(), |_| s.launch_model_display(harness, model));
     let choose_model = |st: &mut AppState, id: &str, _: &mut rune::Tx| st.choose_launch_model(id);
     items.push(if mobile {
         components::searchable_select_mobile(
@@ -326,7 +326,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
     });
 
     if let Some(id) = model {
-        let mut levels = s.settings.reasoning_levels(harness, Some(id));
+        let mut levels = s.launch_reasoning_levels(harness, Some(id));
         if let Some(level) = &selection.reasoning && !levels.contains(level) {
             levels.push(level.clone());
         }
