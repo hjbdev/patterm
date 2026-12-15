@@ -17,9 +17,7 @@ use crate::state::context::ProjectPageKind;
 use crate::state::palette::DayGroup;
 use crate::state::routines::AutomationStatus;
 use crate::state::settings::SettingsSection;
-use crate::state::shell::{
-    MobileSection, session_attention, session_project_waiting, session_waiting,
-};
+use crate::state::shell::{MobileSection, session_attention, session_waiting};
 use crate::state::{AppState, MobileScreen, ProjectEntry, SessionEntry, Tab};
 use crate::theme::{self, icons};
 use patterm_protocol::projects::ProjectKind;
@@ -1356,7 +1354,7 @@ fn project_subheading(s: &AppState, day: DayGroup, project_id: &str, count: usiz
 fn project_agent_state(sessions: &[&SessionEntry]) -> Option<ProjectAgentState> {
     let mut working = false;
     for sess in sessions {
-        if session_project_waiting(sess) {
+        if session_attention(sess) {
             return Some(ProjectAgentState::Waiting);
         }
         working |= is_working(&sess.activity);
@@ -1381,7 +1379,7 @@ fn project_row(s: &AppState, p: &ProjectEntry) -> El {
     for root in &roots {
         let mut members = vec![*root];
         members.extend(descendants(&sessions, &root.id));
-        let family_waiting = members.iter().any(|x| session_project_waiting(x));
+        let family_waiting = members.iter().any(|x| session_attention(x));
         if family_waiting {
             waiting += 1;
         } else if members.iter().any(|x| is_working(&x.activity)) {
@@ -2223,10 +2221,13 @@ mod tests {
         // The mono face may lack `✓` and borrow it, but never from the interface face.
         assert_ne!(style.family.as_deref(), Some(rt.font_families().0), "{style:?}");
         assert_eq!(tick.text_color, Some(c.primary.alpha(0.75)));
-        assert_eq!(find(&rt, "m-needs-you").unwrap().label.as_deref(), Some("Needs you, 1"));
+        assert_eq!(find(&rt, "m-needs-you").unwrap().label.as_deref(), Some("Needs you, 0"));
         assert_eq!(rt.state.phone_waiting_count(), 0, "phone tab badge skips ready-to-close");
         assert!(find(&rt, "mobile-nav-Threads-badge").is_none());
-        assert_eq!(rt.state.threads_waiting_count(), 1, "desktop rail badge counts the family once");
+        assert_eq!(rt.state.threads_waiting_count(), 0, "desktop rail badge excludes ready-to-close");
+        tap(&mut rt, "m-needs-you");
+        assert!(find(&rt, "m-thread-sess_rune_spike").is_none(), "phone Needs you excludes ready-to-close alone");
+        tap(&mut rt, "m-needs-you");
 
         // A waiting child shows the real question and the phone tab badge counts it, once.
         rt.update(|s, _| {
@@ -2238,6 +2239,11 @@ mod tests {
         tap(&mut rt, "m-fam-sess_rune_spike");
         assert_eq!(find(&rt, "m-needs-you").unwrap().label.as_deref(), Some("Needs you, 1"));
         assert_eq!(rt.state.phone_waiting_count(), 1);
+        assert_eq!(rt.state.threads_waiting_count(), 1);
+        tap(&mut rt, "m-needs-you");
+        assert!(find(&rt, "m-thread-sess_rune_spike").is_some(), "ready parent stays for its waiting child");
+        assert!(find(&rt, "m-thread-sess_review").is_some());
+        tap(&mut rt, "m-needs-you");
         let badge = find(&rt, "mobile-nav-Threads-badge").expect("phone Threads badge");
         assert!(rt.elements().iter().any(|e| e.text.as_deref() == Some("1")
             && e.rect[0] >= badge.target[0] - 0.5

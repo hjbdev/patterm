@@ -1013,16 +1013,10 @@ pub fn session_waiting(sess: &SessionEntry) -> bool {
     sess.close_request.is_some() || session_awaiting_input(sess)
 }
 
-/// Vue `sessionAttention`: real input, error, stopped, or ready to close.
+/// Whether an agent genuinely needs the user: real input, error or stopped.
+/// A ready-to-close request alone is a tick, not Needs you, for counts, filters
+/// and project summaries.
 pub fn session_attention(sess: &SessionEntry) -> bool {
-    session_waiting(sess)
-        || sess.activity == "error"
-        || crate::state::conversation::session_ended(&sess.status)
-}
-
-/// Vue `projectOverview.ts` `agentState`: real input, error or stopped. A
-/// ready-to-close agent is idle for project summaries and logos.
-pub fn session_project_waiting(sess: &SessionEntry) -> bool {
     session_awaiting_input(sess)
         || sess.activity == "error"
         || crate::state::conversation::session_ended(&sess.status)
@@ -2839,13 +2833,13 @@ impl AppState {
                 .collect();
             for root in Self::family_roots(&scope) {
                 let mut stack = vec![root.id.as_str()];
-                let mut family_waiting = session_project_waiting(root);
+                let mut family_waiting = session_attention(root);
                 while let Some(id) = stack.pop() {
                     for member in scope
                         .iter()
                         .filter(|sess| sess.parent_id.as_deref() == Some(id))
                     {
-                        family_waiting |= session_project_waiting(member);
+                        family_waiting |= session_attention(member);
                         stack.push(&member.id);
                     }
                 }

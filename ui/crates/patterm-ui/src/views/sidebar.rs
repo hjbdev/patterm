@@ -16,8 +16,7 @@ use crate::state::palette::{DayGroup, SidebarSection, SidebarViewOption, command
 use crate::state::settings::SettingsSection;
 use crate::state::shell::{
     ProjectAction, ProjectLogoUi, ProjectRemoveUi, ProjectRenameUi, ProjectSnoozeUi,
-    describe_project_wake, next_workday_start, session_attention, session_project_waiting,
-    session_waiting,
+    describe_project_wake, next_workday_start, session_attention, session_waiting,
 };
 use crate::state::{AppState, SessionEntry, SidebarMode, Tab, sidebar_width};
 use crate::theme::{self, icons};
@@ -1347,7 +1346,7 @@ fn project_agent_state(s: &AppState, project_id: &str) -> Option<ProjectAgentSta
         .filter(|x| x.project_id == project_id && !hidden.contains(&x.id));
     let mut working = false;
     for sess in agents {
-        if session_project_waiting(sess) {
+        if session_attention(sess) {
             return Some(ProjectAgentState::Waiting);
         }
         working |= matches!(sess.activity.as_str(), "working" | "thinking");
@@ -2847,10 +2846,17 @@ mod tests {
             find(&rt, "sess-fam-sess_rune_spike").unwrap().label.as_deref(),
             Some("Show 2 subagents")
         );
-        assert_eq!(rt.state.sidebar_waiting_count(), 1, "ready-to-close family counts once");
-        assert_eq!(rt.state.threads_waiting_count(), 1, "rail badge counts the family once");
+        assert_eq!(rt.state.sidebar_waiting_count(), 0, "ready-to-close alone is not Needs you");
+        assert_eq!(rt.state.threads_waiting_count(), 0, "rail badge excludes ready-to-close");
+        assert_eq!(find(&rt, "sb-needs-you").unwrap().label.as_deref(), Some("Needs you, 0"));
+        assert!(find(&rt, "rail-mode-badge-threads").is_none());
         assert_eq!(rt.state.phone_waiting_count(), 0, "phone project overview excludes ready-to-close");
         assert!(find(&rt, "sb-proj-status-waiting").is_none(), "project logo stays idle for ready-to-close");
+        rt.update(|s, _| s.toggle_only_waiting());
+        settle(&mut rt);
+        assert!(find(&rt, "sess-sess_rune_spike").is_none(), "Needs you section excludes ready-to-close alone");
+        rt.update(|s, _| s.toggle_only_waiting());
+        settle(&mut rt);
 
         // A genuinely waiting child keeps its own question mark and makes the family still count once.
         rt.update(|s, _| {
@@ -2875,9 +2881,16 @@ mod tests {
             && e.rect[1] >= child_status.target[1] - 0.5
             && e.rect[0] + e.rect[2] <= child_status.target[0] + child_status.target[2] + 0.5
             && e.rect[1] + e.rect[3] <= child_status.target[1] + child_status.target[3] + 0.5), "real question stays a question mark");
-        assert_eq!(rt.state.sidebar_waiting_count(), 1, "one family counts once");
+        assert_eq!(rt.state.sidebar_waiting_count(), 1, "genuinely waiting child counts under a ready parent");
         assert_eq!(rt.state.threads_waiting_count(), 1);
         assert_eq!(rt.state.phone_waiting_count(), 1);
+        assert_eq!(find(&rt, "sb-needs-you").unwrap().label.as_deref(), Some("Needs you, 1"));
+        rt.update(|s, _| s.toggle_only_waiting());
+        settle(&mut rt);
+        assert!(find(&rt, "sess-sess_rune_spike").is_some(), "ready parent stays in Needs you for its waiting child");
+        assert!(find(&rt, "sess-sess_review").is_some());
+        rt.update(|s, _| s.toggle_only_waiting());
+        settle(&mut rt);
 
         // A ready-to-close child ticks without tinting the parent's count as a prompt.
         rt.update(|s, _| {
@@ -2896,8 +2909,8 @@ mod tests {
         });
         settle(&mut rt);
         assert!(find(&rt, "sess-wash-sess_rune_spike").is_none(), "closing child does not count as a prompt");
-        assert_eq!(rt.state.sidebar_waiting_count(), 1);
-        assert_eq!(rt.state.threads_waiting_count(), 1);
+        assert_eq!(rt.state.sidebar_waiting_count(), 0, "closing child alone is not Needs you");
+        assert_eq!(rt.state.threads_waiting_count(), 0);
         assert_eq!(rt.state.phone_waiting_count(), 0);
         let child_status = find(&rt, "sess-lead-status-sess_review").expect("child tick");
         let elements = rt.elements();

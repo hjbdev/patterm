@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::context::ProjectPageKind;
-use super::shell::{MobileSection, session_attention, session_waiting};
+use super::shell::{MobileSection, session_attention, session_awaiting_input};
 use super::types::SessionEntry;
 use super::{AppState, ConnState, MobileScreen, Tab, url_encode_component};
 use crate::net::NetCommand;
@@ -836,7 +836,7 @@ fn match_score(row: &PaletteRow, query: &str) -> Option<u8> {
 }
 
 fn session_subject(sess: &SessionEntry) -> String {
-    let state = if session_waiting(sess) {
+    let state = if session_awaiting_input(sess) {
         "Needs you"
     } else {
         match sess.activity.as_str() {
@@ -3476,6 +3476,30 @@ mod sidebar_view_tests {
         let sections = s.sidebar_sections(&scope, true);
         let listed: Vec<String> = sections.iter().flat_map(ids).collect();
         assert_eq!(listed, ["a2", "b2"]);
+    }
+
+    #[test]
+    fn ready_to_close_is_not_needs_you_in_palette_or_filter() {
+        let mut s = threads();
+        let close = patterm_protocol::workbench::CloseRequestDto {
+            summary: "Done".into(),
+            requested_at: "2026-12-15T09:00:00Z".into(),
+        };
+        let mut ready = session("ready", "alpha", "idle", "2026-12-10T12:00:00Z", None);
+        ready.close_request = Some(close.clone());
+        let mut ready_alone = session("ready2", "alpha", "idle", "2026-12-10T12:01:00Z", None);
+        ready_alone.close_request = Some(close);
+        let ask = session("ask", "alpha", "question", "2026-12-10T12:02:00Z", None);
+        assert_eq!(session_subject(&ready), "Claude Code · Idle", "ready-to-close is not Needs you in palette");
+        assert_eq!(session_subject(&ask), "Claude Code · Needs you", "real input stays Needs you");
+        s.sessions.push(ready);
+        s.sessions.push(ready_alone);
+        s.sessions.push(session("readyask", "alpha", "question", "2026-12-10T12:03:00Z", Some("ready")));
+        s.toggle_only_waiting();
+        let scope = s.sidebar_scope();
+        let sections = s.sidebar_sections(&scope, true);
+        let listed: Vec<String> = sections.iter().flat_map(ids).collect();
+        assert_eq!(listed, ["ready"], "ready parent stays only for its genuinely waiting child");
     }
 
     #[test]
