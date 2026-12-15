@@ -32,7 +32,8 @@ const IMAGE_SCALE: f32 = 2.0;
 /// UI a format the decoder was not audited for. Deliberately excludes SVG and HTML.
 const TRANSCRIPT_MIMES: [&str; 4] = ["image/png", "image/jpeg", "image/gif", "image/webp"];
 
-/// Transcript images decode at a lightbox-sized budget; all smaller uses mipped down.
+/// Still transcript images decode at a lightbox-sized budget, at most 2048 device pixels a
+/// side; all smaller uses mipped down.
 const TRANSCRIPT_DECODE_PT: f32 = 1024.0;
 
 /// Base64 payload guard, so an enormous or hostile reply cannot exhaust memory before the
@@ -85,6 +86,11 @@ impl AppState {
         self.media
             .peek(&item.sha256)
             .filter(|image| image.error().is_none())
+    }
+
+    /// A decoder wakes the app without changing its state: whether the view needs another run.
+    pub(super) fn poll_media(&self) -> bool {
+        self.media.decoded()
     }
 
     /// The decoded handle for a stored transcript image, asking the server for it once.
@@ -211,9 +217,13 @@ impl AppState {
             self.media.fail(sha256, "This image is no longer stored");
             return;
         }
-        let image = self
-            .images
-            .load_mime(bytes, &mime, TRANSCRIPT_DECODE_PT, IMAGE_SCALE);
+        // `load_scaled` keeps only an animation's first frame.
+        let image = if matches!(mime.as_str(), "image/gif" | "image/webp") {
+            self.images.load(bytes)
+        } else {
+            self.images
+                .load_scaled(bytes, TRANSCRIPT_DECODE_PT, IMAGE_SCALE)
+        };
         self.media.accept(sha256, image);
     }
 }
@@ -355,12 +365,21 @@ struct MediaInner {
 
 struct MediaEntry {
     image: Option<Image>,
+    /// The image's decoder has yet to finish, or [`MediaStore::decoded`] to notice.
+    decoding: bool,
     status: MediaStatus,
     /// Why it failed, for the tile's tooltip.
     error: Option<String>,
     /// Failed only because this client was offline, so a later connection may retry.
     offline: bool,
     used: u64,
+}
+
+impl MediaEntry {
+    /// Downloading, or decoding with its memory use still unknown.
+    fn in_flight(&self) -> bool {
+        self.decoding || self.status == MediaStatus::Loading
+    }
 }
 
 impl Default for MediaStore {
@@ -430,6 +449,7 @@ impl MediaStore {
             inner.near.insert(tile.to_owned(), sha256.to_owned());
         } else {
             inner.near.remove(tile);
+            inner.trim();
         }
     }
 
@@ -459,7 +479,7 @@ impl MediaStore {
             && inner
                 .entries
                 .values()
-                .filter(|e| e.status == MediaStatus::Loading)
+                .filter(|e| e.in_flight())
                 .take(2)
                 .count()
                 == 2
@@ -490,6 +510,7 @@ impl MediaStore {
             sha256.to_owned(),
             MediaEntry {
                 image: None,
+                decoding: false,
                 status: MediaStatus::Loading,
                 error: None,
                 offline: false,
@@ -520,6 +541,7 @@ impl MediaStore {
             .entry(sha256.to_owned())
             .or_insert(MediaEntry {
                 image: None,
+                decoding: false,
                 status: MediaStatus::Loading,
                 error: None,
                 offline: false,
@@ -536,7 +558,25 @@ impl MediaStore {
         self.settle(sha256, MediaStatus::Ready, None, false);
         if let Some(entry) = self.lock().entries.get_mut(sha256) {
             entry.image = Some(image);
+            entry.decoding = true;
         }
+    }
+
+    /// Whether an image finished decoding since the last call, so the next can be asked for.
+    fn decoded(&self) -> bool {
+        let mut inner = self.lock();
+        let mut any = false;
+        for entry in inner.entries.values_mut().filter(|entry| entry.decoding) {
+            let done = |image: &Image| image.size().is_some() || image.error().is_some();
+            if entry.image.as_ref().is_none_or(done) {
+                entry.decoding = false;
+                any = true;
+            }
+        }
+        if any {
+            inner.trim();
+        }
+        any
     }
 
     fn viewer(&self, owner: Option<&str>) -> Option<MediaViewer> {
@@ -816,6 +856,74 @@ mod tests {
         assert!(!valid_sha256(&"A".repeat(64)));
         assert!(!valid_sha256(&"g".repeat(64)));
         assert!(!valid_sha256("../etc/passwd"));
+    }
+
+    #[test]
+    fn a_paired_hosts_images_keep_its_name() {
+        for host in ["workstation", "gpu-1", "a", &"h".repeat(32)] {
+            assert!(valid_image_hash(&format!("{host}:{IMAGE_SHA}")), "{host}");
+        }
+        assert!(valid_image_hash(IMAGE_SHA));
+        for host in ["", "-gpu", "gpu-", "GPU", "a/b", "..", "a%2f", "a?b", "a b", "a:b", "é", &"h".repeat(33)] {
+            assert!(!valid_image_hash(&format!("{host}:{IMAGE_SHA}")), "{host}");
+        }
+        for hash in ["", "aaa", &"A".repeat(64), &"a".repeat(65)] {
+            assert!(!valid_image_hash(&format!("workstation:{hash}")), "{hash}");
+        }
+
+        let s = AppState::live();
+        let hash = format!("workstation:{IMAGE_SHA}");
+        let reply = json!({ "mime": "image/png", "data": png_payload() });
+        s.media_response(&format!("{}:{hash}", s.media.generation), true, Some(&reply), None);
+        assert!(s.transcript_image(&hash, None).is_some());
+        assert!(s.media.peek(IMAGE_SHA).is_none(), "this host's own image is another one");
+    }
+
+    #[test]
+    fn images_away_from_the_viewport_are_dropped_first() {
+        let store = MediaStore::default();
+        let hash = |i: usize| format!("{i:064x}");
+        let viewed = MediaItem::new(&hash(1), None, None, None, None).unwrap();
+        store.set_near(Some("thread"), "tile", &hash(0), true);
+        store.open(None, vec![viewed], 0);
+        for i in 0..CACHE_LIMIT + 10 {
+            store.fail(&hash(i), "gone");
+        }
+        let held = |i: usize| store.lock().entries.contains_key(&hash(i));
+        assert_eq!(store.lock().entries.len(), CACHE_LIMIT);
+        assert!(held(0) && held(1), "near the viewport, or open in the viewer");
+        assert!(!held(2), "the oldest of the rest");
+
+        store.set_near(Some("thread"), "tile", &hash(0), false);
+        store.fail(&hash(999), "gone");
+        assert!(!held(0), "out of range, it goes like any other");
+    }
+
+    #[test]
+    fn stills_decode_within_the_viewers_budget() {
+        // A white PNG, 3000 pixels by 2.
+        let wide = "iVBORw0KGgoAAAANSUhEUgAAC7gAAAACAQAAAADgOKw9AAAAE0lEQVR42mP4PwoGAjCMBsGAAACFp+sxdo7cjwAAAABJRU5ErkJggg==";
+        let s = AppState::live();
+        let reply = json!({ "mime": "image/png", "data": wide });
+        s.on_media_reply(IMAGE_SHA, true, Some(&reply), None);
+        let image = s.transcript_image(IMAGE_SHA, None).expect("accepted");
+        assert_eq!(image.wait().expect("decodes")[0], 2048);
+    }
+
+    #[test]
+    fn two_images_load_at_a_time() {
+        let s = AppState::live();
+        let hash = |i: usize| format!("{i:064x}");
+        s.media.mark_requested(&hash(0));
+        s.media.mark_requested(&hash(1));
+        assert!(!s.media.should_request(&hash(2), true));
+        let image = s.decode_data_url(RED_PNG, 32.0).expect("png");
+        assert!(image.wait().is_ok());
+        s.media.accept(&hash(0), image);
+        assert!(!s.media.should_request(&hash(2), true), "its memory use is uncounted");
+        assert!(s.poll_media(), "a finished decode runs the view again");
+        assert!(s.media.should_request(&hash(2), true));
+        assert!(!s.poll_media(), "once");
     }
 
     #[test]

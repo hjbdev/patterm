@@ -1788,6 +1788,53 @@ mod tests {
     }
 
     #[test]
+    fn images_on_earlier_pages_show_as_thumbnails() {
+        use patterm_protocol::conversation::{Message, MessageKind, Role};
+        for (size, mobile, side) in [((1280.0, 800.0), false, 112.0), ((390.0, 844.0), true, 96.0)] {
+            let mut app = AppState::demo();
+            app.tab = Tab::Conversation;
+            if mobile {
+                app.mobile_screen = MobileScreen::Detail;
+            }
+            let mut message = Message::new("old", Role::User, MessageKind::Text, "look");
+            for name in ["kept.png", "unstored.png"] {
+                let mut image = serde_json::json!({ "type": "image", "name": name });
+                if name == "kept.png" {
+                    image["sha256"] = format!("workstation:{}", "a".repeat(64)).into();
+                }
+                message.attachments.push(image.as_object().unwrap().clone());
+            }
+            app.messages.clear();
+            app.conversation.older.rows = vec![crate::state::chat_row::from_message(message, false)];
+            let mut rt = Runtime::new(app, crate::views::view, size, Env::new(true, 1.0));
+            settle(&mut rt);
+            let [.., w, h] = find(&rt, "attachment-old-0").expect("thumbnail").rect;
+            assert_eq!((w, h), (side, side), "its place is fixed before it loads");
+            let [.., h] = find(&rt, "attachment-old-1").expect("chip").rect;
+            assert!(h < side, "an image the server never stored keeps its name chip");
+        }
+    }
+
+    #[test]
+    fn copying_a_prompt_leaves_out_its_video_note_but_not_a_quoted_one() {
+        use patterm_protocol::conversation::{Message, MessageKind, Role};
+        let note = "[Attached video \"clip.mp4\" (video/mp4, 18 KiB) is saved at /data/uploads/0123abcd-0123-4abc-8abc-0123456789ab-clip.mp4. Patterm can't pass video to you directly, so open that file with your own tools, such as ffprobe for its details or ffmpeg to extract frames to look at.]";
+        let quoted = format!("why does it say {note} here?");
+        for (text, copied) in [(format!("watch this {note}"), "watch this"), (quoted.clone(), quoted.as_str())] {
+            let mut app = AppState::demo();
+            app.tab = Tab::Conversation;
+            let message = Message::new("sent", Role::User, MessageKind::Text, text);
+            app.messages = vec![crate::state::chat_row::from_message(message, false)];
+            let mut rt = Runtime::new(app, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+            let clipboard = rune::clipboard::memory();
+            rt.use_clipboard(&clipboard);
+            settle(&mut rt);
+            tap(&mut rt, "footer-sent-copy");
+            assert_eq!(clipboard.text().as_ref().map(|t| t.as_str()), Some(copied));
+        }
+    }
+
+    #[test]
     fn phone_header_more_opens_agent_actions() {
         let mut state = AppState::demo();
         state.tab = Tab::Conversation;

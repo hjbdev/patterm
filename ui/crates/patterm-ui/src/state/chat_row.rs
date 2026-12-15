@@ -1605,6 +1605,48 @@ mod tests {
     }
 
     #[test]
+    fn a_generated_video_note_becomes_an_attachment() {
+        // `video_note` in `patterm-host`'s `harness/common.rs`.
+        let path = "/data/uploads/0123abcd-0123-4abc-8abc-0123456789ab-clip.mp4";
+        let note = format!(
+            "[Attached video \"clip.mp4\" (video/mp4, 18 KiB) is saved at {path}. Patterm can't pass video to you directly, so open that file with your own tools, such as ffprobe for its details or ffmpeg to extract frames to look at.]"
+        );
+        let linked = note.replace(
+            "Patterm can't pass video to you directly, so",
+            "If you can't watch it directly,",
+        );
+        for (text, typed) in [
+            (note.clone(), ""),
+            (format!("watch this {note}"), "watch this"),
+            (format!("watch this\n\n{linked}"), "watch this"),
+        ] {
+            let row = from_message(user(&text), false);
+            assert_eq!(row.text, typed);
+            assert_eq!(row.attachments.len(), 1);
+            assert_eq!(row.attachments[0].name, "clip.mp4");
+            assert_eq!(row.attachments[0].detail.as_deref(), Some("Video · 18 KiB"));
+        }
+
+        // The harness named the video too: one attachment.
+        let mut both = user(&format!("watch this {note}"));
+        let video = json!({ "type": "file", "name": "clip.mp4", "mime": "video/mp4" });
+        both.attachments.push(video.as_object().unwrap().clone());
+        assert_eq!(from_message(both, false).attachments.len(), 1);
+
+        for text in [
+            format!("why does it say {note} here?"),
+            note.replace(path, "/etc/passwd"),
+            note.replace("video/mp4", "image/png"),
+            note.replace("18 KiB", "big"),
+            "[Attached video \"clip.mp4\"]".to_owned(),
+        ] {
+            let row = from_message(user(&text), false);
+            assert_eq!(row.text, text);
+            assert!(row.attachments.is_empty(), "{text}");
+        }
+    }
+
+    #[test]
     fn sent_videos_say_the_agent_got_the_path() {
         let mut message = user("watch this");
         let mut video = Map::new();

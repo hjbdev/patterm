@@ -2287,7 +2287,7 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
                 .key(format!("{p}attachments-{}", m.id))
                 .max_w(max_w)
                 .min_w(0.0)
-                .wrap()
+                .flex_wrap()
                 .justify_end()
                 .items_end()
                 .gap(8.0)

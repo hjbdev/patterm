@@ -784,6 +784,7 @@ impl AppState {
             }
         }
         changed |= self.shell_paste_poll();
+        changed |= self.poll_media();
         if let Some((_, deadline)) = &mut self.shell.feedback {
             let until = *deadline.get_or_insert(now + 1.3);
             if now >= until {
