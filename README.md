@@ -45,7 +45,7 @@ worktrees, diffs and history stay in one window. The native CLIs do the work.
 
 ## Try the Rune browser prerelease
 
-On a Linux server running [0.9.0-beta.6](https://github.com/hjbdev/patterm/releases/tag/v0.9.0-beta.6),
+On a Linux server running [0.9.0-beta.7](https://github.com/hjbdev/patterm/releases/tag/v0.9.0-beta.7),
 open `/experimental/` in the same browser origin to try Rune. Return to `/`
 for Vue. Both interfaces act on your real sessions. The normal installer
 continues to select the latest stable release.
