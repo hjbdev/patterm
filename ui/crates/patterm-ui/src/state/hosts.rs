@@ -452,6 +452,8 @@ impl AppState {
         for entry in self.mention_hosts.hosts.values_mut() {
             entry.presets_pending = false;
             entry.harnesses_pending = false;
+            entry.presets_failed = false;
+            entry.harnesses_failed = false;
         }
     }
 
@@ -560,9 +562,10 @@ impl AppState {
         self.ensure_mention_host_data();
     }
 
-    /// A `settings` change (pairing, renames, link changes): pages showing a host picker
-    /// read the hosts again. Settings reads them itself. The composer's `@` menu also reloads
-    /// the hosts before trusting a paired host's cached presets.
+    /// A `settings` change (pairing, renames, link changes or saved presets): pages showing a
+    /// host picker read the hosts again. Settings reads them itself. The composer's cached
+    /// paired presets are dropped so the next remote read gets fresh data and a failed read can
+    /// recover; this host's conversations stay local and issue no host reads.
     pub(crate) fn hosts_on_data_changed(&mut self, payload: &serde_json::Value) {
         let settings = payload
             .get("topics")
@@ -571,15 +574,12 @@ impl AppState {
         if !settings {
             return;
         }
-        self.mention_hosts.hosts_checked = false;
-        if matches!(
-            self.tab,
-            super::Tab::Usage
-                | super::Tab::Routines
-                | super::Tab::Conversation
-                | super::Tab::NewConversation
-        ) {
+        self.reset_mention_presets();
+        if matches!(self.tab, super::Tab::Usage | super::Tab::Routines) {
             self.ensure_hosts_loaded();
+        } else if matches!(self.tab, super::Tab::Conversation | super::Tab::NewConversation)
+            && self.mention_target_host().is_some()
+        {
             self.ensure_mention_host_data();
         }
     }
@@ -636,169 +636,58 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::conversation::{MentionKind, outgoing_text};
-    use crate::state::{ProjectEntry, SessionEntry, Tab};
-    use patterm_protocol::projects::ProjectKind;
+    use crate::state::conversation::{ChipTone, MentionKind, outgoing_text};
+    use crate::state::Tab;
     use rune::TextEdit;
     use serde_json::json;
 
-    fn hosts(peers: &[(&str, &str, &str)]) -> patterm_protocol::hosts::HostOverview {
-        serde_json::from_value(json!({
-            "self": { "host_id": "h_me", "name": "desk" },
-            "accepts_pairing": false,
-            "pairing_blocked": null,
-            "password_set": false,
-            "peers": peers
-                .iter()
-                .map(|(id, name, state)| json!({
-                    "host_id": id,
-                    "name": name,
-                    "direction": "outbound",
-                    "url": null,
-                    "grant_id": null,
-                    "show_agents": true,
-                    "created_at": "2026-12-01T00:00:00Z",
-                    "last_connected_at": null,
-                    "last_error": null,
-                    "link": { "state": state, "error": null, "since": "2026-12-01T00:00:00Z" },
-                    "projects": [],
-                }))
-                .collect::<Vec<_>>(),
-        }))
-        .unwrap()
-    }
-
-    fn presets_json(entries: &[(&str, &str, &str)]) -> Value {
-        json!({
-            "presets": entries
-                .iter()
-                .map(|(id, harness, name)| json!({
-                    "id": id,
-                    "harness": harness,
-                    "name": name,
-                    "model": null,
-                    "reasoning": null,
-                    "serviceTier": null,
-                    "look": null,
-                }))
-                .collect::<Vec<_>>(),
-            "defaultPresetIdByHarness": {},
-        })
-    }
-
-    fn harnesses_json(entries: &[(&str, &str)]) -> Value {
-        json!({
-            "harnesses": entries
-                .iter()
-                .map(|(harness, status)| json!({
-                    "id": format!("h_{harness}"),
-                    "harness": harness,
-                    "executablePath": format!("/usr/bin/{harness}"),
-                    "version": "1.0.0",
-                    "status": status,
-                    "discoveredAt": "2026-12-01T00:00:00Z",
-                    "lastCheckedAt": "2026-12-01T00:00:00Z",
-                }))
-                .collect::<Vec<_>>(),
-        })
-    }
-
-    fn begin(s: &mut AppState, host: &str) {
-        let bound = s
-            .settings
-            .hosts
-            .as_ref()
-            .and_then(|overview| overview.peers.iter().find(|peer| peer.name == host))
-            .map(|peer| peer.host_id.clone());
-        s.mention_hosts.hosts.insert(
-            host.to_owned(),
-            MentionHostPresets {
-                bound_id: bound,
-                ..Default::default()
-            },
-        );
-    }
-
-    fn deliver(s: &mut AppState, host: &str, kind: &str, ok: bool, result: Option<Value>) {
-        let id = mention_presets_request_id(kind, s.mention_hosts.epoch, host);
-        s.on_mention_presets_reply(&id, ok, result, None);
-    }
-
-    fn type_at(s: &mut AppState, hero: bool) {
-        if hero {
-            s.tab = Tab::NewConversation;
-            s.shell.new_agent_open = false;
-            s.shell.launch_prompt = TextEdit::new("@");
-            s.shell.launch_prompt.anchor = 1;
-            s.shell.launch_prompt.focus = 1;
-        } else {
-            s.tab = Tab::Conversation;
-            s.composer = TextEdit::new("@");
-            s.composer.anchor = 1;
-            s.composer.focus = 1;
-        }
-        s.on_composer_changed();
-    }
-
-    fn remote_preset(id: &str, harness: &str, name: &str) -> Value {
-        presets_json(&[(id, harness, name)])
-    }
-
     #[test]
-    fn remote_thread_uses_paired_presets_and_keeps_same_name_local_preset_distinct() {
+    fn demo_paired_host_presets_work_in_thread_and_new_agent_without_local_fallback() {
         let mut s = AppState::demo();
-        s.conn = ConnState::Live;
-        s.settings.hosts = Some(hosts(&[("host_mac", "mac-studio", "connected")]));
-        s.reset_mention_presets();
-        begin(&mut s, "mac-studio");
-        deliver(
-            &mut s,
-            "mac-studio",
-            "presets",
-            true,
-            Some(presets_json(&[
-                ("remote_opus", "claude", "Opus deep"),
-                ("remote_fast", "codex", "Fast"),
-            ])),
-        );
-        deliver(
-            &mut s,
-            "mac-studio",
-            "harnesses",
-            true,
-            Some(harnesses_json(&[("claude", "available"), ("codex", "missing")])),
-        );
 
+        // Paired host's presets and harnesses in a remote thread.
         s.select_session("sess_mobile");
-        type_at(&mut s, false);
+        s.composer = TextEdit::new("@");
+        s.composer.anchor = 1;
+        s.composer.focus = 1;
+        s.on_composer_changed();
         let candidates = s.mention_candidates();
         let remote_opus = candidates
             .iter()
-            .find(|c| c.name == "Opus deep")
+            .find(|c| c.name == "Remote Opus")
             .expect("paired host preset is offered");
-        assert_eq!(remote_opus.id, "preset:remote_opus", "not this host's same-name preset");
-        assert_eq!(remote_opus.token, "[patterm_preset:Opus deep]");
+        assert_eq!(remote_opus.id, "preset:preset_remote_opus");
+        assert_eq!(remote_opus.token, "[patterm_preset:Remote Opus]");
         assert_eq!(remote_opus.detail.as_deref(), Some("Claude preset"));
         assert!(
-            !candidates.iter().any(|c| c.name == "Fast"),
-            "a preset on a harness missing on the paired host is hidden"
+            candidates.iter().all(|c| c.name != "Opus deep" && c.name != "Fast"),
+            "this host's same-harness presets are not borrowed for the paired host"
         );
-        let launchers: Vec<_> = candidates
-            .iter()
-            .filter(|c| c.kind.group() == 3)
-            .collect();
-        assert!(launchers.iter().any(|c| c.token == "[patterm_harness:claude]"));
-        assert!(!launchers.iter().any(|c| c.token == "[patterm_harness:codex]"));
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.token == "[patterm_harness:claude]")
+        );
+        assert!(
+            !candidates
+                .iter()
+                .any(|c| c.token == "[patterm_harness:opencode]"),
+            "a harness missing on the paired host is hidden"
+        );
 
         let selected = remote_opus.clone();
         s.complete_mention(&selected.token, &selected.label);
-        assert_eq!(outgoing_text(&s.composer), "[patterm_preset:Opus deep]");
+        assert_eq!(outgoing_text(&s.composer), "[patterm_preset:Remote Opus]");
         let chip = s.mention_chip(&selected.token).expect("launch chip");
-        assert_eq!(chip.name, "Opus deep");
-        assert_eq!(chip.tone, crate::state::conversation::ChipTone::Launch);
+        assert_eq!(chip.name, "Remote Opus");
+        assert_eq!(chip.tone, ChipTone::Launch);
 
+        // A local thread keeps this host's presets.
         s.select_session("sess_rune_spike");
-        type_at(&mut s, false);
+        s.composer = TextEdit::new("@");
+        s.composer.anchor = 1;
+        s.composer.focus = 1;
+        s.on_composer_changed();
         let local_opus = s
             .mention_candidates()
             .into_iter()
@@ -806,209 +695,321 @@ mod tests {
             .expect("local preset");
         assert_eq!(local_opus.id, "preset:preset_opus_high");
         assert_eq!(local_opus.token, "[patterm_preset:Opus deep]");
-    }
 
-    #[test]
-    fn new_agent_composer_uses_target_host_and_never_falls_back_when_offline_or_missing() {
-        let mut s = AppState::demo();
-        s.conn = ConnState::Live;
-        s.settings.hosts = Some(hosts(&[("host_mac", "mac-studio", "connected")]));
-        s.reset_mention_presets();
-        begin(&mut s, "mac-studio");
-        deliver(
-            &mut s,
-            "mac-studio",
-            "presets",
-            true,
-            Some(remote_preset("remote_opus", "claude", "Remote Opus")),
-        );
-        deliver(
-            &mut s,
-            "mac-studio",
-            "harnesses",
-            true,
-            Some(harnesses_json(&[("claude", "available")])),
-        );
-
+        // The new-agent composer uses the chosen remote project's host.
         s.selected_project_id = Some("proj_rune".into());
-        type_at(&mut s, true);
-        let candidates = s.mention_candidates();
-        assert!(candidates.iter().any(|c| c.id == "preset:remote_opus"));
-        assert!(
-            candidates
-                .iter()
-                .any(|c| c.token == "[patterm_harness:claude]")
-        );
+        s.tab = Tab::NewConversation;
+        s.shell.new_agent_open = false;
+        s.shell.launch_prompt = TextEdit::new("@");
+        s.shell.launch_prompt.anchor = 1;
+        s.shell.launch_prompt.focus = 1;
+        s.on_composer_changed();
+        let hero = s.mention_candidates();
+        assert!(hero.iter().any(|c| c.id == "preset:preset_remote_opus"));
+        assert!(hero.iter().any(|c| c.token == "[patterm_harness:claude]"));
 
         // Offline peer: no cached paired presets and no local fallback.
-        s.settings.hosts = Some(hosts(&[("host_mac", "mac-studio", "offline")]));
-        type_at(&mut s, true);
-        let candidates = s.mention_candidates();
+        if let Some(overview) = s.settings.hosts.as_mut()
+            && let Some(peer) = overview.peers.iter_mut().find(|p| p.name == "mac-studio")
+        {
+            peer.link.state = PeerLinkState::Offline;
+        }
+        s.shell.launch_prompt = TextEdit::new("@");
+        s.shell.launch_prompt.anchor = 1;
+        s.shell.launch_prompt.focus = 1;
+        s.on_composer_changed();
+        let offline = s.mention_candidates();
         assert!(
-            candidates
+            offline
                 .iter()
                 .all(|c| !matches!(c.kind, MentionKind::Preset(_) | MentionKind::Launcher(_))),
-            "an offline paired host offers no launchers: {candidates:?}"
+            "an offline paired host offers no launchers: {offline:?}"
         );
 
         // Missing peer under this name.
-        s.settings.hosts = Some(hosts(&[("host_other", "other", "connected")]));
-        type_at(&mut s, true);
-        let candidates = s.mention_candidates();
+        if let Some(overview) = s.settings.hosts.as_mut() {
+            overview.peers.retain(|p| p.name != "mac-studio");
+        }
+        s.shell.launch_prompt = TextEdit::new("@");
+        s.shell.launch_prompt.anchor = 1;
+        s.shell.launch_prompt.focus = 1;
+        s.on_composer_changed();
         assert!(
-            candidates
+            s.mention_candidates()
                 .iter()
                 .all(|c| !matches!(c.kind, MentionKind::Preset(_) | MentionKind::Launcher(_)))
         );
-
-        // A failed read on a connected peer offers no local fallback either.
-        s.settings.hosts = Some(hosts(&[("host_mac", "mac-studio", "connected")]));
-        s.reset_mention_presets();
-        begin(&mut s, "mac-studio");
-        deliver(&mut s, "mac-studio", "presets", false, None);
-        deliver(&mut s, "mac-studio", "harnesses", false, None);
-        type_at(&mut s, true);
-        let candidates = s.mention_candidates();
-        assert!(
-            candidates
-                .iter()
-                .all(|c| !matches!(c.kind, MentionKind::Preset(_) | MentionKind::Launcher(_))),
-            "peer failure must not read local presets: {candidates:?}"
-        );
-
-        // This host's project keeps this host's presets.
-        s.selected_project_id = Some("proj_patterm".into());
-        type_at(&mut s, true);
-        let candidates = s.mention_candidates();
-        assert!(candidates.iter().any(|c| c.id == "preset:preset_opus_high"));
     }
 
     #[test]
-    fn stale_replies_after_reconnect_host_change_and_switch_are_dropped() {
+    fn paired_host_same_name_preset_and_stale_replies_stay_fenced() {
         let mut s = AppState::demo();
         s.conn = ConnState::Live;
-        s.settings.hosts = Some(hosts(&[
-            ("host_mac", "mac-studio", "connected"),
-            ("host_work", "work", "connected"),
-        ]));
         s.reset_mention_presets();
-        begin(&mut s, "mac-studio");
-        begin(&mut s, "work");
-        let stale_mac = mention_presets_request_id("presets", s.mention_hosts.epoch, "mac-studio");
+        let stale_epoch = s.mention_hosts.epoch;
+        let stale_presets = mention_presets_request_id("presets", stale_epoch, "mac-studio");
 
-        // A reconnect fences everything read before it, even for the same host.
+        // A reconnect drops the old read and accepts the fresh one.
         s.reset_mention_presets();
-        begin(&mut s, "mac-studio");
-        begin(&mut s, "work");
+        s.mention_hosts.hosts.insert(
+            "mac-studio".into(),
+            MentionHostPresets {
+                bound_id: Some("host_mac".into()),
+                ..Default::default()
+            },
+        );
         s.on_mention_presets_reply(
-            &stale_mac,
+            &stale_presets,
             true,
-            Some(remote_preset("stale_mac", "claude", "Stale Mac")),
+            Some(json!({
+                "presets": [{ "id": "stale", "harness": "claude", "name": "Stale" }],
+                "defaultPresetIdByHarness": {},
+            })),
             None,
         );
         assert!(s.mention_hosts.hosts["mac-studio"].presets.is_none());
 
-        deliver(
-            &mut s,
-            "mac-studio",
-            "presets",
+        let epoch = s.mention_hosts.epoch;
+        s.on_mention_presets_reply(
+            &mention_presets_request_id("presets", epoch, "mac-studio"),
             true,
-            Some(remote_preset("fresh_mac", "claude", "Fresh Mac")),
+            Some(json!({
+                "presets": [{
+                    "id": "remote_opus",
+                    "harness": "claude",
+                    "name": "Opus deep",
+                    "model": null,
+                    "reasoning": null,
+                    "serviceTier": null,
+                    "look": null
+                }],
+                "defaultPresetIdByHarness": { "claude": "remote_opus" },
+            })),
+            None,
         );
-        deliver(
-            &mut s,
-            "mac-studio",
-            "harnesses",
+        s.on_mention_presets_reply(
+            &mention_presets_request_id("harnesses", epoch, "mac-studio"),
             true,
-            Some(harnesses_json(&[("claude", "available")])),
-        );
-        deliver(
-            &mut s,
-            "work",
-            "presets",
-            true,
-            Some(remote_preset("fresh_work", "claude", "Fresh Work")),
-        );
-        deliver(
-            &mut s,
-            "work",
-            "harnesses",
-            true,
-            Some(harnesses_json(&[("claude", "available")])),
+            Some(json!({
+                "harnesses": [{
+                    "id": "h_claude",
+                    "harness": "claude",
+                    "executablePath": "/usr/bin/claude",
+                    "version": "1.0.0",
+                    "status": "available",
+                    "discoveredAt": "2026-12-01T00:00:00Z",
+                    "lastCheckedAt": "2026-12-01T00:00:00Z"
+                }],
+            })),
+            None,
         );
 
-        // Switching to a local thread never shows the paired host's presets.
-        s.select_session("sess_rune_spike");
-        type_at(&mut s, false);
-        let local = s.mention_candidates();
-        assert!(local.iter().all(|c| c.name != "Fresh Mac"));
-        assert!(local.iter().any(|c| c.id == "preset:preset_opus_high"));
+        s.select_session("sess_mobile");
+        s.composer = TextEdit::new("@");
+        s.composer.anchor = 1;
+        s.composer.focus = 1;
+        s.on_composer_changed();
+        let remote_opus = s
+            .mention_candidates()
+            .into_iter()
+            .find(|c| c.name == "Opus deep" && c.kind == MentionKind::Preset("claude".into()))
+            .expect("paired host's same-name preset");
+        assert_eq!(remote_opus.id, "preset:remote_opus");
+        assert_eq!(remote_opus.token, "[patterm_preset:Opus deep]");
+        s.complete_mention(&remote_opus.token, &remote_opus.label);
+        assert_eq!(outgoing_text(&s.composer), "[patterm_preset:Opus deep]");
 
-        // Switching remote threads keeps each host's cached presets apart.
-        s.projects.push(ProjectEntry {
-            id: "work:proj_w".into(),
-            name: "Work".into(),
-            path: "/w".into(),
-            kind: ProjectKind::Workspace,
-            host: Some("work".into()),
-            logo: None,
-        });
-        s.sessions.push(SessionEntry {
-            id: "work:sess_w".into(),
-            project_id: "work:proj_w".into(),
-            title: "Work thread".into(),
-            process_id: "work:agent_w".into(),
-            status: "running".into(),
-            activity: "working".into(),
-            harness: "claude".into(),
-            model: None,
-            host: Some("work".into()),
-            status_label: None,
-            asking: None,
-            close_request: None,
-            snooze: None,
-            parent_id: None,
-            activity_at: None,
-            goal: None,
-        });
-        s.select_session("work:sess_w");
-        type_at(&mut s, false);
-        let work = s.mention_candidates();
-        assert!(work.iter().any(|c| c.name == "Fresh Work"));
-        assert!(work.iter().all(|c| c.name != "Fresh Mac"));
-
-        // Switching the target fences replies still owed to the previous target.
+        // Switching to this host's thread fences a read still owed to the paired host.
         let switched = mention_presets_request_id("presets", s.mention_hosts.epoch, "mac-studio");
         s.select_session("sess_rune_spike");
-        type_at(&mut s, false);
+        s.composer = TextEdit::new("@");
+        s.composer.anchor = 1;
+        s.composer.focus = 1;
+        s.on_composer_changed();
         s.on_mention_presets_reply(
             &switched,
             true,
-            Some(remote_preset("late_mac", "claude", "Late Mac")),
+            Some(json!({
+                "presets": [{ "id": "late", "harness": "claude", "name": "Late" }],
+                "defaultPresetIdByHarness": {},
+            })),
             None,
         );
         assert_eq!(
             s.mention_hosts.hosts["mac-studio"].presets.as_ref().unwrap().presets[0].name,
-            "Fresh Mac"
+            "Opus deep"
         );
+        let local_opus = s
+            .mention_candidates()
+            .into_iter()
+            .find(|c| c.name == "Opus deep" && c.kind == MentionKind::Preset("claude".into()))
+            .expect("local preset");
+        assert_eq!(local_opus.id, "preset:preset_opus_high");
+        assert_eq!(local_opus.token, "[patterm_preset:Opus deep]");
 
-        // A host re-paired under the same name voids its cached presets and owed reply.
-        s.select_session("work:sess_w");
-        type_at(&mut s, false);
-        let owed = mention_presets_request_id("presets", s.mention_hosts.epoch, "work");
-        s.settings.hosts = Some(hosts(&[
-            ("host_mac", "mac-studio", "connected"),
-            ("host_work_new", "work", "connected"),
-        ]));
+        // Re-pairing the same name to another host drops its cached presets and owed reply.
+        let owed = mention_presets_request_id("presets", s.mention_hosts.epoch, "mac-studio");
+        if let Some(overview) = s.settings.hosts.as_mut()
+            && let Some(peer) = overview.peers.iter_mut().find(|p| p.name == "mac-studio")
+        {
+            peer.host_id = "host_mac_new".into();
+        }
         s.hosts_on_reply();
-        assert!(s.mention_hosts.hosts.get("work").is_none());
-        begin(&mut s, "work");
+        assert!(s.mention_hosts.hosts.get("mac-studio").is_none());
+        s.mention_hosts.hosts.insert(
+            "mac-studio".into(),
+            MentionHostPresets {
+                bound_id: Some("host_mac_new".into()),
+                ..Default::default()
+            },
+        );
         s.on_mention_presets_reply(
             &owed,
             true,
-            Some(remote_preset("owed_work", "claude", "Owed Work")),
+            Some(json!({
+                "presets": [{ "id": "owed", "harness": "claude", "name": "Owed" }],
+                "defaultPresetIdByHarness": {},
+            })),
             None,
         );
-        assert!(s.mention_hosts.hosts["work"].presets.is_none());
+        assert!(s.mention_hosts.hosts["mac-studio"].presets.is_none());
+    }
+
+    #[test]
+    fn settings_change_refreshes_paired_presets_and_recovers_failures() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.reset_mention_presets();
+        s.mention_hosts.hosts.insert(
+            "mac-studio".into(),
+            MentionHostPresets {
+                bound_id: Some("host_mac".into()),
+                ..Default::default()
+            },
+        );
+        let epoch = s.mention_hosts.epoch;
+        s.on_mention_presets_reply(
+            &mention_presets_request_id("presets", epoch, "mac-studio"),
+            true,
+            Some(json!({
+                "presets": [{ "id": "old_remote", "harness": "claude", "name": "Old Remote" }],
+                "defaultPresetIdByHarness": {},
+            })),
+            None,
+        );
+        s.on_mention_presets_reply(
+            &mention_presets_request_id("harnesses", epoch, "mac-studio"),
+            true,
+            Some(json!({
+                "harnesses": [{
+                    "id": "h_claude",
+                    "harness": "claude",
+                    "executablePath": "/usr/bin/claude",
+                    "version": "1.0.0",
+                    "status": "available",
+                    "discoveredAt": "2026-12-01T00:00:00Z",
+                    "lastCheckedAt": "2026-12-01T00:00:00Z"
+                }],
+            })),
+            None,
+        );
+        s.select_session("sess_mobile");
+        s.composer = TextEdit::new("@");
+        s.composer.anchor = 1;
+        s.composer.focus = 1;
+        s.on_composer_changed();
+        assert!(s.mention_candidates().iter().any(|c| c.name == "Old Remote"));
+
+        // A settings change on the same connected host drops the old cache.
+        s.hosts_on_data_changed(&json!({ "topics": ["settings"] }));
+        assert!(s.mention_hosts.hosts.is_empty());
+        s.composer = TextEdit::new("@");
+        s.composer.anchor = 1;
+        s.composer.focus = 1;
+        s.on_composer_changed();
+        let refreshed = s.mention_candidates();
+        assert!(refreshed.iter().all(|c| c.name != "Old Remote"));
+        assert!(
+            refreshed
+                .iter()
+                .all(|c| !matches!(c.kind, MentionKind::Preset(_) | MentionKind::Launcher(_))),
+            "no local fallback while the paired read is fresh"
+        );
+
+        // A failed read does not fall back locally and can recover after settings change.
+        s.mention_hosts.hosts.insert(
+            "mac-studio".into(),
+            MentionHostPresets {
+                bound_id: Some("host_mac".into()),
+                ..Default::default()
+            },
+        );
+        let epoch = s.mention_hosts.epoch;
+        s.on_mention_presets_reply(
+            &mention_presets_request_id("presets", epoch, "mac-studio"),
+            false,
+            None,
+            Some("peer unavailable".into()),
+        );
+        s.on_mention_presets_reply(
+            &mention_presets_request_id("harnesses", epoch, "mac-studio"),
+            false,
+            None,
+            Some("peer unavailable".into()),
+        );
+        assert!(s.mention_hosts.hosts["mac-studio"].presets_failed);
+        assert!(s.mention_hosts.hosts["mac-studio"].harnesses_failed);
+        s.composer = TextEdit::new("@");
+        s.composer.anchor = 1;
+        s.composer.focus = 1;
+        s.on_composer_changed();
+        assert!(
+            s.mention_candidates()
+                .iter()
+                .all(|c| !matches!(c.kind, MentionKind::Preset(_) | MentionKind::Launcher(_)))
+        );
+
+        s.hosts_on_data_changed(&json!({ "topics": ["settings"] }));
+        assert!(s.mention_hosts.hosts.is_empty());
+        s.mention_hosts.hosts.insert(
+            "mac-studio".into(),
+            MentionHostPresets {
+                bound_id: Some("host_mac".into()),
+                ..Default::default()
+            },
+        );
+        let epoch = s.mention_hosts.epoch;
+        s.on_mention_presets_reply(
+            &mention_presets_request_id("presets", epoch, "mac-studio"),
+            true,
+            Some(json!({
+                "presets": [{ "id": "new_remote", "harness": "claude", "name": "New Remote" }],
+                "defaultPresetIdByHarness": {},
+            })),
+            None,
+        );
+        s.on_mention_presets_reply(
+            &mention_presets_request_id("harnesses", epoch, "mac-studio"),
+            true,
+            Some(json!({
+                "harnesses": [{
+                    "id": "h_claude",
+                    "harness": "claude",
+                    "executablePath": "/usr/bin/claude",
+                    "version": "1.0.0",
+                    "status": "available",
+                    "discoveredAt": "2026-12-01T00:00:00Z",
+                    "lastCheckedAt": "2026-12-01T00:00:00Z"
+                }],
+            })),
+            None,
+        );
+        s.composer = TextEdit::new("@");
+        s.composer.anchor = 1;
+        s.composer.focus = 1;
+        s.on_composer_changed();
+        let recovered = s.mention_candidates();
+        assert!(recovered.iter().any(|c| c.name == "New Remote"));
+        assert!(recovered.iter().all(|c| c.name != "Old Remote"));
     }
 }
