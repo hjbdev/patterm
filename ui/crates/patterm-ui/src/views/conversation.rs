@@ -1292,7 +1292,7 @@ fn figure_notice(s: &AppState) -> Option<El> {
             .child(icon(&icons::CUBE, 14.0).color(c.text_muted))
             .child(
                 text(format!(
-                    "{} HTML {} in this conversation. Rune never runs agent HTML in this client; open the conversation in Patterm's desktop or browser app to view {}.",
+                    "{} HTML {} in this conversation. Open Patterm in a web browser to view {}.",
                     figures,
                     if figures == 1 { "figure" } else { "figures" },
                     if figures == 1 { "it" } else { "them" },

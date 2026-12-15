@@ -520,13 +520,18 @@ fn mobile_list(s: &AppState, k: &Kit) -> El {
         .child(list)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const TERMINAL_DESCRIPTION: &str = "Fonts are bundled with Patterm, except the installed Nerd Font option, which falls back to JetBrains Mono. Custom uses fonts installed on this device. Font changes resize running terminals.";
+#[cfg(target_arch = "wasm32")]
+const TERMINAL_DESCRIPTION: &str = "Fonts are bundled with Patterm. A browser can’t use fonts installed on your device, so those options fall back to JetBrains Mono. Font changes resize running terminals.";
+
 // ── Panel primitives ──────────────────────────────────────────────────────
 
 fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
     let (title, description, actions, sections): (&str, &str, Option<El>, Vec<El>) = match section {
         SettingsSection::LookAndFeel => (
             "Look & feel",
-            "Workspace projects, interface and diff review. Font families are shared preferences for Vue. Rune uses its bundled fonts.",
+            "Workspace projects, the interface font and diff review. Changes apply as soon as you make them.",
             None,
             look_sections(s, k, fit, layer),
         ),
@@ -538,7 +543,7 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
         ),
         SettingsSection::Terminal => (
             "Terminal",
-            "Rune uses IBM Plex Mono. The family picker sets the Vue terminal font. Size changes resize running terminals here.",
+            TERMINAL_DESCRIPTION,
             None,
             terminal_sections(s, k, fit, layer),
         ),
@@ -921,8 +926,12 @@ fn field_trigger(label: &str, width: f32) -> El {
 }
 
 /// `rounded-lg bg-white/[0.03] px-3 py-3` font preview.
-fn preview_box(title: &str, sub: &str, mono: bool) -> El {
+fn preview_box(title: &str, sub: &str, mono: Option<rune::Family>) -> El {
     let c = ds::c();
+    let (title_font, sub_font) = match mono {
+        Some(family) => (ty::mono().family(family), ty::mono_xs().family(family)),
+        None => (ty::body(), ty::caption()),
+    };
     col()
         .w_full()
         .padding(12.0)
@@ -931,16 +940,31 @@ fn preview_box(title: &str, sub: &str, mono: bool) -> El {
         .fill(c.row_hover)
         .child(
             text(title.to_owned())
-                .font(if mono { ty::mono() } else { ty::body() })
+                .font(title_font)
                 .color(c.primary)
                 .wrap(),
         )
         .child(
             text(sub.to_owned())
-                .font(if mono { ty::mono_xs() } else { ty::caption() })
+                .font(sub_font)
                 .color(c.text_muted)
                 .wrap(),
         )
+}
+
+/// What a font picker says under its label: the font standing in for one that isn't here.
+fn font_note(pick: Option<&crate::fonts::Pick>, custom: bool) -> Option<String> {
+    if let Some((pick, missing)) = pick.and_then(|pick| Some((pick, pick.missing.as_ref()?))) {
+        let why = if cfg!(target_arch = "wasm32") { "can’t be used in a browser" } else { "isn’t installed on this device" };
+        return Some(format!("{missing} {why}, so {} is shown.", pick.family));
+    }
+    custom.then(|| {
+        if cfg!(target_arch = "wasm32") {
+            "Only fonts bundled with Patterm work in a browser. Press Enter to apply.".into()
+        } else {
+            "Use the name of a font installed on this device. Press Enter to apply.".into()
+        }
+    })
 }
 
 /// A `− 14 px +` stepper for a whole-pixel size between `min` and `max`.
@@ -990,7 +1014,7 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
     let projects = settings_section(
         "projects",
         "Projects",
-        Some("Which project lists appear in the Vue sidebar."),
+        Some("Which project lists show in the sidebar."),
         None,
         settings_row(
             "Personal project",
@@ -1038,8 +1062,8 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
     );
     // `SettingsSection` content is `space-y-5`.
     let mut ui_col = col().w_full().gap(20.0).child(settings_row(
-        "Vue font",
-        Some("Rune uses its bundled interface font.".into()),
+        "Font",
+        font_note(s.typefaces.interface(), a.ui_font.preset == UiFontPreset::Custom),
         ui_select,
         false,
         fit,
@@ -1060,21 +1084,13 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
             ),
         );
     }
-    let ui_family = if a.ui_font.preset == UiFontPreset::Custom {
-        a.ui_font.custom_family.as_str().to_owned()
-    } else {
-        ui_label.to_owned()
-    };
     ui_col = ui_col.child(
         preview_box(
             "A space for your next idea.",
             "Projects, agents, and everything in between.",
-            false,
+            None,
         )
-        .key("settings-ui-preview")
-        .help(format!(
-            "Vue preference: {ui_family}. Sample uses the Rune font."
-        )),
+        .key("settings-ui-preview"),
     );
     let interface = settings_section(
         "interface",
@@ -1207,8 +1223,8 @@ fn terminal_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Ve
         layer,
     );
     let mut term_col = col().w_full().gap(20.0).child(settings_row(
-        "Vue font",
-        Some("Rune uses IBM Plex Mono.".into()),
+        "Font",
+        font_note(s.typefaces.terminal(), a.terminal_font.preset == TerminalFontPreset::Custom),
         term_select,
         false,
         fit,
@@ -1277,7 +1293,7 @@ fn terminal_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Ve
             preview_box(
                 "$ cargo check --workspace",
                 "Finished dev profile in 2.23s  ✓ 0 warnings",
-                true,
+                Some(s.typefaces.terminal_family()),
             )
             .key("settings-terminal-preview"),
         )
@@ -1416,7 +1432,7 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 fit,
             ))
             .child(settings_row(
-                "Breakout in Vue",
+                "Wide tables and media",
                 Some(breakout_desc.into()),
                 forms::segmented(
                     &breakout_labels,
@@ -1435,11 +1451,11 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 fit,
             ))
             .child(settings_row(
-                "Name tools in groups",
-                Some("In Vue, a collapsed tool group names its skills and MCP tools.".into()),
+                "Tool names",
+                Some("Name the skills and MCP tools in a collapsed group of tool calls, such as MCP (notify_user).".into()),
                 forms::switch_only(
                     a.conversation_tool_names,
-                    "Name tools in groups",
+                    "Tool names",
                     |st: &mut AppState| {
                         let on = !st.settings.appearance.conversation_tool_names;
                         st.settings_set_tool_names(on);
@@ -1450,11 +1466,11 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 fit,
             ))
             .child(settings_row(
-                "History import notices",
-                Some("Show a notice in Vue when Patterm imports conversation history.".into()),
+                "Import notices",
+                Some("Show a notice when Patterm can’t import a conversation from an agent CLI.".into()),
                 forms::switch_only(
                     a.history_import_toasts,
-                    "History import notices",
+                    "Import notices",
                     |st: &mut AppState| {
                         let on = !st.settings.appearance.history_import_toasts;
                         st.settings_set_import_toasts(on);

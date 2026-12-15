@@ -9,6 +9,7 @@ pub mod comet;
 pub mod components;
 pub mod ds;
 pub mod figure;
+pub mod fonts;
 pub mod history;
 pub mod motion;
 pub mod net;

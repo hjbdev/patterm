@@ -17,7 +17,7 @@ patterm-sync = { path = "../patterm-sync" }
 base64 = "0.22.1"
 pulldown-cmark = { version = "0.13", default-features = false }
 jiff = "=1.1.0"
-rune = { workspace = true, features = ["accessibility", "jpeg", "png", "svg"] }
+rune = { workspace = true, features = ["accessibility", "jpeg", "png", "svg", "woff2"] }
 rune-highlights = { workspace = true }
 rune-kit = { workspace = true }
 rune-psychoscript = { workspace = true }
@@ -30,6 +30,8 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Installed fonts by family name, as Rune's own text system finds them.
+fontique = { version = "0.12", default-features = false, features = ["std", "system", "fontconfig-dlopen"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

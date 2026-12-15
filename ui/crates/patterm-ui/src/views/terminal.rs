@@ -195,10 +195,7 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool) -> El {
         .effect(TERM_SLOT)
         .effect_fallback(c.surface)
         .on_layout(move |st: &mut AppState, rect| {
-            let (cw, ch) = cell_metrics_pt(st.terminal_size(mobile));
-            let cols = ((rect[2] - 20.0) / cw).floor().max(10.0) as u16;
-            let rows = ((rect[3] - 16.0) / ch).floor().max(4.0) as u16;
-            st.update_terminal_layout(cols, rows);
+            st.fit_terminal(rect[2], rect[3], mobile);
         })
         .on_key(move |st: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
             handle_terminal_key(st, ev, tx, mobile)

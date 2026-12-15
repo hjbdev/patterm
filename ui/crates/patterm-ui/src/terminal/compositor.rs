@@ -4,12 +4,12 @@ use std::collections::HashMap;
 use std::mem::size_of;
 
 use bytemuck::{Pod, Zeroable};
-use fontdue::{Font, FontSettings};
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::render::EffectSite;
 use rune::wgpu;
 
 use super::TerminalProvider;
+use crate::fonts::terminal_faces;
 use super::protocol::{
     FLAG_DIM, FLAG_HIDDEN, FLAG_INVERSE, FLAG_UNDERLINE, FLAG_WIDE_SPACER, FLAG_LEADING_WIDE_SPACER,
     TermCursorShape, TerminalGrid, dim_rgb, rgb_to_srgb_vec4,
@@ -23,7 +23,8 @@ const ATLAS_SIDE: u32 = 1024;
 
 
 pub fn cell_metrics_pt(font_pt: f32) -> (f32, f32) {
-    let font = terminal_font();
+    let faces = terminal_faces();
+    let font = faces.primary();
     let advance = font.metrics('M', font_pt).advance_width;
     let w = if advance > 1.0 { advance } else { font_pt * 0.6 };
     let h = font
@@ -42,14 +43,6 @@ fn blend_rgb(a: u32, b: u32, amount: f32) -> u32 {
         (av + (bv - av) * amount).round().clamp(0.0, 255.0) as u32
     };
     (mix(a >> 16, b >> 16) << 16) | (mix(a >> 8, b >> 8) << 8) | mix(a, b)
-}
-
-fn terminal_font() -> &'static Font {
-    static FONT: std::sync::OnceLock<Font> = std::sync::OnceLock::new();
-    FONT.get_or_init(|| {
-        Font::from_bytes(rune_theme_opencode::FONTS[1], FontSettings::default())
-            .expect("bundled IBM Plex Mono font")
-    })
 }
 
 #[repr(C)]
@@ -91,6 +84,7 @@ struct GlyphAtlas {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     font_px_key: u32,
+    face_epoch: u64,
     shelf_x: u32,
     shelf_y: u32,
     shelf_h: u32,
@@ -118,6 +112,7 @@ impl GlyphAtlas {
             texture,
             view,
             font_px_key: 0,
+            face_epoch: 0,
             shelf_x: 1,
             shelf_y: 1,
             shelf_h: 0,
@@ -155,14 +150,16 @@ impl GlyphAtlas {
 
     fn get_or_insert(&mut self, queue: &wgpu::Queue, ch: char, font_px: f32) -> Option<AtlasGlyph> {
         let key = font_px.round().max(6.0) as u32;
-        if self.font_px_key != key {
+        let faces = terminal_faces();
+        if self.font_px_key != key || self.face_epoch != faces.epoch {
+            self.face_epoch = faces.epoch;
             self.reset(queue, key);
         }
         if let Some(entry) = self.glyphs.get(&ch) {
             return Some(*entry);
         }
 
-        let (metrics, bitmap) = terminal_font().rasterize(ch, key as f32);
+        let (metrics, bitmap) = faces.rasterize(ch, key as f32);
         let gw = metrics.width as u32;
         let gh = metrics.height as u32;
         if gw == 0 || gh == 0 {
@@ -304,6 +301,7 @@ pub struct TerminalCompositor {
     last_slot_rect: [i32; 4],
     last_scale_key: u32,
     last_font_pt: f32,
+    last_face_epoch: u64,
     last_origin: [i32; 2],
     comet: CometPainter,
 }
@@ -446,12 +444,14 @@ impl TerminalCompositor {
             slot_rect[3].round() as i32,
         ];
         let origin_key = [origin[0].round() as i32, origin[1].round() as i32];
+        let face_epoch = terminal_faces().epoch;
 
         if self.last_grid_gen == grid.generation
             && self.last_ui_rev == grid.ui.revision()
             && self.last_slot_rect == rect_key
             && self.last_scale_key == scale_key
             && self.last_font_pt == font_pt
+            && self.last_face_epoch == face_epoch
             && self.last_origin == origin_key
         {
             return;
@@ -463,7 +463,7 @@ impl TerminalCompositor {
         let cell_w = (cell_w_pt * scale).max(2.0);
         let cell_h = (cell_h_pt * scale).max(4.0);
 
-        let line_metrics = terminal_font().horizontal_line_metrics(font_px.round().max(6.0));
+        let line_metrics = terminal_faces().primary().horizontal_line_metrics(font_px.round().max(6.0));
         let (ascent, descent) = line_metrics
             .map(|m| (m.ascent, m.descent))
             .unwrap_or((font_px * 0.78, -font_px * 0.22));
@@ -596,6 +596,7 @@ impl TerminalCompositor {
         self.last_slot_rect = rect_key;
         self.last_scale_key = scale_key;
         self.last_font_pt = font_pt;
+        self.last_face_epoch = face_epoch;
         self.last_origin = origin_key;
     }
 

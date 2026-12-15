@@ -9,6 +9,7 @@ pub mod browser;
 pub mod gallery;
 pub mod hosts;
 pub mod images;
+pub mod import_notices;
 pub mod palette;
 pub mod routines;
 pub mod settings;
@@ -16,6 +17,7 @@ pub mod shell;
 pub mod sidebar_width;
 pub mod task_drawer;
 pub mod terminal;
+pub mod typefaces;
 pub mod types;
 pub mod usage;
 pub mod uuid;
@@ -209,6 +211,8 @@ pub struct AppState {
     pub usage: usage::UsageUiState,
     /// `/api/hosts` has been asked for a page's host picker (`state::hosts`).
     pub(crate) hosts_requested: bool,
+    import_notices: import_notices::ImportNotices,
+    pub typefaces: typefaces::Typefaces,
 
     pub messages: Vec<ChatRow>,
     pub expanded_rows: HashSet<String>,
@@ -237,6 +241,8 @@ pub struct AppState {
     pub(crate) conversation_read: u64,
     pub terminal_resize_seq: u32,
     pub terminal_cols_rows: (u16, u16),
+    /// The terminal pane last laid out: its width and height in points, and whether it is a phone's.
+    terminal_pane: Option<(f32, f32, bool)>,
 
     pub diff_state: DiffState,
     pub diff_scope: DiffScope,
@@ -380,6 +386,8 @@ impl AppState {
             routines: routines::RoutinesUiState::live(),
             usage: usage::UsageUiState::live(),
             hosts_requested: false,
+            import_notices: Default::default(),
+            typefaces: Default::default(),
             messages: Vec::new(),
             expanded_rows: HashSet::new(),
             conversation_status: "idle".into(),
@@ -402,6 +410,7 @@ impl AppState {
             conversation_read: 0,
             terminal_resize_seq: 1,
             terminal_cols_rows: (92, 26),
+            terminal_pane: None,
             diff_state,
             diff_scope: DiffScope::Branch,
             diff_mode: DiffMode::Split,
@@ -663,6 +672,8 @@ impl AppState {
             routines: routines::RoutinesUiState::demo(),
             usage: usage::UsageUiState::demo(),
             hosts_requested: false,
+            import_notices: Default::default(),
+            typefaces: Default::default(),
             messages,
             expanded_rows: HashSet::new(),
             conversation_status: "streaming".into(),
@@ -685,6 +696,7 @@ impl AppState {
             conversation_read: 0,
             terminal_resize_seq: 1,
             terminal_cols_rows: (92, 26),
+            terminal_pane: None,
             diff_state,
             diff_scope: DiffScope::Branch,
             diff_mode: DiffMode::Split,
@@ -785,8 +797,10 @@ impl AppState {
         }
         changed |= self.shell_paste_poll();
         changed |= self.poll_media();
-        if let Some((_, deadline)) = &mut self.shell.feedback {
-            let until = *deadline.get_or_insert(now + 1.3);
+        changed |= self.typefaces_poll(tx);
+        self.import_notices_poll(now, tx);
+        if let Some((feedback, deadline)) = &mut self.shell.feedback {
+            let until = *deadline.get_or_insert(now + feedback.seconds());
             if now >= until {
                 self.shell.feedback = None;
                 changed = true;
@@ -1315,6 +1329,7 @@ impl AppState {
                 self.workbench_rebind = false;
                 self.location_ready = false;
                 self.notifications_on_disconnect();
+                self.import_notices_on_disconnect();
                 #[cfg(any(target_arch = "wasm32", target_os = "android"))]
                 { self.warm = Default::default(); }
                 self.end_bot_voice();
@@ -1443,6 +1458,9 @@ impl AppState {
                 result,
                 error,
             } => {
+                if self.import_notices_on_reply(&id, ok, result.as_ref()) {
+                    return;
+                }
                 #[cfg(any(target_arch = "wasm32", target_os = "android"))]
                 if id.starts_with("preview:warm:") {
                     self.warm_reply(&id, result.filter(|_| ok));

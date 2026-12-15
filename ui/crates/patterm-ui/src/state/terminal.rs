@@ -71,6 +71,21 @@ impl AppState {
         });
     }
 
+    /// Sizes the grid to a terminal pane of `width` × `height` points.
+    pub fn fit_terminal(&mut self, width: f32, height: f32, mobile: bool) {
+        self.terminal_pane = Some((width, height, mobile));
+        self.refit_terminal();
+    }
+
+    /// Sizes the grid to the same pane again, once its cells change size.
+    pub(super) fn refit_terminal(&mut self) {
+        let Some((width, height, mobile)) = self.terminal_pane else { return };
+        let (cell_w, cell_h) = crate::terminal::cell_metrics_pt(self.terminal_size(mobile));
+        let cols = ((width - 20.0) / cell_w).floor().max(10.0) as u16;
+        let rows = ((height - 16.0) / cell_h).floor().max(4.0) as u16;
+        self.update_terminal_layout(cols, rows);
+    }
+
     pub fn update_terminal_layout(&mut self, cols: u16, rows: u16) {
         if cols < 10 || rows < 4 || self.terminal_cols_rows == (cols, rows) {
             return;

@@ -8,7 +8,7 @@ use crate::components;
 use crate::ds::{r, ty};
 use crate::state::AppState;
 use crate::state::palette::command_port;
-use crate::terminal::{TERM_SLOT, cell_metrics_pt};
+use crate::terminal::TERM_SLOT;
 use crate::theme::{self, icons};
 
 /// The drawer's height (`useTerminalDrawer.ts:5` `DEFAULT_HEIGHT`).
@@ -162,10 +162,7 @@ pub fn view(s: &AppState) -> El {
             .effect(TERM_SLOT)
             .effect_fallback(c.surface)
             .on_layout(move |st: &mut AppState, rect| {
-                let (cw, ch) = cell_metrics_pt(st.terminal_size(false));
-                let cols = ((rect[2] - 20.0) / cw).floor().max(10.0) as u16;
-                let rows = ((rect[3] - 16.0) / ch).floor().max(4.0) as u16;
-                st.update_terminal_layout(cols, rows);
+                st.fit_terminal(rect[2], rect[3], false);
             })
             .on_key(|st: &mut AppState, ev: &KeyEvent, tx: &mut Tx| {
                 super::terminal::handle_terminal_key(st, ev, tx, false)

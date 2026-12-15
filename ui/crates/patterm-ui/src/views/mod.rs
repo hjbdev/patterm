@@ -139,6 +139,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     use crate::state::shell::Feedback;
     let notice = match &s.shell.feedback {
         Some((Feedback::LinkCopied, _)) => Some(("Link copied", &icons::CHECK)),
+        Some((Feedback::ImportFailed(notice), _)) => Some((notice.as_str(), &icons::ALERT_TRIANGLE)),
         Some((Feedback::PasteTooLarge, _)) => {
             Some(("That image is too large to paste", &icons::ALERT_TRIANGLE))
         }
@@ -147,14 +148,16 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     };
     if let Some((label, glyph)) = notice {
         let c = theme::c();
+        let failed = matches!(s.shell.feedback, Some((Feedback::ImportFailed(_), _)));
         layer.push(motion::reveal(
             row().key(format!("feedback-{label}"))
                 .pin(None, Some(cx.safe_area()[0] + 12.0), Some(cx.safe_area()[1] + 16.0), None)
-                .role("status").label(label).inert()
-                .radius(r::FULL).fill(c.popover).border(1.0, c.border)
-                .px(12.0).h(32.0).center_y().gap(6.0)
+                .role(if failed { "alert" } else { "status" }).label(label.to_owned()).inert()
+                .radius(if failed { r::LG } else { r::FULL }).fill(c.popover).border(1.0, c.border)
+                .max_w((w - 32.0).min(420.0))
+                .px(12.0).py(6.0).min_h(32.0).center_y().gap(6.0)
                 .child(icon(glyph, 14.0).color(c.primary))
-                .child(text(label).font(ty::compact()).color(c.primary)),
+                .child(text(label.to_owned()).font(ty::compact()).color(c.primary).min_w(0.0).wrap()),
             -3.0,
         ));
     }

@@ -486,17 +486,17 @@ pub const CONVERSATION_BREAKOUTS: [(ConversationBreakout, &str, &str); 3] = [
     (
         ConversationBreakout::Off,
         "Off",
-        "HTML figures, tables, and images stay inside the prose column.",
+        "Tables and images stay inside the reading column.",
     ),
     (
         ConversationBreakout::Wider,
         "Wider",
-        "HTML figures, tables, and images extend past both sides of the prose column.",
+        "Tables and images extend past both sides of the reading column.",
     ),
     (
         ConversationBreakout::Full,
         "Full",
-        "HTML figures, tables, and images span the full conversation pane.",
+        "Tables and images span the whole conversation pane.",
     ),
 ];
 
@@ -539,7 +539,7 @@ pub struct SettingsUiState {
     pub mobile_list_open: bool,
     pub error: Option<String>,
     loaded: bool,
-    appearance_loaded: bool,
+    pub(super) appearance_loaded: bool,
     appearance_generation: u64,
     appearance_saving: bool,
     appearance_dirty: bool,
@@ -1328,7 +1328,7 @@ pub const UI_FONTS: [(UiFontPreset, &str); 6] = [
 pub const TERMINAL_FONTS: [(TerminalFontPreset, &str); 10] = [
     (
         TerminalFontPreset::JetbrainsNerd,
-        "JetBrains Mono Nerd Font",
+        "JetBrains Mono Nerd Font (installed)",
     ),
     (TerminalFontPreset::JetbrainsMono, "JetBrains Mono"),
     (TerminalFontPreset::GeistMono, "Geist Mono"),
@@ -3746,6 +3746,126 @@ mod tests {
         assert_eq!(fresh.terminal_font_pt(true), 10.0);
         assert_eq!(fresh.conversation_size(false), 18.0);
         assert_eq!(fresh.conversation_size(true), 12.0);
+    }
+
+    /// Every font choice draws in the family Settings names, and one that isn't here says so.
+    #[test]
+    fn saved_typefaces_drive_the_interface_and_terminals() {
+        use crate::fonts;
+        use crate::terminal::cell_metrics_pt;
+        let mut rt = rune::Runtime::new(
+            AppState::demo(),
+            crate::views::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        for (preset, family) in [
+            (UiFontPreset::Geist, "Geist"),
+            (UiFontPreset::FiraSans, "Fira Sans"),
+            (UiFontPreset::IbmPlexSans, "IBM Plex Sans"),
+            (UiFontPreset::Inter, "Inter"),
+        ] {
+            rt.update(move |s, tx| {
+                s.settings.appearance.ui_font.preset = preset;
+                assert!(s.typefaces_poll(tx));
+                assert!(!s.typefaces_poll(tx), "resolved once per change");
+                for file in fonts::interface(&s.settings.appearance.ui_font).1 {
+                    assert_eq!(tx.add_font(fonts::interface_face(family, file).unwrap()), [family]);
+                }
+            });
+            rt.frame(1.0 / 60.0);
+            assert_eq!(rt.state.typefaces.interface().unwrap(), &fonts::Pick { family: family.into(), missing: None });
+            let expected = if family == "Inter" { "Inter".to_owned() } else { format!("\"{family}\", Inter") };
+            assert_eq!(rt.font_families(), (expected.as_str(), "IBM Plex Mono"));
+        }
+
+        rt.state.fit_terminal(1020.0, 500.0, false);
+        let mut seen = std::collections::HashSet::new();
+        for (preset, family) in [
+            (TerminalFontPreset::JetbrainsMono, "JetBrains Mono"),
+            (TerminalFontPreset::GeistMono, "Geist Mono"),
+            (TerminalFontPreset::FiraCode, "Fira Code"),
+            (TerminalFontPreset::Iosevka, "Iosevka"),
+            (TerminalFontPreset::IbmPlexMono, "IBM Plex Mono"),
+            (TerminalFontPreset::SourceCodePro, "Source Code Pro"),
+            (TerminalFontPreset::ComicMono, "Comic Mono"),
+        ] {
+            rt.update(move |s, tx| {
+                s.settings.appearance.terminal_font.preset = preset;
+                s.typefaces_poll(tx);
+            });
+            assert_eq!(rt.state.typefaces.terminal().unwrap(), &fonts::Pick { family: family.into(), missing: None });
+            let cell = cell_metrics_pt(rt.state.terminal_size(false)).0;
+            assert_eq!(rt.state.terminal_cols_rows.0, (1000.0 / cell) as u16, "{family} refits the pane");
+            let faces = fonts::terminal_faces();
+            assert!(seen.insert(faces.rasterize('g', 32.0).1), "{family} draws its own glyphs");
+            let cell = cell_metrics_pt(32.0).0;
+            // Latin, accents, and the box drawing a bundled subset may leave to IBM Plex Mono.
+            for ch in ['M', 'é', 'ł', '─', '│', '█'] {
+                let (metrics, _) = faces.rasterize(ch, 32.0);
+                assert!(metrics.width > 0, "{family} draws {ch}");
+                assert!(metrics.advance_width <= cell + 0.5, "{family} keeps {ch} in its cell");
+            }
+        }
+
+        // Names are looked up as names. One nothing answers to keeps a bundled font.
+        rt.update(|s, tx| {
+            let a = &mut s.settings.appearance;
+            a.ui_font.preset = UiFontPreset::Custom;
+            a.ui_font.custom_family = font_family("/etc/passwd, 'No Such Sans'");
+            a.terminal_font.preset = TerminalFontPreset::Custom;
+            a.terminal_font.custom_family = font_family("No Such Mono");
+            s.typefaces_poll(tx);
+        });
+        let pick = |family: &str, missing: &str| fonts::Pick { family: family.into(), missing: Some(missing.into()) };
+        assert_eq!(rt.state.typefaces.interface().unwrap(), &pick("Inter", "/etc/passwd"));
+        assert_eq!(rt.state.typefaces.terminal().unwrap(), &pick("JetBrains Mono", "No Such Mono"));
+        rt.update(|s, tx| {
+            s.settings.appearance.ui_font.custom_family = font_family("No Such Sans, geist");
+            s.typefaces_poll(tx);
+        });
+        assert_eq!(rt.state.typefaces.interface().unwrap().family, "Geist");
+    }
+
+    /// The first read only notes what had already failed; later failures show once, and only
+    /// while the switch is on.
+    #[test]
+    fn import_notices_show_each_new_failure_once() {
+        use crate::state::shell::Feedback;
+        let mut s = live_connected();
+        s.settings.appearance_loaded = true;
+        let mut tx = rune::Tx::default();
+        let mut now = 0.0;
+        let mut turn = 0;
+        let mut read = |s: &mut AppState, jobs: &[(&str, &str)]| {
+            now += 20.0;
+            s.import_notices_poll(now, &mut tx);
+            now += 20.0;
+            s.import_notices_poll(now, &mut tx);
+            turn += 1;
+            let recent: Vec<Value> = jobs.iter().map(|(id, status)| serde_json::json!({
+                "id": id, "status": status, "error": "Codex history is locked\nstack", "provider": "codex",
+            })).collect();
+            let status = serde_json::json!({"batches": [], "files": [], "queue": {"running": null, "queued": [], "recent": recent}});
+            assert!(s.import_notices_on_reply(&format!("imports:{turn}"), true, Some(&status)));
+            s.shell.feedback.take().map(|(feedback, _)| feedback)
+        };
+        assert_eq!(read(&mut s, &[("old", "failed")]), None);
+        assert_eq!(
+            read(&mut s, &[("new", "failed"), ("fine", "succeeded"), ("old", "failed")]),
+            Some(Feedback::ImportFailed("History import failed: Codex history is locked".into()))
+        );
+        assert_eq!(read(&mut s, &[("new", "failed"), ("old", "failed")]), None);
+        assert_eq!(
+            read(&mut s, &[("b", "failed"), ("a", "stale"), ("new", "failed")]),
+            Some(Feedback::ImportFailed("2 history imports failed".into()))
+        );
+        // Off, nothing is read; a reply already on its way says nothing.
+        s.settings.appearance.history_import_toasts = false;
+        s.import_notices_poll(1000.0, &mut rune::Tx::default());
+        assert!(s.import_notices_on_reply("imports:4", true, None));
+        assert!(s.shell.feedback.is_none());
+        assert!(!s.import_notices_on_reply("settings:appearance", true, None));
     }
 
     #[test]

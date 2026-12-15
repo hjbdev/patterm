@@ -335,12 +335,25 @@ pub struct ProjectRemoveUi {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Feedback {
     Copied(String),
     LinkCopied,
     Saved,
     /// A pasted image over the desktop shell's limit (`shell_clipboard`).
     PasteTooLarge,
+    /// A conversation history import that failed (`import_notices`).
+    ImportFailed(String),
+}
+
+impl Feedback {
+    /// How long it stays: longer when there is a sentence to read.
+    pub fn seconds(&self) -> f64 {
+        match self {
+            Self::ImportFailed(_) => 8.0,
+            _ => 1.3,
+        }
+    }
 }
 
 impl ShellUiState {
