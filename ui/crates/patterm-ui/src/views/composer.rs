@@ -14,8 +14,8 @@
 
 use patterm_protocol::conversation::{ControlSelector, GoalStatus};
 use rune::{
-    Color, El, GrowthSpec, LineCap, LoopSpec, PillStyle, ScrollSpec, Shape, TextStyle, col, el,
-    icon, row, spacer, text,
+    Color, El, GrowthSpec, LineCap, LoopSpec, PillStyle, ScrollSpec, Shape, SurfaceFit, TextStyle,
+    col, el, icon, row, spacer, text,
 };
 use rune_kit::{ComboboxOption, Kit, Placement, PopupItem, TextArea};
 use rune_theme_opencode::icons as glyphs;
@@ -501,7 +501,7 @@ fn composer_card(
     if working {
         card = card.child(working_border(still));
     }
-    card
+    card.on_drop_file_handles(|st: &mut AppState, files, _| st.drop_attachments(files))
 }
 
 /// `IntegratedComposer.vue:186-200`: the `h-8` ghost `Target` toggle. At rest it is the icon
@@ -864,15 +864,31 @@ fn attachment_chip(attachment: &ComposerAttachment, remote: bool) -> El {
         .fill(if failed { Color::TRANSPARENT } else { c.muted.alpha(0.30) });
 
     if attachment.image() && !failed {
-        chip = chip.child(
-            col()
-                .w(44.0)
-                .h(36.0)
-                .radius(r::BASE)
-                .fill(c.muted)
-                .center()
-                .child(icon(&icons::IMAGE, 14.0).color(c.text_muted)),
-        );
+        let mut tile = col()
+            .key(format!("conv-att-thumb-{}", attachment.id))
+            .w(44.0)
+            .h(36.0)
+            .radius(r::BASE)
+            .clip_rounded(r::BASE)
+            .fill(c.muted)
+            .center()
+            .a11y_hidden();
+        tile = match attachment
+            .thumbnail
+            .as_ref()
+            .filter(|image| image.error().is_none())
+        {
+            Some(image) => tile
+                .child(icon(&icons::IMAGE, 14.0).color(c.text_muted))
+                .child(
+                    el()
+                        .key(format!("conv-att-thumb-image-{}", attachment.id))
+                        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .pixels_fit(image.pixels(), SurfaceFit::Fill),
+                ),
+            None => tile.child(icon(&icons::IMAGE, 14.0).color(c.text_muted)),
+        };
+        chip = chip.child(tile);
     }
 
     chip = chip.child(
@@ -1599,6 +1615,146 @@ mod tests {
             .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
             .unwrap_or_else(|| panic!("{key} mounted"))
             .target
+    }
+
+    #[test]
+    fn pasted_picked_and_dropped_images_show_local_thumbnails_in_both_composers() {
+        use crate::state::conversation::AttachmentStatus;
+
+        let rgba_png = |rgba: [u8; 4]| {
+            let bytes: Vec<u8> = (0..4 * 4).flat_map(|_| rgba).collect();
+            rune::ClipboardImage::from_rgba(4, 4, &bytes)
+                .expect("synthetic png")
+                .png()
+                .to_vec()
+        };
+        let center_pixel = |rt: &mut Runtime<AppState>, key: &str| -> [u8; 4] {
+            let pixels = rt
+                .capture_subtree_pixels(key)
+                .unwrap_or_else(|err| panic!("capture {key}: {err}"));
+            let (w, h, rgba) = pixels.to_rgba().expect("rgba");
+            let i = (((h / 2) * w + w / 2) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        let wait_thumbnail = |attachment: &crate::state::conversation::ComposerAttachment| {
+            let image = attachment.thumbnail.clone().expect("image attachment thumbnail");
+            assert!(image.wait().is_ok(), "thumbnail decodes from a local synthetic image");
+        };
+        let assert_color = |pixel: [u8; 4], want: [u8; 4]| {
+            assert!(
+                pixel[0].abs_diff(want[0]) < 40
+                    && pixel[1].abs_diff(want[1]) < 40
+                    && pixel[2].abs_diff(want[2]) < 40
+                    && pixel[3] > 200,
+                "thumbnail shows the image itself: got {pixel:?}, want {want:?}"
+            );
+        };
+
+        // Thread composer: pasted image shows its thumbnail while uploading and ready.
+        let mut rt = desk();
+        let red = [255, 0, 0, 255];
+        let pasted = rune::ClipboardImage::from_rgba(4, 4, &(0..16).flat_map(|_| red).collect::<Vec<u8>>())
+            .expect("pasted png");
+        rt.paste_content(rune::ClipboardContent::new("").with_image(pasted));
+        settle(&mut rt);
+        let attachment = rt.state.conversation.attachments.last().unwrap().clone();
+        let pasted_id = attachment.id.clone();
+        wait_thumbnail(&attachment);
+        settle(&mut rt);
+        assert_color(center_pixel(&mut rt, &format!("conv-att-thumb-{pasted_id}")), red);
+        rt.update(|s, _| {
+            let entry = s
+                .conversation
+                .attachments
+                .iter_mut()
+                .find(|a| a.id == pasted_id)
+                .expect("pasted attachment");
+            entry.status = AttachmentStatus::Uploading;
+        });
+        settle(&mut rt);
+        assert!(live(&rt, &format!("conv-att-thumb-{pasted_id}")));
+        assert_color(center_pixel(&mut rt, &format!("conv-att-thumb-{pasted_id}")), red);
+
+        // Dropped onto the thread composer card: a bounded read and decode, never from the view.
+        let green = [0, 255, 0, 255];
+        let [x, y, w, h] = rect(&rt, "conv-composer-card");
+        rt.drop_file_handles(
+            vec![
+                rune::FileHandle::from_bytes("dropped.png", rgba_png(green)).with_mime("image/png"),
+            ],
+            Some((x + w / 2.0, y + h / 2.0)),
+        );
+        settle(&mut rt);
+        let dropped = rt.state.conversation.attachments.last().unwrap().clone();
+        assert_eq!(dropped.name, "dropped.png");
+        wait_thumbnail(&dropped);
+        settle(&mut rt);
+        assert_color(center_pixel(&mut rt, &format!("conv-att-thumb-{}", dropped.id)), green);
+
+        // Switching threads keeps the thumbnail with its own draft and shows none in the other.
+        rt.update(|s, _| s.select_session("sess_review"));
+        settle(&mut rt);
+        assert!(!live(&rt, &format!("conv-att-thumb-{pasted_id}")));
+        assert!(rt.state.conversation.attachments.is_empty());
+        rt.update(|s, _| s.select_session("sess_rune_spike"));
+        settle(&mut rt);
+        assert!(rt.state.conversation.attachments.iter().any(|a| a.id == pasted_id));
+        assert!(live(&rt, &format!("conv-att-thumb-{pasted_id}")));
+        assert_color(center_pixel(&mut rt, &format!("conv-att-thumb-{pasted_id}")), red);
+
+        // Blank hero composer: picked and dropped images show thumbnails too, scoped to project.
+        let mut state = AppState::demo();
+        state.open_new_conversation();
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        rt.click("hero-attach");
+        settle(&mut rt);
+        let blue = [0, 0, 255, 255];
+        rt.resolve_file_dialog_handles(Some(vec![
+            rune::FileHandle::from_bytes("picked.png", rgba_png(blue)).with_mime("image/png"),
+        ]))
+        .expect("answer the picker");
+        settle(&mut rt);
+        let picked = rt.state.composer_files().last().unwrap().clone();
+        assert_eq!(picked.name, "picked.png");
+        wait_thumbnail(&picked);
+        settle(&mut rt);
+        assert_color(center_pixel(&mut rt, &format!("conv-att-thumb-{}", picked.id)), blue);
+
+        let yellow = [255, 255, 0, 255];
+        let [x, y, w, h] = rect(&rt, "hero-card");
+        rt.drop_file_handles(
+            vec![
+                rune::FileHandle::from_bytes("hero-drop.png", rgba_png(yellow))
+                    .with_mime("image/png"),
+            ],
+            Some((x + w / 2.0, y + h / 2.0)),
+        );
+        settle(&mut rt);
+        let hero_dropped = rt.state.composer_files().last().unwrap().clone();
+        assert_eq!(hero_dropped.name, "hero-drop.png");
+        wait_thumbnail(&hero_dropped);
+        settle(&mut rt);
+        assert_color(
+            center_pixel(&mut rt, &format!("conv-att-thumb-{}", hero_dropped.id)),
+            yellow,
+        );
+
+        rt.update(|s, _| s.select_project("proj_rune"));
+        settle(&mut rt);
+        assert!(rt.state.composer_files().is_empty(), "a host/project draft does not leak");
+        assert!(!live(&rt, &format!("conv-att-thumb-{}", picked.id)));
+        rt.update(|s, _| s.select_project("proj_patterm"));
+        settle(&mut rt);
+        assert!(rt.state.composer_files().iter().any(|a| a.id == picked.id));
+        assert_color(center_pixel(&mut rt, &format!("conv-att-thumb-{}", picked.id)), blue);
+
+        // Unsupported formats stay on the generic icon and never decode.
+        rt.update(|s, _| {
+            s.add_attachment(rune::FileHandle::from_bytes("notes.txt", b"hello".to_vec()));
+        });
+        let text = rt.state.composer_files().last().unwrap().clone();
+        assert!(text.thumbnail.is_none());
     }
 
     /// A phone at 390×844 with a long model name, idle and then working.

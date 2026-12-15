@@ -3028,6 +3028,7 @@ impl ConversationUiState {
                 path: Some(format!("/uploads/demo/{name}")),
                 route: None,
                 file: None,
+                thumbnail: None,
             }
         };
         vec![
@@ -4014,6 +4015,9 @@ pub struct ComposerAttachment {
     pub route: Option<String>,
     /// Kept so a failed upload can be retried.
     pub file: Option<crate::net::UploadFile>,
+    /// A small bounded local preview decoded once when the attachment was added. It belongs to
+    /// this attachment/draft and needs no network request.
+    pub thumbnail: Option<rune::Image>,
 }
 
 impl ComposerAttachment {
@@ -4178,7 +4182,17 @@ impl AppState {
         let name = file.name().to_owned();
         let size = file.size();
         let mime = file.mime().map(str::to_owned);
-        self.add_upload(name, mime, size, crate::net::UploadFile::Handle(file));
+        self.add_upload(name, mime, size, crate::net::UploadFile::Handle(file), None);
+    }
+
+    /// Attach files dropped onto a composer, under the same conditions as Attach and paste.
+    pub fn drop_attachments(&mut self, files: &[FileHandle]) {
+        if !self.composer_takes_attachments() {
+            return;
+        }
+        for file in files {
+            self.add_attachment(file.clone());
+        }
     }
 
     /// `onPaste`: files on the clipboard become attachments, as Attach makes them, and the
@@ -4190,7 +4204,13 @@ impl AppState {
             for file in web {
                 let mime = Some(file.mime().to_owned());
                 let upload = crate::net::UploadFile::Web(file.clone());
-                self.add_upload(file.name().to_owned(), mime, Some(file.size()), upload);
+                self.add_upload(
+                    file.name().to_owned(),
+                    mime,
+                    Some(file.size()),
+                    upload,
+                    None,
+                );
             }
             return true;
         }
@@ -4201,8 +4221,16 @@ impl AppState {
             return true;
         }
         if let Some(image) = content.image() {
-            let file = FileHandle::from_bytes("image.png", image.png().to_vec()).with_mime("image/png");
-            self.add_attachment(file);
+            let bytes = image.png().to_vec();
+            let size = Some(bytes.len() as u64);
+            let file = FileHandle::from_bytes("image.png", bytes.clone()).with_mime("image/png");
+            self.add_upload(
+                "image.png".into(),
+                Some("image/png".into()),
+                size,
+                crate::net::UploadFile::Handle(file),
+                Some(bytes),
+            );
             return true;
         }
         // WebKitGTK hands a page an empty paste for an image-only clipboard, so the desktop
@@ -4249,8 +4277,17 @@ impl AppState {
             }
             match pasted {
                 crate::shell_clipboard::Pasted::Image { mime, bytes } => {
-                    let name = crate::shell_clipboard::file_name(&mime);
-                    self.add_attachment(FileHandle::from_bytes(name, bytes).with_mime(mime));
+                    let name = crate::shell_clipboard::file_name(&mime).to_owned();
+                    let size = Some(bytes.len() as u64);
+                    let file = FileHandle::from_bytes(name.clone(), bytes.clone())
+                        .with_mime(mime.clone());
+                    self.add_upload(
+                        name,
+                        Some(mime),
+                        size,
+                        crate::net::UploadFile::Handle(file),
+                        Some(bytes),
+                    );
                 }
                 crate::shell_clipboard::Pasted::TooLarge => {
                     self.shell.feedback = Some((super::shell::Feedback::PasteTooLarge, None));
@@ -4267,12 +4304,18 @@ impl AppState {
         mime: Option<String>,
         size: Option<u64>,
         file: crate::net::UploadFile,
+        preview_bytes: Option<Vec<u8>>,
     ) {
         let id = uuid::new_v4();
         let mime = mime
             .filter(|mime| !mime.is_empty())
             .unwrap_or_else(|| attachment_mime(&name));
         let too_large = attachment_too_large(size);
+        let thumbnail = if too_large {
+            None
+        } else {
+            self.prepare_upload_thumbnail(&id, &mime, size, &file, preview_bytes)
+        };
         let route = self.upload_route().map(str::to_owned);
         self.composer_files_mut().push(ComposerAttachment {
             id: id.clone(),
@@ -4287,6 +4330,7 @@ impl AppState {
             path: None,
             route,
             file: Some(file),
+            thumbnail,
         });
         if !too_large {
             self.upload_attachment(&id);
@@ -4334,6 +4378,22 @@ impl AppState {
 
     pub fn remove_attachment(&mut self, id: &str) {
         self.composer_files_mut().retain(|a| a.id != id);
+    }
+
+    /// Find an attachment by its unique id in the current composer, supplemental drafts, or
+    /// per-thread drafts. Used to deliver async web preview results to the draft that owns them.
+    #[cfg(target_arch = "wasm32")]
+    pub(super) fn composer_attachment_mut(&mut self, id: &str) -> Option<&mut ComposerAttachment> {
+        self.conversation
+            .attachments
+            .iter_mut()
+            .chain(self.supplemental_files.values_mut().flatten())
+            .chain(
+                self.drafts
+                    .values_mut()
+                    .flat_map(|draft| draft.ui.attachments.iter_mut()),
+            )
+            .find(|attachment| attachment.id == id)
     }
 
     /// `POST /api/upload` answered with `{ path }`, or failed.
@@ -5139,6 +5199,7 @@ mod upload_tests {
             path: None,
             route: None,
             file: None,
+            thumbnail: None,
         }
     }
 

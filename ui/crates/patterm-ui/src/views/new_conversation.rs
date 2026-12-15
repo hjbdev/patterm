@@ -549,7 +549,8 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
                 }),
             )
             .child(editor)
-            .child(send);
+            .child(send)
+            .on_drop_file_handles(|st: &mut AppState, files, _| st.drop_attachments(files));
 
         form = form
             // `pb-3.5` under the fan; the floating name sits in the form's top padding.

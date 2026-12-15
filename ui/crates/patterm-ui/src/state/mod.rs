@@ -1,5 +1,6 @@
 //! Modular application state, navigation, demo fixtures, and live event dispatch.
 
+pub(crate) mod attachment_preview;
 pub mod bots;
 pub mod chat_row;
 pub mod context;
@@ -796,6 +797,7 @@ impl AppState {
             }
         }
         changed |= self.shell_paste_poll();
+        changed |= self.attachment_preview_poll();
         changed |= self.poll_media();
         changed |= self.typefaces_poll(tx);
         self.import_notices_poll(now, tx);

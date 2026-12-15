@@ -1807,6 +1807,7 @@ mod verification {
                 path: Some("/uploads/shot.png".into()),
                 route,
                 file: None,
+                thumbnail: None,
             }];
         });
         settle(&mut rt);
