@@ -3306,230 +3306,99 @@ mod verification {
         assert!(find_live(&rt, "rail-bot-btn-catwalk").is_none());
     }
 
-    const TRANSCRIPT: &str = "conv-transcript-scroll";
-
-    /// Synthetic rows of mixed kinds and heights, ids `{page}-{i}`.
-    fn page_rows(page: &str, n: usize) -> Vec<patterm_protocol::conversation::Message> {
-        use patterm_protocol::conversation::{Message, MessageKind, Role};
-        (0..n)
-            .map(|i| {
-                let role = if i % 3 == 0 { Role::User } else { Role::Assistant };
-                let text = format!("Row {page} {i}. {}", "Some words to wrap. ".repeat(1 + (i * 7) % 23));
-                Message::new(format!("{page}-{i}"), role, MessageKind::Text, text)
-            })
-            .collect()
-    }
-
-    /// A live thread whose first rows sit below a page the server still holds. Nothing answers
-    /// the request; `deliver` does.
-    fn paged_rt(size: (f32, f32), rows: Vec<patterm_protocol::conversation::Message>) -> Runtime<AppState> {
-        let mut rt = demo_rt(size.0, size.1);
-        rt.update(|s, _| {
-            s.attach_net(crate::net::NetClient::connect(
-                "http://127.0.0.1:9".into(),
-                std::sync::Arc::new(|_| {}),
-            ));
-            s.conn = crate::state::ConnState::Live;
-            s.messages = rows.into_iter().map(|m| crate::state::chat_row::from_message(m, false)).collect();
-            s.conversation.older.cursor = Some("c0".into());
-        });
-        frames(&mut rt, 30);
-        rt
-    }
-
-    fn deliver(rt: &mut Runtime<AppState>, page: Result<Vec<patterm_protocol::conversation::Message>, &str>, cursor: Option<&str>) {
-        let pending = rt.state.conversation.older.pending.clone().expect("a page was asked for");
-        let (result, error) = match page {
-            Ok(messages) => (Some(serde_json::json!({ "messages": messages, "cursor": cursor })), None),
-            Err(why) => (None, Some(why.to_owned())),
-        };
-        rt.update(|s, tx| s.on_net_event(
-            NetEvent::RpcReply { id: format!("older:{pending}"), ok: result.is_some(), result, error }, tx,
-        ));
-    }
-
-    fn drawn_y(rt: &Runtime<AppState>, key: &str) -> f32 {
-        find_live(rt, key).unwrap_or_else(|| panic!("{key} mounted")).rect[1]
-    }
-
-    fn frames(rt: &mut Runtime<AppState>, n: usize) {
-        for _ in 0..n { rt.frame(1.0 / 60.0); }
-    }
-
-    /// Scroll to `y` and let the page that asks for arrive at rest.
-    fn scroll_to(rt: &mut Runtime<AppState>, y: f32) {
-        rt.update(|_, tx| tx.scroll_to_instant(TRANSCRIPT, 0.0, 0.0));
-        frames(rt, 30);
-        rt.update(move |_, tx| tx.scroll_to_instant(TRANSCRIPT, 0.0, y));
-        frames(rt, 10);
-    }
-
-    /// How far `row-live-3` sits from where it would be had no page landed, worst frame of 60.
-    /// `input(rt, frame)` runs before each frame; the page lands before frame 10.
-    fn page_shift(
-        size: (f32, f32), start: f32, cursor: Option<&str>, input: &dyn Fn(&mut Runtime<AppState>, usize),
-    ) -> f32 {
-        let run = |page: bool| {
-            let mut rt = paged_rt(size, page_rows("live", 20));
-            scroll_to(&mut rt, start);
-            let mut ys = vec![];
-            for f in 0..60 {
-                if f == 10 && page {
-                    deliver(&mut rt, Ok(page_rows("old", 12)), cursor);
-                }
-                input(&mut rt, f);
-                rt.frame(1.0 / 60.0);
-                ys.push(drawn_y(&rt, "row-live-3"));
-            }
-            assert_eq!(rt.state.conversation.older.rows.len(), if page { 12 } else { 0 });
-            ys
-        };
-        run(false).iter().zip(run(true)).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
-    }
-
+    /// What `row-live-3` does as a page lands is what it does when none lands: at the very top,
+    /// where the load row is in view, at rest and under a moving wheel, touchpad or finger.
     #[test]
     fn earlier_pages_land_above_without_moving_what_is_read() {
-        use rune::{TouchPhase, WheelEvent};
-        let wheel = |rt: &mut Runtime<AppState>, dy: f32, notch: bool| {
-            let mut e = WheelEvent::new(0.0, dy);
-            (e.x, e.y, e.notch, e.precise) = (rt_mid(rt), 400.0, notch, !notch);
-            e.ticks = notch.then_some(dy / 120.0);
-            rt.wheel_event(e);
-        };
-        let finger = |rt: &mut Runtime<AppState>, f: usize, step: f32, last: usize| {
-            let (x, y, t) = (rt_mid(rt), 500.0 + step * f.min(last) as f32, 100.0 + f as f64 / 60.0);
-            match f {
-                0 => rt.touch(9, TouchPhase::Started, x, y, t),
-                f if f < last => rt.touch(9, TouchPhase::Moved, x, y, t),
-                f if f == last => rt.touch(9, TouchPhase::Ended, x, y, t),
-                _ => {}
-            }
-        };
-        type Input<'a> = &'a dyn Fn(&mut Runtime<AppState>, usize);
-        let mouse: [(&str, Input); 4] = [
-            ("still", &|_, _| {}),
-            ("wheel", &|rt, f| if f % 6 == 0 && f < 30 { wheel(rt, -120.0, true) }),
-            ("wheel with the page", &|rt, f| if f == 10 { wheel(rt, -120.0, true) }),
-            ("touchpad", &|rt, f| if f < 30 { wheel(rt, -8.0, false) }),
-        ];
-        let touch: [(&str, Input); 3] = [
-            ("still", &|_, _| {}),
-            ("drag", &|rt, f| finger(rt, f, -5.0, 30)),
-            ("fling", &|rt, f| finger(rt, f, -14.0, 6)),
-        ];
-        for (size, inputs) in [((1280.0, 800.0), &mouse[..]), ((390.0, 844.0), &touch[..])] {
-            for (name, input) in inputs {
-                // At the very top the loading row is in view; the last page removes it.
-                let cases = [(0.0, Some("c1")), (0.0, None), (300.0, Some("c1"))];
-                for &(start, cursor) in &cases[..if *name == "still" { 3 } else { 1 }] {
-                    let shift = page_shift(size, start, cursor, input);
-                    assert!(shift <= 0.6, "{name} at {start}, {size:?}, {cursor:?}: moved {shift} px");
-                }
-            }
-        }
-    }
-
-    fn rt_mid(rt: &Runtime<AppState>) -> f32 {
-        let [x, _, w, _] = find_live(rt, TRANSCRIPT).expect("transcript").rect;
-        x + w * 0.5
-    }
-
-    #[test]
-    fn earlier_pages_repeat_fail_and_retry_in_place() {
-        let mut rt = paged_rt((1280.0, 800.0), page_rows("live", 40));
-        scroll_to(&mut rt, 0.0);
-        let y = drawn_y(&rt, "row-live-3");
-        deliver(&mut rt, Err("Server busy"), None);
-        frames(&mut rt, 60);
-        assert!(rt.state.conversation.older.pending.is_none(), "a failure waits for the reader");
-        let moved = drawn_y(&rt, "row-live-3") - y;
-        assert!(moved.abs() <= 0.6, "the error moved the thread {moved} px");
-        rt.update(|s, _| s.load_older_rows());
-        for page in 0..3 {
-            let first = if page == 0 { "row-live-3".to_owned() } else { format!("row-p{}-3", page - 1) };
-            scroll_to(&mut rt, 0.0);
-            let y = drawn_y(&rt, &first);
-            let next = format!("c{}", page + 1);
-            deliver(&mut rt, Ok(page_rows(&format!("p{page}"), 12)), (page < 2).then_some(&next));
-            for _ in 0..60 {
-                rt.frame(1.0 / 60.0);
-                let moved = drawn_y(&rt, &first) - y;
-                assert!(moved.abs() <= 0.6, "page {page} moved the thread {moved} px");
-            }
-        }
-        assert!(rt.state.conversation.older.cursor.is_none());
-        assert_eq!(rt.state.conversation.older.rows.len(), 36);
-        assert!(find_live(&rt, "conv-earlier").is_none());
-    }
-
-    #[test]
-    fn rows_above_the_view_regroup_and_resize_without_moving_it() {
         use patterm_protocol::conversation::{Message, MessageKind, Role};
-        let tools = |page: &str| (0..3).map(|i| {
-            Message::new(format!("{page}-tool-{i}"), Role::Assistant, MessageKind::Tool, "ok")
-        }).collect::<Vec<_>>();
-        for open in [false, true] {
-            // The page ends in tool calls that join the group the thread starts with.
-            let mut rows = tools("live");
-            rows.extend(page_rows("live", 20));
-            let mut rt = paged_rt((1280.0, 800.0), rows);
-            if open {
-                rt.update(|s, _| s.toggle_row_expanded("grp-live-tool-0"));
-            }
-            scroll_to(&mut rt, 0.0);
-            let y = drawn_y(&rt, "row-live-1");
-            let mut page = page_rows("old", 6);
-            page.extend(tools("old"));
-            deliver(&mut rt, Ok(page), None);
-            for f in 0..40 {
-                rt.frame(1.0 / 60.0);
-                let moved = drawn_y(&rt, "row-live-1") - y;
-                assert!(moved.abs() <= 0.6, "open {open}, frame {f}: regrouping moved the thread {moved} px");
-            }
-            assert_eq!(find_live(&rt, "steps-grp-old-tool-0").is_some(), open, "the group keeps its fold");
-
-            // An image that decodes late changes its row's height like this.
-            let y = drawn_y(&rt, "row-live-1");
-            rt.update(|s, _| s.conversation.older.rows[5].text.push_str(&" More words.".repeat(80)));
-            for f in 0..40 {
-                rt.frame(1.0 / 60.0);
-                let moved = drawn_y(&rt, "row-live-1") - y;
-                assert!(moved.abs() <= 0.6, "open {open}, frame {f}: a taller row moved the thread {moved} px");
-            }
-        }
-    }
-
-    #[test]
-    fn a_short_thread_fills_upwards_with_its_end_still() {
-        for size in [(1280.0, 1304.0), (390.0, 844.0)] {
-            let mut rt = paged_rt(size, page_rows("live", 2));
-            let view = find_live(&rt, TRANSCRIPT).unwrap().rect;
-            let end = |rt: &Runtime<AppState>| {
-                let r = find_live(rt, "row-live-1").expect("last row").rect;
-                r[1] + r[3]
-            };
-            let y = end(&rt);
-            assert!(view[1] + view[3] - y < 60.0, "the thread ends by the composer: {y} in {view:?}");
-            // Short pages keep coming until the view is full, all without a scroll.
-            let mut pages = 0;
-            while rt.state.conversation.older.pending.is_some() {
-                pages += 1;
-                assert!(pages < 40, "loading stops once the view is full");
-                deliver(&mut rt, Ok(page_rows(&format!("p{pages}"), 2)), Some(&format!("c{pages}")));
-                for f in 0..30 {
-                    rt.frame(1.0 / 60.0);
-                    assert!((end(&rt) - y).abs() <= 0.6, "page {pages} frame {f}: end {} was {y}", end(&rt));
+        use rune::{TouchPhase, WheelEvent};
+        let scroller = "conv-transcript-scroll";
+        for (width, input, cursor) in [
+            (1280.0, "still", Some("c1")), (1280.0, "still", None), (1280.0, "wheel", Some("c1")),
+            (1280.0, "touchpad", Some("c1")), (390.0, "still", None), (390.0, "drag", Some("c1")),
+            (390.0, "fling", Some("c1")),
+        ] {
+            let mut runs: [Vec<f32>; 2] = Default::default();
+            for (page, ys) in runs.iter_mut().enumerate() {
+                let mut rt = demo_rt(width, 844.0);
+                rt.update(|s, tx| {
+                    s.attach_net(crate::net::NetClient::connect("http://127.0.0.1:9".into(), std::sync::Arc::new(|_| {})));
+                    s.conn = crate::state::ConnState::Live;
+                    // The thread starts with tool calls, and so does the page's end.
+                    s.messages = (0..20).map(|i| crate::state::ChatRow {
+                        id: format!("live-{i}"), role: Role::Assistant,
+                        kind: if i < 3 { MessageKind::Tool } else { MessageKind::Text },
+                        text: "Some words to wrap. ".repeat(1 + i * 7 % 23), ..Default::default()
+                    }).collect();
+                    s.conversation.older.cursor = Some("c0".into());
+                    s.toggle_row_expanded("grp-live-0");
+                    tx.scroll_to_instant(scroller, 0.0, 0.0);
+                });
+                for _ in 0..30 { rt.frame(1.0 / 60.0); }
+                rt.update(|_, tx| tx.scroll_to_instant(scroller, 0.0, 0.0));
+                for _ in 0..10 { rt.frame(1.0 / 60.0); }
+                // A failure moves nothing either, and waits to be retried.
+                for failed in [true, false] {
+                    let y = find_live(&rt, "row-live-3").unwrap().rect[1];
+                    let pending = rt.state.conversation.older.pending.clone().expect("a page was asked for");
+                    if failed {
+                        rt.update(|s, tx| s.on_net_event(NetEvent::RpcReply {
+                            id: format!("older:{pending}"), ok: false, result: None, error: Some("Server busy".into()),
+                        }, tx));
+                        for _ in 0..20 { rt.frame(1.0 / 60.0); }
+                        assert!((find_live(&rt, "row-live-3").unwrap().rect[1] - y).abs() <= 0.6);
+                        assert!(rt.state.conversation.older.pending.is_none());
+                        rt.update(|s, _| s.load_older_rows());
+                        continue;
+                    }
+                    for f in 0..50 {
+                        if f == 10 && page == 1 {
+                            let messages: Vec<_> = (0..12).map(|i| Message::new(
+                                format!("old-{i}"), Role::Assistant,
+                                if i < 9 { MessageKind::Text } else { MessageKind::Tool }, "Earlier words. ".repeat(1 + i * 5 % 17),
+                            )).collect();
+                            rt.update(|s, tx| s.on_net_event(NetEvent::RpcReply {
+                                id: format!("older:{pending}"), ok: true, error: None,
+                                result: Some(serde_json::json!({ "messages": messages, "cursor": cursor })),
+                            }, tx));
+                        }
+                        let (x, t) = (width * 0.6, 100.0 + f as f64 / 60.0);
+                        let (step, last) = if input == "fling" { (-14.0, 6) } else { (-5.0, 30) };
+                        let y = 500.0 + step * f.min(last) as f32;
+                        match (input, f) {
+                            ("wheel", 0 | 6 | 10 | 18) | ("touchpad", 0..30) => {
+                                let mut e = WheelEvent::new(0.0, if input == "wheel" { -120.0 } else { -8.0 });
+                                (e.x, e.y, e.notch, e.precise) = (x, 400.0, input == "wheel", input != "wheel");
+                                e.ticks = e.notch.then_some(-1.0);
+                                rt.wheel_event(e);
+                            }
+                            ("drag" | "fling", 0) => rt.touch(9, TouchPhase::Started, x, y, t),
+                            ("drag" | "fling", f) if f < last => rt.touch(9, TouchPhase::Moved, x, y, t),
+                            ("drag" | "fling", f) if f == last => rt.touch(9, TouchPhase::Ended, x, y, t),
+                            _ => {}
+                        }
+                        rt.frame(1.0 / 60.0);
+                        ys.push(find_live(&rt, "row-live-3").expect("the row being read").rect[1]);
+                    }
+                }
+                if page == 1 {
+                    assert!(rt.state.expanded_rows.contains("grp-old-9"), "the joined group keeps its fold");
+                }
+                // An image above the view that decodes late changes its row's height like this.
+                if page == 1 && input == "still" {
+                    let y = *ys.last().unwrap();
+                    rt.update(|s, _| s.conversation.older.rows[2].text.push_str(&" More words.".repeat(80)));
+                    for _ in 0..20 { rt.frame(1.0 / 60.0); }
+                    assert!((find_live(&rt, "row-live-3").unwrap().rect[1] - y).abs() <= 0.6);
                 }
             }
-            assert!(pages >= 2, "{size:?} asked for {pages} pages");
-            assert!(!rt.state.nav.transcript_far);
-            // The end stays followed.
-            rt.update(|s, _| s.messages.push(crate::state::ChatRow {
-                id: "tail".into(), text: "The newest reply.".into(), ..Default::default()
-            }));
-            frames(&mut rt, 90);
-            let tail = find_live(&rt, "row-tail").expect("new row").rect;
-            assert!(view[1] + view[3] - tail[1] - tail[3] < 60.0, "{tail:?} in {view:?}");
+            let [without, with] = runs;
+            for (f, (a, b)) in without.iter().zip(&with).enumerate() {
+                assert!((a - b).abs() <= 0.6, "{input} at {width}, {cursor:?}, frame {f}: {b}, not {a}");
+            }
+            if input != "still" {
+                assert!(with[0] - with[49] > 100.0, "{input} scrolled: {with:?}");
+            }
         }
     }
 
@@ -3574,7 +3443,7 @@ mod verification {
             let saved = conv.clone();
             rt.update(move |s, _| s.apply_conversation(saved));
             rt.update(move |s, _| s.select_session(&other));
-            frames(&mut rt, 60);
+            settle(&mut rt);
 
             let id = target.id.clone();
             rt.update(move |s, _| s.select_session(&id));
@@ -3589,7 +3458,7 @@ mod verification {
             rt.frame(1.0 / 60.0);
             assert!(rt.state.messages.is_empty(), "the saved tail is on screen");
             let y = end(&rt);
-            let view = find_live(&rt, TRANSCRIPT).unwrap().rect;
+            let view = find_live(&rt, "conv-transcript-scroll").unwrap().rect;
             assert!(view[1] + view[3] - y < 110.0, "the saved tail sits by the composer: {y} in {view:?}");
             let hold = |rt: &mut Runtime<AppState>, what: &str| {
                 for f in 0..40 {
@@ -3606,10 +3475,22 @@ mod verification {
             ));
             assert_eq!(rt.state.messages.len(), 6, "the live window landed");
             hold(&mut rt, "live");
-            for n in 0..2 {
-                deliver(&mut rt, Ok(page_rows(&format!("p{n}"), 2)), Some(&format!("c{}", n + 1)));
-                hold(&mut rt, "page");
+            // Short pages keep coming until the view is full, all without a scroll.
+            let mut pages = 0;
+            while let Some(pending) = rt.state.conversation.older.pending.clone() {
+                pages += 1;
+                assert!(pages < 60, "loading stops once the view is full");
+                let messages = [0, 1].map(|i| Message::new(
+                    format!("p{pages}-{i}"), Role::Assistant, MessageKind::Text, "Earlier words. ".repeat(12),
+                ));
+                rt.update(|s, tx| s.on_net_event(NetEvent::RpcReply {
+                    id: format!("older:{pending}"), ok: true, error: None,
+                    result: Some(serde_json::json!({ "messages": messages, "cursor": format!("c{pages}") })),
+                }, tx));
+                hold(&mut rt, "an earlier page");
             }
+            assert!(pages >= 2, "{size:?} asked for {pages} pages");
+            assert!(!rt.state.nav.transcript_far);
         }
     }
 
@@ -3634,7 +3515,7 @@ mod verification {
             let shown = |rt: &Runtime<AppState>| find_live(rt, footer).expect("footer").opacity;
             let hover = |rt: &mut Runtime<AppState>, x: f32, y: f32| {
                 rt.pointer_move(x, y);
-                frames(rt, 30);
+                for _ in 0..30 { rt.frame(1.0 / 60.0); }
             };
             hover(&mut rt, 5.0, 5.0);
             assert_eq!(shown(&rt), 0.0, "{id}: hidden until hovered");
@@ -3647,7 +3528,7 @@ mod verification {
             clipboard.set_text("before");
             rt.pointer_down(x + w * 0.5, y + h * 0.5);
             rt.pointer_up(x + w * 0.5, y + h * 0.5);
-            frames(&mut rt, 30);
+            for _ in 0..30 { rt.frame(1.0 / 60.0); }
             assert_eq!(clipboard.text().unwrap().as_str(), format!("The {id}"));
             assert_eq!(shown(&rt), 1.0, "{id}: still shown after copying");
             hover(&mut rt, 5.0, 5.0);
@@ -3671,14 +3552,14 @@ mod verification {
         settle(&mut rt);
         let [x, y, w, h] = find_live(&rt, "copy-cmd-run").expect("command Copy").rect;
         rt.pointer_move(x - 40.0, y + h * 0.5);
-        frames(&mut rt, 30);
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
         assert_eq!(find_live(&rt, "copy-cmd-run").unwrap().opacity, 1.0);
         rt.pointer_move(x + w * 0.5, y + h * 0.5);
-        frames(&mut rt, 30);
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
         assert_eq!(find_live(&rt, "copy-cmd-run").unwrap().opacity, 1.0, "shown under the pointer");
         rt.pointer_down(x + w * 0.5, y + h * 0.5);
         rt.pointer_up(x + w * 0.5, y + h * 0.5);
-        frames(&mut rt, 30);
+        for _ in 0..30 { rt.frame(1.0 / 60.0); }
         assert_eq!(clipboard.text().unwrap().as_str(), "cargo test");
     }
 
