@@ -1351,6 +1351,7 @@ impl AppState {
                 { self.warm = Default::default(); }
                 self.end_bot_voice();
                 self.close_project_action();
+                self.palette_on_disconnect();
                 self.shell.waking.clear();
                 self.shell.wake_error = None;
                 self.gallery = gallery::Gallery::default();
@@ -1428,6 +1429,7 @@ impl AppState {
                 }
                 self.end_bot_voice();
                 self.close_project_action();
+                self.palette_on_disconnect();
                 self.shell.waking.clear();
                 self.shell.wake_error = None;
                 self.gallery = gallery::Gallery::default();
@@ -1653,7 +1655,10 @@ impl AppState {
                     }
                     return;
                 }
-                if id.starts_with(palette::PALETTE_LIST_ID) || id == palette::PALETTE_RUN_ID {
+                if id.starts_with(palette::PALETTE_LIST_ID)
+                    || id == palette::PALETTE_RUN_ID
+                    || id.starts_with(palette::PALETTE_RENAME_ID)
+                {
                     self.palette_on_reply(&id, ok, result, error);
                     // A server copy action completes after the initiating key or tap.
                     if id == palette::PALETTE_RUN_ID && ok
@@ -1970,6 +1975,7 @@ impl AppState {
         self.startup.ready = true;
         self.processes = processes;
         self.worktrees = worktrees;
+        self.palette_reconcile_renames();
         self.bots_sync_sessions(bot_sessions);
         self.shell.sync_bots(shell_bots);
         // Avatars and every bot's face come from bot settings, which every sidebar mode shows.
