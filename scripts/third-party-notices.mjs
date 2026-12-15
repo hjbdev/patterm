@@ -185,7 +185,8 @@ const system = [
   { name: 'libxkbcommon', license: 'MIT', files: [], note: 'Keyboard layouts in the Linux desktop app.' },
   { name: 'Xlib and libxcb', license: 'MIT', files: [], note: "The Linux desktop app's connection to an X server." },
   { name: 'Fontconfig', license: 'MIT', files: [], note: 'Finds system fonts for the Linux desktop app.' },
-  { name: 'Vulkan loader', license: 'Apache-2.0', files: [], note: "Reaches the system's graphics driver from the Linux desktop app." }
+  { name: 'Vulkan loader', license: 'Apache-2.0', files: [], note: "Reaches the system's graphics driver from the Linux desktop app." },
+  { name: 'EGL (libglvnd or Mesa)', license: 'MIT', files: [], note: "Reaches the system's OpenGL driver from the Linux desktop app when Vulkan isn't available." }
 ];
 const notes = {
   // Shiki bundles grammars and themes whose licences its upstream repository lists.

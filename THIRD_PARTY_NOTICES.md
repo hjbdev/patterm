@@ -8247,6 +8247,14 @@ THE SOFTWARE.
 
 ## MIT
 
+- EGL (libglvnd or Mesa) (system library). Reaches the system's OpenGL driver from the Linux desktop app when Vulkan isn't available.
+- Fontconfig (system library). Finds system fonts for the Linux desktop app.
+- libxkbcommon (system library). Keyboard layouts in the Linux desktop app.
+- Wayland (libwayland-client) (system library). The Linux desktop app's connection to a Wayland compositor.
+- Xlib and libxcb (system library). The Linux desktop app's connection to an X server.
+
+## MIT
+
 - electron 42.3.3 (npm). Chromium and its components are covered by LICENSES.chromium.html, which ships beside the Electron binary.
 
 ```text
@@ -8555,13 +8563,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
-
-## MIT
-
-- Fontconfig (system library). Finds system fonts for the Linux desktop app.
-- libxkbcommon (system library). Keyboard layouts in the Linux desktop app.
-- Wayland (libwayland-client) (system library). The Linux desktop app's connection to a Wayland compositor.
-- Xlib and libxcb (system library). The Linux desktop app's connection to an X server.
 
 ## MIT
 
