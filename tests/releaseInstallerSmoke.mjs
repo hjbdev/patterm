@@ -336,7 +336,7 @@ esac
       ['scripts/minisign.pub', fs.readFileSync(keyFile)],
       ['target/release/patterm-server', server],
       ['target/release/patterm-host', '#!/bin/bash\nexit 0\n'],
-      ['target/release/patterm-shell', '#!/bin/bash\nexit 0\n'],
+      ['target/release/patterm-ui', '#!/bin/bash\nexit 0\n'],
       ['target/release/patterm-mcp', '#!/bin/bash\nexit 0\n']
     ]) {
       fs.mkdirSync(path.dirname(path.join(stage, file)), { recursive: true });
@@ -754,7 +754,9 @@ test('the Rust packager stages an installer and no bundled runtime', { skip: lin
     fs.mkdirSync(path.join(source, 'dist/renderer'), { recursive: true });
     fs.writeFileSync(path.join(source, 'dist/renderer/index.html'), '<html></html>');
     fs.mkdirSync(path.join(source, 'target/release'), { recursive: true });
-    for (const name of ['patterm-server', 'patterm-host', 'patterm-shell', 'patterm-mcp']) fs.copyFileSync('/bin/true', path.join(source, 'target/release', name));
+    for (const name of ['patterm-server', 'patterm-host', 'patterm-mcp']) fs.copyFileSync('/bin/true', path.join(source, 'target/release', name));
+    fs.mkdirSync(path.join(source, 'ui/target/release'), { recursive: true });
+    fs.copyFileSync('/bin/true', path.join(source, 'ui/target/release/patterm-ui'));
     fs.cpSync('scripts/release', path.join(source, 'scripts/release'), { recursive: true });
     const result = spawnSync('scripts/release/package-rust.sh', [
       '--version', '1.2.3', '--arch', 'x64', '--repo', 'example/patterm',
@@ -766,6 +768,8 @@ test('the Rust packager stages an installer and no bundled runtime', { skip: lin
     const listing = execFileSync('tar', ['-tzf', path.join(out, 'patterm-1.2.3-linux-x64.tar.gz')], { encoding: 'utf8' });
     assert.match(listing, /patterm-1\.2\.3-linux-x64\/scripts\/install-release\.sh/);
     assert.match(listing, /patterm-1\.2\.3-linux-x64\/scripts\/patterm\.sh/);
+    assert.match(listing, /patterm-1\.2\.3-linux-x64\/target\/release\/patterm-ui$/m);
+    assert.doesNotMatch(listing, /patterm-shell/);
     assert.doesNotMatch(listing, /\/runtime\/|\/electron\/|node_modules/);
     assert.doesNotMatch(fs.readFileSync(path.join(out, 'install-rust.sh'), 'utf8'), /@PATTERM_REPO@|@MINISIGN_PUBLIC_KEY@/);
   } finally {

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Launcher for a packaged Rust Patterm release: opens the desktop shell, or
-# starts the background service with --headless. The service unit is rendered
-# by install-rust.sh through `patterm-server install-service`.
+# Launcher for a packaged Rust Patterm release: opens the native desktop app,
+# or starts the background service with --headless. The service unit is
+# rendered by install-rust.sh through `patterm-server install-service`.
 set -euo pipefail
 
 APP_DIR="$(dirname "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")")"
-SHELL_BIN="$APP_DIR/target/release/patterm-shell"
+DESKTOP_BIN="$APP_DIR/target/release/patterm-ui"
 
 case "${1:-}" in
   --headless)
@@ -34,5 +34,5 @@ case "${1:-}" in
     ;;
 esac
 
-[[ -x "$SHELL_BIN" ]] || { printf 'error: %s is missing\n' "$SHELL_BIN" >&2; exit 1; }
-exec "$SHELL_BIN" "$@"
+[[ -x "$DESKTOP_BIN" ]] || { printf 'error: %s is missing\n' "$DESKTOP_BIN" >&2; exit 1; }
+exec "$DESKTOP_BIN" "$@"

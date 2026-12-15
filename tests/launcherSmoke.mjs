@@ -71,17 +71,17 @@ test('launcher dispatches GUI and headless launches without restarting services'
   }
 });
 
-test('the Rust launcher prints its version without opening the desktop shell', { skip: linuxOnly }, () => {
+test('the Rust launcher opens native Rune, and prints its version without a window', { skip: linuxOnly }, () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'patterm-rust-launcher-'));
   try {
     fs.mkdirSync(path.join(root, 'scripts'), { recursive: true });
     fs.mkdirSync(path.join(root, 'target/release'), { recursive: true });
     fs.copyFileSync('scripts/release/patterm-rust.sh', path.join(root, 'scripts/patterm.sh'));
     const opened = path.join(root, 'opened');
-    fs.writeFileSync(path.join(root, 'target/release/patterm-shell'), `#!/bin/bash\ntouch ${JSON.stringify(opened)}\n`, { mode: 0o755 });
+    fs.writeFileSync(path.join(root, 'target/release/patterm-ui'), `#!/bin/bash\necho "$PATTERM_SERVER_URL $*" > ${JSON.stringify(opened)}\n`, { mode: 0o755 });
     // Reached through a symlink, as ~/.local/bin/patterm is.
     fs.symlinkSync(path.join(root, 'scripts/patterm.sh'), path.join(root, 'patterm'));
-    const run = (args) => spawnSync('bash', [path.join(root, 'patterm'), ...args], { encoding: 'utf8' });
+    const run = (args) => spawnSync('bash', [path.join(root, 'patterm'), ...args], { encoding: 'utf8', env: { ...process.env, PATTERM_SERVER_URL: 'https://patterm.example.com' } });
     fs.writeFileSync(path.join(root, 'BUILD'), 'version=0.9.0-beta.2\ncommit=abc\n');
     for (const flag of ['--version', '-V']) {
       const result = run([flag]);
@@ -89,9 +89,16 @@ test('the Rust launcher prints its version without opening the desktop shell', {
     }
     fs.writeFileSync(path.join(root, 'BUILD'), 'commit=abc\n');
     assert.equal(run(['--version']).stdout, 'unknown\n');
-    assert.equal(fs.existsSync(opened), false, 'the desktop shell never started');
+    assert.equal(fs.existsSync(opened), false, 'the desktop app never started');
     assert.equal(run([]).status, 0);
-    assert.equal(fs.existsSync(opened), true, 'no options opens the desktop shell');
+    assert.equal(fs.readFileSync(opened, 'utf8'), 'https://patterm.example.com \n', 'no options opens the desktop app on the configured server');
+    assert.equal(run(['--demo']).status, 0);
+    assert.equal(fs.readFileSync(opened, 'utf8'), 'https://patterm.example.com --demo\n', 'other options reach the desktop app');
+    // An old web shell beside it is never a fallback.
+    fs.renameSync(path.join(root, 'target/release/patterm-ui'), path.join(root, 'target/release/patterm-shell'));
+    const missing = run([]);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /target\/release\/patterm-ui is missing/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -108,7 +115,7 @@ test('updates stage before stopping the app, migrate TypeScript installs, and pr
     const unitDir = path.join(configHome, 'systemd/user');
     const envFile = path.join(configHome, 'patterm/patterm.env');
     const secretsKey = path.join(root, 'exported.key');
-    for (const directory of ['scripts/release', 'dist/renderer', 'target/debug', 'target/release']) {
+    for (const directory of ['scripts/release', 'dist/renderer', 'target/debug', 'target/release', 'ui/target/debug', 'ui/target/release']) {
       fs.mkdirSync(path.join(source, directory), { recursive: true });
     }
     for (const file of ['install.sh', 'update.sh', 'scripts/release/patterm-rust.sh']) {
@@ -169,6 +176,7 @@ exit 1`);
       for (const bin of ['patterm-host', 'patterm-mcp']) {
         executable(path.join(source, `target/${profile}/${bin}`), `echo ${profile}-${bin}`);
       }
+      executable(path.join(source, `ui/target/${profile}/patterm-ui`), `echo ${profile}-patterm-ui`);
     }
     executable(path.join(source, 'build.sh'), 'echo "build $*" >> "$CALLS"\nexit "${BUILD_STATUS:-0}"');
     fs.mkdirSync(path.join(root, 'bin'));
@@ -221,6 +229,13 @@ exit 1`);
     assert.equal(fs.readFileSync(path.join(installed, 'old-app'), 'utf8'), 'retained until update succeeds');
     fs.renameSync(path.join(source, 'target/release/patterm-mcp.hidden'), path.join(source, 'target/release/patterm-mcp'));
 
+    fs.renameSync(path.join(source, 'ui/target/release/patterm-ui'), path.join(source, 'ui/target/release/patterm-ui.hidden'));
+    const noDesktop = run({}, ['--migrate']);
+    assert.notEqual(noDesktop.status, 0);
+    assert.match(noDesktop.stderr, /ui\/target\/release\/patterm-ui was not built/);
+    assert.doesNotMatch(noDesktop.calls, /systemctl/);
+    fs.renameSync(path.join(source, 'ui/target/release/patterm-ui.hidden'), path.join(source, 'ui/target/release/patterm-ui'));
+
     // Failed data import restores the TypeScript service and leaves data/app untouched.
     const failedImport = run({ IMPORT_STATUS: '1' }, ['--migrate', '--reserve-gib', '4']);
     assert.notEqual(failedImport.status, 0);
@@ -246,6 +261,8 @@ exit 1`);
     assert.equal(fs.readFileSync(path.join(`${installed}.previous`, 'old-app'), 'utf8'), 'retained until update succeeds');
     assert.match(fs.readFileSync(path.join(installed, 'target/release/patterm-server'), 'utf8'), /# profile=release tag=v1/);
     assert.match(fs.readFileSync(path.join(installed, 'BUILD'), 'utf8'), /^version=new\ncommit=.*\nprofile=release\n/m);
+    assert.match(fs.readFileSync(path.join(installed, 'target/release/patterm-ui'), 'utf8'), /release-patterm-ui/);
+    assert.match(fs.readFileSync(path.join(home, '.local/share/applications/patterm.desktop'), 'utf8'), /^Exec=.*\/\.local\/bin\/patterm$[\s\S]*^StartupWMClass=patterm$/m);
     const config = fs.readFileSync(envFile, 'utf8');
     assert.match(config, /^PATTERM_PORT="9797"$/m);
     assert.match(config, /^PATTERM_PUBLIC_ORIGIN="http:\/\/localhost:9797"$/m);
@@ -286,6 +303,7 @@ exit 1`);
     assert.match(result.calls, /^build --debug\n/);
     assert.match(fs.readFileSync(path.join(installed, 'target/release/patterm-server'), 'utf8'), /# profile=debug tag=dbg1/);
     assert.match(fs.readFileSync(path.join(installed, 'target/release/patterm-host'), 'utf8'), /debug-patterm-host/);
+    assert.match(fs.readFileSync(path.join(installed, 'target/release/patterm-ui'), 'utf8'), /debug-patterm-ui/);
     assert.match(fs.readFileSync(path.join(installed, 'BUILD'), 'utf8'), /^profile=debug$/m);
     assert.match(fs.readFileSync(envFile, 'utf8'), /^PATTERM_PORT="9797"$/m);
   } finally {

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- On Linux, `patterm` and its desktop entry open the native Rune app instead of Vue in a WebKitGTK window. Release packages and source installs both include it, for x64 and arm64. The browser still opens Vue at `/` and Rune at `/experimental/`, and `--headless`, `--version` and `--help` work as before. The app keeps using the server named in `~/.config/patterm-shell/config.json`. The macOS and Windows apps still use Vue.
+
+### Removed
+
+- Linux releases and source installs no longer include the `patterm-shell` web window, so the desktop app no longer needs WebKitGTK, GTK 3 or GStreamer.
+
 ## [0.9.0-beta.4] - 2026-12-15
 
 ### Added

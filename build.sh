@@ -35,10 +35,14 @@ CARGO_ARGS=(build --locked -p patterm-server -p patterm-host -p patterm-mcp-shim
 if ! $DEBUG; then
   CARGO_ARGS+=(--release)
 fi
-if command_exists pkg-config && pkg-config --exists webkit2gtk-4.1 gtk+-3.0 libsoup-3.0; then
-  CARGO_ARGS+=(-p patterm-shell)
-fi
 cargo "${CARGO_ARGS[@]}"
+
+# The desktop app is native Rune, from its own workspace.
+UI_ARGS=(build --locked --manifest-path ui/Cargo.toml -p patterm-ui --bin patterm-ui)
+if ! $DEBUG; then
+  UI_ARGS+=(--release)
+fi
+cargo "${UI_ARGS[@]}"
 
 if $DEBUG; then
   printf 'Debug build complete.\n'

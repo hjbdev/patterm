@@ -459,7 +459,7 @@ Exec=$BIN_DIR/patterm
 Type=Application
 Terminal=false
 Categories=Development;Utility;
-StartupWMClass=patterm-desktop
+StartupWMClass=patterm
 EOF
   chmod 0644 "$APPLICATIONS_DIR/patterm.desktop.new"
   mv -T "$APPLICATIONS_DIR/patterm.desktop.new" "$APPLICATIONS_DIR/patterm.desktop"

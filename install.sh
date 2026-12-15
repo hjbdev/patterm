@@ -105,6 +105,9 @@ for binary in patterm-server patterm-host patterm-mcp; do
     fail "target/$PROFILE/$binary was not built"
   fi
 done
+if [[ ! -x "$SCRIPT_DIR/ui/target/$PROFILE/patterm-ui" ]]; then
+  fail "ui/target/$PROFILE/patterm-ui was not built"
+fi
 if [[ ! -f "$SCRIPT_DIR/dist/renderer/index.html" ]]; then
   fail 'renderer build not found at dist/renderer/index.html'
 fi
@@ -194,9 +197,7 @@ cp "$SCRIPT_DIR/LICENSE" "$SCRIPT_DIR/THIRD_PARTY_NOTICES.md" "$STAGING_ROOT/"
 for binary in patterm-server patterm-host patterm-mcp; do
   install -m 0755 "$SCRIPT_DIR/target/$PROFILE/$binary" "$STAGING_ROOT/target/release/$binary"
 done
-if [[ -x "$SCRIPT_DIR/target/$PROFILE/patterm-shell" ]]; then
-  install -m 0755 "$SCRIPT_DIR/target/$PROFILE/patterm-shell" "$STAGING_ROOT/target/release/patterm-shell"
-fi
+install -m 0755 "$SCRIPT_DIR/ui/target/$PROFILE/patterm-ui" "$STAGING_ROOT/target/release/patterm-ui"
 install -m 0755 "$SCRIPT_DIR/scripts/release/patterm-rust.sh" "$STAGING_ROOT/scripts/patterm.sh"
 
 # Validate service rendering before stopping anything live.
@@ -261,7 +262,7 @@ Exec=$LAUNCHER
 Type=Application
 Terminal=false
 Categories=Development;Utility;
-StartupWMClass=$APP_ID
+StartupWMClass=patterm
 EOF
 chmod 0644 "$DESKTOP_FILE.new"
 mv -T "$DESKTOP_FILE.new" "$DESKTOP_FILE"

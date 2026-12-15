@@ -2,7 +2,7 @@
 // Writes THIRD_PARTY_NOTICES.md from the shipped dependencies: npm production
 // packages, Electron, development packages compiled into the app, the runtime
 // crates of every Rust workspace member, static libraries, the system
-// libraries the desktop shell links, and source copied into the repository.
+// libraries the Linux desktop app loads, and source copied into the repository.
 // `--check` fails if the file is out of date or a dependency's licence needs
 // review.
 import { execFileSync, execSync } from 'node:child_process';
@@ -31,6 +31,9 @@ const overrides = {
   'jni@0.22.4': { license: 'MIT', file: 'jni-0.22.LICENSE' },
   cesu8: { license: 'MIT', file: 'cesu8.LICENSE' },
   accesskit: { license: 'MIT', file: 'accesskit.LICENSE' },
+  // Rune vendors these two under its own names.
+  'rune-accesskit-unix': { license: 'MIT', file: 'accesskit.LICENSE' },
+  'rune-accesskit-atspi-common': { license: 'MIT', file: 'accesskit.LICENSE' },
   '@radix-icons/vue': { license: 'MIT', file: 'radix-icons-vue.LICENSE' },
   '@vue/devtools-api': { license: 'MIT', file: 'vue-devtools-api.LICENSE' },
   dlopen2: { license: 'MIT', file: 'dlopen2.LICENSE' },
@@ -174,25 +177,15 @@ const linked = [
     note: "Bundled by llama-cpp-sys-4 (CPU-only static build) and linked into the Rust server's optional semantic history search."
   }
 ];
-// Libraries the desktop shell (crates/patterm-shell) uses from the system,
-// linked dynamically. Patterm does not ship them: the system's packages
+// Libraries the native Linux desktop app (ui/crates/patterm-ui) loads from the
+// system when it runs. Patterm does not ship them: the system's packages
 // provide them, with their own licence files.
 const system = [
-  {
-    name: 'WebKitGTK (webkit2gtk-4.1)',
-    license: 'LGPL-2.1-or-later AND BSD-2-Clause',
-    files: ['LGPL-2.1-or-later.txt'],
-    note: "The desktop shell's web engine, with JavaScriptCore. Its BSD-2-Clause and other notices ship with the system package."
-  },
-  { name: 'GTK 3', license: 'LGPL-2.1-or-later', files: ['LGPL-2.1-or-later.txt'], note: "The desktop shell's window toolkit." },
-  { name: 'GLib and GIO', license: 'LGPL-2.1-or-later', files: ['LGPL-2.1-or-later.txt'], note: 'Desktop notifications, the launcher badge, and opening links in the system browser.' },
-  { name: 'libsoup 3', license: 'LGPL-2.0-or-later', files: ['LGPL-2.0-or-later.txt'], note: "WebKitGTK's HTTP client." },
-  {
-    name: 'GStreamer',
-    license: 'LGPL-2.1-or-later',
-    files: ['LGPL-2.1-or-later.txt'],
-    note: 'Plays figure videos in the desktop shell. It loads its plugins from the system: gst-plugins-base, -good and -bad, and gst-libav, which decodes H.264 with the system FFmpeg under that build\'s licence.'
-  }
+  { name: 'Wayland (libwayland-client)', license: 'MIT', files: [], note: "The Linux desktop app's connection to a Wayland compositor." },
+  { name: 'libxkbcommon', license: 'MIT', files: [], note: 'Keyboard layouts in the Linux desktop app.' },
+  { name: 'Xlib and libxcb', license: 'MIT', files: [], note: "The Linux desktop app's connection to an X server." },
+  { name: 'Fontconfig', license: 'MIT', files: [], note: 'Finds system fonts for the Linux desktop app.' },
+  { name: 'Vulkan loader', license: 'Apache-2.0', files: [], note: "Reaches the system's graphics driver from the Linux desktop app." }
 ];
 const notes = {
   // Shiki bundles grammars and themes whose licences its upstream repository lists.
@@ -312,8 +305,10 @@ function crates() {
   // One platform at a time: given several, cargo keeps every dependency whose
   // target matches any of them, so a Linux-only crate's Windows dependencies
   // would be listed too.
-  // The Linux prerelease also distributes the separate browser WASM workspace.
+  // Rune is its own workspace: the browser WASM, the Android app and the
+  // native Linux desktop app.
   const builds = platforms.map(platform => [platform, 'Cargo.toml']);
+  for (const platform of ['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu']) builds.push([platform, 'ui/Cargo.toml']);
   builds.push(['wasm32-unknown-unknown', 'ui/Cargo.toml']);
   builds.push(['aarch64-linux-android', 'ui/Cargo.toml']);
   for (const [platform, manifest] of builds) {
@@ -326,7 +321,8 @@ function crates() {
     // Every workspace member is Patterm's own code; list what they pull in.
     const members = new Set(metadata.workspace_members);
     const reached = new Set();
-    const pending = [...members];
+    // The old web shell stays in the repository but no release includes it.
+    const pending = [...members].filter((id) => byId.get(id).name !== 'patterm-shell');
     while (pending.length) {
       const id = pending.pop();
       if (reached.has(id)) continue;
