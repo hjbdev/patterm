@@ -1457,6 +1457,7 @@ impl AppState {
                 }
                 if let Some(request) = id.strip_prefix("older:") {
                     self.older_reply(request, result.filter(|_| ok), error);
+                    tx.instant();
                     return;
                 }
                 if let Some(key) = id.strip_prefix("task_output:") {
@@ -1479,6 +1480,7 @@ impl AppState {
                         .and_then(|v| serde_json::from_value::<AgentConversation>(v).ok())
                         .filter(|conv| conv.process_id == process)
                     {
+                        self.land_first_window(tx);
                         self.apply_conversation(conv);
                     } else {
                         self.conversation_loading = false;
@@ -1502,6 +1504,7 @@ impl AppState {
                         }
                         let process = self.active_agent_process_id().map(str::to_owned);
                         if let Some(conv) = process.and_then(|id| self.wire.restore(&id, sub)) {
+                            self.land_first_window(tx);
                             self.apply_conversation(conv);
                             self.finish_conversation_read();
                         } else {

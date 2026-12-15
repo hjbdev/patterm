@@ -194,6 +194,8 @@ pub(crate) struct OlderRows {
     pub cursor: Option<String>,
     pub pending: Option<String>,
     pub error: Option<String>,
+    /// Pages received so far.
+    pub pages: usize,
     loaded: bool,
 }
 
@@ -265,9 +267,17 @@ impl AppState {
             .collect();
         let mut unique = HashSet::new();
         rows.retain(|row| !seen.contains(row.id.as_str()) && unique.insert(row.id.clone()));
+        let added = rows.len();
         rows.append(&mut older.rows);
         older.rows = rows;
+        let all: Vec<_> = older.rows.iter().chain(&self.messages).collect();
+        if let Some((old, new)) = crate::components::transcript::renamed_group(&all, added)
+            && self.expanded_rows.remove(&old)
+        {
+            self.expanded_rows.insert(new);
+        }
         older.loaded = true;
+        older.pages += 1;
         older.cursor = page
             .cursor
             .filter(|c| !c.is_empty() && Some(c) != older.cursor.as_ref());
@@ -2435,6 +2445,13 @@ impl AppState {
                 "text_deltas": true,
             }),
         });
+    }
+
+    /// A thread's first live window replaces its saved tail in one step, rather than growing in.
+    pub(super) fn land_first_window(&self, tx: &mut rune::Tx) {
+        if self.messages.is_empty() {
+            tx.instant();
+        }
     }
 
     pub(crate) fn apply_conversation(&mut self, conv: AgentConversation) {

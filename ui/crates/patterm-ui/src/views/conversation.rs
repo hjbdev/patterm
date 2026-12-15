@@ -23,6 +23,9 @@ use crate::views::conversation_cards;
 /// Key of the transcript's scroll viewport, for the jump-to-end button.
 const TRANSCRIPT_SCROLL: &str = "conv-transcript-scroll";
 
+/// Height a transcript row counts for until it's first laid out.
+const ROW_ESTIMATE: f32 = 80.0;
+
 /// `ConversationTranscript.vue`'s `px-4` on the reading column.
 const TRANSCRIPT_GUTTER: f32 = 16.0;
 
@@ -64,6 +67,7 @@ pub fn view(
     // is pending. Never mount Markdown links, media or action handlers here.
     let grouped_rows = if preview {
         use patterm_protocol::conversation::{MessageKind, Role};
+        let working = s.active_session().is_some_and(|s| matches!(s.activity.as_str(), "working" | "thinking"));
         items.iter().filter(|item| {
             item.row.kind == MessageKind::Text
                 && matches!(item.row.role, Role::User | Role::Assistant)
@@ -85,7 +89,8 @@ pub fn view(
                     }),
                 )
             };
-            col().w_full().pb(16.0).child(body)
+            let streaming = working && items.last().is_some_and(|last| last.row.id == item.row.id);
+            col().w_full().pb(transcript::preview_row_pb(item.row, streaming, &md_style)).child(body)
         }).collect()
     } else {
         transcript::render_grouped(
@@ -133,7 +138,9 @@ pub fn view(
     let column = if preview {
         column.instant_changes()
     } else {
-        column.animated_changes().growth(GrowthSpec::default())
+        // Virtual rows hold the row being read while an earlier page lands above it, at the
+        // very top and under a moving wheel or finger too, where `El::scroll_anchor` lets go.
+        column.animated_changes().growth(GrowthSpec::default()).virtualize(ROW_ESTIMATE)
     };
     let scroll =
         col()
@@ -151,6 +158,8 @@ pub fn view(
                 st.nav.transcript_far = far;
                 changed
             })
+            // A short thread sits by the composer, so earlier rows only ever arrive above it.
+            .child(el().key("conv-transcript-lead").grow(1.0))
             .child(
                 column
                     .w_full()
@@ -172,14 +181,16 @@ pub fn view(
                     .children(error_notice.map(prose))
                     .children(s.conversation.older.cursor.as_ref().map(|_| {
                         let older = &s.conversation.older;
+                        // The error shares the one line, so a failure moves nothing.
                         let label = if older.pending.is_some() {
-                            "Loading earlier messages…"
-                        } else if older.error.is_some() {
-                            "Retry loading earlier messages"
+                            "Loading earlier messages…".to_owned()
+                        } else if let Some(error) = &older.error {
+                            format!("Retry loading earlier messages: {error}")
                         } else {
-                            "Load earlier messages"
+                            "Load earlier messages".to_owned()
                         };
-                        list_row("conv-earlier".into(), label.into(), mobile)
+                        let color = if older.error.is_some() { c.danger } else { c.text_muted };
+                        let button = list_row("conv-earlier".into(), label.clone(), mobile)
                             .center()
                             .on_visible(|st: &mut AppState, visible, _| {
                                 if visible && st.conversation.older.error.is_none() {
@@ -187,13 +198,11 @@ pub fn view(
                                 }
                             })
                             .on_press(|st: &mut AppState| st.load_older_rows())
-                            .child(row_label(label.into(), c.text_muted))
+                            .child(row_label(label, color));
+                        // A new element per page: one that stays in view reports again, so a
+                        // short page is followed by the next.
+                        col().key(format!("conv-earlier-{}", older.pages)).child(button)
                     }).map(prose))
-                    .children(
-                        s.conversation.older.error.as_ref().map(|message| {
-                            prose(text(message.clone()).role("alert").color(c.danger).wrap())
-                        }),
-                    )
                     .children(if preview { grouped_rows.into_iter().map(prose).collect() } else { grouped_rows })
                     .children(figure_notice(s).map(prose)),
             );

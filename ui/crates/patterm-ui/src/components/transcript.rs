@@ -186,11 +186,7 @@ pub fn render_grouped(
 
     for node in &nodes {
         let m = node.item.row;
-        // Empty or redacted assistant blocks and quiet memory checks are not shown.
-        if m.role == Role::Assistant && m.kind != MessageKind::Tool && m.text.trim().is_empty() {
-            continue;
-        }
-        if m.kind == MessageKind::Tool && m.is_quiet_memory {
+        if hidden(m) {
             continue;
         }
         if node.item.send == SendDelivery::Sent && groupable(m, &node.children) {
@@ -208,10 +204,25 @@ pub fn render_grouped(
     out
 }
 
+/// Height of a message's time/copy footer.
+const FOOTER_H: f32 = 24.0;
+/// Padding above and below a prompt's text in its bubble.
+const BUBBLE_PY: f32 = 9.1;
 /// Bottom padding after a row that ends in a time/copy footer (`0.85em` of 14px).
 const ROW_PB_FOOTED: f32 = 12.0;
 /// Bottom padding after any other row (`1.45em` of 14px).
 const ROW_PB_BARE: f32 = 20.0;
+
+/// Room a saved row leaves below its text, so the live row that replaces it ends level.
+pub fn preview_row_pb(row: &ChatRow, streaming: bool, md_style: &MarkdownStyle) -> f32 {
+    let _em = EmScope::set(md_style.body_text_style().size);
+    let footer = match row.role {
+        Role::User => em(BUBBLE_PY) + FOOTER_H + 4.0,
+        _ if streaming => 0.0,
+        _ => FOOTER_H + 4.0,
+    };
+    footer + em(ROW_PB_FOOTED)
+}
 
 /// `hasFooter`: prompts and replies with text get a hover footer; Patterm messages, tools,
 /// thoughts, notices and unsent prompts do not.
@@ -237,6 +248,24 @@ fn groupable(m: &ChatRow, children: &[&ChatRow]) -> bool {
         }
         _ => false,
     }
+}
+
+/// Empty or redacted assistant blocks and quiet memory checks are not shown.
+fn hidden(m: &ChatRow) -> bool {
+    match m.kind {
+        MessageKind::Tool => m.is_quiet_memory,
+        _ => m.role == Role::Assistant && m.text.trim().is_empty(),
+    }
+}
+
+/// A group is keyed by its first row, so an earlier page that ends in tool calls renames the
+/// group the thread started with. The old and new keys, when `added` rows before it do that.
+pub fn renamed_group(rows: &[&ChatRow], added: usize) -> Option<(String, String)> {
+    let shown = |m: &&&ChatRow| !hidden(m);
+    let joins = |m: &&&ChatRow| groupable(m, &[]);
+    let old = rows[added..].iter().find(shown).filter(joins)?;
+    let new = rows[..added].iter().rev().filter(shown).take_while(joins).last()?;
+    Some((format!("grp-{}", old.id), format!("grp-{}", new.id)))
 }
 
 /// Subagent rows move under the tool row that spawned them (`nestSubagentMessages`). A row
@@ -2278,7 +2307,7 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
             .min_w(0.0)
             .max_w(max_w)
             .px(em(13.3))
-            .py(em(9.1))
+            .py(em(BUBBLE_PY))
             .fill(if ctx.hooks.bot_bubbles {
                 c.bot_user_bubble
             } else {
@@ -2673,7 +2702,7 @@ fn footer(
     }
     let mut f = row()
         .key(key)
-        .h(24.0)
+        .h(FOOTER_H)
         .gap(6.0)
         .center_y()
         .group_opacity(0.0, 1.0);

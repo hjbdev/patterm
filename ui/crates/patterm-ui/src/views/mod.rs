@@ -3301,6 +3301,313 @@ mod verification {
         assert!(find_live(&rt, "rail-bot-btn-catwalk").is_none());
     }
 
+    const TRANSCRIPT: &str = "conv-transcript-scroll";
+
+    /// Synthetic rows of mixed kinds and heights, ids `{page}-{i}`.
+    fn page_rows(page: &str, n: usize) -> Vec<patterm_protocol::conversation::Message> {
+        use patterm_protocol::conversation::{Message, MessageKind, Role};
+        (0..n)
+            .map(|i| {
+                let role = if i % 3 == 0 { Role::User } else { Role::Assistant };
+                let text = format!("Row {page} {i}. {}", "Some words to wrap. ".repeat(1 + (i * 7) % 23));
+                Message::new(format!("{page}-{i}"), role, MessageKind::Text, text)
+            })
+            .collect()
+    }
+
+    /// A live thread whose first rows sit below a page the server still holds. Nothing answers
+    /// the request; `deliver` does.
+    fn paged_rt(size: (f32, f32), rows: Vec<patterm_protocol::conversation::Message>) -> Runtime<AppState> {
+        let mut rt = demo_rt(size.0, size.1);
+        rt.update(|s, _| {
+            s.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            s.conn = crate::state::ConnState::Live;
+            s.messages = rows.into_iter().map(|m| crate::state::chat_row::from_message(m, false)).collect();
+            s.conversation.older.cursor = Some("c0".into());
+        });
+        frames(&mut rt, 30);
+        rt
+    }
+
+    fn deliver(rt: &mut Runtime<AppState>, page: Result<Vec<patterm_protocol::conversation::Message>, &str>, cursor: Option<&str>) {
+        let pending = rt.state.conversation.older.pending.clone().expect("a page was asked for");
+        let (result, error) = match page {
+            Ok(messages) => (Some(serde_json::json!({ "messages": messages, "cursor": cursor })), None),
+            Err(why) => (None, Some(why.to_owned())),
+        };
+        rt.update(|s, tx| s.on_net_event(
+            NetEvent::RpcReply { id: format!("older:{pending}"), ok: result.is_some(), result, error }, tx,
+        ));
+    }
+
+    fn drawn_y(rt: &Runtime<AppState>, key: &str) -> f32 {
+        find_live(rt, key).unwrap_or_else(|| panic!("{key} mounted")).rect[1]
+    }
+
+    fn frames(rt: &mut Runtime<AppState>, n: usize) {
+        for _ in 0..n { rt.frame(1.0 / 60.0); }
+    }
+
+    /// Scroll to `y` and let the page that asks for arrive at rest.
+    fn scroll_to(rt: &mut Runtime<AppState>, y: f32) {
+        rt.update(|_, tx| tx.scroll_to_instant(TRANSCRIPT, 0.0, 0.0));
+        frames(rt, 30);
+        rt.update(move |_, tx| tx.scroll_to_instant(TRANSCRIPT, 0.0, y));
+        frames(rt, 10);
+    }
+
+    /// How far `row-live-3` sits from where it would be had no page landed, worst frame of 60.
+    /// `input(rt, frame)` runs before each frame; the page lands before frame 10.
+    fn page_shift(
+        size: (f32, f32), start: f32, cursor: Option<&str>, input: &dyn Fn(&mut Runtime<AppState>, usize),
+    ) -> f32 {
+        let run = |page: bool| {
+            let mut rt = paged_rt(size, page_rows("live", 20));
+            scroll_to(&mut rt, start);
+            let mut ys = vec![];
+            for f in 0..60 {
+                if f == 10 && page {
+                    deliver(&mut rt, Ok(page_rows("old", 12)), cursor);
+                }
+                input(&mut rt, f);
+                rt.frame(1.0 / 60.0);
+                ys.push(drawn_y(&rt, "row-live-3"));
+            }
+            assert_eq!(rt.state.conversation.older.rows.len(), if page { 12 } else { 0 });
+            ys
+        };
+        run(false).iter().zip(run(true)).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn earlier_pages_land_above_without_moving_what_is_read() {
+        use rune::{TouchPhase, WheelEvent};
+        let wheel = |rt: &mut Runtime<AppState>, dy: f32, notch: bool| {
+            let mut e = WheelEvent::new(0.0, dy);
+            (e.x, e.y, e.notch, e.precise) = (rt_mid(rt), 400.0, notch, !notch);
+            e.ticks = notch.then_some(dy / 120.0);
+            rt.wheel_event(e);
+        };
+        let finger = |rt: &mut Runtime<AppState>, f: usize, step: f32, last: usize| {
+            let (x, y, t) = (rt_mid(rt), 500.0 + step * f.min(last) as f32, 100.0 + f as f64 / 60.0);
+            match f {
+                0 => rt.touch(9, TouchPhase::Started, x, y, t),
+                f if f < last => rt.touch(9, TouchPhase::Moved, x, y, t),
+                f if f == last => rt.touch(9, TouchPhase::Ended, x, y, t),
+                _ => {}
+            }
+        };
+        type Input<'a> = &'a dyn Fn(&mut Runtime<AppState>, usize);
+        let mouse: [(&str, Input); 4] = [
+            ("still", &|_, _| {}),
+            ("wheel", &|rt, f| if f % 6 == 0 && f < 30 { wheel(rt, -120.0, true) }),
+            ("wheel with the page", &|rt, f| if f == 10 { wheel(rt, -120.0, true) }),
+            ("touchpad", &|rt, f| if f < 30 { wheel(rt, -8.0, false) }),
+        ];
+        let touch: [(&str, Input); 3] = [
+            ("still", &|_, _| {}),
+            ("drag", &|rt, f| finger(rt, f, -5.0, 30)),
+            ("fling", &|rt, f| finger(rt, f, -14.0, 6)),
+        ];
+        for (size, inputs) in [((1280.0, 800.0), &mouse[..]), ((390.0, 844.0), &touch[..])] {
+            for (name, input) in inputs {
+                // At the very top the loading row is in view; the last page removes it.
+                let cases = [(0.0, Some("c1")), (0.0, None), (300.0, Some("c1"))];
+                for &(start, cursor) in &cases[..if *name == "still" { 3 } else { 1 }] {
+                    let shift = page_shift(size, start, cursor, input);
+                    assert!(shift <= 0.6, "{name} at {start}, {size:?}, {cursor:?}: moved {shift} px");
+                }
+            }
+        }
+    }
+
+    fn rt_mid(rt: &Runtime<AppState>) -> f32 {
+        let [x, _, w, _] = find_live(rt, TRANSCRIPT).expect("transcript").rect;
+        x + w * 0.5
+    }
+
+    #[test]
+    fn earlier_pages_repeat_fail_and_retry_in_place() {
+        let mut rt = paged_rt((1280.0, 800.0), page_rows("live", 40));
+        scroll_to(&mut rt, 0.0);
+        let y = drawn_y(&rt, "row-live-3");
+        deliver(&mut rt, Err("Server busy"), None);
+        frames(&mut rt, 60);
+        assert!(rt.state.conversation.older.pending.is_none(), "a failure waits for the reader");
+        let moved = drawn_y(&rt, "row-live-3") - y;
+        assert!(moved.abs() <= 0.6, "the error moved the thread {moved} px");
+        rt.update(|s, _| s.load_older_rows());
+        for page in 0..3 {
+            let first = if page == 0 { "row-live-3".to_owned() } else { format!("row-p{}-3", page - 1) };
+            scroll_to(&mut rt, 0.0);
+            let y = drawn_y(&rt, &first);
+            let next = format!("c{}", page + 1);
+            deliver(&mut rt, Ok(page_rows(&format!("p{page}"), 12)), (page < 2).then_some(&next));
+            for _ in 0..60 {
+                rt.frame(1.0 / 60.0);
+                let moved = drawn_y(&rt, &first) - y;
+                assert!(moved.abs() <= 0.6, "page {page} moved the thread {moved} px");
+            }
+        }
+        assert!(rt.state.conversation.older.cursor.is_none());
+        assert_eq!(rt.state.conversation.older.rows.len(), 36);
+        assert!(find_live(&rt, "conv-earlier").is_none());
+    }
+
+    #[test]
+    fn rows_above_the_view_regroup_and_resize_without_moving_it() {
+        use patterm_protocol::conversation::{Message, MessageKind, Role};
+        let tools = |page: &str| (0..3).map(|i| {
+            Message::new(format!("{page}-tool-{i}"), Role::Assistant, MessageKind::Tool, "ok")
+        }).collect::<Vec<_>>();
+        for open in [false, true] {
+            // The page ends in tool calls that join the group the thread starts with.
+            let mut rows = tools("live");
+            rows.extend(page_rows("live", 20));
+            let mut rt = paged_rt((1280.0, 800.0), rows);
+            if open {
+                rt.update(|s, _| s.toggle_row_expanded("grp-live-tool-0"));
+            }
+            scroll_to(&mut rt, 0.0);
+            let y = drawn_y(&rt, "row-live-1");
+            let mut page = page_rows("old", 6);
+            page.extend(tools("old"));
+            deliver(&mut rt, Ok(page), None);
+            for f in 0..40 {
+                rt.frame(1.0 / 60.0);
+                let moved = drawn_y(&rt, "row-live-1") - y;
+                assert!(moved.abs() <= 0.6, "open {open}, frame {f}: regrouping moved the thread {moved} px");
+            }
+            assert_eq!(find_live(&rt, "steps-grp-old-tool-0").is_some(), open, "the group keeps its fold");
+
+            // An image that decodes late changes its row's height like this.
+            let y = drawn_y(&rt, "row-live-1");
+            rt.update(|s, _| s.conversation.older.rows[5].text.push_str(&" More words.".repeat(80)));
+            for f in 0..40 {
+                rt.frame(1.0 / 60.0);
+                let moved = drawn_y(&rt, "row-live-1") - y;
+                assert!(moved.abs() <= 0.6, "open {open}, frame {f}: a taller row moved the thread {moved} px");
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_thread_fills_upwards_with_its_end_still() {
+        for size in [(1280.0, 1304.0), (390.0, 844.0)] {
+            let mut rt = paged_rt(size, page_rows("live", 2));
+            let view = find_live(&rt, TRANSCRIPT).unwrap().rect;
+            let end = |rt: &Runtime<AppState>| {
+                let r = find_live(rt, "row-live-1").expect("last row").rect;
+                r[1] + r[3]
+            };
+            let y = end(&rt);
+            assert!(view[1] + view[3] - y < 60.0, "the thread ends by the composer: {y} in {view:?}");
+            // Short pages keep coming until the view is full, all without a scroll.
+            let mut pages = 0;
+            while rt.state.conversation.older.pending.is_some() {
+                pages += 1;
+                assert!(pages < 40, "loading stops once the view is full");
+                deliver(&mut rt, Ok(page_rows(&format!("p{pages}"), 2)), Some(&format!("c{pages}")));
+                for f in 0..30 {
+                    rt.frame(1.0 / 60.0);
+                    assert!((end(&rt) - y).abs() <= 0.6, "page {pages} frame {f}: end {} was {y}", end(&rt));
+                }
+            }
+            assert!(pages >= 2, "{size:?} asked for {pages} pages");
+            assert!(!rt.state.nav.transcript_far);
+            // The end stays followed.
+            rt.update(|s, _| s.messages.push(crate::state::ChatRow {
+                id: "tail".into(), text: "The newest reply.".into(), ..Default::default()
+            }));
+            frames(&mut rt, 90);
+            let tail = find_live(&rt, "row-tail").expect("new row").rect;
+            assert!(view[1] + view[3] - tail[1] - tail[3] < 60.0, "{tail:?} in {view:?}");
+        }
+    }
+
+    /// A thread switch shows a saved tail, then the live window, then earlier pages. Its last
+    /// reply stays where the first frame drew it.
+    #[test]
+    fn switching_threads_holds_the_end_from_preview_to_filled_thread() {
+        use patterm_protocol::conversation::{Message, MessageKind, Role};
+        let reply = "The last reply of this thread.";
+        use patterm_protocol::conversation::DeliveryStatus;
+        for (size, working) in [
+            ((1280.0, 1304.0), false), ((1280.0, 1304.0), true), ((390.0, 844.0), false), ((390.0, 844.0), true),
+        ] {
+            let mut rt = demo_rt(size.0, size.1);
+            let target = rt.state.active_session().expect("a session").clone();
+            rt.update(|s, _| for x in &mut s.sessions {
+                if x.id == target.id { x.activity = if working { "working" } else { "idle" }.into(); }
+            });
+            let other = rt.state.sessions.iter().find(|s| s.id != target.id && s.process_id != target.process_id)
+                .expect("another session").id.clone();
+            let mut snapshot = crate::state::conversation::ConversationUiState::demo_interactive().snapshot.unwrap();
+            (snapshot.permissions, snapshot.questions, snapshot.forms, snapshot.queue) = Default::default();
+            // The composer keeps its height, so only the transcript can move the reply.
+            (snapshot.tasks, snapshot.goal, snapshot.status_detail) = Default::default();
+            snapshot.status = if working { DeliveryStatus::Working } else { DeliveryStatus::Idle };
+            snapshot.messages = (0..5)
+                .map(|i| Message::new(format!("tool-{i}"), Role::Assistant, MessageKind::Tool, "ok"))
+                .chain([Message::new("reply", Role::Assistant, MessageKind::Text, reply)])
+                .collect();
+            snapshot.history_cursor = Some("c0".into());
+            let conv = patterm_protocol::agents::AgentConversation {
+                process_id: target.process_id.clone(),
+                epoch: "live".into(),
+                harness: "codex".into(),
+                capabilities: None,
+                snapshot,
+            };
+            rt.update(|s, _| {
+                s.attach_net(crate::net::NetClient::connect("http://127.0.0.1:9".into(), std::sync::Arc::new(|_| {})));
+                s.conn = crate::state::ConnState::Live;
+            });
+            let saved = conv.clone();
+            rt.update(move |s, _| s.apply_conversation(saved));
+            rt.update(move |s, _| s.select_session(&other));
+            frames(&mut rt, 60);
+
+            let id = target.id.clone();
+            rt.update(move |s, _| s.select_session(&id));
+            let end = |rt: &Runtime<AppState>| {
+                let drawn: Vec<_> = rt.elements().into_iter()
+                    .filter(|e| !e.exiting && e.text.as_ref().is_some_and(|t| t.contains("last reply of this")))
+                    .collect();
+                assert_eq!(drawn.len(), 1, "the reply is drawn once");
+                assert_eq!(drawn[0].layer_opacity, 1.0, "the reply never fades");
+                drawn[0].rect[1]
+            };
+            rt.frame(1.0 / 60.0);
+            assert!(rt.state.messages.is_empty(), "the saved tail is on screen");
+            let y = end(&rt);
+            let view = find_live(&rt, TRANSCRIPT).unwrap().rect;
+            assert!(view[1] + view[3] - y < 110.0, "the saved tail sits by the composer: {y} in {view:?}");
+            let hold = |rt: &mut Runtime<AppState>, what: &str| {
+                for f in 0..40 {
+                    rt.frame(1.0 / 60.0);
+                    let moved = end(rt) - y;
+                    assert!(moved.abs() <= 0.6, "{what}, frame {f}: reply moved {moved} px ({size:?}, working {working})");
+                }
+            };
+            hold(&mut rt, "preview");
+            let reply = serde_json::to_value(&conv).unwrap();
+            let key = format!("conv:{}:{}", rt.state.conversation_read, target.process_id);
+            rt.update(|s, tx| s.on_net_event(
+                NetEvent::RpcReply { id: key, ok: true, result: Some(reply), error: None }, tx,
+            ));
+            assert_eq!(rt.state.messages.len(), 6, "the live window landed");
+            hold(&mut rt, "live");
+            for n in 0..2 {
+                deliver(&mut rt, Ok(page_rows(&format!("p{n}"), 2)), Some(&format!("c{}", n + 1)));
+                hold(&mut rt, "page");
+            }
+        }
+    }
+
     #[test]
     fn transcript_shows_jump_to_end_once_scrolled_up() {
         let mut rt = demo_rt(1280.0, 800.0);
