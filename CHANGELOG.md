@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Rune's Settings › Hosts now edits paired hosts as Vue does. Choose whether a host's agents show here, see the linked projects on both sides, accept links suggested from matching git remotes, link projects by hand, and unlink them after a confirmation.
-- Rune's sidebar thread, subagent, project and process rows, including the desktop terminal drawer's process tabs, have right-click context menus; on phones a long press opens the same actions in a bottom drawer. Rename, snooze and wake, Set timer, hide or show subagents, copy process ID or project path, hide a project from Threads, open a process full page, and close or remove work with confirmations, and opening a menu or holding a row never selects it.
+- Rune's sidebar thread, subagent, project and process rows, and the desktop terminal drawer's process tabs, have right-click menus, and a long press on a phone opens the same actions in a bottom drawer. You can rename, snooze or wake, set a timer, hide or show subagents, copy a process ID or project path, hide a project from Threads, open a process full page, and close or remove items. Opening a menu or holding a row never selects it.
 - Images you paste, drop or pick in a Rune composer show a small thumbnail before you send, in threads and in the new conversation page.
 - The Rune desktop app shows a notice when a conversation history import fails. You can turn this off in Settings › Conversations.
 
@@ -20,13 +20,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Rune's interface and terminal font settings now change the fonts the desktop app draws, including fonts installed on your computer. If a font isn't available, Settings says which one is shown instead. The default terminal font is now JetBrains Mono instead of IBM Plex Mono.
 - Rune's conversation settings are now called Wide tables and media, Tool names and Import notices. Wide tables and media is turned off while conversations use the full width.
 - Closing a thread in Rune's sidebar takes its row away at once and slides the others up. If the close is refused or can't be confirmed, the row comes back.
-- Rune now opens dropdowns, comboboxes, selects and popover menus as shared bottom drawers on phones, keeping search, keyboard selection, Escape/Back/outside dismissal and safe-area/keyboard insets; desktop popovers are unchanged.
+- Rune now opens dropdowns, comboboxes, selects and popover menus as bottom drawers on phones, with search, keyboard selection, Escape, Back and outside dismissal, and fits them around phone safe areas and the keyboard. Desktop popovers are unchanged.
 
 ### Fixed
 
-- Renaming an agent or process on a paired host from Rune's command palette now uses the relayed process rename route, keeps the new name through stale workbench snapshots, rolls back with an explicit error on refusal or offline, and never retries after a reconnect.
-- Direct model launches in Rune's new agent composer now use the target host's real preset or none, keep the chosen model and reasoning without falling back, load a paired host's own presets/harnesses/model catalogue, and retain the draft without retrying after a refusal.
-- A Rune sidebar snooze, timer or wake request now reports its result instead of vanishing: a refusal stays visible, an unknown delivery says so in the prompt or a notice, an in-flight prompt keeps its busy state, and stale replies, disconnects or a paired host replaced under the same name cannot change the newer row, dialog or close confirmation.
+- Renaming an agent or process on a paired host from Rune's command palette now sticks after the next sync. If the rename is refused or the host is offline, Rune shows the error and puts the old name back. It does not try again after reconnecting.
+- Direct model launches in Rune's new agent composer now use a real preset from the chosen host, or no preset if it has none, and keep the chosen model and reasoning. They read that host's own presets, harnesses and models. A failed launch keeps the draft and does not retry.
+- Snooze, timer and wake requests from a Rune sidebar menu now report their outcome instead of vanishing. A refusal shows in the prompt or a notice, and a result Rune could not confirm says so. A stale reply, a disconnect or a paired host replaced under the same name cannot change a newer row, dialog or close confirmation.
 - Scrolling up in a Rune conversation no longer jumps to the top of the earlier messages when they load. What you're reading stays where it is, including while you scroll or drag.
 - Switching threads in Rune no longer makes a short conversation step down the page as its saved preview, live messages and earlier messages load.
 - A Rune thread left while its reply was still streaming no longer flashes raw Markdown markers from the saved preview before the live transcript arrives.
