@@ -10,8 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - On Linux, `patterm` and its desktop entry open the native Rune app instead of Vue in a WebKitGTK window. Release packages and source installs both include it, for x64 and arm64. The browser still opens Vue at `/` and Rune at `/experimental/`, and `--headless`, `--version` and `--help` work as before. The app keeps using the server named in `~/.config/patterm-shell/config.json`, or `PATTERM_SERVER_URL` when set, and shows an error instead of connecting elsewhere if that setting is invalid. Opening Patterm again focuses the window that's already open. The macOS and Windows apps still use Vue.
-- Known gaps in the native Linux app, compared with the web window it replaces: no system notifications, no unread badge on the app icon, no voice calls, no project logo upload, no remembered sidebar width and no message when a link can't open. Use the browser if you need them.
-- If your server has a password, sign in to the Linux app once more after updating. The sign-in is then kept in the system keyring (Secret Service), and never in a plain file. On a desktop without a keyring, you sign in each time the app opens; the old web window kept you signed in.
+- The native Linux app doesn't do everything the web window did yet. It has no system notifications, no unread badge on its icon, no voice calls, no project logo upload and no update controls. It also forgets the sidebar width and says nothing when a link can't open. Use the browser for these, and for updates go to Settings › About there.
+- If your server has a password, sign in to the Linux app once more after updating. The sign-in is then kept in the system keyring (Secret Service), and never in a plain file. On a desktop without a keyring, you sign in each time the app opens. The old web window kept you signed in.
 
 ### Removed
 
