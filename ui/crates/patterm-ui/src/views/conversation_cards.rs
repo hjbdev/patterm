@@ -2713,12 +2713,24 @@ mod tests {
                 .find(|entry| entry.id == "queued_demo_3")
                 .unwrap()
                 .text = original.into();
-            let mut rt = open(conversation, (width, 1800.0));
-            for &font in rune_theme_opencode::FONTS {
-                rt.add_font(font);
-            }
-            let (sans, mono) = rune_theme_opencode::FAMILIES;
-            rt.set_font_families(sans, mono);
+            let fonts: &'static [&'static [u8]] = rune_theme_opencode::FONTS;
+            let families = rune_theme_opencode::FAMILIES;
+            let text = {
+                let _scope = rune::text::with_fonts(fonts, families);
+                rune::text::TextSystem::new(fonts, families)
+            };
+            let mut state = AppState::demo();
+            state.tab = Tab::Conversation;
+            state.mobile_screen = MobileScreen::Detail;
+            state.drawer_open = false;
+            state.conversation = conversation;
+            let mut rt = Runtime::with_text(
+                state,
+                crate::views::view,
+                (width, 1800.0),
+                Env::new(true, 1.0),
+                text,
+            );
             settle(&mut rt);
             let element = |key: &str| {
                 rt.elements()
