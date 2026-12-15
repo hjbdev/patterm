@@ -812,4 +812,3 @@ pub(crate) fn mount_modals(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<
         layer,
     );
 }
-
