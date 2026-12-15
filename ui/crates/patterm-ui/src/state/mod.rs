@@ -1344,6 +1344,7 @@ impl AppState {
             NetEvent::AuthRequired { detail } => {
                 self.link_menu = None;
                 self.clear_pending_closes();
+                self.palette_on_disconnect();
                 self.startup = PhoneStartup::default();
                 #[cfg(target_os = "android")]
                 {
@@ -1360,7 +1361,6 @@ impl AppState {
                 { self.warm = Default::default(); }
                 self.end_bot_voice();
                 self.close_project_action();
-                self.palette_on_disconnect();
                 self.sidebar_on_disconnect();
                 self.shell.waking.clear();
                 self.shell.wake_error = None;
