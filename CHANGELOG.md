@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Linux releases and source installs no longer include the `patterm-shell` web window, so the desktop app no longer needs WebKitGTK, GTK 3 or GStreamer.
 
+### Fixed
+
+- Mouse-wheel scrolling in the native Rune app on Linux is smooth again. Each wheel click eases over about 200 ms, as in Chromium, instead of jumping 120 px at once. Touchpads still follow your fingers without coasting or edge bounce.
+
 ## [0.9.0-beta.4] - 2026-12-15
 
 ### Added

@@ -547,14 +547,14 @@ pub fn run_native() {
     let app = App::new(app_spec(init))
         .compositor(TerminalCompositor::new())
         .on_focus(|s: &mut AppState, focused, tx| s.notifications_on_focus(focused, tx));
-    // Desktop Linux scrolls like a desktop app: wheel notches move at once instead of easing,
-    // and a touchpad follows the fingers without Rune's synthesized coast or edge rubber-band.
-    // Touchscreens keep their momentum, and notch distance stays Rune's default.
+    // On desktop Linux a touchpad follows the fingers without Rune's synthesized coast or edge
+    // rubber-band. Keep Rune's default wheel glide: without it each 120 pt notch lands in one
+    // frame, which reads as stutter. Touchscreens keep their momentum.
     #[cfg(all(
         unix,
         not(any(target_os = "macos", target_os = "ios", target_os = "android"))
     ))]
-    let app = app.wheel_glide(false).trackpad_momentum(false);
+    let app = app.trackpad_momentum(false);
     let handle = app.handle();
     #[cfg(target_os = "android")]
     android::start_reader(handle.clone());
