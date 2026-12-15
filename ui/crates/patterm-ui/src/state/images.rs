@@ -43,6 +43,9 @@ const MAX_BASE64_LEN: usize = (10_usize * 1024 * 1024).div_ceil(3) * 4;
 /// content; this bounds the request bookkeeping and handle set.
 const CACHE_LIMIT: usize = 64;
 
+/// Decoded pixels kept for images away from the viewport. Those near it always stay.
+const CACHE_BYTES: usize = 192 * 1024 * 1024;
+
 /// Images a gallery may collect from one conversation.
 const GALLERY_LIMIT: usize = 40;
 
@@ -64,7 +67,24 @@ impl AppState {
 
     /// A loaded transcript image's pixel size, without asking the server for it.
     pub fn media_ready_size(&self, sha256: &str) -> Option<[u32; 2]> {
-        self.media.ready(sha256)?.size()
+        self.media.size(sha256)
+    }
+
+    /// A transcript tile came near the viewport, or left it.
+    pub fn media_tile_near(&self, tile: &str, sha256: &str, near: bool) {
+        self.media
+            .set_near(self.selected_session_id.as_deref(), tile, sha256, near);
+    }
+
+    /// [`Self::transcript_image`] for a transcript tile, which asks the server only once the
+    /// tile is near the viewport. Away from it, an image already decoded still shows.
+    pub fn transcript_tile_image(&self, tile: &str, item: &MediaItem) -> Option<Image> {
+        if self.media.is_near(tile) {
+            return self.transcript_image(&item.sha256, item.name.as_deref());
+        }
+        self.media
+            .peek(&item.sha256)
+            .filter(|image| image.error().is_none())
     }
 
     /// The decoded handle for a stored transcript image, asking the server for it once.
@@ -72,9 +92,9 @@ impl AppState {
     /// A view may call this on every frame: the first call sends `GET
     /// /api/transcript-images/{sha256}`, later calls read the cache, and the reply wakes the
     /// app so the tile paints. `None` while the image is loading, after it failed, or for a
-    /// hash that is not a SHA-256.
+    /// hash that is not a stored image's.
     pub fn transcript_image(&self, sha256: &str, _name: Option<&str>) -> Option<Image> {
-        if !valid_sha256(sha256) {
+        if !valid_image_hash(sha256) {
             return None;
         }
         if let Some(image) = self.media.ready(sha256) {
@@ -167,7 +187,7 @@ impl AppState {
     }
 
     fn on_media_reply(&self, sha256: &str, ok: bool, result: Option<&Value>, error: Option<&str>) {
-        if !valid_sha256(sha256) {
+        if !valid_image_hash(sha256) {
             return;
         }
         if !ok {
@@ -217,7 +237,7 @@ impl MediaItem {
         height: Option<u32>,
         caption: Option<String>,
     ) -> Option<Self> {
-        valid_sha256(sha256).then(|| Self {
+        valid_image_hash(sha256).then(|| Self {
             sha256: sha256.to_owned(),
             name: name.filter(|n| !n.trim().is_empty()),
             width,
@@ -324,6 +344,12 @@ struct MediaInner {
     entries: HashMap<String, MediaEntry>,
     viewer: Option<MediaViewer>,
     viewer_owner: Option<String>,
+    /// Transcript tiles near the viewport and the image each shows, for the session
+    /// `near_owner`, whose transcript they are mounted in.
+    near: HashMap<String, String>,
+    near_owner: Option<String>,
+    /// Sizes of images decoded so far. They outlive the pixels, so a tile keeps its shape.
+    sizes: HashMap<String, [u32; 2]>,
     tick: u64,
 }
 
@@ -347,6 +373,20 @@ impl Default for MediaStore {
 }
 
 impl MediaStore {
+    /// A new connection's store. Tiles still mounted won't report coming near again, so it
+    /// remembers which are.
+    pub(super) fn emptied(&self) -> Self {
+        let inner = self.lock();
+        Self {
+            inner: Mutex::new(MediaInner {
+                near: inner.near.clone(),
+                near_owner: inner.near_owner.clone(),
+                ..MediaInner::default()
+            }),
+            ..Self::default()
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, MediaInner> {
         self.inner
             .lock()
@@ -362,6 +402,39 @@ impl MediaStore {
         }
         entry.used = used;
         entry.image.clone()
+    }
+
+    /// A decoded image, without marking it used.
+    fn peek(&self, sha256: &str) -> Option<Image> {
+        self.lock().entries.get(sha256)?.image.clone()
+    }
+
+    fn size(&self, sha256: &str) -> Option<[u32; 2]> {
+        let mut inner = self.lock();
+        if let Some(size) = inner.sizes.get(sha256) {
+            return Some(*size);
+        }
+        let size = inner.entries.get(sha256)?.image.as_ref()?.size()?;
+        inner.sizes.insert(sha256.to_owned(), size);
+        Some(size)
+    }
+
+    fn set_near(&self, owner: Option<&str>, tile: &str, sha256: &str, near: bool) {
+        let mut inner = self.lock();
+        // Tiles unmounted with their conversation never report leaving.
+        if inner.near_owner.as_deref() != owner {
+            inner.near.clear();
+            inner.near_owner = owner.map(str::to_owned);
+        }
+        if near {
+            inner.near.insert(tile.to_owned(), sha256.to_owned());
+        } else {
+            inner.near.remove(tile);
+        }
+    }
+
+    fn is_near(&self, tile: &str) -> bool {
+        self.lock().near.contains_key(tile)
     }
 
     fn status(&self, sha256: &str) -> MediaStatus {
@@ -512,33 +585,35 @@ impl MediaInner {
         self.tick
     }
 
+    /// Drop the images used longest ago, never one near the viewport or open in the viewer.
     fn trim(&mut self) {
-        if self.entries.len() <= CACHE_LIMIT {
+        let bytes = |entry: &MediaEntry| entry.image.as_ref().map_or(0, Image::decoded_bytes);
+        let mut count = self.entries.len();
+        let mut total: usize = self.entries.values().map(bytes).sum();
+        if count <= CACHE_LIMIT && total <= CACHE_BYTES {
             return;
         }
-        let keep: HashSet<String> = self
-            .viewer
-            .as_ref()
-            .map(|viewer| {
-                viewer
-                    .items
-                    .iter()
-                    .map(|item| item.sha256.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut by_use: Vec<(String, u64)> = self
+        let viewed = self.viewer.as_ref().and_then(|v| v.items.get(v.index));
+        let keep: HashSet<&str> = self
+            .near
+            .values()
+            .map(String::as_str)
+            .chain(viewed.map(|item| item.sha256.as_str()))
+            .collect();
+        let mut by_use: Vec<(String, u64, usize)> = self
             .entries
             .iter()
-            .filter(|(key, _)| !keep.contains(*key))
-            .map(|(key, entry)| (key.clone(), entry.used))
+            .filter(|(key, _)| !keep.contains(key.as_str()))
+            .map(|(key, entry)| (key.clone(), entry.used, bytes(entry)))
             .collect();
-        by_use.sort_by_key(|(_, used)| *used);
-        for (key, _) in by_use {
-            if self.entries.len() <= CACHE_LIMIT {
+        by_use.sort_by_key(|(_, used, _)| *used);
+        for (key, _, size) in by_use {
+            if count <= CACHE_LIMIT && total <= CACHE_BYTES {
                 break;
             }
             self.entries.remove(&key);
+            count -= 1;
+            total -= size;
         }
     }
 }
@@ -549,6 +624,24 @@ pub fn valid_sha256(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A stored image's hash as a row names it: bare, or `host:hash` for one on a paired host,
+/// which this server relays. Nothing else reaches a request path.
+pub fn valid_image_hash(value: &str) -> bool {
+    match value.split_once(':') {
+        Some((host, hash)) => {
+            // `valid_host_name` in the server's `pairing/hosts.rs`.
+            (1..=32).contains(&host.len())
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !host.starts_with('-')
+                && !host.ends_with('-')
+                && valid_sha256(hash)
+        }
+        None => valid_sha256(value),
+    }
 }
 
 /// `integrated_image`'s `{ mime, data }`, with the MIME allow-listed.

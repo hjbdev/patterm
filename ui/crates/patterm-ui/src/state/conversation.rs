@@ -284,6 +284,26 @@ impl AppState {
     }
 }
 
+/// The row a prompt shows as until the harness's own arrives. Its attachments leave out the
+/// upload paths, as the harness's do.
+fn sent_row(id: &str, text: &str, attachments: &Value) -> ChatRow {
+    let attachments = attachments.as_array().into_iter().flatten();
+    ChatRow {
+        id: id.to_owned(),
+        role: Role::User,
+        kind: MessageKind::Text,
+        text: text.to_owned(),
+        attachments: attachments
+            .filter_map(|sent| {
+                let mut named = sent.as_object()?.clone();
+                named.remove("path");
+                super::chat_row::attachment(&named)
+            })
+            .collect(),
+        ..ChatRow::default()
+    }
+}
+
 /// Everything the conversation view needs that is not a transcript row: pending requests,
 /// the queue, usage, tasks, the goal, composer selectors, and draft answers.
 ///
@@ -1668,13 +1688,7 @@ impl AppState {
         let message_id = uuid::new_v4();
 
         // The sent row shows at once, pending until the harness accepts it.
-        self.messages.push(ChatRow {
-            id: message_id.clone(),
-            role: Role::User,
-            kind: MessageKind::Text,
-            text: raw.clone(),
-            ..ChatRow::default()
-        });
+        self.messages.push(sent_row(&message_id, &raw, &attachments));
 
         self.conversation
             .sent_attachments
@@ -2290,13 +2304,8 @@ impl AppState {
         self.conversation.optimistic.remove(&uncertain.message_id);
         self.messages.retain(|row| row.id != uncertain.message_id);
         let message_id = uuid::new_v4();
-        self.messages.push(ChatRow {
-            id: message_id.clone(),
-            role: Role::User,
-            kind: MessageKind::Text,
-            text: uncertain.text.clone(),
-            ..ChatRow::default()
-        });
+        self.messages
+            .push(sent_row(&message_id, &uncertain.text, &attachments));
         self.conversation
             .optimistic
             .insert(message_id.clone(), None);

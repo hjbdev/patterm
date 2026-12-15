@@ -9,7 +9,9 @@ use rune_kit::{Kit, Placement, TextInput};
 
 use crate::components;
 use crate::components::chips::context_chip_state;
-use crate::components::transcript::{self, SendDelivery, TranscriptHooks, TranscriptItem};
+use crate::components::transcript::{
+    self, SendDelivery, TRANSCRIPT_SCROLL, TranscriptHooks, TranscriptItem,
+};
 use crate::ds::{r, sz, ty};
 use crate::state::images::{MediaStatus, conversation_media};
 use crate::state::palette::{AddStep, ContextPopover};
@@ -19,9 +21,6 @@ use crate::theme::{self, icons};
 use crate::views::composer;
 use crate::views::context_sidebar::{self as ctx, icons as ctx_icons};
 use crate::views::conversation_cards;
-
-/// Key of the transcript's scroll viewport, for the jump-to-end button.
-const TRANSCRIPT_SCROLL: &str = "conv-transcript-scroll";
 
 /// Height a transcript row counts for until it's first laid out.
 const ROW_ESTIMATE: f32 = 80.0;

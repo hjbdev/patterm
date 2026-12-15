@@ -12,7 +12,7 @@ use patterm_protocol::conversation::{MessageKind, NoticeLevel, Role};
 use patterm_protocol::settings::ConversationBreakout;
 use patterm_protocol::tool_family::ToolFamily;
 use rune::{
-    Align, Color, El, GrowthSpec, LoopSpec, PillStyle, ScrollSpec, Span, SurfaceFit, TextHighlight, TextStyle, col, el, icon,
+    Align, Color, El, GrowthSpec, IntersectionSpec, LoopSpec, PillStyle, ScrollSpec, Span, SurfaceFit, TextHighlight, TextStyle, col, el, icon,
     rich, row, spacer, text,
 };
 use rune_kit::diff as kdiff;
@@ -25,6 +25,10 @@ use crate::state::images::{MediaItem, MediaStatus};
 use crate::state::types::{AttachmentKind, ChatAttachment, PattermIcon, RowSender};
 use crate::state::{AppState, ChatRow};
 use crate::theme::{self, icons};
+
+/// Key of the conversation transcript's scroll viewport, for the jump-to-end button and for
+/// loading images as they come near it.
+pub const TRANSCRIPT_SCROLL: &str = "conv-transcript-scroll";
 
 /// Delivery status of a single transcript row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2275,6 +2279,9 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
         content = motion::reveal(content, 4.0);
     }
     if !m.attachments.is_empty() {
+        // The conversation's gallery covers the loaded tail up to a limit. Images past it,
+        // such as those on earlier pages, open with their own message's.
+        let own: Vec<MediaItem> = m.attachments.iter().filter_map(attached_image).collect();
         content = content.child(
             row()
                 .key(format!("{p}attachments-{}", m.id))
@@ -2282,18 +2289,22 @@ fn render_user(item: &TranscriptItem<'_>, ctx: &Ctx<'_>) -> El {
                 .min_w(0.0)
                 .wrap()
                 .justify_end()
+                .items_end()
                 .gap(8.0)
                 .children(m.attachments.iter().enumerate().map(|(i, a)| {
                     let key = format!("{p}attachment-{}-{i}", m.id);
                     if let Some((state, gallery)) = ctx.hooks.media
-                        && matches!(a.kind, AttachmentKind::Image)
-                        && let Some(hash) = &a.sha256
-                        && let Some((index, item)) = gallery
-                            .iter()
-                            .enumerate()
-                            .find(|(_, item)| &item.sha256 == hash)
+                        && let Some(image) = attached_image(a)
+                        && let Some((items, index)) = [gallery, own.as_slice()].into_iter().find_map(|items| {
+                            let index = items.iter().position(|item| item.sha256 == image.sha256)?;
+                            Some((items, index))
+                        })
                     {
-                        return media_tile(key, state, item, index, gallery, ctx.mobile, None);
+                        return media_tile(key, state, &items[index], index, items, ctx.mobile, None);
+                    }
+                    // The server names the stored image once it has the prompt. Hold its place.
+                    if pending && ctx.hooks.media.is_some() && a.kind == AttachmentKind::Image {
+                        return pending_image(key, a, ctx.mobile);
                     }
                     attachment_chip(key, a)
                 })),
@@ -2468,11 +2479,33 @@ fn breakout_images(key: String, images: &[MediaItem], breakout: bool, ctx: &Ctx<
     Some(strip)
 }
 
+/// Side of the filled square a user's image attachment shows in, whatever its state.
+fn attachment_size(mobile: bool) -> f32 {
+    if mobile { 96.0 } else { 112.0 }
+}
+
+/// An image in a prompt still being sent.
+fn pending_image(key: String, a: &ChatAttachment, mobile: bool) -> El {
+    let c = theme::c();
+    let size = attachment_size(mobile);
+    el().key(key)
+        .w(size)
+        .h(size)
+        .role("img")
+        .label(a.name.clone())
+        .help(a.name.clone())
+        .radius(r::MD)
+        .fill(c.muted.alpha(0.30))
+        .border(1.0, c.border_60)
+        .center()
+        .child(icon(&icons::IMAGE, 16.0).color(c.text_muted.alpha(0.60)))
+}
+
 /// `TranscriptImage.vue`'s frame: the image's own shape within `bounds`, or 4:3 while its
 /// size is unknown. Without bounds, the filled square attachments use.
 fn media_size(s: &AppState, item: &MediaItem, bounds: Option<(f32, f32)>, mobile: bool) -> (f32, f32) {
     let Some((max_w, max_h)) = bounds else {
-        let size = if mobile { 96.0 } else { 112.0 };
+        let size = attachment_size(mobile);
         return (size, size);
     };
     let known = item
@@ -2490,6 +2523,14 @@ fn media_size(s: &AppState, item: &MediaItem, bounds: Option<(f32, f32)>, mobile
         }
         None => ((max_h * 4.0 / 3.0).round(), max_h),
     }
+}
+
+/// The stored image behind an attachment, when the server kept one.
+fn attached_image(a: &ChatAttachment) -> Option<MediaItem> {
+    if a.kind != AttachmentKind::Image {
+        return None;
+    }
+    MediaItem::new(a.sha256.as_deref()?, Some(a.name.clone()), None, None, None)
 }
 
 fn media_tile(
@@ -2510,6 +2551,9 @@ fn media_tile(
     // it. Its own column gives `aspect_fit` a definite width to fit.
     col().key(format!("{key}-slot")).w(w).shrink().min_w(0.0).child(tile)
 }
+
+/// How far outside the transcript's viewport a tile starts loading its image.
+const MEDIA_LOOKAHEAD: f32 = 600.0;
 
 fn media_frame(
     key: String,
@@ -2537,8 +2581,18 @@ fn media_frame(
         .clone()
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "Image".to_owned());
+    let image = s.transcript_tile_image(&key, item);
+    let (tile, hash) = (key.clone(), item.sha256.clone());
     let mut frame = sized(el())
         .key(key)
+        .on_intersection(
+            IntersectionSpec::new()
+                .root(TRANSCRIPT_SCROLL)
+                .root_margin([MEDIA_LOOKAHEAD, 0.0, MEDIA_LOOKAHEAD, 0.0]),
+            move |st: &mut AppState, entry, _| {
+                st.media_tile_near(&tile, &hash, entry.is_intersecting);
+            },
+        )
         .role("button")
         .label(format!("View {label}"))
         .help(label.clone())
@@ -2547,7 +2601,7 @@ fn media_frame(
         .clip_rounded(r::MD)
         .fill(c.muted.alpha(0.30))
         .border(1.0, c.border_60);
-    match s.transcript_image(&item.sha256, item.name.as_deref()) {
+    match image {
         Some(image) if image.error().is_none() => {
             let gallery = gallery.to_vec();
             frame
@@ -2604,6 +2658,7 @@ fn attachment_chip(key: String, a: &ChatAttachment) -> El {
     let glyph = match a.kind {
         AttachmentKind::Image => &icons::IMAGE,
         AttachmentKind::Mention => &icons::BOT,
+        AttachmentKind::File if a.video => &icons::VIDEO,
         AttachmentKind::File => &icons::FILE,
     };
     row()

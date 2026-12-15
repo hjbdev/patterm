@@ -19,6 +19,7 @@ pub mod terminal;
 pub mod types;
 pub mod usage;
 pub mod uuid;
+mod video_notes;
 #[cfg(any(target_arch = "wasm32", target_os = "android"))]
 mod warm;
 mod wire;
@@ -1322,7 +1323,7 @@ impl AppState {
                 self.gallery = gallery::Gallery::default();
                 self.browser_on_disconnect();
                 self.routines_on_disconnect();
-                self.media = images::MediaStore::default();
+                self.media = self.media.emptied();
                 self.conversation.older = Default::default();
                 self.mark_delivery_interrupted();
                 #[cfg(target_arch = "wasm32")]
@@ -1394,7 +1395,7 @@ impl AppState {
                 self.gallery = gallery::Gallery::default();
                 self.browser_on_disconnect();
                 self.routines_on_disconnect();
-                self.media = images::MediaStore::default();
+                self.media = self.media.emptied();
                 self.conversation.older = Default::default();
                 self.mark_delivery_interrupted();
                 self.conversation_read = self.conversation_read.wrapping_add(1);

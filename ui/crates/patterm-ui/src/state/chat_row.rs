@@ -16,14 +16,20 @@ pub fn from_message(m: Message, streaming: bool) -> ChatRow {
     } else {
         RowSender::User
     };
-    let attachments = m.attachments.iter().filter_map(attachment).collect();
+    let mut attachments = m.attachments.iter().filter_map(attachment).collect();
+    let mut text = m.text;
+    if m.role == Role::User && m.kind == MessageKind::Text && sender == RowSender::User {
+        if let Some(typed) = super::video_notes::take(&text, &mut attachments) {
+            text = typed;
+        }
+    }
 
     let mut row = ChatRow {
         id: m.id,
         role: m.role,
         kind: m.kind,
         title: m.title,
-        text: m.text,
+        text,
         streaming,
         level: m.level,
         created_at: m.created_at,
@@ -440,11 +446,11 @@ fn is_thematic_break(line: &str) -> bool {
 /// the file's path rather than the video itself.
 pub const VIDEO_DETAIL: &str = "Video · sent to the agent as a file path";
 
-fn attachment(raw: &Map<String, Value>) -> Option<ChatAttachment> {
+pub(super) fn attachment(raw: &Map<String, Value>) -> Option<ChatAttachment> {
     let s = |k: &str| raw.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
     let kind_name = s("type").unwrap_or("");
     let path = s("path").or_else(|| s("uri"));
-    let hash = s("sha256").filter(|h| super::images::valid_sha256(h));
+    let hash = s("sha256").filter(|h| super::images::valid_image_hash(h));
     let has_image_hash = hash.is_some();
     let name = s("name")
         .map(str::to_owned)
@@ -472,6 +478,7 @@ fn attachment(raw: &Map<String, Value>) -> Option<ChatAttachment> {
         name: name.unwrap_or_else(|| "Attachment".to_owned()),
         detail: s("detail").or(video).or(path).map(str::to_owned),
         kind,
+        video: video.is_some(),
     })
 }
 
