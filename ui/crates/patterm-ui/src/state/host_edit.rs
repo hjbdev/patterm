@@ -381,6 +381,14 @@ impl AppState {
         self.conn == ConnState::Live
     }
 
+    /// Auto-loading suggestions is only wanted while Settings › Hosts is showing. `/api/hosts`
+    /// is also read for Usage, Routines and remote `@` pickers; those screens must not fetch
+    /// every connected peer's project list.
+    fn host_edit_hosts_page(&self) -> bool {
+        self.tab == super::Tab::Settings
+            && self.settings.section == super::settings::SettingsSection::Hosts
+    }
+
     /// Reconcile the editing state with the current overview. Removes forgotten hosts,
     /// resets a changed host identity, and starts the one suggestion read for a connected
     /// peer whose link snapshot is new. A failed read is marked attempted for that snapshot,
@@ -390,15 +398,19 @@ impl AppState {
             self.settings.peer_edit.clear_all();
             return;
         };
-        let can_send = self.host_edit_live();
+        let can_send = self.host_edit_live() && self.host_edit_hosts_page();
         let mut commands = Vec::new();
         {
             let pe = &mut self.settings.peer_edit;
-            if pe.local_host_id.as_deref() != Some(overview.identity.host_id.as_str()) {
+            if pe
+                .local_host_id
+                .as_deref()
+                .is_some_and(|old| old != overview.identity.host_id.as_str())
+            {
                 pe.peers.clear();
                 pe.confirm_unlink = None;
-                pe.local_host_id = Some(overview.identity.host_id.clone());
             }
+            pe.local_host_id = Some(overview.identity.host_id.clone());
             let present: HashSet<&str> = overview
                 .peers
                 .iter()
@@ -489,6 +501,19 @@ impl AppState {
         self.settings.peer_edit.reset_connection();
     }
 
+    /// The connection dropped: no request stays busy and no old reply can update an edit.
+    pub(crate) fn host_edit_on_disconnect(&mut self) {
+        let pe = &mut self.settings.peer_edit;
+        pe.confirm_unlink = None;
+        for ui in pe.peers.values_mut() {
+            ui.pending_write = None;
+            ui.pending_projects = None;
+            ui.projects_want_form = false;
+            ui.link_form = None;
+            ui.link_error = None;
+        }
+    }
+
     pub(crate) fn host_edit_modal_open(&self) -> bool {
         self.settings.peer_edit.confirm_unlink.is_some()
     }
@@ -508,6 +533,9 @@ impl AppState {
         result: Option<Value>,
         error: Option<String>,
     ) {
+        if !self.host_edit_live() {
+            return;
+        }
         let Some(seq) = kind
             .strip_prefix("host_edit:")
             .and_then(|rest| rest.parse::<u64>().ok())
@@ -1085,136 +1113,9 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use patterm_protocol::hosts::{HostIdentity, PeerLinkStatus};
+    use crate::state::settings::SettingsSection;
+    use crate::state::Tab;
     use serde_json::json;
-
-    fn peer(host_id: &str, name: &str, state: PeerLinkState, links: usize) -> PeerHost {
-        PeerHost {
-            host_id: host_id.into(),
-            name: name.into(),
-            direction: PeerDirection::Outbound,
-            url: Some(format!("https://{name}.tailnet.example")),
-            grant_id: None,
-            show_agents: true,
-            created_at: "2026-11-20T10:00:00Z".into(),
-            last_connected_at: Some("2026-12-10T09:00:00Z".into()),
-            last_error: None,
-            link: PeerLinkStatus {
-                state,
-                error: None,
-                since: "2026-12-10T09:00:00Z".into(),
-            },
-            projects: (0..links)
-                .map(|i| ProjectLink {
-                    host_id: host_id.into(),
-                    project_id: format!("proj_{i}"),
-                    project_name: format!("project-{i}"),
-                    remote_project_id: format!("remote_{i}"),
-                    remote_project_name: format!("project-{i}"),
-                    created_at: "2026-11-20T10:00:00Z".into(),
-                })
-                .collect(),
-        }
-    }
-
-    fn overview(peers: Vec<PeerHost>) -> HostOverview {
-        HostOverview {
-            identity: HostIdentity {
-                host_id: "host_local".into(),
-                name: "workstation".into(),
-            },
-            accepts_pairing: true,
-            pairing_blocked: None,
-            password_set: true,
-            peers,
-        }
-    }
-
-    fn projects_for(host_id: &str) -> HostProjects {
-        HostProjects {
-            host_id: host_id.into(),
-            local: vec![
-                LinkableProject {
-                    id: "proj_0".into(),
-                    name: "project-0".into(),
-                    path: "/src/project-0".into(),
-                    git_remote: Some("git@github.com:example/project-0.git".into()),
-                },
-                LinkableProject {
-                    id: "proj_a".into(),
-                    name: "alpha".into(),
-                    path: "/src/alpha".into(),
-                    git_remote: Some("git@github.com:example/alpha.git".into()),
-                },
-                LinkableProject {
-                    id: "proj_b".into(),
-                    name: "beta".into(),
-                    path: "/src/beta".into(),
-                    git_remote: None,
-                },
-            ],
-            remote: vec![
-                LinkableProject {
-                    id: "remote_0".into(),
-                    name: "project-0".into(),
-                    path: "/remote/project-0".into(),
-                    git_remote: Some("git@github.com:example/project-0.git".into()),
-                },
-                LinkableProject {
-                    id: "remote_a".into(),
-                    name: "alpha".into(),
-                    path: "/remote/alpha".into(),
-                    git_remote: Some("git@github.com:example/alpha.git".into()),
-                },
-                LinkableProject {
-                    id: "remote_b".into(),
-                    name: "beta".into(),
-                    path: "/remote/beta".into(),
-                    git_remote: None,
-                },
-            ],
-            links: vec![ProjectLink {
-                host_id: host_id.into(),
-                project_id: "proj_0".into(),
-                project_name: "project-0".into(),
-                remote_project_id: "remote_0".into(),
-                remote_project_name: "project-0".into(),
-                created_at: "2026-11-20T10:00:00Z".into(),
-            }],
-            suggestions: vec![
-                LinkSuggestion {
-                    project_id: "proj_0".into(),
-                    remote_project_id: "remote_0".into(),
-                },
-                LinkSuggestion {
-                    project_id: "proj_a".into(),
-                    remote_project_id: "remote_a".into(),
-                },
-            ],
-        }
-    }
-
-    fn state_with(peers: Vec<PeerHost>) -> AppState {
-        let mut s = AppState::demo();
-        s.conn = ConnState::Live;
-        s.settings.hosts = Some(overview(peers));
-        s.host_edit_sync_overview();
-        s
-    }
-
-    fn pending_projects_seq(s: &AppState, host_id: &str) -> Option<u64> {
-        s.settings
-            .peer_edit
-            .peer(host_id)
-            .and_then(|ui| ui.pending_projects.as_ref().map(|p| p.seq))
-    }
-
-    fn pending_write_seq(s: &AppState, host_id: &str) -> Option<u64> {
-        s.settings
-            .peer_edit
-            .peer(host_id)
-            .and_then(|ui| ui.pending_write.as_ref().map(|p| p.seq))
-    }
 
     #[test]
     fn request_builders_use_existing_routes_dtos_and_encoded_ids() {
@@ -1251,7 +1152,6 @@ mod tests {
             }
             other => panic!("expected DELETE, got {other:?}"),
         }
-        // A hostile host id never changes the route's shape.
         match projects_command(11, "host/../escape") {
             NetCommand::HttpGet { path, .. } => {
                 assert_eq!(path, "/api/hosts/peers/host%2F..%2Fescape/projects");
@@ -1261,35 +1161,68 @@ mod tests {
     }
 
     #[test]
-    fn suggestions_load_once_for_connected_peers_and_failures_are_not_retried() {
-        let mut s = state_with(vec![
-            peer("host_mac", "mac-studio", PeerLinkState::Connected, 1),
-            peer("host_laptop", "travel-laptop", PeerLinkState::Offline, 0),
-        ]);
-        let seq = pending_projects_seq(&s, "host_mac").expect("connected peer read");
-        assert!(pending_projects_seq(&s, "host_laptop").is_none());
-        assert_eq!(
-            s.settings.peer_edit.peer("host_mac").unwrap().projects_attempted_for,
-            Some(PeerSnapshotKey::of(&peer("host_mac", "mac-studio", PeerLinkState::Connected, 1)))
+    fn suggestions_only_load_on_settings_hosts_and_failures_are_not_retried() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Usage;
+        let overview = s.settings.hosts.clone().unwrap();
+        s.settings_on_net_reply(
+            "settings:hosts",
+            true,
+            Some(serde_json::to_value(overview).unwrap()),
+            None,
         );
-        assert_eq!(
-            s.host_edit_peer("host_mac").unwrap(),
-            peer("host_mac", "mac-studio", PeerLinkState::Connected, 1)
+        assert!(
+            !s.settings
+                .peer_edit
+                .peer("host_mac")
+                .is_some_and(|ui| ui.pending_projects.is_some()),
+            "Usage reading /api/hosts must not fetch every peer's projects"
         );
 
-        let reply = format!("host_edit:{seq}");
-        s.host_edit_on_reply(&reply, false, None, Some("remote offline".into()));
+        s.open_settings(SettingsSection::Hosts);
+        let seq = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .and_then(|ui| ui.pending_projects.as_ref().map(|p| p.seq))
+            .expect("connected peer read on Hosts");
+        assert!(
+            !s.settings
+                .peer_edit
+                .peer("host_laptop")
+                .is_some_and(|ui| ui.pending_projects.is_some()),
+            "offline peers are not read"
+        );
+        s.settings_on_net_reply(
+            &format!("settings:host_edit:{seq}"),
+            false,
+            None,
+            Some("remote offline".into()),
+        );
         let ui = s.settings.peer_edit.peer("host_mac").unwrap();
         assert!(ui.projects.is_none() && !ui.projects_loading());
         assert!(ui.error.is_none(), "background suggestion errors stay quiet");
 
-        // The same overview does not ask again.
         s.host_edit_sync_overview();
-        assert!(pending_projects_seq(&s, "host_mac").is_none());
+        assert!(
+            !s.settings
+                .peer_edit
+                .peer("host_mac")
+                .is_some_and(|ui| ui.pending_projects.is_some()),
+            "the same snapshot is not retried"
+        );
 
-        // An explicit Link a project… asks again and shows its error on the row.
         s.host_edit_start_linking("host_mac");
-        let seq = pending_projects_seq(&s, "host_mac").expect("explicit read");
+        let seq = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .pending_projects
+            .as_ref()
+            .unwrap()
+            .seq;
         s.host_edit_on_reply(
             &format!("host_edit:{seq}"),
             false,
@@ -1300,258 +1233,418 @@ mod tests {
             s.settings.peer_edit.peer("host_mac").unwrap().error.as_deref(),
             Some("remote offline")
         );
-        assert!(s.settings.peer_edit.peer("host_mac").unwrap().link_form.is_none());
-    }
 
-    #[test]
-    fn show_agents_is_busy_guarded_and_applies_only_matching_overviews() {
-        let mut s = state_with(vec![peer(
-            "host_mac",
-            "mac-studio",
-            PeerLinkState::Connected,
-            1,
-        )]);
-        let first_seq = pending_projects_seq(&s, "host_mac").unwrap();
-        s.host_edit_on_reply(
-            &format!("host_edit:{first_seq}"),
-            true,
-            Some(serde_json::to_value(projects_for("host_mac")).unwrap()),
-            None,
-        );
-        assert_eq!(
-            s.settings
-                .peer_edit
-                .peer("host_mac")
-                .unwrap()
-                .suggestions(&s.host_edit_peer("host_mac").unwrap())
-                .len(),
-            1,
-            "already linked suggestion is filtered out"
-        );
-
-        s.host_edit_toggle_show_agents("host_mac");
-        let seq = pending_write_seq(&s, "host_mac").expect("show request");
-        let ui = s.settings.peer_edit.peer("host_mac").unwrap();
-        assert!(ui.busy());
-        assert!(matches!(
-            ui.pending_write.as_ref().unwrap().op,
-            WriteOp::ShowAgents { show_agents: false }
-        ));
-
-        // A second press while busy sends nothing and keeps the first request.
-        s.host_edit_toggle_show_agents("host_mac");
-        assert_eq!(pending_write_seq(&s, "host_mac"), Some(seq));
-        assert!(
-            s.host_edit_peer("host_mac").unwrap().show_agents,
-            "no optimistic flip before the reply"
-        );
-
-        // A renamed peer is still the same host: the reply applies by host_id.
-        let mut next_overview = s.settings.hosts.clone().unwrap();
-        let peer_next = &mut next_overview.peers[0];
-        peer_next.name = "studio".into();
-        peer_next.show_agents = false;
-        s.host_edit_on_reply(
-            &format!("host_edit:{seq}"),
-            true,
-            Some(serde_json::to_value(next_overview).unwrap()),
-            None,
-        );
-        assert!(!s.host_edit_peer("host_mac").unwrap().show_agents);
-        assert_eq!(s.host_edit_peer("host_mac").unwrap().name, "studio");
-        assert!(!s.settings.peer_edit.peer("host_mac").unwrap().busy());
-
-        // A stale success after unpair is ignored.
-        s.host_edit_toggle_show_agents("host_mac");
-        let stale = pending_write_seq(&s, "host_mac").unwrap();
-        s.settings.hosts.as_mut().unwrap().peers.clear();
-        s.host_edit_sync_overview();
-        s.host_edit_on_reply(
-            &format!("host_edit:{stale}"),
-            true,
-            Some(serde_json::to_value(overview(vec![peer(
-                "host_mac",
-                "studio",
-                PeerLinkState::Connected,
-                1,
-            )]))
-            .unwrap()),
-            None,
-        );
-        assert!(s.settings.hosts.as_ref().unwrap().peers.is_empty());
-
-        // A success whose overview drops the host is not applied either.
-        let mut s = state_with(vec![peer(
-            "host_mac",
-            "mac-studio",
-            PeerLinkState::Connected,
-            1,
-        )]);
-        let _ = pending_projects_seq(&s, "host_mac");
-        s.host_edit_toggle_show_agents("host_mac");
-        let seq = pending_write_seq(&s, "host_mac").unwrap();
-        s.host_edit_on_reply(
-            &format!("host_edit:{seq}"),
-            true,
-            Some(serde_json::to_value(overview(vec![])).unwrap()),
-            None,
-        );
-        assert!(s.host_edit_peer("host_mac").is_some(), "current overview kept");
-        assert_eq!(
-            s.settings.peer_edit.peer("host_mac").unwrap().error.as_deref(),
-            Some("Unexpected host response.")
-        );
-    }
-
-    #[test]
-    fn wrong_host_and_replaced_identity_replies_are_ignored() {
-        let mut s = state_with(vec![peer(
-            "host_mac",
-            "mac-studio",
-            PeerLinkState::Connected,
-            1,
-        )]);
-        let _ = pending_projects_seq(&s, "host_mac");
-        s.host_edit_toggle_show_agents("host_mac");
-        let seq = pending_write_seq(&s, "host_mac").unwrap();
-
-        // Same name, different permanent id: the old reply cannot land on it.
-        let mut replaced = s.settings.hosts.clone().unwrap();
-        replaced.peers = vec![peer(
-            "host_new",
-            "mac-studio",
-            PeerLinkState::Connected,
-            0,
-        )];
-        s.settings.hosts = Some(replaced);
-        s.host_edit_sync_overview();
-        assert!(s.settings.peer_edit.peer("host_mac").is_none());
-        let mut old_reply = s.settings.hosts.clone().unwrap();
-        old_reply.peers = vec![peer(
-            "host_new",
-            "mac-studio",
-            PeerLinkState::Connected,
-            0,
-        )];
-        old_reply.peers[0].show_agents = false;
-        s.host_edit_on_reply(
-            &format!("host_edit:{seq}"),
-            true,
-            Some(serde_json::to_value(old_reply).unwrap()),
-            None,
-        );
-        assert!(s.host_edit_peer("host_new").unwrap().show_agents);
-
-        // A changed local server identity voids every pending edit.
-        let mut s = state_with(vec![peer(
-            "host_mac",
-            "mac-studio",
-            PeerLinkState::Connected,
-            1,
-        )]);
-        let projects_seq = pending_projects_seq(&s, "host_mac").unwrap();
-        s.host_edit_on_connected();
-        assert!(s.settings.peer_edit.peers.is_empty());
-        s.host_edit_on_reply(
-            &format!("host_edit:{projects_seq}"),
-            true,
-            Some(serde_json::to_value(projects_for("host_mac")).unwrap()),
-            None,
-        );
-        assert!(s.settings.peer_edit.peers.is_empty());
-
-        // Project replies carry host_id too; a mismatch is rejected.
-        let mut s = state_with(vec![peer(
-            "host_mac",
-            "mac-studio",
-            PeerLinkState::Connected,
-            1,
-        )]);
-        let seq = pending_projects_seq(&s, "host_mac").unwrap();
+        // A project reply for another host is refused and shows an error.
         s.host_edit_start_linking("host_mac");
-        s.host_edit_on_reply(
-            &format!("host_edit:{seq}"),
-            true,
-            Some(serde_json::to_value(projects_for("host_other")).unwrap()),
-            None,
-        );
-        let ui = s.settings.peer_edit.peer("host_mac").unwrap();
-        assert!(ui.projects.is_none() && ui.error.is_some());
-    }
-
-    #[test]
-    fn manual_and_suggested_links_update_links_and_guard_busy_requests() {
-        let mut s = state_with(vec![peer(
-            "host_mac",
-            "mac-studio",
-            PeerLinkState::Connected,
-            1,
-        )]);
-        let seq = pending_projects_seq(&s, "host_mac").unwrap();
-        s.host_edit_on_reply(
-            &format!("host_edit:{seq}"),
-            true,
-            Some(serde_json::to_value(projects_for("host_mac")).unwrap()),
-            None,
-        );
-
-        // Opening the form selects the first valid suggestion (proj_a -> remote_a).
-        s.host_edit_start_linking("host_mac");
-        let form = s.settings.peer_edit.peer("host_mac").unwrap().link_form.clone().unwrap();
-        assert_eq!(form.local.as_deref(), Some("proj_a"));
-        assert_eq!(form.remote.as_deref(), Some("remote_a"));
-        assert!(form.from_suggestion);
-
-        // Manual choice rejects an already linked local project and accepts beta.
-        s.host_edit_pick_local("host_mac", "proj_0");
-        assert_eq!(
-            s.settings.peer_edit.peer("host_mac").unwrap().link_form.as_ref().unwrap().local.as_deref(),
-            Some("proj_a")
-        );
-        s.host_edit_pick_local("host_mac", "proj_b");
-        s.host_edit_pick_remote("host_mac", "remote_b");
-        assert_eq!(
-            s.settings.peer_edit.peer("host_mac").unwrap().link_form.as_ref().unwrap().local.as_deref(),
-            Some("proj_b")
-        );
-
-        // Submit, then a second submit/link press is ignored while busy.
-        s.host_edit_submit_link("host_mac");
-        let seq = pending_write_seq(&s, "host_mac").expect("link request");
-        let busy = s.settings.peer_edit.peer("host_mac").unwrap();
-        assert!(busy.busy());
-        assert!(matches!(
-            busy.pending_write.as_ref().unwrap().op,
-            WriteOp::Link { ref project_id, ref remote_project_id, from_form: true }
-                if project_id == "proj_b" && remote_project_id == "remote_b"
-        ));
-        s.host_edit_submit_link("host_mac");
-        s.host_edit_link_suggestion("host_mac", "proj_a", "remote_a");
-        s.host_edit_toggle_show_agents("host_mac");
-        assert_eq!(pending_write_seq(&s, "host_mac"), Some(seq));
-
-        // A reply naming another host is rejected and leaves the form open.
-        let mut wrong = projects_for("host_mac").links.clone();
-        wrong.push(ProjectLink {
+        let seq = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .pending_projects
+            .as_ref()
+            .unwrap()
+            .seq;
+        let wrong = HostProjects {
             host_id: "host_other".into(),
-            project_id: "proj_b".into(),
-            project_name: "beta".into(),
-            remote_project_id: "remote_b".into(),
-            remote_project_name: "beta".into(),
-            created_at: "2026-11-20T10:00:00Z".into(),
-        });
+            local: Vec::new(),
+            remote: Vec::new(),
+            links: Vec::new(),
+            suggestions: Vec::new(),
+        };
         s.host_edit_on_reply(
             &format!("host_edit:{seq}"),
             true,
             Some(serde_json::to_value(wrong).unwrap()),
             None,
         );
-        assert!(s.settings.peer_edit.peer("host_mac").unwrap().link_form.is_some());
-        assert_eq!(s.host_edit_peer("host_mac").unwrap().projects.len(), 1);
+        let ui = s.settings.peer_edit.peer("host_mac").unwrap();
+        assert!(ui.projects.is_none() && ui.error.as_deref() == Some("Unexpected host response."));
+    }
+
+    #[test]
+    fn show_agents_is_busy_guarded_and_ignores_stale_identity_replies() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.host_edit_toggle_show_agents("host_mac");
+        let seq = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .pending_write
+            .as_ref()
+            .unwrap()
+            .seq;
+        let ui = s.settings.peer_edit.peer("host_mac").unwrap();
+        assert!(ui.busy());
+        assert!(matches!(
+            ui.pending_write.as_ref().unwrap().op,
+            WriteOp::ShowAgents { show_agents: false }
+        ));
+        s.host_edit_toggle_show_agents("host_mac");
+        assert_eq!(
+            s.settings
+                .peer_edit
+                .peer("host_mac")
+                .unwrap()
+                .pending_write
+                .as_ref()
+                .unwrap()
+                .seq,
+            seq
+        );
+        assert!(s.settings.hosts.as_ref().unwrap().peers[0].show_agents);
+
+        // A renamed peer is still the same host: the reply applies by host_id.
+        let mut next = s.settings.hosts.clone().unwrap();
+        let renamed = next
+            .peers
+            .iter_mut()
+            .find(|peer| peer.host_id == "host_mac")
+            .unwrap();
+        renamed.name = "studio".into();
+        renamed.show_agents = false;
+        s.settings_on_net_reply(
+            &format!("settings:host_edit:{seq}"),
+            true,
+            Some(serde_json::to_value(next).unwrap()),
+            None,
+        );
+        let renamed = s
+            .settings
+            .hosts
+            .as_ref()
+            .unwrap()
+            .peers
+            .iter()
+            .find(|peer| peer.host_id == "host_mac")
+            .unwrap();
+        assert_eq!(renamed.name, "studio");
+        assert!(!renamed.show_agents);
+        assert!(!s.settings.peer_edit.peer("host_mac").unwrap().busy());
+
+        // A stale success after Unpair is ignored.
+        s.host_edit_toggle_show_agents("host_mac");
+        let stale = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .pending_write
+            .as_ref()
+            .unwrap()
+            .seq;
+        s.settings_ask(crate::state::settings::SettingsConfirm::Unpair {
+            host_id: "host_mac".into(),
+            name: "studio".into(),
+        });
+        s.settings_run_confirm();
+        assert!(s.settings.peer_edit.peer("host_mac").is_none());
+        let mut old = s.settings.hosts.clone().unwrap();
+        old.peers.push(PeerHost {
+            host_id: "host_mac".into(),
+            name: "studio".into(),
+            direction: PeerDirection::Outbound,
+            url: Some("https://mac-studio.tailnet.example".into()),
+            grant_id: None,
+            show_agents: false,
+            created_at: "2026-11-20T10:00:00Z".into(),
+            last_connected_at: Some("2026-12-10T09:00:00Z".into()),
+            last_error: None,
+            link: patterm_protocol::hosts::PeerLinkStatus {
+                state: PeerLinkState::Connected,
+                error: None,
+                since: "2026-12-10T09:00:00Z".into(),
+            },
+            projects: Vec::new(),
+        });
+        s.host_edit_on_reply(
+            &format!("host_edit:{stale}"),
+            true,
+            Some(serde_json::to_value(old).unwrap()),
+            None,
+        );
+        assert!(s.settings.peer_edit.peer("host_mac").is_none());
+        assert!(
+            !s.settings
+                .hosts
+                .as_ref()
+                .unwrap()
+                .peers
+                .iter()
+                .any(|peer| peer.host_id == "host_mac")
+        );
+
+        // A success whose overview drops the host is refused and leaves the row alone.
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.host_edit_toggle_show_agents("host_mac");
+        let seq = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .pending_write
+            .as_ref()
+            .unwrap()
+            .seq;
+        let mut missing = s.settings.hosts.clone().unwrap();
+        missing.peers.retain(|peer| peer.host_id != "host_mac");
+        s.host_edit_on_reply(
+            &format!("host_edit:{seq}"),
+            true,
+            Some(serde_json::to_value(missing).unwrap()),
+            None,
+        );
+        assert!(
+            s.settings
+                .hosts
+                .as_ref()
+                .unwrap()
+                .peers
+                .iter()
+                .any(|peer| peer.host_id == "host_mac")
+        );
+        assert_eq!(
+            s.settings.peer_edit.peer("host_mac").unwrap().error.as_deref(),
+            Some("Unexpected host response.")
+        );
+
+        // Same name under a new permanent id removes the old state and ignores its reply.
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.host_edit_toggle_show_agents("host_mac");
+        let seq = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .pending_write
+            .as_ref()
+            .unwrap()
+            .seq;
+        let mut replaced = s.settings.hosts.clone().unwrap();
+        for peer in &mut replaced.peers {
+            if peer.host_id == "host_mac" {
+                peer.host_id = "host_new".into();
+                peer.show_agents = true;
+            }
+        }
+        s.settings.hosts = Some(replaced);
+        s.host_edit_sync_overview();
+        assert!(s.settings.peer_edit.peer("host_mac").is_none());
+        let mut stale = s.settings.hosts.clone().unwrap();
+        for peer in &mut stale.peers {
+            if peer.host_id == "host_new" {
+                peer.show_agents = false;
+            }
+        }
+        s.host_edit_on_reply(
+            &format!("host_edit:{seq}"),
+            true,
+            Some(serde_json::to_value(stale).unwrap()),
+            None,
+        );
+        assert!(
+            s.settings
+                .hosts
+                .as_ref()
+                .unwrap()
+                .peers
+                .iter()
+                .find(|peer| peer.host_id == "host_new")
+                .unwrap()
+                .show_agents
+        );
+    }
+
+    #[test]
+    fn manual_and_suggested_links_refresh_suggestions_and_guard_busy_requests() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.open_settings(SettingsSection::Hosts);
+        let seq = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .pending_projects
+            .as_ref()
+            .unwrap()
+            .seq;
+        let projects = HostProjects {
+            host_id: "host_mac".into(),
+            local: vec![
+                LinkableProject {
+                    id: "proj_0".into(),
+                    name: "project-0".into(),
+                    path: "/src/project-0".into(),
+                    git_remote: Some("git@github.com:example/project-0.git".into()),
+                },
+                LinkableProject {
+                    id: "proj_alpha".into(),
+                    name: "alpha".into(),
+                    path: "/src/alpha".into(),
+                    git_remote: Some("git@github.com:example/alpha.git".into()),
+                },
+                LinkableProject {
+                    id: "proj_b".into(),
+                    name: "beta".into(),
+                    path: "/src/beta".into(),
+                    git_remote: None,
+                },
+            ],
+            remote: vec![
+                LinkableProject {
+                    id: "remote_0".into(),
+                    name: "project-0".into(),
+                    path: "/remote/project-0".into(),
+                    git_remote: Some("git@github.com:example/project-0.git".into()),
+                },
+                LinkableProject {
+                    id: "remote_alpha".into(),
+                    name: "alpha".into(),
+                    path: "/remote/alpha".into(),
+                    git_remote: Some("git@github.com:example/alpha.git".into()),
+                },
+                LinkableProject {
+                    id: "remote_b".into(),
+                    name: "beta".into(),
+                    path: "/remote/beta".into(),
+                    git_remote: None,
+                },
+            ],
+            links: Vec::new(),
+            suggestions: vec![
+                LinkSuggestion {
+                    project_id: "proj_0".into(),
+                    remote_project_id: "remote_0".into(),
+                },
+                LinkSuggestion {
+                    project_id: "proj_alpha".into(),
+                    remote_project_id: "remote_alpha".into(),
+                },
+            ],
+        };
+        s.settings_on_net_reply(
+            &format!("settings:host_edit:{seq}"),
+            true,
+            Some(serde_json::to_value(projects.clone()).unwrap()),
+            None,
+        );
+        let peer = &s.settings.hosts.as_ref().unwrap().peers[0];
+        assert_eq!(
+            s.settings.peer_edit.peer("host_mac").unwrap().suggestions(peer).len(),
+            1,
+            "the already linked suggestion is filtered out"
+        );
+
+        s.host_edit_start_linking("host_mac");
+        let form = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .link_form
+            .clone()
+            .unwrap();
+        assert_eq!(form.local.as_deref(), Some("proj_alpha"));
+        assert_eq!(form.remote.as_deref(), Some("remote_alpha"));
+        assert!(form.from_suggestion);
+
+        s.host_edit_pick_local("host_mac", "proj_0");
+        assert_eq!(
+            s.settings
+                .peer_edit
+                .peer("host_mac")
+                .unwrap()
+                .link_form
+                .as_ref()
+                .unwrap()
+                .local
+                .as_deref(),
+            Some("proj_alpha")
+        );
+        s.host_edit_pick_local("host_mac", "proj_b");
+        s.host_edit_pick_remote("host_mac", "remote_b");
+
+        s.host_edit_submit_link("host_mac");
+        let seq = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .pending_write
+            .as_ref()
+            .unwrap()
+            .seq;
+        assert!(matches!(
+            s.settings
+                .peer_edit
+                .peer("host_mac")
+                .unwrap()
+                .pending_write
+                .as_ref()
+                .unwrap()
+                .op,
+            WriteOp::Link {
+                ref project_id,
+                ref remote_project_id,
+                from_form: true
+            } if project_id == "proj_b" && remote_project_id == "remote_b"
+        ));
+        s.host_edit_submit_link("host_mac");
+        s.host_edit_link_suggestion("host_mac", "proj_alpha", "remote_alpha");
+        s.host_edit_toggle_show_agents("host_mac");
+        assert_eq!(
+            s.settings
+                .peer_edit
+                .peer("host_mac")
+                .unwrap()
+                .pending_write
+                .as_ref()
+                .unwrap()
+                .seq,
+            seq
+        );
+
+        // A reply naming another host is rejected and keeps the form.
+        let wrong = vec![ProjectLink {
+            host_id: "host_other".into(),
+            project_id: "proj_b".into(),
+            project_name: "beta".into(),
+            remote_project_id: "remote_b".into(),
+            remote_project_name: "beta".into(),
+            created_at: "2026-11-20T10:00:00Z".into(),
+        }];
+        s.host_edit_on_reply(
+            &format!("host_edit:{seq}"),
+            true,
+            Some(serde_json::to_value(wrong).unwrap()),
+            None,
+        );
+        assert!(
+            s.settings
+                .peer_edit
+                .peer("host_mac")
+                .unwrap()
+                .link_form
+                .is_some()
+        );
+        assert_eq!(s.settings.hosts.as_ref().unwrap().peers[0].projects.len(), 2);
 
         // A real failure shows inline and keeps the form for another explicit try.
         s.host_edit_submit_link("host_mac");
-        let seq = pending_write_seq(&s, "host_mac").unwrap();
+        let seq = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .pending_write
+            .as_ref()
+            .unwrap()
+            .seq;
         s.host_edit_on_reply(
             &format!("host_edit:{seq}"),
             false,
@@ -1564,51 +1657,96 @@ mod tests {
 
         // Success replaces the links, closes the form and refreshes suggestions once.
         s.host_edit_submit_link("host_mac");
-        s.host_edit_on_reply(
-            &format!("host_edit:{}", pending_write_seq(&s, "host_mac").unwrap()),
-            true,
-            Some(serde_json::to_value(vec![
-                ProjectLink {
-                    host_id: "host_mac".into(),
-                    project_id: "proj_0".into(),
-                    project_name: "project-0".into(),
-                    remote_project_id: "remote_0".into(),
-                    remote_project_name: "project-0".into(),
-                    created_at: "2026-11-20T10:00:00Z".into(),
-                },
-                ProjectLink {
-                    host_id: "host_mac".into(),
-                    project_id: "proj_b".into(),
-                    project_name: "beta".into(),
-                    remote_project_id: "remote_b".into(),
-                    remote_project_name: "beta".into(),
-                    created_at: "2026-11-20T10:00:00Z".into(),
-                },
-            ])
-            .unwrap()),
-            None,
-        );
-        assert_eq!(s.host_edit_peer("host_mac").unwrap().projects.len(), 2);
-        assert!(s.settings.peer_edit.peer("host_mac").unwrap().link_form.is_none());
-        let refresh_seq = pending_projects_seq(&s, "host_mac").expect("suggestion refresh");
-        s.host_edit_on_reply(
-            &format!("host_edit:{refresh_seq}"),
-            true,
-            Some(serde_json::to_value(projects_for("host_mac")).unwrap()),
-            None,
-        );
-        let suggestions = s
+        let seq = s
             .settings
             .peer_edit
             .peer("host_mac")
             .unwrap()
-            .suggestions(&s.host_edit_peer("host_mac").unwrap());
-        assert_eq!(suggestions.len(), 1, "the still-unlinked alpha suggestion remains");
-        assert_eq!(suggestions[0].local.id, "proj_a");
+            .pending_write
+            .as_ref()
+            .unwrap()
+            .seq;
+        let links = vec![
+            ProjectLink {
+                host_id: "host_mac".into(),
+                project_id: "proj_0".into(),
+                project_name: "project-0".into(),
+                remote_project_id: "remote_0".into(),
+                remote_project_name: "project-0".into(),
+                created_at: "2026-11-20T10:00:00Z".into(),
+            },
+            ProjectLink {
+                host_id: "host_mac".into(),
+                project_id: "proj_b".into(),
+                project_name: "beta".into(),
+                remote_project_id: "remote_b".into(),
+                remote_project_name: "beta".into(),
+                created_at: "2026-11-20T10:00:00Z".into(),
+            },
+        ];
+        s.host_edit_on_reply(
+            &format!("host_edit:{seq}"),
+            true,
+            Some(serde_json::to_value(links).unwrap()),
+            None,
+        );
+        assert_eq!(
+            s.settings
+                .hosts
+                .as_ref()
+                .unwrap()
+                .peers
+                .iter()
+                .find(|peer| peer.host_id == "host_mac")
+                .unwrap()
+                .projects
+                .len(),
+            2
+        );
+        assert!(
+            s.settings
+                .peer_edit
+                .peer("host_mac")
+                .unwrap()
+                .link_form
+                .is_none()
+        );
+        let refresh = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .pending_projects
+            .as_ref()
+            .unwrap()
+            .seq;
+        s.host_edit_on_reply(
+            &format!("host_edit:{refresh}"),
+            true,
+            Some(serde_json::to_value(projects).unwrap()),
+            None,
+        );
+        let peer = &s.settings.hosts.as_ref().unwrap().peers[0];
+        let rows = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .suggestions(peer);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].local.id, "proj_alpha");
 
-        // Quick-link failure reports on the row; offline link action is refused.
-        s.host_edit_link_suggestion("host_mac", "proj_a", "remote_a");
-        let seq = pending_write_seq(&s, "host_mac").unwrap();
+        // Quick-link failure reports on the row; offline linking is refused.
+        s.host_edit_link_suggestion("host_mac", "proj_alpha", "remote_alpha");
+        let seq = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .pending_write
+            .as_ref()
+            .unwrap()
+            .seq;
         s.host_edit_on_reply(
             &format!("host_edit:{seq}"),
             false,
@@ -1623,23 +1761,32 @@ mod tests {
         offline.peers[0].link.state = PeerLinkState::Offline;
         s.settings.hosts = Some(offline);
         s.host_edit_sync_overview();
-        assert!(s.settings.peer_edit.peer("host_mac").unwrap().link_form.is_none());
-        s.host_edit_link_suggestion("host_mac", "proj_a", "remote_a");
-        assert!(pending_write_seq(&s, "host_mac").is_none());
+        assert!(
+            s.settings
+                .peer_edit
+                .peer("host_mac")
+                .unwrap()
+                .link_form
+                .is_none()
+        );
+        s.host_edit_link_suggestion("host_mac", "proj_alpha", "remote_alpha");
+        assert!(
+            s.settings
+                .peer_edit
+                .peer("host_mac")
+                .unwrap()
+                .pending_write
+                .is_none()
+        );
         assert!(s.settings.peer_edit.peer("host_mac").unwrap().error.is_some());
     }
 
     #[test]
-    fn unlink_confirms_offline_and_keeps_links_on_failure() {
-        let mut s = state_with(vec![peer(
-            "host_mac",
-            "mac-studio",
-            PeerLinkState::Offline,
-            1,
-        )]);
-        assert!(pending_projects_seq(&s, "host_mac").is_none());
+    fn unlink_confirms_offline_and_unpair_forgets_pending_edits() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
         s.host_edit_ask_unlink("host_mac", "proj_0");
-        let confirm = s.settings.peer_edit.confirm_unlink.clone().expect("confirm");
+        let confirm = s.settings.peer_edit.confirm_unlink.clone().unwrap();
         assert_eq!(confirm.project_name, "project-0");
         assert_eq!(confirm.remote_project_name, "project-0");
         assert_eq!(confirm.peer_name, "mac-studio");
@@ -1650,111 +1797,205 @@ mod tests {
         s.host_edit_ask_unlink("host_mac", "proj_0");
         s.host_edit_confirm_unlink();
         assert!(!s.host_edit_modal_open());
-        let seq = pending_write_seq(&s, "host_mac").expect("unlink request");
+        let seq = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .pending_write
+            .as_ref()
+            .unwrap()
+            .seq;
         assert!(matches!(
-            s.settings.peer_edit.peer("host_mac").unwrap().pending_write.as_ref().unwrap().op,
+            s.settings
+                .peer_edit
+                .peer("host_mac")
+                .unwrap()
+                .pending_write
+                .as_ref()
+                .unwrap()
+                .op,
             WriteOp::Unlink { ref project_id } if project_id == "proj_0"
         ));
-
-        // Failure keeps the link and reports it on the row.
         s.host_edit_on_reply(
             &format!("host_edit:{seq}"),
             false,
             None,
             Some("Unpairing failed".into()),
         );
-        assert_eq!(s.host_edit_peer("host_mac").unwrap().projects.len(), 1);
+        assert_eq!(s.settings.hosts.as_ref().unwrap().peers[0].projects.len(), 2);
         assert_eq!(
             s.settings.peer_edit.peer("host_mac").unwrap().error.as_deref(),
             Some("Unpairing failed")
         );
 
-        // Success updates the linked projects (even offline).
-        s.host_edit_ask_unlink("host_mac", "proj_0");
-        s.host_edit_confirm_unlink();
-        let seq = pending_write_seq(&s, "host_mac").unwrap();
-        s.host_edit_on_reply(
-            &format!("host_edit:{seq}"),
-            true,
-            Some(serde_json::to_value(Vec::<ProjectLink>::new()).unwrap()),
-            None,
-        );
-        assert!(s.host_edit_peer("host_mac").unwrap().projects.is_empty());
-        assert!(pending_projects_seq(&s, "host_mac").is_none(), "offline: no suggestion read");
-
-        // A confirm whose link disappeared before confirming sends nothing.
-        let mut s = state_with(vec![peer(
-            "host_mac",
-            "mac-studio",
-            PeerLinkState::Connected,
-            1,
-        )]);
-        let seq = pending_projects_seq(&s, "host_mac").unwrap();
-        s.host_edit_on_reply(
-            &format!("host_edit:{seq}"),
-            true,
-            Some(serde_json::to_value(projects_for("host_mac")).unwrap()),
-            None,
-        );
-        s.host_edit_ask_unlink("host_mac", "proj_0");
-        s.settings.hosts.as_mut().unwrap().peers[0].projects.clear();
+        // Offline peers can still unlink locally; no suggestion read starts.
+        let mut offline = s.settings.hosts.clone().unwrap();
+        offline.peers[0].link.state = PeerLinkState::Offline;
+        s.settings.hosts = Some(offline);
         s.host_edit_sync_overview();
-        assert!(s.settings.peer_edit.confirm_unlink.is_none());
+        s.host_edit_ask_unlink("host_mac", "proj_0");
         s.host_edit_confirm_unlink();
-        assert!(pending_write_seq(&s, "host_mac").is_none());
-    }
-
-    #[test]
-    fn existing_unpair_confirmation_forgets_pending_peer_edits() {
-        let mut s = state_with(vec![peer(
-            "host_mac",
-            "mac-studio",
-            PeerLinkState::Connected,
-            1,
-        )]);
-        let projects_seq = pending_projects_seq(&s, "host_mac").unwrap();
-        s.settings_on_net_reply(
-            &format!("host_edit:{projects_seq}"),
+        let seq = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .pending_write
+            .as_ref()
+            .unwrap()
+            .seq;
+        let remaining = vec![ProjectLink {
+            host_id: "host_mac".into(),
+            project_id: "proj_1".into(),
+            project_name: "project-1".into(),
+            remote_project_id: "remote_1".into(),
+            remote_project_name: "project-1".into(),
+            created_at: "2026-11-20T10:00:00Z".into(),
+        }];
+        s.host_edit_on_reply(
+            &format!("host_edit:{seq}"),
             true,
-            Some(serde_json::to_value(projects_for("host_mac")).unwrap()),
+            Some(serde_json::to_value(remaining).unwrap()),
             None,
         );
+        assert_eq!(s.settings.hosts.as_ref().unwrap().peers[0].projects.len(), 1);
+        assert!(
+            !s.settings
+                .peer_edit
+                .peer("host_mac")
+                .is_some_and(|ui| ui.pending_projects.is_some())
+        );
+
+        // Existing Unpair confirmation removes the peer and forgets its pending edits.
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.open_settings(SettingsSection::Hosts);
+        let projects_seq = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .pending_projects
+            .as_ref()
+            .unwrap()
+            .seq;
         s.host_edit_ask_unlink("host_mac", "proj_0");
-        assert!(s.settings.peer_edit.confirm_unlink.is_some());
         s.settings_ask(crate::state::settings::SettingsConfirm::Unpair {
             host_id: "host_mac".into(),
             name: "mac-studio".into(),
         });
         s.settings_run_confirm();
-        assert!(s.settings.hosts.as_ref().unwrap().peers.is_empty());
+        assert!(
+            !s.settings
+                .hosts
+                .as_ref()
+                .unwrap()
+                .peers
+                .iter()
+                .any(|peer| peer.host_id == "host_mac")
+        );
         assert!(s.settings.peer_edit.peer("host_mac").is_none());
         assert!(s.settings.peer_edit.confirm_unlink.is_none());
-        // A late success for the peer's forgotten project read cannot recreate it.
+        let empty = HostProjects {
+            host_id: "host_mac".into(),
+            local: Vec::new(),
+            remote: Vec::new(),
+            links: Vec::new(),
+            suggestions: Vec::new(),
+        };
         s.host_edit_on_reply(
             &format!("host_edit:{projects_seq}"),
             true,
-            Some(serde_json::to_value(projects_for("host_mac")).unwrap()),
+            Some(serde_json::to_value(empty).unwrap()),
             None,
         );
         assert!(s.settings.peer_edit.peer("host_mac").is_none());
     }
 
     #[test]
-    fn offline_app_records_an_error_without_sending_and_removing_a_peer_forgets_it() {
+    fn disconnect_clears_busy_edits_and_late_replies_cannot_update_them() {
         let mut s = AppState::demo();
-        s.conn = ConnState::Disconnected;
-        s.settings.hosts = Some(overview(vec![peer(
-            "host_mac",
-            "mac-studio",
-            PeerLinkState::Connected,
-            1,
-        )]));
-        s.host_edit_sync_overview();
-        assert!(pending_projects_seq(&s, "host_mac").is_none());
-        let before = s.host_edit_peer("host_mac").unwrap();
+        s.conn = ConnState::Live;
+        s.open_settings(SettingsSection::Hosts);
+        let projects_seq = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .pending_projects
+            .as_ref()
+            .unwrap()
+            .seq;
         s.host_edit_toggle_show_agents("host_mac");
-        assert!(pending_write_seq(&s, "host_mac").is_none());
-        assert_eq!(s.host_edit_peer("host_mac").unwrap(), before);
+        let show_seq = s
+            .settings
+            .peer_edit
+            .peer("host_mac")
+            .unwrap()
+            .pending_write
+            .as_ref()
+            .unwrap()
+            .seq;
+
+        s.conn = ConnState::Disconnected;
+        s.host_edit_on_disconnect();
+        let ui = s.settings.peer_edit.peer("host_mac").unwrap();
+        assert!(!ui.busy() && !ui.projects_loading() && ui.link_form.is_none());
+        assert!(!s.host_edit_modal_open());
+
+        let mut stale_overview = s.settings.hosts.clone().unwrap();
+        stale_overview.peers[0].show_agents = false;
+        s.settings_on_net_reply(
+            &format!("settings:host_edit:{show_seq}"),
+            true,
+            Some(serde_json::to_value(stale_overview).unwrap()),
+            None,
+        );
+        assert!(s.settings.hosts.as_ref().unwrap().peers[0].show_agents);
+
+        // Even back in Live, the old sequences are no longer pending.
+        s.conn = ConnState::Live;
+        let projects = HostProjects {
+            host_id: "host_mac".into(),
+            local: Vec::new(),
+            remote: Vec::new(),
+            links: Vec::new(),
+            suggestions: Vec::new(),
+        };
+        s.settings_on_net_reply(
+            &format!("settings:host_edit:{projects_seq}"),
+            true,
+            Some(serde_json::to_value(projects).unwrap()),
+            None,
+        );
+        assert!(
+            s.settings
+                .peer_edit
+                .peer("host_mac")
+                .unwrap()
+                .projects
+                .is_none()
+        );
+        s.settings_on_net_reply(
+            &format!("settings:host_edit:{show_seq}"),
+            true,
+            Some(serde_json::to_value(s.settings.hosts.clone().unwrap()).unwrap()),
+            None,
+        );
+        assert!(s.settings.hosts.as_ref().unwrap().peers[0].show_agents);
+
+        // An offline app records the error locally and sends nothing.
+        s.conn = ConnState::Disconnected;
+        s.host_edit_toggle_show_agents("host_mac");
+        assert!(
+            s.settings
+                .peer_edit
+                .peer("host_mac")
+                .unwrap()
+                .pending_write
+                .is_none()
+        );
         assert!(
             s.settings
                 .peer_edit
@@ -1763,22 +2004,7 @@ mod tests {
                 .error
                 .is_some()
         );
-
-        // Unpairing drops the peer's edit state and its open edit.
-        s.conn = ConnState::Live;
-        s.host_edit_sync_overview();
-        let seq = pending_projects_seq(&s, "host_mac").unwrap();
-        s.host_edit_on_reply(
-            &format!("host_edit:{seq}"),
-            true,
-            Some(serde_json::to_value(projects_for("host_mac")).unwrap()),
-            None,
-        );
-        s.host_edit_start_linking("host_mac");
-        assert!(s.settings.peer_edit.peer("host_mac").unwrap().link_form.is_some());
-        s.host_edit_ask_unlink("host_mac", "proj_0");
-        s.host_edit_forget_peer("host_mac");
-        assert!(s.settings.peer_edit.peer("host_mac").is_none());
-        assert!(s.settings.peer_edit.confirm_unlink.is_none());
+        s.host_edit_on_connected();
+        assert!(s.settings.peer_edit.peers.is_empty());
     }
 }

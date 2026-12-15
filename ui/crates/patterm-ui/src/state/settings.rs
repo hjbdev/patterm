@@ -1597,6 +1597,9 @@ impl AppState {
         self.settings.section = section;
         self.settings.mobile_list_open = false;
         self.open_tab(Tab::Settings);
+        if section == SettingsSection::Hosts {
+            self.host_edit_sync_overview();
+        }
     }
 
     /// Phone: open Settings on its section list.
@@ -1612,6 +1615,9 @@ impl AppState {
         self.host_edit_cancel_unlink();
         // As in Vue, opening a page from the results closes the search.
         self.settings.search = TextEdit::new("");
+        if section == SettingsSection::Hosts {
+            self.host_edit_sync_overview();
+        }
     }
 
     /// Clear the rail's search, keeping focus in the field.
@@ -1642,6 +1648,9 @@ impl AppState {
 
     /// Load every page's records once per connection.
     pub fn ensure_settings_loaded(&mut self) {
+        if self.settings.section == SettingsSection::Hosts {
+            self.host_edit_sync_overview();
+        }
         if self.settings.loaded || !self.settings_live() {
             return;
         }

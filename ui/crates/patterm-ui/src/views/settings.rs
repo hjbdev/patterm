@@ -3639,4 +3639,92 @@ mod verification {
         within(&rt, "settings-preset-preset_codex_fast", 1280.0, 800.0);
         within(&rt, "settings-preset-preset_opus_high", 1280.0, 800.0);
     }
+
+    #[test]
+    fn hosts_page_edits_pairs_at_desktop_and_phone_sizes() {
+        use patterm_protocol::hosts::{HostProjects, LinkSuggestion, LinkableProject};
+        for (vw, vh) in [(1280.0, 800.0), (760.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::Hosts);
+            s.conn = crate::state::ConnState::Live;
+            s.host_edit_toggle_peer("host_mac");
+            let projects = HostProjects {
+                host_id: "host_mac".into(),
+                local: vec![
+                    LinkableProject {
+                        id: "proj_0".into(),
+                        name: "project-0".into(),
+                        path: "/src/project-0".into(),
+                        git_remote: Some("git@github.com:example/project-0.git".into()),
+                    },
+                    LinkableProject {
+                        id: "proj_alpha".into(),
+                        name: "alpha".into(),
+                        path: "/src/alpha".into(),
+                        git_remote: Some("git@github.com:example/alpha.git".into()),
+                    },
+                ],
+                remote: vec![
+                    LinkableProject {
+                        id: "remote_0".into(),
+                        name: "project-0".into(),
+                        path: "/remote/project-0".into(),
+                        git_remote: Some("git@github.com:example/project-0.git".into()),
+                    },
+                    LinkableProject {
+                        id: "remote_alpha".into(),
+                        name: "alpha".into(),
+                        path: "/remote/alpha".into(),
+                        git_remote: Some("git@github.com:example/alpha.git".into()),
+                    },
+                ],
+                links: Vec::new(),
+                suggestions: vec![
+                    LinkSuggestion {
+                        project_id: "proj_0".into(),
+                        remote_project_id: "remote_0".into(),
+                    },
+                    LinkSuggestion {
+                        project_id: "proj_alpha".into(),
+                        remote_project_id: "remote_alpha".into(),
+                    },
+                ],
+            };
+            if let Some(ui) = s.settings.peer_edit.peers.get_mut("host_mac") {
+                ui.projects = Some(projects);
+                ui.projects_want_form = false;
+            }
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            within(&rt, "settings-peer-host_mac", vw, vh);
+            within(&rt, "settings-peer-host_mac-show", vw, vh);
+            within(&rt, "settings-peer-host_mac-unpair", vw, vh);
+            within(&rt, "settings-peer-host_mac-links-toggle", vw, vh);
+            within(&rt, "settings-peer-host_mac-links", vw, vh);
+            within(&rt, "settings-peer-host_mac-link-proj_0", vw, vh);
+            within(&rt, "settings-peer-host_mac-unlink-proj_0", vw, vh);
+            within(&rt, "settings-peer-host_mac-suggestion-proj_alpha", vw, vh);
+            within(&rt, "settings-peer-host_mac-suggest-link-proj_alpha", vw, vh);
+            within(&rt, "settings-peer-host_mac-link-start", vw, vh);
+
+            rt.update(|st, _| st.host_edit_start_linking("host_mac"));
+            settle(&mut rt);
+            within(&rt, "settings-peer-host_mac-link-form", vw, vh);
+            within(&rt, "settings-peer-host_mac-link-local-trigger", vw, vh);
+            within(&rt, "settings-peer-host_mac-link-remote-trigger", vw, vh);
+            within(&rt, "settings-peer-host_mac-link-submit", vw, vh);
+            within(&rt, "settings-peer-host_mac-link-cancel", vw, vh);
+
+            rt.update(|st, _| st.host_edit_ask_unlink("host_mac", "proj_0"));
+            settle(&mut rt);
+            within(&rt, "settings-confirm-unlink-dialog", vw, vh);
+            rt.update(|st, _| st.host_edit_cancel_unlink());
+            settle(&mut rt);
+            assert!(find(&rt, "settings-confirm-unlink-dialog").is_none());
+
+            rt.update(|st, _| st.host_edit_toggle_peer("host_laptop"));
+            settle(&mut rt);
+            within(&rt, "settings-peer-host_laptop", vw, vh);
+            assert!(find(&rt, "settings-peer-host_laptop-link-start").is_none());
+        }
+    }
 }

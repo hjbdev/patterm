@@ -1454,6 +1454,7 @@ impl AppState {
                 // The hosts read died with the socket; the next page entry reads them again.
                 self.hosts_requested = false;
                 self.reset_mention_presets();
+                self.host_edit_on_disconnect();
                 self.routines.loading = false;
                 self.bots.loading = false;
                 self.bots.work_log_loading = false;
