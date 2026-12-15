@@ -95,6 +95,7 @@ impl AppState {
 
     pub(super) fn switch_session(&mut self, next: Option<String>) {
         if self.selected_session_id == next {
+            self.ensure_mention_host_data();
             return;
         }
         // Leaving a thread keeps what streamed since the last checkpoint.
@@ -156,6 +157,7 @@ impl AppState {
         self.conversation_status = "idle".into();
         self.expanded_rows.clear();
         self.clear_session_context();
+        self.ensure_mention_host_data();
     }
 
     pub(super) fn mark_delivery_interrupted(&mut self) {
@@ -1261,6 +1263,19 @@ impl AppState {
         }
     }
 
+    /// The paired host the `@` menu's presets and harnesses belong to: the active agent's
+    /// host in a thread, or the chosen project's host in the new-agent composer. `None` is
+    /// this host.
+    pub fn mention_target_host(&self) -> Option<String> {
+        match self.mention_target() {
+            MentionTarget::Hero => self.active_project().and_then(|project| project.host.clone()),
+            MentionTarget::Composer => match self.active_session() {
+                Some(session) => session.host.clone(),
+                None => self.active_project().and_then(|project| project.host.clone()),
+            },
+        }
+    }
+
     fn mention_editor(&self) -> &TextEdit {
         match self.mention_target() {
             MentionTarget::Composer => &self.composer,
@@ -1312,6 +1327,9 @@ impl AppState {
             self.conversation.slash_dismissed_query = None;
             self.conversation.slash_active = 0;
         }
+        if current.is_some() {
+            self.ensure_mention_host_data();
+        }
     }
 
     /// Dismiss the inline `@` mention popup for the current `@query` token.
@@ -1324,8 +1342,9 @@ impl AppState {
     /// harnesses. A preset name that another preset shares (any harness, any case) is sent as
     /// `harness/name`, since spawn_agent needs the harness to tell them apart.
     fn mention_launchers(&self) -> Vec<MentionCandidate> {
-        let installed = self.launch_harnesses();
-        let presets = &self.settings.presets.presets;
+        let host = self.mention_target_host();
+        let installed = self.mention_installed_harnesses(host.as_deref());
+        let presets = self.mention_presets_for(host.as_deref());
         let shared = |index: usize, name: &str| {
             let name = name.to_lowercase();
             presets
@@ -1566,7 +1585,9 @@ impl AppState {
             .iter()
             .any(|p| project.is_none_or(|id| p.project_id == id))
             || self.bots.bots.iter().any(|b| b.enabled && b.process_id.is_some() && !b.remote)
-            || !self.launch_harnesses().is_empty()
+            || !self
+                .mention_installed_harnesses(self.mention_target_host().as_deref())
+                .is_empty()
     }
 
     /// Keyboard handler attached to the composer `TextArea::on_key_preview`: drives Up/Down,

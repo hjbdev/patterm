@@ -214,6 +214,8 @@ pub struct AppState {
     pub(crate) hosts_requested: bool,
     import_notices: import_notices::ImportNotices,
     pub typefaces: typefaces::Typefaces,
+    /// Paired hosts' presets and harnesses for the `@` composer (`state::hosts`).
+    pub(crate) mention_hosts: hosts::MentionPresetsState,
 
     pub messages: Vec<ChatRow>,
     pub expanded_rows: HashSet<String>,
@@ -389,6 +391,7 @@ impl AppState {
             hosts_requested: false,
             import_notices: Default::default(),
             typefaces: Default::default(),
+            mention_hosts: hosts::MentionPresetsState::default(),
             messages: Vec::new(),
             expanded_rows: HashSet::new(),
             conversation_status: "idle".into(),
@@ -675,6 +678,7 @@ impl AppState {
             hosts_requested: false,
             import_notices: Default::default(),
             typefaces: Default::default(),
+            mention_hosts: hosts::MentionPresetsState::demo(),
             messages,
             expanded_rows: HashSet::new(),
             conversation_status: "streaming".into(),
@@ -1020,6 +1024,9 @@ impl AppState {
             Tab::Routines => self.ensure_routines_loaded(),
             Tab::Usage => self.ensure_usage_loaded(),
         }
+        if matches!(tab, Tab::Conversation | Tab::NewConversation) {
+            self.ensure_mention_host_data();
+        }
     }
 
     pub fn open_mobile_tab(&mut self, tab: Tab) {
@@ -1100,6 +1107,7 @@ impl AppState {
         if self.tab == Tab::ProjectPages {
             self.ensure_context_loaded();
         }
+        self.ensure_mention_host_data();
     }
 
     pub fn select_session(&mut self, session_id: &str) {
@@ -1350,6 +1358,7 @@ impl AppState {
                 self.conversation.snapshot_owner = None;
                 self.wire = wire::Windows::default();
                 self.context_invalidate();
+                self.reset_mention_presets();
                 self.conn = ConnState::AuthRequired;
                 self.conn_detail = if detail.is_empty() {
                     "Sign in required".into()
@@ -1378,8 +1387,10 @@ impl AppState {
                 self.workbench_failures = 0;
                 self.retry_at = None;
                 self.workbench_rebind = true;
+                self.reset_mention_presets();
                 self.request_workbench_sync(false);
                 self.settings_on_connected();
+                self.ensure_mention_host_data();
                 self.bots_on_connected();
                 self.routines.loaded = false;
                 self.usage.loaded_days = None;
@@ -1437,6 +1448,7 @@ impl AppState {
                 self.usage.host.refence();
                 // The hosts read died with the socket; the next page entry reads them again.
                 self.hosts_requested = false;
+                self.reset_mention_presets();
                 self.routines.loading = false;
                 self.bots.loading = false;
                 self.bots.work_log_loading = false;
@@ -1566,6 +1578,10 @@ impl AppState {
                 }
                 if id.starts_with("browser:") {
                     self.browser_on_net_reply(&id, ok, result, error);
+                    return;
+                }
+                if id.starts_with("mention_presets:") {
+                    self.on_mention_presets_reply(&id, ok, result, error);
                     return;
                 }
                 if id.starts_with("settings:") {
@@ -1835,6 +1851,7 @@ impl AppState {
     fn clear_demo_state_for_live(&mut self) {
         self.live_hydrated = true;
         self.hosts_requested = false;
+        self.reset_mention_presets();
         self.projects.clear();
         self.sessions.clear();
         self.processes.clear();
@@ -2028,6 +2045,7 @@ impl AppState {
             }
         }
         self.rebind_live_subscriptions();
+        self.ensure_mention_host_data();
     }
 
     /// Resubscribe a reconnect that found no workbench change to apply.

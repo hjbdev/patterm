@@ -11,8 +11,15 @@
 //! still current and that host is connected ([`AppState::host_write_path`]). Nothing here adds
 //! a relay route: requests go to the same paths Vue uses, which the server's allowlist relays.
 
+use std::collections::HashMap;
+
+use patterm_protocol::harnesses::{
+    DefaultPresetIds, HarnessId, HarnessInstallation, HarnessList, HarnessPreset,
+    HarnessPresetSettings, HarnessStatus,
+};
 use patterm_protocol::hosts::{PeerHost, PeerLinkState};
 use rune_kit::{SelectOption, SelectState};
+use serde_json::Value;
 
 use super::{AppState, ConnState, url_encode_component};
 
@@ -146,7 +153,382 @@ pub fn host_from_value(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+/// Paired hosts' presets and installed harnesses for the inline `@` menu.
+///
+/// Local presets stay in `SettingsUiState`; a paired host's are read from that host with
+/// `?host=<name>` and cached by name. Each read carries the epoch in its id, so a reply sent
+/// before a reconnect, a host change or a peer going offline never lands. Nothing here falls
+/// back to this host's presets when a peer is offline or missing.
+#[derive(Default)]
+pub struct MentionPresetsState {
+    epoch: u32,
+    hosts_checked: bool,
+    active_known: bool,
+    /// The mention target's host when presets were last ensured; changing it fences replies
+    /// still owed to the previous target.
+    active_host: Option<String>,
+    hosts: HashMap<String, MentionHostPresets>,
+}
+
+#[derive(Default)]
+struct MentionHostPresets {
+    /// The peer's permanent id when the read was made, so a name reused by another host
+    /// never inherits its presets.
+    bound_id: Option<String>,
+    presets: Option<HarnessPresetSettings>,
+    harnesses: Option<Vec<HarnessInstallation>>,
+    presets_pending: bool,
+    harnesses_pending: bool,
+    presets_failed: bool,
+    harnesses_failed: bool,
+}
+
+impl MentionPresetsState {
+    pub(crate) fn reset(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.hosts_checked = false;
+        self.active_known = false;
+        self.active_host = None;
+        self.hosts.clear();
+    }
+
+    /// Offline demo data for the paired host the demo project runs on. Never used live:
+    /// `clear_demo_state_for_live` resets it.
+    pub(crate) fn demo() -> Self {
+        let harnesses = [HarnessId::Claude, HarnessId::Codex]
+            .into_iter()
+            .map(|harness| HarnessInstallation {
+                id: format!("harness_{}", harness.as_str()),
+                harness,
+                executable_path: format!("/usr/bin/{}", harness.as_str()),
+                version: Some("1.0.0".into()),
+                status: HarnessStatus::Available,
+                discovered_at: "2026-12-08T09:00:00Z".into(),
+                last_checked_at: "2026-12-10T09:00:00Z".into(),
+                capabilities: None,
+            })
+            .collect();
+        let mut defaults = DefaultPresetIds::default();
+        defaults.set(HarnessId::Claude, Some("preset_remote_opus".into()));
+        defaults.set(HarnessId::Codex, Some("preset_remote_fast".into()));
+        let presets = HarnessPresetSettings {
+            presets: vec![
+                HarnessPreset {
+                    id: "preset_remote_opus".into(),
+                    harness: HarnessId::Claude,
+                    name: "Remote Opus".into(),
+                    model: Some("claude-opus-4-6".into()),
+                    reasoning: Some("high".into()),
+                    service_tier: None,
+                    look: None,
+                },
+                HarnessPreset {
+                    id: "preset_remote_fast".into(),
+                    harness: HarnessId::Codex,
+                    name: "Remote Fast".into(),
+                    model: Some("gpt-5.4".into()),
+                    reasoning: Some("low".into()),
+                    service_tier: Some("priority".into()),
+                    look: None,
+                },
+            ],
+            default_preset_id_by_harness: defaults,
+        };
+        let mut hosts = HashMap::new();
+        hosts.insert(
+            "mac-studio".into(),
+            MentionHostPresets {
+                bound_id: Some("host_mac".into()),
+                presets: Some(presets),
+                harnesses: Some(harnesses),
+                ..Default::default()
+            },
+        );
+        Self {
+            epoch: 0,
+            hosts_checked: true,
+            active_known: false,
+            active_host: None,
+            hosts,
+        }
+    }
+}
+
+fn mention_presets_request_id(kind: &str, epoch: u32, host: &str) -> String {
+    format!("mention_presets:{kind}:{epoch}:{host}")
+}
+
+fn parse_mention_presets_request(id: &str) -> Option<(&str, u32, &str)> {
+    let rest = id.strip_prefix("mention_presets:")?;
+    let (kind, rest) = rest.split_once(':')?;
+    let (epoch, host) = rest.split_once(':')?;
+    (!host.is_empty()).then_some((kind, epoch.parse().ok()?, host))
+}
+
 impl AppState {
+    /// Drop in-flight and cached paired-host presets; a reconnect or sign-in change must not
+    /// let an old host's reply land.
+    pub(crate) fn reset_mention_presets(&mut self) {
+        self.mention_hosts.reset();
+    }
+
+    /// Whether a paired host may be read for the `@` menu: known connected, or not listed
+    /// yet while the first `/api/hosts` read is in flight (the relay still refuses a missing
+    /// or offline host, leaving nothing to show).
+    pub(crate) fn mention_host_allowed(&self, host: &str) -> bool {
+        match &self.settings.hosts {
+            Some(overview) => overview
+                .peers
+                .iter()
+                .any(|peer| peer.name == host && peer.link.state == PeerLinkState::Connected),
+            None => true,
+        }
+    }
+
+    fn mention_host_entry(&self, host: &str) -> Option<&MentionHostPresets> {
+        if !self.mention_host_allowed(host) {
+            return None;
+        }
+        let entry = self.mention_hosts.hosts.get(host)?;
+        if let Some(peer) = self
+            .settings
+            .hosts
+            .as_ref()
+            .and_then(|overview| overview.peers.iter().find(|peer| peer.name == host))
+            && entry
+                .bound_id
+                .as_ref()
+                .is_some_and(|bound| bound != &peer.host_id)
+        {
+            return None;
+        }
+        Some(entry)
+    }
+
+    /// The presets the `@` menu offers on the mention target's host: this host's saved
+    /// presets, or a connected paired host's loaded presets. Never this host's for a peer.
+    pub(crate) fn mention_presets_for(&self, host: Option<&str>) -> &[HarnessPreset] {
+        match host {
+            None => &self.settings.presets.presets,
+            Some(host) => self
+                .mention_host_entry(host)
+                .and_then(|entry| entry.presets.as_ref())
+                .map_or(&[], |settings| settings.presets.as_slice()),
+        }
+    }
+
+    /// Installed harnesses on the mention target's host. A paired host's come only from that
+    /// host's `/api/harnesses?host=`, never from this host's discovery.
+    pub(crate) fn mention_installed_harnesses(&self, host: Option<&str>) -> Vec<HarnessId> {
+        match host {
+            None => self.launch_harnesses(),
+            Some(host) => {
+                let Some(harnesses) = self
+                    .mention_host_entry(host)
+                    .and_then(|entry| entry.harnesses.as_deref())
+                else {
+                    return Vec::new();
+                };
+                HarnessId::ALL
+                    .into_iter()
+                    .filter(|id| {
+                        harnesses.iter().any(|installation| {
+                            installation.harness == *id
+                                && installation.status == HarnessStatus::Available
+                        })
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Read the mention target host's presets and harnesses when live and missing. A local
+    /// target keeps the launch menu's existing settings reads.
+    pub(crate) fn ensure_mention_host_data(&mut self) {
+        let target = self.mention_target_host();
+        let changed = self.mention_hosts.active_known
+            && self.mention_hosts.active_host != target;
+        if !self.mention_hosts.active_known || changed {
+            self.mention_hosts.active_known = true;
+            self.mention_hosts.active_host = target.clone();
+            if changed {
+                self.invalidate_mention_requests();
+            }
+        }
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let Some(host) = target else {
+            return;
+        };
+        if !self.mention_hosts.hosts_checked {
+            self.ensure_hosts_loaded();
+        }
+        if !self.mention_host_allowed(&host) {
+            self.remove_mention_host(&host);
+            return;
+        }
+        let Some(net) = self.net.clone() else {
+            return;
+        };
+        let bound = self
+            .settings
+            .hosts
+            .as_ref()
+            .and_then(|overview| overview.peers.iter().find(|peer| peer.name == host))
+            .map(|peer| peer.host_id.clone());
+        let epoch = self.mention_hosts.epoch;
+        let mut want_presets = false;
+        let mut want_harnesses = false;
+        {
+            let entry = self.mention_hosts.hosts.entry(host.clone()).or_default();
+            if entry.bound_id.is_none() {
+                entry.bound_id = bound;
+            }
+            if entry.presets.is_none() && !entry.presets_pending && !entry.presets_failed {
+                entry.presets_pending = true;
+                want_presets = true;
+            }
+            if entry.harnesses.is_none() && !entry.harnesses_pending && !entry.harnesses_failed {
+                entry.harnesses_pending = true;
+                want_harnesses = true;
+            }
+        }
+        if want_presets {
+            net.send(crate::net::NetCommand::HttpGet {
+                id: mention_presets_request_id("presets", epoch, &host),
+                path: on_host("/api/settings/harness-presets", Some(&host)),
+            });
+        }
+        if want_harnesses {
+            net.send(crate::net::NetCommand::HttpGet {
+                id: mention_presets_request_id("harnesses", epoch, &host),
+                path: on_host("/api/harnesses", Some(&host)),
+            });
+        }
+    }
+
+    /// Bind or drop cached paired-host presets after `/api/hosts` names the peers: a peer
+    /// that went offline, went missing or was replaced under the same name loses its cache
+    /// and any reply still owed. Unchanged connected hosts keep their loaded data.
+    pub(crate) fn mention_presets_observe_hosts(&mut self) {
+        let Some(overview) = self.settings.hosts.as_ref() else {
+            return;
+        };
+        let connected: HashMap<&str, &str> = overview
+            .peers
+            .iter()
+            .filter(|peer| peer.link.state == PeerLinkState::Connected)
+            .map(|peer| (peer.name.as_str(), peer.host_id.as_str()))
+            .collect();
+        let mut remove = Vec::new();
+        for (name, entry) in self.mention_hosts.hosts.iter_mut() {
+            match connected.get(name.as_str()) {
+                None => remove.push(name.clone()),
+                Some(id) => match &entry.bound_id {
+                    Some(bound) if bound != *id => remove.push(name.clone()),
+                    None => entry.bound_id = Some((*id).to_owned()),
+                    _ => {}
+                },
+            }
+        }
+        if remove.is_empty() {
+            return;
+        }
+        for name in remove {
+            self.mention_hosts.hosts.remove(&name);
+        }
+        self.invalidate_mention_requests();
+    }
+
+    fn remove_mention_host(&mut self, host: &str) {
+        if self.mention_hosts.hosts.remove(host).is_some() {
+            self.invalidate_mention_requests();
+        }
+    }
+
+    fn invalidate_mention_requests(&mut self) {
+        self.mention_hosts.epoch = self.mention_hosts.epoch.wrapping_add(1);
+        for entry in self.mention_hosts.hosts.values_mut() {
+            entry.presets_pending = false;
+            entry.harnesses_pending = false;
+        }
+    }
+
+    /// A `mention_presets:` read answered. Replies from before a reconnect, host change or
+    /// peer invalidation are dropped, and failures leave no local fallback.
+    pub(crate) fn on_mention_presets_reply(
+        &mut self,
+        id: &str,
+        ok: bool,
+        result: Option<Value>,
+        _error: Option<String>,
+    ) {
+        if self.conn != ConnState::Live {
+            return;
+        }
+        let Some((kind, epoch, host)) = parse_mention_presets_request(id) else {
+            return;
+        };
+        if epoch != self.mention_hosts.epoch {
+            return;
+        }
+        if !self.mention_host_allowed(host) {
+            self.remove_mention_host(host);
+            return;
+        }
+        let bound = self
+            .settings
+            .hosts
+            .as_ref()
+            .and_then(|overview| overview.peers.iter().find(|peer| peer.name == host))
+            .map(|peer| peer.host_id.clone());
+        let Some(entry) = self.mention_hosts.hosts.get_mut(host) else {
+            return;
+        };
+        if let Some(bound) = bound {
+            if entry.bound_id.as_ref().is_some_and(|old| old != &bound) {
+                return;
+            }
+            entry.bound_id.get_or_insert(bound);
+        }
+        let payload = result.filter(|_| ok);
+        match kind {
+            "presets" => {
+                entry.presets_pending = false;
+                let parsed = payload.and_then(|value| {
+                    serde_json::from_value::<HarnessPresetSettings>(value).ok()
+                });
+                if let Some(settings) = parsed {
+                    entry.presets = Some(settings);
+                    entry.presets_failed = false;
+                } else {
+                    entry.presets = None;
+                    entry.presets_failed = true;
+                }
+            }
+            "harnesses" => {
+                entry.harnesses_pending = false;
+                let parsed = payload.and_then(|value| {
+                    serde_json::from_value::<HarnessList>(value.clone())
+                        .ok()
+                        .map(|list| list.harnesses)
+                        .or_else(|| {
+                            serde_json::from_value::<Vec<HarnessInstallation>>(value).ok()
+                        })
+                });
+                if let Some(harnesses) = parsed {
+                    entry.harnesses = Some(harnesses);
+                    entry.harnesses_failed = false;
+                } else {
+                    entry.harnesses = None;
+                    entry.harnesses_failed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Read the paired hosts again, for a page that offers a host picker: on entering it, on
     /// a reconnect and on the `settings` topic, as Vue's `loadHosts`. Link states change, so a
     /// page never relies on a list read earlier. One read at a time.
@@ -167,23 +549,38 @@ impl AppState {
     /// page's chosen host to its `host_id`, voiding pins if the name now names another host.
     pub(crate) fn hosts_on_reply(&mut self) {
         self.hosts_requested = false;
+        self.mention_hosts.hosts_checked = true;
         let Some(peers) = self.settings.hosts.as_ref().map(|h| h.peers.clone()) else {
             return;
         };
         for scope in [&mut self.usage.host, &mut self.routines.host, &mut self.settings.host] {
             scope.observe(&peers);
         }
+        self.mention_presets_observe_hosts();
+        self.ensure_mention_host_data();
     }
 
     /// A `settings` change (pairing, renames, link changes): pages showing a host picker
-    /// read the hosts again. Settings reads them itself.
+    /// read the hosts again. Settings reads them itself. The composer's `@` menu also reloads
+    /// the hosts before trusting a paired host's cached presets.
     pub(crate) fn hosts_on_data_changed(&mut self, payload: &serde_json::Value) {
         let settings = payload
             .get("topics")
             .and_then(|t| t.as_array())
             .is_some_and(|t| t.iter().any(|t| t == "settings"));
-        if settings && matches!(self.tab, super::Tab::Usage | super::Tab::Routines) {
+        if !settings {
+            return;
+        }
+        self.mention_hosts.hosts_checked = false;
+        if matches!(
+            self.tab,
+            super::Tab::Usage
+                | super::Tab::Routines
+                | super::Tab::Conversation
+                | super::Tab::NewConversation
+        ) {
             self.ensure_hosts_loaded();
+            self.ensure_mention_host_data();
         }
     }
 
@@ -233,5 +630,385 @@ impl AppState {
             Some(h) if self.host_connected(list, h) => Some(on_host(path, Some(h))),
             Some(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::conversation::{MentionKind, outgoing_text};
+    use crate::state::{ProjectEntry, SessionEntry, Tab};
+    use patterm_protocol::projects::ProjectKind;
+    use rune::TextEdit;
+    use serde_json::json;
+
+    fn hosts(peers: &[(&str, &str, &str)]) -> patterm_protocol::hosts::HostOverview {
+        serde_json::from_value(json!({
+            "self": { "host_id": "h_me", "name": "desk" },
+            "accepts_pairing": false,
+            "pairing_blocked": null,
+            "password_set": false,
+            "peers": peers
+                .iter()
+                .map(|(id, name, state)| json!({
+                    "host_id": id,
+                    "name": name,
+                    "direction": "outbound",
+                    "url": null,
+                    "grant_id": null,
+                    "show_agents": true,
+                    "created_at": "2026-12-01T00:00:00Z",
+                    "last_connected_at": null,
+                    "last_error": null,
+                    "link": { "state": state, "error": null, "since": "2026-12-01T00:00:00Z" },
+                    "projects": [],
+                }))
+                .collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    fn presets_json(entries: &[(&str, &str, &str)]) -> Value {
+        json!({
+            "presets": entries
+                .iter()
+                .map(|(id, harness, name)| json!({
+                    "id": id,
+                    "harness": harness,
+                    "name": name,
+                    "model": null,
+                    "reasoning": null,
+                    "serviceTier": null,
+                    "look": null,
+                }))
+                .collect::<Vec<_>>(),
+            "defaultPresetIdByHarness": {},
+        })
+    }
+
+    fn harnesses_json(entries: &[(&str, &str)]) -> Value {
+        json!({
+            "harnesses": entries
+                .iter()
+                .map(|(harness, status)| json!({
+                    "id": format!("h_{harness}"),
+                    "harness": harness,
+                    "executablePath": format!("/usr/bin/{harness}"),
+                    "version": "1.0.0",
+                    "status": status,
+                    "discoveredAt": "2026-12-01T00:00:00Z",
+                    "lastCheckedAt": "2026-12-01T00:00:00Z",
+                }))
+                .collect::<Vec<_>>(),
+        })
+    }
+
+    fn begin(s: &mut AppState, host: &str) {
+        let bound = s
+            .settings
+            .hosts
+            .as_ref()
+            .and_then(|overview| overview.peers.iter().find(|peer| peer.name == host))
+            .map(|peer| peer.host_id.clone());
+        s.mention_hosts.hosts.insert(
+            host.to_owned(),
+            MentionHostPresets {
+                bound_id: bound,
+                ..Default::default()
+            },
+        );
+    }
+
+    fn deliver(s: &mut AppState, host: &str, kind: &str, ok: bool, result: Option<Value>) {
+        let id = mention_presets_request_id(kind, s.mention_hosts.epoch, host);
+        s.on_mention_presets_reply(&id, ok, result, None);
+    }
+
+    fn type_at(s: &mut AppState, hero: bool) {
+        if hero {
+            s.tab = Tab::NewConversation;
+            s.shell.new_agent_open = false;
+            s.shell.launch_prompt = TextEdit::new("@");
+            s.shell.launch_prompt.anchor = 1;
+            s.shell.launch_prompt.focus = 1;
+        } else {
+            s.tab = Tab::Conversation;
+            s.composer = TextEdit::new("@");
+            s.composer.anchor = 1;
+            s.composer.focus = 1;
+        }
+        s.on_composer_changed();
+    }
+
+    fn remote_preset(id: &str, harness: &str, name: &str) -> Value {
+        presets_json(&[(id, harness, name)])
+    }
+
+    #[test]
+    fn remote_thread_uses_paired_presets_and_keeps_same_name_local_preset_distinct() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.settings.hosts = Some(hosts(&[("host_mac", "mac-studio", "connected")]));
+        s.reset_mention_presets();
+        begin(&mut s, "mac-studio");
+        deliver(
+            &mut s,
+            "mac-studio",
+            "presets",
+            true,
+            Some(presets_json(&[
+                ("remote_opus", "claude", "Opus deep"),
+                ("remote_fast", "codex", "Fast"),
+            ])),
+        );
+        deliver(
+            &mut s,
+            "mac-studio",
+            "harnesses",
+            true,
+            Some(harnesses_json(&[("claude", "available"), ("codex", "missing")])),
+        );
+
+        s.select_session("sess_mobile");
+        type_at(&mut s, false);
+        let candidates = s.mention_candidates();
+        let remote_opus = candidates
+            .iter()
+            .find(|c| c.name == "Opus deep")
+            .expect("paired host preset is offered");
+        assert_eq!(remote_opus.id, "preset:remote_opus", "not this host's same-name preset");
+        assert_eq!(remote_opus.token, "[patterm_preset:Opus deep]");
+        assert_eq!(remote_opus.detail.as_deref(), Some("Claude preset"));
+        assert!(
+            !candidates.iter().any(|c| c.name == "Fast"),
+            "a preset on a harness missing on the paired host is hidden"
+        );
+        let launchers: Vec<_> = candidates
+            .iter()
+            .filter(|c| c.kind.group() == 3)
+            .collect();
+        assert!(launchers.iter().any(|c| c.token == "[patterm_harness:claude]"));
+        assert!(!launchers.iter().any(|c| c.token == "[patterm_harness:codex]"));
+
+        let selected = remote_opus.clone();
+        s.complete_mention(&selected.token, &selected.label);
+        assert_eq!(outgoing_text(&s.composer), "[patterm_preset:Opus deep]");
+        let chip = s.mention_chip(&selected.token).expect("launch chip");
+        assert_eq!(chip.name, "Opus deep");
+        assert_eq!(chip.tone, crate::state::conversation::ChipTone::Launch);
+
+        s.select_session("sess_rune_spike");
+        type_at(&mut s, false);
+        let local_opus = s
+            .mention_candidates()
+            .into_iter()
+            .find(|c| c.name == "Opus deep")
+            .expect("local preset");
+        assert_eq!(local_opus.id, "preset:preset_opus_high");
+        assert_eq!(local_opus.token, "[patterm_preset:Opus deep]");
+    }
+
+    #[test]
+    fn new_agent_composer_uses_target_host_and_never_falls_back_when_offline_or_missing() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.settings.hosts = Some(hosts(&[("host_mac", "mac-studio", "connected")]));
+        s.reset_mention_presets();
+        begin(&mut s, "mac-studio");
+        deliver(
+            &mut s,
+            "mac-studio",
+            "presets",
+            true,
+            Some(remote_preset("remote_opus", "claude", "Remote Opus")),
+        );
+        deliver(
+            &mut s,
+            "mac-studio",
+            "harnesses",
+            true,
+            Some(harnesses_json(&[("claude", "available")])),
+        );
+
+        s.selected_project_id = Some("proj_rune".into());
+        type_at(&mut s, true);
+        let candidates = s.mention_candidates();
+        assert!(candidates.iter().any(|c| c.id == "preset:remote_opus"));
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.token == "[patterm_harness:claude]")
+        );
+
+        // Offline peer: no cached paired presets and no local fallback.
+        s.settings.hosts = Some(hosts(&[("host_mac", "mac-studio", "offline")]));
+        type_at(&mut s, true);
+        let candidates = s.mention_candidates();
+        assert!(
+            candidates
+                .iter()
+                .all(|c| !matches!(c.kind, MentionKind::Preset(_) | MentionKind::Launcher(_))),
+            "an offline paired host offers no launchers: {candidates:?}"
+        );
+
+        // Missing peer under this name.
+        s.settings.hosts = Some(hosts(&[("host_other", "other", "connected")]));
+        type_at(&mut s, true);
+        let candidates = s.mention_candidates();
+        assert!(
+            candidates
+                .iter()
+                .all(|c| !matches!(c.kind, MentionKind::Preset(_) | MentionKind::Launcher(_)))
+        );
+
+        // A failed read on a connected peer offers no local fallback either.
+        s.settings.hosts = Some(hosts(&[("host_mac", "mac-studio", "connected")]));
+        s.reset_mention_presets();
+        begin(&mut s, "mac-studio");
+        deliver(&mut s, "mac-studio", "presets", false, None);
+        deliver(&mut s, "mac-studio", "harnesses", false, None);
+        type_at(&mut s, true);
+        let candidates = s.mention_candidates();
+        assert!(
+            candidates
+                .iter()
+                .all(|c| !matches!(c.kind, MentionKind::Preset(_) | MentionKind::Launcher(_))),
+            "peer failure must not read local presets: {candidates:?}"
+        );
+
+        // This host's project keeps this host's presets.
+        s.selected_project_id = Some("proj_patterm".into());
+        type_at(&mut s, true);
+        let candidates = s.mention_candidates();
+        assert!(candidates.iter().any(|c| c.id == "preset:preset_opus_high"));
+    }
+
+    #[test]
+    fn stale_replies_after_reconnect_host_change_and_switch_are_dropped() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.settings.hosts = Some(hosts(&[
+            ("host_mac", "mac-studio", "connected"),
+            ("host_work", "work", "connected"),
+        ]));
+        s.reset_mention_presets();
+        begin(&mut s, "mac-studio");
+        begin(&mut s, "work");
+        let stale_mac = mention_presets_request_id("presets", s.mention_hosts.epoch, "mac-studio");
+
+        // A reconnect fences everything read before it, even for the same host.
+        s.reset_mention_presets();
+        begin(&mut s, "mac-studio");
+        begin(&mut s, "work");
+        s.on_mention_presets_reply(
+            &stale_mac,
+            true,
+            Some(remote_preset("stale_mac", "claude", "Stale Mac")),
+            None,
+        );
+        assert!(s.mention_hosts.hosts["mac-studio"].presets.is_none());
+
+        deliver(
+            &mut s,
+            "mac-studio",
+            "presets",
+            true,
+            Some(remote_preset("fresh_mac", "claude", "Fresh Mac")),
+        );
+        deliver(
+            &mut s,
+            "mac-studio",
+            "harnesses",
+            true,
+            Some(harnesses_json(&[("claude", "available")])),
+        );
+        deliver(
+            &mut s,
+            "work",
+            "presets",
+            true,
+            Some(remote_preset("fresh_work", "claude", "Fresh Work")),
+        );
+        deliver(
+            &mut s,
+            "work",
+            "harnesses",
+            true,
+            Some(harnesses_json(&[("claude", "available")])),
+        );
+
+        // Switching to a local thread never shows the paired host's presets.
+        s.select_session("sess_rune_spike");
+        type_at(&mut s, false);
+        let local = s.mention_candidates();
+        assert!(local.iter().all(|c| c.name != "Fresh Mac"));
+        assert!(local.iter().any(|c| c.id == "preset:preset_opus_high"));
+
+        // Switching remote threads keeps each host's cached presets apart.
+        s.projects.push(ProjectEntry {
+            id: "work:proj_w".into(),
+            name: "Work".into(),
+            path: "/w".into(),
+            kind: ProjectKind::Workspace,
+            host: Some("work".into()),
+            logo: None,
+        });
+        s.sessions.push(SessionEntry {
+            id: "work:sess_w".into(),
+            project_id: "work:proj_w".into(),
+            title: "Work thread".into(),
+            process_id: "work:agent_w".into(),
+            status: "running".into(),
+            activity: "working".into(),
+            harness: "claude".into(),
+            model: None,
+            host: Some("work".into()),
+            status_label: None,
+            asking: None,
+            close_request: None,
+            snooze: None,
+            parent_id: None,
+            activity_at: None,
+            goal: None,
+        });
+        s.select_session("work:sess_w");
+        type_at(&mut s, false);
+        let work = s.mention_candidates();
+        assert!(work.iter().any(|c| c.name == "Fresh Work"));
+        assert!(work.iter().all(|c| c.name != "Fresh Mac"));
+
+        // Switching the target fences replies still owed to the previous target.
+        let switched = mention_presets_request_id("presets", s.mention_hosts.epoch, "mac-studio");
+        s.select_session("sess_rune_spike");
+        type_at(&mut s, false);
+        s.on_mention_presets_reply(
+            &switched,
+            true,
+            Some(remote_preset("late_mac", "claude", "Late Mac")),
+            None,
+        );
+        assert_eq!(
+            s.mention_hosts.hosts["mac-studio"].presets.as_ref().unwrap().presets[0].name,
+            "Fresh Mac"
+        );
+
+        // A host re-paired under the same name voids its cached presets and owed reply.
+        s.select_session("work:sess_w");
+        type_at(&mut s, false);
+        let owed = mention_presets_request_id("presets", s.mention_hosts.epoch, "work");
+        s.settings.hosts = Some(hosts(&[
+            ("host_mac", "mac-studio", "connected"),
+            ("host_work_new", "work", "connected"),
+        ]));
+        s.hosts_on_reply();
+        assert!(s.mention_hosts.hosts.get("work").is_none());
+        begin(&mut s, "work");
+        s.on_mention_presets_reply(
+            &owed,
+            true,
+            Some(remote_preset("owed_work", "claude", "Owed Work")),
+            None,
+        );
+        assert!(s.mention_hosts.hosts["work"].presets.is_none());
     }
 }

@@ -2678,6 +2678,7 @@ impl AppState {
             crate::history::push_detail();
         }
         self.shell.mobile_section = MobileSection::Threads;
+        self.ensure_mention_host_data();
     }
 
     /// The agent CLIs the HarnessFan offers, in `claude, codex, opencode, agy` order: the
