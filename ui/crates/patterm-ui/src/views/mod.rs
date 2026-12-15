@@ -142,7 +142,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     use crate::state::shell::Feedback;
     let notice = match &s.shell.feedback {
         Some((Feedback::LinkCopied, _)) => Some(("Link copied", &icons::CHECK)),
-        Some((Feedback::ImportFailed(notice), _)) => Some((notice.as_str(), &icons::ALERT_TRIANGLE)),
+        Some((Feedback::ImportFailed(notice), _))
+        | Some((Feedback::ActionFailed(notice), _)) => {
+            Some((notice.as_str(), &icons::ALERT_TRIANGLE))
+        }
         Some((Feedback::PasteTooLarge, _)) => {
             Some(("That image is too large to paste", &icons::ALERT_TRIANGLE))
         }
@@ -151,7 +154,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     };
     if let Some((label, glyph)) = notice {
         let c = theme::c();
-        let failed = matches!(s.shell.feedback, Some((Feedback::ImportFailed(_), _)));
+        let failed = matches!(
+            s.shell.feedback,
+            Some((Feedback::ImportFailed(_) | Feedback::ActionFailed(_), _))
+        );
         layer.push(motion::reveal(
             row().key(format!("feedback-{label}"))
                 .pin(None, Some(cx.safe_area()[0] + 12.0), Some(cx.safe_area()[1] + 16.0), None)

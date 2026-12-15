@@ -50,24 +50,7 @@ pub fn view(s: &AppState, k: &Kit, window_w: f32, layer: &mut Vec<El>) -> El {
             .child(scroll_list(agents_list(s))),
         SidebarMode::Bots => panel.child(bots_header()).child(scroll_list(bots_list(s))),
     };
-    let panel = panel.child(footer(s));
-    match s.shell.sidebar_menu.as_ref() {
-        Some(menu) if menu.drawer => {
-            // A touch long-press on an Android tablet's docked sidebar gets the same bottom
-            // drawer as the phone shell.
-            if let Some(sheet) = sidebar_menu_sheet(s, s.sheet_bottom_inset()) {
-                layer.push(sheet);
-            }
-            panel
-        }
-        Some(menu) => {
-            // The point-anchored menu mounts in the window overlay layer; its focus return
-            // targets the row itself, so no zero-height trigger can shift the sidebar.
-            let _ = desktop_context_menu(s, menu, k, layer);
-            panel
-        }
-        None => panel,
-    }
+    panel.child(footer(s))
 }
 
 /// `WorkbenchSidebar.vue`'s resize handle on the sidebar's right edge: drag it, step it with
@@ -398,6 +381,17 @@ fn project_menu(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 /// `ProjectSnoozeDialog.vue`) into the window's overlay layer.
 pub fn mount_project_dialogs(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     let c = theme::c();
+    // Row context menus mount over the whole window so process rows in the terminal drawer
+    // work even while the sidebar is collapsed. Phones mount their drawer as a root child.
+    if let Some(menu) = s.shell.sidebar_menu.as_ref() {
+        if menu.drawer {
+            if !mobile && let Some(sheet) = sidebar_menu_sheet(s, s.sheet_bottom_inset()) {
+                layer.push(sheet);
+            }
+        } else {
+            let _ = desktop_context_menu(s, menu, k, layer);
+        }
+    }
     let Some(action) = s.shell.project_action.as_ref() else {
         if let Some(message) = &s.shell.wake_error {
             components::modal_dialog(
@@ -836,7 +830,7 @@ fn agent_snooze_dialog(
             k,
         ))
         .child(components::forms::compact_primary_button(
-            "Snooze",
+            if form.busy { "Snoozing…" } else { "Snooze" },
             form.busy,
             |st: &mut AppState| st.submit_sidebar_agent_snooze(),
             k,
@@ -914,7 +908,7 @@ fn agent_timer_dialog(
             k,
         ))
         .child(components::forms::compact_primary_button(
-            "Set timer",
+            if form.busy { "Setting timer…" } else { "Set timer" },
             form.busy || !valid,
             |st: &mut AppState| st.submit_sidebar_agent_timer(),
             k,
@@ -2902,6 +2896,182 @@ mod tests {
     }
 
     #[test]
+    fn desktop_terminal_drawer_process_tabs_open_the_process_menu() {
+        use crate::state::shell::ConfirmAction;
+
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.shell.terminal_drawer_open = true;
+        state.shell.sidebar_collapsed = true;
+        state.selected_pty_id = None;
+        let clipboard = rune::clipboard::memory();
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(false, 1.0));
+        rt.use_clipboard(&clipboard);
+        rt.on_key = Some(crate::app_on_key);
+        settle(&mut rt);
+        assert!(find(&rt, "sidebar-panel").is_none(), "sidebar is collapsed; the drawer is elsewhere");
+
+        right_click(&mut rt, "term-drawer-tab-proc_watch");
+        assert!(rt.state.shell.sidebar_menu.is_some());
+        for key in [
+            "sb-ctx-rename",
+            "sb-ctx-open-page",
+            "sb-ctx-copy-id",
+            "sb-ctx-close",
+        ] {
+            assert!(find(&rt, key).is_some(), "{key} in the process menu");
+        }
+        tap(&mut rt, "sb-ctx-open-page");
+        assert_eq!(rt.state.selected_pty_id.as_deref(), Some("pty_1"));
+        assert_eq!(rt.state.tab, Tab::Terminal);
+        assert!(rt.state.shell.sidebar_menu.is_none());
+
+        rt.update(|s, _| {
+            s.open_tab(Tab::Conversation);
+            s.shell.terminal_drawer_open = true;
+        });
+        settle(&mut rt);
+        right_click(&mut rt, "term-drawer-tab-proc_watch");
+        tap(&mut rt, "sb-ctx-copy-id");
+        assert_eq!(clipboard.text().unwrap().as_str(), "proc_watch");
+        right_click(&mut rt, "term-drawer-tab-proc_shell");
+        tap(&mut rt, "sb-ctx-close");
+        match &rt.state.shell.confirm {
+            Some(crate::state::shell::ConfirmDialog {
+                action: ConfirmAction::CloseProcess { process_id, .. },
+                ..
+            }) => assert_eq!(process_id, "proc_shell"),
+            other => panic!("expected process close confirmation, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn live_sidebar_action_refusal_and_unknown_delivery_stay_visible() {
+        use crate::state::shell::{Feedback, ProjectAction};
+        use crate::state::ConnState;
+
+        let mut state = AppState::demo();
+        state.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        state.conn = ConnState::Live;
+        state.tab = Tab::Conversation;
+        state.shell.sidebar_mode = SidebarMode::Projects;
+        state.nav.sidebar.folded_families.insert("sess_rune_spike".into());
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(false, 1.0));
+        rt.on_key = Some(crate::app_on_key);
+        settle(&mut rt);
+
+        right_click(&mut rt, "sess-sess_review");
+        tap(&mut rt, "sb-ctx-timer");
+        assert!(find(&rt, "agent-timer-duration").is_some());
+        rt.update(|s, _| {
+            if let Some(ProjectAction::AgentTimer(form)) = s.shell.project_action.as_mut() {
+                form.duration.replace_text("5m");
+                form.message.replace_text("Check the build");
+            }
+        });
+        settle(&mut rt);
+        rt.state.submit_sidebar_agent_timer();
+        settle(&mut rt);
+        assert!(find(&rt, "agent-timer-duration").is_some(), "the prompt stays while sending");
+        let token = match rt.state.shell.project_action.as_ref() {
+            Some(ProjectAction::AgentTimer(form)) => form.attempt.expect("timer token"),
+            other => panic!("expected timer dialog, got {:?}", other.is_some()),
+        };
+        rt.update(|s, tx| {
+            s.on_net_event(
+                crate::net::NetEvent::RpcReply {
+                    id: format!("{}timer:{token}", crate::state::shell::SIDEBAR_ACTION_ID),
+                    ok: false,
+                    result: None,
+                    error: Some("Only a running agent can be snoozed".into()),
+                },
+                tx,
+            );
+        });
+        settle(&mut rt);
+        assert!(find(&rt, "agent-timer-duration").is_some(), "a refusal keeps the prompt open");
+        assert!(
+            rt.elements().iter().any(|e| e.text.as_deref() == Some("Only a running agent can be snoozed")),
+            "the server's refusal is shown in the dialog"
+        );
+        assert!(matches!(rt.state.shell.project_action, Some(ProjectAction::AgentTimer(_))));
+
+        rt.update(|s, _| {
+            if let Some(ProjectAction::AgentTimer(form)) = s.shell.project_action.as_mut() {
+                form.duration.replace_text("5m");
+            }
+        });
+        settle(&mut rt);
+        rt.state.submit_sidebar_agent_timer();
+        settle(&mut rt);
+        let token = match rt.state.shell.project_action.as_ref() {
+            Some(ProjectAction::AgentTimer(form)) => form.attempt.expect("second timer token"),
+            _ => panic!("timer dialog should still be open"),
+        };
+        rt.update(|s, tx| {
+            s.on_net_event(
+                crate::net::NetEvent::RpcReply {
+                    id: format!("{}timer:{token}", crate::state::shell::SIDEBAR_ACTION_ID),
+                    ok: false,
+                    result: None,
+                    error: Some("Connection lost. Delivery unknown. Check before retrying.".into()),
+                },
+                tx,
+            );
+        });
+        settle(&mut rt);
+        assert!(find(&rt, "agent-timer-duration").is_some());
+        assert!(matches!(
+            rt.state.shell.project_action.as_ref(),
+            Some(ProjectAction::AgentTimer(form))
+                if form.error.as_deref().unwrap_or("").contains("Delivery unknown")
+        ));
+        assert!(matches!(
+            rt.state.shell.feedback,
+            Some((Feedback::ActionFailed(ref message), _)) if message.contains("Delivery unknown")
+        ));
+        assert!(
+            rt.elements().iter().any(|e| e
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("Delivery unknown. Check whether the timer was set"))),
+            "unknown delivery also shows a window alert"
+        );
+        rt.state.close_project_action();
+        settle(&mut rt);
+
+        // Disconnecting with a snooze in flight clears stale dialogs/menus and reports unknown.
+        right_click(&mut rt, "sess-sess_review");
+        tap(&mut rt, "sb-ctx-snooze");
+        if let Some(ProjectAction::AgentSnooze(form)) = rt.state.shell.project_action.as_mut() {
+            form.reminder.replace_text("After lunch");
+        }
+        settle(&mut rt);
+        rt.state.submit_sidebar_agent_snooze();
+        settle(&mut rt);
+        rt.update(|s, tx| {
+            s.on_net_event(
+                crate::net::NetEvent::Disconnected {
+                    reason: "Connection closed".into(),
+                },
+                tx,
+            );
+        });
+        settle(&mut rt);
+        assert!(rt.state.shell.project_action.is_none());
+        assert!(rt.state.shell.sidebar_menu.is_none());
+        assert!(rt.state.shell.confirm.is_none());
+        assert!(matches!(
+            rt.state.shell.feedback,
+            Some((Feedback::ActionFailed(ref message), _))
+                if message.contains("Delivery unknown. Check whether the agent was snoozed")
+        ));
+    }
+
+    #[test]
     fn project_context_menu_hides_threads_and_copies_the_path() {
         let mut state = AppState::demo();
         state.tab = Tab::Conversation;
@@ -3509,6 +3679,7 @@ pub(super) enum SidebarMenuActionKind {
     Snooze,
     Wake,
     Timer,
+    OpenFullPage,
     ToggleMembers,
     CopyProcessId,
     Close,
@@ -3647,6 +3818,13 @@ pub(super) fn sidebar_menu_actions(s: &AppState, menu: &SidebarContextMenu) -> V
                 &icons::PENCIL,
                 SidebarMenuActionKind::Rename,
             ));
+            actions.push(sidebar_menu_action(
+                target,
+                "sb-ctx-open-page",
+                "Open full page",
+                &icons::MAXIMIZE_2,
+                SidebarMenuActionKind::OpenFullPage,
+            ));
             let mut copy = sidebar_menu_action(
                 target,
                 "sb-ctx-copy-id",
@@ -3783,6 +3961,16 @@ pub(super) fn apply_sidebar_menu_action(
         SidebarMenuActionKind::Timer => {
             st.open_sidebar_agent_timer(target);
         }
+        SidebarMenuActionKind::OpenFullPage => {
+            if let SidebarMenuTarget::Process { .. } = &target
+                && let Some(process) = st.sidebar_target_process(&target)
+            {
+                let pty = process.pty_process_id.clone();
+                if !pty.is_empty() {
+                    st.select_pty(&pty);
+                }
+            }
+        }
         SidebarMenuActionKind::ToggleMembers => {
             if let SidebarMenuTarget::Session { session_id, .. } = &target {
                 st.toggle_family(session_id);
@@ -3855,7 +4043,7 @@ pub(super) fn apply_sidebar_menu_action(
 fn sidebar_menu_focus_key(target: &SidebarMenuTarget) -> String {
     match target {
         SidebarMenuTarget::Session { session_id, .. } => format!("sess-{session_id}"),
-        SidebarMenuTarget::Process { process_id, .. } => format!("m-term-{process_id}"),
+        SidebarMenuTarget::Process { process_id, .. } => format!("term-drawer-tab-{process_id}"),
         SidebarMenuTarget::Project { .. } => "sb-proj-toggle".into(),
     }
 }

@@ -33,6 +33,7 @@ pub fn view(s: &AppState) -> El {
             let selected = active.is_some_and(|a| a.id == p.id);
             let pty = p.pty_process_id.clone();
             let close_id = p.id.clone();
+            let menu_id = p.id.clone();
             // The agent that started it, by name (`ownerOf`).
             let owner = p
                 .owner_process_id
@@ -56,6 +57,9 @@ pub fn view(s: &AppState) -> El {
                 .center_y()
                 .fill(if selected { c.primary.alpha(0.10) } else { Color::TRANSPARENT })
                 .hover_fill(if selected { c.primary.alpha(0.10) } else { c.muted.alpha(0.50) })
+                .on_secondary_press_local(move |st: &mut AppState, ev, _| {
+                    st.open_sidebar_process_menu(&menu_id, ev.window(), ev.touch());
+                })
                 .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
                     tx.instant();
                     st.select_drawer_pty(&pty);

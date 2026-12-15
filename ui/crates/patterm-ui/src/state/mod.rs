@@ -1361,6 +1361,7 @@ impl AppState {
                 self.end_bot_voice();
                 self.close_project_action();
                 self.palette_on_disconnect();
+                self.sidebar_on_disconnect();
                 self.shell.waking.clear();
                 self.shell.wake_error = None;
                 self.gallery = gallery::Gallery::default();
@@ -1439,6 +1440,7 @@ impl AppState {
                 self.end_bot_voice();
                 self.close_project_action();
                 self.palette_on_disconnect();
+                self.sidebar_on_disconnect();
                 self.shell.waking.clear();
                 self.shell.wake_error = None;
                 self.gallery = gallery::Gallery::default();
@@ -1662,6 +1664,10 @@ impl AppState {
                     if self.workbench_fetch_dirty && self.conn == ConnState::Live {
                         self.request_workbench_sync(false);
                     }
+                    return;
+                }
+                if id.starts_with(shell::SIDEBAR_ACTION_ID) {
+                    self.sidebar_action_on_reply(&id, ok, result, error);
                     return;
                 }
                 if id.starts_with(palette::PALETTE_LIST_ID)
