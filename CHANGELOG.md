@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Mouse-wheel scrolling in the native Rune app on Linux is smooth again. Each wheel click eases over about 200 ms, as in Chromium, instead of jumping 120 px at once. Touchpads still follow your fingers without coasting or edge bounce.
+- Mouse-wheel scrolling in the native Rune app on Linux is smooth again. Each wheel click starts moving at once and eases out over about 200 ms, instead of jumping 120 px in one frame. Touchpads still follow your fingers without coasting or edge bounce.
 
 ## [0.9.0-beta.4] - 2026-12-15
 
