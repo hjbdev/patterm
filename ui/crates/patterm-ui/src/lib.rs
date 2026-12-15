@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "android")]
 mod android;
+#[cfg(not(any(target_os = "android", target_arch = "wasm32")))]
+mod desktop;
 
 pub mod components;
 pub mod ds;
@@ -533,12 +535,24 @@ rune::android_main!(run_native);
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn run_native() {
+    #[cfg(not(target_os = "android"))]
+    if desktop::print_info() {
+        return;
+    }
     #[cfg(target_os = "android")]
     let demo_mode = false;
     #[cfg(not(target_os = "android"))]
     let demo_mode = std::env::args().any(|arg| {
         matches!(arg.as_str(), "--snap" | "--snap-all" | "--demo")
     });
+    #[cfg(not(target_os = "android"))]
+    {
+        // Demo and snapshot runs never read the person's settings, sign-in or running window.
+        if !demo_mode && !rune::is_headless() && !desktop::prepare() {
+            return;
+        }
+        desktop::name_window();
+    }
     let init = if demo_mode {
         AppState::demo
     } else {

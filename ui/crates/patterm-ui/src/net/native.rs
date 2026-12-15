@@ -26,6 +26,9 @@ use super::{
 
 #[path = "schedule.rs"]
 mod schedule;
+#[cfg(not(target_os = "android"))]
+#[path = "saved_session.rs"]
+mod saved_session;
 
 use schedule::GetScheduler;
 
@@ -127,8 +130,8 @@ struct SharedHttp {
     http: reqwest::Client,
     sink: EventSink,
     timings: Timings,
-    /// The session cookie for this server, restored from the Keystore on Android. It is kept
-    /// here rather than in reqwest's jar so HTTP and the WebSocket share one value and can
+    /// The session cookie for this server, restored from the Keystore on Android and from the
+    /// system keyring on desktop. It is kept here rather than in reqwest's jar so HTTP and the WebSocket share one value and can
     /// forget it, on `401` or a cleared `Set-Cookie`, in one place.
     cookie: Mutex<Option<String>>,
     auth: tokio::sync::watch::Sender<()>,
@@ -251,7 +254,15 @@ async fn run_loop(
         .timeout(Duration::from_secs(15))
         .build()
         .expect("reqwest client");
-    let restored = load_persisted_cookie(&origin);
+    #[cfg(target_os = "android")]
+    let restored = crate::android::load_cookie(&origin);
+    // The keyring can ask to be unlocked, so it is read only once the server wants a sign-in.
+    #[cfg(not(target_os = "android"))]
+    let restored = None;
+    #[cfg(not(target_os = "android"))]
+    let saved = saved_session::SavedSession::new(origin.clone());
+    #[cfg(not(target_os = "android"))]
+    let mut unread = true;
     let shared = std::sync::Arc::new(SharedHttp {
         #[cfg(target_os = "android")]
         launch,
@@ -264,6 +275,18 @@ async fn run_loop(
         cookie: Mutex::new(restored),
         gets: Mutex::new(GetScheduler::default()),
     });
+
+    // Keeps the keyring in step with each sign-in, rotation and expiry, in order.
+    #[cfg(not(target_os = "android"))]
+    {
+        let (shared, saved) = (shared.clone(), saved.clone());
+        let mut changes = shared.auth.subscribe();
+        tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                saved.save(shared.cookie_header()).await;
+            }
+        });
+    }
 
     // One background writer keeps Keystore and disk work off the UI and socket threads.
     // If workbench updates arrive faster than storage, only the newest summary matters.
@@ -307,6 +330,14 @@ async fn run_loop(
         };
         match probe {
             Ok(Some(session)) if session.password_set && !session.signed_in => {
+                #[cfg(not(target_os = "android"))]
+                if std::mem::take(&mut unread)
+                    && sent.is_none()
+                    && let Some(cookie) = saved.load().await
+                {
+                    *shared.cookie.lock().unwrap_or_else(|e| e.into_inner()) = Some(cookie);
+                    continue;
+                }
                 // A saved cookie the server no longer accepts has expired or been revoked.
                 if !shared.replace_cookie(sent.as_deref(), None) {
                     continue;
@@ -1058,18 +1089,6 @@ fn same_origin_url(shared: &SharedHttp, url: &str) -> bool {
     reqwest::Url::parse(url)
         .map(|parsed| same_origin(&shared.origin, &parsed))
         .unwrap_or(false)
-}
-
-fn load_persisted_cookie(origin: &str) -> Option<String> {
-    #[cfg(target_os = "android")]
-    {
-        crate::android::load_cookie(origin)
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        let _ = origin;
-        None
-    }
 }
 
 #[cfg(test)]

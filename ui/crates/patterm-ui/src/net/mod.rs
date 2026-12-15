@@ -170,11 +170,7 @@ pub fn default_server_url() -> String {
     }
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     {
-        std::env::var("PATTERM_SERVER_URL")
-            .ok()
-            .map(|s| s.trim().trim_end_matches('/').to_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "http://127.0.0.1:8787".to_owned())
+        crate::desktop::server_url()
     }
     #[cfg(target_arch = "wasm32")]
     {
