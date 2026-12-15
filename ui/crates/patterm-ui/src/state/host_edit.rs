@@ -470,7 +470,7 @@ impl AppState {
                     entry.projects = None;
                     entry.pending_projects = None;
                     entry.projects_attempted_for = None;
-                    entry.stop_linking(format!("Connect to {} to link projects.", peer.name));
+                    entry.stop_linking(format!("{} disconnected. Try linking again once it returns.", peer.name));
                 }
                 if !can_send && entry.pending_projects.is_none() {
                     entry.projects_want_form = false;
@@ -1328,7 +1328,7 @@ mod tests {
         s.host_edit_sync_overview();
         let ui = &s.settings.peer_edit.peers["host_mac"];
         assert!(ui.link_form.is_none());
-        assert_eq!(ui.error.as_deref(), Some("Connect to mac-studio to link projects."));
+        assert_eq!(ui.error.as_deref(), Some("mac-studio disconnected. Try linking again once it returns."));
         s.settings.hosts = Some(connected);
         s.host_edit_sync_overview();
         s.host_edit_start_linking("host_mac");

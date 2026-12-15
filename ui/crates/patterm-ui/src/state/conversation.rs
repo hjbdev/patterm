@@ -1673,6 +1673,7 @@ impl AppState {
             }
             if is_patterm_command(&name) {
                 self.composer = TextEdit::new("");
+                self.ensure_mention_host_data();
                 self.run_patterm_command(&name, &text);
             } else {
                 self.send_native_command(name, text, raw);
@@ -1704,6 +1705,7 @@ impl AppState {
         );
         self.conversation.attachments.clear();
         self.composer = TextEdit::new("");
+        self.ensure_mention_host_data();
 
         self.next_msg_seq += 1;
         let message_id = uuid::new_v4();
