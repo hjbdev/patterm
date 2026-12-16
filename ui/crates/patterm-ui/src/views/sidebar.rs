@@ -3235,6 +3235,8 @@ mod tests {
                 path: "/srv/close".into(),
                 kind: ProjectKind::Workspace,
                 host: None,
+                host_id: None,
+                remotes: Vec::new(),
                 logo: None,
             });
             state.selected_project_id = Some("proj_close".into());
@@ -3366,6 +3368,8 @@ mod tests {
             path: "/srv/close".into(),
             kind: ProjectKind::Workspace,
             host: None,
+            host_id: None,
+            remotes: Vec::new(),
             logo: None,
         });
         state.selected_project_id = Some("proj_close".into());
@@ -3439,6 +3443,8 @@ mod tests {
             path: "/srv/close".into(),
             kind: ProjectKind::Workspace,
             host: None,
+            host_id: None,
+            remotes: Vec::new(),
             logo: None,
         });
         state.selected_project_id = Some("proj_close".into());

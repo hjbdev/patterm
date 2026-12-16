@@ -196,6 +196,7 @@ pub enum PaletteAction {
     /// Drill into the launch page and its harness, preset and worktree choices.
     OpenLaunch,
     OpenLaunchField(PaletteLaunchField),
+    ChooseTarget(String),
     ChooseHarness(HarnessId),
     ChoosePreset(usize),
     ChooseWorktree(Option<String>),
@@ -298,6 +299,7 @@ impl PaletteEntry {
 /// The setting a launch page drills into (`Launch agent…`'s Agent, Preset and Runs in).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PaletteLaunchField {
+    Target,
     Harness,
     Preset,
     Worktree,
@@ -306,6 +308,7 @@ pub enum PaletteLaunchField {
 impl PaletteLaunchField {
     pub fn title(self) -> &'static str {
         match self {
+            Self::Target => "Target",
             Self::Harness => "Agent",
             Self::Preset => "Preset",
             Self::Worktree => "Runs in",
@@ -2459,6 +2462,13 @@ impl AppState {
         vec![
             go,
             row(
+                "launch:field:target".into(),
+                "Target".into(),
+                Some(self.palette_launch_target_label()),
+                PaletteGlyph::Folder,
+                PaletteAction::OpenLaunchField(PaletteLaunchField::Target),
+            ),
+            row(
                 "launch:field:harness".into(),
                 "Agent".into(),
                 Some(harness_label(harness.as_str()).to_owned()),
@@ -2480,6 +2490,17 @@ impl AppState {
                 PaletteAction::OpenLaunchField(PaletteLaunchField::Worktree),
             ),
         ]
+    }
+
+    fn palette_launch_target_label(&self) -> String {
+        let Some(project) = self.active_project() else {
+            return "No project".into();
+        };
+        let name = self.display_project_name(project);
+        match self.launch_target_host() {
+            Some(host) => format!("{name} · {host}"),
+            None => format!("{name} · This computer"),
+        }
     }
 
     fn palette_launch_worktree_label(&self) -> String {
@@ -2514,6 +2535,31 @@ impl AppState {
             };
         let harness = self.shell.launch_harness;
         match field {
+            PaletteLaunchField::Target => {
+                let project_name = self
+                    .active_project()
+                    .map(|project| self.display_project_name(project).to_owned())
+                    .unwrap_or_else(|| "No project".into());
+                let selected = self.selected_launch_target_id();
+                self.active_launch_targets()
+                    .into_iter()
+                    .map(|target| {
+                        let hint = target
+                            .host
+                            .clone()
+                            .unwrap_or_else(|| "This computer".into());
+                        let current = selected.as_deref() == Some(target.target_project_id.as_str());
+                        row(
+                            format!("launch:set:target:{}", target.target_project_id),
+                            project_name.clone(),
+                            Some(hint),
+                            PaletteGlyph::Folder,
+                            current,
+                            PaletteAction::ChooseTarget(target.target_project_id),
+                        )
+                    })
+                    .collect()
+            }
             PaletteLaunchField::Harness => self
                 .launch_harnesses()
                 .into_iter()
@@ -2549,7 +2595,6 @@ impl AppState {
                 })
                 .collect(),
             PaletteLaunchField::Worktree => {
-                let project = self.selected_project_id.as_deref();
                 let mut rows = vec![row(
                     "launch:set:worktreeId:".into(),
                     "Project directory".into(),
@@ -2558,21 +2603,16 @@ impl AppState {
                     self.shell.launch_worktree.is_none(),
                     PaletteAction::ChooseWorktree(None),
                 )];
-                rows.extend(
-                    self.worktrees
-                        .iter()
-                        .filter(|w| project.is_none_or(|pid| w.project_id == pid))
-                        .map(|w| {
-                            row(
-                                format!("launch:set:worktreeId:{}", w.id),
-                                w.branch.rsplit('/').next().unwrap_or(&w.branch).to_owned(),
-                                Some(w.path.clone()),
-                                PaletteGlyph::Worktree,
-                                self.shell.launch_worktree.as_deref() == Some(w.id.as_str()),
-                                PaletteAction::ChooseWorktree(Some(w.id.clone())),
-                            )
-                        }),
-                );
+                rows.extend(self.launch_worktrees().into_iter().map(|w| {
+                    row(
+                        format!("launch:set:worktreeId:{}", w.id),
+                        w.branch.rsplit('/').next().unwrap_or(&w.branch).to_owned(),
+                        Some(w.path.clone()),
+                        PaletteGlyph::Worktree,
+                        self.shell.launch_worktree.as_deref() == Some(w.id.as_str()),
+                        PaletteAction::ChooseWorktree(Some(w.id.clone())),
+                    )
+                }));
                 rows
             }
         }
@@ -2827,6 +2867,12 @@ impl AppState {
             return;
         }
         match row.action.clone() {
+            PaletteAction::ChooseTarget(id) => {
+                self.choose_launch_target(&id);
+                self.nav.palette.armed = None;
+                self.palette_pop();
+                return;
+            }
             PaletteAction::ChooseHarness(harness) => {
                 self.choose_launch_harness(harness);
                 self.nav.palette.armed = None;
@@ -2968,6 +3014,7 @@ impl AppState {
             | PaletteAction::OpenSubagents
             | PaletteAction::OpenLaunch
             | PaletteAction::OpenLaunchField(_)
+            | PaletteAction::ChooseTarget(_)
             | PaletteAction::ChooseHarness(_)
             | PaletteAction::ChoosePreset(_)
             | PaletteAction::ChooseWorktree(_)
@@ -3478,6 +3525,8 @@ impl AppState {
         self.tab = Tab::NewConversation;
         self.shell.notification_tray_open = false;
         self.shell.launch_error = None;
+        self.shell.launch_target = None;
+        self.shell.launch_target_combo.close();
         self.shell.launch_preset = 0;
         self.shell.launch_worktree = self.selected_worktree_id.clone().filter(|id| {
             self.worktrees
@@ -3485,6 +3534,7 @@ impl AppState {
                 .any(|w| &w.id == id && Some(&w.project_id) == self.selected_project_id.as_ref())
         });
         self.nav.launcher = LauncherState::default();
+        self.reroute_launch_attachments(false);
         if self.mobile_screen == MobileScreen::Home {
             self.mobile_screen = MobileScreen::Detail;
             crate::history::push_detail();
@@ -4165,6 +4215,8 @@ mod sidebar_view_tests {
             path: format!("/srv/{id}"),
             kind: ProjectKind::Workspace,
             host: None,
+            host_id: None,
+            remotes: Vec::new(),
             logo: None,
         }
     }

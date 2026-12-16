@@ -13,6 +13,7 @@ pub mod host_edit;
 pub mod hosts;
 pub mod images;
 pub mod import_notices;
+pub mod launch_targets;
 pub mod palette;
 pub mod routines;
 pub mod settings;
@@ -54,8 +55,9 @@ use crate::terminal::TerminalGrid;
 pub use self::bots::BotsState;
 pub use self::shell::MobileSection;
 pub use self::types::{
-    BotEntry, BotItem, BotSessionEntry, ChatRow, ConnState, MobileScreen, ProcessEntry,
-    ProjectEntry, SessionEntry, SidebarMode, StatusLabelEntry, Tab, WorktreeEntry,
+    BotEntry, BotItem, BotSessionEntry, ChatRow, ConnState, LaunchTarget, LaunchTargetPin,
+    MobileScreen, ProcessEntry, ProjectEntry, RemoteProjectEntry, SessionEntry, SidebarMode,
+    StatusLabelEntry, Tab, WorktreeEntry,
 };
 use self::conversation::ConversationUiState;
 use self::workbench::{HeldWorkbench, PatchOutcome};
@@ -197,6 +199,8 @@ pub struct AppState {
     /// Bumped by every composer, project, thread or tab change so a picker opened for an older
     /// draft cannot attach files or show errors after the user returns to the same draft.
     pub(super) attachment_picker_epoch: u64,
+    /// Fences attachment upload replies to the route/target that sent them.
+    pub(crate) upload_seq: u64,
     pub server_url: String,
     pub conn: ConnState,
     pub conn_detail: String,
@@ -390,6 +394,7 @@ impl AppState {
             sheet_bottom: Default::default(),
             shell_paste: None,
             attachment_picker_epoch: 0,
+            upload_seq: 0,
             server_url: default_server_url(),
             conn: ConnState::Connecting,
             conn_detail: "Connecting...".into(),
@@ -501,6 +506,8 @@ impl AppState {
                 path: "~/Dev/patterm-desktop".into(),
                 kind: ProjectKind::Workspace,
                 host: None,
+                host_id: None,
+                remotes: Vec::new(),
                 logo: None,
             },
             ProjectEntry {
@@ -509,6 +516,8 @@ impl AppState {
                 path: "~/Dev/rune".into(),
                 kind: ProjectKind::Workspace,
                 host: Some("mac-studio".into()),
+                host_id: Some("host_mac".into()),
+                remotes: Vec::new(),
                 // A saved logo, so the offline demo exercises `ProjectLogo.vue`'s image path.
                 logo: Some(DEMO_RUNE_LOGO.into()),
             },
@@ -683,6 +692,7 @@ impl AppState {
             sheet_bottom: Default::default(),
             shell_paste: None,
             attachment_picker_epoch: 0,
+            upload_seq: 0,
             server_url: default_server_url(),
             conn: ConnState::Demo,
             conn_detail: "Offline Demo".into(),
@@ -1123,6 +1133,8 @@ impl AppState {
                 .remove(project_id)
                 .unwrap_or_default();
             self.shell.launch_worktree = None;
+            self.shell.launch_target = None;
+            self.shell.launch_target_combo.close();
             self.shell.launch_error = None;
         }
         self.selected_project_id = Some(project_id.to_owned());
@@ -2076,6 +2088,8 @@ impl AppState {
                 self.context.seq = self.context.seq.wrapping_add(1);
                 self.shell.launch_prompt = TextEdit::new("");
                 self.shell.launch_worktree = None;
+                self.shell.launch_target = None;
+                self.shell.launch_target_combo.close();
             }
             self.selected_project_id = self.projects.first().map(|p| p.id.clone());
         }
@@ -2132,6 +2146,7 @@ impl AppState {
                 .find(|w| Some(&w.project_id) == self.selected_project_id.as_ref())
                 .map(|w| w.id.clone());
         }
+        self.refresh_launch_target_fence();
 
         if !self.location_ready {
             self.location_ready = true;

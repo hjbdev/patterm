@@ -7,8 +7,8 @@ use patterm_protocol::workbench::{SessionDto, WorkbenchSnapshot};
 pub use patterm_sync::workbench::{HeldWorkbench, PatchOutcome, apply_patch, apply_read};
 
 use super::types::{
-    BotEntry, BotSessionEntry, ProcessEntry, ProjectEntry, SessionEntry, StatusLabelEntry,
-    WorktreeEntry,
+    BotEntry, BotSessionEntry, ProcessEntry, ProjectEntry, RemoteProjectEntry, SessionEntry,
+    StatusLabelEntry, WorktreeEntry,
 };
 
 /// Paired hosts' permanent ids by the name records show them by. A name that
@@ -128,6 +128,17 @@ pub fn project_snapshot(
             path: pw.project.project.path.clone(),
             kind: pw.project.project.kind,
             host: pw.project.project.host.clone(),
+            host_id: pw.project.host_id.clone(),
+            remotes: pw
+                .project
+                .remotes
+                .iter()
+                .map(|remote| RemoteProjectEntry {
+                    host: remote.host.clone(),
+                    host_id: remote.host_id.clone(),
+                    project_id: remote.project_id.clone(),
+                })
+                .collect(),
             logo: pw.project.project.logo.clone(),
         });
 

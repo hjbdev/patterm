@@ -27,7 +27,8 @@ pub enum Pasted {
 pub struct Pending {
     pub seq: u64,
     pub tab: crate::state::Tab,
-    /// The agent the thread composer sends to; `None` for the new-conversation composer.
+    /// The agent the thread composer sends to, or `<host>:new-conversation` for a paired
+    /// new-conversation draft; `None` for this host's new-conversation draft.
     pub route: Option<String>,
     /// The selected project, which owns the new-conversation draft.
     pub project: Option<String>,

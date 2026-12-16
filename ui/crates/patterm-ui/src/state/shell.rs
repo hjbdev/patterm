@@ -577,6 +577,9 @@ pub struct ShellUiState {
     pub launch_preset: usize,
     pub launch_worktree: Option<String>,
     pub launch_worktree_combo: ComboboxState,
+    /// Explicit launch target choice (local or a linked paired host's project).
+    pub launch_target: Option<super::types::LaunchTargetPin>,
+    pub launch_target_combo: ComboboxState,
     pub launch_prompt: TextEdit,
     pub launch_error: Option<String>,
     pub launch_pending: bool,
@@ -659,6 +662,8 @@ impl ShellUiState {
             launch_preset: 0,
             launch_worktree: None,
             launch_worktree_combo: ComboboxState::default(),
+            launch_target: None,
+            launch_target_combo: ComboboxState::default(),
             launch_prompt: TextEdit::new(""),
             launch_error: None,
             launch_pending: false,
@@ -797,6 +802,8 @@ impl ShellUiState {
             launch_preset: 0,
             launch_worktree: None,
             launch_worktree_combo: ComboboxState::default(),
+            launch_target: None,
+            launch_target_combo: ComboboxState::default(),
             launch_prompt: TextEdit::new(""),
             launch_error: None,
             launch_pending: false,
@@ -843,6 +850,8 @@ impl ShellUiState {
         self.bot_picker_open = false;
         self.new_agent_open = false;
         self.launch_worktree_combo.close();
+        self.launch_target_combo.close();
+        self.launch_target = None;
         self.launch_prompt = TextEdit::new("");
         self.launch_error = None;
         self.launch_pending = false;
@@ -1225,19 +1234,27 @@ impl AppState {
     pub fn open_new_agent(&mut self) {
         self.shell.new_agent_open = true;
         self.shell.launch_error = None;
+        self.shell.launch_target = None;
+        self.shell.launch_target_combo.close();
         self.ensure_launch_host_data();
         self.normalise_launch_harness();
         self.shell.launch_preset = 0;
         self.shell.launch_worktree = self
             .selected_worktree_id
             .clone()
-            .filter(|id| self.worktrees.iter().any(|w| &w.id == id));
+            .filter(|id| {
+                self.launch_worktrees()
+                    .iter()
+                    .any(|worktree| &worktree.id == id)
+            });
         self.shell.launch_prompt = TextEdit::new("");
+        self.reroute_launch_attachments(false);
     }
 
     pub fn close_new_agent(&mut self) {
         self.shell.new_agent_open = false;
         self.shell.launch_worktree_combo.close();
+        self.shell.launch_target_combo.close();
         self.shell.launch_error = None;
     }
 
@@ -1254,27 +1271,47 @@ impl AppState {
             && self.tab == Tab::NewConversation
             && !self.shell.new_agent_open;
         if hero {
-            if self.shell.launch_prompt.text.trim().is_empty()
-                || self.attachments_block_send().is_some()
-            {
+            if self.shell.launch_prompt.text.trim().is_empty() {
                 return;
             }
+            if let Some(blocked) = self.attachments_block_send() {
+                self.shell.launch_error = Some(blocked);
+                return;
+            }
+        }
+        if self.shell.launch_pending {
+            return;
+        }
+        if self.active_project().is_none() {
+            self.shell.launch_error = Some("Choose a project first.".into());
+            return;
+        }
+        if let Some(error) = self.launch_target_error() {
+            self.shell.launch_error = Some(error);
+            return;
+        }
+        let Some(target) = self.current_launch_target() else {
+            self.shell.launch_error =
+                Some("The launch target is no longer available. Choose another.".into());
+            return;
+        };
+        let worktree_id = self.shell.launch_worktree.clone();
+        if let Some(id) = worktree_id.as_deref()
+            && !self
+                .launch_worktrees()
+                .iter()
+                .any(|worktree| worktree.id == id)
+        {
+            self.shell.launch_error = Some(
+                "The chosen worktree is no longer available on this machine. Choose another or launch in the project directory."
+                    .into(),
+            );
+            return;
         }
         if !self.launch_harnesses().contains(&self.shell.launch_harness) {
             self.shell.launch_error = Some("Select an available harness before launching.".into());
             return;
         }
-        if self.shell.launch_pending {
-            return;
-        }
-        let Some(project_id) = self
-            .active_project()
-            .map(|p| p.id.clone())
-            .or_else(|| self.selected_project_id.clone())
-        else {
-            self.shell.launch_error = Some("Choose a project first.".into());
-            return;
-        };
         let harness = self.shell.launch_harness;
         let selection = self.launch_selection();
         let model = selection.model.clone();
@@ -1283,7 +1320,6 @@ impl AppState {
             Some(text) => text.trim().to_owned(),
             None => super::conversation::outgoing_text(&self.shell.launch_prompt),
         };
-        let worktree_id = self.shell.launch_worktree.clone();
 
         if self.conn == ConnState::Live {
             let Some(net) = self.net.clone() else {
@@ -1292,7 +1328,7 @@ impl AppState {
             };
             self.shell.launch_origin = hero.then(|| {
                 (
-                    project_id.clone(),
+                    target.project_id.clone(),
                     self.shell.launch_prompt.text.clone(),
                     self.composer_files()
                         .iter()
@@ -1304,16 +1340,17 @@ impl AppState {
             let payload = launch_agent_payload(
                 harness,
                 selection,
-                project_id.clone(),
+                target.target_project_id.clone(),
                 worktree_id.clone(),
                 prompt,
                 hero,
                 files,
             );
             let body = serde_json::to_value(&payload).unwrap_or(Value::Null);
+            let path = self.launch_agents_path(target.host.as_deref());
             net.send(NetCommand::HttpPost {
                 id: "launch_agent".into(),
-                path: "/api/agents".into(),
+                path,
                 body: Some(body),
             });
             self.shell.launch_error = None;
@@ -1325,7 +1362,10 @@ impl AppState {
         let short = super::uuid::new_v4();
         let short = &short[..8];
         let id = format!("sess_{short}");
-        let process_id = format!("agent_{short}");
+        let process_id = match &target.host {
+            Some(host) => format!("{host}:agent_{short}"),
+            None => format!("agent_{short}"),
+        };
         let title = prompt
             .lines()
             .next()
@@ -1333,7 +1373,7 @@ impl AppState {
             .filter(|line| !line.is_empty())
             .map(|line| truncate_label(line, 52))
             .unwrap_or_else(|| format!("New {} agent", harness_label(harness)));
-        let project = self.projects.iter().find(|p| p.id == project_id).cloned();
+        let project_id = target.project_id.clone();
         self.sessions.insert(
             0,
             SessionEntry {
@@ -1345,7 +1385,7 @@ impl AppState {
                 activity: "working".into(),
                 harness: harness.as_str().to_owned(),
                 model,
-                host: project.and_then(|p| p.host),
+                host: target.host,
                 status_label: None,
                 asking: None,
                 close_request: None,
@@ -1427,6 +1467,8 @@ impl AppState {
             path,
             kind: patterm_protocol::projects::ProjectKind::Workspace,
             host: None,
+            host_id: None,
+            remotes: Vec::new(),
             logo: None,
         });
         self.select_project(&id);
@@ -4135,6 +4177,8 @@ impl AppState {
                                     path: project.path.clone(),
                                     kind: project.kind,
                                     host: project.host.clone(),
+                                    host_id: None,
+                                    remotes: Vec::new(),
                                     logo: project.logo.clone(),
                                 });
                             }
@@ -4611,6 +4655,8 @@ mod project_tests {
             path: "/srv/rune".into(),
             kind: patterm_protocol::projects::ProjectKind::Workspace,
             host: None,
+            host_id: None,
+            remotes: Vec::new(),
             logo: None,
         });
         state.selected_project_id = Some("proj_rune".into());
@@ -4684,6 +4730,8 @@ mod project_tests {
             path: "/srv/rune".into(),
             kind: patterm_protocol::projects::ProjectKind::Workspace,
             host: None,
+            host_id: None,
+            remotes: Vec::new(),
             logo: None,
         });
         state.selected_project_id = Some("proj_rune".into());

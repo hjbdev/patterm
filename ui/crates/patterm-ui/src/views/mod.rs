@@ -1025,6 +1025,8 @@ mod verification {
                 path: format!("/srv/repos/project-{i:02}"),
                 kind: ProjectKind::Workspace,
                 host: (i % 5 == 0).then(|| "workstation".into()),
+                host_id: None,
+                remotes: Vec::new(),
                 logo: None,
             })
             .collect();
@@ -1588,6 +1590,76 @@ mod verification {
     }
 
     #[test]
+    fn launch_target_pickers_offer_linked_hosts_in_hero_and_new_agent() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut state = AppState::demo();
+            state
+                .projects
+                .iter_mut()
+                .find(|project| project.id == "proj_patterm")
+                .unwrap()
+                .remotes
+                .push(crate::state::RemoteProjectEntry {
+                    host: "mac-studio".into(),
+                    host_id: Some("host_mac".into()),
+                    project_id: "mac-studio:proj_remote".into(),
+                });
+            state.open_new_conversation();
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            click(&mut rt, "hero-project-trigger");
+            if vw < 640.0 {
+                assert!(find_live(&rt, "hero-project-sheet").is_some());
+            } else {
+                assert!(find_live(&rt, "hero-project-content").is_some());
+            }
+            click(&mut rt, "hero-project-option-mac-studio:proj_remote");
+            assert_eq!(
+                rt.state.current_launch_target().unwrap().host.as_deref(),
+                Some("mac-studio")
+            );
+            assert!(find_live(&rt, "hero-project-sheet").is_none());
+            assert!(find_live(&rt, "hero-project-content").is_none());
+
+            rt.update(|s, _| s.open_new_agent());
+            settle(&mut rt);
+            assert_eq!(
+                rt.state.current_launch_target().unwrap().host,
+                None,
+                "the New agent dialog starts on this computer"
+            );
+            click(&mut rt, "launch-target-picker-trigger");
+            if vw < 640.0 {
+                assert!(
+                    find_live(&rt, "launch-target-picker-sheet").is_some(),
+                    "open={} keys={:?}",
+                    rt.state.shell.launch_target_combo.is_open(),
+                    rt.elements()
+                        .iter()
+                        .filter_map(|e| e.key.clone())
+                        .filter(|k| k.contains("launch"))
+                        .collect::<Vec<_>>()
+                );
+            } else {
+                assert!(
+                    find_live(&rt, "launch-target-picker-content").is_some(),
+                    "open={} keys={:?}",
+                    rt.state.shell.launch_target_combo.is_open(),
+                    rt.elements()
+                        .iter()
+                        .filter_map(|e| e.key.clone())
+                        .filter(|k| k.contains("launch"))
+                        .collect::<Vec<_>>()
+                );
+            }
+            click(&mut rt, "launch-target-picker-option-mac-studio:proj_remote");
+            let target = rt.state.current_launch_target().unwrap();
+            assert_eq!(target.target_project_id, "mac-studio:proj_remote");
+            assert_eq!(target.host.as_deref(), Some("mac-studio"));
+        }
+    }
+
+    #[test]
     fn new_agent_worktree_picker_uses_sheet_on_phone_and_popover_on_desktop() {
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
             let mut state = AppState::demo();
@@ -2051,6 +2123,7 @@ mod verification {
                 status: crate::state::conversation::AttachmentStatus::Ready,
                 path: Some("/uploads/shot.png".into()),
                 route,
+                upload_token: 0,
                 file: None,
                 thumbnail: None,
             }];

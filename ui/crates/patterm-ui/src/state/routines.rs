@@ -2474,6 +2474,8 @@ mod tests {
             path: "/srv/w".into(),
             kind: patterm_protocol::projects::ProjectKind::Workspace,
             host: Some("work".into()),
+            host_id: None,
+            remotes: Vec::new(),
             logo: None,
         });
         assert!(s.host_options(ROUTINE_HOSTS, None).len() == 2, "This host and work");

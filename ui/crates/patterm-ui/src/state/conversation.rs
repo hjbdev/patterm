@@ -1262,7 +1262,7 @@ impl AppState {
     /// this host.
     pub fn mention_target_host(&self) -> Option<String> {
         match self.mention_target() {
-            MentionTarget::Hero => self.active_project().and_then(|project| project.host.clone()),
+            MentionTarget::Hero => self.launch_target_host(),
             MentionTarget::Composer => match self.active_session() {
                 Some(session) => session.host.clone(),
                 None => self.active_project().and_then(|project| project.host.clone()),
@@ -3151,6 +3151,7 @@ impl ConversationUiState {
                 status,
                 path: Some(format!("/uploads/demo/{name}")),
                 route: None,
+                upload_token: 0,
                 file: None,
                 thumbnail: None,
             }
@@ -4130,6 +4131,9 @@ pub struct ComposerAttachment {
     pub path: Option<String>,
     /// The agent process the upload was stored for.
     pub route: Option<String>,
+    /// The latest upload request started for this attachment; replies for a superseded route
+    /// or retry are dropped.
+    pub upload_token: u64,
     /// Kept so a failed upload can be retried.
     pub file: Option<crate::net::UploadFile>,
     /// A small bounded local preview decoded once when the attachment was added. It belongs to
@@ -4308,15 +4312,15 @@ impl AppState {
             owner: self.upload_owner(),
             session: self.selected_session_id.clone(),
             project: self.selected_project_id.clone(),
-            route: self.upload_route().map(str::to_owned),
+            route: self.upload_route(),
         }
     }
 
-    pub fn upload_route(&self) -> Option<&str> {
+    pub fn upload_route(&self) -> Option<String> {
         match self.tab {
-            super::Tab::Bots => self.bots.selected()?.process_id.as_deref(),
-            super::Tab::NewConversation => None,
-            _ => self.active_agent_process_id(),
+            super::Tab::Bots => self.bots.selected()?.process_id.clone(),
+            super::Tab::NewConversation => self.launch_upload_route(),
+            _ => self.active_agent_process_id().map(str::to_owned),
         }
     }
 
@@ -4456,7 +4460,7 @@ impl AppState {
             self.shell_paste = Some(crate::shell_clipboard::Pending {
                 seq,
                 tab: self.tab,
-                route: self.upload_route().map(str::to_owned),
+                route: self.upload_route(),
                 project: self.selected_project_id.clone(),
             });
             return true;
@@ -4495,7 +4499,7 @@ impl AppState {
                 continue;
             };
             if pending.tab != self.tab
-                || pending.route.as_deref() != self.upload_route()
+                || pending.route != self.upload_route()
                 || pending.project != self.selected_project_id
                 || !self.composer_takes_attachments()
             {
@@ -4542,7 +4546,7 @@ impl AppState {
         } else {
             self.prepare_upload_thumbnail(&id, &mime, size, &file, preview_bytes)
         };
-        let route = self.upload_route().map(str::to_owned);
+        let route = self.upload_route();
         self.composer_files_mut().push(ComposerAttachment {
             id: id.clone(),
             name,
@@ -4555,6 +4559,7 @@ impl AppState {
             },
             path: None,
             route,
+            upload_token: 0,
             file: Some(file),
             thumbnail,
         });
@@ -4564,14 +4569,62 @@ impl AppState {
     }
 
     fn upload_attachment(&mut self, id: &str) {
-        let process = self.upload_route().map(str::to_owned);
         let live = self.conn == ConnState::Live;
         let net = self.net.clone();
         let demo = self.conn == ConnState::Demo;
+        let Some(mut route) = self
+            .composer_files()
+            .iter()
+            .find(|attachment| attachment.id == id)
+            .map(|attachment| attachment.route.clone())
+        else {
+            return;
+        };
+        let launch_draft = self.tab == super::Tab::NewConversation
+            || self.selected_project_id.as_ref().is_some_and(|project| {
+                self.supplemental_files
+                    .get(&UploadOwner::Launch(project.clone()))
+                    .is_some_and(|files| files.iter().any(|file| file.id == id))
+            });
+        let mut failure = None;
+        if launch_draft {
+            let expected = self.launch_upload_route();
+            if route != expected {
+                failure = Some(
+                    "The launch target changed. Remove the attachment and attach it again."
+                        .into(),
+                );
+            } else {
+                match self.launch_upload_host() {
+                    Err(error) => failure = Some(error),
+                    Ok(host) => {
+                        let expected_process = host.map(|host| format!("{host}:new-conversation"));
+                        if route != expected_process {
+                            failure = Some(
+                                "The launch target changed. Remove the attachment and attach it again."
+                                    .into(),
+                            );
+                        } else {
+                            route = expected_process;
+                        }
+                    }
+                }
+            }
+        }
+        self.upload_seq = self.upload_seq.wrapping_add(1);
+        let token = self.upload_seq;
         let Some(attachment) = self.composer_files_mut().iter_mut().find(|a| a.id == id) else {
             return;
         };
-        let (Some(net), true, Some(file)) = (net, live, attachment.file.clone()) else {
+        attachment.upload_token = token;
+        if let Some(message) = failure {
+            attachment.path = None;
+            attachment.status = AttachmentStatus::Error(message);
+            return;
+        }
+        let name = attachment.name.clone();
+        let file = attachment.file.clone();
+        let (Some(net), true, Some(file)) = (net, live, file) else {
             // Offline (demo): there is no store to upload to, so the file is ready locally.
             attachment.status = if demo {
                 AttachmentStatus::Ready
@@ -4581,15 +4634,73 @@ impl AppState {
             return;
         };
         attachment.status = AttachmentStatus::Uploading;
-        let mut path = format!("/api/upload?name={}", url_encode_component(&attachment.name));
-        if let Some(process) = &process {
-            path.push_str(&format!("&process_id={}", url_encode_component(process)));
-        }
+        attachment.path = None;
+        let path = upload_path(&name, route.as_deref());
         net.send(NetCommand::HttpUpload {
-            id: format!("upload:{id}"),
+            id: format!("upload:{id}:{token}"),
             path,
             file,
         });
+    }
+
+    /// Upload a new-conversation draft's files again for another machine after its target
+    /// changes. A paired host replaced under the same name is forced too, so a path stored on
+    /// the old host is never sent to the new one.
+    pub(super) fn reroute_launch_attachments(&mut self, force: bool) {
+        let Some(project) = self.selected_project_id.clone() else {
+            return;
+        };
+        let owner = UploadOwner::Launch(project);
+        let active = self.launch_upload_route();
+        let ids: Vec<String> = self
+            .supplemental_files
+            .get(&owner)
+            .into_iter()
+            .flatten()
+            .filter(|attachment| force || attachment.route != active)
+            .map(|attachment| attachment.id.clone())
+            .collect();
+        for id in ids {
+            let mut too_large = false;
+            if let Some(items) = self.supplemental_files.get_mut(&owner)
+                && let Some(attachment) = items.iter_mut().find(|attachment| attachment.id == id)
+            {
+                too_large = matches!(
+                    &attachment.status,
+                    AttachmentStatus::Error(message) if message == ATTACHMENT_TOO_LARGE
+                );
+                attachment.route = active.clone();
+                if !too_large {
+                    attachment.path = None;
+                    attachment.status = if attachment.file.is_some() {
+                        AttachmentStatus::Uploading
+                    } else {
+                        AttachmentStatus::Error(
+                            "Attach this file again for the chosen machine.".into(),
+                        )
+                    };
+                }
+            }
+            if too_large {
+                continue;
+            }
+            let has_file = self
+                .supplemental_files
+                .get(&owner)
+                .and_then(|items| items.iter().find(|attachment| attachment.id == id))
+                .is_some_and(|attachment| attachment.file.is_some());
+            if has_file {
+                self.upload_attachment(&id);
+            } else {
+                self.upload_seq = self.upload_seq.wrapping_add(1);
+                if let Some(items) = self.supplemental_files.get_mut(&owner)
+                    && let Some(attachment) =
+                        items.iter_mut().find(|attachment| attachment.id == id)
+                {
+                    attachment.upload_token = self.upload_seq;
+                }
+            }
+        }
     }
 
     pub fn retry_attachment(&mut self, id: &str) {
@@ -4630,6 +4741,13 @@ impl AppState {
         result: Option<Value>,
         error: Option<String>,
     ) {
+        let (attachment_id, token) = match id.rsplit_once(':') {
+            Some((base, token)) => match token.parse::<u64>() {
+                Ok(token) => (base, Some(token)),
+                Err(_) => (id, None),
+            },
+            None => (id, None),
+        };
         let Some(attachment) = self
             .conversation
             .attachments
@@ -4640,7 +4758,9 @@ impl AppState {
                     .values_mut()
                     .flat_map(|d| d.ui.attachments.iter_mut()),
             )
-            .find(|a| a.id == id)
+            .find(|a| {
+                a.id == attachment_id && token.is_none_or(|token| a.upload_token == token)
+            })
         else {
             return;
         };
@@ -4662,29 +4782,44 @@ impl AppState {
     }
 
     /// Why Send is blocked by the attachments, if it is.
-    pub fn attachments_block_send(&self) -> Option<&'static str> {
-        let active = self.upload_route();
+    pub fn attachments_block_send(&self) -> Option<String> {
         let attachments = self.composer_files();
-        if !attachments.is_empty()
-            && self.tab == super::Tab::NewConversation
-            && self.active_project().is_some_and(|p| p.host.is_some())
-        {
-            return Some("Launch the remote agent before attaching files");
+        if self.tab == super::Tab::NewConversation && !attachments.is_empty() {
+            if let Some(error) = self.launch_target_error() {
+                return Some(error);
+            }
+            let route = self.launch_upload_route();
+            if attachments.iter().any(|a| a.route != route) {
+                return Some(
+                    "Attachments belong to another machine. Remove them and attach again."
+                        .into(),
+                );
+            }
         }
+        let active = self.upload_route();
         if attachments
             .iter()
             .any(|a| a.status == AttachmentStatus::Uploading)
         {
-            return Some("Wait for attachments to finish uploading");
+            return Some("Wait for attachments to finish uploading".into());
         }
-        if attachments
-            .iter()
-            .any(|a| matches!(a.status, AttachmentStatus::Error(_)) || a.remote(active))
-        {
-            return Some("Remove failed attachments first");
+        if attachments.iter().any(|a| {
+            matches!(a.status, AttachmentStatus::Error(_)) || a.remote(active.as_deref())
+        }) {
+            return Some("Remove failed attachments first".into());
         }
         None
     }
+}
+
+/// The `/api/upload` path for one file. A paired new-conversation route is
+/// `<host>:new-conversation`, which the relay routes by its host prefix.
+pub(crate) fn upload_path(name: &str, route: Option<&str>) -> String {
+    let mut path = format!("/api/upload?name={}", url_encode_component(name));
+    if let Some(route) = route {
+        path.push_str(&format!("&process_id={}", url_encode_component(route)));
+    }
+    path
 }
 
 // ---------------------------------------------------------------------------
@@ -5590,6 +5725,7 @@ mod upload_tests {
             status: AttachmentStatus::Ready,
             path: None,
             route: None,
+            upload_token: 0,
             file: None,
             thumbnail: None,
         }

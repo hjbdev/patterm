@@ -427,17 +427,17 @@ fn composer_card(
         );
     } else {
         let title = if goal_mode {
-            "Set goal"
+            "Set goal".to_owned()
         } else if pending {
-            "Resolve the pending delivery before sending again"
+            "Resolve the pending delivery before sending again".to_owned()
         } else if sending {
-            "Sending"
+            "Sending".to_owned()
         } else if let Some(blocked) = s.attachments_block_send() {
             blocked
         } else if busy {
-            "The agent is working: this joins its queue"
+            "The agent is working: this joins its queue".to_owned()
         } else {
-            "Send message"
+            "Send message".to_owned()
         };
         let mut send = row()
             .key("conv-send-btn")
@@ -864,7 +864,7 @@ pub(super) fn attachment_strip(s: &AppState) -> El {
         .children(
             s.composer_files()
                 .iter()
-                .map(|attachment| attachment_chip(attachment, attachment.remote(active))),
+                .map(|attachment| attachment_chip(attachment, attachment.remote(active.as_deref()))),
         )
 }
 
