@@ -561,7 +561,7 @@ async fn fetch_with_init(
 // Match projectLogo.ts. The server stores small raster logos even when the
 // source is a vector favicon. Never fetch a URL supplied by a project.
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
-export async function rasterLogo(src) {
+export async function rasterLogo(src, cover = false) {
     if (!/^data:image\/[a-z0-9.+-]+(?:;charset=[\w-]+)?;base64,/i.test(src)) throw Error("Image required");
     const image = new Image();
     image.src = src;
@@ -571,19 +571,28 @@ export async function rasterLogo(src) {
     const ctx = canvas.getContext("2d");
     ctx.imageSmoothingQuality = "high";
     const w = image.naturalWidth || 64, h = image.naturalHeight || 64;
-    const scale = 64 / Math.max(w, h);
-    ctx.drawImage(image, (64-w*scale)/2, (64-h*scale)/2, w*scale, h*scale);
+    if (cover) {
+        const side = Math.min(w, h);
+        ctx.drawImage(image, (w-side)/2, (h-side)/2, side, side, 0, 0, 64, 64);
+    } else {
+        const scale = 64 / Math.max(w, h);
+        ctx.drawImage(image, (64-w*scale)/2, (64-h*scale)/2, w*scale, h*scale);
+    }
     return canvas.toDataURL("image/png");
 }
 "#)]
 unsafe extern "C" {
     #[wasm_bindgen::prelude::wasm_bindgen(catch, js_name = rasterLogo)]
-    async fn raster_logo(source: &str) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+    async fn raster_logo(
+        source: &str,
+        cover: bool,
+    ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
 }
 
 impl super::NetClient {
     pub(crate) fn prepare_logo(&self, id: String, source: super::LogoSource) {
         use base64::Engine;
+        let cover = id.starts_with(super::BOT_PICTURE_ID_PREFIX);
         let sink = self.inner.state.borrow().sink.clone();
         spawn_local(async move {
             let data = match source {
@@ -594,7 +603,7 @@ impl super::NetClient {
                     if !mime.starts_with("image/") || file.size().is_some_and(|size| size > LIMIT) {
                         None
                     } else {
-                        file.read()
+                        file.read_range(0, LIMIT as usize + 1)
                             .await
                             .ok()
                             .filter(|bytes| bytes.len() <= LIMIT as usize)
@@ -608,7 +617,10 @@ impl super::NetClient {
                 }
             };
             let logo = match data {
-                Some(src) => raster_logo(&src).await.ok().and_then(|v| v.as_string()),
+                Some(src) => raster_logo(&src, cover)
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_string()),
                 None => None,
             };
             sink(NetEvent::RpcReply {

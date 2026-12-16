@@ -15236,6 +15236,7 @@ DEALINGS IN THE SOFTWARE.
 - fdeflate 0.3.7 (Rust crate)
 - half 2.7.1 (Rust crate)
 - image 0.25.10 (Rust crate)
+- image-webp 0.2.5 (Rust crate)
 - simdutf8 0.1.5 (Rust crate)
 
 - Shared licence text 3 (Apache License) — see below.

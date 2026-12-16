@@ -24,11 +24,11 @@ use super::{
     EventSink, NetCommand, NetEvent, build_ws_payload, origin_of, parse_ws_text, ws_url_of,
 };
 
-#[path = "schedule.rs"]
-mod schedule;
 #[cfg(not(target_os = "android"))]
 #[path = "saved_session.rs"]
 mod saved_session;
+#[path = "schedule.rs"]
+mod schedule;
 
 use schedule::GetScheduler;
 
@@ -39,41 +39,95 @@ pub struct NativeNet {
     socket: Arc<AtomicU64>,
 }
 
-// Match the browser's transparent 64px square. Only this small PNG leaves
-// the device. Never send the source file, metadata or local path to the host.
-fn raster_logo(file: &rune::FileHandle) -> Option<String> {
+// Rasterise a bounded local image into the small 64px PNG that leaves the
+// device. Project logos keep the whole image; bot avatar pictures centre-crop
+// a square and downsize it so they cover the circular avatar like Vue.
+fn raster_image(file: &rune::FileHandle, cover: bool) -> Option<String> {
     use base64::Engine;
     use std::io::{Cursor, Read};
     const LIMIT: u64 = 16 * 1024 * 1024;
+    const SIZE: u32 = 64;
     let mut bytes = Vec::new();
-    file.reader().ok()?.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    file.reader()
+        .ok()?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
     if bytes.len() as u64 > LIMIT {
         return None;
     }
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(96 * 1024 * 1024);
     reader.limits(limits);
-    let scaled = reader.decode().ok()?.resize(64, 64, image::imageops::FilterType::Triangle).into_rgba8();
-    let mut square = image::RgbaImage::new(64, 64);
-    image::imageops::replace(&mut square, &scaled,
-        i64::from((64 - scaled.width()) / 2), i64::from((64 - scaled.height()) / 2));
+    let image = reader.decode().ok()?.into_rgba8();
+    let square = if cover {
+        let (width, height) = image.dimensions();
+        let side = width.min(height).max(1);
+        let crop =
+            image::imageops::crop_imm(&image, (width - side) / 2, (height - side) / 2, side, side)
+                .to_image();
+        image::imageops::resize(&crop, SIZE, SIZE, image::imageops::FilterType::Triangle)
+    } else {
+        let (width, height) = image.dimensions();
+        let scale = f64::from(SIZE) / f64::from(width.max(height).max(1));
+        let target_width = ((f64::from(width) * scale).round() as u32).clamp(1, SIZE);
+        let target_height = ((f64::from(height) * scale).round() as u32).clamp(1, SIZE);
+        let scaled = image::imageops::resize(
+            &image,
+            target_width,
+            target_height,
+            image::imageops::FilterType::Triangle,
+        );
+        let mut square = image::RgbaImage::new(SIZE, SIZE);
+        image::imageops::replace(
+            &mut square,
+            &scaled,
+            i64::from((SIZE - scaled.width()) / 2),
+            i64::from((SIZE - scaled.height()) / 2),
+        );
+        square
+    };
     let mut png = Cursor::new(Vec::new());
     square.write_to(&mut png, image::ImageFormat::Png).ok()?;
-    Some(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png.into_inner())))
+    Some(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+    ))
 }
 
 impl super::NetClient {
+    /// Prepare a picked image off the UI thread. Bot picture ids under
+    /// [`super::BOT_PICTURE_ID_PREFIX`] centre-crop square; project logos keep
+    /// their whole image with transparent padding.
     pub(crate) fn prepare_logo(&self, id: String, file: rune::FileHandle) {
+        let cover = id.starts_with(super::BOT_PICTURE_ID_PREFIX);
         let sink = self.inner.sink.clone();
+        let failed_sink = self.inner.sink.clone();
         let reply = id.clone();
-        if std::thread::Builder::new().name("project-logo".into()).spawn(move || {
-            let result = raster_logo(&file).map(Value::String);
-            sink(NetEvent::RpcReply { id, ok: result.is_some(), result, error: None });
-        }).is_err() {
-            (self.inner.sink)(NetEvent::RpcReply { id: reply, ok: false, result: None, error: None });
+        if std::thread::Builder::new()
+            .name("picture-raster".into())
+            .spawn(move || {
+                let result = raster_image(&file, cover).map(Value::String);
+                sink(NetEvent::RpcReply {
+                    id,
+                    ok: result.is_some(),
+                    result,
+                    error: None,
+                });
+            })
+            .is_err()
+        {
+            failed_sink(NetEvent::RpcReply {
+                id: reply,
+                ok: false,
+                result: None,
+                error: None,
+            });
         }
     }
 }
@@ -1193,13 +1247,94 @@ mod tests {
         image::RgbaImage::from_pixel(120, 60, image::Rgba([1, 2, 3, 255]))
             .write_to(&mut bytes, image::ImageFormat::Png).unwrap();
         let file = rune::FileHandle::from_bytes("logo.png", bytes.into_inner());
-        let data = raster_logo(&file).unwrap();
+        let data = raster_image(&file, false).unwrap();
         let png = base64::engine::general_purpose::STANDARD.decode(data.strip_prefix("data:image/png;base64,").unwrap()).unwrap();
         let image = image::load_from_memory(&png).unwrap().to_rgba8();
         assert_eq!(image.dimensions(), (64, 64));
         assert_eq!(image.get_pixel(32, 0).0[3], 0);
         assert_eq!(image.get_pixel(32, 32).0, [1, 2, 3, 255]);
-        assert!(raster_logo(&rune::FileHandle::from_bytes("invalid.png", vec![42])).is_none());
+        assert!(raster_image(&rune::FileHandle::from_bytes("invalid.png", vec![42]), false).is_none());
+    }
+
+    #[test]
+    fn native_picture_worker_crops_webp_avatars_and_keeps_logo_padding() {
+        use base64::Engine;
+        let decode = |url: &str| {
+            let png = base64::engine::general_purpose::STANDARD
+                .decode(url.strip_prefix("data:image/png;base64,").unwrap())
+                .unwrap();
+            image::load_from_memory(&png).unwrap().to_rgba8()
+        };
+
+        // Project logos keep the whole landscape image with transparent padding.
+        let mut logo_bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(120, 60, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut logo_bytes, image::ImageFormat::Png)
+            .unwrap();
+        let logo = raster_image(&rune::FileHandle::from_bytes(
+            "logo.png",
+            logo_bytes.into_inner(),
+        ), false)
+        .expect("logo");
+        let logo = decode(&logo);
+        assert_eq!(logo.dimensions(), (64, 64));
+        assert_eq!(logo.get_pixel(32, 0).0[3], 0);
+        assert_eq!(logo.get_pixel(32, 32).0, [1, 2, 3, 255]);
+
+        // Avatar pictures centre-crop the square before downsizing, filling the circle.
+        let mut avatar = image::RgbaImage::from_pixel(120, 60, image::Rgba([240, 20, 10, 255]));
+        for y in 0..60 {
+            for x in 0..30 {
+                avatar.put_pixel(x, y, image::Rgba([10, 240, 20, 255]));
+                avatar.put_pixel(119 - x, y, image::Rgba([10, 240, 20, 255]));
+            }
+        }
+        let mut avatar_bytes = std::io::Cursor::new(Vec::new());
+        avatar
+            .write_to(&mut avatar_bytes, image::ImageFormat::Png)
+            .unwrap();
+        let cropped = raster_image(&rune::FileHandle::from_bytes(
+            "avatar.png",
+            avatar_bytes.into_inner(),
+        ), true)
+        .expect("avatar");
+        let cropped = decode(&cropped);
+        assert_eq!(cropped.dimensions(), (64, 64));
+        assert_eq!(cropped.get_pixel(0, 0).0, [240, 20, 10, 255]);
+        assert_eq!(cropped.get_pixel(63, 0).0, [240, 20, 10, 255]);
+        assert_eq!(cropped.get_pixel(32, 32).0[3], 255);
+
+        // WebP is decoded by the same bounded worker.
+        let mut webp_bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(40, 20, image::Rgba([12, 34, 56, 255]))
+            .write_to(&mut webp_bytes, image::ImageFormat::WebP)
+            .unwrap();
+        let webp = raster_image(&rune::FileHandle::from_bytes(
+            "avatar.webp",
+            webp_bytes.into_inner(),
+        ), true)
+        .expect("webp avatar");
+        let webp = decode(&webp);
+        assert_eq!(webp.dimensions(), (64, 64));
+        assert_eq!(webp.get_pixel(32, 32).0, [12, 34, 56, 255]);
+
+        // JPEG is accepted by the same path.
+        let mut jpeg_bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(40, 20, image::Rgb([90, 120, 150]))
+            .write_to(&mut jpeg_bytes, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = raster_image(&rune::FileHandle::from_bytes(
+            "avatar.jpg",
+            jpeg_bytes.into_inner(),
+        ), true)
+        .expect("jpeg avatar");
+        let jpeg = decode(&jpeg);
+        assert_eq!(jpeg.dimensions(), (64, 64));
+        assert_eq!(jpeg.get_pixel(32, 32).0[3], 255);
+
+        assert!(
+            raster_image(&rune::FileHandle::from_bytes("invalid.png", vec![42]), true).is_none()
+        );
     }
 
     #[test]

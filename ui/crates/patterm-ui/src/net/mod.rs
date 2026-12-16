@@ -313,3 +313,7 @@ pub(crate) enum LogoSource {
     Candidate(String),
     Upload(rune::FileHandle),
 }
+
+/// Prepared-image request ids for bot avatar pictures (centre-cropped square),
+/// as opposed to project logo requests (`project_raster:`).
+pub(crate) const BOT_PICTURE_ID_PREFIX: &str = "settings:bot_picture:";

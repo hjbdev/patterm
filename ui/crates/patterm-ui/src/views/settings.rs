@@ -4451,6 +4451,21 @@ mod verification {
             rt.update(|st, _| st.settings_bot_choose_avatar_kind(BotAvatarKind::Picture));
             settle(&mut rt);
             check(&mut rt, "bot-avatar-picture");
+            // A saved picture decodes and paints in the avatar preview.
+            let saved_picture = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAZklEQVR42u3QQREAAAQAMFG89Y+jCzmcPVZg0VnzWQgQIECAAAECBAgQIECAAAECBAgQIECAAAECBAgQIECAAAECBAgQIECAAAECBAgQIECAAAECBAgQIECAAAECBAgQIECAAAH3LUIpUf8vOmtbAAAAAElFTkSuQmCC";
+            rt.update(|st, _| st.settings_bot_set_picture(Some(saved_picture.into())));
+            settle(&mut rt);
+            check(&mut rt, "settings-bot-avatar-preview");
+            let pixels = rt
+                .capture_subtree_pixels("settings-bot-avatar-preview")
+                .expect("the preview draws the saved picture");
+            let (w, h, rgba) = pixels.to_rgba().expect("rgba");
+            let i = (((h / 2) * w + w / 2) * 4) as usize;
+            assert!(
+                rgba[i] > 180 && rgba[i + 1] < 80 && rgba[i + 2] < 90 && rgba[i + 3] > 240,
+                "picture pixels render red in the avatar preview, not the fallback face: {:?}",
+                &rgba[i..i + 4]
+            );
 
             // Custom model ID and error, then Codex speed selector.
             rt.update(|st, _| {

@@ -646,6 +646,7 @@ fn avatar_section(s: &AppState, k: &Kit, fit: Fit, ed: &BotEditor, bot: &Bot) ->
         let button = Button::new(label)
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Regular)
+            .disabled(ed.picture_busy)
             .on_press(|st: &mut AppState, tx: &mut Tx| st.settings_bot_pick_picture(tx))
             .build(k)
             .key("bot-avatar-picture");

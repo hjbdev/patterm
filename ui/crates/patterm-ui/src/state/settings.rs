@@ -8360,4 +8360,155 @@ mod tests {
         let raw: Vec<&String> = rt.state.usage_telemetry.clicks.keys().collect();
         assert!(raw.iter().all(|key| !key.contains("palette-input")));
     }
+
+    #[test]
+    fn bots_picture_picker_is_async_sequenced_and_clears_on_close_or_reopen() {
+        use base64::Engine as _;
+
+        let demo = AppState::demo();
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.bots_loaded = true;
+        s.settings.presets = demo.settings.presets.clone();
+        s.settings.catalog = demo.settings.catalog.clone();
+        s.settings.harnesses = demo.settings.harnesses.clone();
+        s.settings.bots = demo.settings.bots.clone();
+        s.settings.bots_revision = Some("r1".into());
+        s.settings_edit_bot("bot_scout");
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(png.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        let pick = |_session: u64, bytes: Vec<u8>, name: &str, mime: Option<&str>|
+            -> Result<Option<Vec<rune::FileHandle>>, rune::FileDialogError> {
+            let mut file = rune::FileHandle::from_bytes(name, bytes);
+            if let Some(mime) = mime {
+                file = file.with_mime(mime);
+            }
+            Ok(Some(vec![file]))
+        };
+        let ed = s.settings.bot_editor.as_ref().unwrap();
+        let session1 = ed.session;
+        let pin = ed.pin.clone();
+        // The picker hands the file to the bounded worker; nothing is read on
+        // the UI thread and the editor is busy until its reply arrives.
+        s.settings_bot_picture_picked(
+            session1,
+            "bot_scout".into(),
+            pin.clone(),
+            pick(session1, png_bytes.clone(), "photo.png", Some("image/png")),
+        );
+        let ed = s.settings.bot_editor.as_ref().unwrap();
+        assert!(ed.picture_busy);
+        let seq1 = s.settings.bots_ui.picture_request_seq().unwrap();
+        // A second picker request is ignored while one is preparing.
+        s.settings_bot_picture_picked(
+            session1,
+            "bot_scout".into(),
+            pin.clone(),
+            pick(session1, png_bytes.clone(), "other.png", Some("image/png")),
+        );
+        assert_eq!(s.settings.bots_ui.picture_request_seq(), Some(seq1));
+
+        // Closing and reopening the same bot gets a fresh editor session; the
+        // old request and any late result cannot land on the reopened page.
+        s.settings_close_bot_editor();
+        assert!(s.settings.bots_ui.picture_request_seq().is_none());
+        s.settings_edit_bot("bot_scout");
+        let session2 = s.settings.bot_editor.as_ref().unwrap().session;
+        assert_ne!(session1, session2);
+        s.settings_bot_picture_picked(
+            session1,
+            "bot_scout".into(),
+            pin.clone(),
+            pick(session1, png_bytes.clone(), "stale.png", Some("image/png")),
+        );
+        assert!(s.settings.bots_ui.picture_request_seq().is_none());
+        let before = s
+            .settings
+            .bots
+            .iter()
+            .find(|b| b.id == "bot_scout")
+            .unwrap()
+            .avatar
+            .picture
+            .clone();
+        s.settings_on_net_reply(
+            &format!("settings:bot_picture:{seq1}"),
+            true,
+            Some(json!(png)),
+            None,
+        );
+        assert_eq!(
+            s.settings
+                .bots
+                .iter()
+                .find(|b| b.id == "bot_scout")
+                .unwrap()
+                .avatar
+                .picture,
+            before
+        );
+        assert!(!s.settings.bot_editor.as_ref().unwrap().picture_busy);
+
+        // The reopened editor can pick, and its sequenced reply saves the picture.
+        let pin = s.settings.bot_editor.as_ref().unwrap().pin.clone();
+        s.settings_bot_picture_picked(
+            session2,
+            "bot_scout".into(),
+            pin.clone(),
+            pick(session2, png_bytes.clone(), "photo.png", None),
+        );
+        let seq2 = s.settings.bots_ui.picture_request_seq().unwrap();
+        assert_ne!(seq1, seq2);
+        s.settings_on_net_reply(
+            &format!("settings:bot_picture:{seq2}"),
+            true,
+            Some(json!(png)),
+            None,
+        );
+        let bot = s
+            .settings
+            .bots
+            .iter()
+            .find(|b| b.id == "bot_scout")
+            .unwrap();
+        assert_eq!(bot.avatar.kind, BotAvatarKind::Picture);
+        assert_eq!(bot.avatar.picture.as_deref(), Some(png));
+        let ed = s.settings.bot_editor.as_ref().unwrap();
+        assert!(!ed.picture_busy);
+        assert!(ed.avatar_error.is_none());
+
+        // Unsupported files fail locally without starting a worker request.
+        s.settings_bot_picture_picked(
+            session2,
+            "bot_scout".into(),
+            pin.clone(),
+            pick(session2, b"not an image".to_vec(), "notes.txt", Some("text/plain")),
+        );
+        let ed = s.settings.bot_editor.as_ref().unwrap();
+        assert!(ed.avatar_error.is_some());
+        assert!(!ed.picture_busy);
+        assert!(s.settings.bots_ui.picture_request_seq().is_none());
+        s.settings.bot_editor.as_mut().unwrap().avatar_error = None;
+
+        // A failed worker reply shows the picture error on the same editor.
+        s.settings_bot_picture_picked(
+            session2,
+            "bot_scout".into(),
+            pin,
+            pick(session2, png_bytes, "broken.png", Some("image/png")),
+        );
+        let seq3 = s.settings.bots_ui.picture_request_seq().unwrap();
+        s.settings_on_net_reply(
+            &format!("settings:bot_picture:{seq3}"),
+            false,
+            None,
+            None,
+        );
+        let ed = s.settings.bot_editor.as_ref().unwrap();
+        assert!(!ed.picture_busy);
+        assert_eq!(ed.avatar_error.as_deref(), Some("That picture could not be read."));
+    }
+
 }

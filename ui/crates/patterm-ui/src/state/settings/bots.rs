@@ -10,7 +10,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use base64::Engine as _;
 use patterm_protocol::bots::{
     ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotState, BotVoiceAcknowledgements,
     BotVoiceName, BotVoiceProfile, DiscordBotStatus, DiscordState,
@@ -37,6 +36,9 @@ pub const MEMORY_BUDGETS: [u32; 3] = [2000, 4000, 8000];
 pub const EMOJI: [&str; 10] = ["🦊", "🐙", "🦉", "🐢", "🤖", "🌱", "⚡", "🧠", "🎩", "🍄"];
 const MAX_PICTURE_BYTES: usize = 64 * 1024;
 const MAX_PICTURE_DATA_URL: usize = (MAX_PICTURE_BYTES * 4 + 2) / 3 + 64;
+/// Source files are copied once and rasterised in a bounded worker, never read
+/// unbounded on the UI thread.
+const MAX_PICTURE_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Which user projects a bot reaches, as the editor offers it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +94,8 @@ pub struct ModelDraft {
 #[derive(Clone)]
 pub struct BotEditor {
     pub bot_id: String,
+    /// Distinguishes this opening of the bot page from a later reopen of the same bot.
+    pub session: u64,
     /// The host the page was opened for; its bot-specific reads/writes go only there.
     pub pin: HostPin,
     pub name: TextEdit,
@@ -101,6 +105,7 @@ pub struct BotEditor {
     pub avatar_part: FacePart,
     pub custom_emoji: TextEdit,
     pub avatar_error: Option<String>,
+    pub picture_busy: bool,
     pub model: ModelDraft,
     pub model_error: Option<String>,
     pub purview_kind: BotPurviewDraft,
@@ -129,8 +134,10 @@ impl std::fmt::Debug for BotEditor {
             .field("name_error", &self.name_error)
             .field("avatar_kind", &self.avatar_kind)
             .field("avatar_part", &self.avatar_part)
+            .field("session", &self.session)
             .field("custom_emoji", &self.custom_emoji)
             .field("avatar_error", &self.avatar_error)
+            .field("picture_busy", &self.picture_busy)
             .field("model", &self.model)
             .field("model_error", &self.model_error)
             .field("purview_kind", &self.purview_kind)
@@ -257,6 +264,14 @@ struct RestartFlow {
     cancelled: bool,
 }
 
+#[derive(Clone)]
+struct PictureRequest {
+    seq: u64,
+    bot_id: String,
+    session: u64,
+    pin: HostPin,
+}
+
 /// Transient Bots settings state: drafts, queued writes, pinned host requests and prompts.
 pub struct BotsUi {
     pub user_name: TextEdit,
@@ -273,9 +288,11 @@ pub struct BotsUi {
     discord_poll_at: Option<f64>,
     discord_poll_bot: Option<String>,
     discord_token_req: Option<DiscordTokenRequest>,
+    picture_req: Option<PictureRequest>,
     restart_flow: Option<RestartFlow>,
     refresh_discord_after_save: HashSet<String>,
     seq: u64,
+    editor_seq: u64,
 }
 
 impl BotsUi {
@@ -295,9 +312,11 @@ impl BotsUi {
             discord_poll_at: None,
             discord_poll_bot: None,
             discord_token_req: None,
+            picture_req: None,
             restart_flow: None,
             refresh_discord_after_save: HashSet::new(),
             seq: 0,
+            editor_seq: 0,
         }
     }
 
@@ -322,6 +341,11 @@ impl BotsUi {
         self.restarts.get(id)
     }
 
+    #[cfg(test)]
+    pub(crate) fn picture_request_seq(&self) -> Option<u64> {
+        self.picture_req.as_ref().map(|request| request.seq)
+    }
+
     pub fn confirm_prompt(&self) -> Option<(String, String, String)> {
         self.confirm.as_ref().map(|c| match c {
             BotConfirm::DeleteBot { name, .. } => (
@@ -340,6 +364,11 @@ impl BotsUi {
     fn next_token(&mut self) -> u64 {
         self.seq = self.seq.wrapping_add(1).max(1);
         self.seq
+    }
+
+    fn next_editor_session(&mut self) -> u64 {
+        self.editor_seq = self.editor_seq.wrapping_add(1).max(1);
+        self.editor_seq
     }
 }
 
@@ -997,6 +1026,7 @@ impl AppState {
         ui.discord_poll_at = None;
         ui.discord_poll_bot = None;
         ui.discord_token_req = None;
+        ui.picture_req = None;
         ui.projects.clear();
         ui.projects_pin = None;
         ui.projects_seq = 0;
@@ -1240,8 +1270,10 @@ impl AppState {
             patterm_protocol::bots::BotPurview::Projects { project_ids } => project_ids.clone(),
             _ => Vec::new(),
         };
+        let session = self.settings.bots_ui.next_editor_session();
         self.settings.bot_editor = Some(BotEditor {
             bot_id: id.to_owned(),
+            session,
             pin: pin.clone(),
             name: TextEdit::new(bot.name.clone()),
             about: TextEdit::new(bot.instructions.clone()),
@@ -1250,6 +1282,7 @@ impl AppState {
             avatar_part: FacePart::Body,
             custom_emoji: TextEdit::new(custom_emoji),
             avatar_error: None,
+            picture_busy: false,
             model,
             model_error: None,
             purview_kind,
@@ -1619,7 +1652,11 @@ impl AppState {
         let Some(ed) = self.settings.bot_editor.as_ref() else {
             return;
         };
+        if ed.picture_busy || self.settings.bots_ui.picture_req.is_some() {
+            return;
+        }
         let bot_id = ed.bot_id.clone();
+        let session = ed.session;
         let pin = ed.pin.clone();
         let options = rune::FileDialogOptions {
             title: "Bot picture".into(),
@@ -1630,58 +1667,90 @@ impl AppState {
             ..rune::FileDialogOptions::default()
         };
         tx.pick_files(options, move |st: &mut AppState, result, _tx| {
-            if st.settings.host.holds(&pin)
-                && st
-                    .settings
-                    .bot_editor
-                    .as_ref()
-                    .is_some_and(|ed| ed.bot_id == bot_id)
-            {
-                st.settings_bot_picture_picked(result);
-            }
+            st.settings_bot_picture_picked(session, bot_id.clone(), pin.clone(), result);
         });
     }
 
     pub fn settings_bot_picture_picked(
         &mut self,
+        session: u64,
+        bot_id: String,
+        pin: HostPin,
         result: Result<Option<Vec<FileHandle>>, FileDialogError>,
     ) {
-        let Ok(Some(files)) = result else {
+        let current =
+            self.settings.host.holds(&pin)
+                && self.settings.bot_editor.as_ref().is_some_and(|ed| {
+                    ed.bot_id == bot_id && ed.session == session && !ed.picture_busy
+                })
+                && self.settings.bots_ui.picture_req.is_none();
+        if !current {
             return;
-        };
-        let Some(file) = files.into_iter().next() else {
-            return;
-        };
-        let mime = file
-            .mime()
-            .map(str::to_ascii_lowercase)
-            .filter(|m| matches!(m.as_str(), "image/png" | "image/jpeg" | "image/webp"))
-            .or_else(
-                || match file.extension().map(str::to_ascii_lowercase).as_deref() {
-                    Some("png") => Some("image/png".into()),
-                    Some("jpg" | "jpeg") => Some("image/jpeg".into()),
-                    Some("webp") => Some("image/webp".into()),
-                    _ => None,
-                },
-            );
-        let Some(mime) = mime else {
-            if let Some(ed) = self.settings.bot_editor.as_mut() {
-                ed.avatar_error = Some("That picture could not be read.".into());
-            }
-            return;
-        };
-        let bytes = match file.read_bytes() {
-            Ok(bytes) if !bytes.is_empty() && bytes.len() <= MAX_PICTURE_BYTES => bytes,
-            _ => {
+        }
+        let file = match result {
+            Ok(Some(files)) => match files.into_iter().next() {
+                Some(file) => file,
+                None => return,
+            },
+            Ok(None) => return,
+            Err(_) => {
                 if let Some(ed) = self.settings.bot_editor.as_mut() {
                     ed.avatar_error = Some("That picture could not be read.".into());
                 }
                 return;
             }
         };
-        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
-        let data_url = format!("data:{mime};base64,{encoded}");
-        self.settings_bot_set_picture(Some(data_url));
+        let Some(mime) = picture_mime(&file) else {
+            if let Some(ed) = self.settings.bot_editor.as_mut() {
+                ed.avatar_error = Some("That picture could not be read.".into());
+            }
+            return;
+        };
+        let file = if file
+            .mime()
+            .is_some_and(|known| known.eq_ignore_ascii_case(mime))
+        {
+            file
+        } else {
+            file.with_mime(mime)
+        };
+        if file
+            .size()
+            .is_some_and(|size| size > MAX_PICTURE_SOURCE_BYTES)
+        {
+            if let Some(ed) = self.settings.bot_editor.as_mut() {
+                ed.avatar_error = Some("That picture could not be read.".into());
+            }
+            return;
+        }
+        if !self.settings_bots_live() {
+            if let Some(ed) = self.settings.bot_editor.as_mut() {
+                ed.avatar_error = Some("No connection to the server.".into());
+            }
+            return;
+        }
+        let Some(net) = self.net.clone() else {
+            if let Some(ed) = self.settings.bot_editor.as_mut() {
+                ed.avatar_error = Some("No connection to the server.".into());
+            }
+            return;
+        };
+        let seq = self.settings.bots_ui.next_token();
+        let request_id = format!("{}{seq}", crate::net::BOT_PICTURE_ID_PREFIX);
+        self.settings.bots_ui.picture_req = Some(PictureRequest {
+            seq,
+            bot_id,
+            session,
+            pin,
+        });
+        if let Some(ed) = self.settings.bot_editor.as_mut() {
+            ed.picture_busy = true;
+            ed.avatar_error = None;
+        }
+        #[cfg(target_arch = "wasm32")]
+        net.prepare_logo(request_id, crate::net::LogoSource::Upload(file));
+        #[cfg(not(target_arch = "wasm32"))]
+        net.prepare_logo(request_id, file);
     }
 
     // ── Model ──────────────────────────────────────────────────────────────
@@ -2655,6 +2724,41 @@ impl AppState {
             }
             return true;
         }
+        if let Some(rest) = kind.strip_prefix("bot_picture:") {
+            let Ok(seq) = rest.parse::<u64>() else {
+                return true;
+            };
+            if self
+                .settings
+                .bots_ui
+                .picture_req
+                .as_ref()
+                .is_none_or(|req| req.seq != seq)
+            {
+                return true;
+            }
+            let Some(req) = self.settings.bots_ui.picture_req.take() else {
+                return true;
+            };
+            let same_editor = self.settings.host.holds(&req.pin)
+                && self
+                    .settings
+                    .bot_editor
+                    .as_ref()
+                    .is_some_and(|ed| ed.bot_id == req.bot_id && ed.session == req.session);
+            if !same_editor {
+                return true;
+            }
+            if let Some(ed) = self.settings.bot_editor.as_mut() {
+                ed.picture_busy = false;
+            }
+            if ok && let Some(Value::String(data)) = result.cloned() {
+                self.settings_bot_set_picture(Some(data));
+            } else if let Some(ed) = self.settings.bot_editor.as_mut() {
+                ed.avatar_error = Some("That picture could not be read.".into());
+            }
+            return true;
+        }
         if let Some(rest) = kind.strip_prefix("bot_discord:") {
             let Ok(seq) = rest.parse::<u64>() else {
                 return true;
@@ -2835,6 +2939,21 @@ fn parse_host_project(value: &Value) -> Option<BotProject> {
         return Some(BotProject { id, name });
     }
     None
+}
+
+fn picture_mime(file: &FileHandle) -> Option<&'static str> {
+    match file.mime().map(str::to_ascii_lowercase).as_deref() {
+        Some("image/png") => return Some("image/png"),
+        Some("image/jpeg") => return Some("image/jpeg"),
+        Some("image/webp") => return Some("image/webp"),
+        _ => {}
+    }
+    match file.extension().map(str::to_ascii_lowercase).as_deref() {
+        Some("png") => Some("image/png"),
+        Some("jpg" | "jpeg") => Some("image/jpeg"),
+        Some("webp") => Some("image/webp"),
+        _ => None,
+    }
 }
 
 fn valid_picture_url(url: &str) -> bool {
