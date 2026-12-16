@@ -4093,10 +4093,10 @@ pub fn attachment_too_large(size: Option<u64>) -> bool {
 pub const MAX_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
 pub const ATTACHMENT_TOO_LARGE: &str = "Files must be at most 256 MiB, or 10 MiB for images";
 
-/// Allow a minute plus transfer time at about 1 Mbit/s.
-pub fn upload_timeout_ms(size: u64) -> u64 {
-    60_000 + size.div_ceil(128 * 1024) * 1000
-}
+/// Even a tiny upload can wait behind a large batch. Allow the server's
+/// 45-minute queue and transfer budget, two minutes for a paired finish
+/// and a minute for the reply. The server still times out idle bodies.
+pub const UPLOAD_TIMEOUT_MS: u64 = (45 + 2 + 1) * 60_000;
 
 /// The reason in a refused request's JSON body: the Rust server's `message` or the
 /// TypeScript server's `error`.
@@ -5763,16 +5763,11 @@ mod upload_tests {
     }
 
     #[test]
-    fn large_file_upload_limits_and_timeout() {
+    fn large_file_upload_limits() {
         assert!(!attachment_too_large(None));
         assert!(!attachment_too_large(Some(11 * 1024 * 1024)));
         assert!(!attachment_too_large(Some(256 * 1024 * 1024)));
         assert!(attachment_too_large(Some(256 * 1024 * 1024 + 1)));
-        assert_eq!(upload_timeout_ms(MAX_ATTACHMENT_BYTES), 2_108_000);
-        assert_eq!(upload_timeout_ms(0), 60_000);
-        assert_eq!(upload_timeout_ms(1), 61_000);
-        assert_eq!(upload_timeout_ms(128 * 1024), 61_000);
-        assert_eq!(upload_timeout_ms(100 * 1024 * 1024), 60_000 + 800_000);
     }
 
     #[test]

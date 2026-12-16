@@ -18,7 +18,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
-use crate::state::conversation::{http_error_message, upload_timeout_ms};
+use crate::state::conversation::{UPLOAD_TIMEOUT_MS, http_error_message};
 
 use super::{
     EventSink, NetCommand, NetEvent, build_ws_payload, origin_of, parse_ws_text, ws_url_of,
@@ -997,12 +997,11 @@ async fn http_upload(shared: &SharedHttp, id: String, path: String, file: super:
     };
     let url = absolute_url(shared, path);
     let trusted = same_origin_url(shared, &url);
-    let timeout = upload_timeout_ms(size.unwrap_or(MAX_ATTACHMENT_BYTES));
     let body = upload_body(reader, size);
     let mut req = shared
         .http
         .post(&url)
-        .timeout(Duration::from_millis(timeout))
+        .timeout(Duration::from_millis(UPLOAD_TIMEOUT_MS))
         .header(ORIGIN, &shared.origin)
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream");
     let sent = trusted.then(|| shared.cookie_header()).flatten();

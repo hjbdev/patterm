@@ -14,7 +14,7 @@ use web_sys::{
     Response, WebSocket,
 };
 
-use crate::state::conversation::{http_error_message, upload_timeout_ms};
+use crate::state::conversation::{UPLOAD_TIMEOUT_MS, http_error_message};
 
 use super::{EventSink, NetCommand, NetEvent, build_ws_payload, parse_ws_text};
 
@@ -449,7 +449,6 @@ async fn http_upload(
         }
     };
     let url = api_url(&server_url, &path);
-    let timeout = upload_timeout_ms(size.unwrap_or(MAX_ATTACHMENT_BYTES));
     report_post(
         &sink,
         id,
@@ -457,7 +456,7 @@ async fn http_upload(
             "POST",
             &url,
             Some(("application/octet-stream", body)),
-            Some(timeout),
+            Some(UPLOAD_TIMEOUT_MS),
         )
         .await,
     );
