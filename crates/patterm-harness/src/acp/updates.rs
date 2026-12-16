@@ -166,11 +166,8 @@ impl State {
                 self.emit(AcpEvent::Controls);
             }
             SessionUpdate::ConfigOptionUpdate(_) => {
-                self.options = raw
-                    .get("configOptions")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
+                self.options.clear();
+                self.take_options(&raw);
                 self.emit(AcpEvent::Controls);
             }
             SessionUpdate::CurrentModeUpdate(update) => {

@@ -76,7 +76,7 @@ pub struct ModelCatalog {
 
 /// The cached catalogue; an unreadable one reads as empty.
 pub async fn read(db: &Database) -> AppResult<HarnessModelCatalog> {
-    Ok(settings::read_raw(db, KEY)
+    let mut catalog = settings::read_raw(db, KEY)
         .await?
         .map(|json| {
             serde_json::from_str(&json).unwrap_or_else(|error| {
@@ -84,7 +84,13 @@ pub async fn read(db: &Database) -> AppResult<HarnessModelCatalog> {
                 HarnessModelCatalog::default()
             })
         })
-        .unwrap_or_default())
+        .unwrap_or_default();
+    if let Some(codex) = &mut catalog.providers.codex {
+        for model in &mut codex.models {
+            patterm_harness::codex::complete_reasoning_efforts(&model.id, &mut model.reasoning);
+        }
+    }
+    Ok(catalog)
 }
 
 impl ModelCatalog {
@@ -510,11 +516,12 @@ pub fn parse_codex_catalog(value: &Value) -> Result<Vec<HarnessModel>, String> {
             if record.get("visibility").and_then(Value::as_str) != Some("list") {
                 return None;
             }
-            let reasoning = record
+            let mut reasoning = record
                 .get("supported_reasoning_levels")
                 .and_then(Value::as_array)
                 .map(|levels| strings(levels.iter().map(|level| level.get("effort"))))
                 .unwrap_or_default();
+            patterm_harness::codex::complete_reasoning_efforts(slug, &mut reasoning);
             let service_tiers = record
                 .get("service_tiers")
                 .and_then(Value::as_array)
@@ -672,6 +679,18 @@ mod tests {
 
     #[test]
     fn codex_offers_only_listed_models_with_their_tiers() {
+        let astra = parse_codex_catalog(&json!({ "models": [
+            { "slug": "gpt-6.2-astra", "visibility": "list",
+              "supported_reasoning_levels": [{ "effort": "ultra" }] },
+            { "slug": "gpt-6.3-astra", "visibility": "list",
+              "supported_reasoning_levels": [{ "effort": "ultra" }] },
+            { "slug": "gpt-6.3-astra", "visibility": "list",
+              "supported_reasoning_levels": [{ "effort": "ultra" }, { "effort": "persistent" }] },
+        ]}))
+        .expect("Astra models");
+        assert_eq!(astra[0].reasoning, ["ultra"]);
+        assert_eq!(astra[1].reasoning, ["ultra", "persistent"]);
+        assert_eq!(astra[2].reasoning, astra[1].reasoning);
         let models = parse_codex_catalog(&json!({ "models": [
             { "slug": "gpt-5", "display_name": "GPT-5", "visibility": "list",
               "default_reasoning_level": "medium",

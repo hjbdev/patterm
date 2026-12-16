@@ -2,6 +2,12 @@
 
 use super::*;
 
+pub(super) fn is_xhigh(value: &str) -> bool {
+    ["xhigh", "extra_high", "extra-high", "extra high"]
+        .iter()
+        .any(|alias| value.eq_ignore_ascii_case(alias))
+}
+
 impl State {
     pub(super) fn option(&self, id: &str) -> Option<&Value> {
         self.options
@@ -12,6 +18,25 @@ impl State {
     pub(super) fn take_options(&mut self, result: &Value) {
         if let Some(options) = result.get("configOptions").and_then(Value::as_array) {
             self.options.clone_from(options);
+            // Resolve a returned display name before saving or projecting it.
+            // A real option ID always wins, even when it is also another label.
+            if let Some(level) = self.options.iter_mut().find(|o| o["id"] == "thought_level")
+                && let Some(current) = current_value(level)
+                && !option_values(level).any(|id| id == current)
+            {
+                let matches: Vec<_> = option_entries(level)
+                    .filter(|entry| {
+                        (is_xhigh(current) && entry["value"].as_str().is_some_and(is_xhigh))
+                            || entry["name"]
+                                .as_str()
+                                .is_some_and(|name| name.eq_ignore_ascii_case(current))
+                    })
+                    .filter_map(|entry| entry["value"].as_str())
+                    .collect();
+                if let [value] = matches.as_slice() {
+                    level["currentValue"] = Value::String((*value).to_owned());
+                }
+            }
         }
     }
 
@@ -152,11 +177,8 @@ pub(super) async fn open_session(shared: &Arc<Mutex<State>>) -> Result<(), RpcFa
             return Err(RpcFailure::agent("ACP agent returned no session id"));
         };
         state.session_id.clone_from(&session_id);
-        state.options = session
-            .get("configOptions")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
+        state.options.clear();
+        state.take_options(&session);
         state.model = session
             .pointer("/models/currentModelId")
             .and_then(Value::as_str)
@@ -336,16 +358,18 @@ pub(super) fn current_value(option: &Value) -> Option<&str> {
 
 // Option values, flattening grouped options.
 pub(super) fn option_values(option: &Value) -> impl Iterator<Item = &str> {
+    option_entries(option).filter_map(|entry| entry["value"].as_str())
+}
+
+pub(super) fn option_entries(option: &Value) -> impl Iterator<Item = &Value> {
     option
         .get("options")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .flat_map(
-            |entry| match entry.get("options").and_then(Value::as_array) {
-                Some(group) => group.iter().collect::<Vec<_>>(),
-                None => vec![entry],
-            },
-        )
-        .filter_map(|entry| entry.get("value").and_then(Value::as_str))
+        .flat_map(|entry| {
+            entry["options"]
+                .as_array()
+                .map_or_else(|| std::slice::from_ref(entry), Vec::as_slice)
+        })
 }

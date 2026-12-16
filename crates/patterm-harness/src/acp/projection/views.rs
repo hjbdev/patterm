@@ -309,21 +309,18 @@ pub(super) fn controls(state: &AcpControls, revision: u64) -> Controls {
             id: string(option.get("id")),
             label: string(option.get("name")),
             value: string(option.get("currentValue")),
-            options: option
-                .get("options")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or_default()
-                .iter()
-                .flat_map(
-                    |entry| match entry.get("options").and_then(Value::as_array) {
-                        Some(group) => group.clone(),
-                        None => vec![entry.clone()],
-                    },
-                )
+            options: crate::acp::start::option_entries(option)
                 .map(|entry| ControlOption {
                     value: string(entry.get("value")),
-                    label: string(entry.get("name")),
+                    label: if option["id"] == "thought_level"
+                        && entry["value"]
+                            .as_str()
+                            .is_some_and(crate::acp::start::is_xhigh)
+                    {
+                        "XHigh".into()
+                    } else {
+                        string(entry.get("name"))
+                    },
                     description: entry
                         .get("description")
                         .and_then(Value::as_str)

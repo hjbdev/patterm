@@ -283,6 +283,25 @@ async fn snapshot_reads() {
     }
     let (driver, _events) = CodexDriver::start(config).await.unwrap();
     let mut projection = CodexProjection::new(driver.thread_id(), None);
+    use patterm_harness::codex::CodexSetting;
+    driver.configure(CodexSetting::Model("gpt-6.3-astra".into()));
+    projection.refresh(&driver).await;
+    let effort = projection
+        .controls()
+        .selectors
+        .iter()
+        .find(|s| s.id == "effort")
+        .unwrap();
+    assert_eq!(effort.options.last().unwrap().label, "Persistent");
+    driver.configure(CodexSetting::Effort("persistent".into()));
+    projection.refresh(&driver).await;
+    let effort = projection
+        .controls()
+        .selectors
+        .iter()
+        .find(|s| s.id == "effort")
+        .unwrap();
+    assert_eq!(effort.value, "persistent");
     let counter = scratch.0.join("terminal-reads");
     std::fs::write(&counter, "0").unwrap();
     let mut reads = Vec::new();
@@ -432,6 +451,9 @@ async fn guard_has_the_last_word() {
 async fn prompt_runs_a_turn() {
     let scratch = Scratch::new("codex-prompt");
     let (driver, mut events) = start(&scratch).await;
+    use patterm_harness::codex::CodexSetting;
+    driver.configure(CodexSetting::Model("gpt-6.3-astra".into()));
+    driver.configure(CodexSetting::Effort("persistent".into()));
     let turn = driver
         .prompt(CodexPrompt {
             text: "hello".into(),
@@ -750,7 +772,10 @@ mod fake {
                 reply(json!({ "goal": { "objective": "ship it", "status": "active" } }))
             }
             "config/read" => reply(json!({"config": {}})),
-            "model/list" => reply(json!({"data": []})),
+            "model/list" => reply(json!({"data": [{
+                "id": "astra", "model": "gpt-6.3-astra",
+                "supportedReasoningEfforts": [{"reasoningEffort":"high"}, {"reasoningEffort":"ultra"}]
+            }]})),
             "thread/backgroundTerminals/list" => {
                 let mut fake = state.lock().unwrap();
                 fake.terminal_reads += 1;
@@ -840,6 +865,10 @@ mod fake {
                 completed(out, "thread-1", &turn, "interrupted");
             }
             "turn/start" => {
+                if params["clientUserMessageId"] == "client-1" {
+                    assert_eq!(params["model"], "gpt-6.3-astra");
+                    assert_eq!(params["effort"], "persistent");
+                }
                 let text = params["input"][0]["text"]
                     .as_str()
                     .unwrap_or_default()

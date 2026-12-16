@@ -371,17 +371,14 @@ fn model_display_from(models: &[HarnessModel], model: Option<&str>) -> String {
 }
 
 fn reasoning_levels_from(models: &[HarnessModel], model: Option<&str>) -> Vec<String> {
-    let chosen: Vec<String> = model
-        .and_then(|id| models.iter().find(|entry| entry.id == id))
-        .map(|entry| entry.reasoning.clone())
-        .unwrap_or_default();
-    if !chosen.is_empty() {
-        return chosen;
+    if let Some(entry) = model.and_then(|id| models.iter().find(|entry| entry.id == id)) {
+        return entry.reasoning.clone();
     }
+    // A custom or default model has no confirmed support for Persistent.
     let mut levels: Vec<String> = Vec::new();
     for entry in models {
         for level in &entry.reasoning {
-            if !levels.contains(level) {
+            if level != "persistent" && !levels.contains(level) {
                 levels.push(level.clone());
             }
         }
@@ -4996,6 +4993,14 @@ mod tests {
 
     #[test]
     fn preset_editor_rejects_a_reasoning_level_the_model_does_not_offer() {
+        let models: Vec<HarnessModel> = serde_json::from_value(serde_json::json!([
+            {"id":"gpt-6.3-astra","label":"Astra","reasoning":["ultra","persistent"]},
+            {"id":"other","label":"Other","reasoning":[]}
+        ])).unwrap();
+        assert_eq!(reasoning_levels_from(&models, Some("gpt-6.3-astra")), ["ultra", "persistent"]);
+        assert!(reasoning_levels_from(&models, Some("other")).is_empty());
+        assert_eq!(reasoning_levels_from(&models, None), ["ultra"]);
+
         let mut s = AppState::demo();
         s.settings_add_preset(HarnessId::Claude);
         assert_eq!(
