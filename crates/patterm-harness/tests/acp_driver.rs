@@ -216,6 +216,35 @@ async fn resume_reapplies_saved_controls() {
         "{set:?}"
     );
     driver.stop().await;
+
+    // Older hosts saved the display name returned by agy. The next load
+    // should restore the offered ID and keep it for subsequent restarts.
+    let path = std::fs::read_dir(scratch.0.join("settings"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    saved["reasoning"] = json!("extra");
+    std::fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
+    for _ in 0..2 {
+        let mut resumed = launch(&scratch, Some(SESSION));
+        resumed.model = None;
+        resumed.reasoning = None;
+        let (driver, _events) = start(resumed).await;
+        let snapshot = driver.snapshot();
+        let level = snapshot
+            .controls
+            .config_options
+            .iter()
+            .find(|o| o["id"] == "thought_level")
+            .unwrap();
+        assert_eq!(level["currentValue"], "xhigh");
+        driver.stop().await;
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["reasoning"], "xhigh");
+    }
 }
 
 /// The fake agent: ACP JSON-RPC on stdio, scripted by prompt text. It

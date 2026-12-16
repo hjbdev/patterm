@@ -8,6 +8,23 @@ pub(super) fn is_xhigh(value: &str) -> bool {
         .any(|alias| value.eq_ignore_ascii_case(alias))
 }
 
+// Older sessions may have saved a display name. Exact IDs win even if
+// another option uses the same label. Never guess between two matches.
+fn reasoning_id<'a>(level: &'a Value, wanted: &str) -> Option<&'a str> {
+    if let Some(id) = option_values(level).find(|id| *id == wanted) {
+        return Some(id);
+    }
+    let mut matches = option_entries(level).filter_map(|entry| {
+        let id = entry["value"].as_str()?;
+        let named = entry["name"]
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(wanted));
+        (named || (is_xhigh(wanted) && is_xhigh(id))).then_some(id)
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
 impl State {
     pub(super) fn option(&self, id: &str) -> Option<&Value> {
         self.options
@@ -18,24 +35,12 @@ impl State {
     pub(super) fn take_options(&mut self, result: &Value) {
         if let Some(options) = result.get("configOptions").and_then(Value::as_array) {
             self.options.clone_from(options);
-            // Resolve a returned display name before saving or projecting it.
-            // A real option ID always wins, even when it is also another label.
             if let Some(level) = self.options.iter_mut().find(|o| o["id"] == "thought_level")
                 && let Some(current) = current_value(level)
-                && !option_values(level).any(|id| id == current)
+                && let Some(id) = reasoning_id(level, current)
+                && id != current
             {
-                let matches: Vec<_> = option_entries(level)
-                    .filter(|entry| {
-                        (is_xhigh(current) && entry["value"].as_str().is_some_and(is_xhigh))
-                            || entry["name"]
-                                .as_str()
-                                .is_some_and(|name| name.eq_ignore_ascii_case(current))
-                    })
-                    .filter_map(|entry| entry["value"].as_str())
-                    .collect();
-                if let [value] = matches.as_slice() {
-                    level["currentValue"] = Value::String((*value).to_owned());
-                }
+                level["currentValue"] = Value::String(id.to_owned());
             }
         }
     }
@@ -263,13 +268,17 @@ pub(super) async fn open_session(shared: &Arc<Mutex<State>>) -> Result<(), RpcFa
             }
         }
     }
-    if let Some(wanted) = wanted_reasoning {
+    if let Some(mut wanted) = wanted_reasoning {
         let (current, offered) = {
             let state = lock(shared);
             let option = state.option("thought_level");
+            let resolved = option.and_then(|level| reasoning_id(level, &wanted));
+            if let Some(id) = resolved {
+                wanted = id.to_owned();
+            }
             (
                 option.and_then(current_value).map(str::to_owned),
-                option.is_none_or(|option| option_values(option).any(|value| value == wanted)),
+                option.is_none() || resolved.is_some(),
             )
         };
         if current.as_deref() != Some(&wanted) {
