@@ -24,6 +24,7 @@ pub struct SummaryUiState {
     /// The local setting sent with the save now in flight.
     pub sent: Option<AutoSummarySettings>,
     pub sent_pin: Option<HostPin>,
+    pub save_revision: u64,
     pub test_running: bool,
     pub test_passed: bool,
     pub test_error: Option<String>,
@@ -381,9 +382,14 @@ impl AppState {
         };
         self.settings.summary_ui.saving = true;
         self.settings.summary_ui.sent = Some(self.settings.auto_summaries.clone());
+        let revision = self.settings.summary_ui.save_revision.wrapping_add(1);
+        self.settings.summary_ui.save_revision = revision;
         self.settings.summary_ui.sent_pin = Some(pin);
         self.settings_send(NetCommand::HttpPut {
-            id: self.settings.host.fence("settings:auto_summaries_save"),
+            id: self
+                .settings
+                .host
+                .fence(&format!("settings:auto_summaries_save:{revision}")),
             path,
             body: Some(patch),
         });
@@ -659,8 +665,16 @@ impl AppState {
             }
             return true;
         }
-        if kind == "auto_summaries_save" {
-            if !fenced {
+        if let Some(revision) = kind.strip_prefix("auto_summaries_save:") {
+            let ui = &self.settings.summary_ui;
+            if !fenced
+                || !ui.saving
+                || revision.parse::<u64>().ok() != Some(ui.save_revision)
+                || !ui
+                    .sent_pin
+                    .as_ref()
+                    .is_some_and(|pin| self.settings.host.holds(pin))
+            {
                 return true;
             }
             self.settings.summary_ui.saving = false;

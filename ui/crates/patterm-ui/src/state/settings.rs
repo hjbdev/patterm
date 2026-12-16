@@ -573,7 +573,7 @@ struct LocalRuntime {
 fn scoped_setting(kind: &str) -> bool {
     matches!(kind, "labels" | "label_save" | "label_delete" | "bots" | "bots_save"
         | "harnesses" | "presets" | "presets_save" | "models" | "models_refresh"
-        | "notifications" | "notifications_save" | "auto_summaries" | "auto_summaries_save"
+        | "notifications" | "notifications_save" | "auto_summaries"
         | "idle_compaction" | "idle_compaction_save")
 }
 
@@ -8192,7 +8192,7 @@ mod tests {
         let mut first_server = before.clone();
         first_server.titles = false;
         s.settings_on_net_reply(
-            "settings:auto_summaries_save#h0",
+            "settings:auto_summaries_save:1#h0",
             true,
             Some(serde_json::to_value(&first_server).unwrap()),
             None,
@@ -8207,7 +8207,14 @@ mod tests {
         let mut second_server = first_server.clone();
         second_server.enabled = true;
         s.settings_on_net_reply(
-            "settings:auto_summaries_save#h0",
+            "settings:auto_summaries_save:1#h0",
+            false,
+            None,
+            Some("late first reply".into()),
+        );
+        assert!(s.settings.summary_ui.saving && s.settings.auto_summaries.enabled);
+        s.settings_on_net_reply(
+            "settings:auto_summaries_save:2#h0",
             true,
             Some(serde_json::to_value(&second_server).unwrap()),
             None,
@@ -8216,7 +8223,7 @@ mod tests {
         assert_eq!(s.settings.summary_ui.saved.as_ref().unwrap().enabled, true);
 
         // A new host fences old replies and drops pending summary state.
-        let stale = s.settings.host.fence("settings:auto_summaries_save");
+        let stale = s.settings.host.fence("settings:auto_summaries_save:2");
         s.settings_choose_host(Some("mac-studio".into()));
         assert!(!s.settings.summary_ui.saving && s.settings.summary_ui.saved.is_none());
         assert!(!s.settings.auto_summaries.enabled);
