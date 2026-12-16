@@ -864,6 +864,7 @@ impl AppState {
         changed |= self.mcp_poll(now, tx);
         changed |= self.browser_poll(now, tx);
         changed |= self.bots_poll(now, tx);
+        changed |= self.settings_bots_poll(now, tx);
         changed |= self.task_drawer_poll(now, tx);
         if let Some(delay) = self.pending_reconnect_after_s.take() {
             let deadline = now + delay;

@@ -14,8 +14,7 @@ pub mod figures;
 
 use patterm_protocol::auto_summaries::{AutoSummarySettings, SummaryProvider};
 use patterm_protocol::bots::{
-    ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotPurview, BotSettings,
-    default_assistant_look,
+    ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotPurview, default_assistant_look,
 };
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harnesses::{
@@ -43,6 +42,12 @@ use serde_json::{Value, json};
 
 use super::hosts::{HostList, HostPin, HostScope};
 use super::{AppState, ConnState, Tab, url_encode_component, uuid};
+
+pub mod bots;
+pub use bots::{
+    AddBotDialog, BotConfirm, BotEditor, BotProject, BotPurviewDraft, BotsUi, FacePart, ModelDraft,
+    RestartNeed, RestartOffer,
+};
 use crate::net::NetCommand;
 
 pub mod telemetry;
@@ -280,27 +285,6 @@ pub struct LabelEditor {
     pub error: Option<String>,
 }
 
-/// Which user projects a bot reaches, as the editor offers it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BotScope {
-    None,
-    Named,
-    All,
-}
-
-/// The Add/Edit bot dialog.
-#[derive(Clone, Debug)]
-pub struct BotEditor {
-    pub id: Option<String>,
-    pub name: TextEdit,
-    pub harness: HarnessId,
-    pub model: TextEdit,
-    pub scope: BotScope,
-    pub enabled: bool,
-    pub assistant: bool,
-    pub error: Option<String>,
-}
-
 /// The "Custom model ID…" choice in a preset's model picker (`CUSTOM_MODEL`).
 pub const CUSTOM_MODEL: &str = "__custom__";
 
@@ -433,17 +417,6 @@ pub enum SettingsConfirm {
     ResetHistoryImports { pin: HostPin },
     RemoveHistoryModel { pin: HostPin },
     RebuildHistoryIndex { pin: HostPin },
-}
-
-/// `GET`/`PUT /api/settings/bots`: the list and the revision the next save sends back.
-#[derive(Clone, Debug, Default, Deserialize)]
-struct BotsRead {
-    #[serde(flatten)]
-    settings: BotSettings,
-    #[serde(default)]
-    revision: Option<String>,
-    #[serde(default)]
-    remote: Vec<Bot>,
 }
 
 /// One summary provider's availability (`GET /api/settings/auto-summaries` `providers`).
@@ -654,6 +627,7 @@ pub struct SettingsUiState {
     pub bot_user_name: Option<String>,
     bots_revision: Option<String>,
     pub bot_editor: Option<BotEditor>,
+    pub bots_ui: BotsUi,
 
     // Harnesses & presets
     pub harnesses: Vec<HarnessInstallation>,
@@ -744,6 +718,7 @@ impl SettingsUiState {
             bot_user_name: None,
             bots_revision: None,
             bot_editor: None,
+            bots_ui: BotsUi::live(),
             harnesses: Vec::new(),
             presets: HarnessPresetSettings {
                 presets: Vec::new(),
@@ -833,11 +808,11 @@ impl SettingsUiState {
     /// True when any settings editor dialog or confirmation modal is open.
     pub fn has_modal_open(&self) -> bool {
         self.label_editor.is_some()
-            || self.bot_editor.is_some()
             || self.preset_editor.is_some()
             || self.mcp.has_modal_open()
             || self.confirm.is_some()
             || self.updates.confirm.is_some()
+            || self.bots_ui.has_modal_open()
             || self.peer_edit.confirm_unlink.is_some()
     }
 
@@ -1037,6 +1012,7 @@ impl SettingsUiState {
         night.enabled = false;
         st.bots = vec![assistant, scout, night];
         st.bots_revision = Some("demo".into());
+        st.bots_ui = BotsUi::demo();
 
         st.harnesses = vec![
             demo_harness(
@@ -1487,6 +1463,7 @@ impl AppState {
     }
 
     pub(super) fn mcp_on_disconnect(&mut self) {
+        self.settings_bots_on_disconnect();
         self.settings.host.refence();
         self.access_on_disconnect();
         self.host_edit_on_disconnect();
@@ -1602,6 +1579,7 @@ impl AppState {
         self.settings.updates.reset();
         self.settings.telemetry.reset();
         let pending_callback = !self.settings.mcp.pending_callback_pastes.is_empty();
+        self.settings_bots_drop_host_data();
         let st = &mut self.settings;
         st.reset_owner();
         st.usage.reset();
@@ -1622,6 +1600,7 @@ impl AppState {
     /// host-scoped state, and drops a paired host's MCP servers; the next visit reads this host's
     /// settings again.
     pub(crate) fn settings_on_leave(&mut self) {
+        self.settings_bots_on_leave();
         self.host_edit_cancel_unlink();
         self.mcp_on_leave();
         self.settings.updates.reset();
@@ -1649,6 +1628,8 @@ impl AppState {
         }
         if self.settings.host.selected().is_none() {
             let scoped = self.settings.access.has_page_state()
+                || self.settings.bot_editor.is_some()
+                || self.settings.bots_ui.has_modal_open()
                 || self.settings.mcp.has_modal_open()
                 || !self.settings.mcp.pasted.is_empty()
                 || self.settings.mcp.import_result.is_some()
@@ -1663,6 +1644,9 @@ impl AppState {
                 || !self.settings.telemetry.saved.api_key.is_empty()
                 || !self.settings.telemetry.note.text.is_empty();
             if scoped {
+                if self.settings.bot_editor.is_some() || self.settings.bots_ui.has_modal_open() {
+                    self.settings_bots_on_leave();
+                }
                 self.mcp_on_leave();
                 self.access_on_leave();
                 self.settings.updates.reset();
@@ -1678,6 +1662,7 @@ impl AppState {
     pub fn open_settings(&mut self, section: SettingsSection) {
         let previous = self.settings.section;
         if self.tab == Tab::Settings && previous != section {
+            self.settings_bots_on_select_section(section);
             self.access_on_section_leave(previous);
         }
         if !section.follows_host() {
@@ -1723,6 +1708,7 @@ impl AppState {
         if previous != section {
             self.access_on_section_leave(previous);
         }
+        self.settings_bots_on_select_section(section);
         self.settings.section = section;
         self.settings.mobile_list_open = false;
         self.settings.confirm = None;
@@ -1771,6 +1757,8 @@ impl AppState {
             || st.telemetry.note.focused
             || st.usage.any_focused()
             || st.access.text_focused()
+            || st.bot_editor.as_ref().is_some_and(BotEditor::text_focused)
+            || st.bots_ui.text_focused()
             || st.peer_edit.peers.values().any(|ui| {
                 ui.link_form.as_ref().is_some_and(|form| {
                     form.local_combo.is_open() || form.remote_combo.is_open()
@@ -1819,6 +1807,7 @@ impl AppState {
     pub(crate) fn settings_on_connected(&mut self) {
         // Nothing sent before the drop may land. A paired host's page also forgets its servers
         // (and their secrets) and closes its MCP dialogs, so nothing typed before replays.
+        self.settings_bots_on_connected();
         self.settings.host.refence();
         self.settings_usage_on_connected();
         self.host_edit_on_connected();
@@ -1980,6 +1969,9 @@ impl AppState {
             self.access_on_reply(kind, ok, result, error);
             return;
         }
+        if self.settings_bots_on_net_reply(kind, ok, result.as_ref(), error.as_deref()) {
+            return;
+        }
         let mut reload = false;
         let kind = if let Some((op @ ("appearance" | "appearance_save"), generation)) =
             kind.split_once(':')
@@ -2030,7 +2022,6 @@ impl AppState {
                 "label_save" | "label_delete" => {
                     self.settings_get("labels", "/api/settings/status-labels")
                 }
-                "bots_save" => self.settings_get("bots", "/api/settings/bots"),
                 "presets_save" => self.settings_get("presets", "/api/settings/harness-presets"),
                 "unpair" => self.settings_get("hosts", "/api/hosts"),
                 "appearance_save" => self.read_appearance(),
@@ -2051,6 +2042,7 @@ impl AppState {
             self.shell.feedback = Some((super::shell::Feedback::Saved, None));
         }
         let val = result.unwrap_or(Value::Null);
+        let mut models_updated = false;
         let mut hosts_changed = false;
         if self.settings.host.selected().is_some() && matches!(kind, "presets_save" | "models_refresh") {
             self.reset_mention_presets();
@@ -2077,17 +2069,6 @@ impl AppState {
             "labels" | "label_save" | "label_delete" => {
                 if let Ok(l) = serde_json::from_value::<StatusLabelSettings>(val) {
                     st.labels = l.labels;
-                }
-            }
-            "bots" | "bots_save" => {
-                if let Ok(read) = serde_json::from_value::<BotsRead>(val) {
-                    st.bots = read.settings.bots;
-                    st.bot_user_name = read.settings.user_name;
-                    st.bots_revision = read.revision;
-                    st.bots_loaded = true;
-                    if kind == "bots" {
-                        st.remote_bots = read.remote;
-                    }
                 }
             }
             "harnesses" => {
@@ -2123,6 +2104,7 @@ impl AppState {
                     Ok(catalog) => {
                         st.catalog = catalog;
                         st.models_loaded = true;
+                        models_updated = true;
                     }
                     Err(_) => st.error = Some("Invalid model catalogue".into()),
                 }
@@ -2185,6 +2167,9 @@ impl AppState {
                 }
             }
             _ => {}
+        }
+        if models_updated {
+            self.settings_bots_on_catalog_loaded();
         }
         if hosts_changed {
             self.host_edit_sync_overview();
@@ -2544,125 +2529,6 @@ impl AppState {
             id: "settings:label_delete".into(),
             path: format!("/api/settings/status-labels/{}", url_encode_component(id)),
         });
-    }
-
-    // ── Bots ───────────────────────────────────────────────────────────────
-
-    fn settings_save_bots(&mut self) {
-        if self.settings_live() && !self.settings.bots_loaded {
-            self.settings.error = Some("Still loading bots — retrying from server".into());
-            self.settings_get("bots", "/api/settings/bots");
-            return;
-        }
-        let body = json!({
-            "bots": self.settings.bots,
-            "revision": self.settings.bots_revision,
-        });
-        self.settings_send(NetCommand::HttpPut {
-            id: "settings:bots_save".into(),
-            path: "/api/settings/bots".into(),
-            body: Some(body),
-        });
-    }
-
-    pub fn settings_toggle_bot(&mut self, id: &str) {
-        if let Some(bot) = self.settings.bots.iter_mut().find(|b| b.id == id) {
-            bot.enabled = !bot.enabled;
-            self.settings_save_bots();
-        }
-    }
-
-    pub fn settings_add_bot(&mut self) {
-        self.settings.bot_editor = Some(BotEditor {
-            id: None,
-            name: TextEdit::new(""),
-            harness: HarnessId::Codex,
-            model: TextEdit::new(""),
-            scope: BotScope::None,
-            enabled: true,
-            assistant: false,
-            error: None,
-        });
-    }
-
-    pub fn settings_edit_bot(&mut self, id: &str) {
-        let Some(bot) = self.settings.bots.iter().find(|b| b.id == id) else {
-            return;
-        };
-        self.settings.bot_editor = Some(BotEditor {
-            id: Some(bot.id.clone()),
-            name: TextEdit::new(bot.name.as_str()),
-            harness: bot.harness,
-            model: TextEdit::new(bot.model.as_deref().unwrap_or("")),
-            scope: match bot.purview {
-                BotPurview::None => BotScope::None,
-                BotPurview::All => BotScope::All,
-                BotPurview::Projects { .. } => BotScope::Named,
-            },
-            enabled: bot.enabled,
-            assistant: bot.id == ASSISTANT_BOT_ID,
-            error: None,
-        });
-    }
-
-    pub fn settings_close_bot_editor(&mut self) {
-        self.settings.bot_editor = None;
-    }
-
-    pub fn settings_apply_bot_editor(&mut self) {
-        let Some(ed) = self.settings.bot_editor.as_mut() else {
-            return;
-        };
-        let name = ed.name.text.trim().to_owned();
-        if name.is_empty() {
-            ed.error = Some("Give the bot a name.".into());
-            return;
-        }
-        let model = Some(ed.model.text.trim().to_owned()).filter(|m| !m.is_empty());
-        let (id, harness, scope, enabled) = (ed.id.clone(), ed.harness, ed.scope, ed.enabled);
-        self.settings.bot_editor = None;
-        let purview_for = |current: &BotPurview| match scope {
-            BotScope::None => BotPurview::None,
-            BotScope::All => BotPurview::All,
-            BotScope::Named => match current {
-                BotPurview::Projects { .. } => current.clone(),
-                _ => BotPurview::Projects {
-                    project_ids: Vec::new(),
-                },
-            },
-        };
-        match id {
-            Some(id) => {
-                if let Some(bot) = self.settings.bots.iter_mut().find(|b| b.id == id) {
-                    if bot.harness != harness {
-                        bot.reasoning = None;
-                        bot.service_tier = None;
-                    }
-                    bot.name = name;
-                    bot.harness = harness;
-                    bot.model = model;
-                    bot.purview = purview_for(&bot.purview);
-                    bot.enabled = enabled;
-                }
-            }
-            None => {
-                let mut bot = new_bot(&format!("bot_{}", uuid::new_v4()), &name, harness);
-                bot.model = model;
-                bot.purview = purview_for(&BotPurview::None);
-                bot.enabled = enabled;
-                self.settings.bots.push(bot);
-            }
-        }
-        self.settings_save_bots();
-    }
-
-    pub fn settings_delete_bot(&mut self, id: &str) {
-        if id == ASSISTANT_BOT_ID {
-            return;
-        }
-        self.settings.bots.retain(|b| b.id != id);
-        self.settings.bot_editor = None;
-        self.settings_save_bots();
     }
 
     // ── Harnesses & presets ────────────────────────────────────────────────
@@ -7482,4 +7348,577 @@ mod tests {
         assert!(s.settings.access.draft == s.settings.access.baseline);
         assert!(s.settings.access.pending.is_empty());
     }
+
+    #[test]
+    fn bots_editor_validates_every_field_offline_and_queues_no_secret() {
+        let mut s = AppState::demo();
+        s.open_settings(SettingsSection::Bots);
+        assert_eq!(s.settings.section, SettingsSection::Bots);
+
+        // Add bot dialog: name/harness validation, default profile, all fields.
+        s.settings_add_bot();
+        assert!(s.settings.bots_ui.add.is_some());
+        s.settings_bot_create();
+        assert_eq!(
+            s.settings.bots_ui.add.as_ref().unwrap().error.as_deref(),
+            Some("Give the bot a name.")
+        );
+        s.settings.bots_ui.add.as_mut().unwrap().name = TextEdit::new("Scout");
+        s.settings_bot_create();
+        assert_eq!(
+            s.settings.bots_ui.add.as_ref().unwrap().error.as_deref(),
+            Some("A bot named 'Scout' already exists.")
+        );
+        s.settings.bots_ui.add.as_mut().unwrap().name = TextEdit::new("Nova");
+        s.settings_add_bot_choose_harness(HarnessId::Claude);
+        s.settings_bot_create();
+        assert!(s.settings.bots_ui.add.is_none());
+        assert_eq!(s.settings.bots.len(), 4);
+        let nova = s.settings.bots.last().unwrap().clone();
+        assert!(nova.id.starts_with("bot_"));
+        assert_eq!(nova.name, "Nova");
+        assert_eq!(nova.harness, HarnessId::Claude);
+        assert_eq!(nova.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(nova.reasoning.as_deref(), Some("high"));
+        assert_eq!(nova.purview, BotPurview::None);
+        assert!(nova.enabled && nova.memory);
+        assert_eq!(nova.memory_budget_tokens, 4000);
+        assert!(!nova.voice.enabled && nova.voice.voice.is_none());
+        assert_eq!(nova.voice.profile, Default::default());
+        assert_eq!(nova.voice.acknowledgements, Default::default());
+        assert!(!nova.discord.enabled && nova.discord.allowed_user_ids.is_empty());
+        assert!(!nova.digests && !nova.focus && !nova.requests && !nova.pinned);
+        assert_eq!(s.settings.bot_editor.as_ref().unwrap().bot_id, nova.id);
+
+        // Profile: name/about/pin validation and save.
+        s.settings.bot_editor.as_mut().unwrap().name = TextEdit::new("   ");
+        s.settings_bot_save_name();
+        assert_eq!(
+            s.settings.bot_editor.as_ref().unwrap().name_error.as_deref(),
+            Some("Give the bot a name.")
+        );
+        s.settings.bot_editor.as_mut().unwrap().name = TextEdit::new("Nova Prime");
+        s.settings_bot_save_name();
+        assert!(s.settings.bot_editor.as_ref().unwrap().name_error.is_none());
+        let id = nova.id.clone();
+        assert_eq!(s.settings.bots.iter().find(|b| b.id == id).unwrap().name, "Nova Prime");
+        s.settings.bot_editor.as_mut().unwrap().about = TextEdit::new("Looks after deploys.");
+        s.settings_bot_save_about();
+        assert_eq!(
+            s.settings.bots.iter().find(|b| b.id == id).unwrap().instructions,
+            "Looks after deploys."
+        );
+        s.settings_bot_toggle_pinned(&id);
+        assert!(s.settings.bots.iter().find(|b| b.id == id).unwrap().pinned);
+
+        // Avatar: kinds, palette emoji, custom emoji validation, picture and look.
+        s.settings_bot_choose_avatar_kind(BotAvatarKind::Emoji);
+        let bot = |s: &AppState| s.settings.bots.iter().find(|b| b.id == id).unwrap().clone();
+        assert_eq!(bot(&s).avatar.kind, BotAvatarKind::Emoji);
+        assert_eq!(bot(&s).avatar.emoji.as_deref(), Some("🦊"));
+        s.settings_bot_pick_avatar_emoji("🦉");
+        assert_eq!(bot(&s).avatar.emoji.as_deref(), Some("🦉"));
+        s.settings.bot_editor.as_mut().unwrap().custom_emoji = TextEdit::new("not emoji");
+        s.settings_bot_custom_emoji_changed();
+        assert_eq!(bot(&s).avatar.emoji.as_deref(), Some("🦉"));
+        s.settings.bot_editor.as_mut().unwrap().custom_emoji = TextEdit::new("👩‍👩‍👧‍👦");
+        s.settings_bot_custom_emoji_changed();
+        assert_eq!(bot(&s).avatar.emoji.as_deref(), Some("👩‍👩‍👧‍👦"));
+        s.settings_bot_choose_avatar_kind(BotAvatarKind::Picture);
+        assert_eq!(
+            bot(&s).avatar.kind,
+            BotAvatarKind::Emoji,
+            "choosing Picture without a picture waits to save"
+        );
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+        s.settings_bot_set_picture(Some("not-an-image".into()));
+        assert!(s.settings.bot_editor.as_ref().unwrap().avatar_error.is_some());
+        s.settings_bot_set_picture(Some(png.into()));
+        assert_eq!(bot(&s).avatar.kind, BotAvatarKind::Picture);
+        assert_eq!(bot(&s).avatar.picture.as_deref(), Some(png));
+        assert!(s.settings.bot_editor.as_ref().unwrap().avatar_error.is_none());
+        s.settings_bot_choose_avatar_kind(BotAvatarKind::Face);
+        assert_eq!(bot(&s).avatar.kind, BotAvatarKind::Face);
+        s.settings_bot_update_look(|look| look.color = patterm_protocol::harnesses::FaceColor::Violet);
+        assert_eq!(
+            bot(&s).avatar.look.color,
+            patterm_protocol::harnesses::FaceColor::Violet
+        );
+        s.settings_bot_set_avatar_part(super::bots::FacePart::Hat);
+        assert_eq!(
+            s.settings.bot_editor.as_ref().unwrap().avatar_part,
+            super::bots::FacePart::Hat
+        );
+        s.settings_bot_choose_avatar_kind(BotAvatarKind::Mark);
+        assert_eq!(bot(&s).avatar.kind, BotAvatarKind::Mark);
+
+        // Model: harness, catalog choice, custom ID, reasoning, speed and profile copy.
+        s.settings_bot_choose_harness(HarnessId::Codex);
+        assert_eq!(bot(&s).harness, HarnessId::Codex);
+        assert_eq!(bot(&s).model, None);
+        assert_eq!(bot(&s).reasoning, None);
+        assert_eq!(
+            s.settings.bots_ui.restarts.get(&id).map(|r| r.need),
+            Some(super::bots::RestartNeed::Harness)
+        );
+        s.settings_bot_restart_now(&id, false);
+        assert!(
+            s.settings.bots_ui.restart(&id).is_none(),
+            "the offline demo dismisses a restart without a live process"
+        );
+        s.settings_bot_dismiss_restart(&id);
+        s.settings_bot_choose_model("gpt-5.4");
+        assert_eq!(bot(&s).model.as_deref(), Some("gpt-5.4"));
+        s.settings_bot_choose_reasoning("low");
+        assert_eq!(bot(&s).reasoning.as_deref(), Some("low"));
+        s.settings_bot_choose_speed("priority");
+        assert_eq!(bot(&s).service_tier.as_deref(), Some("priority"));
+        s.settings_bot_choose_model(super::bots::CUSTOM_MODEL);
+        assert_eq!(
+            s.settings.bot_editor.as_ref().unwrap().model_error.as_deref(),
+            Some("Enter a custom model ID.")
+        );
+        assert_eq!(bot(&s).model.as_deref(), Some("gpt-5.4"));
+        s.settings.bot_editor.as_mut().unwrap().model.custom_model = TextEdit::new("my-model");
+        s.settings_bot_save_custom_model();
+        assert_eq!(bot(&s).model.as_deref(), Some("my-model"));
+        s.settings_bot_choose_model(super::bots::DEFAULT_MODEL);
+        assert_eq!(bot(&s).model, None);
+        assert_eq!(bot(&s).reasoning, None);
+        s.settings_bot_copy_profile("preset_opus_high");
+        assert_eq!(bot(&s).harness, HarnessId::Claude);
+        assert_eq!(bot(&s).model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(bot(&s).reasoning.as_deref(), Some("high"));
+        assert_eq!(bot(&s).service_tier, None);
+
+        // Projects: named selection waits for one project, then saves.
+        s.settings_bot_choose_purview(super::bots::BotPurviewDraft::Named);
+        assert_eq!(bot(&s).purview, BotPurview::None);
+        s.settings_bot_toggle_project("proj_patterm", true);
+        assert_eq!(
+            bot(&s).purview,
+            BotPurview::Projects {
+                project_ids: vec!["proj_patterm".into()]
+            }
+        );
+        s.settings_bot_toggle_project("proj_rune", true);
+        s.settings_bot_toggle_project("proj_patterm", false);
+        assert_eq!(
+            bot(&s).purview,
+            BotPurview::Projects {
+                project_ids: vec!["proj_rune".into()]
+            }
+        );
+        s.settings_bot_choose_purview(super::bots::BotPurviewDraft::All);
+        assert_eq!(bot(&s).purview, BotPurview::All);
+        s.settings_bot_choose_purview(super::bots::BotPurviewDraft::Named);
+        assert_eq!(
+            bot(&s).purview,
+            BotPurview::Projects {
+                project_ids: vec!["proj_rune".into()]
+            },
+            "previous named choices return when Chosen is picked again"
+        );
+        s.settings_bot_choose_purview(super::bots::BotPurviewDraft::None);
+        assert_eq!(bot(&s).purview, BotPurview::None);
+
+        // Behaviour and voice.
+        s.settings_bot_set_memory_budget("8000");
+        assert_eq!(bot(&s).memory_budget_tokens, 8000);
+        s.settings_bot_set_memory_budget("3000");
+        assert_eq!(bot(&s).memory_budget_tokens, 8000);
+        s.settings_bot_set_memory(false);
+        assert!(!bot(&s).memory);
+        s.settings_bot_set_digests(true);
+        s.settings_bot_set_focus(true);
+        s.settings_bot_set_requests(true);
+        assert!(bot(&s).digests && bot(&s).focus && bot(&s).requests);
+        s.settings_bot_set_voice_enabled(true);
+        assert!(bot(&s).voice.enabled);
+        s.settings_bot_choose_voice("cove");
+        assert_eq!(bot(&s).voice.voice, Some(patterm_protocol::bots::BotVoiceName::Cove));
+        s.settings_bot_choose_voice("missing");
+        assert_eq!(bot(&s).voice.voice, Some(patterm_protocol::bots::BotVoiceName::Cove));
+        s.settings_bot_set_voice_profile(patterm_protocol::bots::BotVoiceProfile::Patterm);
+        s.settings_bot_set_voice_acknowledgements(
+            patterm_protocol::bots::BotVoiceAcknowledgements::On,
+        );
+        assert_eq!(bot(&s).voice.profile, patterm_protocol::bots::BotVoiceProfile::Patterm);
+        assert_eq!(
+            bot(&s).voice.acknowledgements,
+            patterm_protocol::bots::BotVoiceAcknowledgements::On
+        );
+
+        // Discord: ids validation/dedupe, token draft clearing and remove confirmation.
+        s.settings_bot_set_discord_enabled(true);
+        assert!(bot(&s).discord.enabled);
+        s.settings.bot_editor.as_mut().unwrap().discord_ids =
+            TextEdit::new("123456789012345678, 234567890123456789 123456789012345678");
+        s.settings_bot_save_discord_users();
+        assert_eq!(
+            bot(&s).discord.allowed_user_ids,
+            vec!["123456789012345678", "234567890123456789"]
+        );
+        s.settings.bot_editor.as_mut().unwrap().discord_ids = TextEdit::new("12345");
+        s.settings_bot_save_discord_users();
+        assert!(
+            s.settings
+                .bot_editor
+                .as_ref()
+                .unwrap()
+                .discord_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Copy User ID"))
+        );
+        assert_eq!(
+            bot(&s).discord.allowed_user_ids,
+            vec!["123456789012345678", "234567890123456789"]
+        );
+        s.settings.bot_editor.as_mut().unwrap().token = TextEdit::new("super-secret-token");
+        assert!(
+            !format!("{:?}", s.settings.bot_editor)
+                .contains("super-secret-token"),
+            "the token draft is redacted from debug output"
+        );
+        s.settings_bot_save_discord_token();
+        let ed = s.settings.bot_editor.as_ref().unwrap();
+        assert!(ed.token.text.is_empty(), "the token draft is cleared once sent");
+        assert!(ed.discord_status.as_ref().is_some_and(|st| st.token_saved));
+        assert!(!ed.discord_token_busy);
+        s.settings_bot_request_remove_discord_token();
+        assert!(s.settings.bots_ui.confirm.is_some());
+        s.settings_bot_run_confirm();
+        assert!(
+            !s.settings
+                .bot_editor
+                .as_ref()
+                .unwrap()
+                .discord_status
+                .as_ref()
+                .unwrap()
+                .token_saved
+        );
+        s.settings_bot_cancel_confirm();
+
+        // The assistant cannot be deleted or change its project reach.
+        s.settings_edit_bot("assistant");
+        s.settings_bot_request_delete("assistant");
+        assert!(s.settings.bots_ui.confirm.is_none());
+        s.settings_bot_choose_purview(super::bots::BotPurviewDraft::Named);
+        assert_eq!(
+            s.settings.bots.iter().find(|b| b.id == "assistant").unwrap().purview,
+            BotPurview::All
+        );
+        s.settings_bot_request_delete(&id);
+        assert!(s.settings.bots_ui.confirm.is_some());
+        s.settings_bot_run_confirm();
+        assert!(s.settings.bots.iter().all(|b| b.id != id));
+        assert_eq!(s.settings.bot_editor.as_ref().map(|e| e.bot_id.as_str()), Some("assistant"));
+    }
+
+    #[test]
+    fn bots_live_saves_coalesce_keep_revision_and_drop_stale_replies() {
+        let demo = AppState::demo();
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.bots_loaded = true;
+        s.settings.presets = demo.settings.presets.clone();
+        s.settings.catalog = demo.settings.catalog.clone();
+        s.settings.harnesses = demo.settings.harnesses.clone();
+        s.settings.bots = demo.settings.bots.clone();
+        s.settings.bots_revision = Some("r1".into());
+        s.settings_edit_bot("bot_scout");
+
+        // Two changes while the first full-list save is in flight.
+        s.settings_bot_toggle_pinned("bot_scout");
+        s.settings_bot_set_digests(true);
+        let scout = |s: &AppState| s.settings.bots.iter().find(|b| b.id == "bot_scout").unwrap().clone();
+        assert!(scout(&s).pinned && scout(&s).digests);
+
+        // First save answer is older than the queued second change: it supplies the
+        // new revision but never overwrites the newer local fields.
+        let first_server = s.settings.bots.iter().map(|b| {
+            let mut b = b.clone();
+            if b.id == "bot_scout" {
+                b.pinned = false;
+                b.digests = false;
+            }
+            b
+        }).collect::<Vec<_>>();
+        s.settings_on_net_reply(
+            "settings:bots_save",
+            true,
+            Some(json!({ "bots": first_server, "revision": "r2", "userName": null })),
+            None,
+        );
+        assert!(scout(&s).pinned && scout(&s).digests);
+        assert_eq!(s.settings.bots_revision.as_deref(), Some("r2"));
+
+        // Second answer lands authoritatively when no newer draft is waiting.
+        let mut second_server = s.settings.bots.clone();
+        second_server.iter_mut().find(|b| b.id == "bot_scout").unwrap().name = "Scout saved".into();
+        s.settings_on_net_reply(
+            "settings:bots_save",
+            true,
+            Some(json!({ "bots": second_server, "revision": "r3", "userName": "Harry" })),
+            None,
+        );
+        assert_eq!(scout(&s).name, "Scout saved");
+        assert_eq!(s.settings.bots_revision.as_deref(), Some("r3"));
+        assert_eq!(s.settings.bot_user_name.as_deref(), Some("Harry"));
+
+        // A late duplicate answer after the queue is empty is ignored.
+        s.settings_on_net_reply(
+            "settings:bots_save",
+            true,
+            Some(json!({ "bots": [], "revision": "stale", "userName": null })),
+            None,
+        );
+        assert_eq!(s.settings.bots.len(), 3);
+        assert_eq!(s.settings.bots_revision.as_deref(), Some("r3"));
+    }
+
+    #[test]
+    fn bots_remote_editor_uses_host_projects_and_drops_stale_pinned_replies() {
+        let demo = AppState::demo();
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.hosts = demo.settings.hosts.clone();
+        s.settings.presets = demo.settings.presets.clone();
+        s.settings.catalog = demo.settings.catalog.clone();
+        s.settings.harnesses = demo.settings.harnesses.clone();
+        s.settings_choose_host(Some("mac-studio".into()));
+        s.settings.section = SettingsSection::Bots;
+        s.settings.bots_loaded = true;
+        s.settings.bots = demo.settings.bots.clone();
+        s.settings
+            .bots
+            .iter_mut()
+            .find(|b| b.id == "bot_scout")
+            .unwrap()
+            .purview = BotPurview::None;
+        s.settings.bots_revision = Some("r1".into());
+        s.settings_edit_bot("bot_scout");
+        let ed = s.settings.bot_editor.as_ref().expect("editor");
+        assert_eq!(ed.pin.host.as_deref(), Some("mac-studio"));
+        assert_eq!(ed.discord_status, None, "Discord status is local only");
+        assert!(!s.settings.bots_ui.projects.iter().any(|p| p.id == "proj_patterm"));
+
+        // Stale host fence is dropped; the current host reply supplies its projects.
+        s.settings_on_net_reply(
+            "settings:bots_projects:1#h0",
+            true,
+            Some(json!([{ "id": "local_fake", "name": "Local fake", "kind": "workspace" }])),
+            None,
+        );
+        assert!(s.settings_bot_project_choices().is_empty());
+        s.settings_on_net_reply(
+            "settings:bots_projects:1#h1",
+            true,
+            Some(json!([
+                { "id": "remote_docs", "name": "Docs", "kind": "workspace" },
+                { "id": "remote_app", "name": "App", "kind": "personal" },
+                { "id": "remote_bot", "name": "Hidden bots", "kind": "bots" }
+            ])),
+            None,
+        );
+        let choices = s.settings_bot_project_choices();
+        assert_eq!(
+            choices,
+            vec![
+                super::bots::BotProject { id: "remote_docs".into(), name: "Docs".into() },
+                super::bots::BotProject { id: "remote_app".into(), name: "App".into() }
+            ]
+        );
+        assert!(
+            choices.iter().all(|p| p.id != "proj_patterm" && p.id != "proj_rune"),
+            "the local workbench projects are never used for a peer"
+        );
+        s.settings_bot_choose_purview(super::bots::BotPurviewDraft::Named);
+        assert_eq!(
+            s.settings.bots.iter().find(|b| b.id == "bot_scout").unwrap().purview,
+            BotPurview::None,
+            "choosing Chosen without a project waits to save"
+        );
+        s.settings_bot_toggle_project("remote_docs", true);
+        assert_eq!(
+            s.settings.bots.iter().find(|b| b.id == "bot_scout").unwrap().purview,
+            BotPurview::Projects { project_ids: vec!["remote_docs".into()] }
+        );
+
+        // Host switch resets the page, projects, drafts and pending requests.
+        s.settings_choose_host(None);
+        assert!(s.settings.bot_editor.is_none());
+        assert!(s.settings.bots.is_empty());
+        assert!(s.settings.bots_ui.projects.is_empty());
+    }
+
+    #[test]
+    fn bots_discord_status_tokens_are_sequenced_cleared_and_host_reset() {
+        let demo = AppState::demo();
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.bots_loaded = true;
+        s.settings.presets = demo.settings.presets.clone();
+        s.settings.catalog = demo.settings.catalog.clone();
+        s.settings.harnesses = demo.settings.harnesses.clone();
+        s.settings.bots = demo.settings.bots.clone();
+        s.settings.bots_revision = Some("r1".into());
+        s.settings_edit_bot("bot_scout"); // discord status request seq 1
+        s.settings_edit_bot("assistant"); // seq 2, previous request cancelled
+        s.settings_on_net_reply(
+            "settings:bot_discord:1#h0",
+            true,
+            Some(json!({
+                "bot_id": "bot_scout", "enabled": true, "token_saved": true,
+                "state": "connected", "user": { "id": "1", "username": "stale" }
+            })),
+            None,
+        );
+        assert!(s.settings.bot_editor.as_ref().unwrap().discord_status.is_none());
+        s.settings_on_net_reply(
+            "settings:bot_discord:2#h0",
+            true,
+            Some(json!({
+                "bot_id": "assistant", "enabled": false, "token_saved": false,
+                "state": "connecting"
+            })),
+            None,
+        );
+        let ed = s.settings.bot_editor.as_ref().unwrap();
+        assert_eq!(
+            ed.discord_status.as_ref().unwrap().state,
+            patterm_protocol::bots::DiscordState::Connecting
+        );
+
+        // A token draft clears as soon as it is sent, and its reply is host-fenced.
+        s.settings.bot_editor.as_mut().unwrap().token = TextEdit::new("secret-token");
+        s.settings_bot_save_discord_token();
+        let ed = s.settings.bot_editor.as_ref().unwrap();
+        assert!(ed.token.text.is_empty());
+        assert!(ed.discord_token_busy);
+        s.settings.hosts = demo.settings.hosts.clone();
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.bot_editor.is_none());
+        s.settings_on_net_reply(
+            "settings:bot_discord_token:3#h0",
+            true,
+            Some(json!({
+                "bot_id": "assistant", "enabled": true, "token_saved": true,
+                "state": "connected"
+            })),
+            None,
+        );
+        assert!(s.settings.bot_editor.is_none());
+        assert!(s.settings.bots.is_empty());
+    }
+
+    #[test]
+    fn bots_restart_probe_and_control_flow_clean_up_without_replaying() {
+        let demo = AppState::demo();
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.bots_loaded = true;
+        s.settings.presets = demo.settings.presets.clone();
+        s.settings.catalog = demo.settings.catalog.clone();
+        s.settings.harnesses = demo.settings.harnesses.clone();
+        s.settings.bots = demo.settings.bots.clone();
+        s.settings.bots_revision = Some("r1".into());
+        s.settings_edit_bot("bot_scout"); // discord status seq 1
+        s.settings.bot_editor.as_mut().unwrap().about = TextEdit::new("Watches CI.");
+        s.settings_bot_save_about();
+        let saved = s.settings.bots.clone();
+        s.settings_on_net_reply(
+            "settings:bots_save",
+            true,
+            Some(json!({ "bots": saved, "revision": "r2", "userName": null })),
+            None,
+        );
+        // Restart probe seq 2 asks the connected host for the bot's live process.
+        s.settings_on_net_reply(
+            "settings:bot_state:2#h0",
+            true,
+            Some(json!({ "bot_id": "bot_scout", "process_id": "proc_scout", "session_id": null })),
+            None,
+        );
+        let offer = s.settings.bots_ui.restart("bot_scout").expect("restart offer").clone();
+        assert_eq!(offer.process_id, "proc_scout");
+        assert_eq!(offer.need, super::bots::RestartNeed::Settings);
+
+        // Subscribe without control, take control, then restart; each reply advances one step.
+        s.settings_bot_restart_now("bot_scout", false); // flow token seq 3
+        assert!(s.settings.bots_ui.restart("bot_scout").unwrap().busy);
+        s.settings_on_net_reply(
+            "settings:bot_restart:3:sub",
+            true,
+            Some(json!({ "ok": true, "controlling": false })),
+            None,
+        );
+        assert!(s.settings.bots_ui.restart("bot_scout").unwrap().busy);
+        s.settings_on_net_reply(
+            "settings:bot_restart:3:claim",
+            true,
+            Some(json!({ "ok": true })),
+            None,
+        );
+        s.settings_on_net_reply(
+            "settings:bot_restart:3:go",
+            true,
+            Some(json!({ "bot_id": "bot_scout", "process_id": "proc_scout", "session_id": null })),
+            None,
+        );
+        assert!(s.settings.bots_ui.restart("bot_scout").is_none());
+
+        // A refused claim leaves the banner with the error and busy cleared.
+        s.settings.bot_editor.as_mut().unwrap().about = TextEdit::new("Watches deploys.");
+        s.settings_bot_save_about();
+        let saved = s.settings.bots.clone();
+        s.settings_on_net_reply(
+            "settings:bots_save",
+            true,
+            Some(json!({ "bots": saved, "revision": "r3", "userName": null })),
+            None,
+        );
+        s.settings_on_net_reply(
+            "settings:bot_state:4#h0",
+            true,
+            Some(json!({ "bot_id": "bot_scout", "process_id": "proc_scout", "session_id": null })),
+            None,
+        );
+        s.settings_bot_restart_now("bot_scout", true); // token seq 5
+        s.settings_on_net_reply(
+            "settings:bot_restart:5:sub",
+            true,
+            Some(json!({ "ok": true, "controlling": false })),
+            None,
+        );
+        s.settings_on_net_reply(
+            "settings:bot_restart:5:claim",
+            false,
+            None,
+            Some("Take control failed".into()),
+        );
+        let offer = s.settings.bots_ui.restart("bot_scout").expect("offer remains");
+        assert_eq!(offer.error.as_deref(), Some("Take control failed"));
+        assert!(!offer.busy);
+
+        // Disconnect clears every bot draft, token, confirmation and pending request.
+        s.settings.bot_editor.as_mut().unwrap().token = TextEdit::new("secret-again");
+        s.settings_bot_request_remove_discord_token();
+        assert!(s.settings.bots_ui.confirm.is_some());
+        s.mcp_on_disconnect();
+        assert!(s.settings.bot_editor.is_none());
+        assert!(s.settings.bots.is_empty());
+        assert!(s.settings.bots_ui.confirm.is_none());
+        assert!(s.settings.bots_ui.restart("bot_scout").is_none());
+        s.settings_on_net_reply(
+            "settings:bots_save",
+            true,
+            Some(json!({ "bots": s.settings.bots, "revision": "late" })),
+            None,
+        );
+        assert!(s.settings.bots.is_empty());
+        assert_eq!(s.settings.bots_revision, None);
+    }
+
 }

@@ -11,7 +11,7 @@ mod history;
 mod usage;
 pub mod figures;
 
-use patterm_protocol::bots::ASSISTANT_BOT_ID;
+
 use patterm_protocol::harnesses::{HarnessId, HarnessStatus};
 use patterm_protocol::notifications::{DeliveryLevel, NotificationUrgency};
 use patterm_protocol::settings::{DiffViewer, TerminalFontPreset, UiFontPreset};
@@ -27,10 +27,10 @@ use rune::{Key, KeyEvent, Tx};
 
 use crate::state::hosts::HostList;
 use crate::state::settings::{
-    BotScope, CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, CUSTOM_MODEL, IDLE_COMPACTION_HARNESSES,
+    CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, CUSTOM_MODEL, IDLE_COMPACTION_HARNESSES,
     LICENCE_TEXT, NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm,
     SettingsSection, TERMINAL_FONTS, UI_FONTS, bounded_value, harness_label, idle_compaction_on,
-    idle_minutes_for, purview_label, sections_for_host, source_level,
+    idle_minutes_for, sections_for_host, source_level,
     wire_name,
 };
 use crate::state::{AppState, ConnState, StatusLabelEntry};
@@ -40,6 +40,7 @@ mod updates;
 mod notifications;
 mod access;
 mod mcp;
+mod bots;
 
 /// Desktop section rail width (`sm:w-56`, including its `pr-5` and right border).
 const NAV_W: f32 = 224.0;
@@ -584,7 +585,11 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
     if section == SettingsSection::Notifications {
         return notifications::panel(s, k, fit);
     }
+    if section == SettingsSection::Bots {
+        return bots::panel(s, k, fit, layer);
+    }
     let (title, description, actions, sections): (&str, &str, Option<El>, Vec<El>) = match section {
+        SettingsSection::Bots => unreachable!("handled above"),
         SettingsSection::LookAndFeel => (
             "Look & feel",
             "Workspace projects, the interface font and diff review. Changes apply as soon as you make them.",
@@ -632,17 +637,6 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
             "Agents can show charts, tables, diagrams, mockups, and questions in their replies as native figures, with figure_render. Each figure runs in a sandboxed VM that cannot reach Patterm or your files. Legacy HTML pages from html_render stay available in the web client.",
             None,
             figures::figure_sections(s, k, fit),
-        ),
-        SettingsSection::Bots => (
-            "Bots",
-            "Persistent agents with a face. Each runs a harness with its own model, keeps one conversation, and works in the projects you let it reach.",
-            Some(forms::compact_outline_button(
-                "Add bot",
-                false,
-                |st: &mut AppState| st.settings_add_bot(),
-                k,
-            )),
-            bot_sections(s, k, fit),
         ),
         SettingsSection::Harnesses => (
             "Harnesses",
@@ -1716,104 +1710,6 @@ fn label_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     )]
 }
 
-// ── Bots ──────────────────────────────────────────────────────────────────
-
-fn bot_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
-    let c = ds::c();
-    let st = &s.settings;
-    let items: Vec<El> = st
-        .bots
-        .iter()
-        .map(|bot| {
-            let assistant = bot.id == ASSISTANT_BOT_ID;
-            let title = row()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(components::avatar_tile(&bot.name, 22.0))
-                .child(item_title(bot.name.clone()))
-                .children(assistant.then(|| subtle_badge("Built in", k)))
-                .children((!bot.enabled).then(|| {
-                    text("Off")
-                        .font(ty::caption())
-                        .color(c.text_muted_80)
-                        .single_line()
-                }));
-            let mut meta = harness_label(bot.harness).to_owned();
-            if let Some(m) = &bot.model {
-                meta.push_str(" · ");
-                meta.push_str(m);
-            }
-            meta.push_str(" · ");
-            meta.push_str(&purview_label(&bot.purview));
-            let edit_id = bot.id.clone();
-            let toggle_id = bot.id.clone();
-            settings_item(
-                format!("settings-bot-{}", bot.id),
-                title,
-                Some(meta),
-                vec![forms::xs_ghost_button(
-                    "Edit",
-                    move |st: &mut AppState| st.settings_edit_bot(&edit_id),
-                    k,
-                )],
-                Some(forms::switch_only(
-                    bot.enabled,
-                    format!("Run {}", bot.name),
-                    move |st: &mut AppState| st.settings_toggle_bot(&toggle_id),
-                    k,
-                )),
-                fit,
-            )
-        })
-        .collect();
-    let mut out = vec![settings_section(
-        "bots",
-        "Bots",
-        Some(
-            "Turned off, a bot stops and hides until you turn it back on. The assistant reaches every project.",
-        ),
-        None,
-        settings_list("bots", items, "No bots yet."),
-        fit,
-    )];
-    if !st.remote_bots.is_empty() {
-        let remote: Vec<El> = st
-            .remote_bots
-            .iter()
-            .map(|bot| {
-                let title = row()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(components::avatar_tile(&bot.name, 22.0))
-                    .child(item_title(bot.name.clone()))
-                    .children(bot.host.as_deref().map(components::host_badge));
-                settings_item(
-                    format!("settings-remote-bot-{}", bot.id),
-                    title,
-                    Some(format!(
-                        "{} · set up on its host",
-                        harness_label(bot.harness)
-                    )),
-                    Vec::new(),
-                    None,
-                    fit,
-                )
-            })
-            .collect();
-        out.push(settings_section(
-            "remote-bots",
-            "Paired hosts",
-            Some("Bots on paired hosts, listed here but set up there."),
-            None,
-            settings_list("remote-bots", remote, ""),
-            fit,
-        ));
-    }
-    out
-}
-
 // ── Harnesses & presets ───────────────────────────────────────────────────
 
 fn harness_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
@@ -2398,7 +2294,7 @@ pub fn mount_modals(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         return;
     }
     label_dialog(s, k, mobile, layer);
-    bot_dialog(s, k, mobile, layer);
+    bots::mount_modals(s, k, mobile, layer);
     preset_dialog(s, k, mobile, layer);
     mcp::mount_dialogs(s, k, mobile, layer);
     updates::mount_dialog(s, k, mobile, layer);
@@ -2607,125 +2503,6 @@ fn harness_picker(
         },
         k,
     )
-}
-
-fn bot_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
-    let Some(ed) = s.settings.bot_editor.as_ref() else {
-        return;
-    };
-    let scope_idx = match ed.scope {
-        BotScope::None => 0,
-        BotScope::Named => 1,
-        BotScope::All => 2,
-    };
-    let mut body = col()
-        .key("bot-editor")
-        .w_full()
-        .gap(14.0)
-        .child(field(
-            "Name",
-            TextInput::new(&ed.name)
-                .placeholder("Scout")
-                .label("Bot name")
-                .width(None)
-                .height(32.0)
-                .autofocus()
-                .on_edit(|st: &mut AppState| {
-                    &mut st.settings.bot_editor.as_mut().expect("bot editor").name
-                })
-                .on_submit(|st: &mut AppState, _| st.settings_apply_bot_editor())
-                .build(k),
-        ))
-        .child(field(
-            "Harness",
-            harness_picker(
-                ed.harness,
-                |st, h| {
-                    if let Some(ed) = st.settings.bot_editor.as_mut() {
-                        ed.harness = h;
-                    }
-                },
-                k,
-            ),
-        ))
-        .child(field(
-            "Model",
-            TextInput::new(&ed.model)
-                .placeholder("Leave empty to keep the CLI's model")
-                .label("Model")
-                .width(None)
-                .height(32.0)
-                .on_edit(|st: &mut AppState| {
-                    &mut st.settings.bot_editor.as_mut().expect("bot editor").model
-                })
-                .on_submit(|st: &mut AppState, _| st.settings_apply_bot_editor())
-                .build(k),
-        ));
-    if !ed.assistant {
-        body = body.child(field(
-            "Projects",
-            forms::segmented(
-                &["None", "Named", "All"],
-                None,
-                Some(scope_idx),
-                "Project scope",
-                |st: &mut AppState, i, _| {
-                    if let Some(ed) = st.settings.bot_editor.as_mut() {
-                        ed.scope = match i {
-                            0 => BotScope::None,
-                            1 => BotScope::Named,
-                            _ => BotScope::All,
-                        };
-                    }
-                },
-                k,
-            ),
-        ));
-    }
-    body = body
-        .child(forms::switch(
-            ed.enabled,
-            "Running",
-            Some("Turned off, the bot stops and hides.".into()),
-            |st: &mut AppState| {
-                if let Some(ed) = st.settings.bot_editor.as_mut() {
-                    ed.enabled = !ed.enabled;
-                }
-            },
-            k,
-        ))
-        .children(error_line(&ed.error));
-    let delete = ed.id.clone().filter(|id| id != ASSISTANT_BOT_ID).map(|id| {
-        forms::xs_ghost_danger_button("Delete bot", move |st: &mut AppState| {
-            st.settings_delete_bot(&id)
-        })
-    });
-    let footer = row()
-        .gap(8.0)
-        .center_y()
-        .children(delete)
-        .child(dialog_footer(
-            |st| st.settings_close_bot_editor(),
-            if ed.id.is_some() { "Save" } else { "Add bot" },
-            |st| st.settings_apply_bot_editor(),
-            k,
-        ));
-    components::modal_dialog(
-        "bot-dialog",
-        if ed.id.is_some() {
-            "Edit bot"
-        } else {
-            "Add bot"
-        },
-        Some("Its harness, model and the projects it may work in.".into()),
-        true,
-        dialog_width(mobile),
-        body,
-        Some(footer),
-        |st: &mut AppState| st.settings_close_bot_editor(),
-        k,
-        layer,
-    );
 }
 
 fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
@@ -4522,6 +4299,266 @@ mod verification {
     }
 
     #[test]
+    fn bots_settings_list_editor_and_dialogs_render_every_field() {
+        use patterm_protocol::bots::{
+            BotAvatarKind, DiscordBotStatus, DiscordState, DiscordUserStatus,
+        };
+        use patterm_protocol::harnesses::HarnessId;
+        use rune::TextEdit;
+        use rune::{Key, KeyEvent, Mods};
+        use crate::state::settings::bots::FacePart;
+
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::Bots);
+            s.settings.bot_user_name = Some("Harry".into());
+            s.settings.bots_ui.user_name = TextEdit::new("Harry");
+            s.settings
+                .bots
+                .iter_mut()
+                .find(|b| b.id == "bot_scout")
+                .unwrap()
+                .pinned = true;
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            let check = |rt: &mut Runtime<AppState>, key: &str| {
+                rt.update(|_, tx| {
+                    tx.instant();
+                    tx.scroll_center_in_instant("settings-scroll", key.to_owned());
+                });
+                settle(rt);
+                within(rt, key, vw, vh);
+            };
+            for key in [
+                "settings-bot-bot_scout",
+                "settings-bot-pin-bot_scout",
+                "settings-bot-toggle-bot_scout",
+                "settings-bot-settings-bot_scout",
+                "bots-user-name",
+            ] {
+                check(&mut rt, key);
+            }
+
+            rt.update(|st, _| {
+                let bot = st
+                    .settings
+                    .bots
+                    .iter_mut()
+                    .find(|b| b.id == "bot_scout")
+                    .unwrap();
+                bot.voice.enabled = true;
+                bot.discord.enabled = true;
+                st.settings_edit_bot("bot_scout");
+                st.settings.bot_editor.as_mut().unwrap().discord_status = Some(DiscordBotStatus {
+                    bot_id: "bot_scout".into(),
+                    enabled: true,
+                    token_saved: true,
+                    state: DiscordState::Connected,
+                    reason: None,
+                    user: Some(DiscordUserStatus {
+                        id: "123456789012345678".into(),
+                        username: "Scout".into(),
+                    }),
+                    invite_url: Some("https://discord.com/oauth2/authorize?client_id=1".into()),
+                    error: None,
+                });
+            });
+            settle(&mut rt);
+            for key in [
+                "settings-bot-back",
+                "settings-bot-enabled",
+                "settings-bot-delete",
+                "bot-name",
+                "bot-about",
+                "bot-pinned",
+                "bot-avatar-kind-0",
+                "bot-avatar-kind-1",
+                "bot-avatar-kind-2",
+                "bot-avatar-kind-3",
+                "bot-face-part-0",
+                "bot-face-part-1",
+                "bot-face-part-2",
+                "bot-face-part-3",
+                "bot-face-color-red",
+                "bot-face-shape-circle",
+                "bot-face-finish-soft",
+                "bot-face-marking-none",
+                "bot-model-harness-0",
+                "bot-model-harness-1",
+                "bot-model-harness-2",
+                "bot-model-harness-3",
+                "bot-copy-profile-trigger",
+                "bot-model-trigger",
+                "bot-reasoning-trigger",
+                "bot-projects-kind-0",
+                "bot-projects-kind-1",
+                "bot-projects-kind-2",
+                "bot-project-proj_patterm",
+                "bot-memory",
+                "bot-memory-budget-trigger",
+                "bot-digests",
+                "bot-focus",
+                "bot-requests",
+                "bot-voice",
+                "bot-voice-name-trigger",
+                "bot-voice-profile-0",
+                "bot-voice-profile-1",
+                "bot-voice-acknowledgements-0",
+                "bot-voice-acknowledgements-1",
+                "bot-voice-acknowledgements-2",
+                "bot-discord",
+                "bot-discord-token",
+                "bot-discord-users",
+                "bot-discord-status",
+                "bot-discord-status-text",
+                "bot-discord-invite",
+                "bot-discord-token-remove",
+            ] {
+                check(&mut rt, key);
+            }
+            assert!(
+                find(&rt, "bot-speed-trigger").is_none(),
+                "Claude has no speed selector without a service tier"
+            );
+
+            // FaceMaker tabs reveal their own option rows.
+            rt.update(|st, _| st.settings_bot_set_avatar_part(FacePart::Face));
+            settle(&mut rt);
+            for key in ["bot-face-eyes-dots", "bot-face-mouth-smile", "bot-face-cheeks-off"] {
+                check(&mut rt, key);
+            }
+            rt.update(|st, _| st.settings_bot_set_avatar_part(FacePart::Hat));
+            settle(&mut rt);
+            for key in ["bot-face-hat-none", "bot-face-accent-red"] {
+                check(&mut rt, key);
+            }
+            rt.update(|st, _| st.settings_bot_set_avatar_part(FacePart::Motion));
+            settle(&mut rt);
+            check(&mut rt, "bot-face-idle-blink");
+
+            // Avatar emoji and picture controls.
+            rt.update(|st, _| st.settings_bot_choose_avatar_kind(BotAvatarKind::Emoji));
+            settle(&mut rt);
+            for key in ["bot-emoji-palette-0", "bot-emoji-custom"] {
+                check(&mut rt, key);
+            }
+            rt.update(|st, _| st.settings_bot_choose_avatar_kind(BotAvatarKind::Picture));
+            settle(&mut rt);
+            check(&mut rt, "bot-avatar-picture");
+
+            // Custom model ID and error, then Codex speed selector.
+            rt.update(|st, _| {
+                st.settings_bot_choose_model(crate::state::settings::bots::CUSTOM_MODEL)
+            });
+            settle(&mut rt);
+            for key in ["bot-custom-model", "bot-model-error"] {
+                check(&mut rt, key);
+            }
+            rt.update(|st, _| st.settings_bot_choose_harness(HarnessId::Codex));
+            settle(&mut rt);
+            for key in ["bot-model-trigger", "bot-reasoning-trigger", "bot-speed-trigger"] {
+                check(&mut rt, key);
+            }
+
+            // The model dropdown is a bottom drawer on a phone and an anchored menu on desktop.
+            check(&mut rt, "bot-model-trigger");
+            rt.on_key = Some(crate::app_on_key);
+            check(&mut rt, "bot-model-trigger");
+            let [x, y, w, h] = find(&rt, "bot-model-trigger").unwrap().visible;
+            rt.pointer_move(x + w * 0.5, y + h * 0.5);
+            settle(&mut rt);
+            let [x, y, w, h] = find(&rt, "bot-model-trigger").unwrap().visible;
+            assert!(w > 1.0 && h > 1.0, "model picker is visible after hover");
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            settle(&mut rt);
+            if vw < 640.0 {
+                within(&rt, "bot-model-sheet", vw, vh);
+                assert!(find(&rt, "bot-model-content").is_none());
+            } else {
+                within(&rt, "bot-model-content", vw, vh);
+                assert!(find(&rt, "bot-model-sheet").is_none());
+            }
+            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            settle(&mut rt);
+            assert!(find(&rt, "bot-model-sheet").is_none() && find(&rt, "bot-model-content").is_none());
+            assert!(rt.state.settings.bot_editor.is_some(), "closing the select keeps the editor");
+
+            // A harness change shows the restart banner without the new-conversation action.
+            for key in [
+                "settings-bot-restart",
+                "settings-bot-restart-later",
+                "settings-bot-restart-now",
+            ] {
+                check(&mut rt, key);
+            }
+            assert!(find(&rt, "settings-bot-restart-new").is_none());
+
+            // Saving a settings-needing field offers both resume and a new conversation.
+            rt.update(|st, _| st.settings_bot_dismiss_restart("bot_scout"));
+            settle(&mut rt);
+            assert!(find(&rt, "settings-bot-restart").is_none());
+            rt.update(|st, _| {
+                st.settings.bot_editor.as_mut().unwrap().about = TextEdit::new("Watches CI.");
+                st.settings_bot_save_about();
+            });
+            settle(&mut rt);
+            for key in [
+                "settings-bot-restart",
+                "settings-bot-restart-later",
+                "settings-bot-restart-new",
+                "settings-bot-restart-now",
+            ] {
+                check(&mut rt, key);
+            }
+
+            // The assistant is fixed to All projects and has no Delete action.
+            rt.update(|st, _| {
+                let assistant = st
+                    .settings
+                    .bots
+                    .iter_mut()
+                    .find(|b| b.id == "assistant")
+                    .unwrap();
+                assistant.voice.enabled = true;
+                st.settings_edit_bot("assistant");
+            });
+            settle(&mut rt);
+            check(&mut rt, "bot-speed-trigger");
+            assert!(find(&rt, "settings-bot-delete").is_none());
+            assert!(find(&rt, "bot-projects-kind-0").is_none());
+
+            // Add bot dialog fields and Escape dismissal.
+            rt.update(|st, _| st.settings_add_bot());
+            settle(&mut rt);
+            for key in [
+                "bot-add-dialog",
+                "bot-add-name",
+                "bot-add-harness-0",
+                "bot-add-harness-1",
+                "bot-add-harness-2",
+                "bot-add-harness-3",
+                "bot-add-cancel",
+                "bot-add-submit",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            settle(&mut rt);
+            assert!(rt.state.settings.bots_ui.add.is_none());
+            assert!(find(&rt, "bot-add-dialog").is_none());
+
+            // Delete confirmation modal appears and Escape cancels it.
+            rt.update(|st, _| st.settings_bot_request_delete("bot_scout"));
+            settle(&mut rt);
+            within(&rt, "settings-bot-confirm-dialog", vw, vh);
+            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            settle(&mut rt);
+            assert!(rt.state.settings.bots_ui.confirm.is_none());
+            assert!(find(&rt, "settings-bot-confirm-dialog").is_none());
+        }
+    }
+
+    #[test]
     fn hosts_pairing_and_remote_access_controls_work_at_desktop_and_phone_sizes() {
         use patterm_protocol::bots::ASSISTANT_BOT_ID;
         use patterm_protocol::remote::RemoteAccessMode;
@@ -4705,4 +4742,63 @@ mod verification {
             escape(&mut rt);
         }
     }
+
+    #[test]
+    fn bots_remote_editor_hides_discord_and_uses_host_projects() {
+        use patterm_protocol::bots::BotPurview;
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let demo = AppState::demo();
+            let mut s = settings_state(SettingsSection::Bots);
+            s.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            s.conn = crate::state::ConnState::Live;
+            s.settings.hosts = demo.settings.hosts.clone();
+            s.settings.presets = demo.settings.presets.clone();
+            s.settings.catalog = demo.settings.catalog.clone();
+            s.settings.harnesses = demo.settings.harnesses.clone();
+            s.settings_choose_host(Some("mac-studio".into()));
+            s.settings.section = SettingsSection::Bots;
+            s.settings.bots = demo.settings.bots.clone();
+            s.settings
+                .bots
+                .iter_mut()
+                .find(|b| b.id == "bot_scout")
+                .unwrap()
+                .purview = BotPurview::None;
+            s.settings_edit_bot("bot_scout");
+            s.settings_bot_choose_purview(crate::state::settings::bots::BotPurviewDraft::Named);
+            assert_eq!(
+                s.settings.bot_editor.as_ref().unwrap().pin.host.as_deref(),
+                Some("mac-studio")
+            );
+            s.settings_on_net_reply(
+                "settings:bots_projects:1#h1",
+                true,
+                Some(serde_json::json!([
+                    { "id": "remote_docs", "name": "Docs", "kind": "workspace" }
+                ])),
+                None,
+            );
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            let check = |rt: &mut Runtime<AppState>, key: &str| {
+                rt.update(|_, tx| {
+                    tx.instant();
+                    tx.scroll_center_in_instant("settings-scroll", key.to_owned());
+                });
+                settle(rt);
+                within(rt, key, vw, vh);
+            };
+            check(&mut rt, "bot-project-remote_docs");
+            assert!(
+                find(&rt, "bot-project-proj_patterm").is_none(),
+                "local workbench projects are not listed for a paired host"
+            );
+            assert!(find(&rt, "bot-discord").is_none(), "Discord is hidden for a paired host");
+            assert!(find(&rt, "settings-bot-back").is_some());
+        }
+    }
+
 }
