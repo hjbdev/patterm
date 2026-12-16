@@ -2859,6 +2859,126 @@ mod tests {
     }
 
     #[test]
+    fn unseen_untyped_append_refreshes_instead_of_rendering_prose() {
+        use patterm_protocol::agents::ConversationEvents;
+        use patterm_protocol::conversation::{DeliveryStatus, Message, Tool};
+        use patterm_protocol::tool_family::ToolFamily;
+
+        let mut app = AppState::demo();
+        let process = app.active_agent_process_id().unwrap().to_owned();
+        app.attach_net(NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        app.conn = ConnState::Live;
+
+        let prose = Message::new(
+            "prose",
+            Role::Assistant,
+            MessageKind::Text,
+            "The grouped tool images are above; Blender is still rendering.",
+        );
+        let blender = Message {
+            title: Some("Bash".into()),
+            tool: Some(Tool {
+                input: Some(serde_json::json!({ "command": "blender --background scene.blend" })),
+                state: Some(serde_json::json!({ "status": "inProgress" })),
+                ..Tool::new("commandExecution")
+            }),
+            ..Message::new(
+                "cmd-blender",
+                Role::Assistant,
+                MessageKind::Tool,
+                "Fra:1 Mem:128M | Blender stdout chunk",
+            )
+        };
+        let mut snapshot = ConversationUiState::demo_interactive().snapshot.unwrap();
+        snapshot.revision = 10;
+        snapshot.status = DeliveryStatus::Working;
+        snapshot.history_cursor = None;
+        snapshot.messages = vec![prose.clone()];
+        let conversation = |snapshot| AgentConversation {
+            process_id: process.clone(),
+            epoch: "origin".into(),
+            harness: "codex".into(),
+            capabilities: None,
+            snapshot,
+        };
+        app.apply_conversation(conversation(snapshot.clone()));
+        assert!(app.messages.iter().all(|row| row.id != "cmd-blender"));
+
+        // The Blender command is older than the subscription's tail, so its
+        // tool output delta names an unseen row without a message kind.
+        let delta: ConversationEvents = serde_json::from_value(serde_json::json!({
+            "processId": process, "epoch": "origin", "resync": false,
+            "events": [{
+                "revision": 11, "kind": "append", "id": "cmd-blender",
+                "delta": "Fra:1 Mem:128M | Blender stdout chunk"
+            }]
+        }))
+        .unwrap();
+        app.apply_conversation_events(delta);
+        assert!(
+            app.messages.iter().all(|row| row.id != "cmd-blender"),
+            "unseen tool output is not inserted as an assistant row"
+        );
+        assert!(
+            !app
+                .messages
+                .iter()
+                .any(|row| row.kind == MessageKind::Text && row.text.contains("Blender stdout")),
+            "tool output must never flash as assistant prose"
+        );
+        assert!(
+            app.conversation.reading,
+            "an untyped append for an unseen row asks for the authoritative window"
+        );
+
+        // The authoritative window restores the row with its real kind.
+        app.conversation.reading = false;
+        let mut restored = snapshot;
+        restored.revision = 12;
+        restored.messages = vec![prose, blender];
+        app.apply_conversation(conversation(restored));
+        let row = app
+            .messages
+            .iter()
+            .find(|row| row.id == "cmd-blender")
+            .expect("the refreshed tool row is shown");
+        assert_eq!(row.kind, MessageKind::Tool);
+        assert_eq!(row.text, "Fra:1 Mem:128M | Blender stdout chunk");
+        assert_eq!(row.tool_family, Some(ToolFamily::Shell));
+        assert!(
+            !app
+                .messages
+                .iter()
+                .any(|row| row.kind == MessageKind::Text && row.text.contains("Blender stdout")),
+            "the restored row keeps the output in its tool row"
+        );
+
+        // A typed append still creates a genuine streamed row with its kind
+        // and parent preserved.
+        let typed: ConversationEvents = serde_json::from_value(serde_json::json!({
+            "processId": process, "epoch": "origin", "resync": false,
+            "events": [{
+                "revision": 13, "kind": "append", "id": "child-note",
+                "delta": "A genuine streamed reply", "messageKind": "reasoning",
+                "parentId": "cmd-blender"
+            }]
+        }))
+        .unwrap();
+        app.apply_conversation_events(typed);
+        let child = app
+            .messages
+            .iter()
+            .find(|row| row.id == "child-note")
+            .expect("typed append is created");
+        assert_eq!(child.kind, MessageKind::Reasoning);
+        assert_eq!(child.parent_id.as_deref(), Some("cmd-blender"));
+        assert!(child.streaming);
+    }
+
+    #[test]
     fn correctness_switches_keep_private_drafts() {
         let mut app = AppState::demo();
         let a = app.selected_session_id.clone().unwrap();

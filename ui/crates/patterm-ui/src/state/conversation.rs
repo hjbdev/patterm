@@ -2731,21 +2731,31 @@ impl AppState {
                     id,
                     delta,
                     message_kind,
-                    ..
+                    parent_id,
                 } => {
-                    self.conversation.streamed.insert(id.clone());
                     if let Some(existing) = self.messages.iter_mut().find(|r| r.id == id) {
                         existing.text.push_str(&delta);
                         existing.streaming = true;
-                    } else {
+                        self.conversation.streamed.insert(id);
+                    } else if let Some(kind) = message_kind
+                        .filter(|kind| matches!(kind, MessageKind::Text | MessageKind::Reasoning))
+                    {
+                        self.conversation.streamed.insert(id.clone());
                         self.messages.push(ChatRow {
                             id,
                             role: Role::Assistant,
-                            kind: message_kind.unwrap_or(MessageKind::Text),
+                            kind,
                             text: delta,
                             streaming: true,
+                            parent_id,
                             ..ChatRow::default()
                         });
+                    } else {
+                        // An untyped delta for a row outside the shown window, such as
+                        // tool output from a long-running command older than the tail,
+                        // must not become assistant prose. Read the authoritative window
+                        // so the row keeps its own kind.
+                        needs_snapshot = true;
                     }
                 }
                 Change::Status { status, detail } => {
