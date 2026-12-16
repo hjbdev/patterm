@@ -4467,14 +4467,17 @@ mod verification {
             }
 
             // The model dropdown is a bottom drawer on a phone and an anchored menu on desktop.
-            check(&mut rt, "bot-model-trigger");
             rt.on_key = Some(crate::app_on_key);
-            check(&mut rt, "bot-model-trigger");
-            let [x, y, w, h] = find(&rt, "bot-model-trigger").unwrap().visible;
-            rt.pointer_move(x + w * 0.5, y + h * 0.5);
+            // The profile rows reflow after a harness change. Use the actual
+            // scroll offset and row position once the new controls have settled.
+            let (_, offset) = rt.scroll_offset_f64("settings-scroll").unwrap();
+            let top = find(&rt, "bot-model-trigger").unwrap().rect[1];
+            let y = (offset as f32 + top - vh / 2.0).max(0.0);
+            rt.update(|_, tx| tx.scroll_to_instant("settings-scroll", 0.0, y));
             settle(&mut rt);
             let [x, y, w, h] = find(&rt, "bot-model-trigger").unwrap().visible;
-            assert!(w > 1.0 && h > 1.0, "model picker is visible after hover");
+            assert!(w > 1.0 && h > 1.0, "picker visible at {vw}x{vh}: {x} {y} {w} {h}");
+            rt.pointer_move(x + w * 0.5, y + h * 0.5);
             rt.pointer_down(x + w * 0.5, y + h * 0.5);
             rt.pointer_up(x + w * 0.5, y + h * 0.5);
             settle(&mut rt);
