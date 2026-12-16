@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0-beta.8] - 2026-12-16
+
 ### Added
 
 - Choose this machine or a linked host when starting an agent in Rune. Models, worktrees and uploads follow that choice.
