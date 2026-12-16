@@ -901,7 +901,7 @@ impl AppState {
     pub(super) fn mcp_callback_paste_unconfirmed(&mut self) {
         self.shell.feedback = Some((
             Feedback::ActionFailed(
-                "Couldn't confirm the pasted MCP sign-in address. Check Settings → MCP servers; if it's still waiting, paste the address into the server's sign-in field there."
+                "Couldn't confirm the pasted MCP sign-in address. If sign-in is still pending, paste the address into the server's sign-in field in Settings → MCP servers."
                     .into(),
             ),
             None,
@@ -931,7 +931,10 @@ impl AppState {
             .mcp
             .pending_callback_pastes
             .insert(token.clone());
-        self.settings_send(mcp_callback_paste_command(&self.settings.host, &token, url));
+        // Local sign-in works even when the Settings picker points at an offline peer.
+        if let Some(net) = &self.net {
+            net.send(mcp_callback_paste_command(&self.settings.host, &token, url));
+        }
         true
     }
 
