@@ -50,6 +50,7 @@ struct FigureIdentity {
     session_id: String,
     process_id: String,
     host: Option<String>,
+    host_id: Option<String>,
 }
 
 /// A figure's answer request held for explicit host-rendered confirmation.
@@ -78,9 +79,7 @@ struct FiguresInner {
     stored: HashMap<String, Fetch<StoredNativeFigure>>,
     instances: VecDeque<(String, Rc<NativeFigureHost>)>,
     staged: Option<StagedFigureAnswer>,
-    /// Answers the user cancelled, suppressed until the next pointer press so
-    /// a script's timer cannot reopen the confirmation on its own.
-    dismissed: Vec<(usize, String)>,
+
 }
 
 impl FiguresInner {
@@ -135,7 +134,6 @@ impl NativeFiguresState {
         inner.stored.clear();
         inner.instances.clear();
         inner.staged = None;
-        inner.dismissed.clear();
     }
 }
 
@@ -261,6 +259,10 @@ impl AppState {
             session_id: session.id.clone(),
             process_id: session.process_id.clone(),
             host: session.host.clone().filter(|host| !host.is_empty()),
+            host_id: match session.host.as_ref().filter(|name| !name.is_empty()) {
+                Some(name) => Some(self.peers.get(name)?.clone()),
+                None => None,
+            },
         })
     }
 
@@ -284,24 +286,6 @@ impl AppState {
         })
     }
 
-    /// Whether this figure had a cancelled confirmation awaiting a fresh
-    /// pointer gesture. Used to attach a passive press observer.
-    pub(crate) fn figure_answer_dismissed(&self, host: &Rc<NativeFigureHost>) -> bool {
-        let ptr = Rc::as_ptr(host) as usize;
-        self.figures
-            .inner
-            .borrow()
-            .dismissed
-            .iter()
-            .any(|(dismissed, _)| *dismissed == ptr)
-    }
-
-    /// A new pointer press re-arms a cancelled answer for an intentional retry.
-    pub(crate) fn figures_clear_dismissed(&mut self) {
-        let mut inner = self.figures.inner.borrow_mut();
-        inner.dismissed.clear();
-    }
-
     fn figure_stage_answer(
         &mut self,
         host: Rc<NativeFigureHost>,
@@ -317,16 +301,9 @@ impl AppState {
             return false;
         }
         let text = answer_text(&request);
-        let ptr = Rc::as_ptr(&host) as usize;
-        let signature = format!("{}\0{}", request.id, text);
         {
             let mut inner = self.figures.inner.borrow_mut();
-            if inner.staged.is_some()
-                || inner
-                    .dismissed
-                    .iter()
-                    .any(|(dismissed, seen)| *dismissed == ptr && *seen == signature)
-            {
+            if inner.staged.is_some() || host.dismissed.get() {
                 return false;
             }
             inner.next_stage = inner.next_stage.wrapping_add(1);
@@ -384,15 +361,7 @@ impl AppState {
         let Some(staged) = inner.staged.take() else {
             return false;
         };
-        let ptr = Rc::as_ptr(&staged.host) as usize;
-        let signature = format!("{}\0{}", staged.answer_id, staged.text);
-        inner
-            .dismissed
-            .retain(|(dismissed, seen)| !(*dismissed == ptr && *seen == signature));
-        inner.dismissed.push((ptr, signature));
-        if inner.dismissed.len() > 16 {
-            inner.dismissed.remove(0);
-        }
+        staged.host.dismissed.set(true);
         true
     }
 
@@ -1017,10 +986,13 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
         // fresh pointer press re-arms the figure.
         assert!(s.figure_cancel_answer(confirmation.token));
         assert!(s.figure_answer_confirmation(&h).is_none());
-        assert!(s.figure_answer_dismissed(&h));
+        assert!(h.dismissed.get());
+        let mut changed = request();
+        changed.id = "different".into();
+        assert!(!s.figure_stage_answer(h.clone(), changed));
         assert!(!s.figure_stage_answer(h.clone(), request()));
         assert!(s.figure_answer_confirmation(&h).is_none());
-        s.figures_clear_dismissed();
+        h.dismissed.set(false);
         assert!(s.figure_stage_answer(h.clone(), request()));
         let confirmation = s.figure_answer_confirmation(&h).expect("staged again");
         assert!(no_user_message(&s));
@@ -1055,6 +1027,12 @@ module.exports = { render() { return ui.col([], [ui.text(`n=${patterm.data.n}`)]
             .find(|session| session.id == "sess_rune_spike")
             .unwrap()
             .host = Some("mac-studio".into());
+        assert!(!s.figure_confirm_answer(confirmation.token));
+        assert!(!s.figure_stage_answer(h.clone(), request()));
+        s.peers.insert("mac-studio".into(), "peer-1".into());
+        assert!(s.figure_stage_answer(h.clone(), request()));
+        let confirmation = s.figure_answer_confirmation(&h).expect("known peer");
+        s.peers.insert("mac-studio".into(), "peer-2".into());
         assert!(!s.figure_confirm_answer(confirmation.token));
         assert!(no_user_message(&s));
         s.sessions

@@ -123,6 +123,8 @@ struct NativeBridge {
 
 /// A sandboxed native figure rendered from agent-authored PsychoScript.
 pub struct NativeFigureHost {
+    /// Cancelling suppresses all requests from this VM until the next press inside it.
+    pub(crate) dismissed: std::cell::Cell<bool>,
     script: Script,
     title: String,
     source: String,
@@ -198,6 +200,7 @@ impl NativeFigureHost {
             script,
             title: title.to_owned(),
             source: source_text,
+            dismissed: std::cell::Cell::new(false),
             bridge,
         }
     }

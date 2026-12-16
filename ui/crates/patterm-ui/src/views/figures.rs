@@ -116,7 +116,6 @@ pub(crate) fn figure_ref(
         FigureDef::Inline(create) => create.title.clone(),
         FigureDef::Stored { .. } => "Figure".to_owned(),
     };
-    let mut dismissed = false;
     let (title, content, source, confirmation) = match s.figure_card(def) {
         FigureCardData::Loading => (
             title,
@@ -149,15 +148,19 @@ pub(crate) fn figure_ref(
             let title = host.title().to_owned();
             let source = Some(host.source().to_owned());
             let confirmation = s.figure_answer_confirmation(&host);
-            dismissed = s.figure_answer_dismissed(&host);
             let body = if let Some(error) = host.error() {
                 error_card(format!("{key}:stopped"), &error)
             } else {
-                col()
+                let canvas = col()
                     .key(format!("{key}:canvas"))
                     .w_full()
                     .min_w(0.0)
-                    .child(host.view(cx))
+                    .child(host.view(cx));
+                if host.dismissed.get() {
+                    canvas.on_any_press(move |_: &mut AppState, _, _, _| host.dismissed.set(false))
+                } else {
+                    canvas
+                }
             };
             (title, body, source, confirmation)
         }
@@ -248,11 +251,6 @@ pub(crate) fn figure_ref(
             format!("{key}:answer-confirm"),
             confirmation,
         ));
-    }
-    if dismissed {
-        card = card.on_any_press(|st: &mut AppState, _, _, _| {
-            st.figures_clear_dismissed();
-        });
     }
     card
 }
