@@ -12,15 +12,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Choose a paired machine in Rune Settings to manage its harness presets, bots, summaries, idle compaction, status labels and notifications.
 - Rune on desktop remembers the sidebar width and can read ahead on nearby conversations. Choose Automatic, Always or Never under Conversations.
 - Upload a project logo in native Rune. The app resizes the image locally before sending it.
-
-- Open MCP servers directly from a connected machine in Rune’s Hosts settings. Edit a server’s name, delivery mode and command or URL. Changes to destinations with saved credentials still require the browser.
+- Manage MCP servers locally or on a paired machine in Rune, including imports, credentials, OAuth sign-in and individual tool permissions. Changing a destination asks whether to keep its credentials.
+- Pair hosts, change the local host name and configure network access and passwords in Rune.
+- Rune can check for updates, choose a release channel and install a confirmed update on the selected host.
+- Configure plan prices, currency, runaway alerts and usage telemetry in Rune Settings.
+- Import conversation history and manage the semantic search model and index from Rune. History search shows previews of matching conversations.
+- Rune displays native interactive figures and saved templates. Existing HTML figures remain available in the browser.
+- Linux desktop notifications and browser push settings are available in Rune. Set the start of the workday and send a test notification from Settings.
 
 ### Fixed
 
 - Transcript images now open centred in Rune’s lightbox, with space for the previous and next buttons.
 - Rune saves custom fonts when you leave the field and previews conversation sizing in Settings.
 - Rune tells you if a link cannot open.
-
 - Preset mentions in Rune keep the correct harness icon after selection and in sent messages. Unknown or ambiguous presets show a generic launch icon.
 - Opening a hibernated thread in Rune after a server restart now loads its conversation without needing to open it in the browser first.
 

@@ -85,9 +85,9 @@ Install and sign in to the agent CLIs you want to use separately. Add a project
 folder, then use **+** to open a new conversation (or Ctrl+N in the desktop
 app and installed browser app). Choose a CLI, project and
 model, attach files if needed, and send the first message. Linux releases ship
-the native Rust server and Rune desktop app. To update, open Patterm in the
-browser and go to Settings › About, because the Linux app has no update controls
-yet. Reopen the app afterwards.
+the native Rust server and Rune desktop app. Use Settings › About to check for
+updates, choose whether to include prereleases and install an update on the
+selected host. Reopen the Linux app after updating this machine.
 
 On Linux, `patterm` and the Patterm desktop entry open the native Rune app. The
 browser at `http://localhost:8787` still opens Vue. The app needs libxkbcommon
@@ -102,9 +102,9 @@ The app updates with the Patterm install on this machine. If it opens a server
 on another machine, update that server separately. Pairing hosts doesn't change
 which interface opens.
 
-The native app doesn't do everything the web window did yet. It shows no system
-notifications and no unread badge on its icon, so use the browser if you rely on
-alerts. Voice calls still require the browser. The app remembers your sidebar
+The Linux app sends desktop notifications through the session bus when the
+window is in the background. It has no unread badge on its icon. Voice calls
+still require the browser. The app remembers your sidebar
 width and can upload PNG and JPEG project logos. Under Settings → Conversations,
 Automatic reads ahead only when the server is on this machine. Choose Always to
 allow read-ahead on a remote server or Never to turn it off.
