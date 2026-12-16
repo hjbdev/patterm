@@ -559,7 +559,6 @@ fn logo_dialog(
             gallery
         });
     }
-    #[cfg(target_arch = "wasm32")]
     {
         body = body.child(
             row()

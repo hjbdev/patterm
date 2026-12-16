@@ -34,8 +34,48 @@ use schedule::GetScheduler;
 
 #[derive(Clone)]
 pub struct NativeNet {
+    sink: EventSink,
     tx: UnboundedSender<(u64, NetCommand)>,
     socket: Arc<AtomicU64>,
+}
+
+// Match the browser's transparent 64px square. Only this small PNG leaves
+// the device. Never send the source file, metadata or local path to the host.
+fn raster_logo(file: &rune::FileHandle) -> Option<String> {
+    use base64::Engine;
+    use std::io::{Cursor, Read};
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    file.reader().ok()?.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    let scaled = reader.decode().ok()?.resize(64, 64, image::imageops::FilterType::Triangle).into_rgba8();
+    let mut square = image::RgbaImage::new(64, 64);
+    image::imageops::replace(&mut square, &scaled,
+        i64::from((64 - scaled.width()) / 2), i64::from((64 - scaled.height()) / 2));
+    let mut png = Cursor::new(Vec::new());
+    square.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png.into_inner())))
+}
+
+impl super::NetClient {
+    pub(crate) fn prepare_logo(&self, id: String, file: rune::FileHandle) {
+        let sink = self.inner.sink.clone();
+        let reply = id.clone();
+        if std::thread::Builder::new().name("project-logo".into()).spawn(move || {
+            let result = raster_logo(&file).map(Value::String);
+            sink(NetEvent::RpcReply { id, ok: result.is_some(), result, error: None });
+        }).is_err() {
+            (self.inner.sink)(NetEvent::RpcReply { id: reply, ok: false, result: None, error: None });
+        }
+    }
 }
 
 impl NativeNet {
@@ -43,6 +83,7 @@ impl NativeNet {
         let (tx, rx) = mpsc::unbounded_channel();
         let socket = Arc::new(AtomicU64::new(0));
         let next = socket.clone();
+        let events = sink.clone();
         #[cfg(target_os = "android")]
         let launch = crate::android::launch();
         std::thread::Builder::new()
@@ -62,7 +103,7 @@ impl NativeNet {
                 ));
             })
             .expect("spawn patterm-ui-net thread");
-        Self { tx, socket }
+        Self { tx, socket, sink: events }
     }
 
     pub fn send(&self, cmd: NetCommand) {
@@ -1144,6 +1185,22 @@ fn same_origin_url(shared: &SharedHttp, url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_logo_preserves_aspect_and_removes_source_data() {
+        use base64::Engine;
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(120, 60, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let file = rune::FileHandle::from_bytes("logo.png", bytes.into_inner());
+        let data = raster_logo(&file).unwrap();
+        let png = base64::engine::general_purpose::STANDARD.decode(data.strip_prefix("data:image/png;base64,").unwrap()).unwrap();
+        let image = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (64, 64));
+        assert_eq!(image.get_pixel(32, 0).0[3], 0);
+        assert_eq!(image.get_pixel(32, 32).0, [1, 2, 3, 255]);
+        assert!(raster_logo(&rune::FileHandle::from_bytes("invalid.png", vec![42])).is_none());
+    }
 
     #[test]
     fn old_replies_cannot_clear_a_rotated_session() {

@@ -487,6 +487,8 @@ struct PendingProjectRename {
 
 /// `Project logo`: pick a file already in the project, or go back to the monogram.
 pub struct ProjectLogoUi {
+    host: Option<String>,
+    host_id: Option<String>,
     pub project_id: String,
     pub project_name: String,
     pub candidates: Vec<LogoCandidate>,
@@ -1455,6 +1457,8 @@ impl AppState {
             return;
         };
         let form = ProjectLogoUi {
+            host: project.host.clone(),
+            host_id: self.host_id_for(project.host.as_deref()),
             project_id: project_id.to_owned(),
             project_name: project.name.clone(),
             candidates: Vec::new(),
@@ -1685,7 +1689,6 @@ impl AppState {
         self.submit_project_logo(Some(data));
     }
 
-    #[cfg(target_arch = "wasm32")]
     pub fn pick_project_logo(&mut self, tx: &mut rune::Tx) {
         let dialog = self.shell.project_dialog_id.clone();
         let options = rune::FileDialogOptions {
@@ -1693,11 +1696,30 @@ impl AppState {
             ..Default::default()
         };
         tx.pick_files(options, move |st: &mut AppState, files, _| {
-            if st.shell.project_dialog_id == dialog
-                && let Ok(Some(files)) = files
-                && let Some(file) = files.into_iter().next()
+            if st.shell.project_dialog_id != dialog || !st.can_mutate() {
+                return;
+            }
+            let file = match files {
+                Ok(Some(files)) => files.into_iter().next(),
+                Ok(None) => return,
+                Err(_) => {
+                    if let Some(ProjectAction::Logo(form)) = st.shell.project_action.as_mut() {
+                        form.error = Some("Could not open the file picker.".into());
+                    }
+                    return;
+                }
+            };
+            let Some(file) = file else { return };
+            #[cfg(target_arch = "wasm32")]
+            st.prepare_logo(crate::net::LogoSource::Upload(file));
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(ProjectAction::Logo(form)) = st.shell.project_action.as_mut()
+                && !form.busy && !form.loading
+                && let Some(net) = &st.net
             {
-                st.prepare_logo(crate::net::LogoSource::Upload(file));
+                form.error = None;
+                form.busy = true;
+                net.prepare_logo(format!("project_raster:{dialog}"), file);
             }
         });
     }
@@ -1725,6 +1747,15 @@ impl AppState {
 
     pub fn submit_project_logo(&mut self, logo: Option<String>) {
         if !self.can_mutate() {
+            return;
+        }
+        let Some(ProjectAction::Logo(target)) = self.shell.project_action.as_ref() else { return };
+        if !self.host_identity_matches(target.host.as_deref(), target.host_id.as_deref())
+            || !self.projects.iter().any(|p| p.id == target.project_id && p.host == target.host)
+        {
+            if let Some(ProjectAction::Logo(form)) = self.shell.project_action.as_mut() {
+                form.error = Some("The project or its host changed. Reopen the logo picker.".into());
+            }
             return;
         }
         let Some(ProjectAction::Logo(form)) = self.shell.project_action.as_mut() else {
