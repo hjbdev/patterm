@@ -1,47 +1,51 @@
-## Patterm 0.9.0-beta.7
+## Patterm 0.9.0-beta.8
 
-Attaching files now works in the Linux desktop app. The paperclip opens your
-desktop's file picker instead of doing nothing, and you can drop files straight
-onto the composer.
+You can now choose which machine runs an agent in a linked project and manage
+paired hosts from Rune Settings. Threads that slept through a server restart
+load again without a trip to the browser.
 
-### Attaching files
+### Working across machines
 
-- **The paperclip works.** It opens the file picker in threads, new conversations
-  and bot chats.
-- **Drop files in.** Drag one or more files from your file manager onto any of
-  those composers. Images show a thumbnail, and other files show as chips.
-- **Files stay with their draft.** If you switch to another draft while the
-  picker is open, the files you pick are discarded, so they can't end up in the
-  wrong place.
+- Choose a machine in the new conversation composer, New agent dialog or
+  command palette. Models, profiles, worktrees and uploads follow that choice.
+- Attach files up to 256 MiB in Rune. Images still have a 10 MiB limit.
+  ZIPs and large files go to the agent as a path on its machine. Extra files
+  queue while four uploads are running. Update both hosts before sending
+  files over 10 MiB to another machine.
+- Configure MCP servers on either host, including credentials, sign-in and
+  tool permissions. For a paired host, paste the sign-in callback in that
+  host’s MCP settings.
 
-If the picker can't open, Rune shows a short notice. The app uses your desktop's
-portal for this, so check that `xdg-desktop-portal` and a file chooser backend
-for your desktop are installed and running.
+### More controls in Rune
 
-### What's missing in the Linux app
+- Pair hosts, configure remote access, edit bots and harness profiles, and
+  manage updates from Settings. Check the selected machine before updating.
+- Import history, set up semantic search, test auto-summaries and configure
+  usage plans, alerts and optional telemetry.
+- Linux desktop notifications and browser push settings are available.
+  Rune also remembers the desktop sidebar width and can read ahead when
+  you switch threads.
+- Agents started in Rune can show interactive figures directly in the
+  conversation. Review the answer before sending it. Older HTML figures
+  still open in the browser.
 
-- It shows no system notifications and no unread badge on its icon. Use the
-  browser if you rely on alerts.
-- It has no voice calls and no project logo upload.
-- It has no update controls. Open Patterm in the browser and go to
-  **Settings → About**, then reopen the app after updating.
-- It forgets the sidebar width when it closes, and says nothing if a link can't
-  open.
+### Other fixes
 
-If you're coming from beta.5 or earlier, read the
-[beta.6 notes](https://github.com/hjbdev/patterm/releases/tag/v0.9.0-beta.6) for
-the recent Rune changes. From beta.4 or earlier, read the
-[beta.5 notes](https://github.com/hjbdev/patterm/releases/tag/v0.9.0-beta.5)
-too. They cover the switch to the native Linux app and signing in again.
+- GPT-6.3 Astra offers Persistent after Ultra. Antigravity keeps XHigh
+  selected when it reports that option as Extra, including after a restart.
+- Preset mentions keep the correct harness icon. Transcript images open
+  centred, and output from older commands stays inside the tool row.
+- The Linux desktop app can upload a project logo and tells you when a
+  link cannot open.
 
 ### Android
 
-`patterm-0.9.0-beta.7-android-arm64.apk` is signed with the same release key as
-beta.4 to beta.6, so it installs over any of them and keeps your data. If you still
+`patterm-0.9.0-beta.8-android-arm64.apk` is signed with the same release key as
+beta.4 to beta.7, so it installs over any of them and keeps your data. If you still
 have a development build (version code 15 or earlier), uninstall it first. That
 clears the saved server, sign-in, previews and settings on the device, and
 doesn't affect your server. See
-[`ui/android/README.md`](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.7/ui/android/README.md).
+[`ui/android/README.md`](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.8/ui/android/README.md).
 
 ### Install
 
@@ -52,7 +56,7 @@ changing versions. Run the command from a terminal outside Patterm, such as an
 SSH session, because it restarts Patterm's service.
 
 ```sh
-curl -fsSL https://github.com/hjbdev/patterm/releases/download/v0.9.0-beta.7/install.sh | bash -s -- --version 0.9.0-beta.7 --update
+curl -fsSL https://github.com/hjbdev/patterm/releases/download/v0.9.0-beta.8/install.sh | bash -s -- --version 0.9.0-beta.8 --update
 ```
 
 To try Rune in the browser, open `/experimental/` on the same origin. Return to
@@ -64,9 +68,9 @@ it. For installations still on the TypeScript server, follow the
 
 ### Known limits
 
-The Linux app hasn't been checked on Wayland, on arm64 or with a real system
-keyring yet. Terminal search in Rune covers visible cells. Use Vue for full
+The Linux app still lacks voice calls and an unread badge on its icon.
+Terminal search in Rune covers visible cells. Use Vue for full
 scrollback search, video playback, HTML figures and one-off launch overrides.
 
-The [workflow audit](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.7/ui/parity/FEATURES.md)
+The [workflow audit](https://github.com/hjbdev/patterm/blob/v0.9.0-beta.8/ui/parity/FEATURES.md)
 lists the checks and remaining differences.
