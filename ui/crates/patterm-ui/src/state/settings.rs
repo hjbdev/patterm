@@ -7,6 +7,7 @@
 //! [`SettingsUiState::demo`]; [`SettingsUiState::live`] starts empty.
 
 pub mod history;
+pub mod usage;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -94,6 +95,7 @@ pub enum SettingsSection {
     StatusLabels,
     Notifications,
     History,
+    Usage,
     McpServers,
     Hosts,
     RemoteAccess,
@@ -102,7 +104,7 @@ pub enum SettingsSection {
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::LookAndFeel,
         Self::Conversations,
         Self::Terminal,
@@ -113,6 +115,7 @@ impl SettingsSection {
         Self::StatusLabels,
         Self::Notifications,
         Self::History,
+        Self::Usage,
         Self::McpServers,
         Self::Hosts,
         Self::RemoteAccess,
@@ -132,6 +135,7 @@ impl SettingsSection {
             Self::StatusLabels => "Status labels",
             Self::Notifications => "Notifications",
             Self::History => "Conversation history",
+            Self::Usage => "Usage",
             Self::McpServers => "MCP servers",
             Self::Hosts => "Hosts",
             Self::RemoteAccess => "Remote access",
@@ -149,7 +153,7 @@ impl SettingsSection {
             | Self::AutoSummaries
             | Self::IdleCompaction
             | Self::StatusLabels => "Agents",
-            Self::Notifications | Self::History => "Activity",
+            Self::Notifications | Self::History | Self::Usage => "Activity",
             Self::McpServers | Self::Hosts | Self::RemoteAccess => "Connections",
             Self::About | Self::Telemetry => "System",
         }
@@ -167,6 +171,7 @@ impl SettingsSection {
             Self::StatusLabels => "status-labels",
             Self::Notifications => "notifications",
             Self::History => "history",
+            Self::Usage => "usage",
             Self::McpServers => "mcp",
             Self::Hosts => "hosts",
             Self::RemoteAccess => "access",
@@ -207,6 +212,9 @@ impl SettingsSection {
             Self::History => {
                 "import resume semantic search embedding model index imports reset re-import"
             }
+            Self::Usage => {
+                "quota plans subscription price pricing currency exchange rate usd dollar runaway alerts threads"
+            }
             Self::McpServers => "tools integrations add server import stdio http code mode",
             Self::Hosts => "pair pairing machines peers unpair host name",
             Self::RemoteAccess => {
@@ -224,7 +232,7 @@ impl SettingsSection {
     /// wired to the host yet would show, and write, this host's records under its name).
     pub fn follows_host(self) -> bool {
         matches!(self, Self::McpServers | Self::Harnesses | Self::Bots | Self::StatusLabels
-            | Self::Notifications | Self::AutoSummaries | Self::IdleCompaction | Self::History | Self::About | Self::Telemetry)
+            | Self::Notifications | Self::AutoSummaries | Self::IdleCompaction | Self::History | Self::About | Self::Telemetry | Self::Usage)
     }
 
     /// Whether every search term appears in the page's title, group or keywords.
@@ -725,6 +733,9 @@ pub struct SettingsUiState {
     pub host: HostScope,
     local_runtime: Option<Box<LocalRuntime>>,
 
+    // Usage plans & alerts (`UsagePlanSettings.vue`)
+    pub usage: usage::UsagePlanUiState,
+
     // MCP servers
     pub mcp_servers: Vec<McpServerView>,
     pub mcp_editor: Option<McpEditor>,
@@ -808,6 +819,7 @@ impl SettingsUiState {
             models_loaded: false,
             host: HostScope::default(),
             local_runtime: None,
+            usage: usage::UsagePlanUiState::default(),
             mcp_servers: Vec::new(),
             mcp_editor: None,
             mcp_tests: HashMap::new(),
@@ -1200,6 +1212,7 @@ impl SettingsUiState {
         });
 
         st.notifications.quiet_routine_turns = true;
+        st.usage = usage::UsagePlanUiState::demo();
 
         st.auto_summaries.enabled = true;
         st.summary_model = TextEdit::new(st.auto_summaries.models.of(st.auto_summaries.provider));
@@ -1863,6 +1876,7 @@ impl AppState {
         self.settings.telemetry.reset();
         let st = &mut self.settings;
         st.reset_owner();
+        st.usage.reset();
         st.mcp_servers.clear();
         st.mcp_tests.clear();
         st.mcp_editor = None;
@@ -1881,6 +1895,7 @@ impl AppState {
         self.settings_close_mcp_editor();
         self.settings.updates.reset();
         self.settings.telemetry.reset();
+        self.settings_usage_on_leave();
         if self.settings.host.selected().is_some() {
             self.settings.host.select(None);
             self.settings_drop_host_data();
@@ -1998,6 +2013,7 @@ impl AppState {
             || st.summary_model.focused
             || st.telemetry.api_key.focused
             || st.telemetry.note.focused
+            || st.usage.any_focused()
             || st.peer_edit.peers.values().any(|ui| {
                 ui.link_form.as_ref().is_some_and(|form| {
                     form.local_combo.is_open() || form.remote_combo.is_open()
@@ -2029,12 +2045,13 @@ impl AppState {
         self.settings_get("remote", "/api/access/remote");
     }
 
-    fn settings_read_owner(&self) {
+    fn settings_read_owner(&mut self) {
         self.settings_get("labels", "/api/settings/status-labels");
         self.settings_get("bots", "/api/settings/bots");
         self.settings_get("harnesses", "/api/harnesses");
         self.settings_get("presets", "/api/settings/harness-presets");
         self.settings_get("models", "/api/harnesses/models");
+        self.settings_read_usage_plans();
         self.settings_get("notifications", "/api/settings/notifications");
         self.settings_get("auto_summaries", "/api/settings/auto-summaries");
         self.settings_get("idle_compaction", "/api/settings/idle-compaction");
@@ -2045,6 +2062,7 @@ impl AppState {
         // Nothing sent before the drop may land. A paired host's page also forgets its servers
         // (and their secrets) and closes its MCP dialogs, so nothing typed before replays.
         self.settings.host.refence();
+        self.settings_usage_on_connected();
         self.settings_close_mcp_editor();
         self.host_edit_on_connected();
         self.settings.updates.reset();
@@ -2102,6 +2120,13 @@ impl AppState {
         if !updates_changed && !settings_changed && !mcp_changed && !semantic_changed {
             return;
         }
+        if settings_changed {
+            // Subscription prices and the currency rate feed the Usage page's plan values.
+            self.usage.loaded_days = None;
+            if self.tab == Tab::Usage {
+                self.ensure_usage_loaded();
+            }
+        }
         if self.tab != Tab::Settings {
             if settings_changed && self.settings_live() {
                 self.read_appearance();
@@ -2122,7 +2147,6 @@ impl AppState {
             self.settings_get("hosts", "/api/hosts");
             self.settings_get("remote", "/api/access/remote");
         }
-        // This host's change event says nothing about a paired host's records.
         if mcp_changed && self.settings.host.selected().is_none() {
             self.settings_read_mcp();
         }
@@ -2154,14 +2178,14 @@ impl AppState {
             self.host_edit_on_reply(kind, ok, result, error);
             return;
         }
-        // MCP requests are fenced to the host choice; drop a reply from before a host change
-        // or reconnect, and any unfenced MCP reply.
+        // MCP and Usage requests are fenced to the host choice; drop a reply from before a host
+        // change or reconnect, and any unfenced reply from either.
         let kind = if kind.contains("#h") {
             match self.settings.host.admit(kind) {
                 Some(base) => base,
                 None => return,
             }
-        } else if kind.starts_with("mcp") || kind.starts_with("history_")
+        } else if kind.starts_with("mcp") || kind.starts_with("history_") || kind.starts_with("usage_plans")
             || kind.starts_with("telemetry:") || kind.starts_with("updates:") || (self.settings.host.selected().is_some() && scoped_setting(kind)) {
             return;
         } else {
@@ -2176,6 +2200,10 @@ impl AppState {
         }
         if kind.starts_with("telemetry:") {
             self.settings_telemetry_on_reply(kind, ok, result, error);
+            return;
+        }
+        if kind == usage::USAGE_PLANS_ID || kind == usage::USAGE_SAVE_ID {
+            self.settings_usage_on_reply(kind, ok, result, error);
             return;
         }
         let mut reload = false;
@@ -4141,6 +4169,7 @@ mod tests {
         assert!(live.summary_providers.is_empty() && live.search.text.is_empty());
         assert!(live.updates.state.is_none() && !live.updates.loaded);
         assert!(!live.telemetry.loaded && live.telemetry.api_key.text.is_empty());
+        assert!(!live.usage.loaded && live.usage.currency.text.is_empty());
 
         let demo = SettingsUiState::demo();
         assert_eq!(demo.labels.len(), 3);
@@ -4158,6 +4187,7 @@ mod tests {
                 .is_some_and(|state| state.status == patterm_protocol::updates::UpdateStatus::Available)
         );
         assert!(demo.telemetry.loaded && demo.telemetry.saved.enabled);
+        assert!(demo.usage.loaded && demo.usage.currency.text == "GBP");
 
         let mut reset = SettingsUiState::demo();
         reset.section = SettingsSection::Bots;
@@ -4165,6 +4195,7 @@ mod tests {
         assert!(reset.labels.is_empty() && reset.bots.is_empty() && reset.hosts.is_none());
         assert!(reset.remote.is_none() && reset.summary_providers.is_empty());
         assert!(reset.updates.state.is_none() && !reset.telemetry.loaded);
+        assert!(!reset.usage.loaded && reset.usage.currency.text.is_empty());
         assert_eq!(reset.section, SettingsSection::Bots);
     }
 
@@ -4252,6 +4283,8 @@ mod tests {
 
         assert_eq!(shown("compaction"), vec![SettingsSection::IdleCompaction]);
         assert_eq!(shown("Remote"), vec![SettingsSection::RemoteAccess]);
+        assert_eq!(shown("pricing"), vec![SettingsSection::Usage]);
+        assert_eq!(shown("exchange rate"), vec![SettingsSection::Usage]);
         // Group names match, and every word must.
         assert!(shown("connections").contains(&SettingsSection::McpServers));
         assert!(shown("system").contains(&SettingsSection::Telemetry));
@@ -4289,7 +4322,7 @@ mod tests {
                 S::StatusLabels
             ]
         );
-        assert_eq!(group("Activity"), vec![S::Notifications, S::History]);
+        assert_eq!(group("Activity"), vec![S::Notifications, S::History, S::Usage]);
         assert_eq!(
             group("Connections"),
             vec![S::McpServers, S::Hosts, S::RemoteAccess]
@@ -4298,6 +4331,9 @@ mod tests {
         assert_eq!(S::Telemetry.label(), "Usage telemetry");
         assert_eq!(S::Telemetry.slug(), "telemetry");
         assert_eq!(S::Hosts.label(), "Hosts");
+        assert_eq!(S::Usage.label(), "Usage");
+        assert_eq!(S::Usage.slug(), "usage");
+        assert!(S::Usage.follows_host());
     }
 
     /// A live, connected state whose client points at a closed loopback port, so writes
@@ -5893,5 +5929,214 @@ mod tests {
             Some("The note must be at most 2000 characters")
         );
         assert_eq!(s.settings.telemetry.note.text, "Keep on failure");
+    }
+
+    #[test]
+    fn usage_plan_settings_follow_the_host_and_save_only_pinned_drafts() {
+        use patterm_protocol::usage::UsagePlanSettings;
+        use super::usage::{usage_read_command, usage_save_command};
+
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Usage;
+        s.settings.usage.reset();
+        s.settings.error = None;
+
+        // Local read: no ?host=, fenced to this host choice.
+        match usage_read_command(&s.settings.host) {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(id, "settings:usage_plans#h0");
+                assert_eq!(path, "/api/settings/usage-plans");
+            }
+            other => panic!("expected GET, got {other:?}"),
+        }
+        s.settings_read_usage_plans();
+        s.settings_on_net_reply(
+            "settings:usage_plans#h0",
+            true,
+            Some(json!({
+                "currency": "gbp",
+                "usdRate": 0.764,
+                "plans": { "claude": 90.0, "codex": null, "agy": 12.5 },
+                "runawayAlerts": false
+            })),
+            None,
+        );
+        let u = &s.settings.usage;
+        assert!(u.loaded && !u.runaway_alerts);
+        assert_eq!((u.currency.text.as_str(), u.usd_rate.text.as_str()), ("GBP", "0.764"));
+        assert_eq!(
+            (u.claude.text.as_str(), u.codex.text.as_str(), u.agy.text.as_str()),
+            ("90", "", "12.5")
+        );
+        let body = u.draft().expect("valid loaded draft");
+        assert_eq!(body.currency, "GBP");
+        assert_eq!(body.plans.claude, Some(90.0));
+        assert_eq!(body.plans.agy, Some(12.5));
+        match usage_save_command(
+            &s.settings.host,
+            "/api/settings/usage-plans".into(),
+            &body,
+        ) {
+            NetCommand::HttpPut { id, path, body: Some(v) } => {
+                assert_eq!(id, "settings:usage_plans_save#h0");
+                assert_eq!(path, "/api/settings/usage-plans");
+                assert_eq!(v["currency"], json!("GBP"));
+                assert_eq!(v["plans"]["claude"], json!(90.0));
+                assert_eq!(v["runawayAlerts"], json!(false));
+            }
+            other => panic!("expected PUT, got {other:?}"),
+        }
+
+        // A valid edit debounces and blurs flush; a newer edit while the save is
+        // in flight waits for its reply and is then sent, never replayed on error.
+        s.settings.usage.claude = TextEdit::new("95");
+        s.settings_usage_edited_at(10.0);
+        assert!(s.settings.usage.has_unsaved_edits());
+        s.settings_usage_flush_typing();
+        assert!(s.settings.usage.has_unsaved_edits(), "first save in flight");
+        s.settings.usage.currency = TextEdit::new("eur");
+        s.settings_usage_edited_at(11.0);
+        assert_eq!(s.settings.usage.draft().unwrap().currency, "EUR");
+        s.usage.loaded_days = Some(30);
+        s.settings_on_net_reply(
+            "settings:usage_plans_save#h0",
+            true,
+            Some(json!(UsagePlanSettings::default())),
+            None,
+        );
+        assert_eq!(s.usage.loaded_days, None, "plan settings invalidate usage");
+        assert_eq!(
+            s.shell.feedback.as_ref().map(|(f, _)| matches!(f, crate::state::shell::Feedback::Saved)),
+            Some(true)
+        );
+        assert!(s.settings.usage.has_unsaved_edits(), "newer draft waits");
+        s.settings_usage_flush_typing();
+        s.settings_on_net_reply(
+            "settings:usage_plans_save#h0",
+            false,
+            None,
+            Some("Invalid plan price".into()),
+        );
+        assert!(!s.settings.usage.has_unsaved_edits(), "failure is not retried");
+        assert_eq!(s.settings.error.as_deref(), Some("Invalid plan price"));
+
+        // A pending edit is dropped with the page on a host switch; stale replies
+        // from the old host never land, and Usage follows the chosen peer.
+        s.settings.error = None;
+        s.settings.usage.claude = TextEdit::new("100");
+        s.settings_usage_edited_at(12.0);
+        let old_read = s.settings.host.fence("settings:usage_plans");
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert_eq!(s.settings.section, SettingsSection::Usage);
+        assert!(!s.settings.usage.loaded && !s.settings.usage.has_unsaved_edits());
+        assert!(s.settings.usage.currency.text.is_empty());
+        s.settings_on_net_reply(
+            &old_read,
+            true,
+            Some(json!(UsagePlanSettings::default())),
+            None,
+        );
+        assert!(!s.settings.usage.loaded, "old host's read is dropped");
+        let remote_read = s.settings.host.fence("settings:usage_plans");
+        assert_eq!(remote_read, "settings:usage_plans#h1");
+        s.settings_on_net_reply(
+            &remote_read,
+            true,
+            Some(json!({
+                "currency": "EUR",
+                "usdRate": 1.25,
+                "plans": { "claude": 120.0, "codex": null, "agy": null },
+                "runawayAlerts": true
+            })),
+            None,
+        );
+        assert_eq!(s.settings.usage.currency.text, "EUR");
+        assert_eq!(s.settings.usage.usd_rate.text, "1.25");
+        let pin = s.settings.host.pin();
+        let path = s
+            .host_write_path(
+                HostList::Connected,
+                &s.settings.host,
+                &pin,
+                "/api/settings/usage-plans",
+            )
+            .expect("connected peer write path");
+        assert_eq!(path, "/api/settings/usage-plans?host=mac-studio");
+        match usage_save_command(
+            &s.settings.host,
+            path,
+            &s.settings.usage.draft().unwrap(),
+        ) {
+            NetCommand::HttpPut { id, path, .. } => {
+                assert_eq!(id, "settings:usage_plans_save#h1");
+                assert_eq!(path, "/api/settings/usage-plans?host=mac-studio");
+            }
+            other => panic!("expected paired PUT, got {other:?}"),
+        }
+        s.settings.usage.codex = TextEdit::new("200");
+        s.settings_usage_edited_at(13.0);
+        s.settings_usage_flush_typing();
+        let old_save = s.settings.host.fence("settings:usage_plans_save");
+        s.settings_choose_host(None);
+        assert!(!s.settings.usage.loaded && !s.settings.usage.has_unsaved_edits());
+        s.settings_on_net_reply(
+            &old_save,
+            true,
+            Some(json!(UsagePlanSettings::default())),
+            None,
+        );
+        assert!(!s.settings.usage.has_unsaved_edits(), "old host save dropped");
+
+        // An offline paired host refuses the alert toggle without falling back
+        // here; a reconnect resets drafts and drops the old read.
+        s.settings_choose_host(Some("travel-laptop".into()));
+        let off_read = s.settings.host.fence("settings:usage_plans");
+        s.settings_on_net_reply(
+            &off_read,
+            true,
+            Some(json!(UsagePlanSettings::default())),
+            None,
+        );
+        let before = s.settings.usage.runaway_alerts;
+        s.settings_usage_toggle_alerts();
+        assert_eq!(s.settings.usage.runaway_alerts, before);
+        let error = s.settings.error.as_deref().unwrap_or_default();
+        assert!(error.contains("travel-laptop isn't connected"), "{error}");
+
+        s.settings.error = None;
+        s.settings.usage.claude = TextEdit::new("130");
+        s.settings_usage_edited_at(30.0);
+        s.settings_on_connected();
+        assert!(!s.settings.usage.loaded && !s.settings.usage.has_unsaved_edits());
+        assert_eq!(s.settings.host.selected(), Some("travel-laptop"));
+        s.settings_on_net_reply(
+            "settings:usage_plans#h3",
+            true,
+            Some(json!(UsagePlanSettings::default())),
+            None,
+        );
+        assert!(!s.settings.usage.loaded, "reply from before reconnect dropped");
+
+        // Draft guards match the protocol: currency uppercased/trimmed, prices
+        // empty or 0..=100000, rate positive.
+        let mut u = usage::UsagePlanUiState::default();
+        let defaults = UsagePlanSettings::default();
+        u.loaded_from(&defaults);
+        u.currency = TextEdit::new(" eur ");
+        u.claude = TextEdit::new("");
+        u.usd_rate = TextEdit::new("1.1");
+        let draft = u.draft().expect("valid partial plans");
+        assert_eq!(draft.currency, "EUR");
+        assert_eq!(draft.plans.claude, None);
+        u.claude = TextEdit::new("100001");
+        assert!(u.draft().is_none());
+        u.claude = TextEdit::new("90");
+        u.usd_rate = TextEdit::new("0");
+        assert!(u.draft().is_none());
+        u.usd_rate = TextEdit::new("1.1");
+        u.currency = TextEdit::new("EU");
+        assert!(u.draft().is_none());
     }
 }

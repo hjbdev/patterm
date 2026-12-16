@@ -1061,23 +1061,50 @@ async fn settings_round_trip() {
         .assert_exact_json(&plans);
     let mut chosen = plans.clone();
     chosen["currency"] = json!("EUR");
+    chosen["usdRate"] = json!(1.25);
     chosen["plans"]["claude"] = json!(90.0);
+    chosen["plans"]["codex"] = json!(42.5);
+    chosen["runawayAlerts"] = json!(false);
     put(
         "/api/settings/usage-plans",
-        json!({ "currency": " eur ", "plans": { "claude": 90 } }),
+        json!({
+            "currency": " eur ",
+            "usdRate": 1.25,
+            "plans": { "claude": 90, "codex": 42.5 },
+            "runawayAlerts": false
+        }),
     )
     .await
     .assert_ok()
     .assert_exact_json(&chosen);
-    put("/api/settings/usage-plans", json!({ "usdRate": 0 }))
-        .await
-        .assert_status(422);
+    for refused in [
+        json!({ "usdRate": 0 }),
+        json!({ "usdRate": 100001 }),
+        json!({ "currency": "EURO" }),
+        json!({ "plans": { "claude": -1 } }),
+        json!({ "plans": { "agy": 100001 } }),
+        json!({ "runawayAlerts": "yes" }),
+        json!({ "unknown": true }),
+    ] {
+        put("/api/settings/usage-plans", refused)
+            .await
+            .assert_status(422);
+    }
     get("/api/settings/usage-plans")
         .await
         .assert_exact_json(&chosen);
     let summary = get("/api/usage?days=7").await.assert_ok().json();
     assert_eq!(summary["days"], json!(7));
     assert_eq!(summary["dayKeys"].as_array().map(Vec::len), Some(7));
+    // The Usage page's plan values are the settings just saved, in that currency.
+    let summary_plans = summary["plans"].as_array().expect("plans array");
+    assert_eq!(summary_plans.len(), 2, "{summary_plans:?}");
+    assert_eq!(summary_plans[0]["harness"], json!("claude"));
+    assert_eq!(summary_plans[0]["currency"], json!("EUR"));
+    assert_eq!(summary_plans[0]["monthlyPrice"], json!(90.0));
+    assert_eq!(summary_plans[0]["valuePerPointUsd"], json!(null));
+    assert_eq!(summary_plans[1]["harness"], json!("codex"));
+    assert_eq!(summary_plans[1]["monthlyPrice"], json!(42.5));
     get("/api/usage?days=5").await.assert_status(422);
 
     // Telemetry is off until turned on with a project key; each opt-in
@@ -5749,6 +5776,12 @@ async fn usage_and_quota_attribution_match_the_typescript_server() {
             ..Default::default()
         });
         let now = 1_796_299_200_000;
+        // Saved plan settings drive the summary's subscription comparison.
+        run_sql(
+            &server.app.db,
+            r#"insert into settings (key, value, updated_at) values ('usage_plans.v1', '{"currency":"EUR","usdRate":2.0,"plans":{"claude":20.0,"codex":100.0,"agy":null},"runawayAlerts":false}', '2026-12-03T12:00:00.000Z')"#,
+        )
+        .await?;
         let plain =
             serde_json::to_value(server.app.usage.summary(&server.app, 7, now, false).await?)?;
         let detail =
@@ -5930,6 +5963,56 @@ async fn usage_and_quota_attribution_match_the_typescript_server() {
             None => assert!(found.is_null(), "{harness} {label} has no pace"),
         }
     }
+    // Subscription prices, currency and the USD rate become the page's plan values
+    // from the same weekly windows and attribution history.
+    let claude_week = limit("claude", "Weekly limit");
+    let codex_week = limit("codex", "Weekly limit");
+    let plans = plain["plans"].as_array().expect("plans");
+    assert_eq!(plans.len(), 2, "{plans:?}");
+    let plan = |harness: &str| {
+        plans
+            .iter()
+            .find(|plan| plan["harness"] == json!(harness))
+            .unwrap_or_else(|| panic!("{harness} plan"))
+    };
+    for (harness, price, week) in [
+        ("claude", 20.0, &claude_week),
+        ("codex", 100.0, &codex_week),
+    ] {
+        let plan = plan(harness);
+        let per_point = week["history"]["valuePerPointUsd"]
+            .as_f64()
+            .expect("weekly value per point");
+        let weekly = per_point * 100.0;
+        let monthly = weekly * (52.0 / 12.0) * 2.0;
+        assert_eq!(plan["label"], json!("Weekly limit"));
+        assert_eq!(plan["currency"], json!("EUR"));
+        assert!(close(&plan["monthlyPrice"], price), "{harness} price");
+        assert!(close(&plan["valuePerPointUsd"], per_point), "{harness} per point");
+        assert!(close(&plan["weeklyCapacityUsd"], weekly), "{harness} weekly");
+        assert!(close(&plan["monthlyCapacity"], monthly), "{harness} monthly");
+        assert!(close(&plan["valuePerUnit"], monthly / price), "{harness} value");
+    }
+    // Last week's Codex peak was 35%, leaving 65% unused at reset.
+    let unused = &plan("codex")["unusedAtLastReset"];
+    let codex_per_point = codex_week["history"]["valuePerPointUsd"]
+        .as_f64()
+        .expect("codex weekly value");
+    assert!(close(&unused["percent"], 65.0), "unused percent {unused}");
+    assert!(
+        close(&unused["value"], 65.0 * codex_per_point * 2.0),
+        "unused value {unused}"
+    );
+    assert!(
+        plan("claude")["unusedAtLastReset"].is_null()
+            || close(
+                &plan("claude")["unusedAtLastReset"]["percent"],
+                100.0 - claude_week["history"]["previousPeak"]
+                    .as_f64()
+                    .unwrap_or(100.0)
+            )
+    );
+
     // Agents get the window's points without the page's chart series: each
     // thread's cumulative share and last week's readings.
     let codex_week = limit("codex", "Weekly limit");

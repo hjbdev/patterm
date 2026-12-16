@@ -295,33 +295,68 @@ fn quota_section(s: &AppState, summary: &UsageSummary, mobile: bool) -> El {
     section.children(groups.iter().map(|g| quota_card(s, g, mobile)))
 }
 
+/// `formatMoney` from `lib/usage.ts`: whole amounts show no cents, smaller
+/// fractions show two; the currency code follows the plan.
 fn money(value: f64, currency: &str) -> String {
+    let whole = value >= 100.0 || value.fract() == 0.0;
+    let number = if whole {
+        group_thousands(value.round() as i64)
+    } else {
+        format!("{value:.2}")
+    };
     match currency {
-        "GBP" => format!("£{value:.0}"),
-        "EUR" => format!("€{value:.0}"),
-        "USD" => format!("${value:.0}"),
-        other => format!("{value:.0} {other}"),
+        "GBP" => format!("£{number}"),
+        "EUR" => format!("€{number}"),
+        "USD" => format!("${number}"),
+        "JPY" => format!("¥{number}"),
+        other => format!("{number} {other}"),
     }
 }
 
 /// `usage-plan-value`: what the plan's quota is worth at API prices.
 fn plan_value(plan: &UsagePlanValue, mobile: bool) -> Option<El> {
+    let c = ds::c();
     let per_point = plan.value_per_point_usd?;
-    let mut stats = vec![
-        ("API value per 1%", format_usd(per_point)),
-        (
+    let mut cells = vec![
+        stat_cell(
+            "API value per 1%",
+            format_usd(per_point),
+            ty::ui_control(),
+        ),
+        stat_cell(
             "API value per week",
             format_usd(plan.weekly_capacity_usd.unwrap_or(0.0)),
+            ty::ui_control(),
         ),
     ];
     if let Some(v) = plan.value_per_unit {
-        stats.push(("Value for money", format!("{v:.1}×")));
+        cells.push(stat_cell(
+            "Value for money",
+            format!("{v:.1}×"),
+            ty::ui_control(),
+        ));
     }
-    let cells: Vec<El> = stats
-        .into_iter()
-        .map(|(label, value)| stat_cell(label, value, ty::ui_control()))
-        .collect();
-    Some(grid(cells, if mobile { 2 } else { 4 }, 16.0, 12.0).key("usage-plan-value"))
+    if let Some(unused) = &plan.unused_at_last_reset {
+        let mut text = format!("{}%", unused.percent.round() as i64);
+        if let Some(value) = unused.value.filter(|v| *v != 0.0 && unused.percent >= 0.5) {
+            text.push(' ');
+            text.push_str(&money(value, &plan.currency));
+        }
+        cells.push(stat_cell("Unused at last reset", text, ty::ui_control()));
+    }
+    let mut section = col()
+        .key("usage-plan-value")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(grid(cells, if mobile { 2 } else { 4 }, 16.0, 12.0));
+    if plan.monthly_price.is_none() {
+        section = section.child(footnote(
+            "Add the plan's price in Settings › Usage to compare it with what you pay.".into(),
+            c.text_muted_80,
+        ));
+    }
+    Some(section)
 }
 
 fn quota_card(s: &AppState, g: &QuotaGroup<'_>, mobile: bool) -> El {
@@ -329,6 +364,7 @@ fn quota_card(s: &AppState, g: &QuotaGroup<'_>, mobile: bool) -> El {
     let now = s.usage.now();
     let price = g.plan.and_then(|p| {
         p.monthly_price
+            .filter(|price| *price != 0.0)
             .map(|price| format!("{} a month", money(price, &p.currency)))
     });
     let tiles: Vec<El> = g.windows.iter().map(|l| quota_tile(l, now)).collect();
@@ -1378,6 +1414,59 @@ mod tests {
             ] {
                 assert!(find(&rt, key).is_none(), "{key} leaked into live at {vw}");
             }
+        }
+    }
+
+    #[test]
+    fn plan_values_follow_saved_prices_currency_and_rate() {
+        assert_eq!(super::money(90.0, "GBP"), "£90");
+        assert_eq!(super::money(90.5, "GBP"), "£90.50");
+        assert_eq!(super::money(1_234.0, "EUR"), "€1,234");
+        assert_eq!(super::money(42.5, "USD"), "$42.50");
+
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = AppState::demo();
+            let plan = &mut s.usage.summary.as_mut().unwrap().plans[0];
+            plan.currency = "GBP".into();
+            plan.monthly_price = Some(90.5);
+            plan.value_per_point_usd = Some(6.4);
+            plan.weekly_capacity_usd = Some(640.0);
+            plan.monthly_capacity = Some(2_120.0);
+            plan.value_per_unit = Some(23.5);
+            plan.unused_at_last_reset = Some(patterm_protocol::usage::UnusedAtReset {
+                percent: 65.0,
+                value: Some(12.5),
+            });
+            let mut rt = usage_rt(vw, vh, s);
+            let texts = |rt: &Runtime<AppState>| -> Vec<String> {
+                rt.elements()
+                    .into_iter()
+                    .filter(|e| !e.exiting)
+                    .filter_map(|e| e.text)
+                    .collect()
+            };
+            let shown = texts(&rt);
+            assert!(shown.iter().any(|t| t == "£90.50 a month"), "{shown:?}");
+            assert!(shown.iter().any(|t| t == "Unused at last reset"), "{shown:?}");
+            assert!(shown.iter().any(|t| t == "65% £12.50"), "{shown:?}");
+            assert!(!shown.iter().any(|t| t.starts_with("Add the plan's price")));
+
+            rt.update(|st, _| {
+                let plan = &mut st.usage.summary.as_mut().unwrap().plans[0];
+                plan.monthly_price = None;
+            });
+            settle(&mut rt);
+            let shown = texts(&rt);
+            assert!(
+                shown
+                    .iter()
+                    .any(|t| t == "Add the plan's price in Settings › Usage to compare it with what you pay."),
+                "{shown:?}"
+            );
+            assert!(!shown.iter().any(|t| t.contains("a month")));
+            let plan = find(&rt, "usage-plan-value").expect("plan values stay visible");
+            let [x, _, w, _] = plan.target;
+            assert!(x >= -0.5 && x + w <= vw + 0.5, "{:?} escapes {vw}", plan.target);
         }
     }
 

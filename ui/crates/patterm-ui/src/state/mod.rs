@@ -853,6 +853,7 @@ impl AppState {
         }
         changed |= self.settings_left_behind();
         self.settings_updates_poll(now, tx);
+        changed |= self.settings_usage_poll(now, tx);
         changed |= self.browser_poll(now, tx);
         changed |= self.bots_poll(now, tx);
         changed |= self.task_drawer_poll(now, tx);
@@ -1504,6 +1505,7 @@ impl AppState {
                 self.usage.loading = false;
                 // Replies still owed by the old connection never reach the usage page.
                 self.usage.host.refence();
+                self.settings_usage_on_disconnect();
                 // The hosts read died with the socket; the next page entry reads them again.
                 self.hosts_requested = false;
                 self.hosts_changed = false;

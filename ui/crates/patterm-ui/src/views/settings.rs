@@ -8,6 +8,7 @@
 //!   keywords and stacks the matching pages, as `SettingsPage.vue` does.
 
 mod history;
+mod usage;
 
 use patterm_protocol::bots::ASSISTANT_BOT_ID;
 use patterm_protocol::harnesses::{HarnessId, HarnessStatus};
@@ -403,6 +404,7 @@ fn section_icon(section: SettingsSection) -> &'static rune::Icon {
         SettingsSection::StatusLabels => &icons::TAG,
         SettingsSection::Notifications => &icons::BELL,
         SettingsSection::History => &icons::HISTORY,
+        SettingsSection::Usage => &icons::GAUGE,
         SettingsSection::McpServers => &icons::PLUG,
         SettingsSection::Hosts => &icons::SERVER,
         SettingsSection::RemoteAccess => &icons::KEY_ROUND,
@@ -671,6 +673,12 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
             "Patterm imports conversations from every agent CLI it finds on this host, so you can search and resume them. New conversations import automatically.",
             None,
             history::sections(s, k, fit, layer),
+            ),
+        SettingsSection::Usage => (
+            "Usage",
+            "What each subscription costs, so the Usage page can compare it with what its quota buys at API prices. Leave a price empty to skip that comparison.",
+            None,
+            usage::sections(s, k, fit),
         ),
         SettingsSection::About => (
             "About",
@@ -3549,6 +3557,87 @@ mod verification {
         assert_eq!(press_off(&mut rt), ConversationBreakout::Wider);
         rt.update(|s, _| s.settings_set_conversation_width(ConversationWidth::Default));
         assert_eq!(press_off(&mut rt), ConversationBreakout::Off);
+    }
+
+    #[test]
+    fn usage_settings_render_plans_alerts_and_loading_state_at_both_sizes() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut rt = Runtime::new(
+                settings_state(SettingsSection::Usage),
+                crate::views::view,
+                (vw, vh),
+                Env::new(true, 1.0),
+            );
+            settle(&mut rt);
+            within(&rt, "settings-panel-usage", vw, vh);
+            within(&rt, "settings-host-trigger", vw, vh);
+            for key in [
+                "settings-section-usage-plans",
+                "settings-section-usage-alerts",
+                "settings-usage-plan-claude",
+                "settings-usage-plan-claude-suffix",
+                "settings-usage-plan-codex",
+                "settings-usage-plan-agy",
+                "settings-usage-currency",
+                "settings-usage-rate",
+                "settings-usage-runaway",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            let texts: Vec<String> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| !e.exiting)
+                .filter_map(|e| e.text)
+                .collect();
+            assert!(texts.iter().any(|t| {
+                t == "What each subscription costs, so the Usage page can compare it with what its quota buys at API prices. Leave a price empty to skip that comparison."
+            }), "{texts:?}");
+            for copy in [
+                "Your Claude subscription, which Claude Code uses.",
+                "Your ChatGPT plan, which Codex and OpenCode's GPT models use.",
+                "Your Google AI plan, which Antigravity uses.",
+                "The three-letter code your plans are billed in, such as GBP.",
+                "How much of your currency a dollar buys, to convert API prices. Patterm doesn't look up exchange rates; update it yourself.",
+                "GBP a month",
+            ] {
+                assert!(texts.iter().any(|t| t == copy), "missing {copy:?}");
+            }
+            assert!(
+                texts.iter().any(|t| t
+                    == "Notify you when one thread uses about 5% of a weekly quota in an hour, or keeps going for over 6 hours and uses 5% of the week. Once per thread and window."),
+                "runaway alert description missing"
+            );
+            assert_eq!(rt.state.settings.usage.claude.text, "90");
+            assert_eq!(texts.iter().filter(|t| *t == "GBP a month").count(), 3);
+            if vw >= 640.0 {
+                assert!(find(&rt, "settings-nav-usage").is_some());
+            }
+        }
+
+        // Live values wait for the server: every field and the switch are disabled.
+        let mut s = AppState::live();
+        s.tab = Tab::Settings;
+        s.mobile_screen = MobileScreen::Detail;
+        s.settings.section = SettingsSection::Usage;
+        s.settings.mobile_list_open = false;
+        let mut rt = Runtime::new(s, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        within(&rt, "settings-panel-usage", 1280.0, 800.0);
+        for key in [
+            "settings-usage-plan-claude",
+            "settings-usage-currency",
+            "settings-usage-rate",
+            "settings-usage-runaway",
+        ] {
+            let el = find(&rt, key).unwrap_or_else(|| panic!("{key} missing"));
+            let inner_disabled = rt.elements().iter().any(|e| {
+                e.disabled
+                    && (e.path == el.path || e.path.starts_with(&format!("{}/", el.path)))
+            });
+            assert!(inner_disabled, "{key} is disabled until loaded: {el:?}");
+        }
+        assert!(find(&rt, "settings-usage-plan-claude").unwrap().text.is_none());
     }
 
     #[test]
