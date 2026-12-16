@@ -37,6 +37,7 @@ use crate::state::{AppState, ConnState, StatusLabelEntry};
 
 mod telemetry;
 mod updates;
+mod notifications;
 
 /// Desktop section rail width (`sm:w-56`, including its `pr-5` and right border).
 const NAV_W: f32 = 224.0;
@@ -573,6 +574,9 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
     {
         return settings_panel(section, section.label(), &format!("{host} is offline. Reconnect to edit these settings."), None, None, vec![], fit);
     }
+    if section == SettingsSection::Notifications {
+        return notifications::panel(s, k, fit);
+    }
     let (title, description, actions, sections): (&str, &str, Option<El>, Vec<El>) = match section {
         SettingsSection::LookAndFeel => (
             "Look & feel",
@@ -760,7 +764,15 @@ fn settings_panel(
                 .pb(20.0)
                 .gap(8.0)
                 .child(head)
-                .children(error.map(|e| text(e).font(ty::caption()).color(c.danger).wrap())),
+                .children(
+                    error.map(|e| {
+                        text(e)
+                            .role("alert")
+                            .font(ty::caption())
+                            .color(c.danger)
+                            .wrap()
+                    }),
+                ),
         )
         .child(divider());
     let count = sections.len();
@@ -3902,6 +3914,127 @@ mod verification {
                     within(&rt, key, vw, vh);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn notifications_page_shows_sources_delivery_test_workday_and_device_sections() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::Notifications);
+            s.settings.mobile_list_open = false;
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            within(&rt, "settings-panel-notifications", vw, vh);
+            for key in [
+                "settings-notifications-test",
+                "settings-notifications-source-agent_requests",
+                "settings-notifications-source-integrated_permission",
+                "settings-notifications-source-integrated_turn_finished",
+                "settings-notifications-source-agent_failures",
+                "settings-notifications-source-process_terminal",
+                "settings-notifications-source-process_failures",
+                "settings-notifications-source-process_bells",
+                "settings-notifications-urgency",
+                "settings-notifications-toasts",
+                "settings-notifications-subagents",
+                "settings-notifications-quiet",
+                "settings-notifications-workday",
+                "settings-notifications-desktop-note",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+
+            // Live the test button fills in the success note without a real notice.
+            let [x, y, w, h] = find(&rt, "settings-notifications-test").unwrap().target;
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            settle(&mut rt);
+            assert!(rt.state.settings.notifications_ui.test_sent);
+            within(&rt, "settings-notifications-test-sent", vw, vh);
+        }
+    }
+
+    #[test]
+    fn notifications_device_section_covers_browser_push_paired_and_android() {
+        use crate::state::settings::notifications::{DevicePlatform, PushPermission};
+        use patterm_protocol::push::PushSubscriptionSummary;
+
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::Notifications);
+            s.settings.mobile_list_open = false;
+            {
+                let push = &mut s.settings.notifications_ui.push;
+                push.platform = DevicePlatform::Browser;
+                push.supported = true;
+                push.permission = PushPermission::Default;
+                push.standalone = false;
+                push.apple_mobile = false;
+                push.devices_loaded = true;
+                push.current_endpoint = Some("https://push.example/current".into());
+                push.devices = vec![
+                    PushSubscriptionSummary {
+                        id: "push_current".into(),
+                        endpoint: "https://push.example/current".into(),
+                        label: "Linux · Chrome".into(),
+                        created_at: "2026-12-16T10:00:00Z".into(),
+                        last_success_at: Some("2026-12-16T10:05:00Z".into()),
+                        failure_count: 0,
+                    },
+                    PushSubscriptionSummary {
+                        id: "push_other".into(),
+                        endpoint: "https://push.example/other".into(),
+                        label: "".into(),
+                        created_at: "2026-12-16T10:00:00Z".into(),
+                        last_success_at: None,
+                        failure_count: 0,
+                    },
+                ];
+            }
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            for key in [
+                "settings-notifications-device-current",
+                "settings-notifications-disable-push",
+                "settings-notifications-device-row-push_current",
+                "settings-notifications-device-row-push_other",
+                "settings-notifications-remove-push_current",
+                "settings-notifications-remove-push_other",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            assert!(find(&rt, "settings-notifications-enable-push").is_none());
+
+            // Not subscribed yet: the enable action replaces the disable action.
+            rt.update(|st, _| {
+                let push = &mut st.settings.notifications_ui.push;
+                push.current_endpoint = None;
+                push.devices.clear();
+            });
+            settle(&mut rt);
+            within(&rt, "settings-notifications-enable-push", vw, vh);
+            assert!(find(&rt, "settings-notifications-disable-push").is_none());
+
+            // A paired host switches to the paired-delivery copy and hides this device.
+            rt.update(|st, _| {
+                assert!(st.settings.host.select(Some("mac-studio".into())));
+            });
+            settle(&mut rt);
+            within(&rt, "settings-notifications-paired-note", vw, vh);
+            assert!(find(&rt, "settings-notifications-enable-push").is_none());
+            assert!(find(&rt, "settings-notifications-device-current").is_none());
+
+            // Android's native app has no device push yet; desktop uses native notifications.
+            rt.update(|st, _| {
+                assert!(st.settings.host.select(None));
+                st.settings.notifications_ui.push.platform = DevicePlatform::AndroidApp;
+            });
+            settle(&mut rt);
+            within(&rt, "settings-notifications-android-note", vw, vh);
+            rt.update(|st, _| {
+                st.settings.notifications_ui.push.platform = DevicePlatform::Desktop;
+            });
+            settle(&mut rt);
+            within(&rt, "settings-notifications-desktop-note", vw, vh);
         }
     }
 

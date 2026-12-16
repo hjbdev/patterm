@@ -8,6 +8,7 @@
 
 pub mod history;
 pub mod usage;
+pub mod notifications;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -749,6 +750,7 @@ pub struct SettingsUiState {
 
     // Notifications
     pub notifications: NotificationSettings,
+    pub notifications_ui: notifications::NotificationsUiState,
 
     // Conversation history
     pub history: history::HistorySettingsState,
@@ -827,6 +829,7 @@ impl SettingsUiState {
             peer_edit: super::host_edit::PeerEditState::default(),
             notifications: NotificationSettings::default(),
             history: history::HistorySettingsState::live(),
+            notifications_ui: notifications::NotificationsUiState::default(),
             auto_summaries: AutoSummarySettings::default(),
             summary_providers: Vec::new(),
             summary_last_error: None,
@@ -1757,6 +1760,7 @@ impl AppState {
     pub(super) fn mcp_on_disconnect(&mut self) {
         self.settings.host.refence();
         self.settings_drop_host_data();
+        self.settings.notifications_ui.desktop_clear();
         self.settings.loaded = false;
     }
 
@@ -1883,6 +1887,7 @@ impl AppState {
         if matches!(st.confirm, Some(SettingsConfirm::RemoveMcp { .. })) {
             st.confirm = None;
         }
+        st.notifications_reset_state(st.host.selected().is_some());
         st.error = None;
         self.history_settings_reset();
     }
@@ -1902,7 +1907,7 @@ impl AppState {
             self.settings.loaded = false;
             if self.settings_live() {
                 self.ensure_launch_profiles();
-                self.settings_get("notifications", "/api/settings/notifications");
+                self.settings_read_notifications();
             }
         }
         self.history_settings_reset();
@@ -1951,6 +1956,9 @@ impl AppState {
         if section == SettingsSection::Hosts {
             self.host_edit_sync_overview();
         }
+        if section == SettingsSection::Notifications {
+            self.ensure_notifications_page_loaded();
+        }
     }
 
     /// Phone: open Settings on its section list.
@@ -1989,6 +1997,9 @@ impl AppState {
             self.settings_refresh_updates();
         } else if section == SettingsSection::Telemetry {
             self.settings_ensure_telemetry();
+        }
+        if section == SettingsSection::Notifications {
+            self.ensure_notifications_page_loaded();
         }
     }
 
@@ -2052,7 +2063,7 @@ impl AppState {
         self.settings_get("presets", "/api/settings/harness-presets");
         self.settings_get("models", "/api/harnesses/models");
         self.settings_read_usage_plans();
-        self.settings_get("notifications", "/api/settings/notifications");
+        self.settings_read_notifications();
         self.settings_get("auto_summaries", "/api/settings/auto-summaries");
         self.settings_get("idle_compaction", "/api/settings/idle-compaction");
     }
@@ -2083,6 +2094,7 @@ impl AppState {
         self.settings.idle_compaction_loaded = false;
         self.settings.models_loaded = false;
         self.settings.models_refreshing = false;
+        self.settings_notifications_reset_for_connection();
         if self.tab == Tab::Settings {
             self.ensure_settings_loaded();
         } else if self.settings_live() {
@@ -2090,7 +2102,7 @@ impl AppState {
             // The launch menu needs the harnesses, presets and model catalogue
             // without Settings ever being opened.
             self.ensure_launch_profiles();
-            self.settings_get("notifications", "/api/settings/notifications");
+            self.settings_read_notifications();
         }
     }
 
@@ -2131,7 +2143,7 @@ impl AppState {
             if settings_changed && self.settings_live() {
                 self.read_appearance();
                 self.ensure_launch_profiles();
-                self.settings_get("notifications", "/api/settings/notifications");
+                self.settings_read_notifications();
             }
             if settings_changed || mcp_changed {
                 self.settings.loaded = false;
@@ -2178,9 +2190,10 @@ impl AppState {
             self.host_edit_on_reply(kind, ok, result, error);
             return;
         }
-        // MCP and Usage requests are fenced to the host choice; drop a reply from before a host
-        // change or reconnect, and any unfenced reply from either.
-        let kind = if kind.contains("#h") {
+        // MCP and notification requests are fenced to the host choice; drop a reply from
+        // before a host change or reconnect, and any unfenced reply.
+        let fenced = kind.contains("#h");
+        let kind = if fenced {
             match self.settings.host.admit(kind) {
                 Some(base) => base,
                 None => return,
@@ -2191,6 +2204,10 @@ impl AppState {
         } else {
             kind
         };
+        if kind.starts_with("notifications_") {
+            self.settings_notifications_on_reply(kind, fenced, ok, result, error);
+            return;
+        }
         if self.settings_history_on_reply(kind, ok, result.as_ref(), error.as_deref()) {
             return;
         }
@@ -3736,40 +3753,16 @@ impl AppState {
 
     // ── Notifications ──────────────────────────────────────────────────────
 
-    fn settings_save_notifications(&mut self) {
-        if self.settings_live() && !self.settings.notifications_loaded {
-            self.settings.error =
-                Some("Still loading notification settings — retrying from server".into());
-            self.settings_get("notifications", "/api/settings/notifications");
-            return;
-        }
-        let body = serde_json::to_value(&self.settings.notifications).ok();
-        self.settings_send(NetCommand::HttpPut {
-            id: "settings:notifications_save".into(),
-            path: "/api/settings/notifications".into(),
-            body,
-        });
-    }
-
     pub fn settings_set_source(&mut self, key: &str, level: DeliveryLevel) {
-        set_source_level(&mut self.settings.notifications, key, level);
-        self.settings_save_notifications();
+        self.settings_notifications_set_source(key, level);
     }
 
     pub fn settings_set_urgency(&mut self, urgency: NotificationUrgency) {
-        self.settings.notifications.minimum_urgency = urgency;
-        self.settings_save_notifications();
+        self.settings_notifications_set_urgency(urgency);
     }
 
     pub fn settings_toggle_notification(&mut self, key: &str) {
-        let n = &mut self.settings.notifications;
-        match key {
-            "toasts" => n.toasts = !n.toasts,
-            "subagents" => n.subagent_notifications = !n.subagent_notifications,
-            "quiet" => n.quiet_routine_turns = !n.quiet_routine_turns,
-            _ => return,
-        }
-        self.settings_save_notifications();
+        self.settings_notifications_toggle(key);
     }
 }
 
@@ -4472,6 +4465,336 @@ mod tests {
         s.settings.loaded = true;
         s.settings_on_net_reply("settings:remote", false, None, Some("boom".into()));
         assert!(!s.settings.loaded);
+    }
+
+    #[test]
+    fn notification_settings_follow_host_and_fence_replies() {
+        let mut s = live_connected();
+        s.settings.hosts = AppState::demo().settings.hosts;
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Notifications;
+        s.settings.notifications_loaded = true;
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert_eq!(s.settings.host.selected(), Some("mac-studio"));
+        assert!(!s.settings.notifications_loaded);
+        assert_eq!(s.settings.notifications, NotificationSettings::default());
+
+        let mut remote = NotificationSettings::default();
+        remote.sources.agent_requests = DeliveryLevel::Off;
+        remote.workday_start = "17:30".into();
+        let body = serde_json::to_value(&remote).unwrap();
+        let seq = s.settings.notifications_ui.load_seq;
+        let current = s
+            .settings
+            .host
+            .fence(&format!("settings:notifications_load:{seq}"));
+
+        // An old host's reply, a stale sequence, and an unfenced reply are all dropped.
+        s.settings_on_net_reply(
+            &format!("settings:notifications_load:{seq}#h0"),
+            true,
+            Some(body.clone()),
+            None,
+        );
+        s.settings_on_net_reply(
+            &s.settings
+                .host
+                .fence(&format!("settings:notifications_load:{}", seq.wrapping_sub(1))),
+            true,
+            Some(body.clone()),
+            None,
+        );
+        s.settings_on_net_reply(
+            &format!("settings:notifications_load:{seq}"),
+            true,
+            Some(body.clone()),
+            None,
+        );
+        assert!(!s.settings.notifications_loaded);
+
+        s.settings_on_net_reply(&current, true, Some(body), None);
+        assert!(s.settings.notifications_loaded);
+        assert!(!s.settings.notifications_ui.load_pending);
+        assert_eq!(
+            s.settings.notifications.sources.agent_requests,
+            DeliveryLevel::Off
+        );
+        let time = s.settings.notifications_ui.workday.value().unwrap();
+        assert_eq!((time.hour(), time.minute()), (17, 30));
+
+        // A failed load keeps the generic retry message and can be read again.
+        s.settings.notifications_loaded = false;
+        s.settings_read_notifications();
+        let seq = s.settings.notifications_ui.load_seq;
+        let id = s
+            .settings
+            .host
+            .fence(&format!("settings:notifications_load:{seq}"));
+        s.settings_on_net_reply(&id, false, None, Some("boom".into()));
+        assert!(!s.settings.notifications_loaded);
+        assert_eq!(
+            s.settings.notifications_ui.error.as_deref(),
+            Some("Could not load notification settings. Close and reopen Settings to retry.")
+        );
+
+        // Sign-out/disconnect resets the draft, workday field and pending work.
+        s.settings.notifications_loaded = true;
+        s.settings_notifications_workday_changed(Some(rune_kit::TimeValue::hm(18, 0).unwrap()));
+        assert_eq!(s.settings.notifications.workday_start, "18:00");
+        s.mcp_on_disconnect();
+        assert!(!s.settings.notifications_loaded);
+        assert_eq!(s.settings.notifications.workday_start, "09:00");
+        let time = s.settings.notifications_ui.workday.value().unwrap();
+        assert_eq!((time.hour(), time.minute()), (9, 0));
+        assert!(s.settings.notifications_ui.error.is_none());
+    }
+
+    #[test]
+    fn notification_writes_are_pinned_and_old_replies_are_ignored() {
+        let local = HostScope::default();
+        match notifications::notifications_load_command(&local, 7) {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(id, "settings:notifications_load:7#h0");
+                assert_eq!(path, "/api/settings/notifications");
+            }
+            other => panic!("expected GET, got {other:?}"),
+        }
+        let mut paired = HostScope::default();
+        assert!(paired.select(Some("mac-studio".into())));
+        match notifications::notifications_load_command(&paired, 8) {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(id, "settings:notifications_load:8#h1");
+                assert_eq!(path, "/api/settings/notifications?host=mac-studio");
+            }
+            other => panic!("expected GET, got {other:?}"),
+        }
+        match notifications::notifications_save_command(
+            &paired,
+            2,
+            "/api/settings/notifications?host=mac-studio".into(),
+            &NotificationSettings::default(),
+        ) {
+            NetCommand::HttpPut { id, path, body } => {
+                assert_eq!(id, "settings:notifications_save:2#h1");
+                assert_eq!(path, "/api/settings/notifications?host=mac-studio");
+                assert!(body.is_some());
+            }
+            other => panic!("expected PUT, got {other:?}"),
+        }
+        match notifications::notifications_test_command(
+            &paired,
+            3,
+            "/api/notifications/test?host=mac-studio".into(),
+        ) {
+            NetCommand::HttpPost { id, path, .. } => {
+                assert_eq!(id, "settings:notifications_test:3#h1");
+                assert_eq!(path, "/api/notifications/test?host=mac-studio");
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+
+        let mut s = live_connected();
+        s.settings.hosts = AppState::demo().settings.hosts;
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Notifications;
+        s.settings.notifications_loaded = true;
+        s.settings_notifications_set_source("agent_requests", DeliveryLevel::Off);
+        let first = s.settings.notifications_ui.save_seq;
+        s.settings_notifications_set_urgency(NotificationUrgency::High);
+        let second = s.settings.notifications_ui.save_seq;
+        assert!(second > first);
+
+        let mut stale = NotificationSettings::default();
+        stale.toasts = false;
+        let first_id = s
+            .settings
+            .host
+            .fence(&format!("settings:notifications_save:{first}"));
+        s.settings_on_net_reply(
+            &first_id,
+            true,
+            Some(serde_json::to_value(&stale).unwrap()),
+            None,
+        );
+        assert_eq!(
+            s.settings.notifications.sources.agent_requests,
+            DeliveryLevel::Off
+        );
+        assert_eq!(
+            s.settings.notifications.minimum_urgency,
+            NotificationUrgency::High
+        );
+        assert!(s.settings.notifications.toasts, "older save reply ignored");
+
+        let latest = serde_json::to_value(&s.settings.notifications).unwrap();
+        let second_id = s
+            .settings
+            .host
+            .fence(&format!("settings:notifications_save:{second}"));
+        s.settings_on_net_reply(&second_id, true, Some(latest), None);
+        assert_eq!(
+            s.settings.notifications.minimum_urgency,
+            NotificationUrgency::High
+        );
+
+        // Unfenced replies are dropped even with the latest sequence.
+        s.settings_notifications_toggle("toasts");
+        assert!(!s.settings.notifications.toasts);
+        let latest_seq = s.settings.notifications_ui.save_seq;
+        let mut spoof = NotificationSettings::default();
+        spoof.toasts = true;
+        s.settings_on_net_reply(
+            &format!("settings:notifications_save:{latest_seq}"),
+            true,
+            Some(serde_json::to_value(&spoof).unwrap()),
+            None,
+        );
+        assert!(!s.settings.notifications.toasts);
+
+        // An offline paired host refuses before changing the draft or falling back locally.
+        s.settings_choose_host(Some("travel-laptop".into()));
+        s.settings.notifications_loaded = true;
+        s.settings_notifications_toggle("toasts");
+        assert!(s.settings.notifications.toasts);
+        let error = s.settings.notifications_ui.error.as_deref().unwrap_or_default();
+        assert!(error.contains("travel-laptop isn't connected"), "{error}");
+
+        // A write while the first read is still loading is refused and retried.
+        s.settings_choose_host(None);
+        s.settings.notifications_loaded = false;
+        s.settings.notifications_ui.error = None;
+        s.settings_notifications_toggle("toasts");
+        assert!(!s.settings.notifications.toasts, "preserve local choice while loading");
+        let error = s.settings.notifications_ui.error.as_deref().unwrap_or_default();
+        assert!(error.contains("Still loading"), "{error}");
+        assert!(s.settings.notifications_ui.load_pending);
+    }
+
+    #[test]
+    fn notification_test_workday_and_push_state() {
+        use rune_kit::TimeValue;
+
+        use super::notifications::{DevicePlatform, PushPermission, PushSnapshot};
+
+        let mut s = AppState::demo();
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Notifications;
+        s.settings_notifications_workday_changed(Some(TimeValue::hm(17, 30).unwrap()));
+        assert_eq!(s.settings.notifications.workday_start, "17:30");
+        let time = s.settings.notifications_ui.workday.value().unwrap();
+        assert_eq!((time.hour(), time.minute()), (17, 30));
+        s.settings_notifications_workday_changed(None);
+        assert_eq!(s.settings.notifications.workday_start, "17:30");
+        s.settings_notifications_test();
+        assert!(s.settings.notifications_ui.test_sent);
+        assert!(!s.settings.notifications_ui.test_pending);
+
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Notifications;
+        s.settings.notifications_loaded = true;
+        s.settings_notifications_test();
+        assert!(s.settings.notifications_ui.test_pending);
+        let first = s.settings.notifications_ui.test_seq;
+        let first_id = s
+            .settings
+            .host
+            .fence(&format!("settings:notifications_test:{first}"));
+        s.settings_notifications_test();
+        assert_eq!(s.settings.notifications_ui.test_seq, first, "a second press is ignored while pending");
+        s.settings_on_net_reply(&first_id, true, Some(json!({ "raised": true })), None);
+        assert!(s.settings.notifications_ui.test_sent);
+        assert!(!s.settings.notifications_ui.test_pending);
+
+        s.settings_notifications_test();
+        let latest = s.settings.notifications_ui.test_seq;
+        s.settings_on_net_reply(&first_id, false, None, Some("old".into()));
+        assert!(s.settings.notifications_ui.test_pending, "stale test reply ignored");
+        let latest_id = s
+            .settings
+            .host
+            .fence(&format!("settings:notifications_test:{latest}"));
+        s.settings_on_net_reply(&latest_id, false, None, Some("boom".into()));
+        assert!(!s.settings.notifications_ui.test_pending);
+        assert!(!s.settings.notifications_ui.test_sent);
+        assert_eq!(s.settings.notifications_ui.error.as_deref(), Some("boom"));
+
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Notifications;
+        s.settings.notifications_loaded = true;
+        s.settings.hosts = AppState::demo().settings.hosts;
+        {
+            let push = &mut s.settings.notifications_ui.push;
+            push.platform = DevicePlatform::Browser;
+            push.supported = true;
+            push.permission = PushPermission::Default;
+            push.standalone = false;
+            push.apple_mobile = false;
+        }
+        assert!(s.settings.notifications_ui.push.hint().starts_with("Get notifications"));
+        s.settings_notifications_enable_push();
+        assert!(s.settings.notifications_ui.push.busy);
+        let seq = s.settings.notifications_ui.push_seq;
+        let snapshot = PushSnapshot {
+            devices: vec![patterm_protocol::push::PushSubscriptionSummary {
+                id: "push_current".into(),
+                endpoint: "https://push.example/current".into(),
+                label: "Linux · Chrome".into(),
+                created_at: "2026-12-16T10:00:00Z".into(),
+                last_success_at: None,
+                failure_count: 0,
+            }],
+            current_endpoint: Some("https://push.example/current".into()),
+            permission: Some(PushPermission::Granted),
+        };
+        assert!(s.settings_notifications_apply_push_result(seq, Ok(snapshot)));
+        let push = &s.settings.notifications_ui.push;
+        assert!(!push.busy && push.devices_loaded && push.subscribed());
+        assert_eq!(push.permission, PushPermission::Granted);
+        let old_seq = seq;
+        assert!(!s.settings_notifications_apply_push_result(
+            old_seq.wrapping_sub(1),
+            Ok(PushSnapshot::default())
+        ));
+        assert_eq!(s.settings.notifications_ui.push.devices.len(), 1);
+        s.settings_notifications_disable_push();
+        let latest = s.settings.notifications_ui.push_seq;
+        assert!(latest > old_seq);
+        assert!(s.settings_notifications_apply_push_result(
+            latest,
+            Err("push failed".into())
+        ));
+        assert!(!s.settings.notifications_ui.push.busy);
+        assert_eq!(
+            s.settings.notifications_ui.error.as_deref(),
+            Some("push failed")
+        );
+        assert_eq!(s.settings.notifications_ui.push.devices.len(), 1);
+
+        s.settings_choose_host(Some("mac-studio".into()));
+        let push = &s.settings.notifications_ui.push;
+        assert!(push.devices.is_empty());
+        assert!(push.current_endpoint.is_none());
+        assert!(!push.devices_loaded && !push.busy);
+        assert!(!s.settings_notifications_apply_push_result(
+            old_seq,
+            Ok(PushSnapshot::default())
+        ));
+        {
+            let push = &mut s.settings.notifications_ui.push;
+            push.permission = PushPermission::Denied;
+        }
+        assert!(s.settings.notifications_ui.push.hint().contains("blocked"));
+        {
+            let push = &mut s.settings.notifications_ui.push;
+            push.supported = false;
+            push.apple_mobile = true;
+            push.standalone = false;
+        }
+        assert!(s.settings.notifications_ui.push.hint().contains("home screen"));
+        s.settings.notifications_ui.push.standalone = true;
+        assert!(s.settings.notifications_ui.push.hint().contains("does not support"));
     }
 
     #[test]

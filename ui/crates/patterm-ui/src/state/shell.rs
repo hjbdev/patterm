@@ -3397,6 +3397,7 @@ impl AppState {
         feed.blur_at = None;
         feed.viewed = None;
         feed.in_view = None;
+        self.settings_notifications_desktop_clear();
     }
 
     /// A tray row: read it, close the tray and open its page (`open` in
@@ -3651,10 +3652,14 @@ impl AppState {
 
     /// Each frame's notification upkeep, called from `poll`.
     pub fn notifications_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
-        if let Some(delay) = self.notifications_attention(now, tx.window_visible()) {
+        let changed = self.settings_notifications_poll_push();
+        let visible = tx.window_visible();
+        if let Some(delay) = self.notifications_attention(now, visible) {
             tx.wake_after(std::time::Duration::from_secs_f64(delay.max(0.05)));
         }
-        false
+        let focused = visible && self.shell.notif.window_focus.unwrap_or_else(window_focused);
+        self.settings_notifications_desktop_poll(now, focused, tx);
+        changed
     }
 
     /// Presence on change and every 30 s while focused (`reportPresence`), and the focused
@@ -4429,6 +4434,7 @@ impl AppState {
         }
         match serde_json::from_value::<NotificationChange>(payload) {
             Ok(change) => {
+                self.settings_notifications_on_change(&change);
                 // A new record about the page in view is read at once (`inView`).
                 if let NotificationChange::Raised { notification } = &change
                     && notification.read_at.is_none()
@@ -4758,6 +4764,139 @@ mod project_tests {
         assert!(state.project_snoozed("proj_rune"));
         assert!(!state.shell.waking.contains_key("proj_rune"));
         assert!(state.shell.project_action.is_none());
+    }
+
+    #[test]
+    fn desktop_notifications_respect_preferences_focus_and_changes() {
+        let mut state = AppState::live();
+        state.conn = ConnState::Live;
+        let record = |id: &str,
+                      delivery: &str,
+                      held: bool,
+                      urgency: &str,
+                      source: &str,
+                      title: &str,
+                      audience: &str,
+                      read: bool,
+                      host: Option<&str>| {
+            let read_at = if read { json!("2026-12-14T10:01:00Z") } else { Value::Null };
+            json!({
+                "id": id, "project_id": "proj_p", "process_id": "proc_p", "session_id": null,
+                "source": source, "kind": "attention", "urgency": urgency,
+                "delivery": delivery, "held": held, "audience": audience,
+                "routed_to_process_id": null, "title": title, "body": "Body", "occurrences": 1,
+                "created_at": "2026-12-14T10:00:00Z", "updated_at": "2026-12-14T10:00:00Z",
+                "read_at": read_at, "resolved_at": null, "url": "/projects/proj_p/agents/s",
+                "project_name": "p", "process_name": null, "host": host,
+            })
+        };
+        let raised = |state: &mut AppState, value: Value| {
+            state.apply_shell_push(
+                "notifications-changed",
+                json!({ "type": "raised", "notification": value }),
+            );
+        };
+
+        raised(
+            &mut state,
+            record("id1", "all", false, "normal", "integrated", "Hello", "user", false, Some("work")),
+        );
+        assert!(state.settings_notifications_take_desktop_due(4.9, false).is_empty());
+        let due = state.settings_notifications_take_desktop_due(5.0, false);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, "id1");
+        assert_eq!(due[0].title, "Hello on work");
+        assert_eq!(due[0].body, "Body");
+        assert_eq!(due[0].urgency, NotificationUrgency::Normal);
+
+        // A focused window swallows a due notice instead of showing it later.
+        raised(
+            &mut state,
+            record("id2", "all", false, "normal", "integrated", "Focused", "user", false, None),
+        );
+        assert!(state.settings_notifications_take_desktop_due(10.0, true).is_empty());
+        assert!(state.settings_notifications_take_desktop_due(20.0, false).is_empty());
+
+        // High urgency is immediate, except the test notice that waits five seconds.
+        raised(
+            &mut state,
+            record("id3", "all", false, "high", "runtime", "Failure", "user", false, None),
+        );
+        let due = state.settings_notifications_take_desktop_due(20.0, false);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].urgency, NotificationUrgency::High);
+        raised(
+            &mut state,
+            record("id4", "all", false, "high", "system", "Test notification", "user", false, None),
+        );
+        assert!(state.settings_notifications_take_desktop_due(24.9, false).is_empty());
+        let due = state.settings_notifications_take_desktop_due(25.0, false);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].title, "Test notification");
+
+        // In-app, held, read, parent-only and low urgency rules.
+        raised(
+            &mut state,
+            record("in_app", "in_app", false, "normal", "integrated", "In app", "user", false, None),
+        );
+        raised(
+            &mut state,
+            record("held", "all", true, "normal", "integrated", "Held", "user", false, None),
+        );
+        raised(
+            &mut state,
+            record("read", "all", false, "normal", "integrated", "Read", "user", true, None),
+        );
+        raised(
+            &mut state,
+            record("parent", "all", false, "normal", "integrated", "Parent", "parent", false, None),
+        );
+        assert!(state.settings_notifications_take_desktop_due(100.0, false).is_empty());
+        raised(
+            &mut state,
+            record("low", "all", false, "low", "terminal", "Bell", "user", false, None),
+        );
+        let due = state.settings_notifications_take_desktop_due(105.0, false);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].urgency, NotificationUrgency::Low);
+
+        // Read, resolved and held updates cancel pending notices.
+        raised(
+            &mut state,
+            record("id7", "all", false, "normal", "integrated", "Cancel", "user", false, None),
+        );
+        state.apply_shell_push(
+            "notifications-changed",
+            json!({ "type": "read", "ids": ["id7"] }),
+        );
+        assert!(state.settings_notifications_take_desktop_due(120.0, false).is_empty());
+        raised(
+            &mut state,
+            record("id8", "all", false, "normal", "integrated", "Holding", "user", false, None),
+        );
+        state.apply_shell_push(
+            "notifications-changed",
+            json!({
+                "type": "updated",
+                "notification": record("id8", "all", true, "normal", "integrated", "Holding", "user", false, None),
+            }),
+        );
+        assert!(state.settings_notifications_take_desktop_due(130.0, false).is_empty());
+
+        // Disconnect/auth and reset clear pending notices; nothing is replayed.
+        raised(
+            &mut state,
+            record("id9", "all", false, "normal", "integrated", "Disconnect", "user", false, None),
+        );
+        state.notifications_on_disconnect();
+        assert!(state.settings_notifications_take_desktop_due(140.0, false).is_empty());
+        state.conn = ConnState::Live;
+        raised(
+            &mut state,
+            record("id10", "all", false, "normal", "integrated", "Reset", "user", false, None),
+        );
+        state.apply_shell_push("notifications-changed", json!({ "type": "reset" }));
+        assert!(state.settings_notifications_take_desktop_due(150.0, false).is_empty());
     }
 
     #[test]

@@ -410,6 +410,7 @@ fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
         setup: Some(|s: &mut AppState, waker: Waker| {
             s.images = rune::ImageCache::new(waker.clone());
             crate::state::attachment_preview::set_waker(waker.clone());
+            crate::state::settings::notifications::set_waker(waker.clone());
             shell_clipboard::set_waker(waker.clone());
             s.figure.set_waker(waker);
         }),
