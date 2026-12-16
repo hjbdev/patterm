@@ -14,7 +14,7 @@
 //! IDs are unqualified for the other host and its reply's are qualified
 //! again (`ids`). Failures follow PEER-V3's status mapping.
 
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::middleware::Next;
@@ -38,7 +38,9 @@ use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::pairing::{PeerError, Peers};
 use crate::socket::{Caller, RemoteGrant};
-use crate::uploads::{MAX_UPLOAD_CHUNK_BYTES, UPLOAD_IDLE_TIMEOUT, UPLOAD_TOTAL_TIMEOUT};
+use crate::uploads::{
+    MAX_UPLOAD_CHUNK_BYTES, UPLOAD_IDLE_TIMEOUT, UPLOAD_TOTAL_TIMEOUT, UploadError,
+};
 
 /// A request body the typed API reads: at most 1 MiB, as `ApiJson`.
 const MAX_BODY: usize = 1024 * 1024;
@@ -46,6 +48,12 @@ const MAX_BODY: usize = 1024 * 1024;
 const UPLOAD_FINISH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// Best-effort abort after a failed or cancelled upload.
 const UPLOAD_ABORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Small HTTP body frames coalesce into ~1 MiB relayed chunks, bounded by
+/// the peer method's 2 MiB maximum.
+const RELAY_CHUNK_BYTES: usize = MAX_UPLOAD_CHUNK_BYTES / 2;
+/// Flush a partial chunk promptly on a slow uplink, well before a peer
+/// upload session's idle timeout.
+const RELAY_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The paired host a request names, if any: by its records' qualified IDs
 /// or by `host`. A request naming two hosts is refused.
@@ -880,10 +888,7 @@ pub async fn upload_stream(
     let id = match begin {
         Ok(Value::String(id)) => id,
         Ok(_) => return Err(bad_gateway(peer)),
-        Err(PeerError::Remote {
-            status: 403,
-            message,
-        }) if message.starts_with("Unknown peer method") => {
+        Err(error) if peer_lacks_upload_method(&error) => {
             return upload_legacy_stream(app, peer, name, declared_size, body).await;
         }
         Err(error) => return Err(error.for_owner(&peer.name)),
@@ -896,24 +901,100 @@ pub async fn upload_stream(
         armed: true,
     };
     let mut stream = body.into_data_stream();
-    let deadline = Instant::now() + UPLOAD_TOTAL_TIMEOUT;
+    let total_deadline = Instant::now() + UPLOAD_TOTAL_TIMEOUT;
+    let mut last_body = Instant::now();
+    let mut pending = Vec::with_capacity(RELAY_CHUNK_BYTES);
+    let mut flush_at: Option<Instant> = None;
+    enum Next {
+        Chunk(Bytes),
+        Flush,
+        End,
+        Error,
+        Idle,
+    }
     loop {
         let now = Instant::now();
-        if now >= deadline {
+        if now >= total_deadline {
             abort_remote(app, peer, &id).await;
             guard.armed = false;
             return Err(timeout_error());
         }
-        let wait = UPLOAD_IDLE_TIMEOUT.min(deadline - now);
-        let next = match tokio::time::timeout(wait, stream.next()).await {
-            Err(_) => {
+        if !pending.is_empty() && pending.len() >= RELAY_CHUNK_BYTES {
+            if let Err(error) = flush_pending(app, peer, &id, &mut pending, &mut flush_at).await
+            {
+                abort_remote(app, peer, &id).await;
+                guard.armed = false;
+                return Err(error);
+            }
+            continue;
+        }
+        if !pending.is_empty() && flush_at.is_some_and(|at| now >= at) {
+            if let Err(error) = flush_pending(app, peer, &id, &mut pending, &mut flush_at).await
+            {
+                abort_remote(app, peer, &id).await;
+                guard.armed = false;
+                return Err(error);
+            }
+            continue;
+        }
+        let idle_deadline = last_body + UPLOAD_IDLE_TIMEOUT;
+        let body_deadline = idle_deadline.min(total_deadline);
+        if now >= body_deadline {
+            abort_remote(app, peer, &id).await;
+            guard.armed = false;
+            return Err(timeout_error());
+        }
+        let next = if pending.is_empty() {
+            match tokio::time::timeout_at(body_deadline, stream.next()).await {
+                Err(_) => Next::Idle,
+                Ok(None) => Next::End,
+                Ok(Some(Err(_))) => Next::Error,
+                Ok(Some(Ok(chunk))) => Next::Chunk(chunk),
+            }
+        } else if let Some(flush_at) = flush_at.filter(|at| *at <= body_deadline) {
+            tokio::select! {
+                biased;
+                () = tokio::time::sleep_until(flush_at) => Next::Flush,
+                next = stream.next() => match next {
+                    None => Next::End,
+                    Some(Err(_)) => Next::Error,
+                    Some(Ok(chunk)) => Next::Chunk(chunk),
+                },
+            }
+        } else {
+            match tokio::time::timeout_at(body_deadline, stream.next()).await {
+                Err(_) => Next::Idle,
+                Ok(None) => Next::End,
+                Ok(Some(Err(_))) => Next::Error,
+                Ok(Some(Ok(chunk))) => Next::Chunk(chunk),
+            }
+        };
+        match next {
+            Next::Flush => {
+                if let Err(error) =
+                    flush_pending(app, peer, &id, &mut pending, &mut flush_at).await
+                {
+                    abort_remote(app, peer, &id).await;
+                    guard.armed = false;
+                    return Err(error);
+                }
+            }
+            Next::Idle => {
                 abort_remote(app, peer, &id).await;
                 guard.armed = false;
                 return Err(timeout_error());
             }
-            Ok(None) => break,
-            Ok(Some(Ok(chunk))) => chunk,
-            Ok(Some(Err(_))) => {
+            Next::End => {
+                if let Err(error) =
+                    flush_pending(app, peer, &id, &mut pending, &mut flush_at).await
+                {
+                    abort_remote(app, peer, &id).await;
+                    guard.armed = false;
+                    return Err(error);
+                }
+                break;
+            }
+            Next::Error => {
                 abort_remote(app, peer, &id).await;
                 guard.armed = false;
                 return Err(AppError::http(
@@ -921,23 +1002,26 @@ pub async fn upload_stream(
                     "Request body is too large",
                 ));
             }
-        };
-        for part in next.chunks(MAX_UPLOAD_CHUNK_BYTES) {
-            let data = base64::engine::general_purpose::STANDARD.encode(part);
-            let reply = app
-                .peers
-                .request_via(
-                    &peer.host_id,
-                    peer.generation,
-                    "client.upload.chunk",
-                    Some(json!({ "id": id, "data": data })),
-                    UPLOAD_TIMEOUT,
-                )
-                .await;
-            if let Err(error) = reply {
-                abort_remote(app, peer, &id).await;
-                guard.armed = false;
-                return Err(error.for_owner(&peer.name));
+            Next::Chunk(chunk) => {
+                last_body = Instant::now();
+                let mut offset = 0;
+                while offset < chunk.len() {
+                    if pending.is_empty() {
+                        flush_at = Some(Instant::now() + RELAY_FLUSH_INTERVAL);
+                    }
+                    let take = (RELAY_CHUNK_BYTES - pending.len()).min(chunk.len() - offset);
+                    pending.extend_from_slice(&chunk[offset..offset + take]);
+                    offset += take;
+                    if pending.len() >= RELAY_CHUNK_BYTES {
+                        if let Err(error) =
+                            flush_pending(app, peer, &id, &mut pending, &mut flush_at).await
+                        {
+                            abort_remote(app, peer, &id).await;
+                            guard.armed = false;
+                            return Err(error);
+                        }
+                    }
+                }
             }
         }
     }
@@ -967,6 +1051,51 @@ pub async fn upload_stream(
             Err(error.for_owner(&peer.name))
         }
     }
+}
+
+fn peer_lacks_upload_method(error: &PeerError) -> bool {
+    matches!(
+        error,
+        PeerError::Remote { status, message }
+            if matches!(*status, 403 | 404 | 405) && message.contains("Unknown peer method")
+    )
+}
+
+async fn send_relay_chunk(
+    app: &App,
+    peer: &UploadPeer,
+    id: &str,
+    bytes: &[u8],
+) -> AppResult<()> {
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    app.peers
+        .request_via(
+            &peer.host_id,
+            peer.generation,
+            "client.upload.chunk",
+            Some(json!({ "id": id, "data": data })),
+            UPLOAD_TIMEOUT,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| error.for_owner(&peer.name))
+}
+
+async fn flush_pending(
+    app: &App,
+    peer: &UploadPeer,
+    id: &str,
+    pending: &mut Vec<u8>,
+    flush_at: &mut Option<Instant>,
+) -> AppResult<()> {
+    if pending.is_empty() {
+        *flush_at = None;
+        return Ok(());
+    }
+    let result = send_relay_chunk(app, peer, id, pending).await;
+    pending.clear();
+    *flush_at = None;
+    result
 }
 
 /// A paired host from before streamed uploads takes only a small legacy
@@ -1008,6 +1137,11 @@ async fn upload_legacy_stream(
                 ));
             }
         };
+        if let Some(declared) = declared_size
+            && bytes.len() as u64 + next.len() as u64 > declared
+        {
+            return Err(UploadError::SizeMismatch.into_app_error());
+        }
         if bytes.len() + next.len() > crate::uploads::MAX_LEGACY_UPLOAD_BYTES {
             return Err(AppError::http(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -1018,6 +1152,11 @@ async fn upload_legacy_stream(
             ));
         }
         bytes.extend_from_slice(&next);
+    }
+    if let Some(declared) = declared_size
+        && bytes.len() as u64 != declared
+    {
+        return Err(UploadError::SizeMismatch.into_app_error());
     }
     let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let reply = app
@@ -1134,5 +1273,22 @@ mod tests {
     fn a_paired_bot_path_names_its_host() {
         assert!(is_record_segment("bot"));
         assert!(!is_record_segment("bots"));
+    }
+
+    #[test]
+    fn only_an_unknown_peer_method_falls_back_to_legacy_upload() {
+        assert!(peer_lacks_upload_method(&PeerError::Remote {
+            status: 403,
+            message: "Unknown peer method: client.upload.begin".to_owned(),
+        }));
+        assert!(peer_lacks_upload_method(&PeerError::Remote {
+            status: 404,
+            message: "Unknown peer method: client.upload.begin".to_owned(),
+        }));
+        assert!(!peer_lacks_upload_method(&PeerError::Remote {
+            status: 403,
+            message: "That request cannot reach another host.".to_owned(),
+        }));
+        assert!(!peer_lacks_upload_method(&PeerError::NotConnected));
     }
 }

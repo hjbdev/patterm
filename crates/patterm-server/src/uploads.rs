@@ -37,7 +37,9 @@ const MAX_STORED_FILES: usize = 1_000;
 /// Bounds temporary files being streamed, so uploads can't fill the disk.
 const MAX_PARTIAL_SESSIONS: usize = 4;
 const SESSION_IDLE: Duration = Duration::from_secs(5 * 60);
-const SESSION_TOTAL: Duration = UPLOAD_TOTAL_TIMEOUT;
+/// Outlives a local request's total deadline, so the local side's timeout
+/// and abort win instead of a session expiring mid-finish.
+const SESSION_TOTAL: Duration = Duration::from_secs(45 * 60 + 5 * 60);
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Clone)]
@@ -59,6 +61,10 @@ struct Partial {
     file: tokio::fs::File,
     path: PathBuf,
     name: String,
+    /// `None` for this host's HTTP uploads; the authenticated peer host ID
+    /// for relayed uploads, so another peer cannot touch the session.
+    owner: Option<String>,
+    declared_size: Option<u64>,
     bytes: u64,
     header: Vec<u8>,
     started: Instant,
@@ -83,6 +89,8 @@ pub enum UploadError {
     TooLarge,
     #[error("Upload chunk is too large")]
     ChunkTooLarge,
+    #[error("Upload size did not match its declared size.")]
+    SizeMismatch,
     #[error("Request body is too large")]
     BodyTooLarge,
     #[error("Upload storage is full. Remove unused files from the server uploads directory.")]
@@ -103,6 +111,9 @@ impl UploadError {
         match self {
             Self::TooLarge | Self::ChunkTooLarge | Self::BodyTooLarge => {
                 crate::error::AppError::http(StatusCode::PAYLOAD_TOO_LARGE, self.to_string())
+            }
+            Self::SizeMismatch => {
+                crate::error::AppError::http(StatusCode::BAD_REQUEST, self.to_string())
             }
             Self::Full => {
                 crate::error::AppError::http(StatusCode::UNPROCESSABLE_ENTITY, self.to_string())
@@ -249,11 +260,30 @@ impl Uploads {
         result
     }
 
-    /// Starts a streamed upload, returning the session ID to append to.
+    /// Starts a streamed upload for this host's HTTP request.
     pub async fn begin_upload(
         &self,
         name: &str,
         declared_size: Option<u64>,
+    ) -> Result<String, UploadError> {
+        self.begin_session(name, declared_size, None).await
+    }
+
+    /// Starts a streamed upload owned by one authenticated peer host.
+    pub async fn begin_upload_for_peer(
+        &self,
+        name: &str,
+        declared_size: Option<u64>,
+        host_id: &str,
+    ) -> Result<String, UploadError> {
+        self.begin_session(name, declared_size, Some(host_id)).await
+    }
+
+    async fn begin_session(
+        &self,
+        name: &str,
+        declared_size: Option<u64>,
+        owner: Option<&str>,
     ) -> Result<String, UploadError> {
         if declared_size.is_some_and(|size| size > MAX_UPLOAD_BYTES as u64) {
             return Err(UploadError::TooLarge);
@@ -285,6 +315,8 @@ impl Uploads {
                 file,
                 path,
                 name: name.to_owned(),
+                owner: owner.map(str::to_owned),
+                declared_size,
                 bytes: 0,
                 header: Vec::with_capacity(VIDEO_HEADER_BYTES),
                 started: now,
@@ -297,16 +329,46 @@ impl Uploads {
         Ok(id)
     }
 
-    /// Appends bytes to a streamed upload, enforcing its content limit.
+    /// Appends bytes to this host's streamed upload.
     pub async fn append_upload(&self, id: &str, chunk: &[u8]) -> Result<u64, UploadError> {
+        self.append_owned(id, chunk, None).await
+    }
+
+    /// Appends bytes to a streamed upload owned by one peer host.
+    pub async fn append_upload_for_peer(
+        &self,
+        id: &str,
+        chunk: &[u8],
+        host_id: &str,
+    ) -> Result<u64, UploadError> {
+        self.append_owned(id, chunk, Some(host_id)).await
+    }
+
+    async fn append_owned(
+        &self,
+        id: &str,
+        chunk: &[u8],
+        owner: Option<&str>,
+    ) -> Result<u64, UploadError> {
         let mut sessions = self.state.sessions.lock().await;
-        let session = sessions.get_mut(id).ok_or(UploadError::Unknown)?;
+        let Some(session) = sessions.get_mut(id) else {
+            return Err(UploadError::Unknown);
+        };
+        if session.owner.as_deref() != owner {
+            return Err(UploadError::Unknown);
+        }
         let next_bytes = session
             .bytes
             .checked_add(chunk.len() as u64)
             .ok_or(UploadError::TooLarge)?;
         if next_bytes > MAX_UPLOAD_BYTES as u64 {
             return Err(UploadError::TooLarge);
+        }
+        if session
+            .declared_size
+            .is_some_and(|declared| next_bytes > declared)
+        {
+            return Err(UploadError::SizeMismatch);
         }
         let header = next_header(&session.header, chunk);
         if next_bytes > classify_header(&header).limit() as u64 {
@@ -319,15 +381,40 @@ impl Uploads {
         Ok(next_bytes)
     }
 
-    /// Commits a streamed upload to the store and returns its final path.
+    /// Commits this host's streamed upload to the store and returns its path.
     pub async fn finish_upload(&self, id: &str) -> Result<PathBuf, UploadError> {
-        let Some(session) = self.state.sessions.lock().await.remove(id) else {
-            return Err(UploadError::Unknown);
+        self.finish_owned(id, None).await
+    }
+
+    /// Commits a peer-owned streamed upload to the store.
+    pub async fn finish_upload_for_peer(
+        &self,
+        id: &str,
+        host_id: &str,
+    ) -> Result<PathBuf, UploadError> {
+        self.finish_owned(id, Some(host_id)).await
+    }
+
+    async fn finish_owned(
+        &self,
+        id: &str,
+        owner: Option<&str>,
+    ) -> Result<PathBuf, UploadError> {
+        let session = {
+            let mut sessions = self.state.sessions.lock().await;
+            let allowed = sessions
+                .get(id)
+                .is_some_and(|session| session.owner.as_deref() == owner);
+            if !allowed {
+                return Err(UploadError::Unknown);
+            }
+            sessions.remove(id).ok_or(UploadError::Unknown)?
         };
         let Partial {
             mut file,
             path,
             name,
+            declared_size,
             bytes,
             header,
             slot,
@@ -336,6 +423,13 @@ impl Uploads {
         } = session;
         wake.notify_one();
         drop(slot);
+        if let Some(declared) = declared_size
+            && bytes != declared
+        {
+            drop(file);
+            let _ = tokio::fs::remove_file(&path).await;
+            return Err(UploadError::SizeMismatch);
+        }
         if bytes > classify_header(&header).limit() as u64 {
             drop(file);
             let _ = tokio::fs::remove_file(&path).await;
@@ -353,9 +447,31 @@ impl Uploads {
         result
     }
 
-    /// Ends a streamed upload without committing it.
+    /// Ends this host's streamed upload without committing it.
     pub async fn abort_upload(&self, id: &str) {
-        let session = self.state.sessions.lock().await.remove(id);
+        let _ = self.abort_owned(id, None).await;
+    }
+
+    /// Ends a peer-owned streamed upload without committing it.
+    pub async fn abort_upload_for_peer(
+        &self,
+        id: &str,
+        host_id: &str,
+    ) -> Result<(), UploadError> {
+        self.abort_owned(id, Some(host_id)).await
+    }
+
+    async fn abort_owned(&self, id: &str, owner: Option<&str>) -> Result<(), UploadError> {
+        let session = {
+            let mut sessions = self.state.sessions.lock().await;
+            match sessions.get(id) {
+                Some(session) if session.owner.as_deref() != owner => {
+                    return Err(UploadError::Unknown);
+                }
+                Some(_) => sessions.remove(id),
+                None => None,
+            }
+        };
         if let Some(session) = session {
             let Partial {
                 file, path, wake, ..
@@ -364,6 +480,7 @@ impl Uploads {
             drop(file);
             let _ = tokio::fs::remove_file(path).await;
         }
+        Ok(())
     }
 
     async fn commit_partial(
