@@ -16,12 +16,17 @@ use crate::app::App;
 use crate::browser::preview;
 use crate::database::Database;
 use crate::error::{AppError, AppResult};
-use crate::figures::{self, MAX_HTML_CHARS, TEMPLATE_NAME, TEMPLATE_NAME_MESSAGE, page, templates};
+use crate::figures::{
+    self, MAX_HTML_CHARS, TEMPLATE_NAME, TEMPLATE_NAME_MESSAGE, native, native_templates, page,
+    templates,
+};
 use crate::mcp::{Availability, Call, Caller, Registry};
 
 const LAYOUT_GUIDE: &str = "The page sits inside the reply, on the transcript background: no page background, no outer padding, no card or title banner (the title is shown for you), and fluid width (the column is 320 to 900 px). The frame grows to fit the page, so give charts a fixed pixel height and never size anything to the viewport: no vh units, window.innerHeight, or height:100% on html or body. Never set preserveAspectRatio=\"none\": it stretches text. Size SVG to its width (redraw on resize) and keep labels inside it. Boxes that need their own surface use var(--muted) or a 1px var(--border) with border-radius var(--radius) and 16px padding. Keep text 13 to 14 px; use muted text, not colour, for secondary detail.";
 const THEME_GUIDE: &str = "Theme variables are set on :root: --background, --foreground, --card, --popover, --muted, --muted-foreground, --border, --primary, --primary-foreground, --accent, --success, --warning, --destructive, --chart-1, --chart-2, --chart-3, --chart-4, --chart-5, --chart-6, --radius, --font-sans, --font-mono. Use --chart-1..6 for series in order, --success/--warning/--destructive only for good/warn/bad meaning, --accent for one highlight. Tables, links and code already follow the theme.";
 const BRIDGE_GUIDE: &str = "To ask the user, call patterm.answer(id, { label, value }) (or an array of { item, label, value }) in the handler of their click; it sends at once, and only during a click or key press in the page. The pick reaches you as \"Answer to <id>: <label> (<value>)\", so end your turn to wait. The promise rejects if it was not sent. patterm.answered(id) gives the earlier answer text or null and patterm.canAnswer says whether this window may answer; patterm.onChange(fn) runs when either changes. Clicked http(s) links open in the browser once the user confirms.";
+const NATIVE_GUIDE: &str = "A native figure's `script` is a PsychoScript CommonJS module for Rune's sandboxed `@rune/ui` VM: start with `const ui = require(\"@rune/ui\"); const patterm = require(\"patterm\");` and `module.exports = { render(view) { return ui.col({ pad: 12, gap: 8 }, [...]); } };`. Use @rune/ui layout/text props; host nodes `ui.mermaid({ src })`, `ui.barChart({ bars: [{ label, value }], horizontal, unit, label })` and `ui.badge({ label, variant })` are available. There is no HTML, DOM, network or file access; never send HTML. The figure sits on the transcript background: no outer card/title banner or page background (the title is shown for you), fluid width (320 to 900 px), keep text 12-14 px, and use muted text for secondary detail.";
+const NATIVE_BRIDGE_GUIDE: &str = "With a template, `patterm.data` holds the data it draws; for direct scripts it is null. To ask the user, call `patterm.answer(id, { label, value })` (or an array of `{ item, label, value }`) inside an `onPress` handler; Patterm stages the answer and shows the user its exact message to confirm before sending it as a user message. `patterm.answered(id)` returns the earlier answer text or null and `patterm.canAnswer` says whether this window may answer. The pick reaches you as \"Answer to <id>: <label> (<value>)\", so end your turn to wait.";
 const MAX_DESCRIPTION_CHARS: usize = 500;
 
 pub fn register(registry: &mut Registry) {
@@ -112,6 +117,80 @@ pub fn register(registry: &mut Registry) {
                 example: args.args.get("example").cloned(),
             };
             templates::publish(&call.app.db, input, &call.caller).await
+        });
+    registry
+        .tool(
+            "figure_render",
+            "cli.ui",
+            "Show a chart, table, diagram, mockup, or small interactive tool in your reply as a native Patterm figure. It returns ref [patterm_figure:id]; put it on its own line in your reply where the page belongs. Unplaced, it never shows.",
+        )
+        .usage(&[
+            NATIVE_GUIDE,
+            NATIVE_BRIDGE_GUIDE,
+            "Do not describe or restate what the figure shows.",
+            "Or fill a saved native template: send template and data instead of script.",
+        ])
+        .changes(&[])
+        .unavailable(|caller, availability| off(caller, availability, "figure_render"))
+        .handle(async |call: Call, args: NativeRenderArgs| {
+            switched_on(&call.app.db, "figure_render").await?;
+            native::render(&call.app, &call.caller, &args.0).await
+        });
+    registry
+        .tool(
+            "figure_template_list",
+            "cli.ui",
+            "List the saved native figure_render templates: each one's name, latest version, description, and who published it and when.",
+        )
+        .usage(&["Read one with figure_template_get, then call figure_render with template and data instead of script."])
+        .reads()
+        .unavailable(|caller, availability| off(caller, availability, "figure_template_list"))
+        .handle(async |call: Call, ListArgs(_ignored): ListArgs| {
+            switched_on(&call.app.db, "figure_template_list").await?;
+            Ok(json!({ "templates": native_templates::list(&call.app.db).await? }))
+        });
+    registry
+        .tool(
+            "figure_template_get",
+            "cli.ui",
+            "Read a saved native figure_render template's JSON Schema and example data, to fill it with figure_render's template and data. The page script itself is not returned.",
+        )
+        .reads()
+        .unavailable(|caller, availability| off(caller, availability, "figure_template_get"))
+        .handle(async |call: Call, args: GetArgs| {
+            switched_on(&call.app.db, "figure_template_get").await?;
+            let args = Fields::new("figure_template_get", args.0, &["name", "version"])?;
+            let name = args.template_name("name")?;
+            let version = args.version("version")?;
+            native_templates::get(&call.app.db, &name, version).await
+        });
+    registry
+        .tool(
+            "figure_template_publish",
+            "cli.ui",
+            "Publish a new version of a saved native figure_render template: a PsychoScript page, a JSON Schema for its data, and an example. Earlier versions never change, and the user sees every version in Settings with who published it.",
+        )
+        .usage(&[
+            NATIVE_GUIDE,
+            "Publish only templates the user asked for, such as from their own skills. Publishing the same script, schema, example and description as the latest version changes nothing.",
+            "With a template, read the data from `patterm.data` (Patterm puts the figure's data there). No HTML or local files.",
+        ])
+        .changes(&[ChangeTopic::Settings])
+        .unavailable(|caller, _| caller.and_then(|caller| for_bots(caller, "figure_template_publish")))
+        .handle(async |call: Call, args: NativePublishArgs| {
+            let args = Fields::new(
+                "figure_template_publish",
+                args.0,
+                &["name", "description", "script", "schema", "example"],
+            )?;
+            let input = native_templates::PublishInput {
+                name: args.template_name("name")?,
+                description: args.description()?,
+                script: args.script()?,
+                schema: args.args.get("schema").and_then(Value::as_object).cloned().unwrap_or_default(),
+                example: args.args.get("example").cloned(),
+            };
+            native_templates::publish(&call.app.db, input, &call.caller).await
         });
 }
 
@@ -219,6 +298,21 @@ impl Fields {
         }
         Ok(html.to_owned())
     }
+
+    fn script(&self) -> AppResult<String> {
+        let script = self.text("script");
+        if script.is_empty() {
+            return Err(self.invalid("script", "is empty: send the figure as script"));
+        }
+        let max = native::MAX_SCRIPT_CHARS;
+        if script.encode_utf16().count() > max {
+            return Err(self.invalid(
+                "script",
+                &format!("is too long: keep the script under {max} characters"),
+            ));
+        }
+        Ok(script.to_owned())
+    }
 }
 
 /// Arguments as an object, under a schema written out as TypeScript's was.
@@ -254,6 +348,38 @@ loose_arguments!(RenderArgs, {
         "data": { "description": "With template: the data it draws, checked against its schema (template_get)." },
         "version": { "type": "integer", "description": "With template: the version to use. Defaults to the latest." },
         "height": { "type": "integer", "description": "Initial height in px (80-2000); the frame then follows the page." }
+    }
+});
+
+loose_arguments!(NativeRenderArgs, {
+    "type": "object",
+    "required": ["title"],
+    "properties": {
+        "id": { "type": "string", "description": "Reuse an id to replace that page everywhere it appears." },
+        "title": { "type": "string", "description": "Shown above the figure; do not repeat it inside." },
+        "script": {
+            "type": "string",
+            "description": "A self-contained PsychoScript module for the sandboxed @rune/ui VM, up to 512000 characters, exporting { render(view) }. Use require(\"@rune/ui\") and require(\"patterm\"); no HTML, DOM, network or files."
+        },
+        "template": { "type": "string", "description": "A saved native template to fill instead of sending script, such as status-cards/verdict. figure_template_list shows them." },
+        "data": { "description": "With template: the data it draws, checked against its schema (figure_template_get) and available as patterm.data." },
+        "version": { "type": "integer", "description": "With template: the version to use. Defaults to the latest." },
+        "height": { "type": "integer", "description": "Initial height in px (80-2000); the figure then follows its content." }
+    }
+});
+
+loose_arguments!(NativePublishArgs, {
+    "type": "object",
+    "required": ["name", "script", "schema", "example"],
+    "properties": {
+        "name": { "type": "string", "description": "Lowercase words and -, in parts split by /, such as status-cards/verdict." },
+        "description": { "type": "string", "description": "What the template shows and when to use it, up to 500 characters." },
+        "script": {
+            "type": "string",
+            "description": "The PsychoScript page, up to 512000 characters, exporting { render(view) } for the sandboxed @rune/ui VM. With a template, read the data from patterm.data. No HTML, DOM, network or local files."
+        },
+        "schema": { "type": "object", "description": "A JSON Schema (draft-07 by default; 2019-09 and 2020-12 by $schema) the data must match." },
+        "example": { "description": "Example data. It must match the schema; figure_template_get shows it to agents." }
     }
 });
 

@@ -42,7 +42,6 @@ impl AppState {
     fn remember_transcript(&mut self) {
         let Some(session) = self.selected_session_id.as_ref() else { return };
         let Some(process) = self.conversation.snapshot_owner.take() else { return };
-        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
         self.warm.visited(session);
         self.previews.retain(|p| p.session != *session);
         if self.conn != ConnState::Live
@@ -99,6 +98,7 @@ impl AppState {
             return;
         }
         self.invalidate_attachment_picker();
+        self.figures.reset();
         // Leaving a thread keeps what streamed since the last checkpoint.
         #[cfg(target_os = "android")]
         self.checkpoint();
@@ -311,6 +311,14 @@ fn sent_row(id: &str, text: &str, attachments: &Value) -> ChatRow {
 /// the queue, usage, tasks, the goal, composer selectors, and draft answers.
 ///
 /// The snapshot is authoritative; drafts only hold what the owner is typing.
+#[derive(Default, PartialEq)]
+enum RestartWake {
+    #[default]
+    None,
+    Deferred,
+    Requested,
+}
+
 #[derive(Default)]
 pub struct ConversationUiState {
     pub(crate) older: OlderRows,
@@ -320,6 +328,7 @@ pub struct ConversationUiState {
     pub(super) control_seen: bool,
     pub(crate) reading: bool,
     epoch: Option<String>,
+    restart_wake: RestartWake,
     buffered: Vec<ConversationEvents>,
     refresh_again: bool,
     /// Chosen labels per `request:question` key (radio choice or checked boxes).
@@ -669,22 +678,6 @@ fn complete_mention_in(edit: &mut TextEdit, token: &str, label: &str) {
     }
     edit.insert(" ");
     edit.anchor = edit.focus;
-}
-
-/// `launchPart`: a harness token shows its label; a preset shows its name, and the harness
-/// a shared name was qualified with.
-fn launch_chip(kind: &str, value: &str) -> MentionChip {
-    use patterm_protocol::harnesses::HarnessId;
-    let parse = |id: &str| HarnessId::ALL.into_iter().find(|h| h.as_str() == id);
-    let (name, harness) = if kind == "harness" {
-        (parse(value).map_or_else(|| value.to_owned(), |h| harness_label(h).to_owned()), Some(value.to_owned()))
-    } else {
-        match value.split_once('/').and_then(|(h, name)| parse(h).map(|h| (h, name))) {
-            Some((h, name)) => (name.to_owned(), Some(h.as_str().to_owned())),
-            None => (value.to_owned(), None),
-        }
-    };
-    MentionChip { name, tone: ChipTone::Launch, harness, agent: true }
 }
 
 /// A token `splitProcessMentions` finds in message text.
@@ -1269,7 +1262,7 @@ impl AppState {
     /// this host.
     pub fn mention_target_host(&self) -> Option<String> {
         match self.mention_target() {
-            MentionTarget::Hero => self.active_project().and_then(|project| project.host.clone()),
+            MentionTarget::Hero => self.launch_target_host(),
             MentionTarget::Composer => match self.active_session() {
                 Some(session) => session.host.clone(),
                 None => self.active_project().and_then(|project| project.host.clone()),
@@ -1488,6 +1481,35 @@ impl AppState {
         entries
     }
 
+    // Unique preset tokens omit the harness. Resolve them on the same host as
+    // the menu without changing the token sent to the agent or fetching data.
+    fn launch_chip(&self, kind: &str, value: &str) -> MentionChip {
+        use patterm_protocol::harnesses::HarnessId;
+        let parse = |id: &str| HarnessId::ALL.into_iter().find(|h| h.as_str() == id);
+        let (name, harness) = if kind == "harness" {
+            let harness = parse(value);
+            (harness.map(harness_label).unwrap_or(value), harness)
+        } else if let Some((harness, name)) = value.split_once('/')
+            && let Some(harness) = parse(harness)
+        {
+            (name, Some(harness))
+        } else {
+            let host = self.mention_target_host();
+            let name = value.to_lowercase();
+            let mut matching = self.mention_presets_for(host.as_deref()).iter()
+                .filter(|p| p.name.to_lowercase() == name);
+            let first = matching.next();
+            let unique = first.filter(|_| matching.next().is_none());
+            (value, unique.map(|p| p.harness))
+        };
+        MentionChip {
+            name: name.to_owned(),
+            tone: ChipTone::Launch,
+            harness: harness.map(|h| h.as_str().to_owned()),
+            agent: true,
+        }
+    }
+
     /// Each pill in `edit`, by token, styled the way its message chip will be.
     pub fn pill_styles(&self, edit: &TextEdit) -> HashMap<String, rune::PillStyle> {
         edit.pills()
@@ -1504,7 +1526,7 @@ impl AppState {
     pub fn mention_chip(&self, token: &str) -> Option<MentionChip> {
         match find_mention_tokens(token).as_slice() {
             [(range, MentionToken::Launch { kind, value })] if range.len() == token.len() => {
-                Some(launch_chip(kind, value))
+                Some(self.launch_chip(kind, value))
             }
             // A composer pill already names its process, whatever its ID looks like.
             _ => self.process_chip(token),
@@ -1556,7 +1578,7 @@ impl AppState {
         let mut last = 0;
         for (range, token) in find_mention_tokens(text) {
             let chip = match token {
-                MentionToken::Launch { kind, value } => Some(launch_chip(kind, value)),
+                MentionToken::Launch { kind, value } => Some(self.launch_chip(kind, value)),
                 MentionToken::Process(id) => self.process_chip(id),
             };
             let Some(chip) = chip.filter(|chip| !chip.name.is_empty()) else {
@@ -1640,11 +1662,21 @@ impl AppState {
         }
     }
 
+    pub(super) fn prompt_target_ready(&self) -> bool {
+        self.conversation_controlling()
+            && (self.conn != ConnState::Live
+                || (self.net.is_some() && self.active_agent_process_id().is_some()))
+    }
+
+    pub(super) fn prompt_pending(&self) -> bool {
+        self.conversation.sending()
+            || self.conversation.uncertain.is_some()
+            || self.conversation.restarting
+            || self.conversation.starting_new
+    }
+
     pub fn send_chat_message(&mut self) {
-        if !self.conversation_controlling()
-            || (self.conn == ConnState::Live
-                && (self.net.is_none() || self.active_agent_process_id().is_none()))
-        {
+        if !self.prompt_target_ready() {
             return;
         }
         if self.goal_mode() {
@@ -1659,11 +1691,7 @@ impl AppState {
         // Vue `pending`: a send in flight or of unknown delivery, a restart or `/new` holds
         // the next send, so a repeated Enter cannot run anything twice. The uncertain card
         // offers the explicit way on.
-        if self.conversation.sending()
-            || self.conversation.uncertain.is_some()
-            || self.conversation.restarting
-            || self.conversation.starting_new
-        {
+        if self.prompt_pending() {
             return;
         }
         // `sendRequest`: a known `/name` runs as a command; any other text is a prompt.
@@ -1780,6 +1808,26 @@ impl AppState {
                 "attachments": attachments,
             }),
         )
+    }
+
+    /// A native figure's `patterm.answer`: send the choice as an ordinary user
+    /// prompt through the same optimistic/delivery path as the composer,
+    /// without touching the draft. The caller gates controlling/ended/sending.
+    pub(super) fn send_figure_answer_prompt(&mut self, text: &str) -> bool {
+        if !self.figures_can_answer() {
+            return false;
+        }
+        self.next_msg_seq += 1;
+        let message_id = uuid::new_v4();
+        let attachments = Value::Array(Vec::new());
+        self.messages.push(sent_row(&message_id, text, &attachments));
+        self.conversation
+            .optimistic
+            .insert(message_id.clone(), None);
+        if !self.send_prompt(&message_id, text, attachments) {
+            self.conversation.optimistic.remove(&message_id);
+        }
+        true
     }
 
     /// Send one agent write over the socket. Only a live, controlling client writes.
@@ -2426,7 +2474,16 @@ impl AppState {
     }
 
     pub(crate) fn fetch_and_subscribe_agent(&mut self, net: NetClient, proc_id: &str) {
-        if self.passive_library() || self.subscribed_agent_process.as_deref() == Some(proc_id) {
+        if self.passive_library() {
+            return;
+        }
+        if self.subscribed_agent_process.as_deref() == Some(proc_id) {
+            if self.conversation.restart_wake == RestartWake::Deferred
+                && self.tab == super::Tab::Conversation
+                && !self.conversation.reading
+            {
+                self.subscribe_window(net, proc_id, true);
+            }
             return;
         }
         #[cfg(target_arch = "wasm32")]
@@ -2434,9 +2491,6 @@ impl AppState {
         #[cfg(target_os = "android")]
         self.read_cached_thread(proc_id);
         self.check_unconfirmed(proc_id);
-        // Session switches already reset the transcript. A reconnect keeps unresolved sends.
-        self.conversation_loading = true;
-        self.conversation_error = None;
         self.unsubscribe_agent();
         self.subscribed_agent_process = Some(proc_id.to_owned());
         if self
@@ -2454,30 +2508,66 @@ impl AppState {
             ui.older = OlderRows::default();
             self.messages.retain(|row| ui.optimistic.contains_key(&row.id));
         }
-        // Subscribe first so a delta cannot fall between the snapshot and the subscription.
-        // snapshot=false keeps sleeping agents asleep, including on legacy servers.
-        // A reconnect syncs against the last immutable base too. `apply_conversation` keeps
-        // unresolved prompts and refuses a window older than the one already shown.
+        self.conversation.control_seen = false;
+        self.conversation.observing = true;
+        self.conversation.reset_read();
+        self.subscribe_window(net, proc_id, false);
+    }
+
+    fn subscribe_window(&mut self, net: NetClient, proc_id: &str, wake: bool) {
+        // Keep the existing subscription, control and buffered events during a wake.
+        // A fresh serial fences off late replies from the passive read.
+        self.conversation_loading = true;
+        self.conversation_error = None;
         let sync = self.wire.token(proc_id);
         self.conversation_read = self.conversation_read.wrapping_add(1);
         let ui = &mut self.conversation;
         ui.subscription = format!("{}:{proc_id}", self.conversation_read);
-        ui.observing = true;
-        ui.control_seen = false;
+        ui.restart_wake = if wake { RestartWake::Requested } else { RestartWake::None };
         ui.reading = true;
-        ui.refresh_again = false;
-        ui.buffered.clear();
         net.send(NetCommand::Rpc {
             id: format!("agent_sub:{}", ui.subscription),
             tool: "patterm:agent:subscribe".into(),
             arguments: serde_json::json!({
                 "process_id": proc_id,
                 "subscribed": true,
-                "snapshot": false,
+                "snapshot": wake,
                 "sync": sync,
                 "text_deltas": true,
             }),
         });
+    }
+
+    /// The server restores a hibernated process after restart with an empty
+    /// epoch and no saved window (Agents::restore_hibernated). Keep ordinary
+    /// reads passive, including paired deltas, and wake only a visible thread.
+    pub(super) fn receive_window(&mut self, conv: AgentConversation, tx: &mut Tx) {
+        if conv.epoch.is_empty()
+            && conv.snapshot.revision == 0
+            && conv.snapshot.messages.is_empty()
+            && conv.snapshot.history_cursor.is_none()
+            && self.subscribed_agent_process.as_ref() == Some(&conv.process_id)
+        {
+            if self.conversation.restart_wake == RestartWake::Requested {
+                self.conversation_loading = false;
+                self.conversation_error = Some(
+                    "Could not wake this thread. Switch threads and come back to try again.".into(),
+                );
+            } else if self.tab == super::Tab::Conversation && !self.passive_library()
+                && let Some(net) = self.net.clone()
+            {
+                self.subscribe_window(net, &conv.process_id, true);
+                return;
+            } else {
+                self.conversation.restart_wake = RestartWake::Deferred;
+                self.conversation_loading = false;
+            }
+        } else {
+            self.conversation.restart_wake = RestartWake::None;
+            self.land_first_window(tx);
+            self.apply_conversation(conv);
+        }
+        self.finish_conversation_read();
     }
 
     /// A thread's first live window replaces its saved tail in one step, rather than growing in.
@@ -2644,21 +2734,31 @@ impl AppState {
                     id,
                     delta,
                     message_kind,
-                    ..
+                    parent_id,
                 } => {
-                    self.conversation.streamed.insert(id.clone());
                     if let Some(existing) = self.messages.iter_mut().find(|r| r.id == id) {
                         existing.text.push_str(&delta);
                         existing.streaming = true;
-                    } else {
+                        self.conversation.streamed.insert(id);
+                    } else if let Some(kind) = message_kind
+                        .filter(|kind| matches!(kind, MessageKind::Text | MessageKind::Reasoning))
+                    {
+                        self.conversation.streamed.insert(id.clone());
                         self.messages.push(ChatRow {
                             id,
                             role: Role::Assistant,
-                            kind: message_kind.unwrap_or(MessageKind::Text),
+                            kind,
                             text: delta,
                             streaming: true,
+                            parent_id,
                             ..ChatRow::default()
                         });
+                    } else {
+                        // An untyped delta for a row outside the shown window, such as
+                        // tool output from a long-running command older than the tail,
+                        // must not become assistant prose. Read the authoritative window
+                        // so the row keeps its own kind.
+                        needs_snapshot = true;
                     }
                 }
                 Change::Status { status, detail } => {
@@ -3051,6 +3151,7 @@ impl ConversationUiState {
                 status,
                 path: Some(format!("/uploads/demo/{name}")),
                 route: None,
+                upload_token: 0,
                 file: None,
                 thumbnail: None,
             }
@@ -3984,25 +4085,18 @@ impl AppState {
 // Attachments (`POST /api/upload?name=&process_id=`)
 // ---------------------------------------------------------------------------
 
-/// Whether a file is over the client's cap; the server checks the 10 MiB cap for
-/// anything but a video.
+/// The server separately checks whether the file can be included inline.
 pub fn attachment_too_large(size: Option<u64>) -> bool {
     size.is_some_and(|bytes| bytes > MAX_ATTACHMENT_BYTES)
 }
 
-/// The largest file the client will try: the server applies 10 MiB to anything but an
-/// MP4, QuickTime or WebM video (`patterm-server` `MAX_UPLOAD_BYTES`/`MAX_VIDEO_BYTES`).
-pub const MAX_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_ATTACHMENT_BYTES: u64 = 256 * 1024 * 1024;
+pub const ATTACHMENT_TOO_LARGE: &str = "Files must be at most 256 MiB, or 10 MiB for images";
 
-/// Shown on a chip whose file is over `MAX_ATTACHMENT_BYTES` (`browser.ts` `uploadFile`).
-pub const ATTACHMENT_TOO_LARGE: &str =
-    "Files must be at most 10 MiB, or 100 MiB for an MP4, QuickTime or WebM video";
-
-/// How long an upload of `size` bytes may take: a minute, plus time for a large video on
-/// a slow phone uplink (about 1 Mbit/s).
-pub fn upload_timeout_ms(size: u64) -> u64 {
-    60_000 + size.div_ceil(128 * 1024) * 1000
-}
+/// Even a tiny upload can wait behind a large batch. Allow the server's
+/// 45-minute queue and transfer budget, two minutes for a paired finish
+/// and a minute for the reply. The server still times out idle bodies.
+pub const UPLOAD_TIMEOUT_MS: u64 = (45 + 2 + 1) * 60_000;
 
 /// The reason in a refused request's JSON body: the Rust server's `message` or the
 /// TypeScript server's `error`.
@@ -4037,6 +4131,9 @@ pub struct ComposerAttachment {
     pub path: Option<String>,
     /// The agent process the upload was stored for.
     pub route: Option<String>,
+    /// The latest upload request started for this attachment; replies for a superseded route
+    /// or retry are dropped.
+    pub upload_token: u64,
     /// Kept so a failed upload can be retried.
     pub file: Option<crate::net::UploadFile>,
     /// A small bounded local preview decoded once when the attachment was added. It belongs to
@@ -4070,7 +4167,11 @@ impl ComposerAttachment {
                     .size
                     .map(format_bytes)
                     .unwrap_or_else(|| "Ready".into());
-                if is_video_mime(&self.mime) {
+                if is_video_mime(&self.mime)
+                    || self.size.is_some_and(|bytes| bytes > 10 * 1024 * 1024)
+                    || self.mime == "application/zip"
+                    || self.name.to_ascii_lowercase().ends_with(".zip")
+                {
                     format!("{size} · agent gets its file path")
                 } else {
                     size
@@ -4091,8 +4192,7 @@ pub fn format_bytes(bytes: u64) -> String {
 }
 
 /// A MIME type from the file name, for the send payload (`MIME_BY_EXTENSION`). Any file
-/// can be attached: the server reads its content and refuses, with a reason, anything that
-/// isn't text, a supported image, a PDF, a document or an MP4, QuickTime or WebM video.
+/// can be attached. The server checks its content before deciding how to deliver it.
 pub fn attachment_mime(name: &str) -> String {
     // `fileExtension`: a leading dot (`.env`) is not an extension.
     let ext = match name.rfind('.') {
@@ -4116,6 +4216,7 @@ pub fn attachment_mime(name: &str) -> String {
         "m4v" | "mp4" => "video/mp4",
         "mov" => "video/quicktime",
         "webm" => "video/webm",
+        "zip" => "application/zip",
         "yaml" | "yml" => "application/yaml",
         _ => "application/octet-stream",
     }
@@ -4211,15 +4312,15 @@ impl AppState {
             owner: self.upload_owner(),
             session: self.selected_session_id.clone(),
             project: self.selected_project_id.clone(),
-            route: self.upload_route().map(str::to_owned),
+            route: self.upload_route(),
         }
     }
 
-    pub fn upload_route(&self) -> Option<&str> {
+    pub fn upload_route(&self) -> Option<String> {
         match self.tab {
-            super::Tab::Bots => self.bots.selected()?.process_id.as_deref(),
-            super::Tab::NewConversation => None,
-            _ => self.active_agent_process_id(),
+            super::Tab::Bots => self.bots.selected()?.process_id.clone(),
+            super::Tab::NewConversation => self.launch_upload_route(),
+            _ => self.active_agent_process_id().map(str::to_owned),
         }
     }
 
@@ -4359,7 +4460,7 @@ impl AppState {
             self.shell_paste = Some(crate::shell_clipboard::Pending {
                 seq,
                 tab: self.tab,
-                route: self.upload_route().map(str::to_owned),
+                route: self.upload_route(),
                 project: self.selected_project_id.clone(),
             });
             return true;
@@ -4398,7 +4499,7 @@ impl AppState {
                 continue;
             };
             if pending.tab != self.tab
-                || pending.route.as_deref() != self.upload_route()
+                || pending.route != self.upload_route()
                 || pending.project != self.selected_project_id
                 || !self.composer_takes_attachments()
             {
@@ -4445,7 +4546,7 @@ impl AppState {
         } else {
             self.prepare_upload_thumbnail(&id, &mime, size, &file, preview_bytes)
         };
-        let route = self.upload_route().map(str::to_owned);
+        let route = self.upload_route();
         self.composer_files_mut().push(ComposerAttachment {
             id: id.clone(),
             name,
@@ -4458,6 +4559,7 @@ impl AppState {
             },
             path: None,
             route,
+            upload_token: 0,
             file: Some(file),
             thumbnail,
         });
@@ -4467,14 +4569,62 @@ impl AppState {
     }
 
     fn upload_attachment(&mut self, id: &str) {
-        let process = self.upload_route().map(str::to_owned);
         let live = self.conn == ConnState::Live;
         let net = self.net.clone();
         let demo = self.conn == ConnState::Demo;
+        let Some(mut route) = self
+            .composer_files()
+            .iter()
+            .find(|attachment| attachment.id == id)
+            .map(|attachment| attachment.route.clone())
+        else {
+            return;
+        };
+        let launch_draft = self.tab == super::Tab::NewConversation
+            || self.selected_project_id.as_ref().is_some_and(|project| {
+                self.supplemental_files
+                    .get(&UploadOwner::Launch(project.clone()))
+                    .is_some_and(|files| files.iter().any(|file| file.id == id))
+            });
+        let mut failure = None;
+        if launch_draft {
+            let expected = self.launch_upload_route();
+            if route != expected {
+                failure = Some(
+                    "The launch target changed. Remove the attachment and attach it again."
+                        .into(),
+                );
+            } else {
+                match self.launch_upload_host() {
+                    Err(error) => failure = Some(error),
+                    Ok(host) => {
+                        let expected_process = host.map(|host| format!("{host}:new-conversation"));
+                        if route != expected_process {
+                            failure = Some(
+                                "The launch target changed. Remove the attachment and attach it again."
+                                    .into(),
+                            );
+                        } else {
+                            route = expected_process;
+                        }
+                    }
+                }
+            }
+        }
+        self.upload_seq = self.upload_seq.wrapping_add(1);
+        let token = self.upload_seq;
         let Some(attachment) = self.composer_files_mut().iter_mut().find(|a| a.id == id) else {
             return;
         };
-        let (Some(net), true, Some(file)) = (net, live, attachment.file.clone()) else {
+        attachment.upload_token = token;
+        if let Some(message) = failure {
+            attachment.path = None;
+            attachment.status = AttachmentStatus::Error(message);
+            return;
+        }
+        let name = attachment.name.clone();
+        let file = attachment.file.clone();
+        let (Some(net), true, Some(file)) = (net, live, file) else {
             // Offline (demo): there is no store to upload to, so the file is ready locally.
             attachment.status = if demo {
                 AttachmentStatus::Ready
@@ -4484,15 +4634,73 @@ impl AppState {
             return;
         };
         attachment.status = AttachmentStatus::Uploading;
-        let mut path = format!("/api/upload?name={}", url_encode_component(&attachment.name));
-        if let Some(process) = &process {
-            path.push_str(&format!("&process_id={}", url_encode_component(process)));
-        }
+        attachment.path = None;
+        let path = upload_path(&name, route.as_deref());
         net.send(NetCommand::HttpUpload {
-            id: format!("upload:{id}"),
+            id: format!("upload:{id}:{token}"),
             path,
             file,
         });
+    }
+
+    /// Upload a new-conversation draft's files again for another machine after its target
+    /// changes. A paired host replaced under the same name is forced too, so a path stored on
+    /// the old host is never sent to the new one.
+    pub(super) fn reroute_launch_attachments(&mut self, force: bool) {
+        let Some(project) = self.selected_project_id.clone() else {
+            return;
+        };
+        let owner = UploadOwner::Launch(project);
+        let active = self.launch_upload_route();
+        let ids: Vec<String> = self
+            .supplemental_files
+            .get(&owner)
+            .into_iter()
+            .flatten()
+            .filter(|attachment| force || attachment.route != active)
+            .map(|attachment| attachment.id.clone())
+            .collect();
+        for id in ids {
+            let mut too_large = false;
+            if let Some(items) = self.supplemental_files.get_mut(&owner)
+                && let Some(attachment) = items.iter_mut().find(|attachment| attachment.id == id)
+            {
+                too_large = matches!(
+                    &attachment.status,
+                    AttachmentStatus::Error(message) if message == ATTACHMENT_TOO_LARGE
+                );
+                attachment.route = active.clone();
+                if !too_large {
+                    attachment.path = None;
+                    attachment.status = if attachment.file.is_some() {
+                        AttachmentStatus::Uploading
+                    } else {
+                        AttachmentStatus::Error(
+                            "Attach this file again for the chosen machine.".into(),
+                        )
+                    };
+                }
+            }
+            if too_large {
+                continue;
+            }
+            let has_file = self
+                .supplemental_files
+                .get(&owner)
+                .and_then(|items| items.iter().find(|attachment| attachment.id == id))
+                .is_some_and(|attachment| attachment.file.is_some());
+            if has_file {
+                self.upload_attachment(&id);
+            } else {
+                self.upload_seq = self.upload_seq.wrapping_add(1);
+                if let Some(items) = self.supplemental_files.get_mut(&owner)
+                    && let Some(attachment) =
+                        items.iter_mut().find(|attachment| attachment.id == id)
+                {
+                    attachment.upload_token = self.upload_seq;
+                }
+            }
+        }
     }
 
     pub fn retry_attachment(&mut self, id: &str) {
@@ -4533,6 +4741,13 @@ impl AppState {
         result: Option<Value>,
         error: Option<String>,
     ) {
+        let (attachment_id, token) = match id.rsplit_once(':') {
+            Some((base, token)) => match token.parse::<u64>() {
+                Ok(token) => (base, Some(token)),
+                Err(_) => (id, None),
+            },
+            None => (id, None),
+        };
         let Some(attachment) = self
             .conversation
             .attachments
@@ -4543,7 +4758,9 @@ impl AppState {
                     .values_mut()
                     .flat_map(|d| d.ui.attachments.iter_mut()),
             )
-            .find(|a| a.id == id)
+            .find(|a| {
+                a.id == attachment_id && token.is_none_or(|token| a.upload_token == token)
+            })
         else {
             return;
         };
@@ -4565,29 +4782,44 @@ impl AppState {
     }
 
     /// Why Send is blocked by the attachments, if it is.
-    pub fn attachments_block_send(&self) -> Option<&'static str> {
-        let active = self.upload_route();
+    pub fn attachments_block_send(&self) -> Option<String> {
         let attachments = self.composer_files();
-        if !attachments.is_empty()
-            && self.tab == super::Tab::NewConversation
-            && self.active_project().is_some_and(|p| p.host.is_some())
-        {
-            return Some("Launch the remote agent before attaching files");
+        if self.tab == super::Tab::NewConversation && !attachments.is_empty() {
+            if let Some(error) = self.launch_target_error() {
+                return Some(error);
+            }
+            let route = self.launch_upload_route();
+            if attachments.iter().any(|a| a.route != route) {
+                return Some(
+                    "Attachments belong to another machine. Remove them and attach again."
+                        .into(),
+                );
+            }
         }
+        let active = self.upload_route();
         if attachments
             .iter()
             .any(|a| a.status == AttachmentStatus::Uploading)
         {
-            return Some("Wait for attachments to finish uploading");
+            return Some("Wait for attachments to finish uploading".into());
         }
-        if attachments
-            .iter()
-            .any(|a| matches!(a.status, AttachmentStatus::Error(_)) || a.remote(active))
-        {
-            return Some("Remove failed attachments first");
+        if attachments.iter().any(|a| {
+            matches!(a.status, AttachmentStatus::Error(_)) || a.remote(active.as_deref())
+        }) {
+            return Some("Remove failed attachments first".into());
         }
         None
     }
+}
+
+/// The `/api/upload` path for one file. A paired new-conversation route is
+/// `<host>:new-conversation`, which the relay routes by its host prefix.
+pub(crate) fn upload_path(name: &str, route: Option<&str>) -> String {
+    let mut path = format!("/api/upload?name={}", url_encode_component(name));
+    if let Some(route) = route {
+        path.push_str(&format!("&process_id={}", url_encode_component(route)));
+    }
+    path
 }
 
 // ---------------------------------------------------------------------------
@@ -5493,6 +5725,7 @@ mod upload_tests {
             status: AttachmentStatus::Ready,
             path: None,
             route: None,
+            upload_token: 0,
             file: None,
             thumbnail: None,
         }
@@ -5530,19 +5763,11 @@ mod upload_tests {
     }
 
     #[test]
-    fn videos_up_to_100_mib_are_tried() {
+    fn large_file_upload_limits() {
         assert!(!attachment_too_large(None));
         assert!(!attachment_too_large(Some(11 * 1024 * 1024)));
-        assert!(!attachment_too_large(Some(100 * 1024 * 1024)));
-        assert!(attachment_too_large(Some(100 * 1024 * 1024 + 1)));
-        assert_eq!(
-            ATTACHMENT_TOO_LARGE,
-            "Files must be at most 10 MiB, or 100 MiB for an MP4, QuickTime or WebM video"
-        );
-        assert_eq!(upload_timeout_ms(0), 60_000);
-        assert_eq!(upload_timeout_ms(1), 61_000);
-        assert_eq!(upload_timeout_ms(128 * 1024), 61_000);
-        assert_eq!(upload_timeout_ms(100 * 1024 * 1024), 60_000 + 800_000);
+        assert!(!attachment_too_large(Some(256 * 1024 * 1024)));
+        assert!(attachment_too_large(Some(256 * 1024 * 1024 + 1)));
     }
 
     #[test]
@@ -5564,7 +5789,15 @@ mod upload_tests {
     }
 
     #[test]
-    fn video_chips_say_the_agent_gets_the_path() {
+    fn file_chips_say_when_the_agent_gets_the_path() {
+        assert_eq!(
+            chip("bundle.ZIP", Some(2048)).subtitle(false),
+            "2 KiB · agent gets its file path"
+        );
+        assert_eq!(
+            chip("big.pdf", Some(11 * 1024 * 1024)).subtitle(false),
+            "11.0 MiB · agent gets its file path"
+        );
         assert_eq!(
             chip("clip.mp4", Some(2 * 1024 * 1024)).subtitle(false),
             "2.0 MiB · agent gets its file path"

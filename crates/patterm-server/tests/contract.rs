@@ -1061,23 +1061,50 @@ async fn settings_round_trip() {
         .assert_exact_json(&plans);
     let mut chosen = plans.clone();
     chosen["currency"] = json!("EUR");
+    chosen["usdRate"] = json!(1.25);
     chosen["plans"]["claude"] = json!(90.0);
+    chosen["plans"]["codex"] = json!(42.5);
+    chosen["runawayAlerts"] = json!(false);
     put(
         "/api/settings/usage-plans",
-        json!({ "currency": " eur ", "plans": { "claude": 90 } }),
+        json!({
+            "currency": " eur ",
+            "usdRate": 1.25,
+            "plans": { "claude": 90, "codex": 42.5 },
+            "runawayAlerts": false
+        }),
     )
     .await
     .assert_ok()
     .assert_exact_json(&chosen);
-    put("/api/settings/usage-plans", json!({ "usdRate": 0 }))
-        .await
-        .assert_status(422);
+    for refused in [
+        json!({ "usdRate": 0 }),
+        json!({ "usdRate": 100001 }),
+        json!({ "currency": "EURO" }),
+        json!({ "plans": { "claude": -1 } }),
+        json!({ "plans": { "agy": 100001 } }),
+        json!({ "runawayAlerts": "yes" }),
+        json!({ "unknown": true }),
+    ] {
+        put("/api/settings/usage-plans", refused)
+            .await
+            .assert_status(422);
+    }
     get("/api/settings/usage-plans")
         .await
         .assert_exact_json(&chosen);
     let summary = get("/api/usage?days=7").await.assert_ok().json();
     assert_eq!(summary["days"], json!(7));
     assert_eq!(summary["dayKeys"].as_array().map(Vec::len), Some(7));
+    // The Usage page's plan values are the settings just saved, in that currency.
+    let summary_plans = summary["plans"].as_array().expect("plans array");
+    assert_eq!(summary_plans.len(), 2, "{summary_plans:?}");
+    assert_eq!(summary_plans[0]["harness"], json!("claude"));
+    assert_eq!(summary_plans[0]["currency"], json!("EUR"));
+    assert_eq!(summary_plans[0]["monthlyPrice"], json!(90.0));
+    assert_eq!(summary_plans[0]["valuePerPointUsd"], json!(null));
+    assert_eq!(summary_plans[1]["harness"], json!("codex"));
+    assert_eq!(summary_plans[1]["monthlyPrice"], json!(42.5));
     get("/api/usage?days=5").await.assert_status(422);
 
     // Telemetry is off until turned on with a project key; each opt-in
@@ -5749,6 +5776,12 @@ async fn usage_and_quota_attribution_match_the_typescript_server() {
             ..Default::default()
         });
         let now = 1_796_299_200_000;
+        // Saved plan settings drive the summary's subscription comparison.
+        run_sql(
+            &server.app.db,
+            r#"insert into settings (key, value, updated_at) values ('usage_plans.v1', '{"currency":"EUR","usdRate":2.0,"plans":{"claude":20.0,"codex":100.0,"agy":null},"runawayAlerts":false}', '2026-12-03T12:00:00.000Z')"#,
+        )
+        .await?;
         let plain =
             serde_json::to_value(server.app.usage.summary(&server.app, 7, now, false).await?)?;
         let detail =
@@ -5930,6 +5963,56 @@ async fn usage_and_quota_attribution_match_the_typescript_server() {
             None => assert!(found.is_null(), "{harness} {label} has no pace"),
         }
     }
+    // Subscription prices, currency and the USD rate become the page's plan values
+    // from the same weekly windows and attribution history.
+    let claude_week = limit("claude", "Weekly limit");
+    let codex_week = limit("codex", "Weekly limit");
+    let plans = plain["plans"].as_array().expect("plans");
+    assert_eq!(plans.len(), 2, "{plans:?}");
+    let plan = |harness: &str| {
+        plans
+            .iter()
+            .find(|plan| plan["harness"] == json!(harness))
+            .unwrap_or_else(|| panic!("{harness} plan"))
+    };
+    for (harness, price, week) in [
+        ("claude", 20.0, &claude_week),
+        ("codex", 100.0, &codex_week),
+    ] {
+        let plan = plan(harness);
+        let per_point = week["history"]["valuePerPointUsd"]
+            .as_f64()
+            .expect("weekly value per point");
+        let weekly = per_point * 100.0;
+        let monthly = weekly * (52.0 / 12.0) * 2.0;
+        assert_eq!(plan["label"], json!("Weekly limit"));
+        assert_eq!(plan["currency"], json!("EUR"));
+        assert!(close(&plan["monthlyPrice"], price), "{harness} price");
+        assert!(close(&plan["valuePerPointUsd"], per_point), "{harness} per point");
+        assert!(close(&plan["weeklyCapacityUsd"], weekly), "{harness} weekly");
+        assert!(close(&plan["monthlyCapacity"], monthly), "{harness} monthly");
+        assert!(close(&plan["valuePerUnit"], monthly / price), "{harness} value");
+    }
+    // Last week's Codex peak was 35%, leaving 65% unused at reset.
+    let unused = &plan("codex")["unusedAtLastReset"];
+    let codex_per_point = codex_week["history"]["valuePerPointUsd"]
+        .as_f64()
+        .expect("codex weekly value");
+    assert!(close(&unused["percent"], 65.0), "unused percent {unused}");
+    assert!(
+        close(&unused["value"], 65.0 * codex_per_point * 2.0),
+        "unused value {unused}"
+    );
+    assert!(
+        plan("claude")["unusedAtLastReset"].is_null()
+            || close(
+                &plan("claude")["unusedAtLastReset"]["percent"],
+                100.0 - claude_week["history"]["previousPeak"]
+                    .as_f64()
+                    .unwrap_or(100.0)
+            )
+    );
+
     // Agents get the window's points without the page's chart series: each
     // thread's cumulative share and last week's readings.
     let codex_week = limit("codex", "Weekly limit");
@@ -6177,6 +6260,10 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
         "template_list",
         "template_get",
         "template_publish",
+        "figure_render",
+        "figure_template_list",
+        "figure_template_get",
+        "figure_template_publish",
     ];
 
     for (identity, allowed) in [
@@ -6278,6 +6365,301 @@ async fn figure_tools_are_off_for_bots_and_the_assistant() {
             reply["error"]
                 .as_str()
                 .is_some_and(|error| error.contains("not available to bots")),
+            "{tool}: {reply}"
+        );
+    }
+}
+
+/// Native figures and templates round-trip through the real MCP tools and
+/// HTTP read routes, the figures switch gates them, and legacy HTML figures
+/// remain stored and readable for Vue.
+#[tokio::test]
+async fn native_figures_templates_and_legacy_html_round_trip() {
+    let server = server(None).await;
+    let fixture = tempfile::Builder::new()
+        .prefix("patterm-native-figures-")
+        .rand_bytes(6)
+        .tempdir()
+        .expect("fixture root");
+    let root = fixture.path().to_str().expect("UTF-8 path").to_owned();
+    std::fs::create_dir_all(std::path::Path::new(&root).join("alpha")).expect("alpha dir");
+    let socket = server._data.path().join("mcp.sock");
+    run_sql(&server.app.db, &mcp_fixture(&root))
+        .await
+        .expect("fixture");
+    let _mcp =
+        patterm_server::mcp::McpSocket::start(&socket, server.app.0.clone()).expect("MCP socket");
+    server
+        .app
+        .external
+        .start(&server.app.0)
+        .await
+        .expect("external MCP");
+
+    let script = "const ui = require(\"@rune/ui\"); const patterm = require(\"patterm\"); module.exports = { render() { return ui.col([], [ui.text(`cards ${patterm.data && patterm.data.title}`)]); } };";
+    let schema = json!({
+        "type": "object",
+        "required": ["title"],
+        "properties": { "title": { "type": "string" } }
+    });
+    let publish = |version: u32| {
+        let script = script.to_owned();
+        let schema = schema.clone();
+        let socket = socket.clone();
+        async move {
+            mcp_request(
+                &socket,
+                &json!({
+                    "tool": "figure_template_publish",
+                    "identity": "identity-orch",
+                    "args": {
+                        "name": "cards/verdict",
+                        "description": format!("Verdict card v{version}"),
+                        "script": script,
+                        "schema": schema,
+                        "example": { "title": format!("Example {version}") }
+                    }
+                }),
+            )
+            .await
+        }
+    };
+    let first = publish(1).await;
+    assert_eq!(first["result"]["version"], 1, "{first}");
+    assert_eq!(first["result"]["unchanged"], false, "{first}");
+    let same = publish(1).await;
+    assert_eq!(same["result"]["version"], 1, "{same}");
+    assert_eq!(same["result"]["unchanged"], true, "{same}");
+    let second = publish(2).await;
+    assert_eq!(second["result"]["version"], 2, "{second}");
+    let listed = mcp_request(
+        &socket,
+        &json!({ "tool": "figure_template_list", "identity": "identity-orch", "args": {} }),
+    )
+    .await;
+    assert_eq!(listed["result"]["templates"][0]["name"], "cards/verdict");
+    assert_eq!(listed["result"]["templates"][0]["version"], 2);
+    assert_eq!(listed["result"]["templates"][0]["versions"], 2);
+    let fetched = mcp_request(
+        &socket,
+        &json!({ "tool": "figure_template_get", "identity": "identity-orch", "args": { "name": "cards/verdict", "version": 1 } }),
+    )
+    .await;
+    assert_eq!(fetched["result"]["version"], 1);
+    assert_eq!(fetched["result"]["example"]["title"], "Example 1");
+    assert_eq!(fetched["result"]["schema"]["required"][0], "title");
+
+    let template_figure = mcp_request(
+        &socket,
+        &json!({
+            "tool": "figure_render",
+            "identity": "identity-orch",
+            "args": {
+                "id": "card_one",
+                "title": "Verdict",
+                "template": "cards/verdict",
+                "version": 1,
+                "data": { "title": "Green" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(template_figure["result"]["ok"], true, "{template_figure}");
+    assert_eq!(template_figure["result"]["ref"], "[patterm_figure:card_one]");
+    assert_eq!(template_figure["result"]["template"]["version"], 1);
+    let template_sha = template_figure["result"]["sha256"]
+        .as_str()
+        .expect("template sha")
+        .to_owned();
+    assert_eq!(template_sha.len(), 64);
+
+    let direct = mcp_request(
+        &socket,
+        &json!({
+            "tool": "figure_render",
+            "identity": "identity-orch",
+            "args": { "title": "Direct", "script": script }
+        }),
+    )
+    .await;
+    assert_eq!(direct["result"]["ok"], true, "{direct}");
+    assert!(direct["result"]["sha256"].as_str().is_some_and(|sha| sha.len() == 64));
+    let direct_sha = direct["result"]["sha256"].as_str().unwrap().to_owned();
+
+    let rejected = mcp_request(
+        &socket,
+        &json!({
+            "tool": "figure_render",
+            "identity": "identity-orch",
+            "args": { "title": "Broken", "html": "<b>not native</b>" }
+        }),
+    )
+    .await;
+    assert!(
+        rejected["error"].as_str().is_some_and(|error| error.contains("figure_render"))
+            || rejected.to_string().contains("html"),
+        "legacy HTML key is rejected by figure_render: {rejected}"
+    );
+    let bad_data = mcp_request(
+        &socket,
+        &json!({
+            "tool": "figure_render",
+            "identity": "identity-orch",
+            "args": { "title": "Bad", "template": "cards/verdict", "data": { "title": 7 } }
+        }),
+    )
+    .await;
+    assert!(
+        bad_data.to_string().contains("title") && bad_data.to_string().contains("not of type"),
+        "schema mismatch is refused: {bad_data}"
+    );
+
+    let execute_code = format!(
+        "return await patterm.figure_render({{ title: \"Inside\", script: {} }});",
+        serde_json::to_string(script).expect("script JSON")
+    );
+    let executed = mcp_request(
+        &socket,
+        &json!({
+            "tool": "execute",
+            "identity": "identity-orch",
+            "args": { "code": execute_code }
+        }),
+    )
+    .await;
+    assert_eq!(executed["result"]["ok"], true, "{executed}");
+    let run_figures = executed["result"]["figures"]
+        .as_array()
+        .expect("execute figures");
+    assert_eq!(run_figures.len(), 1, "{executed}");
+    assert_eq!(run_figures[0]["kind"], "native");
+    let execute_sha = run_figures[0]["sha256"].as_str().expect("execute figure sha");
+    let executed_stored = server
+        .app
+        .get(format!("/api/native-figures/{execute_sha}"))
+        .header("host", HOST)
+        .await;
+    executed_stored.assert_ok();
+    assert_eq!(
+        executed_stored.json()["page"]["script"],
+        script,
+        "code-mode native figures are stored and readable"
+    );
+
+    let stored_template = server
+        .app
+        .get(format!("/api/native-figures/{template_sha}"))
+        .header("host", HOST)
+        .await;
+    stored_template.assert_ok();
+    let stored_template = stored_template.json();
+    assert_eq!(stored_template["page"]["template"], "cards/verdict");
+    assert_eq!(stored_template["page"]["data"]["title"], "Green");
+    assert_eq!(stored_template["template"]["version"], 1);
+    let stored_direct = server
+        .app
+        .get(format!("/api/native-figures/{direct_sha}"))
+        .header("host", HOST)
+        .await;
+    stored_direct.assert_ok();
+    assert_eq!(stored_direct.json()["page"]["script"], script);
+    server
+        .app
+        .get("/api/native-figures/not-a-hash")
+        .header("host", HOST)
+        .await
+        .assert_status(404);
+
+    let page = server
+        .app
+        .get("/api/native-figure-templates/page?name=cards%2Fverdict&version=1")
+        .header("host", HOST)
+        .await;
+    page.assert_ok();
+    let page = page.json();
+    assert_eq!(page["script"], script);
+    assert!(page["sha256"].as_str().is_some_and(|sha| sha.len() == 64));
+    let history = server
+        .app
+        .get("/api/settings/native-figure-templates")
+        .header("host", HOST)
+        .await;
+    history.assert_ok();
+    let history = history.json();
+    assert_eq!(history["versions"].as_array().map(Vec::len), Some(2));
+    assert_eq!(history["versions"][0]["version"], 2);
+    assert_eq!(history["versions"][0]["published_by"]["role"], "agent");
+    assert_eq!(history["versions"][0]["published_by"]["name"], "Orchestrator");
+    let example = server
+        .app
+        .get("/api/native-figure-templates/example?name=cards%2Fverdict&version=1")
+        .header("host", HOST)
+        .await;
+    example.assert_ok();
+    let example = example.json();
+    assert_eq!(example["name"], "cards/verdict");
+    assert_eq!(example["version"], 1);
+    assert_eq!(example["script"], script);
+    assert!(example["sha256"].as_str().is_some_and(|sha| sha.len() == 64));
+    assert_eq!(example["data"]["title"], "Example 1");
+    server
+        .app
+        .get("/api/native-figure-templates/example?name=cards%2Fverdict&version=99")
+        .header("host", HOST)
+        .await
+        .assert_status(404);
+    assert_eq!(
+        mcp_request(
+            &socket,
+            &json!({ "tool": "figure_template_list", "identity": "identity-orch", "args": {} }),
+        )
+        .await["result"]["templates"][0]["version"],
+        2,
+        "reading an example never changes saved template versions"
+    );
+
+    // Legacy HTML figures keep their own store and endpoint for Vue.
+    let legacy = mcp_request(
+        &socket,
+        &json!({
+            "tool": "html_render",
+            "identity": "identity-orch",
+            "args": { "title": "Legacy", "html": "<!doctype html><p>Still here</p>" }
+        }),
+    )
+    .await;
+    assert_eq!(legacy["result"]["ok"], true, "{legacy}");
+    let legacy_sha = legacy["result"]["sha256"].as_str().expect("legacy sha");
+    let legacy_stored = server
+        .app
+        .get(format!("/api/figures/{legacy_sha}"))
+        .header("host", HOST)
+        .await;
+    legacy_stored.assert_ok();
+    assert!(legacy_stored.json()["page"]["html"]
+        .as_str()
+        .is_some_and(|html| html.contains("Still here")));
+
+    // Turning figures off hides and refuses both HTML and native tools.
+    server
+        .app
+        .put("/api/settings/figures")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(json!({ "enabled": false }))
+        .await
+        .assert_ok();
+    patterm_server::figures::enabled(&server.app.db)
+        .await
+        .expect("reload figures switch");
+    for tool in ["figure_render", "html_render", "figure_template_list", "template_list"] {
+        let reply = mcp_request(
+            &socket,
+            &json!({ "tool": tool, "identity": "identity-orch", "args": {} }),
+        )
+        .await;
+        assert!(
+            reply.to_string().contains("turned off in Patterm settings"),
             "{tool}: {reply}"
         );
     }
@@ -7962,12 +8344,71 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
     );
     assert!(stored.ends_with("-my_notes.txt"), "{stored}");
     assert_eq!(std::fs::read_to_string(stored).expect("upload"), "hello\n");
-    app.post("/api/upload?name=big")
+    // A large non-image upload streams in without a Content-Length and is
+    // stored; images stay capped at 10 MiB.
+    let big: serde_json::Value = app
+        .post("/api/upload?name=big.bin")
         .header("host", HOST)
         .header("origin", ORIGIN)
-        .body(vec![0_u8; 10 * 1024 * 1024 + 1])
+        .body(vec![b'x'; 10 * 1024 * 1024 + 1])
+        .await
+        .assert_ok()
+        .json();
+    let big_path = big["path"].as_str().expect("path");
+    assert_eq!(
+        std::fs::metadata(big_path).expect("stored").len(),
+        (10 * 1024 * 1024 + 1) as u64
+    );
+    let mut image = vec![0_u8; 10 * 1024 * 1024 + 1];
+    image[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    app.post("/api/upload?name=huge.png")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .body(image)
         .await
         .assert_status(413);
+    app.post("/api/upload?name=too-big")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .header(
+            "content-length",
+            (patterm_server::uploads::MAX_UPLOAD_BYTES + 1).to_string(),
+        )
+        .body("x")
+        .await
+        .assert_status(413);
+
+    // An explicit paired host must be known and connected; it never falls
+    // back to local, and host with process_id is refused.
+    run_sql(
+        &app.db,
+        "insert into paired_hosts
+           (host_id, name, url, credential, show_agents, created_at, updated_at)
+         values
+           ('host_00000000-0000-4000-8000-000000000001', 'offline',
+            'http://127.0.0.1:9', x'00', 1,
+            '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+    )
+    .await
+    .expect("paired host fixture");
+    patterm_server::relay::names_changed(&server.app.peers);
+    for (query, status) in [
+        ("name=x&host=offline", 502),
+        ("name=x&process_id=offline:new-conversation", 502),
+        ("name=x&host=ghost", 400),
+        ("name=x&process_id=ghost:new-conversation", 400),
+        (
+            "name=x&host=offline&process_id=offline:new-conversation",
+            400,
+        ),
+    ] {
+        app.post(&format!("/api/upload?{query}"))
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .body("hello\n")
+            .await
+            .assert_status(status);
+    }
 }
 
 #[tokio::test]
@@ -8288,16 +8729,56 @@ async fn agent_files_search_and_resolve_prompt_files() {
         );
         assert_eq!(std::fs::read(&path).expect("original"), body);
     }
-    for body in [
-        video(mp4, 100 * 1024 * 1024 + 1),
-        vec![b'a'; 10 * 1024 * 1024 + 1],
-    ] {
-        app.post("/api/upload?name=big.mp4")
+    for name in ["big.mp4", "big.bin"] {
+        app.post(&format!("/api/upload?name={name}"))
             .header("host", HOST)
             .header("origin", ORIGIN)
-            .body(body)
+            .header(
+                "content-length",
+                (patterm_server::uploads::MAX_UPLOAD_BYTES + 1).to_string(),
+            )
+            .body("x")
             .await
             .assert_status(413);
+    }
+    // Send real archives on both sides of the inline limit, then open
+    // the exact managed path returned by prompt resolution.
+    for size in [123, 11 * 1024 * 1024] {
+        use std::io::{Cursor, Read as _, Write as _};
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file(
+            "source.bin",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        let original = vec![0x5a; size];
+        zip.write_all(&original).unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let length = bytes.len() as u64;
+        let path = upload("Bundle.zip", bytes).await;
+        let (_, attachments) = resolve(
+            app,
+            "process_files",
+            &[],
+            &[AgentAttachment {
+                path: path.clone(),
+                name: Some("Bundle.zip".into()),
+                mime: None,
+            }],
+        )
+        .await
+        .expect("archive resolved");
+        let archive = &attachments[0];
+        assert_eq!(archive.name, "Bundle.zip");
+        assert_eq!(archive.mime, "application/zip");
+        assert_eq!(archive.size, length);
+        assert_eq!(archive.path, std::fs::canonicalize(path).unwrap().display().to_string());
+        assert!(!std::path::Path::new(&format!("{}.txt", archive.path)).exists());
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive.path).unwrap()).unwrap();
+        let mut contents = Vec::new();
+        zip.by_name("source.bin").unwrap().read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, original);
     }
     // Other ISO media and Matroska files are not videos here.
     let audio = upload("song.m4a", video(b"\0\0\0\x1cftypM4A \0\0\x02\0", 64)).await;

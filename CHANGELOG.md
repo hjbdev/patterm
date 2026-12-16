@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Choose this machine or a linked host when starting an agent in Rune. Models, worktrees and uploads follow that choice.
+- Choose an auto-summary model and reasoning level, test the connection and create a harness profile even when no profiles remain.
+- Choose a paired machine in Rune Settings to manage its harness presets, bots, summaries, idle compaction, status labels and notifications.
+- Rune on desktop remembers the sidebar width and can read ahead on nearby conversations. Choose Automatic, Always or Never under Conversations.
+- Upload a project logo in native Rune. The app resizes the image locally before sending it.
+- Manage MCP servers locally or on a paired machine in Rune, including imports, credentials, OAuth sign-in and individual tool permissions. Changing a destination asks whether to keep its credentials.
+- Pair hosts, change the local host name and configure network access and passwords in Rune.
+- Rune can check for updates, choose a release channel and install a confirmed update on the selected host.
+- Edit a bot’s profile, projects, model, memory, voice and restart options in Rune. Manage Discord connections on the local host.
+- Configure plan prices, currency and runaway alerts in Rune Settings. Usage telemetry is opt-in and reports counts and time spent on pages to the connected server.
+- Import conversation history and manage the semantic search model and index from Rune. History search shows previews of matching conversations.
+- Rune displays interactive figures and previews saved templates. Agents started in Rune keep using native figures after waking or restarting. Review the exact answer before sending it to the agent. Existing HTML figures remain available in the browser.
+- Linux desktop notifications and browser push settings are available in Rune. Set the start of the workday and send a test notification from Settings.
+
+### Changed
+
+- Attach files up to 256 MiB in Rune. Images still have a 10 MiB limit. ZIPs and other large files go to the agent as a path on its own machine. Extra files queue when four uploads are in progress.
+
+### Fixed
+
+- Rune keeps output from older commands inside the tool row when a live update arrives before the row loads.
+- Pasting an MCP sign-in callback into a Rune composer or terminal keeps it out of the message or shell. Use the sign-in field in Settings for a paired machine.
+- Transcript images now open centred in Rune’s lightbox, with space for the previous and next buttons.
+- Rune saves custom fonts when you leave the field and previews conversation sizing in Settings.
+- Rune tells you if a link cannot open.
+- Preset mentions in Rune keep the correct harness icon after selection and in sent messages. Unknown or ambiguous presets show a generic launch icon.
+- Opening a hibernated thread in Rune after a server restart now loads its conversation without needing to open it in the browser first.
+
 ## [0.9.0-beta.7] - 2026-12-15
 
 ### Fixed

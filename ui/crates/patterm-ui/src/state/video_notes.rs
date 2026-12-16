@@ -1,4 +1,4 @@
-//! The notes Patterm adds to a prompt for each attached video (`video_note` in
+//! The notes Patterm adds to a prompt for each path-only attachment (see
 //! `patterm-host`'s `harness/common.rs`). They tell the agent where the file is. Some
 //! harnesses echo them back as part of the user's text, so rows show an attachment instead.
 
@@ -6,6 +6,9 @@ use super::chat_row::VIDEO_DETAIL;
 use super::types::{AttachmentKind, ChatAttachment};
 
 const START: &str = "[Attached video \"";
+const FILE_START: &str = "[Attached file \"";
+const FILE_END: &str =
+    ". Patterm can't pass this file to you directly, so open that file with your own tools.]";
 const SAVED: &str = ") is saved at ";
 /// Whether the file also went as a link changes the wording.
 const ENDS: [&str; 2] = [
@@ -16,9 +19,10 @@ const ENDS: [&str; 2] = [
 struct Note<'a> {
     name: &'a str,
     size: &'a str,
+    video: bool,
 }
 
-/// Takes the notes off the end of a prompt and shows each video once in `attachments`.
+/// Takes the notes off the end of a prompt and shows each file once in `attachments`.
 /// `None` when there are none. Text that only resembles a note stays as the user wrote it.
 pub(super) fn take(text: &str, attachments: &mut Vec<ChatAttachment>) -> Option<String> {
     let mut rest = text.trim_end();
@@ -41,14 +45,17 @@ pub(super) fn take(text: &str, attachments: &mut Vec<ChatAttachment>) -> Option<
     }
     let mut described = vec![false; attachments.len()];
     for note in notes.iter().rev() {
-        let detail = format!("Video · {}", note.size);
+        let kind = if note.video { "Video" } else { "File" };
+        let detail = format!("{kind} · {}", note.size);
         let same = attachments
             .iter()
             .zip(&described)
-            .position(|(a, done)| !done && a.video && a.name == note.name);
+            .position(|(a, done)| !done && a.video == note.video && a.name == note.name);
         if let Some(index) = same {
             described[index] = true;
-            if attachments[index].detail.as_deref() == Some(VIDEO_DETAIL) {
+            if attachments[index].detail.is_none()
+                || attachments[index].detail.as_deref() == Some(VIDEO_DETAIL)
+            {
                 attachments[index].detail = Some(detail);
             }
         } else {
@@ -57,7 +64,7 @@ pub(super) fn take(text: &str, attachments: &mut Vec<ChatAttachment>) -> Option<
                 name: note.name.to_owned(),
                 detail: Some(detail),
                 kind: AttachmentKind::File,
-                video: true,
+                video: note.video,
                 ..ChatAttachment::default()
             });
         }
@@ -73,27 +80,49 @@ pub(super) fn take(text: &str, attachments: &mut Vec<ChatAttachment>) -> Option<
 }
 
 /// A title taken from a prompt with a note, which the server may have cut short: what the user
-/// wrote before it, else the video's name.
+/// wrote before it, else the file's name.
 pub(super) fn title(title: &str) -> Option<String> {
-    let (typed, note) = title.split_once(START)?;
-    let (name, _) = note.split_once("\" (video/")?;
+    let (typed, note) = [START, FILE_START]
+        .into_iter()
+        .filter_map(|prefix| title.split_once(prefix))
+        .min_by_key(|(typed, _)| typed.len())?;
+    let (name, facts) = note.split_once("\" (")?;
+    if !facts.contains('/') {
+        return None;
+    }
     let typed = typed.trim();
     Some(if typed.is_empty() { name } else { typed }.to_owned())
 }
 
 /// The text before a note, and the note it ends with.
 fn split_note(text: &str) -> Option<(&str, Note<'_>)> {
-    let body = ENDS.iter().find_map(|end| text.strip_suffix(end))?;
-    let start = body.rfind(START)?;
-    let (described, path) = body[start + START.len()..].rsplit_once(SAVED)?;
+    let (body, prefix, video) = if let Some(body) = text.strip_suffix(FILE_END) {
+        (body, FILE_START, false)
+    } else {
+        (
+            ENDS.iter().find_map(|end| text.strip_suffix(end))?,
+            START,
+            true,
+        )
+    };
+    let start = body.rfind(prefix)?;
+    let (described, path) = body[start + prefix.len()..].rsplit_once(SAVED)?;
     let (name, facts) = described.rsplit_once("\" (")?;
     let (mime, size) = facts.split_once(", ")?;
-    let video = mime.strip_prefix("video/").is_some_and(|kind| {
-        !kind.is_empty() && kind.bytes().all(|b| b.is_ascii_alphanumeric() || b"-.+".contains(&b))
-    });
+    let (kind, subtype) = mime.split_once('/')?;
+    if video != (kind == "video")
+        || [kind, subtype].iter().any(|part| {
+            part.is_empty()
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-.+".contains(&b))
+        })
+    {
+        return None;
+    }
     let one_line = !name.is_empty() && !name.contains(['\n', '\r']);
-    (one_line && video && is_size(size) && is_upload(path))
-        .then_some((&text[..start], Note { name, size }))
+    (one_line && is_size(size) && is_upload(path))
+        .then_some((&text[..start], Note { name, size, video }))
 }
 
 /// The text before an upload's path, and the path it ends with, quoted if the prompt quoted it.
@@ -111,7 +140,9 @@ fn split_upload(text: &str) -> Option<(&str, &str)> {
 fn is_size(size: &str) -> bool {
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     match size.strip_suffix(" MiB") {
-        Some(size) => size.split_once('.').is_some_and(|(a, b)| digits(a) && digits(b)),
+        Some(size) => size
+            .split_once('.')
+            .is_some_and(|(a, b)| digits(a) && digits(b)),
         None => size.strip_suffix(" KiB").is_some_and(digits),
     }
 }
@@ -131,6 +162,8 @@ fn is_upload(path: &str) -> bool {
         })
         && name.strip_prefix('-').is_some_and(|name| {
             !name.is_empty()
-                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })
 }

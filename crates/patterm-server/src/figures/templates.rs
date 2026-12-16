@@ -155,20 +155,8 @@ pub async fn publish(db: &Database, input: PublishInput, caller: &Caller) -> App
         &schema_json,
         &example_json,
     ])));
-    let role = if caller.is_assistant() {
-        "assistant"
-    } else if caller.is_bot() {
-        "bot"
-    } else if caller.session_role == "routine" {
-        "routine"
-    } else {
-        "agent"
-    };
-    let name = if caller.is_bot() {
-        caller.bot_id.clone().or_else(|| caller.title.clone())
-    } else {
-        caller.title.clone()
-    };
+    let (role, name) = publisher(caller);
+    let role = role.as_str();
     let mut tx = db.begin().await?;
     let latest = row_in(&mut tx, &input.name, None).await?;
     if let Some(latest) = latest.as_ref().filter(|latest| latest.sha256 == sha256) {
@@ -186,7 +174,7 @@ pub async fn publish(db: &Database, input: PublishInput, caller: &Caller) -> App
         example_json: example_json.clone(),
         sha256: sha256.clone(),
         published_by_role: role.to_owned(),
-        published_by_name: name.clone(),
+        published_by_name: name,
         published_at: crate::time::now_iso(),
     };
     sqlx::query(
@@ -343,6 +331,25 @@ pub(super) fn bullets(errors: &[String]) -> String {
         .join("\n")
 }
 
+/// The caller recorded as a template version's publisher.
+pub(super) fn publisher(caller: &Caller) -> (String, Option<String>) {
+    let role = if caller.is_assistant() {
+        "assistant"
+    } else if caller.is_bot() {
+        "bot"
+    } else if caller.session_role == "routine" {
+        "routine"
+    } else {
+        "agent"
+    };
+    let name = if caller.is_bot() {
+        caller.bot_id.clone().or_else(|| caller.title.clone())
+    } else {
+        caller.title.clone()
+    };
+    (role.to_owned(), name)
+}
+
 /// Versions never change, so each compiled schema stays good. Keyed by the
 /// version's hash, which covers its schema.
 static VALIDATORS: LazyLock<Mutex<HashMap<String, Arc<jsonschema::Validator>>>> =
@@ -363,7 +370,7 @@ fn validator(row: &Row) -> Result<Arc<jsonschema::Validator>, String> {
 /// The draft the schema names, else draft-07, as the TypeScript server's
 /// Ajv chose. Remote references are never loaded and formats are never
 /// checked, as Ajv without its formats plugin.
-fn compile(schema: &Value) -> Result<jsonschema::Validator, String> {
+pub(super) fn compile(schema: &Value) -> Result<jsonschema::Validator, String> {
     let named = schema
         .get("$schema")
         .and_then(Value::as_str)
@@ -399,7 +406,7 @@ fn compile(schema: &Value) -> Result<jsonschema::Validator, String> {
 
 /// Field-level messages an agent can act on, such as
 /// `findings[2].kind ...` or `findings[0].text is required`.
-fn schema_errors(validator: &jsonschema::Validator, data: &Value) -> Vec<String> {
+pub(super) fn schema_errors(validator: &jsonschema::Validator, data: &Value) -> Vec<String> {
     let mut messages = Vec::new();
     for error in validator.iter_errors(data) {
         let pointer = error.instance_path().as_str();

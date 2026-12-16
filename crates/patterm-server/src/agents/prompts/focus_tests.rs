@@ -124,6 +124,12 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
             let result = match method {
                 "harness.start" => {
                     script.log.lock().expect("log").push("start".to_owned());
+                    if request["params"]["launch"]["context"]
+                        .as_str()
+                        .is_some_and(|context| context.contains("figure_render"))
+                    {
+                        script.log.lock().expect("log").push("native figures".into());
+                    }
                     Ok(serde_json::to_value(SessionInfo {
                         session_id: "session_assistant".to_owned(),
                         harness: Harness::Codex,
@@ -1195,7 +1201,7 @@ async fn restart_preserves_sidebar_activity_until_the_next_turn() {
         .expect("last activity")
     }
 
-    let (app, data, _script) = test_app().await;
+    let (app, data, script) = test_app().await;
     let old = "2026-01-03T03:04:05.000Z";
     sqlx::query("insert into projects (id,name,path,created_at,updated_at,kind) values ('project_a','A',?,?,?,'workspace')")
         .bind(data.path().to_string_lossy().as_ref()).bind(old).bind(old)
@@ -1206,6 +1212,8 @@ async fn restart_preserves_sidebar_activity_until_the_next_turn() {
         .bind(old).execute(app.db.write()).await.expect("process");
     sqlx::query("insert into sessions (id,project_id,process_id,harness,session_role,started_at,cwd,mcp_identity,resume_id) values ('s_old','project_a','p_old','codex','orchestrator','2026-01-01T00:00:00.000Z',?,'mcp_old','thread')")
         .bind(data.path().to_string_lossy().as_ref()).execute(app.db.write()).await.expect("session");
+    sqlx::query("update sessions set runtime_state = json_object('runeFigures', 1) where id = 's_old'")
+        .execute(app.db.write()).await.unwrap();
     assert_eq!(activity(&app, "p_old").await, old);
     let all = app.restarts.restart_all(&app).await.expect("bulk restart");
     assert!(all.skipped.is_empty(), "{:?}", all.skipped);
@@ -1216,6 +1224,7 @@ async fn restart_preserves_sidebar_activity_until_the_next_turn() {
         .restart(&app, id, "project_a", false)
         .await
         .expect("single restart");
+    assert_eq!(count_op(&script, "native figures"), 2);
     let id = &again.process_id;
     assert_eq!(activity(&app, id).await, old);
     let (created, updated): (String, String) =
@@ -1232,4 +1241,66 @@ async fn restart_preserves_sidebar_activity_until_the_next_turn() {
         .await
         .expect("new turn");
     assert!(activity(&app, id).await > created);
+}
+
+#[test]
+fn path_only_files_never_reach_the_harness_as_inline_attachments() {
+    let mut resolved = Resolved {
+        text: "Inspect these".into(),
+        ..Resolved::default()
+    };
+    for (name, mime, size) in [
+        ("small.zip", "application/zip", 499),
+        ("large.pdf", "application/pdf", 11 * 1024 * 1024),
+        ("inline.pdf", "application/pdf", 8192),
+        ("clip.mp4", "video/mp4", 12 * 1024 * 1024),
+    ] {
+        resolved.attachments.push(ResolvedAttachment {
+            name: name.into(),
+            mime: mime.into(),
+            path: format!("/uploads/{name}"),
+            size,
+        });
+    }
+    let prompt = resolved.prompt("m");
+    assert!(prompt.text.starts_with("Inspect these"));
+    assert!(prompt.text.contains("(application/zip, 1 KiB) is saved at /uploads/small.zip."));
+    assert!(prompt.text.contains("(application/pdf, 11.0 MiB) is saved at /uploads/large.pdf."));
+    assert_eq!(prompt.attachments.len(), 2);
+    assert_eq!(prompt.attachments[0].name, "inline.pdf");
+    assert_eq!(prompt.attachments[1].name, "clip.mp4");
+}
+
+#[test]
+fn launch_instructions_follow_the_display_client_and_figure_switch() {
+    use crate::agents::context::project;
+    for code_mode in [true, false] {
+        let browser = project("project", true, code_mode, false);
+        assert!(browser.contains("html_render") && !browser.contains("figure_render"));
+        let rune = project("project", true, code_mode, true);
+        assert!(rune.contains("figure_render"));
+        for native in [true, false] {
+            let disabled = project("project", false, code_mode, native);
+            assert!(!disabled.contains("figure_render") && !disabled.contains("html_render"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn waking_a_rune_project_keeps_native_figures_after_a_settings_checkpoint() {
+    let (app, _data, script) = test_app().await;
+    seed_wake(&app).await.unwrap();
+    sqlx::query(
+        "update sessions set session_role = 'orchestrator', bot_id = null,
+           project_id = 'project_a', runtime_state = json_set(runtime_state, '$.runeFigures', 1)
+         where id = 'session_assistant'",
+    )
+    .execute(app.db.write())
+    .await
+    .unwrap();
+    crate::agents::launch::save_settings(&app.db, "session_assistant", &json!({"model":"example"}))
+        .await
+        .unwrap();
+    crate::agents::launch::wake(&app, "session_assistant").await.unwrap();
+    assert_eq!(count_op(&script, "native figures"), 1);
 }

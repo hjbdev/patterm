@@ -410,12 +410,20 @@ fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
         setup: Some(|s: &mut AppState, waker: Waker| {
             s.images = rune::ImageCache::new(waker.clone());
             crate::state::attachment_preview::set_waker(waker.clone());
+            crate::state::settings::notifications::set_waker(waker.clone());
             shell_clipboard::set_waker(waker.clone());
+            s.figures.set_waker(waker.clone());
             s.figure.set_waker(waker);
         }),
         poll: Some(|s: &mut AppState, now: f64, tx: &mut Tx| s.poll(now, tx)),
         on_key: Some(app_on_key),
     }
+}
+
+/// Window-wide shortcut observer for opt-in usage telemetry. Never consumes the key.
+fn app_on_key_capture(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    crate::state::telemetry::observe_key(s, ev);
+    false
 }
 
 /// Window keys unhandled by the focused control: the palette (`Cmd+K`, and its keys while
@@ -556,14 +564,24 @@ pub fn run_native() {
         }
         desktop::name_window();
     }
-    let init = if demo_mode {
+    let init: fn() -> AppState = if demo_mode {
         AppState::demo
     } else {
-        AppState::live
+        || {
+            #[cfg(not(target_os = "android"))]
+            if !rune::is_headless() {
+                let mut state = AppState::live();
+                state.load_prefetch_choice();
+                state.load_sidebar_width();
+                return state;
+            }
+            AppState::live()
+        }
     };
     let app = App::new(app_spec(init))
         .compositor(TerminalCompositor::new())
-        .on_focus(|s: &mut AppState, focused, tx| s.notifications_on_focus(focused, tx));
+        .on_focus(|s: &mut AppState, focused, tx| s.notifications_on_focus(focused, tx))
+        .on_key_capture(app_on_key_capture);
     // On desktop Linux a touchpad follows the fingers without Rune's synthesized coast or edge
     // rubber-band. Touchscreens keep their momentum. Wheel notches keep Rune's glide, since a
     // 120 pt notch landing in one frame reads as stutter, but ease out only: the default
@@ -598,6 +616,7 @@ pub fn start() {
     let app = App::new(app_spec(AppState::live))
         .compositor(TerminalCompositor::new())
         .on_focus(|s: &mut AppState, focused, tx| s.notifications_on_focus(focused, tx))
+        .on_key_capture(app_on_key_capture)
         .full_viewport();
     let handle = app.handle();
     let pop_handle = handle.clone();

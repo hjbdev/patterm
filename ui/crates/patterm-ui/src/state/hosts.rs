@@ -312,7 +312,7 @@ impl AppState {
     /// presets, or a connected paired host's loaded presets. Never this host's for a peer.
     pub(crate) fn mention_presets_for(&self, host: Option<&str>) -> &[HarnessPreset] {
         match host {
-            None => &self.settings.presets.presets,
+            None => &self.settings.local_presets().presets,
             Some(host) => self
                 .mention_host_entry(host)
                 .and_then(|entry| entry.presets.as_ref())
@@ -357,13 +357,39 @@ impl AppState {
         if self.conn != ConnState::Live {
             return;
         }
-        let Some(host) = self.active_project().and_then(|project| project.host.clone()) else {
-            return;
-        };
-        if !self.mention_hosts.hosts_checked {
+        if !self.mention_hosts.hosts_checked
+            && (self.launch_target_host().is_some()
+                || self.projects.iter().any(|project| !project.remotes.is_empty()))
+        {
             self.ensure_hosts_loaded();
         }
+        let Some(host) = self.launch_target_host() else {
+            return;
+        };
+        // Wait for `/api/hosts` before reading a paired host: a reused name without its
+        // permanent id could otherwise read another machine's data.
+        if self.settings.hosts.is_none() {
+            self.ensure_hosts_loaded();
+            return;
+        }
         if !self.mention_host_allowed(&host) {
+            self.remove_mention_host(&host);
+            return;
+        }
+        // A renamed or re-paired host is not the one this target pinned: read nothing.
+        if let Some(expected) = self.launch_target_host_id()
+            && self
+                .settings
+                .hosts
+                .as_ref()
+                .is_some_and(|overview| {
+                    overview
+                        .peers
+                        .iter()
+                        .find(|peer| peer.name == host)
+                        .is_some_and(|peer| peer.host_id != expected)
+                })
+        {
             self.remove_mention_host(&host);
             return;
         }
@@ -531,28 +557,39 @@ impl AppState {
         self.invalidate_mention_requests();
     }
 
+    fn launch_host_entry(&self, host: &str) -> Option<&MentionHostPresets> {
+        if let Some(expected) = self.launch_target_host_id()
+            && let Some(overview) = self.settings.hosts.as_ref()
+            && let Some(peer) = overview.peers.iter().find(|peer| peer.name == host)
+            && peer.host_id != expected
+        {
+            return None;
+        }
+        self.mention_host_entry(host)
+    }
+
     /// The paired launch target's real presets, harnesses and model catalogue. `None` here
     /// means local settings; a paired host with no loaded data offers none of its own.
     pub(crate) fn launch_host_presets(&self, host: Option<&str>) -> Option<&HarnessPresetSettings> {
         match host {
-            None => Some(&self.settings.presets),
+            None => Some(self.settings.local_presets()),
             Some(host) => self
-                .mention_host_entry(host)
+                .launch_host_entry(host)
                 .and_then(|entry| entry.presets.as_ref()),
         }
     }
 
     pub(crate) fn launch_host_catalog(&self, host: Option<&str>) -> Option<&HarnessModelCatalog> {
         match host {
-            None => Some(&self.settings.catalog),
+            None => Some(self.settings.local_catalog()),
             Some(host) => self
-                .mention_host_entry(host)
+                .launch_host_entry(host)
                 .and_then(|entry| entry.catalog.as_ref()),
         }
     }
 
     pub(crate) fn launch_host_harnesses(&self, host: &str) -> Option<Vec<HarnessId>> {
-        let harnesses = self.mention_host_entry(host)?.harnesses.as_deref()?;
+        let harnesses = self.launch_host_entry(host)?.harnesses.as_deref()?;
         Some(
             HarnessId::ALL
                 .into_iter()
@@ -564,10 +601,6 @@ impl AppState {
                 })
                 .collect(),
         )
-    }
-
-    pub(crate) fn launch_target_host(&self) -> Option<String> {
-        self.active_project().and_then(|project| project.host.clone())
     }
 
     fn remove_mention_host(&mut self, host: &str) {
@@ -710,11 +743,12 @@ impl AppState {
         let Some(peers) = self.settings.hosts.as_ref().map(|h| h.peers.clone()) else {
             return;
         };
-        for scope in [&mut self.usage.host, &mut self.routines.host, &mut self.settings.host] {
+        for scope in [&mut self.usage.host, &mut self.routines.host] {
             scope.observe(&peers);
         }
         self.mention_presets_observe_hosts();
         self.ensure_mention_host_data();
+        self.refresh_launch_target_fence();
     }
 
     /// A `settings` change (pairing, renames, link changes or saved presets): pages showing a
@@ -841,6 +875,7 @@ mod tests {
         let chip = s.mention_chip(&selected.token).expect("launch chip");
         assert_eq!(chip.name, "Remote Opus");
         assert_eq!(chip.tone, ChipTone::Launch);
+        assert_eq!(chip.harness.as_deref(), Some("claude"));
 
         // A local thread keeps this host's presets.
         s.select_session("sess_rune_spike");
@@ -856,6 +891,8 @@ mod tests {
         assert_eq!(local_opus.id, "preset:preset_opus_high");
         assert_eq!(local_opus.token, "[patterm_preset:Opus deep]");
 
+        assert_eq!(s.mention_chip(&local_opus.token).unwrap().harness.as_deref(), Some("claude"));
+
         // The new-agent composer uses the chosen remote project's host.
         s.selected_project_id = Some("proj_rune".into());
         s.tab = Tab::NewConversation;
@@ -864,6 +901,7 @@ mod tests {
         s.shell.launch_prompt.anchor = 1;
         s.shell.launch_prompt.focus = 1;
         s.on_composer_changed();
+        assert!(s.mention_chip(&local_opus.token).unwrap().harness.is_none());
         let hero = s.mention_candidates();
         assert!(hero.iter().any(|c| c.id == "preset:preset_remote_opus"));
         assert!(hero.iter().any(|c| c.token == "[patterm_harness:claude]"));

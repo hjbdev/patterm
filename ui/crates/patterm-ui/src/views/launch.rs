@@ -31,9 +31,36 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
     let presets = s.launch_profiles(harness);
     let project = s.active_project();
     let project_name = project
-        .map(|p| p.name.clone())
+        .map(|p| s.display_project_name(p).to_owned())
         .unwrap_or_else(|| "No project".into());
-    let project_host = project.and_then(|p| p.host.clone());
+    let target_id = s.selected_launch_target_id().unwrap_or_default();
+    let target_options: Vec<ComboboxOption> = s
+        .active_launch_targets()
+        .into_iter()
+        .map(|target| {
+            let name = s
+                .projects
+                .iter()
+                .find(|p| p.id == target.project_id)
+                .map(|owner| s.display_project_name(owner).to_owned())
+                .unwrap_or_else(|| project_name.clone());
+            let machine = target
+                .host
+                .clone()
+                .unwrap_or_else(|| "This computer".into());
+            ComboboxOption::new(
+                target.target_project_id,
+                format!("{name} · {machine}"),
+            )
+            .detail(match &target.host {
+                Some(host) => format!("on {host}"),
+                None => "This computer".into(),
+            })
+        })
+        .collect();
+    let choose_target = |st: &mut AppState, value: &str, _: &mut rune::Tx| {
+        st.choose_launch_target(value);
+    };
 
     let harness_labels: Vec<&str> = available
         .iter()
@@ -73,16 +100,51 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
     )
     .key("launch-preset-row");
 
-    let project_id = s.selected_project_id.as_deref();
+    let worktrees = s.launch_worktrees();
     let mut wt_options = vec![ComboboxOption::new("", "No worktree").detail("Project root")];
     wt_options.extend(
-        s.worktrees
+        worktrees
             .iter()
-            .filter(|w| project_id.is_none_or(|pid| w.project_id == pid))
             .map(|w| ComboboxOption::new(w.id.clone(), w.branch.clone()).detail(w.path.clone())),
     );
     let current_wt = s.shell.launch_worktree.as_deref().unwrap_or("");
     let mut picker_layer = Vec::new();
+    let target_picker = if mobile {
+        components::searchable_select_mobile(
+            "launch-target-picker",
+            &s.shell.launch_target_combo,
+            &target_options,
+            |st: &mut AppState| &mut st.shell.launch_target_combo,
+            Some(target_id.as_str()),
+            "Target",
+            "Search launch targets…",
+            320.0,
+            Placement::BottomStart,
+            None,
+            None,
+            choose_target,
+            k,
+            &mut picker_layer,
+            s.sheet_bottom_inset(),
+        )
+    } else {
+        components::searchable_select(
+            "launch-target-picker",
+            &s.shell.launch_target_combo,
+            &target_options,
+            |st: &mut AppState| &mut st.shell.launch_target_combo,
+            Some(target_id.as_str()),
+            "Target",
+            "Search launch targets…",
+            460.0,
+            Placement::BottomStart,
+            None,
+            None,
+            choose_target,
+            k,
+            &mut picker_layer,
+        )
+    };
     let choose_worktree = |st: &mut AppState, val: &str, _: &mut rune::Tx| {
         st.shell.launch_worktree = (!val.is_empty()).then(|| val.to_owned());
     };
@@ -128,22 +190,11 @@ pub fn mount_new_agent(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>)
         .w_full()
         .gap(12.0)
         .child(
-            row()
+            col()
                 .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(match project {
-                    Some(p) => components::project_logo(s, p, 22.0),
-                    None => components::avatar_tile(&project_name, 22.0),
-                })
-                .child(
-                    text(project_name)
-                        .font(ty::compact_125())
-                        .color(c.text_soft)
-                        .truncate(),
-                )
-                .children(project_host.map(|h| components::host_badge(&h))),
+                .gap(6.0)
+                .child(forms::field_label("Target"))
+                .child(target_picker),
         )
         .child(
             col()

@@ -605,13 +605,15 @@ struct Traced {
     error: Option<String>,
 }
 
-/// A figure `html_render` stored during a run. The run's result lists
-/// them, latest per id, and the replies inside it keep no hash, so pages
-/// never travel back through the agent's context.
+/// A figure rendered during a run (`html_render` or native `figure_render`).
+/// The run's result lists them, latest per id, and the replies inside it keep
+/// no hash, so pages never travel back through the agent's context.
 #[derive(Serialize)]
 struct FigureRef {
     id: String,
     sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
 }
 
 /// What a run's calls leave behind for its result.
@@ -1147,8 +1149,10 @@ async fn run_tool(
     });
     match outcome {
         Ok(mut value) => {
-            if name == "html_render" {
-                take_figure(&mut value, &mut run.figures);
+            match name {
+                "html_render" => take_figure(&mut value, &mut run.figures, None),
+                "figure_render" => take_figure(&mut value, &mut run.figures, Some("native")),
+                _ => {}
             }
             drop(run);
             take_images(&mut value, &images);
@@ -1160,7 +1164,7 @@ async fn run_tool(
 
 /// Moves a rendered figure's hash from `html_render`'s reply into the
 /// run's figures, replacing an earlier one with the same id.
-fn take_figure(reply: &mut Value, figures: &mut Vec<FigureRef>) {
+fn take_figure(reply: &mut Value, figures: &mut Vec<FigureRef>, kind: Option<&'static str>) {
     let Some(fields) = reply.as_object_mut() else {
         return;
     };
@@ -1182,6 +1186,7 @@ fn take_figure(reply: &mut Value, figures: &mut Vec<FigureRef>) {
         figures.push(FigureRef {
             id: id.to_owned(),
             sha256,
+            kind,
         });
     }
     fields.remove("sha256");

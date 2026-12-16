@@ -163,6 +163,24 @@ pub const ROUTES: &[Route] = &[
     ),
     route("GET", "/api/figure-templates/page", "figure_template_page"),
     route("GET", "/api/figures/{sha256}", "figure_get"),
+    // Native Rune figures, reached by `?host=` too so paired transcripts draw
+    // their stored pages and template versions from the owning host.
+    route(
+        "GET",
+        "/api/settings/native-figure-templates",
+        "settings_native_figure_templates",
+    ),
+    route(
+        "GET",
+        "/api/native-figure-templates/page",
+        "native_figure_template_page",
+    ),
+    route(
+        "GET",
+        "/api/native-figure-templates/example",
+        "native_figure_template_example",
+    ),
+    route("GET", "/api/native-figures/{sha256}", "native_figure_get"),
     // BROWSER_TOOLS via patterm:mcp:call: the hidden integrated_image tool,
     // with `sha256` in ID_KEYS. Stored transcript images and a figure's
     // images (the Rust browser reads both here), at most 10 MiB, so the

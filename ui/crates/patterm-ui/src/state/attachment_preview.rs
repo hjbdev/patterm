@@ -21,7 +21,7 @@ pub(crate) const THUMBNAIL_PT: f32 = 44.0;
 /// Decode at 2× for sharp HiDPI tiles; the bounded output stays tiny.
 const THUMBNAIL_SCALE: f32 = 2.0;
 
-/// Encoded images larger than this are not previewed. The server caps non-video uploads at
+/// Encoded images larger than this are not previewed. The server caps image uploads at
 /// 10 MiB anyway; pasted clipboard images use the same bound.
 const MAX_THUMBNAIL_BYTES: u64 = 10 * 1024 * 1024;
 

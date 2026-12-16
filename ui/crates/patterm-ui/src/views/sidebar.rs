@@ -129,6 +129,8 @@ fn resize_drag(st: &mut AppState, d: &mut Drag, tx: &mut Tx, window_w: f32) {
                 }
             } else if d.clicks >= 2 && d.dx.abs() < 4.0 {
                 st.set_sidebar_width(sz::SIDEBAR_W, window_w);
+            } else if dragging {
+                st.remember_sidebar_width();
             }
         }
     }
@@ -559,7 +561,6 @@ fn logo_dialog(
             gallery
         });
     }
-    #[cfg(target_arch = "wasm32")]
     {
         body = body.child(
             row()
@@ -622,7 +623,7 @@ fn snooze_dialog(
     let now = crate::state::shell::project_now();
     let one_hour = jiff::Timestamp::from_second(now.as_second() + 3_600).ok();
     let four_hours = jiff::Timestamp::from_second(now.as_second() + 4 * 3_600).ok();
-    let next_workday = next_workday_start(&s.settings.notifications.workday_start);
+    let next_workday = next_workday_start(&s.settings.local_notifications().workday_start);
     let choice = |key: &'static str, label: &'static str, until: jiff::Timestamp| {
         row()
             .key(key)
@@ -3234,6 +3235,8 @@ mod tests {
                 path: "/srv/close".into(),
                 kind: ProjectKind::Workspace,
                 host: None,
+                host_id: None,
+                remotes: Vec::new(),
                 logo: None,
             });
             state.selected_project_id = Some("proj_close".into());
@@ -3365,6 +3368,8 @@ mod tests {
             path: "/srv/close".into(),
             kind: ProjectKind::Workspace,
             host: None,
+            host_id: None,
+            remotes: Vec::new(),
             logo: None,
         });
         state.selected_project_id = Some("proj_close".into());
@@ -3438,6 +3443,8 @@ mod tests {
             path: "/srv/close".into(),
             kind: ProjectKind::Workspace,
             host: None,
+            host_id: None,
+            remotes: Vec::new(),
             logo: None,
         });
         state.selected_project_id = Some("proj_close".into());

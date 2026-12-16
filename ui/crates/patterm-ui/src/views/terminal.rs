@@ -362,6 +362,10 @@ pub(crate) fn handle_terminal_key(
                 return;
             }
             let text = content.text();
+            if st.mcp_intercept_callback_paste(text) {
+                tx.instant();
+                return;
+            }
             if !text.is_empty() {
                 st.send_terminal_paste(text);
             } else {
@@ -591,5 +595,65 @@ fn with_alt(ev: &KeyEvent, text: String) -> String {
         format!("\x1b{text}")
     } else {
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, KeyEvent, Mods, Runtime};
+    use crate::state::{ConnState, MobileScreen, Tab};
+
+    fn settle(rt: &mut Runtime<AppState>) {
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn mcp_callback_paste_never_reaches_the_terminal() {
+        let mut state = AppState::demo();
+        state.tab = Tab::Terminal;
+        state.mobile_screen = MobileScreen::Detail;
+        state.conn = ConnState::Live;
+        let mut rt = Runtime::new(
+            state,
+            crate::views::view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        settle(&mut rt);
+        let clipboard = rune::clipboard::memory();
+        rt.use_clipboard(&clipboard);
+        let canvas = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("term-canvas") && !e.exiting)
+            .expect("terminal canvas");
+        let [x, y, w, h] = canvas.target;
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        settle(&mut rt);
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+        settle(&mut rt);
+
+        let callback = "http://localhost:61234/callback?state=s1&code=terminal-secret";
+        clipboard.set_text(callback);
+        rt.key(KeyEvent {
+            key: Key::Command('v'),
+            mods: Mods { ctrl: true, ..Mods::default() },
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.settings.mcp.pending_callback_pastes.len(), 1);
+
+        // Ordinary terminal clipboard text stays an ordinary paste, not a callback.
+        clipboard.set_text("echo ordinary");
+        rt.key(KeyEvent {
+            key: Key::Command('v'),
+            mods: Mods { ctrl: true, ..Mods::default() },
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.settings.mcp.pending_callback_pastes.len(), 1);
+        assert!(rt.state.shell.feedback.is_none());
     }
 }

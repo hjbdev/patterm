@@ -16,6 +16,9 @@ pub(super) fn bar(s: &AppState, k: &Kit) -> El {
         .placeholder("Type or paste, then Enter")
         .spellcheck(false)
         .width(None)
+        .on_input_paste(|st: &mut AppState, content, _| {
+            st.mcp_intercept_callback_paste(content.text())
+        })
         .on_edit(|st: &mut AppState| &mut st.terminal_grid.ui.line)
         .on_submit(move |st: &mut AppState, _| {
             if st.terminal_controlling && st.terminal_subscribe_seq == subscription {

@@ -7,29 +7,41 @@
 //! - a "Search settings" field atop the rail that filters its sections by title, group and
 //!   keywords and stacks the matching pages, as `SettingsPage.vue` does.
 
-use patterm_protocol::bots::ASSISTANT_BOT_ID;
-use patterm_protocol::harnesses::{HarnessId, HarnessStatus};
-use patterm_protocol::mcp_servers::{McpDelivery, McpTransport};
+mod history;
+mod usage;
+pub mod figures;
+
+
+use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::notifications::{DeliveryLevel, NotificationUrgency};
 use patterm_protocol::settings::{DiffViewer, TerminalFontPreset, UiFontPreset};
 use patterm_protocol::status_labels::StatusLabelColor;
+use patterm_protocol::updates::UpdateStatus;
 use rune::{Color, Cx, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Badge, BadgeVariant, ComboboxOption, Kit, Placement, TextArea, TextInput};
 
 use crate::components::{self, forms};
 use crate::ds::{self, faces, icons, r, status_label_palette, sz, ty};
-use patterm_protocol::auto_summaries::{SUMMARY_INTERVALS, SummaryProvider};
 use rune::{Key, KeyEvent, Tx};
 
 use crate::state::hosts::HostList;
 use crate::state::settings::{
-    BotScope, CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, CUSTOM_MODEL, IDLE_COMPACTION_HARNESSES,
-    LICENCE_TEXT, McpKind, McpTestState, NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm,
+    CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, IDLE_COMPACTION_HARNESSES,
+    LICENCE_TEXT, NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm,
     SettingsSection, TERMINAL_FONTS, UI_FONTS, bounded_value, harness_label, idle_compaction_on,
-    idle_minutes_for, patterm_version, purview_label, remote_mode_label, sections_for_host,
-    source_level, tailscale_url, wire_name,
+    idle_minutes_for, sections_for_host, source_level,
+    wire_name,
 };
 use crate::state::{AppState, ConnState, StatusLabelEntry};
+
+mod telemetry;
+mod updates;
+mod notifications;
+mod access;
+mod mcp;
+mod bots;
+mod presets;
+mod summaries;
 
 /// Desktop section rail width (`sm:w-56`, including its `pr-5` and right border).
 const NAV_W: f32 = 224.0;
@@ -84,6 +96,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                 .child(col().w_full().px(16.0).pt(4.0).pb(40.0).child(panel(
                     s,
                     s.settings.section,
+                    cx,
                     k,
                     fit,
                     layer,
@@ -117,9 +130,9 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool, layer: &
                                 .min_w(0.0)
                                 .max_w(PANEL_MAX_W)
                                 .child(if s.settings.searching() {
-                                    search_results(s, k, fit, layer)
+                                    search_results(s, cx, k, fit, layer)
                                 } else {
-                                    panel(s, s.settings.section, k, fit, layer)
+                                    panel(s, s.settings.section, cx, k, fit, layer)
                                 }),
                         ),
                 ),
@@ -153,7 +166,13 @@ fn slash_focuses_search(st: &mut AppState, ev: &KeyEvent, _: &mut Tx) -> bool {
 }
 
 /// Every matching page stacked, or a no-results note (`SettingsPage.vue` search mode).
-fn search_results(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
+fn search_results(
+    s: &AppState,
+    cx: &Cx<AppState>,
+    k: &Kit,
+    fit: Fit,
+    layer: &mut Vec<El>,
+) -> El {
     let c = ds::c();
     let hits = shown_sections(s);
     if hits.is_empty() {
@@ -185,7 +204,7 @@ fn search_results(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
         .gap(48.0)
         .children(
             hits.into_iter()
-                .map(|section| panel(s, section, k, fit, layer)),
+                .map(|section| panel(s, section, cx, k, fit, layer)),
         )
 }
 
@@ -200,6 +219,7 @@ fn search_field(s: &AppState, k: &Kit) -> El {
         .width(None)
         .height(32.0)
         .on_edit(|st: &mut AppState| &mut st.settings.search)
+        .on_change(|st: &mut AppState, _| st.settings_search_changed())
         .on_key(|st: &mut AppState, ev: &KeyEvent, _| {
             if ev.key == Key::Escape && !st.settings.search.text.is_empty() {
                 st.settings_clear_search();
@@ -394,11 +414,15 @@ fn section_icon(section: SettingsSection) -> &'static rune::Icon {
         SettingsSection::AutoSummaries => &icons::SCROLL_TEXT,
         SettingsSection::IdleCompaction => &icons::MINIMIZE_2,
         SettingsSection::StatusLabels => &icons::TAG,
+        SettingsSection::Figures => &icons::CHART_COLUMN,
         SettingsSection::Notifications => &icons::BELL,
+        SettingsSection::History => &icons::HISTORY,
+        SettingsSection::Usage => &icons::GAUGE,
         SettingsSection::McpServers => &icons::PLUG,
         SettingsSection::Hosts => &icons::SERVER,
         SettingsSection::RemoteAccess => &icons::KEY_ROUND,
         SettingsSection::About => &icons::INFO,
+        SettingsSection::Telemetry => &icons::ACTIVITY,
     }
 }
 
@@ -477,14 +501,28 @@ fn nav_hint(s: &AppState, section: SettingsSection) -> Option<String> {
     match section {
         SettingsSection::StatusLabels if !st.labels.is_empty() => Some(st.labels.len().to_string()),
         SettingsSection::Bots if !st.bots.is_empty() => Some(st.bots.len().to_string()),
-        SettingsSection::McpServers if !st.mcp_servers.is_empty() => {
-            Some(st.mcp_servers.len().to_string())
+        SettingsSection::McpServers if !st.mcp.servers.is_empty() => {
+            Some(st.mcp.servers.len().to_string())
         }
         SettingsSection::Hosts => st
             .hosts
             .as_ref()
             .filter(|h| !h.peers.is_empty())
             .map(|h| h.peers.len().to_string()),
+        SettingsSection::About
+            if st.host.selected().is_none()
+                && st
+                    .updates
+                    .state
+                    .as_ref()
+                    .is_some_and(|state| state.status == UpdateStatus::Available) =>
+        {
+            Some("Update".into())
+        }
+        SettingsSection::RemoteAccess => st
+            .access
+            .nav_hint(st.remote.as_ref())
+            .map(str::to_owned),
         _ => None,
     }
 }
@@ -546,8 +584,20 @@ const TERMINAL_DESCRIPTION: &str = "Fonts are bundled with Patterm. A browser ca
 
 // ── Panel primitives ──────────────────────────────────────────────────────
 
-fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
+fn panel(s: &AppState, section: SettingsSection, cx: &Cx<AppState>, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> El {
+    if let Some(host) = s.settings.host.selected()
+        && !s.host_connected(HostList::Connected, host)
+    {
+        return settings_panel(section, section.label(), &format!("{host} is offline. Reconnect to edit these settings."), None, None, vec![], fit);
+    }
+    if section == SettingsSection::Notifications {
+        return notifications::panel(s, k, fit);
+    }
+    if section == SettingsSection::Bots {
+        return bots::panel(s, k, fit, layer);
+    }
     let (title, description, actions, sections): (&str, &str, Option<El>, Vec<El>) = match section {
+        SettingsSection::Bots => unreachable!("handled above"),
         SettingsSection::LookAndFeel => (
             "Look & feel",
             "Workspace projects, the interface font and diff review. Changes apply as soon as you make them.",
@@ -570,7 +620,7 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
             "Auto-summaries",
             "Conversation recaps that retain earlier goals and decisions, without interrupting the agent.",
             None,
-            summary_sections(s, k, fit),
+            summaries::summary_sections(s, k, fit, layer),
         ),
         SettingsSection::IdleCompaction => (
             "Idle compaction",
@@ -582,7 +632,7 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
             "Remote access",
             "Who can open Patterm in a browser. Only your account on this machine can connect; other accounts here are refused.",
             None,
-            remote_sections(s, fit),
+            access::remote_sections(s, fit, k, layer),
         ),
         SettingsSection::StatusLabels => (
             "Status labels",
@@ -590,16 +640,11 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
             None,
             label_sections(s, k, fit),
         ),
-        SettingsSection::Bots => (
-            "Bots",
-            "Persistent agents with a face. Each runs a harness with its own model, keeps one conversation, and works in the projects you let it reach.",
-            Some(forms::compact_outline_button(
-                "Add bot",
-                false,
-                |st: &mut AppState| st.settings_add_bot(),
-                k,
-            )),
-            bot_sections(s, k, fit),
+        SettingsSection::Figures => (
+            "Figures",
+            "Agents can show charts, tables, diagrams, mockups, and questions in their replies as native figures, with figure_render. Each figure runs in a sandboxed VM that cannot reach Patterm or your files. Legacy HTML pages from html_render stay available in the web client.",
+            None,
+            figures::figure_sections(s, cx, k, fit),
         ),
         SettingsSection::Harnesses => (
             "Harnesses",
@@ -617,24 +662,19 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
                 )
                 .key("settings-models-refresh"),
             ),
-            harness_sections(s, k, fit),
+            presets::harness_sections(s, k, fit),
         ),
         SettingsSection::McpServers => (
             "MCP servers",
-            "External tools agents can reach. Harnesses without their own code mode call them through Patterm's execute namespaces.",
-            Some(forms::compact_outline_button(
-                "Add server",
-                false,
-                |st: &mut AppState| st.settings_add_mcp(),
-                k,
-            )),
-            mcp_sections(s, k, fit),
+            "Servers added here are given to every agent Patterm starts, in addition to the agents’ own configuration. Changes apply to agents started afterwards.",
+            mcp::panel_actions(s, k),
+            mcp::sections(s, k, fit),
         ),
         SettingsSection::Hosts => (
             "Hosts",
-            "Paired hosts share agents across machines in linked projects.",
-            None,
-            host_sections(s, fit, k, layer),
+            "Pair Patterm on another machine to see all of its projects and agents here. Optionally link matching repositories to combine them into one project and let agents message across machines.",
+            access::host_actions(s, k),
+            access::host_sections(s, fit, k, layer),
         ),
         SettingsSection::Notifications => (
             "Notifications",
@@ -642,22 +682,42 @@ fn panel(s: &AppState, section: SettingsSection, k: &Kit, fit: Fit, layer: &mut 
             None,
             notification_sections(s, k, fit),
         ),
+        SettingsSection::History => (
+            "Conversation history",
+            "Patterm imports conversations from every agent CLI it finds on this host, so you can search and resume them. New conversations import automatically.",
+            None,
+            history::sections(s, k, fit, layer),
+            ),
+        SettingsSection::Usage => (
+            "Usage",
+            "What each subscription costs, so the Usage page can compare it with what its quota buys at API prices. Leave a price empty to skip that comparison.",
+            None,
+            usage::sections(s, k, fit),
+        ),
         SettingsSection::About => (
             "About",
-            "Version and licences. This page works offline.",
+            "Version, updates and licences. This page works offline.",
             None,
             about_sections(s, k, fit),
         ),
+        SettingsSection::Telemetry => (
+            "Usage telemetry",
+            telemetry::DESCRIPTION,
+            None,
+            telemetry::sections(s, k, fit),
+        ),
     };
-    settings_panel(
-        section,
-        title,
-        description,
-        actions,
-        s.settings.error.clone(),
-        sections,
-        fit,
-    )
+    let error = match section {
+        SettingsSection::About => s
+            .settings
+            .updates
+            .error
+            .clone()
+            .or_else(|| s.settings.error.clone()),
+        SettingsSection::Telemetry => s.settings.telemetry.error.clone(),
+        _ => s.settings.error.clone(),
+    };
+    settings_panel(section, title, description, actions, error, sections, fit)
 }
 
 /// `SettingsPanel.vue`: title + description header (`border-b white/6 pb-5`), then sections
@@ -714,7 +774,15 @@ fn settings_panel(
                 .pb(20.0)
                 .gap(8.0)
                 .child(head)
-                .children(error.map(|e| text(e).font(ty::caption()).color(c.danger).wrap())),
+                .children(
+                    error.map(|e| {
+                        text(e)
+                            .role("alert")
+                            .font(ty::caption())
+                            .color(c.danger)
+                            .wrap()
+                    }),
+                ),
         )
         .child(divider());
     let count = sections.len();
@@ -1119,6 +1187,7 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
                 )
                 .on_edit(|st: &mut AppState| &mut st.settings.ui_font_custom)
                 .on_submit(|st: &mut AppState, _| st.settings_sync_custom_fonts(true))
+                .on_blur(|st: &mut AppState, _| st.settings_sync_custom_fonts(true))
                 .build(k)
                 .key("settings-ui-font-custom")
                 .max_w(384.0),
@@ -1303,6 +1372,7 @@ fn terminal_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Ve
                 )
                 .on_edit(|st: &mut AppState| &mut st.settings.terminal_font_custom)
                 .on_submit(|st: &mut AppState, _| st.settings_sync_custom_fonts(true))
+                .on_blur(|st: &mut AppState, _| st.settings_sync_custom_fonts(true))
                 .build(k)
                 .key("settings-terminal-font-custom")
                 .max_w(384.0),
@@ -1388,6 +1458,24 @@ fn terminal_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Ve
 
 // ── Conversations ─────────────────────────────────────────────────────────
 
+fn conversation_preview(s: &AppState, fit: Fit) -> El {
+    let c = ds::c();
+    let size = s.conversation_size(fit.mobile);
+    let scale = if fit.roomy { 0.4 } else { 0.3 };
+    let width = s.conversation_width();
+    let media = s.conversation_breakout_width().unwrap_or(width);
+    col()
+        .key("settings-conversation-preview")
+        .w_full().items_center().padding(12.0).gap(8.0).radius(r::LG).fill(c.row_hover)
+        .child(col().w_full().max_w(width.min(1600.0) * scale)
+            .child(text("The tests passed. Here’s the change in response time.")
+                .font(rune::TextStyle::new(size, 400.0).lh(size * 1.5)).color(c.primary).wrap()))
+        .child(row().w_full().max_w(media.min(1600.0) * scale)
+            .padding(8.0).gap(12.0).radius(r::LG).fill(c.surface)
+            .child(text("Before   84 ms").font(ty::mono_xs()).color(c.text_muted))
+            .child(text("After   32 ms").font(ty::mono_xs()).color(c.primary)))
+}
+
 fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     let a = &s.settings.appearance;
     let phone = fit.mobile;
@@ -1433,11 +1521,14 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             fit,
         ));
     }
-    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
     {
         sizes = sizes.child(settings_row(
             "Prefetch conversations",
-            Some(if cfg!(target_os = "android") { "Automatic reads ahead on unmetered connections. Never disables read-ahead. Recently opened threads still keep an encrypted preview for up to 24 hours." } else { "Read ahead on focus or when idle. Never also clears this tab’s saved text previews." }.into()),
+            Some(if cfg!(target_os = "android") { "Automatic reads ahead on unmetered connections. Never disables read-ahead. Recently opened threads still keep an encrypted preview for up to 24 hours." } else if cfg!(target_arch = "wasm32") {
+                "Read ahead on focus or when idle. Never also clears this tab’s saved text previews."
+            } else {
+                "Automatic reads ahead on a local server. Always also allows remote servers. Never clears prefetched previews and stops read-ahead."
+            }.into()),
             forms::segmented(
                 &["Automatic", "Always", "Never"],
                 None,
@@ -1534,6 +1625,7 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 true,
                 fit,
             ))
+            .child(conversation_preview(s, fit))
             .child(settings_row(
                 "Import notices",
                 Some("Show a notice when Patterm can’t import a conversation from an agent CLI.".into()),
@@ -1626,668 +1718,6 @@ fn label_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     )]
 }
 
-// ── Bots ──────────────────────────────────────────────────────────────────
-
-fn bot_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
-    let c = ds::c();
-    let st = &s.settings;
-    let items: Vec<El> = st
-        .bots
-        .iter()
-        .map(|bot| {
-            let assistant = bot.id == ASSISTANT_BOT_ID;
-            let title = row()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(components::avatar_tile(&bot.name, 22.0))
-                .child(item_title(bot.name.clone()))
-                .children(assistant.then(|| subtle_badge("Built in", k)))
-                .children((!bot.enabled).then(|| {
-                    text("Off")
-                        .font(ty::caption())
-                        .color(c.text_muted_80)
-                        .single_line()
-                }));
-            let mut meta = harness_label(bot.harness).to_owned();
-            if let Some(m) = &bot.model {
-                meta.push_str(" · ");
-                meta.push_str(m);
-            }
-            meta.push_str(" · ");
-            meta.push_str(&purview_label(&bot.purview));
-            let edit_id = bot.id.clone();
-            let toggle_id = bot.id.clone();
-            settings_item(
-                format!("settings-bot-{}", bot.id),
-                title,
-                Some(meta),
-                vec![forms::xs_ghost_button(
-                    "Edit",
-                    move |st: &mut AppState| st.settings_edit_bot(&edit_id),
-                    k,
-                )],
-                Some(forms::switch_only(
-                    bot.enabled,
-                    format!("Run {}", bot.name),
-                    move |st: &mut AppState| st.settings_toggle_bot(&toggle_id),
-                    k,
-                )),
-                fit,
-            )
-        })
-        .collect();
-    let mut out = vec![settings_section(
-        "bots",
-        "Bots",
-        Some(
-            "Turned off, a bot stops and hides until you turn it back on. The assistant reaches every project.",
-        ),
-        None,
-        settings_list("bots", items, "No bots yet."),
-        fit,
-    )];
-    if !st.remote_bots.is_empty() {
-        let remote: Vec<El> = st
-            .remote_bots
-            .iter()
-            .map(|bot| {
-                let title = row()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(components::avatar_tile(&bot.name, 22.0))
-                    .child(item_title(bot.name.clone()))
-                    .children(bot.host.as_deref().map(components::host_badge));
-                settings_item(
-                    format!("settings-remote-bot-{}", bot.id),
-                    title,
-                    Some(format!(
-                        "{} · set up on its host",
-                        harness_label(bot.harness)
-                    )),
-                    Vec::new(),
-                    None,
-                    fit,
-                )
-            })
-            .collect();
-        out.push(settings_section(
-            "remote-bots",
-            "Paired hosts",
-            Some("Bots on paired hosts, listed here but set up there."),
-            None,
-            settings_list("remote-bots", remote, ""),
-            fit,
-        ));
-    }
-    out
-}
-
-// ── Harnesses & presets ───────────────────────────────────────────────────
-
-fn harness_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
-    let c = ds::c();
-    let st = &s.settings;
-    let installed: Vec<El> = st
-        .harnesses
-        .iter()
-        .map(|h| {
-            let (status, tone) = match h.status {
-                HarnessStatus::Available => ("Available", c.success),
-                HarnessStatus::Missing => ("Not found", c.text_muted),
-                HarnessStatus::Broken => ("Won't run", c.danger),
-            };
-            let title = row()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(icon(icons::harness_icon(h.harness.as_str()), 14.0).color(c.text_soft))
-                .child(item_title(harness_label(h.harness).to_owned()))
-                .children(h.version.clone().map(|v| {
-                    text(v)
-                        .font(ty::mono_xs())
-                        .color(c.text_muted)
-                        .single_line()
-                }));
-            let status_el = row()
-                .gap(6.0)
-                .center_y()
-                .child(el().w(6.0).h(6.0).radius(3.0).fill(tone))
-                .child(
-                    text(status)
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .single_line(),
-                );
-            settings_item(
-                format!("settings-harness-{}", h.harness.as_str()),
-                title,
-                Some(if h.executable_path.is_empty() {
-                    "Not on PATH".into()
-                } else {
-                    h.executable_path.clone()
-                }),
-                Vec::new(),
-                Some(status_el),
-                fit,
-            )
-        })
-        .collect();
-
-    let mut out = vec![settings_section(
-        "installed",
-        "Installed",
-        Some("Found by scanning PATH when Patterm starts."),
-        None,
-        settings_list("harnesses", installed, "No harnesses found yet."),
-        fit,
-    )];
-
-    for harness in HarnessId::ALL {
-        let default_id = st.presets.default_preset_id_by_harness.get(harness);
-        let items: Vec<El> = st
-            .presets
-            .presets
-            .iter()
-            .filter(|p| p.harness == harness)
-            .map(|p| {
-                let is_default = default_id == Some(p.id.as_str());
-                let title = row()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(item_title(p.name.clone()))
-                    .children(is_default.then(|| subtle_badge("Default", k)));
-                let meta = st.preset_summary(p);
-                let name = p.name.clone();
-                let (edit_id, def_id, del_id) = (p.id.clone(), p.id.clone(), p.id.clone());
-                let mut actions = vec![forms::xs_ghost_button(
-                    "Edit",
-                    move |st: &mut AppState| st.settings_edit_preset(&edit_id),
-                    k,
-                )];
-                if !is_default {
-                    actions.push(forms::xs_ghost_button(
-                        "Make default",
-                        move |st: &mut AppState| st.settings_make_default_preset(&def_id),
-                        k,
-                    ));
-                }
-                actions.push(forms::xs_ghost_danger_button(
-                    "Delete",
-                    move |st: &mut AppState| st.settings_ask(SettingsConfirm::DeletePreset {
-                        id: del_id.clone(), name: name.clone(),
-                    }),
-                ));
-                settings_item(
-                    format!("settings-preset-{}", p.id),
-                    title,
-                    Some(meta),
-                    actions,
-                    None,
-                    fit,
-                )
-            })
-            .collect();
-        if items.is_empty() && st.presets.presets.is_empty() {
-            continue;
-        }
-        let add = forms::xs_secondary_button(
-            "Add preset",
-            false,
-            move |st: &mut AppState| st.settings_add_preset(harness),
-            k,
-        );
-        let description = format!(
-            "Model presets the launch menu offers. {}",
-            st.catalog_line(harness)
-        );
-        out.push(settings_section(
-            harness.as_str(),
-            harness_label(harness),
-            Some(description.as_str()),
-            Some(add),
-            settings_list(
-                &format!("presets-{}", harness.as_str()),
-                items,
-                "No presets. Agents launch with the CLI's own settings.",
-            ),
-            fit,
-        ));
-    }
-    out
-}
-
-// ── MCP servers ───────────────────────────────────────────────────────────
-
-fn mcp_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
-    let items: Vec<El> = s
-        .settings
-        .mcp_servers
-        .iter()
-        .map(|srv| {
-            let (kind, target) = match &srv.transport {
-                McpTransport::Stdio { command, args, .. } => (
-                    "stdio",
-                    std::iter::once(command.as_str())
-                        .chain(args.iter().map(String::as_str))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                ),
-                McpTransport::Http { url, .. } => ("http", url.clone()),
-            };
-            let delivery = match srv.delivery {
-                McpDelivery::Codemode => "code mode",
-                McpDelivery::Direct => "direct",
-            };
-            let title = row()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(item_title(srv.name.clone()))
-                .child(subtle_badge(kind, k))
-                .child(subtle_badge(delivery, k))
-                .children(srv.sign_in.as_ref().map(|si| {
-                    subtle_badge(
-                        if si.signed_in {
-                            "Signed in"
-                        } else {
-                            "Signed out"
-                        },
-                        k,
-                    )
-                }));
-            let (toggle_id, rm_id, rm_name) = (srv.id.clone(), srv.id.clone(), srv.name.clone());
-            let test_id = srv.id.clone();
-            let test = s.settings.mcp_tests.get(&srv.id);
-            let testing = matches!(test, Some(McpTestState::Running));
-            // `McpServerSettings.vue`: `N tools` muted, or the error in red, tools on hover.
-            let result = test.and_then(|t| t.summary()).map(|(ok, line)| {
-                let mut el = text(line)
-                    .key(format!("settings-mcp-test-result-{}", srv.id))
-                    .font(ty::caption())
-                    .color(if ok {
-                        ds::c().text_muted
-                    } else {
-                        ds::c().danger
-                    })
-                    .min_w(0.0)
-                    .truncate();
-                if let Some(hover) = test.and_then(McpTestState::title).filter(|t| !t.is_empty()) {
-                    el = el.help(hover);
-                }
-                el
-            });
-            let title = col().min_w(0.0).gap(2.0).child(title).children(result);
-            settings_item(
-                format!("settings-mcp-{}", srv.id),
-                title,
-                Some(target),
-                vec![
-                    forms::xs_ghost_button(
-                        if testing { "Testing…" } else { "Test" },
-                        move |st: &mut AppState| st.settings_test_mcp(&test_id),
-                        k,
-                    )
-                    .key(format!("settings-mcp-test-{}", srv.id)),
-                    forms::xs_ghost_danger_button("Remove", move |st: &mut AppState| {
-                        let pin = st.settings.host.pin();
-                        st.settings_ask(SettingsConfirm::RemoveMcp {
-                            id: rm_id.clone(),
-                            name: rm_name.clone(),
-                            pin,
-                        })
-                    }),
-                ],
-                Some(forms::switch_only(
-                    srv.enabled,
-                    format!("Enable {}", srv.name),
-                    move |st: &mut AppState| st.settings_toggle_mcp(&toggle_id),
-                    k,
-                )),
-                fit,
-            )
-        })
-        .collect();
-    vec![settings_section(
-        "servers",
-        "Servers",
-        Some("Turned off, a server stays saved but no agent can reach it."),
-        None,
-        settings_list(
-            "mcp",
-            items,
-            "No MCP servers. Add one, or import them from your harnesses.",
-        ),
-        fit,
-    )]
-}
-
-// ── Hosts & access ────────────────────────────────────────────────────────
-
-fn host_sections(s: &AppState, fit: Fit, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
-    let c = ds::c();
-    let Some(h) = s.settings.hosts.as_ref() else {
-        return vec![settings_section(
-            "hosts",
-            "Paired hosts",
-            None,
-            None,
-            settings_list(
-                "hosts",
-                Vec::new(),
-                "Host details load when Patterm is connected.",
-            ),
-            fit,
-        )];
-    };
-    let peers: Vec<El> = h
-        .peers
-        .iter()
-        .map(|p| {
-            super::host_edit::peer_item(s, h, p, fit.roomy, fit.mobile, k, layer)
-        })
-        .collect();
-
-    let this_host = col()
-        .w_full()
-        .gap(20.0)
-        .child(settings_row(
-            "Name",
-            Some("How paired hosts and host badges show this machine.".into()),
-            text(h.identity.name.clone())
-                .font(ty::mono())
-                .color(c.primary)
-                .single_line(),
-            false,
-            fit,
-        ))
-        .child(settings_row(
-            "Pairing",
-            Some(h.pairing_blocked.clone().unwrap_or_else(|| {
-                if h.accepts_pairing {
-                    "This host can show a pairing code for another host to enter.".into()
-                } else {
-                    "Pairing is unavailable on this host.".into()
-                }
-            })),
-            status_text(if h.accepts_pairing && h.pairing_blocked.is_none() {
-                "Ready"
-            } else {
-                "Unavailable"
-            }),
-            false,
-            fit,
-        ));
-
-    vec![
-        settings_section("this-host", "This host", None, None, this_host, fit),
-        settings_section(
-            "peers",
-            "Paired hosts",
-            Some(
-                "Agents on a paired host show in linked projects. Unpairing removes the link on both hosts.",
-            ),
-            None,
-            settings_list("peers", peers, "No paired hosts."),
-            fit,
-        ),
-    ]
-}
-
-// ── Remote access ─────────────────────────────────────────────────────────
-
-fn remote_sections(s: &AppState, fit: Fit) -> Vec<El> {
-    let c = ds::c();
-    let Some(view) = s.settings.remote.as_ref() else {
-        return vec![settings_section(
-            "access-reach",
-            "Reach",
-            Some("Where browsers can open Patterm from."),
-            None,
-            settings_list(
-                "remote",
-                Vec::new(),
-                "Remote access loads when Patterm is connected.",
-            ),
-            fit,
-        )];
-    };
-    let mode = view.running.mode;
-    let mode_desc = match mode {
-        patterm_protocol::remote::RemoteAccessMode::Local => "Only browsers on this machine.",
-        patterm_protocol::remote::RemoteAccessMode::Tailscale => {
-            "Your devices on your tailnet, through Tailscale Serve. Funnel is always refused."
-        }
-        patterm_protocol::remote::RemoteAccessMode::Network => {
-            "Browsers on a network this machine is on. The connection is not encrypted."
-        }
-    };
-    let mut reach = col().w_full().gap(20.0).child(settings_row(
-        "Open from",
-        Some(mode_desc.into()),
-        status_text(remote_mode_label(mode)).key("settings-remote-mode"),
-        false,
-        fit,
-    ));
-    if let Some(url) = tailscale_url(view) {
-        reach = reach.child(settings_row(
-            "Address",
-            Some("Patterm adds only its own route to Tailscale Serve.".into()),
-            text(url)
-                .key("settings-remote-url")
-                .font(ty::mono())
-                .color(c.primary)
-                .min_w(0.0)
-                .truncate(),
-            false,
-            fit,
-        ));
-    } else if let patterm_protocol::remote::TailscaleView::Unavailable { error } = &view.tailscale {
-        if mode == patterm_protocol::remote::RemoteAccessMode::Tailscale {
-            reach = reach.child(
-                text(error.clone())
-                    .font(ty::caption())
-                    .color(c.warning)
-                    .wrap(),
-            );
-        }
-    }
-    if mode != patterm_protocol::remote::RemoteAccessMode::Tailscale {
-        reach = reach.child(settings_row(
-            "Origin",
-            Some("The address this server answers on now.".into()),
-            text(view.running.origin.clone())
-                .font(ty::mono())
-                .color(c.primary)
-                .min_w(0.0)
-                .truncate(),
-            false,
-            fit,
-        ));
-    }
-    for warning in &view.running.warnings {
-        reach = reach.child(
-            text(warning.clone())
-                .font(ty::caption())
-                .color(c.warning)
-                .wrap(),
-        );
-    }
-    let password = settings_row(
-        "Password",
-        Some(if view.password_set {
-            "Set. Changing or removing it signs out every browser.".into()
-        } else {
-            "Not set. Anyone who can reach this server can use it.".into()
-        }),
-        status_text(if view.password_set { "Set" } else { "Not set" })
-            .key("settings-remote-password"),
-        false,
-        fit,
-    );
-    vec![
-        settings_section(
-            "access-reach",
-            "Reach",
-            Some(
-                "Where browsers can open Patterm from. Applying a change restarts Patterm's web server; agents and terminals keep running.",
-            ),
-            None,
-            reach,
-            fit,
-        ),
-        settings_section(
-            "access-password",
-            "Password",
-            Some(
-                "Optional. With a password, every browser signs in once and stays signed in for a year.",
-            ),
-            None,
-            password,
-            fit,
-        ),
-    ]
-}
-
-// ── Auto-summaries ────────────────────────────────────────────────────────
-
-fn summary_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
-    let c = ds::c();
-    let st = &s.settings;
-    let a = &st.auto_summaries;
-    let selected = st
-        .summary_providers
-        .iter()
-        .find(|p| p.provider == a.provider);
-    let general = col()
-        .w_full()
-        .gap(20.0)
-        .child(
-            text("Enabling this sends conversation prose and a compact recap to the selected provider and consumes its usage allowance. Tools and reasoning are excluded from agent recaps.")
-                .w_full()
-                .px(14.0)
-                .py(12.0)
-                .radius(r::LG)
-                .border(1.0, c.warning.alpha(0.20))
-                .fill(c.warning.alpha(0.04))
-                .font(ty::caption())
-                .color(c.text_muted)
-                .wrap(),
-        )
-        .child(settings_row(
-            "Enable auto-summaries",
-            None,
-            forms::switch_only(
-                a.enabled,
-                "Enable auto-summaries",
-                |st: &mut AppState| st.settings_toggle_auto_summaries(),
-                k,
-            )
-            .key("settings-summary-enabled"),
-            true,
-            fit,
-        ))
-        .child(settings_row(
-            "Generate titles",
-            Some("Names agents you haven't named from the same request. Names you or an agent choose always win.".into()),
-            forms::switch_only(
-                a.titles,
-                "Generate titles",
-                |st: &mut AppState| st.settings_toggle_summary_titles(),
-                k,
-            ),
-            true,
-            fit,
-        ));
-    let provider_labels: Vec<&str> = SummaryProvider::ALL.iter().map(|p| p.label()).collect();
-    let provider_idx = SummaryProvider::ALL.iter().position(|p| *p == a.provider);
-    let interval_labels: Vec<String> = SUMMARY_INTERVALS.iter().map(|s| format!("{s}s")).collect();
-    let interval_idx = SUMMARY_INTERVALS
-        .iter()
-        .position(|s| *s == a.interval_seconds);
-    let summariser = col()
-        .w_full()
-        .gap(20.0)
-        .child(settings_row(
-            "Provider",
-            selected.and_then(|p| p.reason.clone()),
-            forms::segmented(
-                &provider_labels,
-                None,
-                provider_idx,
-                "Summary provider",
-                |st: &mut AppState, i, _| {
-                    if let Some(p) = SummaryProvider::ALL.get(i) {
-                        st.settings_set_summary_provider(*p);
-                    }
-                },
-                k,
-            )
-            .key("settings-summary-provider"),
-            false,
-            fit,
-        ))
-        .child(settings_row(
-            "Model",
-            Some("Press Enter to save.".into()),
-            input(&st.summary_model, a.models.of(a.provider), "Summary model")
-                .on_edit(|st: &mut AppState| &mut st.settings.summary_model)
-                .on_submit(|st: &mut AppState, _| st.settings_apply_summary_model())
-                .build(k)
-                .key("settings-summary-model")
-                .w(224.0),
-            false,
-            fit,
-        ))
-        .child(settings_row(
-            "Minimum interval",
-            Some("The shortest time between two summaries of one agent.".into()),
-            forms::segmented(
-                &interval_labels,
-                None,
-                interval_idx,
-                "Minimum interval",
-                |st: &mut AppState, i, _| {
-                    if let Some(sec) = SUMMARY_INTERVALS.get(i) {
-                        st.settings_set_summary_interval(*sec);
-                    }
-                },
-                k,
-            ),
-            false,
-            fit,
-        ))
-        .children(st.summary_last_error.clone().map(|e| {
-            text(format!("Last background error: {e}"))
-                .font(ty::caption())
-                .color(c.text_muted)
-                .wrap()
-        }));
-    vec![
-        settings_section(
-            "summaries-general",
-            "General",
-            Some("Summaries begin after you message a top-level agent. Child agents are skipped."),
-            None,
-            general,
-            fit,
-        ),
-        settings_section(
-            "summariser",
-            "Summariser",
-            Some(
-                "Uses the selected CLI's native login and model, without automatic fallback. Summaries have no tools or MCP access.",
-            ),
-            None,
-            summariser,
-            fit,
-        ),
-    ]
-}
-
 // ── Idle compaction ───────────────────────────────────────────────────────
 
 fn idle_compaction_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
@@ -2334,13 +1764,6 @@ fn idle_compaction_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
         rows,
         fit,
     )]
-}
-
-fn status_text(label: &str) -> El {
-    text(label.to_owned())
-        .font(ty::compact())
-        .color(ds::c().text_soft)
-        .single_line()
 }
 
 // ── Notifications ─────────────────────────────────────────────────────────
@@ -2511,6 +1934,22 @@ fn about_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 .wrap(),
         );
     }
+    let version = crate::state::settings::updates::version_text(
+        s.settings.updates.state.as_ref(),
+        s.settings.host.selected().is_some(),
+    );
+    let version_row = settings_row(
+        "Patterm",
+        Some("The release this interface was built from.".into()),
+        text(version)
+            .key("settings-version")
+            .font(ty::mono())
+            .color(c.primary)
+            .single_line(),
+        false,
+        fit,
+    )
+    .key("settings-version-row");
     let mut notices = settings_row(
         "Third-party licences",
         Some("Open-source components included in Patterm, and the licences they are used under. THIRD_PARTY_NOTICES.md ships with every build, generated by scripts/third-party-notices.mjs.".into()),
@@ -2564,17 +2003,11 @@ fn about_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             "Version",
             None,
             None,
-            settings_row(
-                "Patterm",
-                Some("The release this interface was built from.".into()),
-                text(patterm_version().to_owned())
-                    .key("settings-version")
-                    .font(ty::mono())
-                    .color(c.primary)
-                    .single_line(),
-                false,
-                fit,
-            ),
+            col()
+                .w_full()
+                .gap(20.0)
+                .child(updates::about_block(s, k, fit))
+                .child(version_row),
             fit,
         ),
         settings_section(
@@ -2596,9 +2029,10 @@ pub fn mount_modals(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         return;
     }
     label_dialog(s, k, mobile, layer);
-    bot_dialog(s, k, mobile, layer);
-    preset_dialog(s, k, mobile, layer);
-    mcp_dialog(s, k, mobile, layer);
+    bots::mount_modals(s, k, mobile, layer);
+    presets::preset_dialog(s, k, mobile, layer);
+    mcp::mount_dialogs(s, k, mobile, layer);
+    updates::mount_dialog(s, k, mobile, layer);
     confirm(s, k, mobile, layer);
     super::host_edit::mount_modals(s, k, mobile, layer);
 }
@@ -2806,528 +2240,6 @@ fn harness_picker(
     )
 }
 
-fn bot_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
-    let Some(ed) = s.settings.bot_editor.as_ref() else {
-        return;
-    };
-    let scope_idx = match ed.scope {
-        BotScope::None => 0,
-        BotScope::Named => 1,
-        BotScope::All => 2,
-    };
-    let mut body = col()
-        .key("bot-editor")
-        .w_full()
-        .gap(14.0)
-        .child(field(
-            "Name",
-            TextInput::new(&ed.name)
-                .placeholder("Scout")
-                .label("Bot name")
-                .width(None)
-                .height(32.0)
-                .autofocus()
-                .on_edit(|st: &mut AppState| {
-                    &mut st.settings.bot_editor.as_mut().expect("bot editor").name
-                })
-                .on_submit(|st: &mut AppState, _| st.settings_apply_bot_editor())
-                .build(k),
-        ))
-        .child(field(
-            "Harness",
-            harness_picker(
-                ed.harness,
-                |st, h| {
-                    if let Some(ed) = st.settings.bot_editor.as_mut() {
-                        ed.harness = h;
-                    }
-                },
-                k,
-            ),
-        ))
-        .child(field(
-            "Model",
-            TextInput::new(&ed.model)
-                .placeholder("Leave empty to keep the CLI's model")
-                .label("Model")
-                .width(None)
-                .height(32.0)
-                .on_edit(|st: &mut AppState| {
-                    &mut st.settings.bot_editor.as_mut().expect("bot editor").model
-                })
-                .on_submit(|st: &mut AppState, _| st.settings_apply_bot_editor())
-                .build(k),
-        ));
-    if !ed.assistant {
-        body = body.child(field(
-            "Projects",
-            forms::segmented(
-                &["None", "Named", "All"],
-                None,
-                Some(scope_idx),
-                "Project scope",
-                |st: &mut AppState, i, _| {
-                    if let Some(ed) = st.settings.bot_editor.as_mut() {
-                        ed.scope = match i {
-                            0 => BotScope::None,
-                            1 => BotScope::Named,
-                            _ => BotScope::All,
-                        };
-                    }
-                },
-                k,
-            ),
-        ));
-    }
-    body = body
-        .child(forms::switch(
-            ed.enabled,
-            "Running",
-            Some("Turned off, the bot stops and hides.".into()),
-            |st: &mut AppState| {
-                if let Some(ed) = st.settings.bot_editor.as_mut() {
-                    ed.enabled = !ed.enabled;
-                }
-            },
-            k,
-        ))
-        .children(error_line(&ed.error));
-    let delete = ed.id.clone().filter(|id| id != ASSISTANT_BOT_ID).map(|id| {
-        forms::xs_ghost_danger_button("Delete bot", move |st: &mut AppState| {
-            st.settings_delete_bot(&id)
-        })
-    });
-    let footer = row()
-        .gap(8.0)
-        .center_y()
-        .children(delete)
-        .child(dialog_footer(
-            |st| st.settings_close_bot_editor(),
-            if ed.id.is_some() { "Save" } else { "Add bot" },
-            |st| st.settings_apply_bot_editor(),
-            k,
-        ));
-    components::modal_dialog(
-        "bot-dialog",
-        if ed.id.is_some() {
-            "Edit bot"
-        } else {
-            "Add bot"
-        },
-        Some("Its harness, model and the projects it may work in.".into()),
-        true,
-        dialog_width(mobile),
-        body,
-        Some(footer),
-        |st: &mut AppState| st.settings_close_bot_editor(),
-        k,
-        layer,
-    );
-}
-
-fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
-    let Some(ed) = s.settings.preset_editor.as_ref() else {
-        return;
-    };
-    let harness = ed.harness;
-    let catalog_model = (ed.model_choice != CUSTOM_MODEL && !ed.model_choice.is_empty())
-        .then_some(ed.model_choice.as_str());
-    let model_options = s.settings.model_choices(harness);
-    let mut picker_layer = Vec::new();
-    let choose_model =
-        |st: &mut AppState, value: &str, _: &mut Tx| st.settings_preset_model_chosen(value);
-    let model_select = if mobile {
-        components::searchable_select_mobile(
-            "preset-model-select",
-            &ed.model_combo,
-            &model_options,
-            |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .model_combo
-            },
-            Some(ed.model_choice.as_str()),
-            "Model",
-            "Search models…",
-            300.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_model,
-            k,
-            &mut picker_layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "preset-model-select",
-            &ed.model_combo,
-            &model_options,
-            |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .model_combo
-            },
-            Some(ed.model_choice.as_str()),
-            "Model",
-            "Search models…",
-            360.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_model,
-            k,
-            &mut picker_layer,
-        )
-    };
-
-    let levels = s.settings.reasoning_levels(harness, catalog_model);
-    let mut reasoning_options = vec![ComboboxOption::new("", "Model default")];
-    reasoning_options.extend(
-        levels
-            .iter()
-            .map(|level| ComboboxOption::new(level.clone(), level.clone())),
-    );
-    if !ed.reasoning.is_empty() && !levels.contains(&ed.reasoning) {
-        reasoning_options.push(ComboboxOption::new(
-            ed.reasoning.clone(),
-            ed.reasoning.clone(),
-        ));
-    }
-    let choose_reasoning =
-        |st: &mut AppState, value: &str, _: &mut Tx| st.settings_preset_reasoning_chosen(value);
-    let reasoning_select = if mobile {
-        components::searchable_select_mobile(
-            "preset-reasoning-select",
-            &ed.reasoning_combo,
-            &reasoning_options,
-            |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .reasoning_combo
-            },
-            Some(ed.reasoning.as_str()),
-            "Reasoning",
-            "Search levels…",
-            300.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_reasoning,
-            k,
-            &mut picker_layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "preset-reasoning-select",
-            &ed.reasoning_combo,
-            &reasoning_options,
-            |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .reasoning_combo
-            },
-            Some(ed.reasoning.as_str()),
-            "Reasoning",
-            "Search levels…",
-            360.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_reasoning,
-            k,
-            &mut picker_layer,
-        )
-    };
-
-    let mut speed_options = vec![
-        ComboboxOption::new("", "Harness default"),
-        ComboboxOption::new("default", "Standard"),
-    ];
-    let tiers = s.settings.service_tiers_for(harness, catalog_model);
-    speed_options.extend(
-        tiers
-            .iter()
-            .map(|tier| ComboboxOption::new(tier.id.clone(), tier.label.clone())),
-    );
-    if !ed.service_tier.is_empty()
-        && ed.service_tier != "default"
-        && !tiers.iter().any(|tier| tier.id == ed.service_tier)
-    {
-        speed_options.push(ComboboxOption::new(
-            ed.service_tier.clone(),
-            ed.service_tier.clone(),
-        ));
-    }
-    let choose_speed =
-        |st: &mut AppState, value: &str, _: &mut Tx| st.settings_preset_service_tier_chosen(value);
-    let speed_select = if mobile {
-        components::searchable_select_mobile(
-            "preset-speed-select",
-            &ed.service_tier_combo,
-            &speed_options,
-            |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .service_tier_combo
-            },
-            Some(ed.service_tier.as_str()),
-            "Speed",
-            "Search speeds…",
-            300.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_speed,
-            k,
-            &mut picker_layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "preset-speed-select",
-            &ed.service_tier_combo,
-            &speed_options,
-            |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .service_tier_combo
-            },
-            Some(ed.service_tier.as_str()),
-            "Speed",
-            "Search speeds…",
-            360.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_speed,
-            k,
-            &mut picker_layer,
-        )
-    };
-
-    let mut body = col().key("preset-editor").w_full().gap(14.0);
-    if ed.id.is_none() {
-        body = body.child(field(
-            "Harness",
-            harness_picker(ed.harness, |st, h| st.settings_preset_harness_chosen(h), k),
-        ));
-    }
-    body = body
-        .child(field(
-            "Name",
-            TextInput::new(&ed.name)
-                .placeholder("Fast")
-                .label("Preset name")
-                .width(None)
-                .height(32.0)
-                .autofocus()
-                .on_edit(|st: &mut AppState| {
-                    &mut st
-                        .settings
-                        .preset_editor
-                        .as_mut()
-                        .expect("preset editor")
-                        .name
-                })
-                .on_submit(|st: &mut AppState, _| st.settings_apply_preset_editor())
-                .build(k),
-        ))
-        .child(field("Model", model_select));
-    if ed.model_choice == CUSTOM_MODEL {
-        body = body.child(field(
-            "Custom ID",
-            TextInput::new(&ed.custom_model)
-                .placeholder("claude-opus-4-8")
-                .label("Custom model ID")
-                .width(None)
-                .height(32.0)
-                .on_edit(|st: &mut AppState| {
-                    &mut st
-                        .settings
-                        .preset_editor
-                        .as_mut()
-                        .expect("preset editor")
-                        .custom_model
-                })
-                .on_submit(|st: &mut AppState, _| st.settings_apply_preset_editor())
-                .build(k)
-                .key("preset-custom-model"),
-        ));
-    }
-    if catalog_model.is_some() {
-        body = body.child(field("Reasoning", reasoning_select));
-    }
-    if harness.supports_service_tier() {
-        body = body.child(field("Speed", speed_select));
-    }
-    body = body
-        .child(forms::checkbox(
-            ed.make_default,
-            format!("Default for {}", harness_label(ed.harness)),
-            None,
-            |st: &mut AppState| {
-                if let Some(ed) = st.settings.preset_editor.as_mut() {
-                    ed.make_default = !ed.make_default;
-                }
-            },
-            k,
-        ))
-        .children(error_line(&ed.error));
-    components::modal_dialog(
-        "preset-dialog",
-        if ed.id.is_some() {
-            "Edit preset"
-        } else {
-            "Add preset"
-        },
-        Some("A model and reasoning level the launch menu offers.".into()),
-        true,
-        dialog_width(mobile),
-        body,
-        Some(dialog_footer(
-            |st| st.settings_close_preset_editor(),
-            if ed.id.is_some() {
-                "Save"
-            } else {
-                "Add preset"
-            },
-            |st| st.settings_apply_preset_editor(),
-            k,
-        )),
-        |st: &mut AppState| st.settings_close_preset_editor(),
-        k,
-        layer,
-    );
-    layer.extend(picker_layer);
-}
-
-fn mcp_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
-    let Some(ed) = s.settings.mcp_editor.as_ref() else {
-        return;
-    };
-    let (target_label, target_placeholder) = match ed.kind {
-        McpKind::Http => ("URL", "https://mcp.example.com/mcp"),
-        McpKind::Stdio => (
-            "Command",
-            "npx -y @modelcontextprotocol/server-filesystem ~/Dev",
-        ),
-    };
-    let body = col()
-        .key("mcp-editor")
-        .w_full()
-        .gap(14.0)
-        .child(field(
-            "Name",
-            TextInput::new(&ed.name)
-                .placeholder("linear")
-                .label("Server name")
-                .width(None)
-                .height(32.0)
-                .autofocus()
-                .on_edit(|st: &mut AppState| {
-                    &mut st.settings.mcp_editor.as_mut().expect("mcp editor").name
-                })
-                .build(k),
-        ))
-        .child(field(
-            "Transport",
-            forms::segmented(
-                &["HTTP", "stdio"],
-                None,
-                Some(if ed.kind == McpKind::Http { 0 } else { 1 }),
-                "Transport",
-                |st: &mut AppState, i, _| {
-                    if let Some(ed) = st.settings.mcp_editor.as_mut() {
-                        ed.kind = if i == 0 {
-                            McpKind::Http
-                        } else {
-                            McpKind::Stdio
-                        };
-                    }
-                },
-                k,
-            ),
-        ))
-        .child(field(
-            target_label,
-            TextInput::new(&ed.target)
-                .placeholder(target_placeholder)
-                .label(target_label)
-                .width(None)
-                .height(32.0)
-                .on_edit(|st: &mut AppState| {
-                    &mut st.settings.mcp_editor.as_mut().expect("mcp editor").target
-                })
-                .on_submit(|st: &mut AppState, _| st.settings_apply_mcp_editor())
-                .build(k),
-        ))
-        .child(field(
-            "Delivery",
-            forms::segmented(
-                &["Code mode", "Direct"],
-                None,
-                Some(if ed.delivery == McpDelivery::Codemode {
-                    0
-                } else {
-                    1
-                }),
-                "Delivery",
-                |st: &mut AppState, i, _| {
-                    if let Some(ed) = st.settings.mcp_editor.as_mut() {
-                        ed.delivery = if i == 0 {
-                            McpDelivery::Codemode
-                        } else {
-                            McpDelivery::Direct
-                        };
-                    }
-                },
-                k,
-            ),
-        ))
-        .children(error_line(&ed.error));
-    components::modal_dialog(
-        "mcp-dialog",
-        // The host it saves to stays in view: the dialog is pinned to it.
-        match ed.pin.host.as_deref() {
-            Some(host) => format!("Add MCP server to {host}"),
-            None => "Add MCP server".to_owned(),
-        },
-        Some("Headers, environment and sign-in can be set once it is saved.".into()),
-        true,
-        dialog_width(mobile),
-        body,
-        Some(dialog_footer(
-            |st| st.settings_close_mcp_editor(),
-            "Add server",
-            |st| st.settings_apply_mcp_editor(),
-            k,
-        )),
-        |st: &mut AppState| st.settings_close_mcp_editor(),
-        k,
-        layer,
-    );
-}
-
 fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     let Some(confirm) = s.settings.confirm.as_ref() else {
         return;
@@ -3340,16 +2252,31 @@ fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
         ),
         SettingsConfirm::Unpair { name, .. } => (
             format!("Unpair {name}?"),
-            "Its agents stop showing here, and project links between the hosts are removed on both.".to_owned(),
+            format!("Both hosts forget each other. If {name} is offline, it can no longer connect, and you can remove it there later. To pair again, you need a new code."),
             "Unpair",
         ),
         SettingsConfirm::RemoveMcp { name, pin, .. } => (
             match pin.host.as_deref() {
-                Some(host) => format!("Remove {name} from {host}?"),
-                None => format!("Remove {name}?"),
+                Some(host) => format!("Delete {name} from {host}?"),
+                None => format!("Delete {name}?"),
             },
-            "Agents launched from now on can't reach it. Its saved sign-in and tool permissions are deleted.".to_owned(),
+            "Agents that are already running keep it until they restart. Its saved sign-in and tool permissions are deleted.".to_owned(),
+            "Delete",
+        ),
+        SettingsConfirm::ResetHistoryImports { .. } => (
+            "Reset imported history?".to_owned(),
+            "Clear imported conversation history and import it again? Agent CLIs’ own history files will not be touched.".to_owned(),
+            "Reset and re-import",
+        ),
+        SettingsConfirm::RemoveHistoryModel { .. } => (
+            "Remove the embedding model?".to_owned(),
+            "Remove the embedding model and the semantic index from this host? Imported conversation history is not affected.".to_owned(),
             "Remove",
+        ),
+        SettingsConfirm::RebuildHistoryIndex { .. } => (
+            "Rebuild the semantic index?".to_owned(),
+            "Discard the semantic index and embed all conversation history again? This runs in the background and can take hours on large histories.".to_owned(),
+            "Rebuild",
         ),
     };
     components::confirm_dialog(
@@ -3456,6 +2383,87 @@ mod verification {
     }
 
     #[test]
+    fn usage_settings_render_plans_alerts_and_loading_state_at_both_sizes() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut rt = Runtime::new(
+                settings_state(SettingsSection::Usage),
+                crate::views::view,
+                (vw, vh),
+                Env::new(true, 1.0),
+            );
+            settle(&mut rt);
+            within(&rt, "settings-panel-usage", vw, vh);
+            within(&rt, "settings-host-trigger", vw, vh);
+            for key in [
+                "settings-section-usage-plans",
+                "settings-section-usage-alerts",
+                "settings-usage-plan-claude",
+                "settings-usage-plan-claude-suffix",
+                "settings-usage-plan-codex",
+                "settings-usage-plan-agy",
+                "settings-usage-currency",
+                "settings-usage-rate",
+                "settings-usage-runaway",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            let texts: Vec<String> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| !e.exiting)
+                .filter_map(|e| e.text)
+                .collect();
+            assert!(texts.iter().any(|t| {
+                t == "What each subscription costs, so the Usage page can compare it with what its quota buys at API prices. Leave a price empty to skip that comparison."
+            }), "{texts:?}");
+            for copy in [
+                "Your Claude subscription, which Claude Code uses.",
+                "Your ChatGPT plan, which Codex and OpenCode's GPT models use.",
+                "Your Google AI plan, which Antigravity uses.",
+                "The three-letter code your plans are billed in, such as GBP.",
+                "How much of your currency a dollar buys, to convert API prices. Patterm doesn't look up exchange rates; update it yourself.",
+                "GBP a month",
+            ] {
+                assert!(texts.iter().any(|t| t == copy), "missing {copy:?}");
+            }
+            assert!(
+                texts.iter().any(|t| t
+                    == "Notify you when one thread uses about 5% of a weekly quota in an hour, or keeps going for over 6 hours and uses 5% of the week. Once per thread and window."),
+                "runaway alert description missing"
+            );
+            assert_eq!(rt.state.settings.usage.claude.text, "90");
+            assert_eq!(texts.iter().filter(|t| *t == "GBP a month").count(), 3);
+            if vw >= 640.0 {
+                assert!(find(&rt, "settings-nav-usage").is_some());
+            }
+        }
+
+        // Live values wait for the server: every field and the switch are disabled.
+        let mut s = AppState::live();
+        s.tab = Tab::Settings;
+        s.mobile_screen = MobileScreen::Detail;
+        s.settings.section = SettingsSection::Usage;
+        s.settings.mobile_list_open = false;
+        let mut rt = Runtime::new(s, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        within(&rt, "settings-panel-usage", 1280.0, 800.0);
+        for key in [
+            "settings-usage-plan-claude",
+            "settings-usage-currency",
+            "settings-usage-rate",
+            "settings-usage-runaway",
+        ] {
+            let el = find(&rt, key).unwrap_or_else(|| panic!("{key} missing"));
+            let inner_disabled = rt.elements().iter().any(|e| {
+                e.disabled
+                    && (e.path == el.path || e.path.starts_with(&format!("{}/", el.path)))
+            });
+            assert!(inner_disabled, "{key} is disabled until loaded: {el:?}");
+        }
+        assert!(find(&rt, "settings-usage-plan-claude").unwrap().text.is_none());
+    }
+
+    #[test]
     fn phone_settings_list_opens_a_page_and_goes_back() {
         let mut s = settings_state(SettingsSection::LookAndFeel);
         s.settings.mobile_list_open = true;
@@ -3502,7 +2510,7 @@ mod verification {
             for section in SettingsSection::ALL {
                 let mut s = AppState::live();
                 assert!(s.settings.labels.is_empty() && s.settings.bots.is_empty());
-                assert!(s.settings.mcp_servers.is_empty() && s.settings.hosts.is_none());
+                assert!(s.settings.mcp.servers.is_empty() && s.settings.hosts.is_none());
                 s.tab = Tab::Settings;
                 s.mobile_screen = MobileScreen::Detail;
                 s.settings.section = section;
@@ -3605,6 +2613,9 @@ mod verification {
 
             search(&mut rt, "remote");
             assert_eq!(nav_keys(&rt), vec!["settings-nav-access".to_owned()]);
+
+            search(&mut rt, "posthog");
+            assert_eq!(nav_keys(&rt), vec!["settings-nav-telemetry".to_owned()]);
 
             search(&mut rt, "qqqq");
             assert!(nav_keys(&rt).is_empty());
@@ -3718,6 +2729,127 @@ mod verification {
     }
 
     #[test]
+    fn notifications_page_shows_sources_delivery_test_workday_and_device_sections() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::Notifications);
+            s.settings.mobile_list_open = false;
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            within(&rt, "settings-panel-notifications", vw, vh);
+            for key in [
+                "settings-notifications-test",
+                "settings-notifications-source-agent_requests",
+                "settings-notifications-source-integrated_permission",
+                "settings-notifications-source-integrated_turn_finished",
+                "settings-notifications-source-agent_failures",
+                "settings-notifications-source-process_terminal",
+                "settings-notifications-source-process_failures",
+                "settings-notifications-source-process_bells",
+                "settings-notifications-urgency",
+                "settings-notifications-toasts",
+                "settings-notifications-subagents",
+                "settings-notifications-quiet",
+                "settings-notifications-workday",
+                "settings-notifications-desktop-note",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+
+            // Live the test button fills in the success note without a real notice.
+            let [x, y, w, h] = find(&rt, "settings-notifications-test").unwrap().target;
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            settle(&mut rt);
+            assert!(rt.state.settings.notifications_ui.test_sent);
+            within(&rt, "settings-notifications-test-sent", vw, vh);
+        }
+    }
+
+    #[test]
+    fn notifications_device_section_covers_browser_push_paired_and_android() {
+        use crate::state::settings::notifications::{DevicePlatform, PushPermission};
+        use patterm_protocol::push::PushSubscriptionSummary;
+
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::Notifications);
+            s.settings.mobile_list_open = false;
+            {
+                let push = &mut s.settings.notifications_ui.push;
+                push.platform = DevicePlatform::Browser;
+                push.supported = true;
+                push.permission = PushPermission::Default;
+                push.standalone = false;
+                push.apple_mobile = false;
+                push.devices_loaded = true;
+                push.current_endpoint = Some("https://push.example/current".into());
+                push.devices = vec![
+                    PushSubscriptionSummary {
+                        id: "push_current".into(),
+                        endpoint: "https://push.example/current".into(),
+                        label: "Linux · Chrome".into(),
+                        created_at: "2026-12-16T10:00:00Z".into(),
+                        last_success_at: Some("2026-12-16T10:05:00Z".into()),
+                        failure_count: 0,
+                    },
+                    PushSubscriptionSummary {
+                        id: "push_other".into(),
+                        endpoint: "https://push.example/other".into(),
+                        label: "".into(),
+                        created_at: "2026-12-16T10:00:00Z".into(),
+                        last_success_at: None,
+                        failure_count: 0,
+                    },
+                ];
+            }
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            for key in [
+                "settings-notifications-device-current",
+                "settings-notifications-disable-push",
+                "settings-notifications-device-row-push_current",
+                "settings-notifications-device-row-push_other",
+                "settings-notifications-remove-push_current",
+                "settings-notifications-remove-push_other",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            assert!(find(&rt, "settings-notifications-enable-push").is_none());
+
+            // Not subscribed yet: the enable action replaces the disable action.
+            rt.update(|st, _| {
+                let push = &mut st.settings.notifications_ui.push;
+                push.current_endpoint = None;
+                push.devices.clear();
+            });
+            settle(&mut rt);
+            within(&rt, "settings-notifications-enable-push", vw, vh);
+            assert!(find(&rt, "settings-notifications-disable-push").is_none());
+
+            // A paired host switches to the paired-delivery copy and hides this device.
+            rt.update(|st, _| {
+                assert!(st.settings.host.select(Some("mac-studio".into())));
+            });
+            settle(&mut rt);
+            within(&rt, "settings-notifications-paired-note", vw, vh);
+            assert!(find(&rt, "settings-notifications-enable-push").is_none());
+            assert!(find(&rt, "settings-notifications-device-current").is_none());
+
+            // Android's native app has no device push yet; desktop uses native notifications.
+            rt.update(|st, _| {
+                assert!(st.settings.host.select(None));
+                st.settings.notifications_ui.push.platform = DevicePlatform::AndroidApp;
+            });
+            settle(&mut rt);
+            within(&rt, "settings-notifications-android-note", vw, vh);
+            rt.update(|st, _| {
+                st.settings.notifications_ui.push.platform = DevicePlatform::Desktop;
+            });
+            settle(&mut rt);
+            within(&rt, "settings-notifications-desktop-note", vw, vh);
+        }
+    }
+
+    #[test]
     fn mobile_font_and_preset_selects_open_bottom_sheets_and_desktop_keeps_popovers() {
         fn tap(rt: &mut Runtime<AppState>, key: &str) {
             let [x, y, w, h] = find(rt, key)
@@ -3806,6 +2938,119 @@ mod verification {
             );
             assert!(find(&rt, "preset-model-select-sheet").is_none());
             assert!(find(&rt, "preset-model-select-content").is_none());
+
+            let mut s = settings_state(SettingsSection::McpServers);
+            s.settings.mobile_list_open = false;
+            s.settings_add_mcp();
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            tap(&mut rt, "mcp-server-auth-trigger");
+            if mobile {
+                within(&rt, "mcp-server-auth-sheet", vw, vh);
+                assert!(find(&rt, "mcp-server-auth-content").is_none());
+            } else {
+                within(&rt, "mcp-server-auth-content", vw, vh);
+                assert!(find(&rt, "mcp-server-auth-sheet").is_none());
+            }
+            escape(&mut rt);
+            assert!(find(&rt, "mcp-server-auth-sheet").is_none());
+            assert!(find(&rt, "mcp-server-auth-content").is_none());
+            for (trigger, prefix) in [
+                ("settings-summary-model-select-trigger", "settings-summary-model-select"),
+                ("settings-summary-reasoning-select-trigger", "settings-summary-reasoning-select"),
+            ] {
+                let mut s = settings_state(SettingsSection::AutoSummaries);
+                s.settings.mobile_list_open = false;
+                s.settings.auto_summaries.models.claude = "claude-opus-4-6".into();
+                s.settings.auto_summaries.reasoning.claude = Some("high".into());
+                s.settings.summary_ui.saved = Some(s.settings.auto_summaries.clone());
+                let summary_vh = if mobile { 1100.0 } else { vh };
+                let mut rt = Runtime::new(s, crate::views::view, (vw, summary_vh), Env::new(true, 1.0));
+                for &font in rune_theme_opencode::FONTS {
+                    rt.add_font(font);
+                }
+                let (sans, mono) = rune_theme_opencode::FAMILIES;
+                rt.set_font_families(sans, mono);
+                rt.on_key = Some(crate::app_on_key);
+                settle(&mut rt);
+                within(&rt, trigger, vw, summary_vh);
+                tap(&mut rt, trigger);
+                let (sheet, content) = (format!("{prefix}-sheet"), format!("{prefix}-content"));
+                if mobile {
+                    within(&rt, &sheet, vw, summary_vh);
+                    assert!(find(&rt, &content).is_none());
+                } else {
+                    within(&rt, &content, vw, summary_vh);
+                    assert!(find(&rt, &sheet).is_none());
+                }
+                escape(&mut rt);
+                assert!(find(&rt, &sheet).is_none() && find(&rt, &content).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn summaries_show_availability_catalogue_reasoning_and_test_state() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::AutoSummaries);
+            s.settings.auto_summaries.models.claude = "claude-opus-4-6".into();
+            s.settings.auto_summaries.reasoning.claude = Some("high".into());
+            s.settings.summary_ui.test_passed = true;
+            s.settings.summary_ui.test_error = Some("Provider refused".into());
+            s.settings.catalog.providers.claude.as_mut().unwrap().error =
+                Some("stale cache".into());
+            s.settings.summary_last_error = Some("Earlier failure".into());
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            for key in [
+                "settings-summary-enabled",
+                "settings-summary-provider",
+                "settings-summary-model",
+                "settings-summary-reasoning",
+                "settings-summary-interval",
+                "settings-summary-test",
+                "settings-summary-test-passed",
+                "settings-summary-test-error",
+                "settings-summary-catalog-error",
+                "settings-summary-last-error",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+
+            // An unavailable provider explains itself and hides reasoning on OpenCode.
+            rt.update(|st, _| {
+                st.settings.auto_summaries.provider = patterm_protocol::auto_summaries::SummaryProvider::Opencode
+            });
+            settle(&mut rt);
+            within(&rt, "settings-summary-provider-reason", vw, vh);
+            assert!(find(&rt, "settings-summary-reasoning").is_none());
+        }
+    }
+
+    #[test]
+    fn harnesses_show_installed_info_and_allow_add_when_all_presets_are_cleared() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::Harnesses);
+            s.settings.presets.presets.clear();
+            s.settings.presets.default_preset_id_by_harness = Default::default();
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            for harness in ["claude", "codex", "opencode", "agy"] {
+                within(&rt, &format!("settings-section-{harness}"), vw, vh);
+                within(&rt, &format!("settings-preset-add-{harness}"), vw, vh);
+                within(&rt, &format!("settings-harness-info-{harness}"), vw, vh);
+            }
+            within(&rt, "settings-section-installed", vw, vh);
+            rt.update(|st, _| st.settings_add_preset(patterm_protocol::harnesses::HarnessId::Claude));
+            settle(&mut rt);
+            assert!(
+                rt.state.settings.preset_editor.is_some(),
+                "Add profile opens the preset editor at {vw}x{vh}"
+            );
+            within(&rt, "preset-editor", vw, vh);
+            within(&rt, "preset-make-default", vw, vh);
+            assert!(rt.state.settings.preset_editor.as_ref().unwrap().make_default);
         }
     }
 
@@ -3825,10 +3070,12 @@ mod verification {
         assert!(st.labels.is_empty(), "demo labels leaked");
         assert!(st.bots.is_empty(), "demo bots leaked");
         assert!(st.harnesses.is_empty() && st.presets.presets.is_empty());
-        assert!(st.mcp_servers.is_empty(), "demo MCP servers leaked");
+        assert!(st.mcp.servers.is_empty(), "demo MCP servers leaked");
         assert!(st.hosts.is_none(), "demo hosts leaked");
         assert!(st.ui_font_custom.text.is_empty(), "demo custom font leaked");
         assert!(st.remote.is_none(), "demo remote access leaked");
+        assert!(st.updates.state.is_none(), "demo update state leaked");
+        assert!(!st.telemetry.loaded && st.telemetry.api_key.text.is_empty());
         assert!(st.idle_minutes.is_none() && st.summary_providers.is_empty());
         assert!(
             st.catalog.providers.claude.is_none(),
@@ -3884,6 +3131,280 @@ mod verification {
         settle(&mut rt);
         within(&rt, "settings-preset-preset_codex_fast", 1280.0, 800.0);
         within(&rt, "settings-preset-preset_opus_high", 1280.0, 800.0);
+    }
+
+    #[test]
+    fn settings_host_picker_opens_remote_mcp_from_another_page() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::LookAndFeel);
+            s.settings.mobile_list_open = vw < 640.0;
+            s.conn = crate::state::ConnState::Live;
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            for key in ["settings-host-trigger", "settings-host-option-mac-studio"] {
+                within(&rt, key, vw, vh);
+                let [x, y, w, h] = find(&rt, key).unwrap().target;
+                rt.pointer_move(x + w * 0.5, y + h * 0.5);
+                settle(&mut rt);
+                rt.pointer_down(x + w * 0.5, y + h * 0.5);
+                rt.pointer_up(x + w * 0.5, y + h * 0.5);
+                settle(&mut rt);
+            }
+            assert_eq!(rt.state.settings.host.selected(), Some("mac-studio"));
+            within(&rt, "settings-panel-mcp", vw, vh);
+        }
+    }
+
+    #[test]
+    fn paired_host_opens_its_mcp_editor_on_desktop_and_phone() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let s = settings_state(SettingsSection::Hosts);
+            let server = s.settings.mcp.servers[0].clone();
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            for key in ["settings-peer-host_mac-mcp", "settings-mcp-edit-mcp_linear"] {
+                within(&rt, key, vw, vh);
+                let [x, y, w, h] = find(&rt, key).unwrap().target;
+                rt.pointer_move(x + w * 0.5, y + h * 0.5);
+                settle(&mut rt);
+                rt.pointer_down(x + w * 0.5, y + h * 0.5);
+                rt.pointer_up(x + w * 0.5, y + h * 0.5);
+                settle(&mut rt);
+                assert_eq!(rt.state.settings.host.selected(), Some("mac-studio"));
+                assert_eq!(rt.state.settings.section, SettingsSection::McpServers);
+                if key == "settings-peer-host_mac-mcp" {
+                    assert!(rt.state.settings.mcp.servers.is_empty());
+                    rt.update(|st, _| st.settings.mcp.servers = vec![server.clone()]);
+                    settle(&mut rt);
+                }
+            }
+            within(&rt, "mcp-editor", vw, vh);
+            let ed = rt.state.settings.mcp.editor.as_ref().unwrap();
+            assert_eq!(ed.name.text, "linear");
+            assert_eq!(ed.pin.host.as_deref(), Some("mac-studio"));
+        }
+    }
+
+    #[test]
+    fn mcp_editor_shows_credentials_arguments_and_destination_review() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::McpServers);
+            s.settings_add_mcp();
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            for key in [
+                "settings-panel-mcp",
+                "settings-mcp-import",
+                "settings-mcp-add",
+                "settings-mcp-edit-mcp_linear",
+                "settings-mcp-test-mcp_linear",
+                "settings-mcp-delete-mcp_linear",
+                "settings-mcp-patterm-tools",
+                "settings-mcp-patterm-permissions",
+                "mcp-editor",
+                "mcp-server-name",
+                "mcp-server-transport",
+                "mcp-server-url",
+                "mcp-server-auth-trigger",
+                "mcp-add-header",
+                "mcp-advanced-toggle",
+                "mcp-server-delivery",
+                "mcp-enabled",
+                "mcp-editor-cancel",
+                "mcp-editor-submit",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            rt.update(|st, _| {
+                st.settings_mcp_editor_add_header();
+                let ed = st.settings.mcp.editor.as_mut().unwrap();
+                ed.headers[0].key = rune::TextEdit::new("Authorization");
+                ed.headers[0].value = rune::TextEdit::new("Bearer synthetic");
+                st.settings_mcp_editor_toggle_advanced();
+            });
+            settle(&mut rt);
+            for key in [
+                "mcp-header-key-1",
+                "mcp-header-value-1",
+                "mcp-header-remove-1",
+                "mcp-server-client-id",
+                "mcp-server-client-secret",
+                "mcp-server-scopes",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            rt.update(|st, _| {
+                st.settings_mcp_editor_set_kind(crate::state::settings::McpKind::Stdio);
+                st.settings_mcp_editor_add_env();
+                let ed = st.settings.mcp.editor.as_mut().unwrap();
+                ed.env[0].key = rune::TextEdit::new("TOKEN");
+                ed.env[0].value = rune::TextEdit::new("synthetic");
+            });
+            settle(&mut rt);
+            for key in [
+                "mcp-server-command",
+                "mcp-server-args",
+                "mcp-env-key-1",
+                "mcp-env-value-1",
+                "mcp-add-env",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            assert!(find(&rt, "mcp-advanced-toggle").is_none());
+            assert!(find(&rt, "mcp-server-url").is_none());
+
+            rt.update(|st, _| {
+                st.settings_mcp_editor_set_kind(crate::state::settings::McpKind::Http);
+                let ed = st.settings.mcp.editor.as_mut().unwrap();
+                ed.destination_review = Some(
+                    crate::state::settings::mcp::DestinationReview {
+                        old: "headers (Authorization); OAuth client ID, client secret; saved sign-in"
+                            .into(),
+                        current: "headers (Authorization)".into(),
+                    },
+                );
+            });
+            settle(&mut rt);
+            for key in [
+                "mcp-destination-review",
+                "mcp-destination-back",
+                "mcp-destination-remove",
+                "mcp-destination-keep",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            assert!(
+                rt.state
+                    .settings
+                    .mcp
+                    .editor
+                    .as_ref()
+                    .unwrap()
+                    .destination_review
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_permissions_dialog_filters_and_uses_a_phone_bottom_drawer() {
+        use patterm_protocol::mcp_servers::{
+            McpToolAnnotations, McpToolPermission, McpToolPolicy,
+        };
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mobile = vw < 640.0;
+            let mut s = settings_state(SettingsSection::McpServers);
+            s.mcp_open_permissions("mcp_linear", "linear");
+            {
+                let perms = s.settings.mcp.permissions.as_mut().unwrap();
+                perms.tools = vec![
+                    McpToolPermission {
+                        name: "search".into(),
+                        description: "Search issues".into(),
+                        annotations: Some(McpToolAnnotations {
+                            read_only_hint: Some(true),
+                            destructive_hint: Some(false),
+                            idempotent_hint: None,
+                            open_world_hint: None,
+                        }),
+                        default_policy: McpToolPolicy::Allow,
+                        override_policy: None,
+                        effective_policy: McpToolPolicy::Allow,
+                    },
+                    McpToolPermission {
+                        name: "write_tool".into(),
+                        description: "Change an issue".into(),
+                        annotations: None,
+                        default_policy: McpToolPolicy::Ask,
+                        override_policy: None,
+                        effective_policy: McpToolPolicy::Ask,
+                    },
+                ];
+                perms.selects.entry("search".into()).or_default();
+                perms.selects.entry("write_tool".into()).or_default();
+            }
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            for key in [
+                "mcp-permissions-editor",
+                "mcp-permissions-filter",
+                "mcp-permissions-refresh",
+                "mcp-permission-search",
+                "mcp-permission-write_tool",
+                "mcp-permission-policy-search-trigger",
+                "mcp-permission-policy-write_tool-trigger",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+
+            rt.update(|st, _| {
+                st.settings
+                    .mcp
+                    .permissions
+                    .as_mut()
+                    .unwrap()
+                    .filter = rune::TextEdit::new("write");
+            });
+            settle(&mut rt);
+            assert!(find(&rt, "mcp-permission-search").is_none());
+            within(&rt, "mcp-permission-write_tool", vw, vh);
+            rt.update(|st, _| {
+                st.settings
+                    .mcp
+                    .permissions
+                    .as_mut()
+                    .unwrap()
+                    .filter = rune::TextEdit::new("");
+            });
+            settle(&mut rt);
+
+            let [x, y, w, h] = find(&rt, "mcp-permission-policy-search-trigger")
+                .expect("policy trigger")
+                .target;
+            rt.pointer_move(x + w * 0.5, y + h * 0.5);
+            settle(&mut rt);
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            settle(&mut rt);
+            if mobile {
+                within(&rt, "mcp-permission-policy-search-sheet", vw, vh);
+                assert!(find(&rt, "mcp-permission-policy-search-content").is_none());
+            } else {
+                within(&rt, "mcp-permission-policy-search-content", vw, vh);
+                assert!(find(&rt, "mcp-permission-policy-search-sheet").is_none());
+            }
+            let option_key = rt
+                .elements()
+                .into_iter()
+                .filter(|e| !e.exiting)
+                .filter_map(|e| e.key)
+                .find(|key| key.ends_with("-option-deny"))
+                .expect("deny option");
+            assert!(option_key.starts_with("mcp-permission-policy-search-option-"), "{option_key}");
+            let [ox, oy, ow, oh] = find(&rt, &option_key).unwrap().target;
+            rt.pointer_move(ox + ow * 0.5, oy + oh * 0.5);
+            settle(&mut rt);
+            rt.pointer_down(ox + ow * 0.5, oy + oh * 0.5);
+            rt.pointer_up(ox + ow * 0.5, oy + oh * 0.5);
+            settle(&mut rt);
+            assert!(
+                rt.state
+                    .settings
+                    .mcp
+                    .permissions
+                    .as_ref()
+                    .unwrap()
+                    .tools
+                    .iter()
+                    .find(|t| t.name == "search")
+                    .unwrap()
+                    .override_policy
+                    == Some(McpToolPolicy::Deny)
+            );
+            assert!(find(&rt, "mcp-permission-policy-search-sheet").is_none());
+            assert!(find(&rt, "mcp-permission-policy-search-content").is_none());
+        }
     }
 
     #[test]
@@ -4014,6 +3535,963 @@ mod verification {
             settle(&mut rt);
             within(&rt, "settings-peer-host_laptop", vw, vh);
             assert!(find(&rt, "settings-peer-host_laptop-link-start").is_none());
+        }
+    }
+
+    #[test]
+    fn history_page_shows_import_semantic_controls_and_remote_explanation() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::History);
+            s.settings.history.recent_open = true;
+            if let Some(status) = s.settings.history.semantic.as_mut() {
+                status.model.install =
+                    crate::state::settings::history::SemanticModelInstall::Downloading {
+                        received_bytes: 50,
+                        total_bytes: 100,
+                    };
+            }
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            for key in [
+                "settings-section-history-import",
+                "settings-section-history-semantic",
+                "settings-history-import-now",
+                "settings-history-import-toasts",
+                "settings-history-reset",
+                "settings-history-model-action",
+                "settings-history-model-progress",
+                "settings-history-model-progress-fill",
+                "settings-history-enabled",
+                "settings-history-rebuild",
+                "settings-history-recent",
+                "settings-history-recent-list",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            let track = find(&rt, "settings-history-model-progress").unwrap().target;
+            let fill = find(&rt, "settings-history-model-progress-fill").unwrap().target;
+            assert!(
+                fill[2] > track[2] * 0.45 && fill[2] < track[2] * 0.55,
+                "half downloaded fills half the bar: {fill:?} in {track:?}"
+            );
+
+            let mut remote = settings_state(SettingsSection::History);
+            remote.settings_choose_host(Some("mac-studio".into()));
+            let mut rt = Runtime::new(remote, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            within(&rt, "settings-panel-history", vw, vh);
+            within(&rt, "settings-history-remote-import-note", vw, vh);
+            within(&rt, "settings-history-remote-semantic-note", vw, vh);
+            assert!(find(&rt, "settings-history-import-now").is_none());
+            assert!(find(&rt, "settings-history-enabled").is_none());
+            assert!(find(&rt, "settings-history-model-action").is_none());
+        }
+    }
+
+    #[test]
+    fn about_updates_render_and_confirm_the_installed_release_on_desktop_and_phone() {
+        use patterm_protocol::updates::UpdateStatus;
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut rt = Runtime::new(
+                settings_state(SettingsSection::About),
+                crate::views::view,
+                (vw, vh),
+                Env::new(true, 1.0),
+            );
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            within(&rt, "settings-panel-about", vw, vh);
+            for key in [
+                "settings-update-notes",
+                "settings-update-restart",
+                "settings-update-auto-check",
+                "settings-update-prerelease",
+                "settings-version",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            assert!(find(&rt, "settings-update-dialog").is_none());
+
+            rt.click("settings-update-auto-check");
+            settle(&mut rt);
+            assert!(
+                !rt.state
+                    .settings
+                    .updates
+                    .state
+                    .as_ref()
+                    .unwrap()
+                    .settings
+                    .auto_check
+            );
+
+            rt.click("settings-update-restart");
+            settle(&mut rt);
+            within(&rt, "settings-update-confirm-dialog", vw, vh);
+            within(&rt, "settings-update-cancel", vw, vh);
+            within(&rt, "settings-update-apply", vw, vh);
+            let dialog = find(&rt, "settings-update-confirm-dialog").unwrap().target;
+            assert!(
+                dialog[0] >= 0.0 && dialog[0] + dialog[2] <= vw + 0.5,
+                "dialog fits width: {dialog:?} at {vw}"
+            );
+
+            rt.click("settings-update-cancel");
+            settle(&mut rt);
+            assert!(find(&rt, "settings-update-dialog").is_none());
+            assert!(rt.state.settings.updates.confirm.is_none());
+
+            rt.click("settings-update-restart");
+            settle(&mut rt);
+            rt.update(|st, _| {
+                st.settings
+                    .updates
+                    .state
+                    .as_mut()
+                    .unwrap()
+                    .latest
+                    .as_mut()
+                    .unwrap()
+                    .version = "0.9.1".into();
+            });
+            settle(&mut rt);
+            within(&rt, "settings-update-refresh", vw, vh);
+            rt.click("settings-update-refresh");
+            settle(&mut rt);
+            assert_eq!(
+                rt.state
+                    .settings
+                    .updates
+                    .confirm
+                    .as_ref()
+                    .unwrap()
+                    .version,
+                "0.9.1"
+            );
+            assert!(find(&rt, "settings-update-refresh").is_none());
+
+            rt.click("settings-update-apply");
+            settle(&mut rt);
+            assert!(find(&rt, "settings-update-dialog").is_none());
+            assert_eq!(
+                rt.state
+                    .settings
+                    .updates
+                    .state
+                    .as_ref()
+                    .unwrap()
+                    .status,
+                UpdateStatus::Installing
+            );
+            assert!(rt.state.settings.updates.confirm.is_none());
+            assert!(find(&rt, "settings-update-restart").is_none());
+        }
+    }
+
+    #[test]
+    fn telemetry_section_edits_and_sends_feedback_on_desktop_and_phone() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut rt = Runtime::new(
+                settings_state(SettingsSection::Telemetry),
+                crate::views::view,
+                (vw, vh),
+                Env::new(true, 1.0),
+            );
+            settle(&mut rt);
+            within(&rt, "settings-panel-telemetry", vw, vh);
+            for key in [
+                "settings-section-posthog",
+                "settings-telemetry-key",
+                "settings-telemetry-region",
+                "settings-telemetry-enabled",
+                "settings-section-feedback",
+                "settings-telemetry-note",
+                "settings-telemetry-like",
+                "settings-telemetry-dislike",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            assert!(find(&rt, "settings-telemetry-feedback-status").is_none());
+
+            // Turning telemetry off hides feedback, and opting back in creates a fresh epoch.
+            rt.click("settings-telemetry-enabled");
+            settle(&mut rt);
+            assert!(!rt.state.settings.telemetry.enabled);
+            assert!(!rt.state.settings.telemetry.saved.enabled);
+            assert!(rt.state.settings.telemetry.saved.epoch.is_none());
+            assert!(find(&rt, "settings-section-feedback").is_none());
+
+            rt.click("settings-telemetry-enabled");
+            settle(&mut rt);
+            assert!(rt.state.settings.telemetry.enabled);
+            assert!(rt.state.settings.telemetry.saved.enabled);
+            assert!(rt.state.settings.telemetry.saved.epoch.is_some());
+            within(&rt, "settings-section-feedback", vw, vh);
+
+            rt.update(|st, _| {
+                st.settings.telemetry.note = rune::TextEdit::new("Works well");
+            });
+            settle(&mut rt);
+            rt.click("settings-telemetry-like");
+            settle(&mut rt);
+            assert_eq!(
+                rt.state.settings.telemetry.feedback_status.as_deref(),
+                Some("Sent.")
+            );
+            assert!(rt.state.settings.telemetry.note.text.is_empty());
+            within(&rt, "settings-telemetry-feedback-status", vw, vh);
+        }
+    }
+
+    #[test]
+    fn about_and_telemetry_stay_put_when_the_settings_host_changes() {
+        for section in [SettingsSection::About, SettingsSection::Telemetry] {
+            for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+                let mut s = settings_state(section);
+                s.conn = crate::state::ConnState::Live;
+                let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+                settle(&mut rt);
+                rt.update(|st, _| st.settings_choose_host(Some("mac-studio".into())));
+                settle(&mut rt);
+                assert_eq!(rt.state.settings.host.selected(), Some("mac-studio"));
+                assert_eq!(rt.state.settings.section, section);
+                within(&rt, &format!("settings-panel-{}", section.slug()), vw, vh);
+                if section == SettingsSection::Telemetry {
+                    assert!(!rt.state.settings.telemetry.loaded);
+                } else {
+                    assert!(rt.state.settings.updates.state.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn figures_settings_show_switch_templates_and_toggle_offline() {
+        use crate::state::settings::figures::FigureTemplateRow;
+        use patterm_protocol::figures::{TemplatePublisher, TemplateVersion};
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::Figures);
+            s.settings.figures.enabled = Some(true);
+            s.settings.figures.templates = Some(vec![
+                FigureTemplateRow {
+                    version: TemplateVersion {
+                        name: "cards/verdict".into(),
+                        version: 2,
+                        description: "Latest card".into(),
+                        sha256: "b".repeat(64),
+                        published_by: TemplatePublisher {
+                            role: "agent".into(),
+                            name: Some("Builder".into()),
+                        },
+                        published_at: "2026-12-10T10:00:00Z".into(),
+                    },
+                    latest: true,
+                    count: 2,
+                },
+                FigureTemplateRow {
+                    version: TemplateVersion {
+                        name: "cards/verdict".into(),
+                        version: 1,
+                        description: "First card".into(),
+                        sha256: "a".repeat(64),
+                        published_by: TemplatePublisher {
+                            role: "assistant".into(),
+                            name: Some("Assistant".into()),
+                        },
+                        published_at: "2026-12-09T10:00:00Z".into(),
+                    },
+                    latest: false,
+                    count: 2,
+                },
+            ]);
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            within(&rt, "settings-figures-enabled", vw, vh);
+            within(&rt, "settings-section-figures-templates", vw, vh);
+            within(&rt, "settings-section-figures-agents", vw, vh);
+            let latest = find(&rt, "settings-figure-template-cards-verdict-2")
+                .expect("latest template listed");
+            let older = find(&rt, "settings-figure-template-cards-verdict-1")
+                .expect("older template listed");
+            assert!(latest.target[1] < older.target[1], "newest version first");
+            let text = rt
+                .elements()
+                .into_iter()
+                .filter_map(|e| e.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("cards/verdict"));
+            assert!(text.contains("v2") && text.contains("Latest"));
+            assert!(text.contains("Published by agent \"Builder\""));
+
+            let [x, y, w, h] = find(&rt, "settings-figures-enabled").unwrap().target;
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            settle(&mut rt);
+            assert_eq!(rt.state.settings.figures.enabled, Some(false));
+        }
+    }
+
+    #[test]
+    fn bots_settings_list_editor_and_dialogs_render_every_field() {
+        use patterm_protocol::bots::{
+            BotAvatarKind, DiscordBotStatus, DiscordState, DiscordUserStatus,
+        };
+        use patterm_protocol::harnesses::HarnessId;
+        use rune::TextEdit;
+        use rune::{Key, KeyEvent, Mods};
+        use crate::state::settings::bots::FacePart;
+
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::Bots);
+            s.settings.bot_user_name = Some("Harry".into());
+            s.settings.bots_ui.user_name = TextEdit::new("Harry");
+            s.settings
+                .bots
+                .iter_mut()
+                .find(|b| b.id == "bot_scout")
+                .unwrap()
+                .pinned = true;
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            let check = |rt: &mut Runtime<AppState>, key: &str| {
+                rt.update(|_, tx| {
+                    tx.instant();
+                    tx.scroll_center_in_instant("settings-scroll", key.to_owned());
+                });
+                settle(rt);
+                within(rt, key, vw, vh);
+            };
+            for key in [
+                "settings-bot-bot_scout",
+                "settings-bot-pin-bot_scout",
+                "settings-bot-toggle-bot_scout",
+                "settings-bot-settings-bot_scout",
+                "bots-user-name",
+            ] {
+                check(&mut rt, key);
+            }
+
+            rt.update(|st, _| {
+                let bot = st
+                    .settings
+                    .bots
+                    .iter_mut()
+                    .find(|b| b.id == "bot_scout")
+                    .unwrap();
+                bot.voice.enabled = true;
+                bot.discord.enabled = true;
+                st.settings_edit_bot("bot_scout");
+                st.settings.bot_editor.as_mut().unwrap().discord_status = Some(DiscordBotStatus {
+                    bot_id: "bot_scout".into(),
+                    enabled: true,
+                    token_saved: true,
+                    state: DiscordState::Connected,
+                    reason: None,
+                    user: Some(DiscordUserStatus {
+                        id: "123456789012345678".into(),
+                        username: "Scout".into(),
+                    }),
+                    invite_url: Some("https://discord.com/oauth2/authorize?client_id=1".into()),
+                    error: None,
+                });
+            });
+            settle(&mut rt);
+            for key in [
+                "settings-bot-back",
+                "settings-bot-enabled",
+                "settings-bot-delete",
+                "bot-name",
+                "bot-about",
+                "bot-pinned",
+                "bot-avatar-kind-0",
+                "bot-avatar-kind-1",
+                "bot-avatar-kind-2",
+                "bot-avatar-kind-3",
+                "bot-face-part-0",
+                "bot-face-part-1",
+                "bot-face-part-2",
+                "bot-face-part-3",
+                "bot-face-color-red",
+                "bot-face-shape-circle",
+                "bot-face-finish-soft",
+                "bot-face-marking-none",
+                "bot-model-harness-0",
+                "bot-model-harness-1",
+                "bot-model-harness-2",
+                "bot-model-harness-3",
+                "bot-copy-profile-trigger",
+                "bot-model-trigger",
+                "bot-reasoning-trigger",
+                "bot-projects-kind-0",
+                "bot-projects-kind-1",
+                "bot-projects-kind-2",
+                "bot-project-proj_patterm",
+                "bot-memory",
+                "bot-memory-budget-trigger",
+                "bot-digests",
+                "bot-focus",
+                "bot-requests",
+                "bot-voice",
+                "bot-voice-name-trigger",
+                "bot-voice-profile-0",
+                "bot-voice-profile-1",
+                "bot-voice-acknowledgements-0",
+                "bot-voice-acknowledgements-1",
+                "bot-voice-acknowledgements-2",
+                "bot-discord",
+                "bot-discord-token",
+                "bot-discord-users",
+                "bot-discord-status",
+                "bot-discord-status-text",
+                "bot-discord-invite",
+                "bot-discord-token-remove",
+            ] {
+                check(&mut rt, key);
+            }
+            assert!(
+                find(&rt, "bot-speed-trigger").is_none(),
+                "Claude has no speed selector without a service tier"
+            );
+
+            // FaceMaker tabs reveal their own option rows.
+            rt.update(|st, _| st.settings_bot_set_avatar_part(FacePart::Face));
+            settle(&mut rt);
+            for key in ["bot-face-eyes-dots", "bot-face-mouth-smile", "bot-face-cheeks-off"] {
+                check(&mut rt, key);
+            }
+            rt.update(|st, _| st.settings_bot_set_avatar_part(FacePart::Hat));
+            settle(&mut rt);
+            for key in ["bot-face-hat-none", "bot-face-accent-red"] {
+                check(&mut rt, key);
+            }
+            rt.update(|st, _| st.settings_bot_set_avatar_part(FacePart::Motion));
+            settle(&mut rt);
+            check(&mut rt, "bot-face-idle-blink");
+
+            // Avatar emoji and picture controls.
+            rt.update(|st, _| st.settings_bot_choose_avatar_kind(BotAvatarKind::Emoji));
+            settle(&mut rt);
+            for key in ["bot-emoji-palette-0", "bot-emoji-custom"] {
+                check(&mut rt, key);
+            }
+            rt.update(|st, _| st.settings_bot_choose_avatar_kind(BotAvatarKind::Picture));
+            settle(&mut rt);
+            check(&mut rt, "bot-avatar-picture");
+            // A saved picture decodes and paints in the avatar preview.
+            let saved_picture = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAAZklEQVR42u3QQREAAAQAMFG89Y+jCzmcPVZg0VnzWQgQIECAAAECBAgQIECAAAECBAgQIECAAAECBAgQIECAAAECBAgQIECAAAECBAgQIECAAAECBAgQIECAAAECBAgQIECAAAH3LUIpUf8vOmtbAAAAAElFTkSuQmCC";
+            rt.update(|st, _| st.settings_bot_set_picture(Some(saved_picture.into())));
+            settle(&mut rt);
+            check(&mut rt, "settings-bot-avatar-preview");
+            let pixels = rt
+                .capture_subtree_pixels("settings-bot-avatar-preview")
+                .expect("the preview draws the saved picture");
+            let (w, h, rgba) = pixels.to_rgba().expect("rgba");
+            let i = (((h / 2) * w + w / 2) * 4) as usize;
+            assert!(
+                rgba[i] > 180 && rgba[i + 1] < 80 && rgba[i + 2] < 90 && rgba[i + 3] > 240,
+                "picture pixels render red in the avatar preview, not the fallback face: {:?}",
+                &rgba[i..i + 4]
+            );
+
+            // Custom model ID and error, then Codex speed selector.
+            rt.update(|st, _| {
+                st.settings_bot_choose_model(crate::state::settings::bots::CUSTOM_MODEL)
+            });
+            settle(&mut rt);
+            for key in ["bot-custom-model", "bot-model-error"] {
+                check(&mut rt, key);
+            }
+            rt.update(|st, _| st.settings_bot_choose_harness(HarnessId::Codex));
+            settle(&mut rt);
+            for key in ["bot-model-trigger", "bot-reasoning-trigger", "bot-speed-trigger"] {
+                check(&mut rt, key);
+            }
+
+            // The model dropdown is a bottom drawer on a phone and an anchored menu on desktop.
+            rt.on_key = Some(crate::app_on_key);
+            // The profile rows reflow after a harness change. Use the actual
+            // scroll offset and row position once the new controls have settled.
+            let (_, offset) = rt.scroll_offset_f64("settings-scroll").unwrap();
+            let top = find(&rt, "bot-model-trigger").unwrap().rect[1];
+            let y = (offset as f32 + top - vh / 2.0).max(0.0);
+            rt.update(|_, tx| tx.scroll_to_instant("settings-scroll", 0.0, y));
+            settle(&mut rt);
+            let [x, y, w, h] = find(&rt, "bot-model-trigger").unwrap().visible;
+            assert!(w > 1.0 && h > 1.0, "picker visible at {vw}x{vh}: {x} {y} {w} {h}");
+            rt.pointer_move(x + w * 0.5, y + h * 0.5);
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            settle(&mut rt);
+            if vw < 640.0 {
+                within(&rt, "bot-model-sheet", vw, vh);
+                assert!(find(&rt, "bot-model-content").is_none());
+            } else {
+                within(&rt, "bot-model-content", vw, vh);
+                assert!(find(&rt, "bot-model-sheet").is_none());
+            }
+            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            settle(&mut rt);
+            assert!(find(&rt, "bot-model-sheet").is_none() && find(&rt, "bot-model-content").is_none());
+            assert!(rt.state.settings.bot_editor.is_some(), "closing the select keeps the editor");
+
+            // A harness change shows the restart banner without the new-conversation action.
+            for key in [
+                "settings-bot-restart",
+                "settings-bot-restart-later",
+                "settings-bot-restart-now",
+            ] {
+                check(&mut rt, key);
+            }
+            assert!(find(&rt, "settings-bot-restart-new").is_none());
+
+            // Saving a settings-needing field offers both resume and a new conversation.
+            rt.update(|st, _| st.settings_bot_dismiss_restart("bot_scout"));
+            settle(&mut rt);
+            assert!(find(&rt, "settings-bot-restart").is_none());
+            rt.update(|st, _| {
+                st.settings.bot_editor.as_mut().unwrap().about = TextEdit::new("Watches CI.");
+                st.settings_bot_save_about();
+            });
+            settle(&mut rt);
+            for key in [
+                "settings-bot-restart",
+                "settings-bot-restart-later",
+                "settings-bot-restart-new",
+                "settings-bot-restart-now",
+            ] {
+                check(&mut rt, key);
+            }
+
+            // The assistant is fixed to All projects and has no Delete action.
+            rt.update(|st, _| {
+                let assistant = st
+                    .settings
+                    .bots
+                    .iter_mut()
+                    .find(|b| b.id == "assistant")
+                    .unwrap();
+                assistant.voice.enabled = true;
+                st.settings_edit_bot("assistant");
+            });
+            settle(&mut rt);
+            check(&mut rt, "bot-speed-trigger");
+            assert!(find(&rt, "settings-bot-delete").is_none());
+            assert!(find(&rt, "bot-projects-kind-0").is_none());
+
+            // Add bot dialog fields and Escape dismissal.
+            rt.update(|st, _| st.settings_add_bot());
+            settle(&mut rt);
+            for key in [
+                "bot-add-dialog",
+                "bot-add-name",
+                "bot-add-harness-0",
+                "bot-add-harness-1",
+                "bot-add-harness-2",
+                "bot-add-harness-3",
+                "bot-add-cancel",
+                "bot-add-submit",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            settle(&mut rt);
+            assert!(rt.state.settings.bots_ui.add.is_none());
+            assert!(find(&rt, "bot-add-dialog").is_none());
+
+            // Delete confirmation modal appears and Escape cancels it.
+            rt.update(|st, _| st.settings_bot_request_delete("bot_scout"));
+            settle(&mut rt);
+            within(&rt, "settings-bot-confirm-dialog", vw, vh);
+            rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+            settle(&mut rt);
+            assert!(rt.state.settings.bots_ui.confirm.is_none());
+            assert!(find(&rt, "settings-bot-confirm-dialog").is_none());
+        }
+    }
+
+    #[test]
+    fn hosts_pairing_and_remote_access_controls_work_at_desktop_and_phone_sizes() {
+        use patterm_protocol::bots::ASSISTANT_BOT_ID;
+        use patterm_protocol::remote::RemoteAccessMode;
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let tap = |rt: &mut Runtime<AppState>, key: &str| {
+                rt.update(|_, tx| tx.scroll_into_view(key.to_owned()));
+                settle(rt);
+                let [x, y, w, h] = find(rt, key)
+                    .unwrap_or_else(|| panic!("{key} not mounted at {vw}x{vh}"))
+                    .target;
+                rt.pointer_move(x + w * 0.5, y + h * 0.5);
+                settle(rt);
+                rt.pointer_down(x + w * 0.5, y + h * 0.5);
+                rt.pointer_up(x + w * 0.5, y + h * 0.5);
+                settle(rt);
+            };
+            let escape = |rt: &mut Runtime<AppState>| {
+                rt.key(KeyEvent {
+                    key: Key::Escape,
+                    mods: Mods::default(),
+                });
+                settle(rt);
+            };
+
+            // Hosts: actions, pairing code, pair form and local assistant.
+            let mut rt = Runtime::new(
+                settings_state(SettingsSection::Hosts),
+                crate::views::view,
+                (vw, vh),
+                Env::new(true, 1.0),
+            );
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            for key in [
+                "settings-hosts-name",
+                "settings-hosts-show-code",
+                "settings-hosts-pair-toggle",
+                "settings-hosts-local-assistant",
+                "settings-peer-host_mac",
+                "settings-hosts-empty",
+            ] {
+                if key == "settings-hosts-empty" {
+                    assert!(find(&rt, key).is_none());
+                    continue;
+                }
+                within(&rt, key, vw, vh);
+            }
+            tap(&mut rt, "settings-hosts-show-code");
+            within(&rt, "settings-hosts-pairing-code", vw, vh);
+            within(&rt, "settings-hosts-code-done", vw, vh);
+            assert!(rt.state.settings.access.code.is_some());
+            tap(&mut rt, "settings-hosts-code-done");
+            assert!(rt.state.settings.access.code.is_none());
+            assert!(find(&rt, "settings-hosts-pairing-code").is_none());
+
+            tap(&mut rt, "settings-hosts-pair-toggle");
+            for key in [
+                "settings-hosts-pair-form",
+                "settings-hosts-pair-url",
+                "settings-hosts-pair-code",
+                "settings-hosts-pair-submit",
+                "settings-hosts-pair-cancel",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            rt.update(|st, _| {
+                st.settings.access.pair_url = rune::TextEdit::new("https://other.ts.net");
+                st.settings.access.pair_code = rune::TextEdit::new("ABCD-EFGH");
+            });
+            settle(&mut rt);
+            tap(&mut rt, "settings-hosts-pair-submit");
+            within(&rt, "settings-hosts-pair-error", vw, vh);
+            assert!(rt.state.settings.access.pairing_open);
+            tap(&mut rt, "settings-hosts-pair-cancel");
+            assert!(find(&rt, "settings-hosts-pair-form").is_none());
+
+            let before_assistant = rt
+                .state
+                .settings
+                .bots
+                .iter()
+                .find(|bot| bot.id == ASSISTANT_BOT_ID)
+                .unwrap()
+                .enabled;
+            tap(&mut rt, "settings-hosts-local-assistant");
+            let after_assistant = rt
+                .state
+                .settings
+                .bots
+                .iter()
+                .find(|bot| bot.id == ASSISTANT_BOT_ID)
+                .unwrap()
+                .enabled;
+            assert_eq!(after_assistant, !before_assistant);
+
+            // Remote access: mode, Tailscale owner, network bind, password form and sign out.
+            let mut rt = Runtime::new(
+                settings_state(SettingsSection::RemoteAccess),
+                crate::views::view,
+                (vw, vh),
+                Env::new(true, 1.0),
+            );
+            rt.on_key = Some(crate::app_on_key);
+            settle(&mut rt);
+            for key in [
+                "settings-remote-mode",
+                "settings-remote-url",
+                "settings-remote-owner",
+                "settings-remote-password",
+                "settings-remote-password-edit",
+                "settings-remote-password-remove",
+                "settings-remote-signout",
+                "settings-section-access-reach",
+                "settings-section-access-password",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+
+            tap(&mut rt, "settings-remote-password-edit");
+            for key in [
+                "settings-remote-password-form",
+                "settings-remote-current-password",
+                "settings-remote-new-password",
+                "settings-remote-repeat-password",
+                "settings-remote-password-submit",
+                "settings-remote-password-cancel",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+            assert!(rt.state.settings.access.editing_password);
+            tap(&mut rt, "settings-remote-password-cancel");
+            assert!(!rt.state.settings.access.editing_password);
+            assert!(find(&rt, "settings-remote-password-form").is_none());
+
+            rt.update(|st, _| st.access_toggle_remote_owner());
+            assert!(rt.state.settings.access.draft.owner_login.is_none());
+            rt.update(|st, _| st.access_toggle_remote_owner());
+            assert_eq!(rt.state.settings.access.draft.owner_login.as_deref(), Some("me@example.com"));
+
+            // Press Network, the right-hand third of the segmented control.
+            rt.update(|_, tx| tx.scroll_into_view("settings-remote-mode"));
+            settle(&mut rt);
+            let [x, y, w, h] = find(&rt, "settings-remote-mode").unwrap().target;
+            rt.pointer_move(x + w * 5.0 / 6.0, y + h * 0.5);
+            settle(&mut rt);
+            rt.pointer_down(x + w * 5.0 / 6.0, y + h * 0.5);
+            rt.pointer_up(x + w * 5.0 / 6.0, y + h * 0.5);
+            settle(&mut rt);
+            assert_eq!(rt.state.settings.access.draft.mode, RemoteAccessMode::Network);
+            within(&rt, "settings-remote-network-warning", vw, vh);
+            within(&rt, "settings-remote-bind-trigger", vw, vh);
+
+            tap(&mut rt, "settings-remote-bind-trigger");
+            let layer_key = if vw < 640.0 {
+                assert!(find(&rt, "settings-remote-bind-content").is_none());
+                "settings-remote-bind-sheet"
+            } else {
+                assert!(find(&rt, "settings-remote-bind-sheet").is_none());
+                "settings-remote-bind-content"
+            };
+            within(&rt, layer_key, vw, vh);
+            let option_key = "settings-remote-bind-option-100.64.0.7";
+            within(&rt, option_key, vw, vh);
+            tap(&mut rt, option_key);
+            assert_eq!(rt.state.settings.access.draft.bind.as_deref(), Some("100.64.0.7"));
+            assert!(find(&rt, layer_key).is_none());
+
+            rt.update(|_, tx| tx.scroll_into_view("settings-remote-apply"));
+            settle(&mut rt);
+            within(&rt, "settings-remote-apply", vw, vh);
+            within(&rt, "settings-remote-cancel", vw, vh);
+            tap(&mut rt, "settings-remote-apply");
+            assert_eq!(
+                rt.state.settings.remote.as_ref().unwrap().saved.as_ref().unwrap().mode,
+                RemoteAccessMode::Network
+            );
+            within(&rt, "settings-remote-notice", vw, vh);
+            assert!(find(&rt, "settings-remote-apply").is_none());
+
+            // Escape still closes the picker remnants after the page flow.
+            escape(&mut rt);
+        }
+    }
+
+    #[test]
+    fn bots_remote_editor_hides_discord_and_uses_host_projects() {
+        use patterm_protocol::bots::BotPurview;
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let demo = AppState::demo();
+            let mut s = settings_state(SettingsSection::Bots);
+            s.attach_net(crate::net::NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            s.conn = crate::state::ConnState::Live;
+            s.settings.hosts = demo.settings.hosts.clone();
+            s.settings.presets = demo.settings.presets.clone();
+            s.settings.catalog = demo.settings.catalog.clone();
+            s.settings.harnesses = demo.settings.harnesses.clone();
+            s.settings_choose_host(Some("mac-studio".into()));
+            s.settings.section = SettingsSection::Bots;
+            s.settings.bots = demo.settings.bots.clone();
+            s.settings
+                .bots
+                .iter_mut()
+                .find(|b| b.id == "bot_scout")
+                .unwrap()
+                .purview = BotPurview::None;
+            s.settings_edit_bot("bot_scout");
+            s.settings_bot_choose_purview(crate::state::settings::bots::BotPurviewDraft::Named);
+            assert_eq!(
+                s.settings.bot_editor.as_ref().unwrap().pin.host.as_deref(),
+                Some("mac-studio")
+            );
+            s.settings_on_net_reply(
+                "settings:bots_projects:1#h1",
+                true,
+                Some(serde_json::json!([
+                    { "id": "remote_docs", "name": "Docs", "kind": "workspace" }
+                ])),
+                None,
+            );
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            let check = |rt: &mut Runtime<AppState>, key: &str| {
+                rt.update(|_, tx| {
+                    tx.instant();
+                    tx.scroll_center_in_instant("settings-scroll", key.to_owned());
+                });
+                settle(rt);
+                within(rt, key, vw, vh);
+            };
+            check(&mut rt, "bot-project-remote_docs");
+            assert!(
+                find(&rt, "bot-project-proj_patterm").is_none(),
+                "local workbench projects are not listed for a paired host"
+            );
+            assert!(find(&rt, "bot-discord").is_none(), "Discord is hidden for a paired host");
+            assert!(find(&rt, "settings-bot-back").is_some());
+        }
+    }
+
+    #[test]
+    fn figures_settings_show_example_preview_is_pinned_and_read_only() {
+        use crate::figure::NativeFigureHost;
+        use crate::state::settings::figures::{
+            FigureExamplePreview, FigureExampleStatus, FigureTemplateRow,
+        };
+        use patterm_protocol::figures::{TemplatePublisher, TemplateVersion};
+        use std::collections::HashMap;
+        use std::rc::Rc;
+        let script = r#"
+const ui = require("@rune/ui");
+const patterm = require("patterm");
+module.exports = {
+  render() {
+    return ui.col({ key: "example-root", pad: 8, gap: 6 }, [
+      ui.text(`can=${patterm.canAnswer}`, { key: "example-can", color: "text" }),
+      ui.row(
+        {
+          key: "example-answer",
+          role: "button",
+          px: 8,
+          py: 4,
+          onPress() {
+            try { patterm.answer("demo", { label: "Yes", value: "yes" }); } catch (e) {}
+          },
+        },
+        ["Answer example"]
+      ),
+    ]);
+  },
+};
+"#;
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let host = Rc::new(NativeFigureHost::new(
+                "cards/verdict v2",
+                script,
+                &serde_json::json!({ "title": "Example 2" }),
+                "cards/verdict version 2".into(),
+                HashMap::new(),
+                false,
+            ));
+            let mut s = settings_state(SettingsSection::Figures);
+            s.messages.clear();
+            s.conversation.observing = true;
+            s.settings.figures.enabled = Some(true);
+            s.settings.figures.templates = Some(vec![FigureTemplateRow {
+                version: TemplateVersion {
+                    name: "cards/verdict".into(),
+                    version: 2,
+                    description: "Latest card".into(),
+                    sha256: "b".repeat(64),
+                    published_by: TemplatePublisher {
+                        role: "agent".into(),
+                        name: Some("Builder".into()),
+                    },
+                    published_at: "2026-12-10T10:00:00Z".into(),
+                },
+                latest: true,
+                count: 1,
+            }]);
+            s.settings.figures.example = Some(FigureExamplePreview {
+                name: "cards/verdict".into(),
+                version: 2,
+                host: Some("mac-studio".into()),
+                status: FigureExampleStatus::Ready {
+                    host,
+                    data: serde_json::json!({ "title": "Example 2" }),
+                    sha256: "b".repeat(64),
+                },
+            });
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            let preview = find(&rt, "settings-figure-example-preview-cards-verdict-2")
+                .expect("example preview mounted");
+            assert!(preview.target[0] >= -0.5 && preview.target[0] + preview.target[2] <= vw + 0.5);
+            assert!(find(&rt, "settings-figure-example-preview-cards-verdict-2:canvas").is_some());
+            let text = rt
+                .elements()
+                .into_iter()
+                .filter_map(|e| e.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("Hide example"));
+            assert!(text.contains("from mac-studio"));
+            assert!(text.contains("Read-only preview"));
+            assert_eq!(
+                find(&rt, "example-can").and_then(|el| el.text).as_deref(),
+                Some("can=false"),
+                "the example script never has an answer bridge"
+            );
+
+            rt.update(|_, tx| tx.scroll_into_view("example-answer".to_owned()));
+            settle(&mut rt);
+            let [x, y, w, h] = find(&rt, "example-answer").expect("script button").target;
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            settle(&mut rt);
+            rt.update(|st, tx| {
+                st.poll(0.1, tx);
+            });
+            settle(&mut rt);
+            assert!(
+                rt.state
+                    .messages
+                    .iter()
+                    .all(|row| !row.text.starts_with("Answer to demo")),
+                "a Settings example cannot send an answer prompt"
+            );
+            assert!(find(&rt, "figure-fig_demo-0:answer-confirm").is_none());
+            assert!(rt.state.settings.figures.example.is_some());
+
+            rt.update(|_, tx| tx.scroll_into_view("settings-figure-example-cards-verdict-2".to_owned()));
+            settle(&mut rt);
+            let [bx, by, bw, bh] = find(&rt, "settings-figure-example-cards-verdict-2")
+                .expect("example action")
+                .target;
+            rt.pointer_down(bx + bw * 0.5, by + bh * 0.5);
+            rt.pointer_up(bx + bw * 0.5, by + bh * 0.5);
+            settle(&mut rt);
+            assert!(rt.state.settings.figures.example.is_none());
+            assert!(find(&rt, "settings-figure-example-preview-cards-verdict-2").is_none());
+
+            // Opening it offline shows the connection error inline instead of
+            // fetching from any other host.
+            let [bx, by, bw, bh] = find(&rt, "settings-figure-example-cards-verdict-2")
+                .expect("example action")
+                .target;
+            rt.pointer_down(bx + bw * 0.5, by + bh * 0.5);
+            rt.pointer_up(bx + bw * 0.5, by + bh * 0.5);
+            settle(&mut rt);
+            assert!(find(&rt, "settings-figure-example-preview-cards-verdict-2:error").is_some());
+            let text = rt
+                .elements()
+                .into_iter()
+                .filter_map(|e| e.text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(text.contains("Connect to load this template's example."));
+            assert_eq!(rt.state.settings.figures.example.as_ref().unwrap().host, None);
         }
     }
 }

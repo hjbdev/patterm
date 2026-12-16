@@ -14,7 +14,7 @@ use web_sys::{
     Response, WebSocket,
 };
 
-use crate::state::conversation::{http_error_message, upload_timeout_ms};
+use crate::state::conversation::{UPLOAD_TIMEOUT_MS, http_error_message};
 
 use super::{EventSink, NetCommand, NetEvent, build_ws_payload, parse_ws_text};
 
@@ -414,39 +414,49 @@ async fn http_upload(
 ) {
     let server_url = state.borrow().server_url.clone();
     let sink = state.borrow().sink.clone();
-    let read = match file {
-        super::UploadFile::Handle(file) => file.read().await,
-        super::UploadFile::Web(file) => {
-            let max = usize::try_from(crate::state::conversation::MAX_ATTACHMENT_BYTES)
-                .unwrap_or(usize::MAX);
-            file.read(max)
-                .await
-                .ok_or_else(|| std::io::Error::other("the browser could not read it"))
-        }
+    use crate::state::conversation::{ATTACHMENT_TOO_LARGE, MAX_ATTACHMENT_BYTES};
+    // Keep picked and dropped Files in the browser, outside the WASM heap.
+    let (size, blob) = match &file {
+        super::UploadFile::Handle(f) => (f.size(), f.js_file()),
+        super::UploadFile::Web(f) => (Some(f.size()), f.js_file()),
     };
-    let bytes = match read {
-        Ok(bytes) => bytes,
-        Err(err) => {
+    let body = if size.is_some_and(|n| n > MAX_ATTACHMENT_BYTES) {
+        Err(ATTACHMENT_TOO_LARGE)
+    } else if let Some(blob) = blob {
+        Ok(blob)
+    } else if let super::UploadFile::Handle(f) = &file {
+        // Clipboard data can be an in-memory handle without a browser File.
+        match f.read_range(0, MAX_ATTACHMENT_BYTES as usize + 1).await {
+            Ok(bytes) if bytes.len() as u64 <= MAX_ATTACHMENT_BYTES => {
+                Ok(js_sys::Uint8Array::from(bytes.as_slice()).into())
+            }
+            Ok(_) => Err(ATTACHMENT_TOO_LARGE),
+            Err(_) => Err("Could not read the file"),
+        }
+    } else {
+        Err("Could not read the file")
+    };
+    let body = match body {
+        Ok(body) => body,
+        Err(message) => {
             (sink)(NetEvent::RpcReply {
                 id,
                 ok: false,
                 result: None,
-                error: Some(format!("Could not read the file: {err}")),
+                error: Some(message.into()),
             });
             return;
         }
     };
     let url = api_url(&server_url, &path);
-    let timeout = upload_timeout_ms(bytes.len() as u64);
-    let body = js_sys::Uint8Array::from(bytes.as_slice());
     report_post(
         &sink,
         id,
         fetch_with_init(
             "POST",
             &url,
-            Some(("application/octet-stream", body.into())),
-            Some(timeout),
+            Some(("application/octet-stream", body)),
+            Some(UPLOAD_TIMEOUT_MS),
         )
         .await,
     );
@@ -561,7 +571,7 @@ async fn fetch_with_init(
 // Match projectLogo.ts. The server stores small raster logos even when the
 // source is a vector favicon. Never fetch a URL supplied by a project.
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = r#"
-export async function rasterLogo(src) {
+export async function rasterLogo(src, cover = false) {
     if (!/^data:image\/[a-z0-9.+-]+(?:;charset=[\w-]+)?;base64,/i.test(src)) throw Error("Image required");
     const image = new Image();
     image.src = src;
@@ -571,19 +581,28 @@ export async function rasterLogo(src) {
     const ctx = canvas.getContext("2d");
     ctx.imageSmoothingQuality = "high";
     const w = image.naturalWidth || 64, h = image.naturalHeight || 64;
-    const scale = 64 / Math.max(w, h);
-    ctx.drawImage(image, (64-w*scale)/2, (64-h*scale)/2, w*scale, h*scale);
+    if (cover) {
+        const side = Math.min(w, h);
+        ctx.drawImage(image, (w-side)/2, (h-side)/2, side, side, 0, 0, 64, 64);
+    } else {
+        const scale = 64 / Math.max(w, h);
+        ctx.drawImage(image, (64-w*scale)/2, (64-h*scale)/2, w*scale, h*scale);
+    }
     return canvas.toDataURL("image/png");
 }
 "#)]
 unsafe extern "C" {
     #[wasm_bindgen::prelude::wasm_bindgen(catch, js_name = rasterLogo)]
-    async fn raster_logo(source: &str) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
+    async fn raster_logo(
+        source: &str,
+        cover: bool,
+    ) -> Result<wasm_bindgen::JsValue, wasm_bindgen::JsValue>;
 }
 
 impl super::NetClient {
     pub(crate) fn prepare_logo(&self, id: String, source: super::LogoSource) {
         use base64::Engine;
+        let cover = id.starts_with(super::BOT_PICTURE_ID_PREFIX);
         let sink = self.inner.state.borrow().sink.clone();
         spawn_local(async move {
             let data = match source {
@@ -594,7 +613,7 @@ impl super::NetClient {
                     if !mime.starts_with("image/") || file.size().is_some_and(|size| size > LIMIT) {
                         None
                     } else {
-                        file.read()
+                        file.read_range(0, LIMIT as usize + 1)
                             .await
                             .ok()
                             .filter(|bytes| bytes.len() <= LIMIT as usize)
@@ -608,7 +627,10 @@ impl super::NetClient {
                 }
             };
             let logo = match data {
-                Some(src) => raster_logo(&src).await.ok().and_then(|v| v.as_string()),
+                Some(src) => raster_logo(&src, cover)
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_string()),
                 None => None,
             };
             sink(NetEvent::RpcReply {

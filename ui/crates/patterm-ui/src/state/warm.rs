@@ -240,3 +240,44 @@ impl AppState {
         self.warm.filled.push((session, process));
     }
 }
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+impl AppState {
+    pub(crate) fn load_prefetch_choice(&mut self) {
+        self.desktop_prefetch = match super::preference_path("prefetch").and_then(|path| std::fs::read_to_string(path).ok()).as_deref() {
+            Some("always") => 1,
+            Some("never") => 2,
+            _ => 0,
+        };
+    }
+
+    pub(crate) fn prefetch_choice(&self) -> usize {
+        self.desktop_prefetch
+    }
+
+    pub(crate) fn set_prefetch_choice(&mut self, choice: usize) {
+        let Some(value) = ["auto", "always", "never"].get(choice) else { return };
+        self.desktop_prefetch = choice;
+        self.warm.suspend();
+        if !self.can_warm() {
+            self.previews.retain(|p| !self.warm.filled.iter().any(|(s, id)| s == &p.session && id == &p.process));
+            self.warm.filled.clear();
+        }
+        if self.net.is_some() && !super::preference_path("prefetch").is_some_and(|path| {
+            path.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok())
+                && std::fs::write(path, value).is_ok()
+        }) {
+            self.settings.error = Some("Couldn’t save this preference. It applies until you close the app.".into());
+        }
+    }
+
+    pub(super) fn can_warm(&self) -> bool {
+        match self.desktop_prefetch {
+            1 => true,
+            0 => reqwest::Url::parse(&self.server_url).is_ok_and(|url| {
+                matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"))
+            }),
+            _ => false,
+        }
+    }
+}

@@ -379,6 +379,7 @@ fn classify_execute_code(code: &str) -> (BotPresenceCategory, &'static str) {
         "assistant_memory",
         "browser_",
         "html_render",
+        "figure_render",
         "spawn_agent",
         "send_message",
     ] {
@@ -414,7 +415,14 @@ pub fn classify_tool_name(name: &str) -> (BotPresenceCategory, &'static str) {
     }
     if matches!(
         name,
-        "html_render" | "html_preview" | "image-generator" | "generate_image"
+        "html_render"
+            | "html_preview"
+            | "figure_render"
+            | "figure_template_list"
+            | "figure_template_get"
+            | "figure_template_publish"
+            | "image-generator"
+            | "generate_image"
     ) {
         return (BotPresenceCategory::Visual, "Preparing visual");
     }

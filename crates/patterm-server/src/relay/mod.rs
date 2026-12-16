@@ -7,8 +7,9 @@
 //!   unqualifying them for it.
 //! - [`client`]: this host's side. A browser's typed request, socket
 //!   operation or upload that names a paired host's record runs there.
-//! - [`serve`]: the other side. `client.api`, `client.socket`,
-//!   `client.upload`, `workbench.read` and `bots.read`.
+//! - [`serve`]: the other side. `client.api`, `client.socket`, `client.upload`
+//!   (and its streamed `client.upload.*` sessions), `workbench.read` and
+//!   `bots.read`.
 //! - [`terminals`]: the paired host's terminal frames and their resync.
 //! - [`workbench`]: paired hosts' records merged into this host's
 //!   workbench.

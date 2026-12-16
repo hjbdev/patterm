@@ -18,24 +18,118 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
-use crate::state::conversation::{http_error_message, upload_timeout_ms};
+use crate::state::conversation::{UPLOAD_TIMEOUT_MS, http_error_message};
 
 use super::{
     EventSink, NetCommand, NetEvent, build_ws_payload, origin_of, parse_ws_text, ws_url_of,
 };
 
-#[path = "schedule.rs"]
-mod schedule;
 #[cfg(not(target_os = "android"))]
 #[path = "saved_session.rs"]
 mod saved_session;
+#[path = "schedule.rs"]
+mod schedule;
 
 use schedule::GetScheduler;
 
 #[derive(Clone)]
 pub struct NativeNet {
+    sink: EventSink,
     tx: UnboundedSender<(u64, NetCommand)>,
     socket: Arc<AtomicU64>,
+}
+
+// Rasterise a bounded local image into the small 64px PNG that leaves the
+// device. Project logos keep the whole image; bot avatar pictures centre-crop
+// a square and downsize it so they cover the circular avatar like Vue.
+fn raster_image(file: &rune::FileHandle, cover: bool) -> Option<String> {
+    use base64::Engine;
+    use std::io::{Cursor, Read};
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    const SIZE: u32 = 64;
+    let mut bytes = Vec::new();
+    file.reader()
+        .ok()?
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > LIMIT {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(96 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().ok()?.into_rgba8();
+    let square = if cover {
+        let (width, height) = image.dimensions();
+        let side = width.min(height).max(1);
+        let crop =
+            image::imageops::crop_imm(&image, (width - side) / 2, (height - side) / 2, side, side)
+                .to_image();
+        image::imageops::resize(&crop, SIZE, SIZE, image::imageops::FilterType::Triangle)
+    } else {
+        let (width, height) = image.dimensions();
+        let scale = f64::from(SIZE) / f64::from(width.max(height).max(1));
+        let target_width = ((f64::from(width) * scale).round() as u32).clamp(1, SIZE);
+        let target_height = ((f64::from(height) * scale).round() as u32).clamp(1, SIZE);
+        let scaled = image::imageops::resize(
+            &image,
+            target_width,
+            target_height,
+            image::imageops::FilterType::Triangle,
+        );
+        let mut square = image::RgbaImage::new(SIZE, SIZE);
+        image::imageops::replace(
+            &mut square,
+            &scaled,
+            i64::from((SIZE - scaled.width()) / 2),
+            i64::from((SIZE - scaled.height()) / 2),
+        );
+        square
+    };
+    let mut png = Cursor::new(Vec::new());
+    square.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+    ))
+}
+
+impl super::NetClient {
+    /// Prepare a picked image off the UI thread. Bot picture ids under
+    /// [`super::BOT_PICTURE_ID_PREFIX`] centre-crop square; project logos keep
+    /// their whole image with transparent padding.
+    pub(crate) fn prepare_logo(&self, id: String, file: rune::FileHandle) {
+        let cover = id.starts_with(super::BOT_PICTURE_ID_PREFIX);
+        let sink = self.inner.sink.clone();
+        let failed_sink = self.inner.sink.clone();
+        let reply = id.clone();
+        if std::thread::Builder::new()
+            .name("picture-raster".into())
+            .spawn(move || {
+                let result = raster_image(&file, cover).map(Value::String);
+                sink(NetEvent::RpcReply {
+                    id,
+                    ok: result.is_some(),
+                    result,
+                    error: None,
+                });
+            })
+            .is_err()
+        {
+            failed_sink(NetEvent::RpcReply {
+                id: reply,
+                ok: false,
+                result: None,
+                error: None,
+            });
+        }
+    }
 }
 
 impl NativeNet {
@@ -43,6 +137,7 @@ impl NativeNet {
         let (tx, rx) = mpsc::unbounded_channel();
         let socket = Arc::new(AtomicU64::new(0));
         let next = socket.clone();
+        let events = sink.clone();
         #[cfg(target_os = "android")]
         let launch = crate::android::launch();
         std::thread::Builder::new()
@@ -62,7 +157,7 @@ impl NativeNet {
                 ));
             })
             .expect("spawn patterm-ui-net thread");
-        Self { tx, socket }
+        Self { tx, socket, sink: events }
     }
 
     pub fn send(&self, cmd: NetCommand) {
@@ -833,15 +928,54 @@ async fn http_send(
     report_post(shared, id, req, trusted, sent.as_deref()).await;
 }
 
-/// Reads a picked file on a blocking worker, then posts its bytes.
+fn upload_body(reader: Box<dyn std::io::Read + Send>, size: Option<u64>) -> reqwest::Body {
+    use crate::state::conversation::MAX_ATTACHMENT_BYTES;
+    use std::io::{Error, Read};
+    // reqwest requires a Sync body. The stream owns this reader exclusively.
+    let blocks = futures_util::stream::try_unfold(
+        (Mutex::new(reader), 0u64),
+        move |(mut reader, total)| async move {
+            tokio::task::spawn_blocking(move || {
+                let mut buf = vec![0; 128 * 1024];
+                let n = reader.get_mut().unwrap().read(&mut buf)?;
+                if n == 0 {
+                    if size.is_some_and(|expected| expected != total) {
+                        return Err(Error::other("File size changed during upload"));
+                    }
+                    return Ok(None);
+                }
+                let total = total + n as u64;
+                if total > MAX_ATTACHMENT_BYTES || size.is_some_and(|expected| total > expected) {
+                    return Err(Error::other("File grew during upload"));
+                }
+                buf.truncate(n);
+                let block = http_body::Frame::data(bytes::Bytes::from(buf));
+                Ok(Some((block, (reader, total))))
+            })
+            .await
+            .map_err(Error::other)?
+        },
+    );
+    reqwest::Body::wrap(http_body_util::StreamBody::new(blocks))
+}
+
+/// Open and read on blocking workers. Only read another block when HTTP is
+/// ready for it. Dropping the request also stops the next disk read.
 async fn http_upload(shared: &SharedHttp, id: String, path: String, file: super::UploadFile) {
-    let read = move || match file {
-        super::UploadFile::Handle(file) => file.read_bytes(),
-        // Only a browser page lists these.
-        super::UploadFile::Web(_) => Err(std::io::Error::other("not a native file")),
+    use crate::state::conversation::{ATTACHMENT_TOO_LARGE, MAX_ATTACHMENT_BYTES};
+    use std::io::Error;
+    let open = move || {
+        let super::UploadFile::Handle(file) = file else {
+            return Err(Error::other("not a native file"));
+        };
+        let size = file.size();
+        if size.is_some_and(|n| n > MAX_ATTACHMENT_BYTES) {
+            return Err(Error::other(ATTACHMENT_TOO_LARGE));
+        }
+        Ok((file.reader()?, size))
     };
-    let bytes = match tokio::task::spawn_blocking(read).await {
-        Ok(Ok(bytes)) => bytes,
+    let (reader, size) = match tokio::task::spawn_blocking(open).await {
+        Ok(Ok(pair)) => pair,
         Ok(Err(err)) => {
             (shared.sink)(NetEvent::RpcReply {
                 id,
@@ -863,18 +997,18 @@ async fn http_upload(shared: &SharedHttp, id: String, path: String, file: super:
     };
     let url = absolute_url(shared, path);
     let trusted = same_origin_url(shared, &url);
-    let timeout = upload_timeout_ms(bytes.len() as u64);
+    let body = upload_body(reader, size);
     let mut req = shared
         .http
         .post(&url)
-        .timeout(Duration::from_millis(timeout))
+        .timeout(Duration::from_millis(UPLOAD_TIMEOUT_MS))
         .header(ORIGIN, &shared.origin)
         .header(reqwest::header::CONTENT_TYPE, "application/octet-stream");
     let sent = trusted.then(|| shared.cookie_header()).flatten();
     if let Some(cookie) = sent.as_deref() {
         req = req.header(COOKIE, cookie);
     }
-    report_post(shared, id, req.body(bytes), trusted, sent.as_deref()).await;
+    report_post(shared, id, req.body(body), trusted, sent.as_deref()).await;
 }
 
 fn absolute_url(shared: &SharedHttp, path: String) -> String {
@@ -1146,6 +1280,103 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_logo_preserves_aspect_and_removes_source_data() {
+        use base64::Engine;
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(120, 60, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let file = rune::FileHandle::from_bytes("logo.png", bytes.into_inner());
+        let data = raster_image(&file, false).unwrap();
+        let png = base64::engine::general_purpose::STANDARD.decode(data.strip_prefix("data:image/png;base64,").unwrap()).unwrap();
+        let image = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (64, 64));
+        assert_eq!(image.get_pixel(32, 0).0[3], 0);
+        assert_eq!(image.get_pixel(32, 32).0, [1, 2, 3, 255]);
+        assert!(raster_image(&rune::FileHandle::from_bytes("invalid.png", vec![42]), false).is_none());
+    }
+
+    #[test]
+    fn native_picture_worker_crops_webp_avatars_and_keeps_logo_padding() {
+        use base64::Engine;
+        let decode = |url: &str| {
+            let png = base64::engine::general_purpose::STANDARD
+                .decode(url.strip_prefix("data:image/png;base64,").unwrap())
+                .unwrap();
+            image::load_from_memory(&png).unwrap().to_rgba8()
+        };
+
+        // Project logos keep the whole landscape image with transparent padding.
+        let mut logo_bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(120, 60, image::Rgba([1, 2, 3, 255]))
+            .write_to(&mut logo_bytes, image::ImageFormat::Png)
+            .unwrap();
+        let logo = raster_image(&rune::FileHandle::from_bytes(
+            "logo.png",
+            logo_bytes.into_inner(),
+        ), false)
+        .expect("logo");
+        let logo = decode(&logo);
+        assert_eq!(logo.dimensions(), (64, 64));
+        assert_eq!(logo.get_pixel(32, 0).0[3], 0);
+        assert_eq!(logo.get_pixel(32, 32).0, [1, 2, 3, 255]);
+
+        // Avatar pictures centre-crop the square before downsizing, filling the circle.
+        let mut avatar = image::RgbaImage::from_pixel(120, 60, image::Rgba([240, 20, 10, 255]));
+        for y in 0..60 {
+            for x in 0..30 {
+                avatar.put_pixel(x, y, image::Rgba([10, 240, 20, 255]));
+                avatar.put_pixel(119 - x, y, image::Rgba([10, 240, 20, 255]));
+            }
+        }
+        let mut avatar_bytes = std::io::Cursor::new(Vec::new());
+        avatar
+            .write_to(&mut avatar_bytes, image::ImageFormat::Png)
+            .unwrap();
+        let cropped = raster_image(&rune::FileHandle::from_bytes(
+            "avatar.png",
+            avatar_bytes.into_inner(),
+        ), true)
+        .expect("avatar");
+        let cropped = decode(&cropped);
+        assert_eq!(cropped.dimensions(), (64, 64));
+        assert_eq!(cropped.get_pixel(0, 0).0, [240, 20, 10, 255]);
+        assert_eq!(cropped.get_pixel(63, 0).0, [240, 20, 10, 255]);
+        assert_eq!(cropped.get_pixel(32, 32).0[3], 255);
+
+        // WebP is decoded by the same bounded worker.
+        let mut webp_bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(40, 20, image::Rgba([12, 34, 56, 255]))
+            .write_to(&mut webp_bytes, image::ImageFormat::WebP)
+            .unwrap();
+        let webp = raster_image(&rune::FileHandle::from_bytes(
+            "avatar.webp",
+            webp_bytes.into_inner(),
+        ), true)
+        .expect("webp avatar");
+        let webp = decode(&webp);
+        assert_eq!(webp.dimensions(), (64, 64));
+        assert_eq!(webp.get_pixel(32, 32).0, [12, 34, 56, 255]);
+
+        // JPEG is accepted by the same path.
+        let mut jpeg_bytes = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(40, 20, image::Rgb([90, 120, 150]))
+            .write_to(&mut jpeg_bytes, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = raster_image(&rune::FileHandle::from_bytes(
+            "avatar.jpg",
+            jpeg_bytes.into_inner(),
+        ), true)
+        .expect("jpeg avatar");
+        let jpeg = decode(&jpeg);
+        assert_eq!(jpeg.dimensions(), (64, 64));
+        assert_eq!(jpeg.get_pixel(32, 32).0[3], 255);
+
+        assert!(
+            raster_image(&rune::FileHandle::from_bytes("invalid.png", vec![42]), true).is_none()
+        );
+    }
+
+    #[test]
     fn old_replies_cannot_clear_a_rotated_session() {
         let shared = SharedHttp {
             #[cfg(target_os = "android")]
@@ -1175,6 +1406,32 @@ mod tests {
             shared.cookie_header().as_deref(),
             Some("patterm_session=login")
         );
+    }
+
+    #[test]
+    fn upload_stream_preserves_large_files_and_rejects_size_changes() {
+        use http_body_util::BodyExt;
+        use std::io::{Cursor, Read};
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let size = 11 * 1024 * 1024 + 17;
+                let reader = std::io::repeat(0x5a).take(size);
+                let mut body = upload_body(Box::new(reader), Some(size));
+                let mut total = 0;
+                while let Some(frame) = body.frame().await {
+                    let bytes = frame.unwrap().into_data().unwrap();
+                    assert!(bytes.len() <= 128 * 1024);
+                    assert!(bytes.iter().all(|&b| b == 0x5a));
+                    total += bytes.len() as u64;
+                }
+                assert_eq!(total, size);
+                for expected in [1, 3] {
+                    let body = upload_body(Box::new(Cursor::new([1, 2])), Some(expected));
+                    assert!(body.collect().await.is_err());
+                }
+            });
     }
 
     #[test]

@@ -9,6 +9,7 @@ pub mod conversation;
 pub mod conversation_cards;
 pub mod diff;
 pub mod figure;
+pub mod figures;
 pub mod gallery;
 pub mod host_edit;
 pub mod launch;
@@ -142,6 +143,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     use crate::state::shell::Feedback;
     let notice = match &s.shell.feedback {
         Some((Feedback::LinkCopied, _)) => Some(("Link copied", &icons::CHECK)),
+        Some((Feedback::Notice(notice), _)) => Some((notice.as_str(), &icons::CHECK)),
         Some((Feedback::ImportFailed(notice), _))
         | Some((Feedback::ActionFailed(notice), _)) => {
             Some((notice.as_str(), &icons::ALERT_TRIANGLE))
@@ -170,6 +172,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             -3.0,
         ));
     }
+    let root = root.on_any_press(crate::state::telemetry::observe_press);
     if let Some(url) = &s.link_menu {
         layer.push(components::overlay::link_sheet(url, s.sheet_bottom_inset()));
         return rune_kit::root(root, layer);
@@ -1022,6 +1025,8 @@ mod verification {
                 path: format!("/srv/repos/project-{i:02}"),
                 kind: ProjectKind::Workspace,
                 host: (i % 5 == 0).then(|| "workstation".into()),
+                host_id: None,
+                remotes: Vec::new(),
                 logo: None,
             })
             .collect();
@@ -1585,6 +1590,76 @@ mod verification {
     }
 
     #[test]
+    fn launch_target_pickers_offer_linked_hosts_in_hero_and_new_agent() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut state = AppState::demo();
+            state
+                .projects
+                .iter_mut()
+                .find(|project| project.id == "proj_patterm")
+                .unwrap()
+                .remotes
+                .push(crate::state::RemoteProjectEntry {
+                    host: "mac-studio".into(),
+                    host_id: Some("host_mac".into()),
+                    project_id: "mac-studio:proj_remote".into(),
+                });
+            state.open_new_conversation();
+            let mut rt = Runtime::new(state, super::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            click(&mut rt, "hero-project-trigger");
+            if vw < 640.0 {
+                assert!(find_live(&rt, "hero-project-sheet").is_some());
+            } else {
+                assert!(find_live(&rt, "hero-project-content").is_some());
+            }
+            click(&mut rt, "hero-project-option-mac-studio:proj_remote");
+            assert_eq!(
+                rt.state.current_launch_target().unwrap().host.as_deref(),
+                Some("mac-studio")
+            );
+            assert!(find_live(&rt, "hero-project-sheet").is_none());
+            assert!(find_live(&rt, "hero-project-content").is_none());
+
+            rt.update(|s, _| s.open_new_agent());
+            settle(&mut rt);
+            assert_eq!(
+                rt.state.current_launch_target().unwrap().host,
+                None,
+                "the New agent dialog starts on this computer"
+            );
+            click(&mut rt, "launch-target-picker-trigger");
+            if vw < 640.0 {
+                assert!(
+                    find_live(&rt, "launch-target-picker-sheet").is_some(),
+                    "open={} keys={:?}",
+                    rt.state.shell.launch_target_combo.is_open(),
+                    rt.elements()
+                        .iter()
+                        .filter_map(|e| e.key.clone())
+                        .filter(|k| k.contains("launch"))
+                        .collect::<Vec<_>>()
+                );
+            } else {
+                assert!(
+                    find_live(&rt, "launch-target-picker-content").is_some(),
+                    "open={} keys={:?}",
+                    rt.state.shell.launch_target_combo.is_open(),
+                    rt.elements()
+                        .iter()
+                        .filter_map(|e| e.key.clone())
+                        .filter(|k| k.contains("launch"))
+                        .collect::<Vec<_>>()
+                );
+            }
+            click(&mut rt, "launch-target-picker-option-mac-studio:proj_remote");
+            let target = rt.state.current_launch_target().unwrap();
+            assert_eq!(target.target_project_id, "mac-studio:proj_remote");
+            assert_eq!(target.host.as_deref(), Some("mac-studio"));
+        }
+    }
+
+    #[test]
     fn new_agent_worktree_picker_uses_sheet_on_phone_and_popover_on_desktop() {
         for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
             let mut state = AppState::demo();
@@ -2048,6 +2123,7 @@ mod verification {
                 status: crate::state::conversation::AttachmentStatus::Ready,
                 path: Some("/uploads/shot.png".into()),
                 route,
+                upload_token: 0,
                 file: None,
                 thumbnail: None,
             }];
@@ -4237,6 +4313,170 @@ mod verification {
         });
         settle(&mut rt);
         assert!(find_live(&rt, "sess-lead-status-sess_rune_spike-count").is_none());
+    }
+
+    #[test]
+    fn native_figures_render_in_transcript_by_token_and_send_answers() {
+        use crate::state::types::{ChatRow, FigureCreate, FigureSource};
+        use patterm_protocol::conversation::{MessageKind, Role};
+        let script = r#"
+const ui = require("@rune/ui");
+const patterm = require("patterm");
+let booted = false;
+module.exports = {
+  render() {
+    if (!booted) {
+      booted = true;
+      patterm.answer("boot", { label: "Auto", value: "auto" });
+    }
+    return ui.col({ key: "figure-root", pad: 8, gap: 6 }, [
+      ui.text("Native figure body", { key: "native-text", color: "text" }),
+      ui.row(
+        {
+          key: "native-pick",
+          role: "button",
+          px: 8,
+          py: 4,
+          onPress() { patterm.answer("pick", { label: "Yes", value: "yes" }); },
+        },
+        ["Pick Yes"]
+      ),
+      ui.row(
+        { key: "native-fake-confirm", role: "button", px: 8, py: 4 },
+        ["Send answer"]
+      ),
+    ]);
+  },
+};
+"#;
+        let mut state = AppState::demo();
+        state.tab = Tab::Conversation;
+        state.mobile_screen = MobileScreen::Detail;
+        state.composer = TextEdit::new("keep this draft");
+        state.messages = vec![
+            ChatRow {
+                id: "fig_tool".into(),
+                role: Role::Assistant,
+                kind: MessageKind::Tool,
+                title: Some("Render figure".into()),
+                text: String::new(),
+                figure: Some(FigureCreate {
+                    id: "fig_demo".into(),
+                    title: "Native choice".into(),
+                    source: FigureSource::Script {
+                        script: script.into(),
+                    },
+                    height: None,
+                    sha256: Some("f".repeat(64)),
+                }),
+                ..ChatRow::default()
+            },
+            ChatRow {
+                id: "fig_reply".into(),
+                role: Role::Assistant,
+                kind: MessageKind::Text,
+                text: "Here is the choice:\n\n[patterm_figure:fig_demo]\n\nPick one.".into(),
+                ..ChatRow::default()
+            },
+        ];
+        let mut rt = Runtime::new(state, super::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        assert!(
+            find_live(&rt, "figure-fig_demo-0").is_some(),
+            "native figure card renders at its [patterm_figure:id] token"
+        );
+        assert!(find_live(&rt, "figure-fig_demo-0:title").is_some());
+        assert!(find_live(&rt, "native-pick").is_some(), "figure script rendered");
+        assert!(
+            find_live(&rt, "conv-figures-unavailable").is_none(),
+            "native figures are not mistaken for legacy HTML figures"
+        );
+
+        // An unsolicited answer on load is staged for explicit host
+        // confirmation, never sent on its own.
+        rt.update(|s, tx| {
+            s.poll(0.1, tx);
+        });
+        settle(&mut rt);
+        assert!(
+            rt.state.messages.iter().all(|row| row.role != Role::User),
+            "a script's on-load answer must not send a prompt"
+        );
+        assert_eq!(
+            find_live(&rt, "figure-fig_demo-0:answer-confirm:text")
+                .and_then(|el| el.text)
+                .as_deref(),
+            Some("Answer to boot: Auto (auto)"),
+            "host confirmation shows the exact plain text"
+        );
+        click(&mut rt, "native-fake-confirm");
+        assert!(
+            rt.state.messages.iter().all(|row| row.role != Role::User),
+            "a script-rendered button cannot send the staged answer"
+        );
+        click(&mut rt, "figure-fig_demo-0:answer-confirm:cancel");
+        settle(&mut rt);
+        assert!(find_live(&rt, "figure-fig_demo-0:answer-confirm").is_none());
+        assert!(rt.state.messages.iter().all(|row| row.role != Role::User));
+
+        click(&mut rt, "native-pick");
+        rt.update(|s, tx| {
+            s.poll(0.1, tx);
+        });
+        settle(&mut rt);
+        assert!(
+            rt.state.messages.iter().all(|row| row.role != Role::User),
+            "a figure click stages an answer for confirmation"
+        );
+        assert_eq!(
+            find_live(&rt, "figure-fig_demo-0:answer-confirm:text")
+                .and_then(|el| el.text)
+                .as_deref(),
+            Some("Answer to pick: Yes (yes)")
+        );
+        click(&mut rt, "figure-fig_demo-0:answer-confirm:send");
+        settle(&mut rt);
+        let answer = rt
+            .state
+            .messages
+            .iter()
+            .rev()
+            .find(|row| row.role == Role::User)
+            .map(|row| row.text.as_str());
+        assert_eq!(answer, Some("Answer to pick: Yes (yes)"));
+        assert_eq!(rt.state.composer.text, "keep this draft");
+        assert!(find_live(&rt, "figure-fig_demo-0:answer-confirm").is_none());
+
+        click(&mut rt, "figure-fig_demo-0:source-toggle");
+        settle(&mut rt);
+        assert!(find_live(&rt, "figure-fig_demo-0:source-view").is_some());
+
+        // Legacy HTML is never executed or turned into a native card.
+        rt.update(|s, _| {
+            s.messages = vec![ChatRow {
+                id: "html_tool".into(),
+                role: Role::Assistant,
+                kind: MessageKind::Tool,
+                title: Some("Render figure".into()),
+                tool_name: Some("mcp__patterm__html_render".into()),
+                tool_target: Some("patterm: html_render".into()),
+                tool_family: Some(patterm_protocol::tool_family::ToolFamily::Mcp),
+                text: serde_json::json!({
+                    "ok": true,
+                    "ref": "[patterm_figure:html_1]",
+                    "sha256": "a".repeat(64),
+                })
+                .to_string(),
+                ..ChatRow::default()
+            }];
+            s.figures.reset();
+        });
+        settle(&mut rt);
+        assert!(find_live(&rt, "figure-html_1-0").is_none());
+        assert!(
+            find_live(&rt, "html_tool:canvas").is_none(),
+            "HTML is never drawn in Rune"
+        );
     }
 
     #[test]

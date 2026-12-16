@@ -85,9 +85,20 @@ Install and sign in to the agent CLIs you want to use separately. Add a project
 folder, then use **+** to open a new conversation (or Ctrl+N in the desktop
 app and installed browser app). Choose a CLI, project and
 model, attach files if needed, and send the first message. Linux releases ship
-the native Rust server and Rune desktop app. To update, open Patterm in the
-browser and go to Settings › About, because the Linux app has no update controls
-yet. Reopen the app afterwards.
+the native Rust server and Rune desktop app. Use Settings › About to check for
+updates, choose whether to include prereleases and install an update on the
+selected host. Reopen the Linux app after updating this machine.
+
+In Rune’s new conversation composer, open the project picker to choose
+this machine or a linked host. The New Agent dialog and command palette
+also offer a Target field. Choosing another machine uploads the attachments
+there too. Files already uploaded on the first machine stay there until
+the upload store clears them.
+
+Drop a ZIP on the composer or use the paperclip. Rune accepts up to 256 MiB
+per file and 10 MiB per image. The agent gets a path on its own machine for
+ZIPs, videos and files over 10 MiB. Its usual file permissions still apply.
+For uploads over 10 MiB to a paired machine, update both servers.
 
 On Linux, `patterm` and the Patterm desktop entry open the native Rune app. The
 browser at `http://localhost:8787` still opens Vue. The app needs libxkbcommon
@@ -102,10 +113,12 @@ The app updates with the Patterm install on this machine. If it opens a server
 on another machine, update that server separately. Pairing hosts doesn't change
 which interface opens.
 
-The native app doesn't do everything the web window did yet. It shows no system
-notifications and no unread badge on its icon, so use the browser if you rely on
-alerts. It also has no voice calls or project logo upload, forgets the sidebar
-width when it closes, and says nothing if a link can't open.
+The Linux app sends desktop notifications through the session bus when the
+window is in the background. It has no unread badge on its icon. Voice calls
+still require the browser. The app remembers your sidebar
+width and can upload PNG and JPEG project logos. Under Settings → Conversations,
+Automatic reads ahead only when the server is on this machine. Choose Always to
+allow read-ahead on a remote server or Never to turn it off.
 
 For Antigravity, install the [official CLI](https://antigravity.google/docs/install/)
 and run `agy acp --login` on the machine hosting Patterm, then choose
@@ -165,9 +178,13 @@ or 11 are attached to each [release](https://github.com/hjbdev/patterm/releases)
 They haven't had hands-on testing with agent CLIs yet, and have no background
 service.
 
-Agents can render HTML figures in replies with `html_render`; saved templates
-let them fill a versioned page with data. Manage figures and inspect template
-versions in Settings › Figures. Local agents can use `stay_quiet` to finish a
+Agents can use `figure_render` to show sandboxed, interactive `@rune/ui` figures
+in Rune. Saved templates keep their original version when an agent publishes
+a new one. Manage figures and inspect versions in Settings › Figures. The web
+client still supports `html_render` and existing HTML templates. Rune never
+executes HTML from a transcript.
+
+Local agents can use `stay_quiet` to finish a
 turn without a turn-finished notification.
 
 ### Rolling back an update

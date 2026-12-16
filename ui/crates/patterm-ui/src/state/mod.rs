@@ -7,24 +7,26 @@ pub mod context;
 pub mod conversation;
 pub mod diff;
 pub mod browser;
+pub mod figures;
 pub mod gallery;
 pub mod host_edit;
 pub mod hosts;
 pub mod images;
 pub mod import_notices;
+pub mod launch_targets;
 pub mod palette;
 pub mod routines;
 pub mod settings;
 pub mod shell;
 pub mod sidebar_width;
 pub mod task_drawer;
+pub mod telemetry;
 pub mod terminal;
 pub mod typefaces;
 pub mod types;
 pub mod usage;
 pub mod uuid;
 mod video_notes;
-#[cfg(any(target_arch = "wasm32", target_os = "android"))]
 mod warm;
 mod wire;
 #[cfg(target_arch = "wasm32")]
@@ -53,8 +55,9 @@ use crate::terminal::TerminalGrid;
 pub use self::bots::BotsState;
 pub use self::shell::MobileSection;
 pub use self::types::{
-    BotEntry, BotItem, BotSessionEntry, ChatRow, ConnState, MobileScreen, ProcessEntry,
-    ProjectEntry, SessionEntry, SidebarMode, StatusLabelEntry, Tab, WorktreeEntry,
+    BotEntry, BotItem, BotSessionEntry, ChatRow, ConnState, LaunchTarget, LaunchTargetPin,
+    MobileScreen, ProcessEntry, ProjectEntry, RemoteProjectEntry, SessionEntry, SidebarMode,
+    StatusLabelEntry, Tab, WorktreeEntry,
 };
 use self::conversation::ConversationUiState;
 use self::workbench::{HeldWorkbench, PatchOutcome};
@@ -150,6 +153,15 @@ impl AppState {
     }
 }
 
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+pub(super) fn preference_path(key: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| std::env::home_dir().map(|home| home.join(".config")))
+        .map(|dir| dir.join("patterm-shell").join(key))
+}
+
 #[derive(Default)]
 pub struct PhoneStartup {
     pub phone: std::cell::Cell<Option<bool>>,
@@ -175,8 +187,9 @@ pub struct PhoneStartup {
 }
 
 pub struct AppState {
-    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
     warm: warm::Warm,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    desktop_prefetch: usize,
     pub startup: PhoneStartup,
     pub link_menu: Option<String>,
     /// Safe-area bottom plus keyboard inset for mobile bottom sheets (set by `views::view`).
@@ -186,6 +199,8 @@ pub struct AppState {
     /// Bumped by every composer, project, thread or tab change so a picker opened for an older
     /// draft cannot attach files or show errors after the user returns to the same draft.
     pub(super) attachment_picker_epoch: u64,
+    /// Fences attachment upload replies to the route/target that sent them.
+    pub(crate) upload_seq: u64,
     pub server_url: String,
     pub conn: ConnState,
     pub conn_detail: String,
@@ -216,6 +231,8 @@ pub struct AppState {
     pub settings: settings::SettingsUiState,
     pub routines: routines::RoutinesUiState,
     pub usage: usage::UsageUiState,
+    /// Opt-in client usage telemetry for the local server (`state::telemetry`).
+    pub(crate) usage_telemetry: telemetry::UsageTelemetryState,
     /// `/api/hosts` has been asked for a page's host picker (`state::hosts`).
     pub(crate) hosts_requested: bool,
     /// A `settings` change arrived during that read.
@@ -266,6 +283,8 @@ pub struct AppState {
     pub diff_review: diff::DiffReview,
 
     pub figure: FigureHost,
+    /// Native Rune figures in transcripts and their sandboxed VMs.
+    pub figures: figures::NativeFiguresState,
     /// Decoded project logos, bot pictures and faces, shared by content.
     pub images: rune::ImageCache,
     pub media: images::MediaStore,
@@ -375,13 +394,15 @@ impl AppState {
             sheet_bottom: Default::default(),
             shell_paste: None,
             attachment_picker_epoch: 0,
+            upload_seq: 0,
             server_url: default_server_url(),
             conn: ConnState::Connecting,
             conn_detail: "Connecting...".into(),
             auth_error: None,
             tab: Tab::Conversation,
-            #[cfg(any(target_arch = "wasm32", target_os = "android"))]
             warm: warm::Warm::default(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            desktop_prefetch: 0,
             location_ready: false,
             mobile_screen: MobileScreen::Home,
             drawer_open: false,
@@ -403,6 +424,7 @@ impl AppState {
             settings: settings::SettingsUiState::live(),
             routines: routines::RoutinesUiState::live(),
             usage: usage::UsageUiState::live(),
+            usage_telemetry: telemetry::UsageTelemetryState::live(),
             hosts_requested: false,
             hosts_changed: false,
             import_notices: Default::default(),
@@ -440,6 +462,7 @@ impl AppState {
             diff_error: None,
             diff_review: diff::DiffReview::default(),
             figure: FigureHost::demo(),
+            figures: figures::NativeFiguresState::default(),
             images: rune::ImageCache::new(std::sync::Arc::new(|| {})),
             media: images::MediaStore::default(),
             net: None,
@@ -483,6 +506,8 @@ impl AppState {
                 path: "~/Dev/patterm-desktop".into(),
                 kind: ProjectKind::Workspace,
                 host: None,
+                host_id: None,
+                remotes: Vec::new(),
                 logo: None,
             },
             ProjectEntry {
@@ -491,6 +516,8 @@ impl AppState {
                 path: "~/Dev/rune".into(),
                 kind: ProjectKind::Workspace,
                 host: Some("mac-studio".into()),
+                host_id: Some("host_mac".into()),
+                remotes: Vec::new(),
                 // A saved logo, so the offline demo exercises `ProjectLogo.vue`'s image path.
                 logo: Some(DEMO_RUNE_LOGO.into()),
             },
@@ -665,13 +692,15 @@ impl AppState {
             sheet_bottom: Default::default(),
             shell_paste: None,
             attachment_picker_epoch: 0,
+            upload_seq: 0,
             server_url: default_server_url(),
             conn: ConnState::Demo,
             conn_detail: "Offline Demo".into(),
             auth_error: None,
             tab: Tab::Conversation,
-            #[cfg(any(target_arch = "wasm32", target_os = "android"))]
             warm: warm::Warm::default(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            desktop_prefetch: 0,
             location_ready: false,
             mobile_screen: MobileScreen::Home,
             drawer_open: false,
@@ -693,6 +722,7 @@ impl AppState {
             settings: settings::SettingsUiState::demo(),
             routines: routines::RoutinesUiState::demo(),
             usage: usage::UsageUiState::demo(),
+            usage_telemetry: telemetry::UsageTelemetryState::live(),
             hosts_requested: false,
             hosts_changed: false,
             import_notices: Default::default(),
@@ -735,6 +765,7 @@ impl AppState {
             diff_error: None,
             diff_review,
             figure: FigureHost::demo(),
+            figures: figures::NativeFiguresState::default(),
             images: rune::ImageCache::new(std::sync::Arc::new(|| {})),
             media: images::MediaStore::default(),
             net: None,
@@ -794,9 +825,10 @@ impl AppState {
     pub fn poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
         #[cfg(target_arch = "wasm32")]
         self.poll_intent(tx);
-        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
         if tx.window_visible() { self.warm_poll(tx); } else { self.warm.suspend(); }
         let mut changed = self.figure.poll(now, tx);
+        changed |= self.figures_poll(now, tx);
+        changed |= self.settings_figures_example_poll(now, tx);
         changed |= self.notifications_poll(now, tx);
         #[cfg(target_os = "android")]
         self.checkpoint_poll(now, tx);
@@ -824,6 +856,8 @@ impl AppState {
         changed |= self.poll_media();
         changed |= self.typefaces_poll(tx);
         self.import_notices_poll(now, tx);
+        changed |= self.history_search_poll(now, tx);
+        changed |= self.history_settings_poll(now, tx);
         if let Some((feedback, deadline)) = &mut self.shell.feedback {
             let until = *deadline.get_or_insert(now + feedback.seconds());
             if now >= until {
@@ -840,8 +874,14 @@ impl AppState {
             changed = true;
         }
         changed |= self.settings_left_behind();
+        self.settings_updates_poll(now, tx);
+        changed |= self.settings_usage_poll(now, tx);
+        changed |= self.access_poll(tx);
+        changed |= self.mcp_poll(now, tx);
+        self.usage_telemetry_poll(now, tx);
         changed |= self.browser_poll(now, tx);
         changed |= self.bots_poll(now, tx);
+        changed |= self.settings_bots_poll(now, tx);
         changed |= self.task_drawer_poll(now, tx);
         if let Some(delay) = self.pending_reconnect_after_s.take() {
             let deadline = now + delay;
@@ -1093,6 +1133,8 @@ impl AppState {
                 .remove(project_id)
                 .unwrap_or_default();
             self.shell.launch_worktree = None;
+            self.shell.launch_target = None;
+            self.shell.launch_target_combo.close();
             self.shell.launch_error = None;
         }
         self.selected_project_id = Some(project_id.to_owned());
@@ -1367,6 +1409,8 @@ impl AppState {
                 self.link_menu = None;
                 self.clear_pending_closes();
                 self.palette_on_disconnect();
+                self.mcp_on_disconnect();
+                self.figures.reset();
                 self.startup = PhoneStartup::default();
                 #[cfg(target_os = "android")]
                 {
@@ -1379,7 +1423,6 @@ impl AppState {
                 self.location_ready = false;
                 self.notifications_on_disconnect();
                 self.import_notices_on_disconnect();
-                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
                 { self.warm = Default::default(); }
                 self.end_bot_voice();
                 self.close_project_action();
@@ -1429,6 +1472,7 @@ impl AppState {
                 self.retry_at = None;
                 self.workbench_rebind = true;
                 self.reset_mention_presets();
+                self.figures.reset();
                 self.request_workbench_sync(false);
                 self.settings_on_connected();
                 self.ensure_mention_host_data();
@@ -1448,7 +1492,6 @@ impl AppState {
                 self.invalidate_attachment_picker();
                 self.clear_pending_closes();
                 self.notifications_on_disconnect();
-                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
                 self.warm.suspend();
                 self.link_menu = None;
                 #[cfg(target_os = "android")]
@@ -1463,6 +1506,8 @@ impl AppState {
                 self.end_bot_voice();
                 self.close_project_action();
                 self.palette_on_disconnect();
+                self.mcp_on_disconnect();
+                self.figures.reset();
                 self.sidebar_on_disconnect();
                 self.shell.waking.clear();
                 self.shell.wake_error = None;
@@ -1491,6 +1536,7 @@ impl AppState {
                 self.usage.loading = false;
                 // Replies still owed by the old connection never reach the usage page.
                 self.usage.host.refence();
+                self.settings_usage_on_disconnect();
                 // The hosts read died with the socket; the next page entry reads them again.
                 self.hosts_requested = false;
                 self.hosts_changed = false;
@@ -1519,10 +1565,17 @@ impl AppState {
                 result,
                 error,
             } => {
+                if id.starts_with("usage_telemetry:") {
+                    self.usage_telemetry_on_reply(&id, ok, result, error);
+                    return;
+                }
                 if self.import_notices_on_reply(&id, ok, result.as_ref()) {
                     return;
                 }
-                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+                if id.starts_with("figure:") {
+                    self.figures_on_reply(&id, ok, result, error);
+                    return;
+                }
                 if id.starts_with("preview:warm:") {
                     self.warm_reply(&id, result.filter(|_| ok));
                     return;
@@ -1561,8 +1614,8 @@ impl AppState {
                         .and_then(|v| serde_json::from_value::<AgentConversation>(v).ok())
                         .filter(|conv| conv.process_id == process)
                     {
-                        self.land_first_window(tx);
-                        self.apply_conversation(conv);
+                        self.receive_window(conv, tx);
+                        return;
                     } else {
                         self.conversation_loading = false;
                         self.conversation_error =
@@ -1585,9 +1638,7 @@ impl AppState {
                         }
                         let process = self.active_agent_process_id().map(str::to_owned);
                         if let Some(conv) = process.and_then(|id| self.wire.restore(&id, sub)) {
-                            self.land_first_window(tx);
-                            self.apply_conversation(conv);
-                            self.finish_conversation_read();
+                            self.receive_window(conv, tx);
                         } else {
                             // Legacy servers, paired agents, evictions and oversized payloads.
                             self.refresh_conversation();
@@ -1638,6 +1689,7 @@ impl AppState {
                     if hosts {
                         self.hosts_on_reply();
                     }
+                    self.mcp_flush_actions(tx);
                     return;
                 }
                 if id.starts_with("bot_") || id.starts_with("voice_") {
@@ -1928,6 +1980,7 @@ impl AppState {
         self.conversation_loading = false;
         self.conversation_error = None;
         self.conversation = ConversationUiState::default();
+        self.figures.reset();
         self.inline_figure_open = false;
         self.composer = TextEdit::new("");
         self.previews.clear();
@@ -1940,6 +1993,7 @@ impl AppState {
         self.settings.reset_for_live();
         self.routines.reset_for_live();
         self.usage.reset_for_live();
+        self.usage_telemetry.reset();
         self.shell.reset_for_live();
         self.nav.reset_for_live();
         self.terminal_grid.clear_for_process("");
@@ -2034,6 +2088,8 @@ impl AppState {
                 self.context.seq = self.context.seq.wrapping_add(1);
                 self.shell.launch_prompt = TextEdit::new("");
                 self.shell.launch_worktree = None;
+                self.shell.launch_target = None;
+                self.shell.launch_target_combo.close();
             }
             self.selected_project_id = self.projects.first().map(|p| p.id.clone());
         }
@@ -2090,6 +2146,7 @@ impl AppState {
                 .find(|w| Some(&w.project_id) == self.selected_project_id.as_ref())
                 .map(|w| w.id.clone());
         }
+        self.refresh_launch_target_fence();
 
         if !self.location_ready {
             self.location_ready = true;
@@ -2315,6 +2372,22 @@ mod tests {
         });
         assert_eq!(app.context.todo_draft.text, "not submitted");
         assert_eq!(app.context.history_query.text, "private filter");
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[test]
+    fn desktop_read_ahead_obeys_the_device_choice() {
+        let mut app = AppState::demo();
+        app.server_url = "http://127.0.0.1:8787".into();
+        assert!(app.can_warm());
+        app.server_url = "https://example.invalid".into();
+        assert!(!app.can_warm());
+        app.set_prefetch_choice(1);
+        assert!(app.can_warm());
+        app.set_prefetch_choice(2);
+        assert!(!app.can_warm());
+        app.server_url = "http://localhost:8787".into();
+        assert!(!app.can_warm());
     }
 
     #[test]
@@ -2814,6 +2887,142 @@ mod tests {
     }
 
     #[test]
+    fn unseen_untyped_append_refreshes_instead_of_rendering_prose() {
+        use patterm_protocol::agents::ConversationEvents;
+        use patterm_protocol::conversation::{DeliveryStatus, Message, Tool};
+        use patterm_protocol::tool_family::ToolFamily;
+
+        let mut app = AppState::demo();
+        let process = app.active_agent_process_id().unwrap().to_owned();
+        app.attach_net(NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        app.conn = ConnState::Live;
+
+        let prose = Message::new(
+            "prose",
+            Role::Assistant,
+            MessageKind::Text,
+            "The grouped tool images are above; Blender is still rendering.",
+        );
+        let blender = Message {
+            title: Some("Bash".into()),
+            tool: Some(Tool {
+                input: Some(serde_json::json!({ "command": "blender --background scene.blend" })),
+                state: Some(serde_json::json!({ "status": "inProgress" })),
+                ..Tool::new("commandExecution")
+            }),
+            ..Message::new(
+                "cmd-blender",
+                Role::Assistant,
+                MessageKind::Tool,
+                "Fra:1 Mem:128M | Blender stdout chunk",
+            )
+        };
+        let mut snapshot = ConversationUiState::demo_interactive().snapshot.unwrap();
+        snapshot.revision = 10;
+        snapshot.status = DeliveryStatus::Working;
+        snapshot.history_cursor = None;
+        snapshot.messages = vec![prose.clone()];
+        let conversation = |snapshot| AgentConversation {
+            process_id: process.clone(),
+            epoch: "origin".into(),
+            harness: "codex".into(),
+            capabilities: None,
+            snapshot,
+        };
+        app.apply_conversation(conversation(snapshot.clone()));
+        assert!(app.messages.iter().all(|row| row.id != "cmd-blender"));
+
+        // The Blender command is older than the subscription's tail, so its
+        // tool output delta names an unseen row without a message kind.
+        let delta: ConversationEvents = serde_json::from_value(serde_json::json!({
+            "processId": process, "epoch": "origin", "resync": false,
+            "events": [{
+                "revision": 11, "kind": "append", "id": "cmd-blender",
+                "delta": "Fra:1 Mem:128M | Blender stdout chunk"
+            }]
+        }))
+        .unwrap();
+        app.apply_conversation_events(delta);
+        assert!(
+            app.messages.iter().all(|row| row.id != "cmd-blender"),
+            "unseen tool output is not inserted as an assistant row"
+        );
+        assert!(
+            !app
+                .messages
+                .iter()
+                .any(|row| row.kind == MessageKind::Text && row.text.contains("Blender stdout")),
+            "tool output must never flash as assistant prose"
+        );
+        assert!(
+            app.conversation.reading,
+            "an untyped append for an unseen row asks for the authoritative window"
+        );
+
+        // A burst during the read is covered by the returned revision.
+        let read = app.conversation_read;
+        for revision in 12..=43 {
+            app.apply_conversation_events(serde_json::from_value(serde_json::json!({
+                "processId": process, "epoch": "origin", "resync": false,
+                "events": [{
+                    "revision": revision, "kind": "append", "id": "cmd-blender",
+                    "delta": "more output"
+                }]
+            })).unwrap());
+        }
+        assert_eq!(app.conversation_read, read);
+
+        // The authoritative window restores the row with its real kind.
+        app.conversation.reading = false;
+        let mut restored = snapshot;
+        restored.revision = 43;
+        restored.messages = vec![prose, blender];
+        app.apply_conversation(conversation(restored));
+        app.finish_conversation_read();
+        assert_eq!(app.conversation_read, read);
+        assert!(!app.conversation.reading);
+        let row = app
+            .messages
+            .iter()
+            .find(|row| row.id == "cmd-blender")
+            .expect("the refreshed tool row is shown");
+        assert_eq!(row.kind, MessageKind::Tool);
+        assert_eq!(row.text, "Fra:1 Mem:128M | Blender stdout chunk");
+        assert_eq!(row.tool_family, Some(ToolFamily::Shell));
+        assert!(
+            !app
+                .messages
+                .iter()
+                .any(|row| row.kind == MessageKind::Text && row.text.contains("Blender stdout")),
+            "the restored row keeps the output in its tool row"
+        );
+
+        // A typed append still creates a genuine streamed row with its kind
+        // and parent preserved.
+        let typed: ConversationEvents = serde_json::from_value(serde_json::json!({
+            "processId": process, "epoch": "origin", "resync": false,
+            "events": [{
+                "revision": 44, "kind": "append", "id": "child-note",
+                "delta": "A genuine streamed reply", "messageKind": "reasoning",
+                "parentId": "cmd-blender"
+            }]
+        }))
+        .unwrap();
+        app.apply_conversation_events(typed);
+        let child = app
+            .messages
+            .iter()
+            .find(|row| row.id == "child-note")
+            .expect("typed append is created");
+        assert_eq!(child.kind, MessageKind::Reasoning);
+        assert_eq!(child.parent_id.as_deref(), Some("cmd-blender"));
+        assert!(child.streaming);
+    }
+
+    #[test]
     fn correctness_switches_keep_private_drafts() {
         let mut app = AppState::demo();
         let a = app.selected_session_id.clone().unwrap();
@@ -2837,6 +3046,95 @@ mod tests {
         assert!(app.bots.composer.text.is_empty());
         app.select_bot("assistant");
         assert_eq!(app.bots.composer.text, "unsent for assistant");
+    }
+
+    #[test]
+    fn opening_a_thread_recovers_the_empty_window_after_server_restart() {
+        for process in ["process_7", "peer:process_7"] {
+            let mut s = AppState::demo();
+            s.attach_net(NetClient::connect(
+                "http://127.0.0.1:9".into(),
+                std::sync::Arc::new(|_| {}),
+            ));
+            s.conn = ConnState::Live;
+            s.sessions[0].process_id = process.into();
+            let id = s.sessions[0].id.clone();
+            s.select_session(&id);
+            let mut tx = rune::Tx::default();
+            let first = format!("agent_sub:{}", s.conversation.subscription);
+            let mut snapshot = ConversationUiState::demo_interactive().snapshot.unwrap();
+            snapshot.messages.clear();
+            snapshot.revision = 0;
+            snapshot.history_cursor = None;
+            let mut window = AgentConversation {
+                process_id: process.into(),
+                epoch: String::new(),
+                harness: "codex".into(),
+                capabilities: None,
+                snapshot,
+            };
+            let empty = serde_json::json!({"controlling":true,"conversation":window});
+            s.on_net_event(NetEvent::RpcReply {
+                id: first.clone(), ok: true, result: Some(empty.clone()), error: None,
+            }, &mut tx);
+            assert!(s.conversation.reading, "the sleeping thread needs a live snapshot");
+            let wake = format!("agent_sub:{}", s.conversation.subscription);
+            assert_ne!(wake, first);
+            s.on_net_event(NetEvent::RpcReply {
+                id: first, ok: true, result: Some(empty.clone()), error: None,
+            }, &mut tx);
+            assert!(s.conversation.reading, "late passive reply ignored");
+            window.epoch = "awake".into();
+            window.snapshot.messages.push(patterm_protocol::conversation::Message::new(
+                "row", Role::Assistant, MessageKind::Text, "restored reply",
+            ));
+            s.on_net_event(NetEvent::RpcReply {
+                id: wake, ok: true,
+                result: Some(serde_json::json!({"controlling":true,"conversation":window})),
+                error: None,
+            }, &mut tx);
+            assert_eq!(s.messages[0].text, "restored reply");
+            assert!(!s.conversation.reading);
+
+            // A real empty conversation has its own epoch. No second read is needed.
+            window.snapshot.messages.clear();
+            s.refresh_conversation();
+            s.on_net_event(NetEvent::RpcReply {
+                id: format!("conv:{}:{process}", s.conversation_read),
+                ok: true, result: Some(serde_json::json!(window)), error: None,
+            }, &mut tx);
+            assert!(!s.conversation.reading);
+            assert!(s.messages.is_empty());
+
+            // HTTP fallback while another tab is showing must wait for the user.
+            s.open_tab(Tab::Settings);
+            s.refresh_conversation();
+            s.on_net_event(NetEvent::RpcReply {
+                id: format!("conv:{}:{process}", s.conversation_read),
+                ok: true, result: Some(empty["conversation"].clone()), error: None,
+            }, &mut tx);
+            assert!(!s.conversation.reading);
+            s.open_tab(Tab::Conversation);
+            assert!(s.conversation.reading);
+            s.on_net_event(NetEvent::RpcReply {
+                id: format!("agent_sub:{}", s.conversation.subscription),
+                ok: true, result: Some(empty.clone()), error: None,
+            }, &mut tx);
+            assert!(!s.conversation.reading);
+            assert!(s.conversation_error.is_some());
+
+            // A second restart with an unsuccessful wake must stop after one attempt.
+            s.unsubscribe_agent();
+            s.select_session(&id);
+            for _ in 0..2 {
+                s.on_net_event(NetEvent::RpcReply {
+                    id: format!("agent_sub:{}", s.conversation.subscription),
+                    ok: true, result: Some(empty.clone()), error: None,
+                }, &mut tx);
+            }
+            assert!(!s.conversation.reading);
+            assert!(s.conversation_error.is_some());
+        }
     }
 
     #[test]

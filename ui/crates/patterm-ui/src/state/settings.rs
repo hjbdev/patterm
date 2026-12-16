@@ -6,12 +6,15 @@
 //! demo the local change is the whole story. Demo fixtures exist only in
 //! [`SettingsUiState::demo`]; [`SettingsUiState::live`] starts empty.
 
-use std::collections::{BTreeMap, HashMap};
+pub mod history;
+pub mod usage;
+pub mod notifications;
+pub mod figures;
+
 
 use patterm_protocol::auto_summaries::{AutoSummarySettings, SummaryProvider};
 use patterm_protocol::bots::{
-    ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotPurview, BotSettings,
-    default_assistant_look,
+    ASSISTANT_BOT_ID, Bot, BotAvatar, BotAvatarKind, BotPurview, default_assistant_look,
 };
 use patterm_protocol::changes::ChangeTopic;
 use patterm_protocol::harnesses::{
@@ -20,10 +23,6 @@ use patterm_protocol::harnesses::{
 };
 use patterm_protocol::hosts::{
     HostIdentity, HostOverview, PeerDirection, PeerHost, PeerLinkState, PeerLinkStatus, ProjectLink,
-};
-use patterm_protocol::mcp_servers::{
-    McpAuth, McpDelivery, McpServerList, McpServerView, McpTestResult, McpTransport, SaveMcpServer,
-    SaveMcpTransport,
 };
 use patterm_protocol::notifications::{DeliveryLevel, NotificationSettings, NotificationUrgency};
 use patterm_protocol::remote::{
@@ -41,9 +40,24 @@ use rune_kit::{ComboboxOption, ComboboxState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod presets;
+mod summaries;
+
 use super::hosts::{HostList, HostPin, HostScope};
 use super::{AppState, ConnState, Tab, url_encode_component, uuid};
+
+pub mod bots;
+pub use bots::{
+    AddBotDialog, BotConfirm, BotEditor, BotProject, BotPurviewDraft, BotsUi, FacePart, ModelDraft,
+    RestartNeed, RestartOffer,
+};
 use crate::net::NetCommand;
+
+pub mod telemetry;
+pub mod updates;
+pub mod access;
+pub mod mcp;
+pub use mcp::{McpEditor, McpKind, McpTestState};
 
 /// Most labels the server keeps (`STATUS_LABEL_LIMIT`).
 pub const STATUS_LABEL_LIMIT: usize = 30;
@@ -87,15 +101,19 @@ pub enum SettingsSection {
     AutoSummaries,
     IdleCompaction,
     StatusLabels,
+    Figures,
     Notifications,
+    History,
+    Usage,
     McpServers,
     Hosts,
     RemoteAccess,
     About,
+    Telemetry,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 17] = [
         Self::LookAndFeel,
         Self::Conversations,
         Self::Terminal,
@@ -104,11 +122,15 @@ impl SettingsSection {
         Self::AutoSummaries,
         Self::IdleCompaction,
         Self::StatusLabels,
+        Self::Figures,
         Self::Notifications,
+        Self::History,
+        Self::Usage,
         Self::McpServers,
         Self::Hosts,
         Self::RemoteAccess,
         Self::About,
+        Self::Telemetry,
     ];
 
     pub fn label(self) -> &'static str {
@@ -121,11 +143,15 @@ impl SettingsSection {
             Self::AutoSummaries => "Auto-summaries",
             Self::IdleCompaction => "Idle compaction",
             Self::StatusLabels => "Status labels",
+            Self::Figures => "Figures",
             Self::Notifications => "Notifications",
+            Self::History => "Conversation history",
+            Self::Usage => "Usage",
             Self::McpServers => "MCP servers",
             Self::Hosts => "Hosts",
             Self::RemoteAccess => "Remote access",
             Self::About => "About",
+            Self::Telemetry => "Usage telemetry",
         }
     }
 
@@ -137,10 +163,10 @@ impl SettingsSection {
             | Self::Bots
             | Self::AutoSummaries
             | Self::IdleCompaction
-            | Self::StatusLabels => "Agents",
-            Self::Notifications => "Activity",
+            | Self::StatusLabels | Self::Figures => "Agents",
+            Self::Notifications | Self::History | Self::Usage => "Activity",
             Self::McpServers | Self::Hosts | Self::RemoteAccess => "Connections",
-            Self::About => "System",
+            Self::About | Self::Telemetry => "System",
         }
     }
 
@@ -154,11 +180,15 @@ impl SettingsSection {
             Self::AutoSummaries => "summaries",
             Self::IdleCompaction => "compaction",
             Self::StatusLabels => "status-labels",
+            Self::Figures => "figures",
             Self::Notifications => "notifications",
+            Self::History => "history",
+            Self::Usage => "usage",
             Self::McpServers => "mcp",
             Self::Hosts => "hosts",
             Self::RemoteAccess => "access",
             Self::About => "about",
+            Self::Telemetry => "telemetry",
         }
     }
 
@@ -188,15 +218,25 @@ impl SettingsSection {
                 "cache context compact compaction idle minutes claude codex opencode"
             }
             Self::StatusLabels => "add label status colour color waiting",
+            Self::Figures => "html charts templates native figures scripts rune",
             Self::Notifications => {
                 "alerts push toasts urgency subagent quiet routine turns sources permission bells"
+            }
+            Self::History => {
+                "import resume semantic search embedding model index imports reset re-import"
+            }
+            Self::Usage => {
+                "quota plans subscription price pricing currency exchange rate usd dollar runaway alerts threads"
             }
             Self::McpServers => "tools integrations add server import stdio http code mode",
             Self::Hosts => "pair pairing machines peers unpair host name",
             Self::RemoteAccess => {
                 "remote access tailscale password browser phone network address url origin"
             }
-            Self::About => "updates version licence license notices mit",
+            Self::About => {
+                "updates version licence license notices mit check automatically prerelease pre-release restart apply"
+            }
+            Self::Telemetry => "posthog usage analytics opt in opt out feedback project api key region",
         }
     }
 
@@ -204,7 +244,8 @@ impl SettingsSection {
     /// chosen, only these pages are offered (Vue hides `remote: false` pages; a page Rune has not
     /// wired to the host yet would show, and write, this host's records under its name).
     pub fn follows_host(self) -> bool {
-        matches!(self, Self::McpServers)
+        matches!(self, Self::McpServers | Self::Harnesses | Self::Bots | Self::StatusLabels
+            | Self::Notifications | Self::AutoSummaries | Self::IdleCompaction | Self::History | Self::About | Self::Telemetry | Self::Usage | Self::Figures)
     }
 
     /// Whether every search term appears in the page's title, group or keywords.
@@ -244,27 +285,6 @@ pub struct LabelEditor {
     pub name: TextEdit,
     pub color: StatusLabelColor,
     pub description: TextEdit,
-    pub error: Option<String>,
-}
-
-/// Which user projects a bot reaches, as the editor offers it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BotScope {
-    None,
-    Named,
-    All,
-}
-
-/// The Add/Edit bot dialog.
-#[derive(Clone, Debug)]
-pub struct BotEditor {
-    pub id: Option<String>,
-    pub name: TextEdit,
-    pub harness: HarnessId,
-    pub model: TextEdit,
-    pub scope: BotScope,
-    pub enabled: bool,
-    pub assistant: bool,
     pub error: Option<String>,
 }
 
@@ -389,65 +409,6 @@ pub struct PresetEditor {
     pub service_tier_combo: ComboboxState,
     pub make_default: bool,
     pub error: Option<String>,
-}
-
-/// A server's Settings test: under way, or its result.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum McpTestState {
-    Running,
-    Done(McpTestResult),
-}
-
-impl McpTestState {
-    /// The line under a tested server: `N tools`, or the error (`testSummary`).
-    pub fn summary(&self) -> Option<(bool, String)> {
-        let Self::Done(r) = self else {
-            return None;
-        };
-        if !r.ok {
-            return Some((
-                false,
-                r.error
-                    .clone()
-                    .unwrap_or_else(|| "Could not connect".into()),
-            ));
-        }
-        let n = r.tools.len();
-        Some((
-            true,
-            format!("OK · {n} {}", if n == 1 { "tool" } else { "tools" }),
-        ))
-    }
-
-    /// Hover detail: the tools' names, or the error (`testTitle`).
-    pub fn title(&self) -> Option<String> {
-        let Self::Done(r) = self else {
-            return None;
-        };
-        Some(if r.ok {
-            r.tools.join(", ")
-        } else {
-            r.error.clone().unwrap_or_default()
-        })
-    }
-}
-
-/// How a new MCP server is reached.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum McpKind {
-    Stdio,
-    Http,
-}
-
-/// The Add MCP server dialog.
-#[derive(Clone, Debug)]
-pub struct McpEditor {
-    pub name: TextEdit,
-    pub kind: McpKind,
-    /// The command line (stdio) or URL (HTTP).
-    pub target: TextEdit,
-    pub delivery: McpDelivery,
-    pub error: Option<String>,
     /// The host the dialog was opened for; its save goes there or nowhere.
     pub pin: HostPin,
 }
@@ -458,17 +419,9 @@ pub enum SettingsConfirm {
     DeletePreset { id: String, name: String },
     Unpair { host_id: String, name: String },
     RemoveMcp { id: String, name: String, pin: HostPin },
-}
-
-/// `GET`/`PUT /api/settings/bots`: the list and the revision the next save sends back.
-#[derive(Clone, Debug, Default, Deserialize)]
-struct BotsRead {
-    #[serde(flatten)]
-    settings: BotSettings,
-    #[serde(default)]
-    revision: Option<String>,
-    #[serde(default)]
-    remote: Vec<Bot>,
+    ResetHistoryImports { pin: HostPin },
+    RemoveHistoryModel { pin: HostPin },
+    RebuildHistoryIndex { pin: HostPin },
 }
 
 /// One summary provider's availability (`GET /api/settings/auto-summaries` `providers`).
@@ -609,6 +562,35 @@ pub fn remote_mode_label(mode: RemoteAccessMode) -> &'static str {
     }
 }
 
+/// The composer and sidebar must continue using this machine's configuration
+/// even while Settings is inspecting a peer.
+struct LocalRuntime {
+    presets: HarnessPresetSettings,
+    catalog: HarnessModelCatalog,
+    notifications: NotificationSettings,
+}
+
+fn scoped_setting(kind: &str) -> bool {
+    matches!(kind, "labels" | "label_save" | "label_delete" | "bots" | "bots_save"
+        | "harnesses" | "presets" | "presets_save" | "models" | "models_refresh"
+        | "notifications" | "notifications_save" | "auto_summaries"
+        | "idle_compaction" | "idle_compaction_save")
+}
+
+/// Route reads and writes together. Even local replies carry a fence so a
+/// request that spans a round trip through another host cannot overwrite it.
+fn scope_setting(cmd: &mut NetCommand, scope: &HostScope) {
+    let (id, path) = match cmd {
+        NetCommand::HttpGet { id, path } | NetCommand::HttpDelete { id, path }
+        | NetCommand::HttpPost { id, path, .. } | NetCommand::HttpPut { id, path, .. } => (id, path),
+        _ => return,
+    };
+    if id.strip_prefix("settings:").is_some_and(scoped_setting) {
+        *id = scope.fence(id);
+        *path = scope.path(path);
+    }
+}
+
 /// Settings state held on `AppState`.
 pub struct SettingsUiState {
     pub section: SettingsSection,
@@ -641,12 +623,16 @@ pub struct SettingsUiState {
     pub labels: Vec<StatusLabel>,
     pub label_editor: Option<LabelEditor>,
 
+    // Figures switch and native templates
+    pub figures: figures::FiguresSettingsState,
+
     // Bots
     pub bots: Vec<Bot>,
     pub remote_bots: Vec<Bot>,
     pub bot_user_name: Option<String>,
     bots_revision: Option<String>,
     pub bot_editor: Option<BotEditor>,
+    pub bots_ui: BotsUi,
 
     // Harnesses & presets
     pub harnesses: Vec<HarnessInstallation>,
@@ -660,12 +646,13 @@ pub struct SettingsUiState {
 
     /// The host whose settings are shown (`SettingsPage.vue`'s Host select); see `state::hosts`.
     pub host: HostScope,
+    local_runtime: Option<Box<LocalRuntime>>,
+
+    // Usage plans & alerts (`UsagePlanSettings.vue`)
+    pub usage: usage::UsagePlanUiState,
 
     // MCP servers
-    pub mcp_servers: Vec<McpServerView>,
-    pub mcp_editor: Option<McpEditor>,
-    /// Each server's last Test, by server ID (`tests` in `McpServerSettings.vue`).
-    pub mcp_tests: HashMap<String, McpTestState>,
+    pub mcp: mcp::McpSettings,
 
     // Hosts & access
     pub hosts: Option<HostOverview>,
@@ -674,23 +661,34 @@ pub struct SettingsUiState {
 
     // Notifications
     pub notifications: NotificationSettings,
+    pub notifications_ui: notifications::NotificationsUiState,
+
+    // Conversation history
+    pub history: history::HistorySettingsState,
 
     // Auto-summaries
     pub auto_summaries: AutoSummarySettings,
     pub summary_providers: Vec<SummaryProviderState>,
     pub summary_last_error: Option<String>,
     pub summary_model: TextEdit,
+    pub summary_ui: summaries::SummaryUiState,
+    pub preset_ui: presets::PresetUiState,
 
     // Idle compaction
     pub idle_compaction: IdleCompactionSettings,
     pub idle_minutes: Option<IdleMinutes>,
 
-    // Remote access (read only here)
+    // Remote access view and Hosts/Remote access editors
     pub remote: Option<RemoteAccessView>,
+    pub access: access::AccessState,
 
     // About
     pub licence_open: bool,
     pub notices_page: Option<usize>,
+    pub updates: updates::UpdatesUiState,
+
+    // Usage telemetry
+    pub telemetry: telemetry::TelemetryUiState,
 
     pub confirm: Option<SettingsConfirm>,
 }
@@ -721,11 +719,13 @@ impl SettingsUiState {
             terminal_font_custom: TextEdit::new(""),
             labels: Vec::new(),
             label_editor: None,
+            figures: figures::FiguresSettingsState::default(),
             bots: Vec::new(),
             remote_bots: Vec::new(),
             bot_user_name: None,
             bots_revision: None,
             bot_editor: None,
+            bots_ui: BotsUi::live(),
             harnesses: Vec::new(),
             presets: HarnessPresetSettings {
                 presets: Vec::new(),
@@ -736,32 +736,92 @@ impl SettingsUiState {
             models_refreshing: false,
             models_loaded: false,
             host: HostScope::default(),
-            mcp_servers: Vec::new(),
-            mcp_editor: None,
-            mcp_tests: HashMap::new(),
+            local_runtime: None,
+            usage: usage::UsagePlanUiState::default(),
+            mcp: mcp::McpSettings::default(),
             hosts: None,
             peer_edit: super::host_edit::PeerEditState::default(),
             notifications: NotificationSettings::default(),
+            history: history::HistorySettingsState::live(),
+            notifications_ui: notifications::NotificationsUiState::default(),
             auto_summaries: AutoSummarySettings::default(),
             summary_providers: Vec::new(),
             summary_last_error: None,
             summary_model: TextEdit::new(""),
+            summary_ui: summaries::SummaryUiState::default(),
+            preset_ui: presets::PresetUiState::default(),
             idle_compaction: IdleCompactionSettings::default(),
             idle_minutes: None,
             remote: None,
+            access: access::AccessState::default(),
             licence_open: false,
             notices_page: None,
+            updates: updates::UpdatesUiState::live(),
+            telemetry: telemetry::TelemetryUiState::live(),
             confirm: None,
         }
+    }
+
+    pub(crate) fn local_presets(&self) -> &HarnessPresetSettings {
+        self.local_runtime.as_ref().map_or(&self.presets, |v| &v.presets)
+    }
+
+    pub(crate) fn local_catalog(&self) -> &HarnessModelCatalog {
+        self.local_runtime.as_ref().map_or(&self.catalog, |v| &v.catalog)
+    }
+
+    pub(crate) fn local_notifications(&self) -> &NotificationSettings {
+        self.local_runtime.as_ref().map_or(&self.notifications, |v| &v.notifications)
+    }
+
+    fn reset_owner(&mut self) {
+        if self.host.selected().is_some() {
+            let previous = LocalRuntime {
+                presets: std::mem::replace(&mut self.presets, HarnessPresetSettings {
+                    presets: Vec::new(), default_preset_id_by_harness: Default::default(),
+                }),
+                catalog: std::mem::take(&mut self.catalog),
+                notifications: std::mem::take(&mut self.notifications),
+            };
+            self.local_runtime.get_or_insert_with(|| Box::new(previous));
+        } else if let Some(local) = self.local_runtime.take() {
+            self.presets = local.presets;
+            self.catalog = local.catalog;
+            self.notifications = local.notifications;
+        }
+        self.labels.clear();
+        self.label_editor = None;
+        self.bots.clear();
+        self.remote_bots.clear();
+        self.bots_revision = None;
+        self.bot_user_name = None;
+        self.bot_editor = None;
+        self.bots_loaded = false;
+        self.harnesses.clear();
+        self.preset_editor = None;
+        self.presets_loaded = false;
+        self.models_loaded = false;
+        self.models_refreshing = false;
+        self.notifications_loaded = false;
+        self.auto_summaries = AutoSummarySettings::default();
+        self.auto_summaries_loaded = false;
+        self.summary_providers.clear();
+        self.summary_model = TextEdit::new("");
+        self.summary_last_error = None;
+        self.idle_compaction_loaded = false;
+        self.idle_compaction = IdleCompactionSettings::default();
+        self.idle_minutes = None;
+        self.confirm = None;
     }
 
     /// True when any settings editor dialog or confirmation modal is open.
     pub fn has_modal_open(&self) -> bool {
         self.label_editor.is_some()
-            || self.bot_editor.is_some()
             || self.preset_editor.is_some()
-            || self.mcp_editor.is_some()
+            || self.mcp.has_modal_open()
             || self.confirm.is_some()
+            || self.updates.confirm.is_some()
+            || self.bots_ui.has_modal_open()
             || self.peer_edit.confirm_unlink.is_some()
     }
 
@@ -917,6 +977,7 @@ impl SettingsUiState {
         st.notifications_loaded = true;
         st.auto_summaries_loaded = true;
         st.idle_compaction_loaded = true;
+        st.history = history::HistorySettingsState::demo();
         st.mobile_list_open = false;
         st.appearance.ui_font.preset = UiFontPreset::Custom;
         st.appearance.ui_font.custom_family = font_family("Aptos, ui-sans-serif, system-ui");
@@ -960,6 +1021,7 @@ impl SettingsUiState {
         night.enabled = false;
         st.bots = vec![assistant, scout, night];
         st.bots_revision = Some("demo".into());
+        st.bots_ui = BotsUi::demo();
 
         st.harnesses = vec![
             demo_harness(
@@ -1011,50 +1073,7 @@ impl SettingsUiState {
         st.catalog = demo_catalog();
         st.models_loaded = true;
 
-        st.mcp_servers = vec![
-            demo_mcp(
-                "mcp_linear",
-                "linear",
-                true,
-                McpDelivery::Codemode,
-                McpTransport::Http {
-                    url: "https://mcp.linear.app/mcp".into(),
-                    headers: BTreeMap::new(),
-                    auth: McpAuth::Oauth,
-                    oauth_client_id: None,
-                    oauth_client_secret: None,
-                    oauth_scopes: None,
-                },
-            ),
-            demo_mcp(
-                "mcp_fs",
-                "filesystem",
-                true,
-                McpDelivery::Direct,
-                McpTransport::Stdio {
-                    command: "npx".into(),
-                    args: vec![
-                        "-y".into(),
-                        "@modelcontextprotocol/server-filesystem".into(),
-                    ],
-                    env: BTreeMap::new(),
-                },
-            ),
-            demo_mcp(
-                "mcp_sentry",
-                "sentry",
-                false,
-                McpDelivery::Codemode,
-                McpTransport::Http {
-                    url: "https://mcp.sentry.dev/mcp".into(),
-                    headers: BTreeMap::new(),
-                    auth: McpAuth::None,
-                    oauth_client_id: None,
-                    oauth_client_secret: None,
-                    oauth_scopes: None,
-                },
-            ),
-        ];
+        st.mcp = mcp::McpSettings::demo();
 
         st.hosts = Some(HostOverview {
             identity: HostIdentity {
@@ -1071,6 +1090,7 @@ impl SettingsUiState {
         });
 
         st.notifications.quiet_routine_turns = true;
+        st.usage = usage::UsagePlanUiState::demo();
 
         st.auto_summaries.enabled = true;
         st.summary_model = TextEdit::new(st.auto_summaries.models.of(st.auto_summaries.provider));
@@ -1083,6 +1103,7 @@ impl SettingsUiState {
                     .then(|| "OpenCode isn't signed in to a provider.".into()),
             })
             .collect();
+        st.summary_ui.saved = Some(st.auto_summaries.clone());
         st.idle_compaction.codex = false;
         st.idle_minutes = Some(IdleMinutes {
             claude: 55,
@@ -1108,6 +1129,9 @@ impl SettingsUiState {
             },
             can_restart: true,
         });
+        st.updates = updates::UpdatesUiState::demo();
+        st.telemetry = telemetry::TelemetryUiState::demo();
+        st.access = access::AccessState::demo(st.hosts.as_ref(), st.remote.as_ref());
         st
     }
 
@@ -1248,26 +1272,6 @@ fn demo_harness(
         discovered_at: "2026-12-08T09:00:00Z".into(),
         last_checked_at: "2026-12-10T09:00:00Z".into(),
         capabilities: None,
-    }
-}
-
-fn demo_mcp(
-    id: &str,
-    name: &str,
-    enabled: bool,
-    delivery: McpDelivery,
-    transport: McpTransport,
-) -> McpServerView {
-    McpServerView {
-        id: id.into(),
-        name: name.into(),
-        enabled,
-        delivery,
-        transport,
-        override_count: 0,
-        created_at: "2026-12-01T10:00:00Z".into(),
-        updated_at: "2026-12-09T10:00:00Z".into(),
-        sign_in: None,
     }
 }
 
@@ -1426,94 +1430,25 @@ fn set_source_level(n: &mut NotificationSettings, key: &str, level: DeliveryLeve
     *slot = level;
 }
 
-/// The request a server's Test sends to `path` (from [`AppState::host_write_path`]); its reply
-/// comes back as `settings:mcp_test:{id}`, fenced to the host choice.
-fn mcp_test_command(scope: &HostScope, id: &str, path: String) -> NetCommand {
-    NetCommand::HttpPost {
-        id: scope.fence(&format!("settings:mcp_test:{id}")),
-        path,
-        body: Some(json!({})),
-    }
-}
-
-/// `/api/mcp-servers/{id}/test` for a server.
-fn mcp_test_path(id: &str) -> String {
-    format!("/api/mcp-servers/{}/test", url_encode_component(id))
-}
-
-/// The MCP server list of the host Settings shows (`useMcpServers(host)`), fenced to that
-/// choice so a reply from an earlier host never lands. The reply carries server env, headers
-/// and OAuth settings: it is held only in `mcp_servers`, never logged or saved, and is dropped
-/// when the host changes or Settings is left.
-fn mcp_read_command(scope: &HostScope) -> NetCommand {
-    NetCommand::HttpGet {
-        id: scope.fence("settings:mcp"),
-        path: scope.path("/api/mcp-servers"),
-    }
-}
-
-/// A server as Settings keeps it: without env values, headers or the OAuth client secret,
-/// which `GET /api/mcp-servers` returns in the clear and no Settings view shows. A save that
-/// needs them reads them fresh ([`AppState::settings_toggle_mcp`]) and doesn't keep them.
-fn redact_mcp(mut server: McpServerView) -> McpServerView {
-    match &mut server.transport {
-        McpTransport::Stdio { env, .. } => env.clear(),
-        McpTransport::Http {
-            headers,
-            oauth_client_secret,
-            ..
-        } => {
-            headers.clear();
-            *oauth_client_secret = None;
-        }
-    }
-    server
-}
-
-/// A freshly read server saved back with only `enabled` changed.
-fn toggled_save(server: McpServerView, enabled: bool) -> SaveMcpServer {
-    SaveMcpServer {
-        id: Some(server.id),
-        name: server.name,
-        enabled,
-        delivery: server.delivery,
-        transport: save_transport(&server.transport),
-    }
-}
-
-fn save_transport(transport: &McpTransport) -> SaveMcpTransport {
-    match transport.clone() {
-        McpTransport::Stdio { command, args, env } => {
-            SaveMcpTransport::Stdio { command, args, env }
-        }
-        McpTransport::Http {
-            url,
-            headers,
-            auth,
-            oauth_client_id,
-            oauth_client_secret,
-            oauth_scopes,
-        } => SaveMcpTransport::Http {
-            url,
-            headers,
-            auth,
-            oauth_client_id,
-            oauth_client_secret,
-            oauth_scopes,
-        },
-    }
-}
-
 impl AppState {
     fn settings_live(&self) -> bool {
         self.conn == ConnState::Live && self.net.is_some()
     }
 
-    fn settings_send(&self, cmd: NetCommand) {
+    fn settings_send(&self, mut cmd: NetCommand) {
         if self.conn != ConnState::Live {
             return;
         }
         if let Some(net) = &self.net {
+            scope_setting(&mut cmd, &self.settings.host);
+            if let Some(host) = self.settings.host.selected()
+                && matches!(&cmd, NetCommand::HttpGet { id, .. } | NetCommand::HttpPost { id, .. }
+                    | NetCommand::HttpPut { id, .. } | NetCommand::HttpDelete { id, .. }
+                    if id.contains("#h"))
+                && !self.host_connected(HostList::Connected, host)
+            {
+                return;
+            }
             net.send(cmd);
         }
     }
@@ -1537,76 +1472,206 @@ impl AppState {
         });
     }
 
-    fn settings_read_mcp(&self) {
-        self.settings_send(mcp_read_command(&self.settings.host));
+    pub(super) fn mcp_on_disconnect(&mut self) {
+        self.settings_bots_on_disconnect();
+        self.settings.host.refence();
+        self.access_on_disconnect();
+        self.host_edit_on_disconnect();
+        self.settings_drop_host_data();
+        self.settings.notifications_ui.desktop_clear();
+        self.settings.loaded = false;
+        self.usage_telemetry_reset();
     }
 
-    /// Where an MCP write opened for `pin` goes, or `None` after refusing it: the page moved to
-    /// another host since, or the pinned paired host (or this connection) is down. A refused
-    /// write never falls back to this host and leaves what the page shows untouched.
-    fn settings_mcp_write_path(&mut self, pin: &HostPin, path: &str) -> Option<String> {
+    /// Where a write opened for `pin` goes, or why it is refused: the page moved to another
+    /// host since, or the pinned paired host (or this connection) is down. A refused write
+    /// never falls back to this host and leaves what the page shows untouched.
+    pub(super) fn settings_host_write_path(
+        &self,
+        pin: &HostPin,
+        path: &str,
+    ) -> Result<String, String> {
         let remote_down = pin.host.is_some() && !self.settings_live();
-        let target = self
-            .host_write_path(HostList::Connected, &self.settings.host, pin, path)
-            .filter(|_| !remote_down);
-        if target.is_none() {
-            self.settings.error = Some(match pin.host.as_deref() {
+        self.host_write_path(HostList::Connected, &self.settings.host, pin, path)
+            .filter(|_| !remote_down)
+            .ok_or_else(|| match pin.host.as_deref() {
                 Some(h) if self.settings.host.holds(pin) => {
                     format!("{h} isn't connected, so nothing was changed.")
                 }
                 _ => "Settings moved to another host, so nothing was changed.".into(),
-            });
-        }
-        target
+            })
     }
 
     /// Choose the host Settings shows (`SettingsPage.vue` `selectHost`). A change drops the
     /// previous host's MCP servers and test results, closes MCP dialogs pinned to it, clears the
     /// search and leaves a page that doesn't follow the host, then reads the new host's servers.
     pub fn settings_choose_host(&mut self, host: Option<String>) {
+        let next = host.as_deref().filter(|host| !host.is_empty()).map(str::to_owned);
+        let changed = next.as_deref() != self.settings.host.selected();
+        if changed {
+            self.settings_bots_leave_restart();
+            self.access_on_leave();
+        }
         if !self.settings.host.select(host) {
             return;
         }
+        if changed {
+            self.access_on_host_change();
+        }
         self.settings_drop_host_data();
+        if let Some(hosts) = &self.settings.hosts {
+            self.settings.host.observe(&hosts.peers);
+        }
         let remote = self.settings.host.selected().is_some();
         if remote {
+            self.settings.mobile_list_open = false;
             self.settings.search = TextEdit::new("");
             if !self.settings.section.follows_host() {
                 self.settings.section = SettingsSection::McpServers;
             }
             self.ensure_hosts_loaded();
+        } else if self.tab == Tab::Settings && self.settings.section == SettingsSection::History {
+            self.settings_history_enter();
         }
-        self.settings_read_mcp();
+        self.settings_read_owner();
+        self.mcp_reload_list();
+        self.settings_ensure_scoped_data();
     }
 
-    /// Forget what the chosen host's pages hold, MCP secrets included, and close their dialogs.
+    fn settings_observe_peer(&mut self, peers: &[PeerHost]) -> bool {
+        let Some(name) = self.settings.host.selected() else { return false };
+        let connected = peers.iter().any(|p| p.name == name && p.link.state == PeerLinkState::Connected);
+        let changed = self.host_connected(HostList::Connected, name) != connected;
+        if self.settings.host.observe(peers) || changed {
+            self.settings.host.refence();
+            self.settings_drop_host_data();
+            return connected;
+        }
+        false
+    }
+
+    /// Read the host-scoped settings page currently shown, if any.
+    fn settings_ensure_scoped_data(&mut self) {
+        if !self.settings_live() {
+            return;
+        }
+        let query = self.settings.search.text.clone();
+        let searching = self.settings.searching();
+        if self.settings.section == SettingsSection::About
+            || (searching
+                && SettingsSection::About.matches(&query)
+                && !self.settings.updates.loaded)
+        {
+            self.settings_refresh_updates();
+        }
+        if self.settings.section == SettingsSection::Telemetry
+            || (searching && SettingsSection::Telemetry.matches(&query))
+        {
+            self.settings_ensure_telemetry();
+        }
+    }
+
+    /// Load host-scoped pages a search result brings on screen, without reloading on every
+    /// keystroke once they are loaded.
+    pub fn settings_search_changed(&mut self) {
+        if !self.settings_live() || !self.settings.searching() {
+            return;
+        }
+        let query = self.settings.search.text.clone();
+        if SettingsSection::About.matches(&query) && !self.settings.updates.loaded {
+            self.settings_refresh_updates();
+        }
+        if SettingsSection::Telemetry.matches(&query) {
+            self.settings_ensure_telemetry();
+        }
+    }
+
+    /// Forget what the chosen host's pages hold, secrets included, and close their dialogs.
     fn settings_drop_host_data(&mut self) {
+        self.settings_summary_drop_host();
+        self.settings_presets_reset_pending();
+        self.settings.updates.reset();
+        self.settings.telemetry.reset();
+        let pending_callback = !self.settings.mcp.pending_callback_pastes.is_empty();
+        self.settings_bots_drop_host_data();
         let st = &mut self.settings;
-        st.mcp_servers.clear();
-        st.mcp_tests.clear();
-        st.mcp_editor = None;
+        st.reset_owner();
+        st.usage.reset();
+        st.mcp.reset_host();
+        st.figures.reset();
         if matches!(st.confirm, Some(SettingsConfirm::RemoveMcp { .. })) {
             st.confirm = None;
         }
+        st.notifications_reset_state(st.host.selected().is_some());
         st.error = None;
+        self.history_settings_reset();
+        if pending_callback {
+            self.mcp_callback_paste_unconfirmed();
+        }
     }
 
-    /// Leaving Settings returns it to this host, as Vue's page does when unmounted, and drops a
-    /// paired host's MCP servers; the next visit reads this host's settings again.
+    /// Leaving Settings returns it to this host, as Vue's page does when unmounted, forgets
+    /// host-scoped state, and drops a paired host's MCP servers; the next visit reads this host's
+    /// settings again.
     pub(crate) fn settings_on_leave(&mut self) {
+        self.settings_bots_on_leave();
         self.host_edit_cancel_unlink();
+        self.mcp_on_leave();
+        self.settings.updates.reset();
+        self.settings.telemetry.reset();
+        self.settings_usage_on_leave();
+        self.access_on_leave();
+        self.settings.figures.close_example();
+        self.settings_summary_reset_pending();
+        self.settings_presets_reset_pending();
         if self.settings.host.selected().is_some() {
             self.settings.host.select(None);
             self.settings_drop_host_data();
             self.settings.loaded = false;
+            if self.settings_live() {
+                self.ensure_launch_profiles();
+                self.settings_read_notifications();
+            }
         }
+        self.history_settings_reset();
     }
 
     /// Some navigation sets `tab` without `open_tab`; each poll drops a paired host's MCP
-    /// servers and dialogs once Settings isn't showing, whatever moved away from it.
+    /// servers and dialogs once Settings isn't showing, whatever moved away from it. On this
+    /// host, host-scoped About/telemetry state and secrets are forgotten too.
     pub(crate) fn settings_left_behind(&mut self) -> bool {
-        if self.tab == Tab::Settings || self.settings.host.selected().is_none() {
+        if self.tab == Tab::Settings {
             return false;
+        }
+        if self.settings.host.selected().is_none() {
+            let scoped = self.settings.access.has_page_state()
+                || self.settings.figures.example.is_some()
+                || self.settings.bot_editor.is_some()
+                || self.settings.bots_ui.has_modal_open()
+                || self.settings.mcp.has_modal_open()
+                || !self.settings.mcp.pasted.is_empty()
+                || self.settings.mcp.import_result.is_some()
+                || self.settings.updates.state.is_some()
+                || self.settings.updates.confirm.is_some()
+                || self.settings.updates.loaded
+                || self.settings.updates.loading
+                || self.settings.telemetry.loaded
+                || self.settings.telemetry.loading
+                || self.settings.telemetry.saving
+                || !self.settings.telemetry.api_key.text.is_empty()
+                || !self.settings.telemetry.saved.api_key.is_empty()
+                || !self.settings.telemetry.note.text.is_empty();
+            if scoped {
+                self.settings.figures.close_example();
+                if self.settings.bot_editor.is_some() || self.settings.bots_ui.has_modal_open() {
+                    self.settings_bots_on_leave();
+                }
+                self.mcp_on_leave();
+                self.access_on_leave();
+                self.settings.updates.reset();
+                self.settings.telemetry.reset();
+            }
+            return scoped;
         }
         self.settings_on_leave();
         true
@@ -1614,8 +1679,17 @@ impl AppState {
 
     /// Open Settings on a page.
     pub fn open_settings(&mut self, section: SettingsSection) {
+        let previous = self.settings.section;
+        if self.tab == Tab::Settings && previous != section {
+            self.settings_bots_on_select_section(section);
+            self.access_on_section_leave(previous);
+        }
         if !section.follows_host() {
             self.settings_choose_host(None);
+        }
+        let previous = self.settings.section;
+        if previous == SettingsSection::History && section != SettingsSection::History {
+            self.history_settings_reset();
         }
         self.settings.section = section;
         self.settings.mobile_list_open = false;
@@ -1623,6 +1697,11 @@ impl AppState {
         if section == SettingsSection::Hosts {
             self.host_edit_sync_overview();
         }
+        if section == SettingsSection::Notifications {
+            self.ensure_notifications_page_loaded();
+        }
+        self.access_load_all();
+        self.access_on_open_section(section);
     }
 
     /// Phone: open Settings on its section list.
@@ -1632,6 +1711,23 @@ impl AppState {
     }
 
     pub fn settings_select(&mut self, section: SettingsSection) {
+        let previous = self.settings.section;
+        if previous == SettingsSection::History && section != SettingsSection::History {
+            self.history_settings_reset();
+        }
+        if section != SettingsSection::About {
+            self.settings.updates.confirm = None;
+            self.settings.updates.poll_at = None;
+        }
+        if self.settings.section == SettingsSection::Telemetry
+            && section != SettingsSection::Telemetry
+        {
+            self.settings.telemetry.reset();
+        }
+        if previous != section {
+            self.access_on_section_leave(previous);
+        }
+        self.settings_bots_on_select_section(section);
         self.settings.section = section;
         self.settings.mobile_list_open = false;
         self.settings.confirm = None;
@@ -1640,6 +1736,20 @@ impl AppState {
         self.settings.search = TextEdit::new("");
         if section == SettingsSection::Hosts {
             self.host_edit_sync_overview();
+        }
+        if section == SettingsSection::History && previous != SettingsSection::History {
+            self.settings_history_enter();
+        }
+        if section == SettingsSection::About {
+            self.settings_refresh_updates();
+        } else if section == SettingsSection::Telemetry {
+            self.settings_ensure_telemetry();
+        }
+        if section == SettingsSection::Notifications {
+            self.ensure_notifications_page_loaded();
+        }
+        if previous != section {
+            self.access_on_open_section(section);
         }
     }
 
@@ -1662,6 +1772,12 @@ impl AppState {
             || st.ui_font_custom.focused
             || st.terminal_font_custom.focused
             || st.summary_model.focused
+            || st.telemetry.api_key.focused
+            || st.telemetry.note.focused
+            || st.usage.any_focused()
+            || st.access.text_focused()
+            || st.bot_editor.as_ref().is_some_and(BotEditor::text_focused)
+            || st.bots_ui.text_focused()
             || st.peer_edit.peers.values().any(|ui| {
                 ui.link_form.as_ref().is_some_and(|form| {
                     form.local_combo.is_open() || form.remote_combo.is_open()
@@ -1674,34 +1790,57 @@ impl AppState {
         if self.settings.section == SettingsSection::Hosts {
             self.host_edit_sync_overview();
         }
-        if self.settings.loaded || !self.settings_live() {
+        if !self.settings_live() {
+            return;
+        }
+        self.settings_ensure_scoped_data();
+        if self.settings.section == SettingsSection::History {
+            self.settings_history_enter();
+        }
+        if self.settings.loaded {
             return;
         }
         self.settings.loaded = true;
         self.settings.error = None;
         self.read_appearance();
+        self.settings_read_owner();
+        self.mcp_reload_list();
+        self.settings_get("hosts", "/api/hosts");
+        self.access_load_all();
+    }
+
+    fn settings_read_owner(&mut self) {
         self.settings_get("labels", "/api/settings/status-labels");
         self.settings_get("bots", "/api/settings/bots");
         self.settings_get("harnesses", "/api/harnesses");
         self.settings_get("presets", "/api/settings/harness-presets");
         self.settings_get("models", "/api/harnesses/models");
-        self.settings_read_mcp();
-        self.settings_get("hosts", "/api/hosts");
-        self.settings_get("notifications", "/api/settings/notifications");
+        self.settings_read_usage_plans();
+        self.settings_read_notifications();
         self.settings_get("auto_summaries", "/api/settings/auto-summaries");
         self.settings_get("idle_compaction", "/api/settings/idle-compaction");
-        self.settings_get("remote", "/api/access/remote");
+        self.settings_figures_read();
     }
 
     /// A new connection reads settings again.
     pub(crate) fn settings_on_connected(&mut self) {
         // Nothing sent before the drop may land. A paired host's page also forgets its servers
         // (and their secrets) and closes its MCP dialogs, so nothing typed before replays.
+        self.settings_bots_on_connected();
         self.settings.host.refence();
+        self.settings_usage_on_connected();
+        self.settings_summary_reset_pending();
+        self.settings_presets_reset_pending();
         self.host_edit_on_connected();
+        self.settings.updates.reset();
+        self.settings.telemetry.reset();
+        self.access_on_connected();
+        self.usage_telemetry_reset();
         if self.settings.host.selected().is_some() {
             self.settings_drop_host_data();
         }
+        self.history_settings_reset();
+        self.mcp_on_connected();
         self.settings.loaded = false;
         self.settings.appearance_loaded = false;
         self.settings.appearance_saving = false;
@@ -1714,6 +1853,8 @@ impl AppState {
         self.settings.idle_compaction_loaded = false;
         self.settings.models_loaded = false;
         self.settings.models_refreshing = false;
+        self.settings_notifications_reset_for_connection();
+        self.settings.figures.reset();
         if self.tab == Tab::Settings {
             self.ensure_settings_loaded();
         } else if self.settings_live() {
@@ -1721,8 +1862,9 @@ impl AppState {
             // The launch menu needs the harnesses, presets and model catalogue
             // without Settings ever being opened.
             self.ensure_launch_profiles();
-            self.settings_get("notifications", "/api/settings/notifications");
+            self.settings_read_notifications();
         }
+        self.usage_telemetry_refresh();
     }
 
     /// Read what the launch menu needs unless it is already here. Cheap to call
@@ -1746,16 +1888,28 @@ impl AppState {
         let topics: Vec<ChangeTopic> = serde_json::from_value(topics.clone()).unwrap_or_default();
         let settings_changed = topics.contains(&ChangeTopic::Settings);
         let mcp_changed = topics.contains(&ChangeTopic::McpServers);
-        if !settings_changed && !mcp_changed {
+        let semantic_changed = topics.contains(&ChangeTopic::SemanticSearch);
+        let updates_changed = topics.contains(&ChangeTopic::Updates);
+        if !updates_changed && !settings_changed && !mcp_changed && !semantic_changed {
             return;
+        }
+        if settings_changed {
+            // Subscription prices and the currency rate feed the Usage page's plan values.
+            self.usage.loaded_days = None;
+            if self.tab == Tab::Usage {
+                self.ensure_usage_loaded();
+            }
+            self.usage_telemetry_refresh();
         }
         if self.tab != Tab::Settings {
             if settings_changed && self.settings_live() {
                 self.read_appearance();
                 self.ensure_launch_profiles();
-                self.settings_get("notifications", "/api/settings/notifications");
+                self.settings_read_notifications();
             }
-            self.settings.loaded = false;
+            if settings_changed || mcp_changed {
+                self.settings.loaded = false;
+            }
             return;
         }
         if !self.settings_live() {
@@ -1763,20 +1917,26 @@ impl AppState {
         }
         if settings_changed {
             self.read_appearance();
-            self.settings_get("labels", "/api/settings/status-labels");
-            self.settings_get("bots", "/api/settings/bots");
-            self.settings_get("harnesses", "/api/harnesses");
-            self.settings_get("presets", "/api/settings/harness-presets");
-            self.settings_get("models", "/api/harnesses/models");
+            self.settings_read_owner();
             self.settings_get("hosts", "/api/hosts");
-            self.settings_get("notifications", "/api/settings/notifications");
-            self.settings_get("auto_summaries", "/api/settings/auto-summaries");
-            self.settings_get("idle_compaction", "/api/settings/idle-compaction");
-            self.settings_get("remote", "/api/access/remote");
+            self.access_reload_remote();
         }
-        // This host's change event says nothing about a paired host's servers.
         if mcp_changed && self.settings.host.selected().is_none() {
-            self.settings_read_mcp();
+            self.mcp_reload_list();
+        }
+        if semantic_changed
+            && self.settings.section == SettingsSection::History
+            && self.settings.host.selected().is_none()
+        {
+            self.settings_history_on_semantic_changed();
+        }
+        if updates_changed
+            && self.settings.host.selected().is_none()
+            && (self.settings.section == SettingsSection::About
+                || (self.settings.searching()
+                    && SettingsSection::About.matches(&self.settings.search.text)))
+        {
+            self.settings_refresh_updates();
         }
     }
 
@@ -1792,18 +1952,56 @@ impl AppState {
             self.host_edit_on_reply(kind, ok, result, error);
             return;
         }
-        // MCP requests are fenced to the host choice; drop a reply from before a host change
-        // or reconnect, and any unfenced MCP reply.
-        let kind = if kind.contains("#h") {
+        // MCP and notification requests are fenced to the host choice; drop a reply from
+        // before a host change or reconnect, and any unfenced reply.
+        let fenced = kind.contains("#h");
+        let kind = if fenced {
             match self.settings.host.admit(kind) {
                 Some(base) => base,
                 None => return,
             }
-        } else if kind.starts_with("mcp") {
+        } else if kind.starts_with("bot_restart:") || kind.starts_with("mcp") || kind.starts_with("figure") || kind.starts_with("history_") || kind.starts_with("usage_plans")
+            || kind.starts_with("telemetry:") || kind.starts_with("updates:") || (self.settings.host.selected().is_some() && scoped_setting(kind)) {
             return;
         } else {
             kind
         };
+        if kind.starts_with("notifications_") {
+            self.settings_notifications_on_reply(kind, fenced, ok, result, error);
+            return;
+        }
+        if self.settings_history_on_reply(kind, ok, result.as_ref(), error.as_deref()) {
+            return;
+        }
+        if kind.starts_with("updates:") {
+            self.settings_updates_on_reply(kind, ok, result, error);
+            return;
+        }
+        if kind.starts_with("telemetry:") {
+            self.settings_telemetry_on_reply(kind, ok, result, error);
+            return;
+        }
+        if kind == usage::USAGE_PLANS_ID || kind == usage::USAGE_SAVE_ID {
+            self.settings_usage_on_reply(kind, ok, result, error);
+            return;
+        }
+        if kind.starts_with("figures") || kind.starts_with("figure_templates") {
+            self.figures_settings_on_net_reply(kind, ok, result, error);
+            return;
+        }
+        if kind.starts_with("access:") {
+            self.access_on_reply(kind, ok, result, error);
+            return;
+        }
+        if self.settings_bots_on_net_reply(kind, ok, result.as_ref(), error.as_deref()) {
+            return;
+        }
+        if self.settings_summary_on_reply(kind, fenced, ok, result.as_ref(), error.as_deref()) {
+            return;
+        }
+        if self.settings_presets_on_reply(kind, fenced, ok, result.as_ref(), error.as_deref()) {
+            return;
+        }
         let mut reload = false;
         let kind = if let Some((op @ ("appearance" | "appearance_save"), generation)) =
             kind.split_once(':')
@@ -1830,31 +2028,8 @@ impl AppState {
             }
             kind
         };
-        if let Some(rest) = kind.strip_prefix("mcp_toggle:") {
-            let (flag, server) = rest.split_once(':').unwrap_or(("", rest));
-            if !ok {
-                self.settings.error =
-                    Some(error.unwrap_or_else(|| "Settings request failed".into()));
-                self.settings_read_mcp();
-                return;
-            }
-            let list = result.and_then(|v| serde_json::from_value::<McpServerList>(v).ok());
-            self.settings_finish_toggle(flag == "1", server, list);
-            return;
-        }
-        if let Some(server) = kind.strip_prefix("mcp_test:") {
-            // A failed test shows on its row, never as the page's error.
-            let parsed = result
-                .filter(|_| ok)
-                .and_then(|v| serde_json::from_value::<McpTestResult>(v).ok());
-            let outcome = parsed.unwrap_or_else(|| McpTestResult {
-                ok: false,
-                tools: Vec::new(),
-                error: Some(error.unwrap_or_else(|| "Could not connect".into())),
-            });
-            self.settings
-                .mcp_tests
-                .insert(server.to_owned(), McpTestState::Done(outcome));
+        if kind.starts_with("mcp") {
+            self.mcp_on_reply(kind, ok, result, error);
             return;
         }
         if !ok {
@@ -1866,7 +2041,7 @@ impl AppState {
             // A failed write reloads the page's records so local state matches the server.
             // A failed initial GET clears `loaded` so revisiting Settings retries it.
             match kind {
-                "appearance" | "labels" | "bots" | "harnesses" | "presets" | "models" | "mcp"
+                "appearance" | "labels" | "bots" | "harnesses" | "presets" | "models"
                 | "hosts" | "notifications" | "auto_summaries" | "idle_compaction" | "remote" => {
                     self.settings.loaded = false;
                 }
@@ -1877,16 +2052,11 @@ impl AppState {
                 "label_save" | "label_delete" => {
                     self.settings_get("labels", "/api/settings/status-labels")
                 }
-                "bots_save" => self.settings_get("bots", "/api/settings/bots"),
                 "presets_save" => self.settings_get("presets", "/api/settings/harness-presets"),
-                "mcp_save" | "mcp_delete" => self.settings_read_mcp(),
                 "unpair" => self.settings_get("hosts", "/api/hosts"),
                 "appearance_save" => self.read_appearance(),
                 "notifications_save" => {
                     self.settings_get("notifications", "/api/settings/notifications")
-                }
-                "auto_summaries_save" => {
-                    self.settings_get("auto_summaries", "/api/settings/auto-summaries")
                 }
                 "idle_compaction_save" => {
                     self.settings_get("idle_compaction", "/api/settings/idle-compaction")
@@ -1895,16 +2065,18 @@ impl AppState {
             }
             return;
         }
-        if kind == "mcp_delete" {
-            self.settings_read_mcp();
-            return;
-        }
         if ok && kind.ends_with("_save") && self.tab == super::Tab::Settings {
             self.shell.feedback = Some((super::shell::Feedback::Saved, None));
         }
         let val = result.unwrap_or(Value::Null);
+        let mut models_updated = false;
         let mut hosts_changed = false;
-        let local_launch = self.launch_target_host().is_none();
+        if self.settings.host.selected().is_some() && matches!(kind, "presets_save" | "models_refresh") {
+            self.reset_mention_presets();
+        }
+        let local_launch = self.settings.host.selected().is_none() && self.launch_target_host().is_none();
+        let mut host_observation: Option<(Option<HostOverview>, HostOverview)> = None;
+        let mut remote_observation: Option<RemoteAccessView> = None;
         let st = &mut self.settings;
         match kind {
             "appearance" | "appearance_save" => {
@@ -1924,17 +2096,6 @@ impl AppState {
             "labels" | "label_save" | "label_delete" => {
                 if let Ok(l) = serde_json::from_value::<StatusLabelSettings>(val) {
                     st.labels = l.labels;
-                }
-            }
-            "bots" | "bots_save" => {
-                if let Ok(read) = serde_json::from_value::<BotsRead>(val) {
-                    st.bots = read.settings.bots;
-                    st.bot_user_name = read.settings.user_name;
-                    st.bots_revision = read.revision;
-                    st.bots_loaded = true;
-                    if kind == "bots" {
-                        st.remote_bots = read.remote;
-                    }
                 }
             }
             "harnesses" => {
@@ -1970,29 +2131,21 @@ impl AppState {
                     Ok(catalog) => {
                         st.catalog = catalog;
                         st.models_loaded = true;
+                        models_updated = true;
                     }
                     Err(_) => st.error = Some("Invalid model catalogue".into()),
                 }
             }
-            "mcp" => {
-                if let Ok(list) = serde_json::from_value::<McpServerList>(val) {
-                    st.mcp_servers = list.servers.into_iter().map(redact_mcp).collect();
-                }
-            }
-            "mcp_save" => {
-                if let Ok(view) = serde_json::from_value::<McpServerView>(val) {
-                    let view = redact_mcp(view);
-                    if let Some(slot) = st.mcp_servers.iter_mut().find(|s| s.id == view.id) {
-                        *slot = view;
-                    } else {
-                        st.mcp_servers.retain(|s| !s.id.starts_with("pending_"));
-                        st.mcp_servers.push(view);
-                    }
-                }
-            }
             "hosts" | "unpair" => {
                 if let Ok(h) = serde_json::from_value::<HostOverview>(val) {
-                    st.hosts = Some(h);
+                    let peers_changed = self.settings_observe_peer(&h.peers);
+                    let previous = self.settings.hosts.replace(h.clone());
+                    host_observation = Some((previous, h));
+                    if peers_changed && self.tab == Tab::Settings {
+                        self.settings_ensure_scoped_data();
+                        self.settings_read_owner();
+                        self.mcp_reload_list();
+                    }
                     hosts_changed = true;
                 }
             }
@@ -2000,25 +2153,6 @@ impl AppState {
                 if let Ok(n) = serde_json::from_value::<NotificationSettings>(val) {
                     st.notifications = n;
                     st.notifications_loaded = true;
-                }
-            }
-            "auto_summaries" => {
-                if let Ok(read) = serde_json::from_value::<AutoSummariesRead>(val) {
-                    st.summary_model =
-                        TextEdit::new(read.settings.models.of(read.settings.provider));
-                    st.auto_summaries = read.settings;
-                    st.summary_providers = read.providers;
-                    st.summary_last_error = read.last_error;
-                    st.auto_summaries_loaded = true;
-                }
-            }
-            "auto_summaries_save" => {
-                if let Ok(a) = serde_json::from_value::<AutoSummarySettings>(val) {
-                    if !st.summary_model.focused {
-                        st.summary_model = TextEdit::new(a.models.of(a.provider));
-                    }
-                    st.auto_summaries = a;
-                    st.auto_summaries_loaded = true;
                 }
             }
             "idle_compaction" => {
@@ -2036,13 +2170,23 @@ impl AppState {
             }
             "remote" => {
                 if let Ok(r) = serde_json::from_value::<RemoteAccessView>(val) {
-                    st.remote = Some(r);
+                    st.remote = Some(r.clone());
+                    remote_observation = Some(r);
                 }
             }
             _ => {}
         }
+        if models_updated {
+            self.settings_bots_on_catalog_loaded();
+        }
         if hosts_changed {
             self.host_edit_sync_overview();
+        }
+        if let Some((previous, next)) = host_observation {
+            self.access_observe_hosts(previous.as_ref(), &next);
+        }
+        if let Some(view) = remote_observation {
+            self.settings.access.apply_remote_view(&view, false);
         }
     }
 
@@ -2149,10 +2293,15 @@ impl AppState {
         }
     }
 
-    /// Applies the custom font fields as typed; saves on Enter.
+    /// Applies the custom font fields as typed; saves on Enter or blur.
     pub fn settings_sync_custom_fonts(&mut self, save: bool) {
         let ui = font_family(&self.settings.ui_font_custom.text);
         let term = font_family(&self.settings.terminal_font_custom.text);
+        if self.settings.appearance.ui_font.custom_family == ui
+            && self.settings.appearance.terminal_font.custom_family == term
+        {
+            return;
+        }
         self.settings.appearance.ui_font.custom_family = ui;
         self.settings.appearance.terminal_font.custom_family = term;
         if save {
@@ -2201,63 +2350,6 @@ impl AppState {
     pub fn settings_set_conversation_breakout(&mut self, breakout: ConversationBreakout) {
         self.settings.appearance.conversation_breakout = breakout;
         self.settings_save_appearance();
-    }
-
-    // ── Auto-summaries ─────────────────────────────────────────────────────
-
-    fn settings_save_auto_summaries(&mut self) {
-        if self.settings_live() && !self.settings.auto_summaries_loaded {
-            self.settings.error =
-                Some("Still loading auto-summary settings — retrying from server".into());
-            self.settings_get("auto_summaries", "/api/settings/auto-summaries");
-            return;
-        }
-        // The whole setting reads as a patch.
-        let body = serde_json::to_value(&self.settings.auto_summaries).ok();
-        self.settings_send(NetCommand::HttpPut {
-            id: "settings:auto_summaries_save".into(),
-            path: "/api/settings/auto-summaries".into(),
-            body,
-        });
-    }
-
-    pub fn settings_toggle_auto_summaries(&mut self) {
-        let a = &mut self.settings.auto_summaries;
-        a.enabled = !a.enabled;
-        self.settings_save_auto_summaries();
-    }
-
-    pub fn settings_toggle_summary_titles(&mut self) {
-        let a = &mut self.settings.auto_summaries;
-        a.titles = !a.titles;
-        self.settings_save_auto_summaries();
-    }
-
-    pub fn settings_set_summary_provider(&mut self, provider: SummaryProvider) {
-        let a = &mut self.settings.auto_summaries;
-        a.provider = provider;
-        self.settings.summary_model = TextEdit::new(a.models.of(provider));
-        self.settings_save_auto_summaries();
-    }
-
-    pub fn settings_set_summary_interval(&mut self, seconds: u16) {
-        self.settings.auto_summaries.interval_seconds = seconds;
-        self.settings_save_auto_summaries();
-    }
-
-    /// Saves the typed model for the selected provider; an empty field keeps the old one.
-    pub fn settings_apply_summary_model(&mut self) {
-        let model = self.settings.summary_model.text.trim().to_owned();
-        let a = &mut self.settings.auto_summaries;
-        if model.is_empty() || model == a.models.of(a.provider) {
-            return;
-        }
-        match a.provider {
-            SummaryProvider::Claude => a.models.claude = model,
-            SummaryProvider::Codex => a.models.codex = model,
-            SummaryProvider::Opencode => a.models.opencode = model,
-        }
-        self.settings_save_auto_summaries();
     }
 
     // ── Idle compaction ────────────────────────────────────────────────────
@@ -2390,144 +2482,6 @@ impl AppState {
         });
     }
 
-    // ── Bots ───────────────────────────────────────────────────────────────
-
-    fn settings_save_bots(&mut self) {
-        if self.settings_live() && !self.settings.bots_loaded {
-            self.settings.error = Some("Still loading bots — retrying from server".into());
-            self.settings_get("bots", "/api/settings/bots");
-            return;
-        }
-        let body = json!({
-            "bots": self.settings.bots,
-            "revision": self.settings.bots_revision,
-        });
-        self.settings_send(NetCommand::HttpPut {
-            id: "settings:bots_save".into(),
-            path: "/api/settings/bots".into(),
-            body: Some(body),
-        });
-    }
-
-    pub fn settings_toggle_bot(&mut self, id: &str) {
-        if let Some(bot) = self.settings.bots.iter_mut().find(|b| b.id == id) {
-            bot.enabled = !bot.enabled;
-            self.settings_save_bots();
-        }
-    }
-
-    pub fn settings_add_bot(&mut self) {
-        self.settings.bot_editor = Some(BotEditor {
-            id: None,
-            name: TextEdit::new(""),
-            harness: HarnessId::Codex,
-            model: TextEdit::new(""),
-            scope: BotScope::None,
-            enabled: true,
-            assistant: false,
-            error: None,
-        });
-    }
-
-    pub fn settings_edit_bot(&mut self, id: &str) {
-        let Some(bot) = self.settings.bots.iter().find(|b| b.id == id) else {
-            return;
-        };
-        self.settings.bot_editor = Some(BotEditor {
-            id: Some(bot.id.clone()),
-            name: TextEdit::new(bot.name.as_str()),
-            harness: bot.harness,
-            model: TextEdit::new(bot.model.as_deref().unwrap_or("")),
-            scope: match bot.purview {
-                BotPurview::None => BotScope::None,
-                BotPurview::All => BotScope::All,
-                BotPurview::Projects { .. } => BotScope::Named,
-            },
-            enabled: bot.enabled,
-            assistant: bot.id == ASSISTANT_BOT_ID,
-            error: None,
-        });
-    }
-
-    pub fn settings_close_bot_editor(&mut self) {
-        self.settings.bot_editor = None;
-    }
-
-    pub fn settings_apply_bot_editor(&mut self) {
-        let Some(ed) = self.settings.bot_editor.as_mut() else {
-            return;
-        };
-        let name = ed.name.text.trim().to_owned();
-        if name.is_empty() {
-            ed.error = Some("Give the bot a name.".into());
-            return;
-        }
-        let model = Some(ed.model.text.trim().to_owned()).filter(|m| !m.is_empty());
-        let (id, harness, scope, enabled) = (ed.id.clone(), ed.harness, ed.scope, ed.enabled);
-        self.settings.bot_editor = None;
-        let purview_for = |current: &BotPurview| match scope {
-            BotScope::None => BotPurview::None,
-            BotScope::All => BotPurview::All,
-            BotScope::Named => match current {
-                BotPurview::Projects { .. } => current.clone(),
-                _ => BotPurview::Projects {
-                    project_ids: Vec::new(),
-                },
-            },
-        };
-        match id {
-            Some(id) => {
-                if let Some(bot) = self.settings.bots.iter_mut().find(|b| b.id == id) {
-                    if bot.harness != harness {
-                        bot.reasoning = None;
-                        bot.service_tier = None;
-                    }
-                    bot.name = name;
-                    bot.harness = harness;
-                    bot.model = model;
-                    bot.purview = purview_for(&bot.purview);
-                    bot.enabled = enabled;
-                }
-            }
-            None => {
-                let mut bot = new_bot(&format!("bot_{}", uuid::new_v4()), &name, harness);
-                bot.model = model;
-                bot.purview = purview_for(&BotPurview::None);
-                bot.enabled = enabled;
-                self.settings.bots.push(bot);
-            }
-        }
-        self.settings_save_bots();
-    }
-
-    pub fn settings_delete_bot(&mut self, id: &str) {
-        if id == ASSISTANT_BOT_ID {
-            return;
-        }
-        self.settings.bots.retain(|b| b.id != id);
-        self.settings.bot_editor = None;
-        self.settings_save_bots();
-    }
-
-    // ── Harnesses & presets ────────────────────────────────────────────────
-
-    /// Settings › Harnesses › Discover models: asks every installed CLI for its
-    /// current list (`POST /api/harnesses/models/refresh`).
-    pub fn settings_refresh_models(&mut self) {
-        if self.settings.models_refreshing {
-            return;
-        }
-        self.settings.error = None;
-        if !self.settings_live() {
-            return;
-        }
-        self.settings.models_refreshing = true;
-        self.settings_send(NetCommand::HttpPost {
-            id: "settings:models_refresh".into(),
-            path: "/api/harnesses/models/refresh".into(),
-            body: None,
-        });
-    }
 
     /// The presets the launch menu offers for one harness on the active project's host,
     /// default first. A paired host never borrows this host's presets.
@@ -2698,521 +2652,6 @@ impl AppState {
         self.nav.launcher.overrides = Some(chosen);
     }
 
-    fn settings_save_presets(&mut self) {
-        if self.settings_live() && !self.settings.presets_loaded {
-            self.settings.error =
-                Some("Still loading harness presets — retrying from server".into());
-            self.settings_get("presets", "/api/settings/harness-presets");
-            return;
-        }
-        let body = serde_json::to_value(&self.settings.presets).ok();
-        self.settings_send(NetCommand::HttpPut {
-            id: "settings:presets_save".into(),
-            path: "/api/settings/harness-presets".into(),
-            body,
-        });
-    }
-
-    pub fn settings_make_default_preset(&mut self, id: &str) {
-        let Some(harness) = self
-            .settings
-            .presets
-            .presets
-            .iter()
-            .find(|p| p.id == id)
-            .map(|p| p.harness)
-        else {
-            return;
-        };
-        self.settings
-            .presets
-            .default_preset_id_by_harness
-            .set(harness, Some(id.to_owned()));
-        self.settings_save_presets();
-    }
-
-    pub fn settings_add_preset(&mut self, harness: HarnessId) {
-        // Vue starts a new profile on the first catalogued model, or on the
-        // CLI's own when nothing is listed, and makes the first one default.
-        let model_choice = self
-            .settings
-            .models_for(harness)
-            .first()
-            .map(|model| model.id.clone())
-            .unwrap_or_default();
-        let first = !self
-            .settings
-            .presets
-            .presets
-            .iter()
-            .any(|preset| preset.harness == harness);
-        self.settings.preset_editor = Some(PresetEditor {
-            id: None,
-            harness,
-            name: TextEdit::new(""),
-            model_choice,
-            model_combo: ComboboxState::default(),
-            custom_model: TextEdit::new(""),
-            reasoning: String::new(),
-            reasoning_combo: ComboboxState::default(),
-            service_tier: String::new(),
-            service_tier_combo: ComboboxState::default(),
-            make_default: first,
-            error: None,
-        });
-    }
-
-    pub fn settings_edit_preset(&mut self, id: &str) {
-        let (harness, name, model, reasoning, service_tier) = {
-            let Some(preset) = self
-                .settings
-                .presets
-                .presets
-                .iter()
-                .find(|preset| preset.id == id)
-            else {
-                return;
-            };
-            (
-                preset.harness,
-                preset.name.clone(),
-                preset.model.clone(),
-                preset.reasoning.clone().unwrap_or_default(),
-                preset.service_tier.clone().unwrap_or_default(),
-            )
-        };
-        let is_default = self
-            .settings
-            .presets
-            .default_preset_id_by_harness
-            .get(harness)
-            == Some(id);
-        // A model the cache no longer lists stays editable as a custom ID.
-        let known = model.as_deref().is_some_and(|id| {
-            self.settings
-                .models_for(harness)
-                .iter()
-                .any(|model| model.id == id)
-        });
-        let (model_choice, custom_model) = match model {
-            None => (String::new(), String::new()),
-            Some(id) if known => (id, String::new()),
-            Some(id) => (CUSTOM_MODEL.to_owned(), id),
-        };
-        self.settings.preset_editor = Some(PresetEditor {
-            id: Some(id.to_owned()),
-            harness,
-            name: TextEdit::new(name),
-            model_choice,
-            model_combo: ComboboxState::default(),
-            custom_model: TextEdit::new(custom_model),
-            reasoning,
-            reasoning_combo: ComboboxState::default(),
-            service_tier,
-            service_tier_combo: ComboboxState::default(),
-            make_default: is_default,
-            error: None,
-        });
-    }
-
-    /// A new preset switches harness: start on that CLI's first catalogued model.
-    pub fn settings_preset_harness_chosen(&mut self, harness: HarnessId) {
-        let model = self
-            .settings
-            .models_for(harness)
-            .first()
-            .map(|entry| entry.id.clone())
-            .unwrap_or_default();
-        if let Some(ed) = self.settings.preset_editor.as_mut() {
-            ed.harness = harness;
-            ed.model_choice = model;
-            ed.custom_model = TextEdit::new("");
-            ed.reasoning.clear();
-            ed.service_tier.clear();
-            ed.error = None;
-        }
-    }
-
-    pub fn settings_preset_model_chosen(&mut self, value: &str) {
-        let Some(ed) = self.settings.preset_editor.as_ref() else {
-            return;
-        };
-        let harness = ed.harness;
-        let model = (value != CUSTOM_MODEL && !value.is_empty()).then_some(value);
-        let offered = self.settings.reasoning_levels(harness, model);
-        let Some(ed) = self.settings.preset_editor.as_mut() else {
-            return;
-        };
-        ed.model_choice = value.to_owned();
-        ed.error = None;
-        if value.is_empty() {
-            ed.reasoning.clear();
-            ed.service_tier.clear();
-        } else if !ed.reasoning.is_empty() && !offered.iter().any(|level| level == &ed.reasoning) {
-            ed.reasoning.clear();
-        }
-    }
-
-    pub fn settings_preset_reasoning_chosen(&mut self, value: &str) {
-        if let Some(ed) = self.settings.preset_editor.as_mut() {
-            ed.reasoning = value.to_owned();
-            ed.error = None;
-        }
-    }
-
-    pub fn settings_preset_service_tier_chosen(&mut self, value: &str) {
-        if let Some(ed) = self.settings.preset_editor.as_mut() {
-            ed.service_tier = value.to_owned();
-            ed.error = None;
-        }
-    }
-
-    pub fn settings_close_preset_editor(&mut self) {
-        self.settings.preset_editor = None;
-    }
-
-    pub fn settings_apply_preset_editor(&mut self) {
-        let Some(ed) = self.settings.preset_editor.as_ref() else {
-            return;
-        };
-        // Copy the draft out so the validations can report through `&mut self`.
-        let (id, harness, make_default) = (ed.id.clone(), ed.harness, ed.make_default);
-        let (raw_name, model_choice) = (ed.name.text.clone(), ed.model_choice.clone());
-        let custom_model = ed.custom_model.text.clone();
-        let raw_reasoning = ed.reasoning.clone();
-        let raw_service_tier = ed.service_tier.clone();
-        let name = raw_name.trim().to_owned();
-        if name.is_empty() {
-            return self.preset_editor_error("Give the preset a name.".into());
-        }
-        let model = match model_choice.as_str() {
-            "" => None,
-            CUSTOM_MODEL => {
-                let custom = custom_model.trim().to_owned();
-                if custom.is_empty() {
-                    return self.preset_editor_error("Enter a custom model ID.".into());
-                }
-                Some(custom)
-            }
-            id => Some(id.to_owned()),
-        };
-        let reasoning = Some(raw_reasoning.trim().to_owned()).filter(|level| !level.is_empty());
-        if reasoning.is_some() && model.is_none() {
-            return self.preset_editor_error("Reasoning needs a model.".into());
-        }
-        if let (Some(model_id), Some(level)) = (model.as_deref(), reasoning.as_deref()) {
-            let offered = self.settings.reasoning_levels(harness, Some(model_id));
-            if !offered.is_empty() && !offered.iter().any(|entry| entry == level) {
-                return self.preset_editor_error(format!(
-                    "{} doesn't offer {level} reasoning.",
-                    self.settings.model_display(harness, Some(model_id))
-                ));
-            }
-        }
-        let service_tier = if harness.supports_service_tier() {
-            Some(raw_service_tier.trim().to_owned()).filter(|tier| !tier.is_empty())
-        } else {
-            None
-        };
-        if self.settings.presets.presets.iter().any(|preset| {
-            preset.harness == harness
-                && Some(&preset.id) != id.as_ref()
-                && preset.name.to_lowercase() == name.to_lowercase()
-        }) {
-            return self.preset_editor_error(format!(
-                "{} already has a preset called {name}.",
-                harness_label(harness)
-            ));
-        }
-        self.settings.preset_editor = None;
-        let id = match id {
-            Some(id) => {
-                if let Some(preset) = self
-                    .settings
-                    .presets
-                    .presets
-                    .iter_mut()
-                    .find(|preset| preset.id == id)
-                {
-                    preset.name = name;
-                    preset.model = model;
-                    preset.reasoning = reasoning;
-                    preset.service_tier = service_tier;
-                }
-                id
-            }
-            None => {
-                let id = format!("preset_{}", uuid::new_v4());
-                self.settings.presets.presets.push(HarnessPreset {
-                    id: id.clone(),
-                    harness,
-                    name,
-                    model,
-                    reasoning,
-                    service_tier,
-                    look: None,
-                });
-                id
-            }
-        };
-        if make_default {
-            self.settings
-                .presets
-                .default_preset_id_by_harness
-                .set(harness, Some(id));
-        }
-        self.settings_save_presets();
-    }
-
-    fn preset_editor_error(&mut self, error: String) {
-        if let Some(ed) = self.settings.preset_editor.as_mut() {
-            ed.error = Some(error);
-        }
-    }
-
-    fn settings_delete_preset(&mut self, id: &str) {
-        let Some(harness) = self
-            .settings
-            .presets
-            .presets
-            .iter()
-            .find(|p| p.id == id)
-            .map(|p| p.harness)
-        else {
-            return;
-        };
-        self.settings.presets.presets.retain(|p| p.id != id);
-        self.settings.preset_editor = None;
-        let defaults = &mut self.settings.presets.default_preset_id_by_harness;
-        if defaults.get(harness) == Some(id) {
-            let next = self
-                .settings
-                .presets
-                .presets
-                .iter()
-                .find(|p| p.harness == harness)
-                .map(|p| p.id.clone());
-            self.settings
-                .presets
-                .default_preset_id_by_harness
-                .set(harness, next);
-        }
-        self.settings_save_presets();
-    }
-
-    // ── MCP servers ────────────────────────────────────────────────────────
-
-    /// Turn a server on or off. Saving replaces the whole record, secrets included, and
-    /// Settings doesn't keep them, so the save waits on a fresh read of the pinned host's
-    /// servers (`settings:mcp_toggle:{0|1}:{id}`) and sends that record back with only
-    /// `enabled` changed: never stale or blank secrets.
-    pub fn settings_toggle_mcp(&mut self, id: &str) {
-        let Some(enabled) = self
-            .settings
-            .mcp_servers
-            .iter()
-            .find(|s| s.id == id)
-            .map(|s| !s.enabled)
-        else {
-            return;
-        };
-        let pin = self.settings.host.pin();
-        let Some(path) = self.settings_mcp_write_path(&pin, "/api/mcp-servers") else {
-            return;
-        };
-        if let Some(server) = self.settings.mcp_servers.iter_mut().find(|s| s.id == id) {
-            server.enabled = enabled;
-        }
-        let flag = u8::from(enabled);
-        self.settings_send(NetCommand::HttpGet {
-            id: self
-                .settings
-                .host
-                .fence(&format!("settings:mcp_toggle:{flag}:{id}")),
-            path,
-        });
-    }
-
-    /// The fresh read behind a toggle: save the server as read, with `enabled` set. The reply
-    /// was admitted, so the page still shows the host the toggle was pressed on.
-    fn settings_finish_toggle(&mut self, enabled: bool, id: &str, list: Option<McpServerList>) {
-        let Some(server) = list.and_then(|l| l.servers.into_iter().find(|s| s.id == id)) else {
-            self.settings.error = Some("That server is gone; nothing was changed.".into());
-            self.settings_read_mcp();
-            return;
-        };
-        let pin = self.settings.host.pin();
-        let Some(path) = self.settings_mcp_write_path(&pin, "/api/mcp-servers") else {
-            self.settings_read_mcp();
-            return;
-        };
-        let save = toggled_save(server, enabled);
-        self.settings_send(NetCommand::HttpPost {
-            id: self.settings.host.fence("settings:mcp_save"),
-            path,
-            body: serde_json::to_value(save).ok(),
-        });
-    }
-
-    /// Settings › MCP servers Test: connects, lists the server's tools and, when they've
-    /// changed, refreshes what agents see (`POST /api/mcp-servers/{id}/test`).
-    pub fn settings_test_mcp(&mut self, id: &str) {
-        if matches!(self.settings.mcp_tests.get(id), Some(McpTestState::Running)) {
-            return;
-        }
-        if self.conn != ConnState::Live {
-            // Offline demo: an enabled server answers with a few tools, a disabled one
-            // can't be reached.
-            let Some(server) = self.settings.mcp_servers.iter().find(|s| s.id == id) else {
-                return;
-            };
-            let result = if server.enabled {
-                let stem = server.name.to_lowercase().replace(' ', "_");
-                McpTestResult {
-                    ok: true,
-                    tools: ["search", "get", "list"]
-                        .iter()
-                        .map(|t| format!("{stem}_{t}"))
-                        .collect(),
-                    error: None,
-                }
-            } else {
-                McpTestResult {
-                    ok: false,
-                    tools: Vec::new(),
-                    error: Some("Server is turned off".into()),
-                }
-            };
-            self.settings
-                .mcp_tests
-                .insert(id.to_owned(), McpTestState::Done(result));
-            return;
-        }
-        let pin = self.settings.host.pin();
-        let Some(path) = self.settings_mcp_write_path(&pin, &mcp_test_path(id)) else {
-            return;
-        };
-        self.settings
-            .mcp_tests
-            .insert(id.to_owned(), McpTestState::Running);
-        self.settings_send(mcp_test_command(&self.settings.host, id, path));
-    }
-
-    pub fn settings_add_mcp(&mut self) {
-        self.settings.mcp_editor = Some(McpEditor {
-            name: TextEdit::new(""),
-            kind: McpKind::Http,
-            target: TextEdit::new(""),
-            delivery: McpDelivery::Codemode,
-            error: None,
-            pin: self.settings.host.pin(),
-        });
-    }
-
-    pub fn settings_close_mcp_editor(&mut self) {
-        self.settings.mcp_editor = None;
-    }
-
-    pub fn settings_apply_mcp_editor(&mut self) {
-        let Some(ed) = self.settings.mcp_editor.as_mut() else {
-            return;
-        };
-        let name = ed.name.text.trim().to_owned();
-        let target = ed.target.text.trim().to_owned();
-        if name.is_empty() {
-            ed.error = Some("Give the server a name.".into());
-            return;
-        }
-        if !name
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
-        {
-            ed.error = Some("Use letters, numbers, - and _ in the name.".into());
-            return;
-        }
-        let (transport, view) = match ed.kind {
-            McpKind::Http => {
-                if !(target.starts_with("https://") || target.starts_with("http://")) {
-                    ed.error = Some("Enter the server's http(s) URL.".into());
-                    return;
-                }
-                (
-                    SaveMcpTransport::Http {
-                        url: target.clone(),
-                        headers: BTreeMap::new(),
-                        auth: McpAuth::Oauth,
-                        oauth_client_id: None,
-                        oauth_client_secret: None,
-                        oauth_scopes: None,
-                    },
-                    McpTransport::Http {
-                        url: target,
-                        headers: BTreeMap::new(),
-                        auth: McpAuth::Oauth,
-                        oauth_client_id: None,
-                        oauth_client_secret: None,
-                        oauth_scopes: None,
-                    },
-                )
-            }
-            McpKind::Stdio => {
-                let mut parts = target.split_whitespace().map(str::to_owned);
-                let Some(command) = parts.next() else {
-                    ed.error = Some("Enter the command that starts the server.".into());
-                    return;
-                };
-                let args: Vec<String> = parts.collect();
-                (
-                    SaveMcpTransport::Stdio {
-                        command: command.clone(),
-                        args: args.clone(),
-                        env: BTreeMap::new(),
-                    },
-                    McpTransport::Stdio {
-                        command,
-                        args,
-                        env: BTreeMap::new(),
-                    },
-                )
-            }
-        };
-        let delivery = ed.delivery;
-        let pin = ed.pin.clone();
-        let Some(path) = self.settings_mcp_write_path(&pin, "/api/mcp-servers") else {
-            self.settings.mcp_editor = None;
-            return;
-        };
-        self.settings.mcp_editor = None;
-        let pending_id = if self.settings_live() {
-            format!("pending_{}", uuid::new_v4())
-        } else {
-            format!("mcp_{}", uuid::new_v4())
-        };
-        self.settings.mcp_servers.push(McpServerView {
-            id: pending_id,
-            name: name.clone(),
-            enabled: true,
-            delivery,
-            transport: view,
-            override_count: 0,
-            created_at: String::new(),
-            updated_at: String::new(),
-            sign_in: None,
-        });
-        let save = SaveMcpServer {
-            id: None,
-            name,
-            enabled: true,
-            delivery,
-            transport,
-        };
-        self.settings_send(NetCommand::HttpPost {
-            id: self.settings.host.fence("settings:mcp_save"),
-            path,
-            body: serde_json::to_value(save).ok(),
-        });
-    }
-
     // ── Hosts & confirmations ──────────────────────────────────────────────
 
     pub fn settings_ask(&mut self, confirm: SettingsConfirm) {
@@ -3236,16 +2675,15 @@ impl AppState {
                     path: format!("/api/hosts/peers/{}", url_encode_component(&host_id)),
                 });
             }
-            Some(SettingsConfirm::RemoveMcp { id, pin, .. }) => {
-                let path = format!("/api/mcp-servers/{}", url_encode_component(&id));
-                let Some(path) = self.settings_mcp_write_path(&pin, &path) else {
-                    return;
-                };
-                self.settings.mcp_servers.retain(|s| s.id != id);
-                self.settings_send(NetCommand::HttpDelete {
-                    id: self.settings.host.fence("settings:mcp_delete"),
-                    path,
-                });
+            Some(SettingsConfirm::RemoveMcp { id, pin, .. }) => self.mcp_delete(id, pin),
+            Some(SettingsConfirm::ResetHistoryImports { pin }) => {
+                self.settings_history_reset_imports(&pin)
+            }
+            Some(SettingsConfirm::RemoveHistoryModel { pin }) => {
+                self.settings_history_remove_model(&pin)
+            }
+            Some(SettingsConfirm::RebuildHistoryIndex { pin }) => {
+                self.settings_history_rebuild_index(&pin)
             }
             None => {}
         }
@@ -3253,45 +2691,33 @@ impl AppState {
 
     // ── Notifications ──────────────────────────────────────────────────────
 
-    fn settings_save_notifications(&mut self) {
-        if self.settings_live() && !self.settings.notifications_loaded {
-            self.settings.error =
-                Some("Still loading notification settings — retrying from server".into());
-            self.settings_get("notifications", "/api/settings/notifications");
-            return;
-        }
-        let body = serde_json::to_value(&self.settings.notifications).ok();
-        self.settings_send(NetCommand::HttpPut {
-            id: "settings:notifications_save".into(),
-            path: "/api/settings/notifications".into(),
-            body,
-        });
-    }
-
     pub fn settings_set_source(&mut self, key: &str, level: DeliveryLevel) {
-        set_source_level(&mut self.settings.notifications, key, level);
-        self.settings_save_notifications();
+        self.settings_notifications_set_source(key, level);
     }
 
     pub fn settings_set_urgency(&mut self, urgency: NotificationUrgency) {
-        self.settings.notifications.minimum_urgency = urgency;
-        self.settings_save_notifications();
+        self.settings_notifications_set_urgency(urgency);
     }
 
     pub fn settings_toggle_notification(&mut self, key: &str) {
-        let n = &mut self.settings.notifications;
-        match key {
-            "toasts" => n.toasts = !n.toasts,
-            "subagents" => n.subagent_notifications = !n.subagent_notifications,
-            "quiet" => n.quiet_routine_turns = !n.quiet_routine_turns,
-            _ => return,
-        }
-        self.settings_save_notifications();
+        self.settings_notifications_toggle(key);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
+    use patterm_protocol::mcp_servers::{
+        McpAuth, McpDelivery, McpImportAdded, McpImportResult, McpImportSkipped, McpRedirect,
+        McpServerList, McpServerView, McpSignInPending, McpSignInStart, McpSignInState,
+        McpSignInVia, McpSignedIn, McpTestResult, McpToolAnnotations, McpToolPermission,
+        McpToolPermissions, McpToolPolicy, McpTransport, SaveMcpTransport,
+    };
+    use super::mcp::{
+        McpAction, PendingEdit, ServerActionKind, demo_mcp, editor_payload, is_mcp_callback_paste,
+        mcp_callback_paste_command, mcp_list_command, mcp_test_command, mcp_test_path, redact_mcp,
+    };
     use super::*;
 
     #[test]
@@ -3309,12 +2735,13 @@ mod tests {
         let mut s = AppState::demo();
         s.conn = ConnState::Live;
         s.settings
-            .mcp_tests
+            .mcp
+            .tests
             .insert("mcp_linear".into(), McpTestState::Running);
         // While running, a second press sends nothing new and keeps the state.
         s.settings_test_mcp("mcp_linear");
         assert_eq!(
-            s.settings.mcp_tests.get("mcp_linear"),
+            s.settings.mcp.tests.get("mcp_linear"),
             Some(&McpTestState::Running)
         );
 
@@ -3324,7 +2751,7 @@ mod tests {
             Some(json!({ "ok": true, "tools": ["list_issues", "get_issue"], "error": null })),
             None,
         );
-        let done = s.settings.mcp_tests.get("mcp_linear").unwrap();
+        let done = s.settings.mcp.tests.get("mcp_linear").unwrap();
         assert_eq!(done.summary(), Some((true, "OK · 2 tools".into())));
         assert_eq!(done.title().as_deref(), Some("list_issues, get_issue"));
 
@@ -3335,7 +2762,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            s.settings.mcp_tests["mcp_fs"].summary(),
+            s.settings.mcp.tests["mcp_fs"].summary(),
             Some((false, "spawn npx ENOENT".into()))
         );
 
@@ -3347,7 +2774,7 @@ mod tests {
             Some("HTTP 502".into()),
         );
         assert_eq!(
-            s.settings.mcp_tests["mcp_sentry"].summary(),
+            s.settings.mcp.tests["mcp_sentry"].summary(),
             Some((false, "HTTP 502".into()))
         );
         assert!(s.settings.error.is_none());
@@ -3363,68 +2790,131 @@ mod tests {
     }
 
     #[test]
+    fn peer_settings_dont_replace_local_launch_data_or_accept_old_replies() {
+        let mut s = AppState::demo();
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Harnesses;
+        let local = s.settings.presets.presets[0].id.clone();
+        let data = serde_json::to_value(&s.settings.presets).unwrap();
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert_eq!(s.settings.section, SettingsSection::Harnesses);
+        assert!(s.settings.presets.presets.is_empty());
+        assert_eq!(s.launch_host_presets(None).unwrap().presets[0].id, local);
+        s.settings_on_net_reply("settings:presets#h0", true, Some(data.clone()), None);
+        assert!(s.settings.presets.presets.is_empty());
+        let mut save = NetCommand::HttpPut {
+            id: "settings:presets_save".into(),
+            path: "/api/settings/harness-presets".into(),
+            body: Some(data.clone()),
+        };
+        scope_setting(&mut save, &s.settings.host);
+        let NetCommand::HttpPut { id, path, .. } = save else { unreachable!() };
+        assert_eq!(path, "/api/settings/harness-presets?host=mac-studio");
+        let mut peer = data;
+        peer["presets"][0]["id"] = json!("peer");
+        s.settings_on_net_reply(&id, true, Some(peer.clone()), None);
+        assert_eq!(s.settings.presets.presets[0].id, "peer");
+        assert_eq!(s.launch_host_presets(None).unwrap().presets[0].id, local);
+        s.settings_choose_host(None);
+        s.settings_on_net_reply(&id, true, Some(peer), None);
+        assert_eq!(s.settings.presets.presets[0].id, local);
+    }
+
+    #[test]
     fn mcp_servers_follow_the_chosen_host_and_drop_stale_replies() {
         let mut s = AppState::demo();
         s.conn = ConnState::Live;
         s.tab = Tab::Settings;
         let list = test_server_list;
 
-        // This host: no ?host=, and the read is fenced to the first generation.
-        match mcp_read_command(&s.settings.host) {
+        // This host: no ?host=, and the read is fenced to the first connection epoch.
+        match mcp_list_command(&s.settings.host, 1) {
             NetCommand::HttpGet { id, path } => {
-                assert_eq!(id, "settings:mcp#h0");
+                assert_eq!(id, "settings:mcp:list:1#h0");
                 assert_eq!(path, "/api/mcp-servers");
             }
             other => panic!("expected a GET, got {other:?}"),
         }
+        s.mcp_reload_list();
+        assert_eq!(s.settings.mcp.list_seq, 1);
+        assert_eq!(s.settings.mcp.list_in_flight, Some(1));
+        s.settings_on_net_reply(
+            "settings:mcp:list:1#h0",
+            true,
+            Some(list("local_srv")),
+            None,
+        );
+        assert_eq!(s.settings.mcp.servers.len(), 1);
+        assert_eq!(s.settings.mcp.list_in_flight, None);
 
         // Choosing a paired host drops this host's servers, tests and MCP dialogs, clears the
         // search and leaves a page that doesn't follow the host.
-        s.settings_on_net_reply("settings:mcp#h0", true, Some(list("local_srv")), None);
-        assert_eq!(s.settings.mcp_servers.len(), 1);
         s.settings
-            .mcp_tests
+            .mcp
+            .tests
             .insert("local_srv".into(), McpTestState::Running);
         s.settings_add_mcp();
         s.settings.section = SettingsSection::LookAndFeel;
         s.settings.search = TextEdit::new("font");
         s.settings_choose_host(Some("mac-studio".into()));
-        assert!(s.settings.mcp_servers.is_empty() && s.settings.mcp_tests.is_empty());
-        assert!(s.settings.mcp_editor.is_none());
+        assert!(s.settings.mcp.servers.is_empty() && s.settings.mcp.tests.is_empty());
+        assert!(s.settings.mcp.editor.is_none());
         assert_eq!(s.settings.section, SettingsSection::McpServers);
         assert!(s.settings.search.text.is_empty());
-        match mcp_read_command(&s.settings.host) {
+        let seq = s.settings.mcp.list_seq;
+        assert!(seq > 1 && s.settings.mcp.list_in_flight == Some(seq));
+        match mcp_list_command(&s.settings.host, seq) {
             NetCommand::HttpGet { id, path } => {
-                assert_eq!(id, "settings:mcp#h1");
+                assert_eq!(id, format!("settings:mcp:list:{seq}#h1"));
                 assert_eq!(path, "/api/mcp-servers?host=mac-studio");
             }
             other => panic!("expected a GET, got {other:?}"),
         }
-        assert_eq!(
-            sections_for_host("", true),
-            vec![SettingsSection::McpServers]
-        );
+        let pages = sections_for_host("", true);
+        assert!(pages.contains(&SettingsSection::History));
+        assert!(pages.contains(&SettingsSection::Figures));
+        assert!(pages.contains(&SettingsSection::McpServers));
+        assert!(pages.contains(&SettingsSection::Harnesses));
+        assert!(!pages.contains(&SettingsSection::RemoteAccess));
         assert_eq!(sections_for_host("", false), SettingsSection::ALL.to_vec());
 
         // A late reply for this host, fenced or not, never lands on the paired host's page.
-        s.settings_on_net_reply("settings:mcp#h0", true, Some(list("local_srv")), None);
-        s.settings_on_net_reply("settings:mcp", true, Some(list("local_srv")), None);
+        s.settings_on_net_reply(
+            "settings:mcp:list:1#h0",
+            true,
+            Some(list("local_srv")),
+            None,
+        );
+        s.settings_on_net_reply(
+            "settings:mcp",
+            true,
+            Some(list("local_srv")),
+            None,
+        );
         s.settings_on_net_reply("settings:mcp_test:local_srv#h0", true, None, None);
-        assert!(s.settings.mcp_servers.is_empty() && s.settings.mcp_tests.is_empty());
-        s.settings_on_net_reply("settings:mcp#h1", true, Some(list("mac_srv")), None);
-        assert_eq!(s.settings.mcp_servers[0].id, "mac_srv");
+        assert!(s.settings.mcp.servers.is_empty() && s.settings.mcp.tests.is_empty());
+        s.settings_on_net_reply(
+            &format!("settings:mcp:list:{seq}#h1"),
+            true,
+            Some(list("mac_srv")),
+            None,
+        );
+        assert_eq!(s.settings.mcp.servers[0].id, "mac_srv");
 
         // Leaving Settings returns it to this host and forgets the paired host's servers.
         s.open_tab(Tab::Conversation);
         assert_eq!(s.settings.host.selected(), None);
-        assert!(s.settings.mcp_servers.is_empty() && !s.settings.loaded);
+        assert!(s.settings.mcp.servers.is_empty() && !s.settings.mcp.loaded);
+        assert!(!s.settings.loaded);
 
         // So does navigation that sets the tab directly, at the next poll; the editor goes too.
         s.tab = Tab::Settings;
         s.settings_choose_host(Some("mac-studio".into()));
-        s.settings_on_net_reply("settings:mcp#h3", true, Some(list("mac_srv")), None);
+        let seq = s.settings.mcp.list_seq;
+        let list_id = s.settings.host.fence(&format!("settings:mcp:list:{seq}"));
+        s.settings_on_net_reply(&list_id, true, Some(list("mac_srv")), None);
         s.settings_add_mcp();
-        assert!(!s.settings.mcp_servers.is_empty());
+        assert!(!s.settings.mcp.servers.is_empty());
         assert!(
             !s.settings_left_behind(),
             "nothing to drop while Settings shows"
@@ -3432,7 +2922,7 @@ mod tests {
         s.tab = Tab::Conversation;
         assert!(s.settings_left_behind());
         assert_eq!(s.settings.host.selected(), None);
-        assert!(s.settings.mcp_servers.is_empty() && s.settings.mcp_editor.is_none());
+        assert!(s.settings.mcp.servers.is_empty() && s.settings.mcp.editor.is_none());
         assert!(!s.settings_left_behind());
     }
 
@@ -3443,7 +2933,7 @@ mod tests {
         let server = test_server;
 
         // A dialog pinned before a host change refuses its write; nothing changes locally.
-        s.settings.mcp_servers = vec![server("local_srv")];
+        s.settings.mcp.servers = vec![server("local_srv")];
         s.settings_ask(SettingsConfirm::RemoveMcp {
             id: "local_srv".into(),
             name: "local".into(),
@@ -3455,55 +2945,402 @@ mod tests {
             s.settings.confirm.is_none(),
             "a host change closes the dialog"
         );
-        s.settings.mcp_servers = vec![server("mac_srv")];
+        s.settings.mcp.servers = vec![server("mac_srv")];
         s.settings.confirm = stale;
         s.settings_run_confirm();
-        assert_eq!(s.settings.mcp_servers.len(), 1);
+        assert_eq!(s.settings.mcp.servers.len(), 1);
         let error = s.settings.error.as_deref().unwrap_or_default();
         assert!(error.contains("another host"), "{error}");
 
         // An editor opened for mac-studio and saved after the host changed adds nothing.
         s.settings.error = None;
         s.settings_add_mcp();
-        let editor = s.settings.mcp_editor.take();
+        let editor = s.settings.mcp.editor.take();
         s.settings_choose_host(None);
-        s.settings.mcp_editor = editor;
-        if let Some(ed) = s.settings.mcp_editor.as_mut() {
+        s.settings.mcp.editor = editor;
+        if let Some(ed) = s.settings.mcp.editor.as_mut() {
             ed.name = TextEdit::new("late");
-            ed.target = TextEdit::new("https://example.invalid/mcp");
+            ed.url = TextEdit::new("https://example.invalid/mcp");
         }
         s.settings_apply_mcp_editor();
-        assert!(s.settings.mcp_servers.is_empty() && s.settings.mcp_editor.is_none());
+        assert!(s.settings.mcp.servers.is_empty() && s.settings.mcp.editor.is_none());
         assert!(s.settings.error.is_some());
 
         // An offline paired host refuses toggle and Test rather than falling back to this host.
         s.settings_choose_host(Some("travel-laptop".into()));
-        s.settings.mcp_servers = vec![server("laptop_srv")];
+        s.settings.mcp.servers = vec![server("laptop_srv")];
         s.settings_toggle_mcp("laptop_srv");
         assert!(
-            s.settings.mcp_servers[0].enabled,
+            s.settings.mcp.servers[0].enabled,
             "the toggle is not applied"
         );
+        assert!(s.settings.mcp.busy.is_empty());
         s.settings_test_mcp("laptop_srv");
-        assert!(s.settings.mcp_tests.is_empty());
+        assert!(s.settings.mcp.tests.is_empty());
         let error = s.settings.error.as_deref().unwrap_or_default();
         assert!(error.contains("travel-laptop isn't connected"), "{error}");
 
         // A reconnect keeps the host but voids replies from before it, forgets the host's
         // servers and closes its MCP dialogs.
-        let before = s.settings.host.fence("settings:mcp");
+        let before = s.settings.host.fence("settings:mcp:list:1");
         s.settings_add_mcp();
         s.settings_on_connected();
         assert_eq!(s.settings.host.selected(), Some("travel-laptop"));
-        assert!(s.settings.mcp_servers.is_empty() && s.settings.mcp_editor.is_none());
+        assert!(s.settings.mcp.servers.is_empty() && s.settings.mcp.editor.is_none());
+        s.settings.error = None;
         s.settings_on_net_reply(&before, true, Some(test_server_list("old")), None);
-        assert!(s.settings.mcp_servers.is_empty());
+        assert!(s.settings.mcp.servers.is_empty());
 
         // This host still writes as before.
         s.settings_choose_host(None);
-        s.settings.mcp_servers = vec![server("local_srv")];
+        s.settings.mcp.servers = vec![server("local_srv")];
         s.settings_toggle_mcp("local_srv");
-        assert!(!s.settings.mcp_servers[0].enabled);
+        assert!(!s.settings.mcp.servers[0].enabled);
+        assert!(s.settings.mcp.busy.contains("local_srv"));
+        assert_eq!(s.settings.mcp.pending_toggles.len(), 1);
+    }
+
+    #[test]
+    fn editing_a_paired_server_keeps_credentials_at_their_original_destination() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        s.settings_choose_host(Some("mac-studio".into()));
+        let server = McpServerView {
+            id: "remote".into(),
+            name: "remote".into(),
+            enabled: false,
+            delivery: McpDelivery::Codemode,
+            transport: McpTransport::Stdio {
+                command: "example".into(),
+                args: vec!["two words".into()],
+                env: BTreeMap::from([("KEY".into(), "synthetic".into())]),
+            },
+            override_count: 0,
+            created_at: "t0".into(),
+            updated_at: "t0".into(),
+            sign_in: None,
+        };
+        s.settings.mcp.servers = vec![redact_mcp(server.clone())];
+        s.settings_edit_mcp("remote");
+        let token = match &s.settings.mcp.editor.as_ref().unwrap().pending {
+            Some(PendingEdit::Loading { token }) => token.clone(),
+            _ => panic!("edit opens by loading fresh credentials"),
+        };
+        let load_id = s
+            .settings
+            .host
+            .fence(&format!("settings:mcp:edit_load:{token}"));
+        assert!(load_id.ends_with("#h1"), "oped on the chosen paired host");
+        assert!(s.settings.mcp.editor.as_ref().unwrap().loading);
+        let list = serde_json::to_value(McpServerList {
+            servers: vec![server.clone()],
+            patterm_override_count: 0,
+            redirect: McpRedirect::Origin,
+        })
+        .unwrap();
+        s.settings_on_net_reply(&load_id, true, Some(list.clone()), None);
+        let ed = s.settings.mcp.editor.as_ref().unwrap();
+        assert_eq!(ed.pin.host.as_deref(), Some("mac-studio"));
+        assert!(ed.loaded && !ed.loading && !ed.busy);
+        assert_eq!(ed.args.text, "two words");
+        assert_eq!(ed.env.len(), 1);
+        assert_eq!(ed.env[0].key.text, "KEY");
+        assert_eq!(ed.env[0].value.text, "synthetic");
+        let payload = editor_payload(ed);
+        assert_eq!(payload.id.as_deref(), Some("remote"));
+        assert!(!payload.enabled);
+        match &payload.transport {
+            SaveMcpTransport::Stdio { command, args, env } => {
+                assert_eq!(command, "example");
+                assert_eq!(args, &vec!["two words".to_owned()]);
+                assert_eq!(env.get("KEY").map(String::as_str), Some("synthetic"));
+            }
+            other => panic!("expected stdio, got {other:?}"),
+        }
+        let kept = serde_json::to_string(&s.settings.mcp.servers).unwrap();
+        assert!(!kept.contains("synthetic"), "{kept}");
+
+        // Renaming does not change the destination; save verifies fresh, then sends the record.
+        {
+            let ed = s.settings.mcp.editor.as_mut().unwrap();
+            ed.name = TextEdit::new("renamed");
+            ed.delivery = McpDelivery::Direct;
+        }
+        s.settings_apply_mcp_editor();
+        let verify_token = match &s.settings.mcp.editor.as_ref().unwrap().pending {
+            Some(PendingEdit::VerifySave { token, .. }) => token.clone(),
+            _ => panic!("existing edits verify before saving"),
+        };
+        assert!(s.settings.mcp.editor.as_ref().unwrap().busy);
+        assert!(s.settings.mcp.pending_edit_save.is_none());
+        let verify_id = s
+            .settings
+            .host
+            .fence(&format!("settings:mcp:edit_verify:{verify_token}"));
+        s.settings_on_net_reply(&verify_id, true, Some(list), None);
+        let post_token = s
+            .settings
+            .mcp
+            .pending_edit_save
+            .as_ref()
+            .expect("a verified edit posts")
+            .token
+            .clone();
+        assert!(matches!(
+            s.settings.mcp.editor.as_ref().unwrap().pending,
+            Some(PendingEdit::Submitting { .. })
+        ));
+        let mut saved = server;
+        saved.name = "renamed".into();
+        saved.delivery = McpDelivery::Direct;
+        saved.updated_at = "t1".into();
+        let save_id = s
+            .settings
+            .host
+            .fence(&format!("settings:mcp:edit_save:{post_token}"));
+        s.settings_on_net_reply(&save_id, true, Some(serde_json::to_value(saved).unwrap()), None);
+        assert!(s.settings.mcp.editor.is_none());
+        assert_eq!(s.settings.mcp.servers[0].name, "renamed");
+        assert_eq!(s.settings.mcp.servers[0].delivery, McpDelivery::Direct);
+        assert!(!s.settings.mcp.servers[0].enabled);
+        let kept = serde_json::to_string(&s.settings.mcp.servers).unwrap();
+        assert!(!kept.contains("synthetic"), "{kept}");
+    }
+
+    #[test]
+    fn mcp_destination_change_review_keeps_or_removes_credentials() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        let server = McpServerView {
+            id: "http_srv".into(),
+            name: "http_srv".into(),
+            enabled: true,
+            delivery: McpDelivery::Codemode,
+            transport: McpTransport::Http {
+                url: "https://old.example/mcp".into(),
+                headers: BTreeMap::from([("Authorization".into(), "Bearer sk-secret".into())]),
+                auth: McpAuth::Oauth,
+                oauth_client_id: Some("client".into()),
+                oauth_client_secret: Some("shh-client-secret".into()),
+                oauth_scopes: Some("read write".into()),
+            },
+            override_count: 0,
+            created_at: "t0".into(),
+            updated_at: "t0".into(),
+            sign_in: Some(McpSignInState {
+                signed_in: true,
+                expires_at: None,
+                pending: None,
+            }),
+        };
+        let list = serde_json::to_value(McpServerList {
+            servers: vec![server.clone()],
+            patterm_override_count: 0,
+            redirect: McpRedirect::Origin,
+        })
+        .unwrap();
+
+        // Load the HTTP server's credentials into the editor.
+        s.settings.mcp.servers = vec![redact_mcp(server.clone())];
+        s.settings_edit_mcp("http_srv");
+        let token = match &s.settings.mcp.editor.as_ref().unwrap().pending {
+            Some(PendingEdit::Loading { token }) => token.clone(),
+            _ => panic!("loading"),
+        };
+        let load_id = s.settings.host.fence(&format!("settings:mcp:edit_load:{token}"));
+        s.settings_on_net_reply(&load_id, true, Some(list.clone()), None);
+        let ed = s.settings.mcp.editor.as_ref().unwrap();
+        assert_eq!(ed.headers[0].value.text, "Bearer sk-secret");
+        assert_eq!(ed.oauth_client_secret.text, "shh-client-secret");
+        assert_eq!(ed.oauth_scopes.text, "read write");
+        let kept = serde_json::to_string(&s.settings.mcp.servers).unwrap();
+        assert!(!kept.contains("sk-secret") && !kept.contains("shh-client"), "{kept}");
+
+        // A new URL with saved credentials asks before sending them, and sends nothing yet.
+        s.settings.mcp.editor.as_mut().unwrap().url = TextEdit::new("https://new.example/mcp");
+        s.settings_apply_mcp_editor();
+        let ed = s.settings.mcp.editor.as_ref().unwrap();
+        let review = ed.destination_review.as_ref().expect("explicit review");
+        assert!(review.old.contains("Authorization"), "{review:?}");
+        assert!(review.old.contains("OAuth client ID"), "{review:?}");
+        assert!(review.old.contains("saved sign-in"), "{review:?}");
+        assert!(review.current.contains("Authorization"), "{review:?}");
+        assert!(ed.pending.is_none() && !ed.busy, "no request before the choice");
+        s.settings_mcp_editor_cancel_destination_review();
+        assert!(s.settings.mcp.editor.as_ref().unwrap().destination_review.is_none());
+
+        // Keeping credentials explicitly confirms the new destination and preserves the values.
+        s.settings_apply_mcp_editor();
+        assert!(s.settings.mcp.editor.as_ref().unwrap().destination_review.is_some());
+        s.settings_mcp_editor_resolve_destination(false);
+        let ed = s.settings.mcp.editor.as_ref().unwrap();
+        assert!(ed.destination_review.is_none() && ed.busy);
+        match editor_payload(ed).transport {
+            SaveMcpTransport::Http {
+                url,
+                headers,
+                oauth_client_id,
+                oauth_client_secret,
+                oauth_scopes,
+                ..
+            } => {
+                assert_eq!(url, "https://new.example/mcp");
+                assert_eq!(headers.get("Authorization").map(String::as_str), Some("Bearer sk-secret"));
+                assert_eq!(oauth_client_id.as_deref(), Some("client"));
+                assert_eq!(oauth_client_secret.as_deref(), Some("shh-client-secret"));
+                assert_eq!(oauth_scopes.as_deref(), Some("read write"));
+            }
+            other => panic!("expected http, got {other:?}"),
+        }
+        let verify_token = match &ed.pending {
+            Some(PendingEdit::VerifySave { token, .. }) => token.clone(),
+            _ => panic!("verify pending"),
+        };
+        let verify_id = s.settings.host.fence(&format!("settings:mcp:edit_verify:{verify_token}"));
+        s.settings_on_net_reply(&verify_id, true, Some(list.clone()), None);
+        let post_token = s.settings.mcp.pending_edit_save.as_ref().unwrap().token.clone();
+        let save_id = s.settings.host.fence(&format!("settings:mcp:edit_save:{post_token}"));
+        let mut saved = server.clone();
+        saved.transport = McpTransport::Http {
+            url: "https://new.example/mcp".into(),
+            headers: BTreeMap::from([("Authorization".into(), "Bearer sk-secret".into())]),
+            auth: McpAuth::Oauth,
+            oauth_client_id: Some("client".into()),
+            oauth_client_secret: Some("shh-client-secret".into()),
+            oauth_scopes: Some("read write".into()),
+        };
+        saved.updated_at = "t1".into();
+        s.settings_on_net_reply(&save_id, true, Some(serde_json::to_value(saved).unwrap()), None);
+        assert!(s.settings.mcp.editor.is_none());
+
+        // Removing credentials clears headers and OAuth settings before the verified save.
+        let mut server2 = server;
+        server2.updated_at = "t2".into();
+        let list2 = serde_json::to_value(McpServerList {
+            servers: vec![server2.clone()],
+            patterm_override_count: 0,
+            redirect: McpRedirect::Origin,
+        })
+        .unwrap();
+        s.settings.mcp.servers = vec![redact_mcp(server2.clone())];
+        s.settings_edit_mcp("http_srv");
+        let token = match &s.settings.mcp.editor.as_ref().unwrap().pending {
+            Some(PendingEdit::Loading { token }) => token.clone(),
+            _ => panic!("loading"),
+        };
+        let load_id = s.settings.host.fence(&format!("settings:mcp:edit_load:{token}"));
+        s.settings_on_net_reply(&load_id, true, Some(list2.clone()), None);
+        s.settings.mcp.editor.as_mut().unwrap().url = TextEdit::new("https://third.example/mcp");
+        s.settings_apply_mcp_editor();
+        assert!(s.settings.mcp.editor.as_ref().unwrap().destination_review.is_some());
+        s.settings_mcp_editor_resolve_destination(true);
+        let ed = s.settings.mcp.editor.as_ref().unwrap();
+        assert!(ed.headers.is_empty() && ed.oauth_client_id.text.is_empty());
+        assert!(ed.oauth_client_secret.text.is_empty() && ed.oauth_scopes.text.is_empty());
+        match editor_payload(ed).transport {
+            SaveMcpTransport::Http {
+                url,
+                headers,
+                oauth_client_id,
+                oauth_client_secret,
+                oauth_scopes,
+                ..
+            } => {
+                assert_eq!(url, "https://third.example/mcp");
+                assert!(headers.is_empty());
+                assert_eq!(oauth_client_id, None);
+                assert_eq!(oauth_client_secret, None);
+                assert_eq!(oauth_scopes, None);
+            }
+            other => panic!("expected http, got {other:?}"),
+        }
+        let verify_token = match &ed.pending {
+            Some(PendingEdit::VerifySave { token, .. }) => token.clone(),
+            _ => panic!("verify pending"),
+        };
+        let verify_id = s.settings.host.fence(&format!("settings:mcp:edit_verify:{verify_token}"));
+        s.settings_on_net_reply(&verify_id, true, Some(list2), None);
+        assert!(s.settings.mcp.pending_edit_save.is_some());
+    }
+
+    #[test]
+    fn mcp_stale_edit_and_disconnect_do_not_replay_writes() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        let server = test_server("local_srv");
+        s.settings.mcp.servers = vec![redact_mcp(server.clone())];
+        s.settings_edit_mcp("local_srv");
+        let token = match &s.settings.mcp.editor.as_ref().unwrap().pending {
+            Some(PendingEdit::Loading { token }) => token.clone(),
+            _ => panic!("loading"),
+        };
+        let load_id = s.settings.host.fence(&format!("settings:mcp:edit_load:{token}"));
+        let list = serde_json::to_value(McpServerList {
+            servers: vec![server.clone()],
+            patterm_override_count: 0,
+            redirect: McpRedirect::Origin,
+        })
+        .unwrap();
+        s.settings_on_net_reply(&load_id, true, Some(list), None);
+        s.settings.mcp.editor.as_mut().unwrap().name = TextEdit::new("renamed");
+        s.settings_apply_mcp_editor();
+        let verify_token = match &s.settings.mcp.editor.as_ref().unwrap().pending {
+            Some(PendingEdit::VerifySave { token, .. }) => token.clone(),
+            _ => panic!("verify pending"),
+        };
+        let old_verify = s.settings.host.fence(&format!("settings:mcp:edit_verify:{verify_token}"));
+
+        // A stale verify read refuses and sends no write.
+        let mut changed = server.clone();
+        changed.updated_at = "later".into();
+        s.settings_on_net_reply(
+            &old_verify,
+            true,
+            Some(serde_json::to_value(McpServerList {
+                servers: vec![changed.clone()],
+                patterm_override_count: 0,
+                redirect: McpRedirect::Origin,
+            }).unwrap()),
+            None,
+        );
+        let ed = s.settings.mcp.editor.as_ref().unwrap();
+        assert!(!ed.busy && ed.pending.is_none());
+        assert!(ed.error.as_deref().unwrap_or_default().contains("changed elsewhere"));
+        assert!(s.settings.mcp.pending_edit_save.is_none());
+
+        // A reconnect closes the editor, drops callback codes and permissions, and invalidates
+        // replies owed by the old connection. An old verify reply cannot trigger a save.
+        s.settings.mcp.pasted.insert("local_srv".into(), TextEdit::new("http://127.0.0.1/cb?code=old"));
+        s.settings.mcp.tests.insert("local_srv".into(), McpTestState::Running);
+        s.mcp_open_permissions("local_srv", "local");
+        let before = s.settings.host.fence(&format!("settings:mcp:edit_verify:{verify_token}"));
+        s.settings_on_connected();
+        assert!(s.settings.mcp.editor.is_none() && s.settings.mcp.permissions.is_none());
+        assert!(s.settings.mcp.pasted.is_empty() && s.settings.mcp.busy.is_empty());
+        assert!(s.settings.mcp.pending_edit_save.is_none());
+        s.settings_on_net_reply(&before, true, Some(test_server_list("local_srv")), None);
+        assert!(s.settings.mcp.pending_edit_save.is_none());
+        assert_eq!(s.settings.mcp.servers[0].name, "local_srv");
+
+        // Losing the connection or auth forgets everything held for the host, including
+        // secrets, pending tests, callback codes and import state.
+        s.settings_add_mcp();
+        s.settings.mcp.pasted.insert("local_srv".into(), TextEdit::new("code=secret"));
+        s.settings.mcp.import_busy = true;
+        s.settings.mcp.import_result = Some(McpImportResult::default());
+        s.mcp_open_permissions("local_srv", "local");
+        s.settings.mcp.busy.insert("local_srv".into());
+        s.mcp_on_disconnect();
+        assert!(s.settings.mcp.servers.is_empty() && s.settings.mcp.tests.is_empty());
+        assert!(s.settings.mcp.editor.is_none() && s.settings.mcp.permissions.is_none());
+        assert!(s.settings.mcp.pasted.is_empty() && s.settings.mcp.import_result.is_none());
+        assert!(!s.settings.mcp.import_busy && s.settings.mcp.busy.is_empty());
+        assert!(s.settings.mcp.pending_actions.is_empty() && s.settings.mcp.pending_toggles.is_empty());
+        assert!(s.settings.mcp.pending_perm_sets.is_empty() && s.settings.mcp.actions.is_empty());
+        assert!(!s.settings.loaded);
     }
 
     #[test]
@@ -3538,29 +3375,31 @@ mod tests {
                 stdio
             }],
             patterm_override_count: 0,
-            redirect: patterm_protocol::mcp_servers::McpRedirect::Origin,
+            redirect: McpRedirect::Origin,
         })
         .unwrap();
-        s.settings_on_net_reply("settings:mcp#h0", true, Some(list.clone()), None);
-        let kept = serde_json::to_string(&s.settings.mcp_servers).unwrap();
+        s.mcp_reload_list();
+        let seq = s.settings.mcp.list_seq;
+        s.settings_on_net_reply(
+            &format!("settings:mcp:list:{seq}#h0"),
+            true,
+            Some(list.clone()),
+            None,
+        );
+        let kept = serde_json::to_string(&s.settings.mcp.servers).unwrap();
         assert!(
             !kept.contains("sk-secret") && !kept.contains("shh-client"),
             "{kept}"
         );
-        assert_eq!(s.settings.mcp_servers.len(), 2);
-        s.settings_on_net_reply(
-            "settings:mcp_save#h0",
-            true,
-            Some(serde_json::to_value(secret("http_srv")).unwrap()),
-            None,
-        );
-        let kept = serde_json::to_string(&s.settings.mcp_servers).unwrap();
-        assert!(!kept.contains("shh-client"), "{kept}");
+        assert_eq!(s.settings.mcp.servers.len(), 2);
 
-        // A toggle shows at once; its save carries the freshly read record, secrets intact.
+        // A toggle shows at once; its fresh read carries secrets to the save intact.
         s.settings_toggle_mcp("http_srv");
-        assert!(!s.settings.mcp_servers[0].enabled);
-        let save = toggled_save(secret("http_srv"), false);
+        assert!(!s.settings.mcp.servers[0].enabled);
+        assert!(s.settings.mcp.busy.contains("http_srv"));
+        let toggle_token = s.settings.mcp.pending_toggles.keys().next().unwrap().clone();
+        assert!(s.settings.mcp.pending_edit_save.is_none());
+        let save = AppState::toggled_save(secret("http_srv"), false);
         assert!(!save.enabled && save.id.as_deref() == Some("http_srv"));
         match save.transport {
             SaveMcpTransport::Http {
@@ -3573,10 +3412,705 @@ mod tests {
             }
             other => panic!("expected HTTP, got {other:?}"),
         }
-        // The fresh read is fenced like every MCP reply, and a vanished server saves nothing.
-        s.settings_on_net_reply("settings:mcp_toggle:0:gone#h0", true, Some(list), None);
+        let read_id = format!("settings:mcp:toggle_read:{toggle_token}#h0");
+        s.settings_on_net_reply(&read_id, true, Some(list), None);
+        assert!(s.settings.mcp.pending_toggles.contains_key(&toggle_token));
+        let mut saved = secret("http_srv");
+        saved.enabled = false;
+        let save_id = format!("settings:mcp:toggle_save:{toggle_token}#h0");
+        let mut saved_json = serde_json::to_value(&saved).unwrap();
+        saved_json["updated_at"] = json!("t2");
+        s.settings_on_net_reply(&save_id, true, Some(saved_json), None);
+        assert!(!s.settings.mcp.servers[0].enabled);
+        assert!(s.settings.mcp.pending_toggles.is_empty());
+        assert!(s.settings.mcp.busy.is_empty());
+        let kept = serde_json::to_string(&s.settings.mcp.servers).unwrap();
+        assert!(!kept.contains("sk-secret") && !kept.contains("shh-client"), "{kept}");
+
+        // A vanished server in the fresh read saves nothing and restores from the list read.
+        s.settings_toggle_mcp("http_srv");
+        let token = s.settings.mcp.pending_toggles.keys().next().unwrap().clone();
+        let read_id = format!("settings:mcp:toggle_read:{token}#h0");
+        let surviving = serde_json::to_value(McpServerList {
+            servers: vec![test_server("other")],
+            patterm_override_count: 0,
+            redirect: McpRedirect::Origin,
+        })
+        .unwrap();
+        s.settings_on_net_reply(&read_id, true, Some(surviving), None);
         let error = s.settings.error.as_deref().unwrap_or_default();
         assert!(error.contains("gone"), "{error}");
+        assert!(s.settings.mcp.pending_toggles.is_empty());
+        assert!(s.settings.mcp.busy.is_empty());
+    }
+
+    #[test]
+    fn mcp_oauth_sign_in_lifecycle_opens_and_completes() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        let mut server = test_server("http_srv");
+        server.transport = McpTransport::Http {
+            url: "https://example.invalid/mcp".into(),
+            headers: BTreeMap::new(),
+            auth: McpAuth::Oauth,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scopes: None,
+        };
+        server.sign_in = Some(McpSignInState {
+            signed_in: false,
+            expires_at: None,
+            pending: None,
+        });
+        s.settings.mcp.servers = vec![redact_mcp(server.clone())];
+        let auth_url = "https://auth.example/authorize?state=synthetic&code_challenge=abc";
+        s.mcp_start_sign_in("http_srv", McpSignInVia::Auto);
+        assert!(s.settings.mcp.busy.contains("http_srv"));
+        let action_token = s.settings.mcp.pending_actions.keys().next().unwrap().clone();
+        assert_eq!(s.settings.mcp.pending_actions[&action_token].kind, ServerActionKind::SignIn);
+        s.settings.error = None;
+        let start = serde_json::to_value(McpSignInStart {
+            server_id: "http_srv".into(),
+            authorization_url: Some(auth_url.into()),
+            redirect_uri: "https://patterm.example/oauth/mcp/callback".into(),
+            loopback: false,
+            signed_in: false,
+        })
+        .unwrap();
+        let reply_id = format!("settings:mcp:sign_in:{action_token}#h0");
+        s.settings_on_net_reply(&reply_id, true, Some(start), None);
+        assert!(s.settings.mcp.busy.is_empty());
+        assert!(matches!(
+            s.settings.mcp.actions.first(),
+            Some(McpAction::OpenUrl(url)) if url.as_str() == auth_url
+        ));
+        let seq = s.settings.mcp.list_seq;
+        assert!(s.settings.mcp.list_in_flight == Some(seq));
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::views::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.update(|st, tx| st.mcp_flush_actions(tx));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.take_url_requests(), vec![auth_url.to_owned()]);
+        let mut s = rt.state;
+
+        // The pending panel shows the server's sign-in address and a pasted callback completes.
+        let mut pending = server.clone();
+        pending.sign_in = Some(McpSignInState {
+            signed_in: false,
+            expires_at: None,
+            pending: Some(McpSignInPending {
+                authorization_url: auth_url.into(),
+                redirect_uri: "https://patterm.example/oauth/mcp/callback".into(),
+                loopback: false,
+            }),
+        });
+        let seq = s.settings.mcp.list_seq;
+        s.settings_on_net_reply(
+            &s.settings.host.fence(&format!("settings:mcp:list:{seq}")),
+            true,
+            Some(serde_json::to_value(McpServerList {
+                servers: vec![pending.clone()],
+                patterm_override_count: 0,
+                redirect: McpRedirect::Origin,
+            }).unwrap()),
+            None,
+        );
+        assert!(s.settings.mcp.servers[0].sign_in.as_ref().unwrap().pending.is_some());
+        s.settings.mcp.pasted.insert(
+            "http_srv".into(),
+            TextEdit::new(" http://127.0.0.1:1234/callback?code=abc&state=xyz "),
+        );
+        s.mcp_complete_sign_in("http_srv");
+        let token = s.settings.mcp.pending_actions.keys().next().unwrap().clone();
+        assert_eq!(
+            s.settings.mcp.pending_actions[&token].kind,
+            ServerActionKind::CompleteSignIn
+        );
+        let done = serde_json::to_value(McpSignedIn {
+            server_id: "http_srv".into(),
+            name: "Example".into(),
+        })
+        .unwrap();
+        let reply_id = format!("settings:mcp:complete_sign_in:{token}#h0");
+        s.settings_on_net_reply(&reply_id, true, Some(done), None);
+        assert!(s.settings.mcp.pasted.is_empty() && s.settings.mcp.busy.is_empty());
+        let seq = s.settings.mcp.list_seq;
+        let mut signed = server.clone();
+        signed.sign_in = Some(McpSignInState {
+            signed_in: true,
+            expires_at: Some("2027-01-01T00:00:00Z".into()),
+            pending: None,
+        });
+        s.settings_on_net_reply(
+            &s.settings.host.fence(&format!("settings:mcp:list:{seq}")),
+            true,
+            Some(serde_json::to_value(McpServerList {
+                servers: vec![signed],
+                patterm_override_count: 0,
+                redirect: McpRedirect::Origin,
+            }).unwrap()),
+            None,
+        );
+        assert!(s.settings.mcp.servers[0].sign_in.as_ref().unwrap().signed_in);
+
+        // Sign out and cancel clear their pending operation through fresh list reads.
+        s.mcp_sign_out("http_srv");
+        let token = s.settings.mcp.pending_actions.keys().next().unwrap().clone();
+        assert_eq!(s.settings.mcp.pending_actions[&token].kind, ServerActionKind::SignOut);
+        s.settings_on_net_reply(&format!("settings:mcp:sign_out:{token}#h0"), true, Some(json!({})), None);
+        assert!(s.settings.mcp.busy.is_empty());
+
+        s.settings.mcp.pasted.insert("http_srv".into(), TextEdit::new("code=xyz"));
+        s.mcp_cancel_sign_in("http_srv");
+        let token = s.settings.mcp.pending_actions.keys().next().unwrap().clone();
+        assert_eq!(s.settings.mcp.pending_actions[&token].kind, ServerActionKind::CancelSignIn);
+        s.settings_on_net_reply(&format!("settings:mcp:cancel_sign_in:{token}#h0"), true, Some(json!({})), None);
+        assert!(s.settings.mcp.pasted.is_empty());
+        assert!(s.settings.mcp.busy.is_empty());
+    }
+
+    #[test]
+    fn mcp_import_and_tool_permissions_round_trip() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        s.mcp_import();
+        assert!(s.settings.mcp.import_busy);
+        let token = s.settings.mcp.import_token.clone().unwrap();
+        let result = McpImportResult {
+            added: vec![McpImportAdded {
+                name: "linear".into(),
+                from: vec!["claude".into(), "codex".into()],
+            }],
+            skipped: vec![McpImportSkipped {
+                harness: Some("codex".into()),
+                name: "other".into(),
+                reason: "Already in Patterm".into(),
+            }],
+        };
+        let reply_id = format!("settings:mcp:import:{token}#h0");
+        s.settings_on_net_reply(&reply_id, true, Some(serde_json::to_value(&result).unwrap()), None);
+        assert!(!s.settings.mcp.import_busy);
+        let imported = s.settings.mcp.import_result.as_ref().unwrap();
+        assert_eq!(imported.added[0].name, "linear");
+        assert_eq!(imported.skipped[0].reason, "Already in Patterm");
+        assert!(s.settings.mcp.list_in_flight == Some(s.settings.mcp.list_seq));
+        s.mcp_dismiss_import_result();
+        assert!(s.settings.mcp.import_result.is_none());
+
+        // A failed import reports the error and leaves the button usable again.
+        s.mcp_import();
+        let token = s.settings.mcp.import_token.clone().unwrap();
+        s.settings_on_net_reply(
+            &format!("settings:mcp:import:{token}#h0"),
+            false,
+            None,
+            Some("No home directory to import from".into()),
+        );
+        assert!(!s.settings.mcp.import_busy);
+        assert_eq!(
+            s.settings.error.as_deref(),
+            Some("No home directory to import from")
+        );
+
+        // Tool permissions load, refresh, filter client-side, and save one tool policy.
+        s.settings.error = None;
+        s.mcp_open_permissions("http_srv", "Example");
+        let token = s.settings.mcp.permissions.as_ref().unwrap().load_token.clone().unwrap();
+        let tools = McpToolPermissions {
+            server_key: "http_srv".into(),
+            server_name: "Example".into(),
+            tools: vec![
+                McpToolPermission {
+                    name: "search".into(),
+                    description: "Read issues".into(),
+                    annotations: Some(McpToolAnnotations {
+                        read_only_hint: Some(true),
+                        destructive_hint: Some(false),
+                        idempotent_hint: None,
+                        open_world_hint: None,
+                    }),
+                    default_policy: McpToolPolicy::Allow,
+                    override_policy: None,
+                    effective_policy: McpToolPolicy::Allow,
+                },
+                McpToolPermission {
+                    name: "write_tool".into(),
+                    description: "Change an issue".into(),
+                    annotations: None,
+                    default_policy: McpToolPolicy::Ask,
+                    override_policy: None,
+                    effective_policy: McpToolPolicy::Ask,
+                },
+            ],
+            error: Some("Discovery used cached tools".into()),
+        };
+        let load_id = format!("settings:mcp:perm_load:{token}#h0");
+        s.settings_on_net_reply(&load_id, true, Some(serde_json::to_value(&tools).unwrap()), None);
+        let perms = s.settings.mcp.permissions.as_ref().unwrap();
+        assert!(!perms.loading);
+        assert_eq!(perms.tools.len(), 2);
+        assert_eq!(perms.error.as_deref(), Some("Discovery used cached tools"));
+        assert!(perms.selects.contains_key("search") && perms.selects.contains_key("write_tool"));
+
+        // Refresh sends a new load; an older load reply is ignored.
+        let old_token = token;
+        s.mcp_refresh_permissions();
+        let new_token = s.settings.mcp.permissions.as_ref().unwrap().load_token.clone().unwrap();
+        assert_ne!(old_token, new_token);
+        let mut refreshed = tools.clone();
+        refreshed.tools[0].description = "Refreshed".into();
+        refreshed.error = None;
+        s.settings_on_net_reply(
+            &format!("settings:mcp:perm_load:{old_token}#h0"),
+            true,
+            Some(serde_json::to_value(&refreshed).unwrap()),
+            None,
+        );
+        assert!(s.settings.mcp.permissions.as_ref().unwrap().loading);
+        s.settings_on_net_reply(
+            &format!("settings:mcp:perm_load:{new_token}#h0"),
+            true,
+            Some(serde_json::to_value(&refreshed).unwrap()),
+            None,
+        );
+        assert!(!s.settings.mcp.permissions.as_ref().unwrap().loading);
+        assert_eq!(s.settings.mcp.permissions.as_ref().unwrap().tools[0].description, "Refreshed");
+
+        // Same policy sends nothing.
+        s.mcp_set_tool_policy("search", "default");
+        assert!(s.settings.mcp.pending_perm_sets.is_empty());
+        // Saving a policy waits for the PUT and refreshes list counts on success.
+        s.mcp_set_tool_policy("write_tool", "deny");
+        assert_eq!(s.settings.mcp.permissions.as_ref().unwrap().saving.as_deref(), Some("write_tool"));
+        assert_eq!(s.settings.mcp.pending_perm_sets.len(), 1);
+        let token = s.settings.mcp.pending_perm_sets[0].token.clone();
+        s.settings_on_net_reply(
+            &format!("settings:mcp:perm_set:{token}#h0"),
+            true,
+            Some(json!({})),
+            None,
+        );
+        let perms = s.settings.mcp.permissions.as_ref().unwrap();
+        let tool = perms.tools.iter().find(|t| t.name == "write_tool").unwrap();
+        assert_eq!(tool.override_policy, Some(McpToolPolicy::Deny));
+        assert_eq!(tool.effective_policy, McpToolPolicy::Deny);
+        assert!(perms.saving.is_none() && s.settings.mcp.pending_perm_sets.is_empty());
+        assert!(s.settings.mcp.list_in_flight == Some(s.settings.mcp.list_seq));
+
+        // A failed policy save shows in the dialog and does not reload the list.
+        s.mcp_set_tool_policy("write_tool", "allow");
+        let token = s.settings.mcp.pending_perm_sets[0].token.clone();
+        s.settings_on_net_reply(
+            &format!("settings:mcp:perm_set:{token}#h0"),
+            false,
+            None,
+            Some("Permission store unavailable".into()),
+        );
+        let perms = s.settings.mcp.permissions.as_ref().unwrap();
+        assert_eq!(perms.error.as_deref(), Some("Permission store unavailable"));
+        assert!(perms.saving.is_none());
+        s.mcp_close_permissions();
+        assert!(s.settings.mcp.permissions.is_none());
+
+        // Patterm's own tools load the same way and have no refresh.
+        s.mcp_open_permissions("patterm", "Patterm");
+        let token = s.settings.mcp.permissions.as_ref().unwrap().load_token.clone().unwrap();
+        let patterm = McpToolPermissions {
+            server_key: "patterm".into(),
+            server_name: "Patterm".into(),
+            tools: vec![McpToolPermission {
+                name: "todo_list".into(),
+                description: "List todos".into(),
+                annotations: None,
+                default_policy: McpToolPolicy::Allow,
+                override_policy: None,
+                effective_policy: McpToolPolicy::Allow,
+            }],
+            error: None,
+        };
+        s.settings_on_net_reply(
+            &format!("settings:mcp:perm_load:{token}#h0"),
+            true,
+            Some(serde_json::to_value(patterm).unwrap()),
+            None,
+        );
+        assert_eq!(s.settings.mcp.permissions.as_ref().unwrap().tools[0].name, "todo_list");
+        let before = s.settings.mcp.permissions.as_ref().unwrap().load_token.clone();
+        s.mcp_refresh_permissions();
+        assert_eq!(s.settings.mcp.permissions.as_ref().unwrap().load_token, before);
+    }
+
+    #[test]
+    fn editing_arguments_and_auth_modes_serialises_payload() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        let mut server = test_server("local_srv");
+        server.transport = McpTransport::Stdio {
+            command: "npx".into(),
+            args: vec!["-y".into(), "@scope/pkg".into()],
+            env: BTreeMap::from([("TOKEN".into(), "secret".into())]),
+        };
+        s.settings.mcp.servers = vec![redact_mcp(server.clone())];
+        s.settings_edit_mcp("local_srv");
+        let token = match &s.settings.mcp.editor.as_ref().unwrap().pending {
+            Some(PendingEdit::Loading { token }) => token.clone(),
+            _ => panic!("loading"),
+        };
+        let load_id = s.settings.host.fence(&format!("settings:mcp:edit_load:{token}"));
+        s.settings_on_net_reply(
+            &load_id,
+            true,
+            Some(serde_json::to_value(McpServerList {
+                servers: vec![server],
+                patterm_override_count: 0,
+                redirect: McpRedirect::Origin,
+            }).unwrap()),
+            None,
+        );
+        {
+            let ed = s.settings.mcp.editor.as_mut().unwrap();
+            ed.command = TextEdit::new("  npx  ");
+            ed.args = TextEdit::new("--flag\n  two words  \n\n");
+        }
+        s.settings_mcp_editor_add_env();
+        {
+            let ed = s.settings.mcp.editor.as_mut().unwrap();
+            let row = ed.env.last_mut().unwrap();
+            row.key = TextEdit::new(" NEW_KEY ");
+            row.value = TextEdit::new(" value with spaces ");
+        }
+        s.settings_mcp_editor_remove_env(0);
+        let payload = editor_payload(s.settings.mcp.editor.as_ref().unwrap());
+        match payload.transport {
+            SaveMcpTransport::Stdio { command, args, env } => {
+                assert_eq!(command, "npx");
+                assert_eq!(args, vec!["--flag".to_owned(), "  two words  ".to_owned()]);
+                assert_eq!(env.len(), 1);
+                assert_eq!(env.get("NEW_KEY").map(String::as_str), Some(" value with spaces "));
+            }
+            other => panic!("expected stdio, got {other:?}"),
+        }
+
+        // HTTP auth mode None omits OAuth fields from the payload without losing the draft.
+        s.settings_close_mcp_editor();
+        let mut http = McpServerView {
+            id: "http_srv".into(),
+            name: "http_srv".into(),
+            enabled: true,
+            delivery: McpDelivery::Codemode,
+            transport: McpTransport::Http {
+                url: "https://old.example/mcp".into(),
+                headers: BTreeMap::from([("Authorization".into(), "Bearer sk-secret".into())]),
+                auth: McpAuth::Oauth,
+                oauth_client_id: Some("client".into()),
+                oauth_client_secret: Some("shh-client-secret".into()),
+                oauth_scopes: Some("read write".into()),
+            },
+            override_count: 0,
+            created_at: "t0".into(),
+            updated_at: "t3".into(),
+            sign_in: Some(McpSignInState {
+                signed_in: true,
+                expires_at: None,
+                pending: None,
+            }),
+        };
+        http.updated_at = "t3".into();
+        s.settings.mcp.servers = vec![redact_mcp(http.clone())];
+        s.settings_edit_mcp("http_srv");
+        let token = match &s.settings.mcp.editor.as_ref().unwrap().pending {
+            Some(PendingEdit::Loading { token }) => token.clone(),
+            _ => panic!("loading"),
+        };
+        let load_id = s.settings.host.fence(&format!("settings:mcp:edit_load:{token}"));
+        s.settings_on_net_reply(
+            &load_id,
+            true,
+            Some(serde_json::to_value(McpServerList {
+                servers: vec![http],
+                patterm_override_count: 0,
+                redirect: McpRedirect::Origin,
+            }).unwrap()),
+            None,
+        );
+        s.settings_mcp_editor_set_auth("none");
+        match editor_payload(s.settings.mcp.editor.as_ref().unwrap()).transport {
+            SaveMcpTransport::Http {
+                headers,
+                auth,
+                oauth_client_id,
+                oauth_client_secret,
+                oauth_scopes,
+                ..
+            } => {
+                assert_eq!(auth, McpAuth::None);
+                assert_eq!(headers.get("Authorization").map(String::as_str), Some("Bearer sk-secret"));
+                assert_eq!(oauth_client_id, None);
+                assert_eq!(oauth_client_secret, None);
+                assert_eq!(oauth_scopes, None);
+            }
+            other => panic!("expected http, got {other:?}"),
+        }
+        s.settings_mcp_editor_set_auth("oauth");
+        match editor_payload(s.settings.mcp.editor.as_ref().unwrap()).transport {
+            SaveMcpTransport::Http { oauth_client_secret, .. } => {
+                assert_eq!(oauth_client_secret.as_deref(), Some("shh-client-secret"));
+            }
+            other => panic!("expected http, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn mcp_callback_paste_uses_the_local_route_and_never_falls_back() {
+        let callback = "http://127.0.0.1:51234/callback?code=secret-code&state=state-1";
+        for valid in [
+            callback,
+            "http://localhost:80/?error=denied&state=x",
+            "  http://[::1]:9999/cb?state=x&code=y  ",
+        ] {
+            assert!(is_mcp_callback_paste(valid), "{valid}");
+        }
+        let too_long = format!(
+            "http://127.0.0.1:80/cb?code=a&state={}",
+            "x".repeat(8200)
+        );
+        for invalid in [
+            "ordinary pasted text",
+            "https://127.0.0.1:1234/cb?code=a&state=b",
+            "http://127.0.0.2:1234/cb?code=a&state=b",
+            "http://127.0.0.1/cb?code=a&state=b",
+            "http://127.0.0.1:12a/cb?code=a&state=b",
+            "http://127.0.0.1:1234?code=a&state=b",
+            "http://127.0.0.1:1234/cb?code=a",
+            "http://127.0.0.1:1234/cb?state=a",
+            "http://127.0.0.1:1234/cb?code=a&state=b with space",
+            "HTTP://127.0.0.1:1234/cb?code=a&state=b",
+            too_long.as_str(),
+        ] {
+            assert!(!is_mcp_callback_paste(invalid), "accepted {invalid:?}");
+        }
+
+        // Even with a paired host chosen, the callback is offered only to this host's route.
+        let mut scope = HostScope::default();
+        assert!(scope.select(Some("mac-studio".into())));
+        match mcp_callback_paste_command(&scope, "tok", callback) {
+            NetCommand::HttpPost { id, path, body } => {
+                assert_eq!(id, "settings:mcp:callback_paste:tok#h1");
+                assert_eq!(path, "/api/mcp-sign-in/paste");
+                assert_eq!(body, Some(json!({ "url": callback })));
+                assert!(!path.contains("host="));
+            }
+            other => panic!("expected local POST, got {other:?}"),
+        }
+
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Conversation;
+        assert!(s.settings.host.select(Some("mac-studio".into())));
+        s.composer = TextEdit::new("draft");
+        assert!(s.mcp_intercept_callback_paste(callback));
+        assert_eq!(s.composer.text, "draft", "a callback never enters the composer");
+        assert_eq!(s.settings.mcp.pending_callback_pastes.len(), 1);
+        let token = s
+            .settings
+            .mcp
+            .pending_callback_pastes
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        let reply = s
+            .settings
+            .host
+            .fence(&format!("settings:mcp:callback_paste:{token}"));
+        s.composer = TextEdit::new("other thread draft");
+        s.settings_on_net_reply(
+            &reply,
+            true,
+            Some(json!({ "handled": false, "name": null })),
+            None,
+        );
+        assert!(s.settings.mcp.pending_callback_pastes.is_empty());
+        assert_eq!(s.composer.text, "other thread draft", "no fallback insert");
+        match &s.shell.feedback {
+            Some((crate::state::shell::Feedback::ActionFailed(message), _)) => {
+                assert!(message.contains("Settings → MCP servers"), "{message}");
+                assert!(message.contains("sign-in field"), "{message}");
+            }
+            other => panic!("expected explanation, got {other:?}"),
+        }
+
+        // Ambiguous failure is consumed and explained, never replayed into a draft or shell.
+        s.shell.feedback = None;
+        assert!(s.mcp_intercept_callback_paste(callback));
+        let token = s
+            .settings
+            .mcp
+            .pending_callback_pastes
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        let reply = s
+            .settings
+            .host
+            .fence(&format!("settings:mcp:callback_paste:{token}"));
+        s.settings_on_net_reply(&reply, false, None, Some("HTTP 502".into()));
+        assert!(s.settings.mcp.pending_callback_pastes.is_empty());
+        assert_eq!(s.composer.text, "other thread draft");
+        match &s.shell.feedback {
+            Some((crate::state::shell::Feedback::ActionFailed(message), _)) => {
+                assert!(message.contains("Couldn't confirm"), "{message}");
+                assert!(message.contains("sign-in field"), "{message}");
+            }
+            other => panic!("expected ambiguous failure explanation, got {other:?}"),
+        }
+
+        // A handled success confirms once and reloads this host's list.
+        s.shell.feedback = None;
+        s.settings.host.select(None);
+        assert!(s.mcp_intercept_callback_paste(callback));
+        let token = s
+            .settings
+            .mcp
+            .pending_callback_pastes
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        let reply = s
+            .settings
+            .host
+            .fence(&format!("settings:mcp:callback_paste:{token}"));
+        s.settings_on_net_reply(
+            &reply,
+            true,
+            Some(json!({ "handled": true, "name": "linear" })),
+            None,
+        );
+        assert!(s.settings.mcp.pending_callback_pastes.is_empty());
+        assert_eq!(s.composer.text, "other thread draft");
+        match &s.shell.feedback {
+            Some((crate::state::shell::Feedback::Notice(message), _)) => {
+                assert_eq!(message, "Signed in to linear");
+            }
+            other => panic!("expected success notice, got {other:?}"),
+        }
+        assert_eq!(s.settings.mcp.list_in_flight, Some(s.settings.mcp.list_seq));
+
+        // A reconnect invalidates an in-flight callback and explains the ambiguity; a late
+        // success from the old connection cannot land or insert text.
+        s.shell.feedback = None;
+        assert!(s.mcp_intercept_callback_paste(callback));
+        let token = s
+            .settings
+            .mcp
+            .pending_callback_pastes
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        let old_reply = s
+            .settings
+            .host
+            .fence(&format!("settings:mcp:callback_paste:{token}"));
+        s.settings_on_connected();
+        assert!(s.settings.mcp.pending_callback_pastes.is_empty());
+        match &s.shell.feedback {
+            Some((crate::state::shell::Feedback::ActionFailed(message), _)) => {
+                assert!(message.contains("Couldn't confirm"), "{message}");
+            }
+            other => panic!("expected reconnect explanation, got {other:?}"),
+        }
+        s.shell.feedback = None;
+        s.settings_on_net_reply(
+            &old_reply,
+            true,
+            Some(json!({ "handled": true, "name": "late" })),
+            None,
+        );
+        assert!(s.shell.feedback.is_none());
+        assert_eq!(s.composer.text, "other thread draft");
+
+        // Switching the Settings host while a callback is in flight also explains it.
+        assert!(s.mcp_intercept_callback_paste(callback));
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.mcp.pending_callback_pastes.is_empty());
+        assert!(matches!(
+            &s.shell.feedback,
+            Some((crate::state::shell::Feedback::ActionFailed(message), _))
+                if message.contains("sign-in field")
+        ));
+
+        // Offline demo consumes the callback too instead of pasting the code.
+        let mut offline = AppState::demo();
+        offline.composer = TextEdit::new("keep");
+        assert!(offline.mcp_intercept_callback_paste(callback));
+        assert_eq!(offline.composer.text, "keep");
+        assert!(offline.settings.mcp.pending_callback_pastes.is_empty());
+        assert!(matches!(
+            &offline.shell.feedback,
+            Some((crate::state::shell::Feedback::ActionFailed(message), _))
+                if message.contains("live connection") && message.contains("sign-in field")
+        ));
+        assert!(!offline.mcp_intercept_callback_paste("ordinary text"));
+    }
+
+    #[test]
+    fn paired_pending_sign_in_polls_its_host_list() {
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        s.settings_choose_host(Some("mac-studio".into()));
+        let mut server = test_server("http_srv");
+        server.transport = McpTransport::Http {
+            url: "https://example.invalid/mcp".into(),
+            headers: BTreeMap::new(),
+            auth: McpAuth::Oauth,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scopes: None,
+        };
+        server.sign_in = Some(McpSignInState {
+            signed_in: false,
+            expires_at: None,
+            pending: Some(McpSignInPending {
+                authorization_url: "https://auth.example/authorize?state=poll".into(),
+                redirect_uri: "https://patterm.example/oauth/mcp/callback".into(),
+                loopback: false,
+            }),
+        });
+        s.settings.mcp.servers = vec![redact_mcp(server.clone())];
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::views::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.update(|st, tx| {
+            st.settings.mcp.list_in_flight = None;
+            let seq = st.settings.mcp.list_seq;
+            assert!(!st.mcp_poll(0.0, tx));
+            assert_eq!(st.settings.mcp.poll_at, Some(2.0));
+            assert_eq!(st.settings.mcp.list_seq, seq);
+            assert!(!st.mcp_poll(1.9, tx));
+            assert_eq!(st.settings.mcp.list_seq, seq);
+            assert!(!st.mcp_poll(2.0, tx));
+            assert_eq!(st.settings.mcp.list_seq, seq + 1);
+            assert_eq!(st.settings.mcp.list_in_flight, Some(seq + 1));
+            assert_eq!(st.settings.mcp.poll_at, Some(4.0));
+            // Without a pending sign-in there is nothing to poll.
+            st.settings.mcp.servers.clear();
+            assert!(!st.mcp_poll(4.0, tx));
+            assert_eq!(st.settings.mcp.poll_at, None);
+        });
     }
 
     fn test_server(id: &str) -> McpServerView {
@@ -3610,12 +4144,15 @@ mod tests {
         assert!(live.bots.is_empty());
         assert!(live.harnesses.is_empty());
         assert!(live.presets.presets.is_empty());
-        assert!(live.mcp_servers.is_empty());
+        assert!(live.mcp.servers.is_empty());
         assert!(live.hosts.is_none());
         assert!(live.label_editor.is_none());
         assert!(live.ui_font_custom.text.is_empty());
         assert!(live.remote.is_none() && live.idle_minutes.is_none());
         assert!(live.summary_providers.is_empty() && live.search.text.is_empty());
+        assert!(live.updates.state.is_none() && !live.updates.loaded);
+        assert!(!live.telemetry.loaded && live.telemetry.api_key.text.is_empty());
+        assert!(!live.usage.loaded && live.usage.currency.text.is_empty());
 
         let demo = SettingsUiState::demo();
         assert_eq!(demo.labels.len(), 3);
@@ -3624,14 +4161,24 @@ mod tests {
                 .iter()
                 .any(|l| l.created_by == StatusLabelCreator::Agent)
         );
-        assert!(!demo.bots.is_empty() && !demo.mcp_servers.is_empty());
+        assert!(!demo.bots.is_empty() && !demo.mcp.servers.is_empty());
         assert!(demo.hosts.as_ref().is_some_and(|h| !h.peers.is_empty()));
+        assert!(
+            demo.updates
+                .state
+                .as_ref()
+                .is_some_and(|state| state.status == patterm_protocol::updates::UpdateStatus::Available)
+        );
+        assert!(demo.telemetry.loaded && demo.telemetry.saved.enabled);
+        assert!(demo.usage.loaded && demo.usage.currency.text == "GBP");
 
         let mut reset = SettingsUiState::demo();
         reset.section = SettingsSection::Bots;
         reset.reset_for_live();
         assert!(reset.labels.is_empty() && reset.bots.is_empty() && reset.hosts.is_none());
         assert!(reset.remote.is_none() && reset.summary_providers.is_empty());
+        assert!(reset.updates.state.is_none() && !reset.telemetry.loaded);
+        assert!(!reset.usage.loaded && reset.usage.currency.text.is_empty());
         assert_eq!(reset.section, SettingsSection::Bots);
     }
 
@@ -3719,8 +4266,13 @@ mod tests {
 
         assert_eq!(shown("compaction"), vec![SettingsSection::IdleCompaction]);
         assert_eq!(shown("Remote"), vec![SettingsSection::RemoteAccess]);
+        assert_eq!(shown("pricing"), vec![SettingsSection::Usage]);
+        assert_eq!(shown("exchange rate"), vec![SettingsSection::Usage]);
         // Group names match, and every word must.
         assert!(shown("connections").contains(&SettingsSection::McpServers));
+        assert!(shown("system").contains(&SettingsSection::Telemetry));
+        assert_eq!(shown("posthog analytics"), vec![SettingsSection::Telemetry]);
+        assert_eq!(shown("pre-release restart"), vec![SettingsSection::About]);
         assert_eq!(shown("terminal frame"), vec![SettingsSection::Terminal]);
         assert!(shown("zzz-nothing").is_empty());
     }
@@ -3750,16 +4302,22 @@ mod tests {
                 S::Bots,
                 S::AutoSummaries,
                 S::IdleCompaction,
-                S::StatusLabels
+                S::StatusLabels,
+                S::Figures
             ]
         );
-        assert_eq!(group("Activity"), vec![S::Notifications]);
+        assert_eq!(group("Activity"), vec![S::Notifications, S::History, S::Usage]);
         assert_eq!(
             group("Connections"),
             vec![S::McpServers, S::Hosts, S::RemoteAccess]
         );
-        assert_eq!(group("System"), vec![S::About]);
+        assert_eq!(group("System"), vec![S::About, S::Telemetry]);
+        assert_eq!(S::Telemetry.label(), "Usage telemetry");
+        assert_eq!(S::Telemetry.slug(), "telemetry");
         assert_eq!(S::Hosts.label(), "Hosts");
+        assert_eq!(S::Usage.label(), "Usage");
+        assert_eq!(S::Usage.slug(), "usage");
+        assert!(S::Usage.follows_host());
     }
 
     /// A live, connected state whose client points at a closed loopback port, so writes
@@ -3898,6 +4456,336 @@ mod tests {
         s.settings.loaded = true;
         s.settings_on_net_reply("settings:remote", false, None, Some("boom".into()));
         assert!(!s.settings.loaded);
+    }
+
+    #[test]
+    fn notification_settings_follow_host_and_fence_replies() {
+        let mut s = live_connected();
+        s.settings.hosts = AppState::demo().settings.hosts;
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Notifications;
+        s.settings.notifications_loaded = true;
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert_eq!(s.settings.host.selected(), Some("mac-studio"));
+        assert!(!s.settings.notifications_loaded);
+        assert_eq!(s.settings.notifications, NotificationSettings::default());
+
+        let mut remote = NotificationSettings::default();
+        remote.sources.agent_requests = DeliveryLevel::Off;
+        remote.workday_start = "17:30".into();
+        let body = serde_json::to_value(&remote).unwrap();
+        let seq = s.settings.notifications_ui.load_seq;
+        let current = s
+            .settings
+            .host
+            .fence(&format!("settings:notifications_load:{seq}"));
+
+        // An old host's reply, a stale sequence, and an unfenced reply are all dropped.
+        s.settings_on_net_reply(
+            &format!("settings:notifications_load:{seq}#h0"),
+            true,
+            Some(body.clone()),
+            None,
+        );
+        s.settings_on_net_reply(
+            &s.settings
+                .host
+                .fence(&format!("settings:notifications_load:{}", seq.wrapping_sub(1))),
+            true,
+            Some(body.clone()),
+            None,
+        );
+        s.settings_on_net_reply(
+            &format!("settings:notifications_load:{seq}"),
+            true,
+            Some(body.clone()),
+            None,
+        );
+        assert!(!s.settings.notifications_loaded);
+
+        s.settings_on_net_reply(&current, true, Some(body), None);
+        assert!(s.settings.notifications_loaded);
+        assert!(!s.settings.notifications_ui.load_pending);
+        assert_eq!(
+            s.settings.notifications.sources.agent_requests,
+            DeliveryLevel::Off
+        );
+        let time = s.settings.notifications_ui.workday.value().unwrap();
+        assert_eq!((time.hour(), time.minute()), (17, 30));
+
+        // A failed load keeps the generic retry message and can be read again.
+        s.settings.notifications_loaded = false;
+        s.settings_read_notifications();
+        let seq = s.settings.notifications_ui.load_seq;
+        let id = s
+            .settings
+            .host
+            .fence(&format!("settings:notifications_load:{seq}"));
+        s.settings_on_net_reply(&id, false, None, Some("boom".into()));
+        assert!(!s.settings.notifications_loaded);
+        assert_eq!(
+            s.settings.notifications_ui.error.as_deref(),
+            Some("Could not load notification settings. Close and reopen Settings to retry.")
+        );
+
+        // Sign-out/disconnect resets the draft, workday field and pending work.
+        s.settings.notifications_loaded = true;
+        s.settings_notifications_workday_changed(Some(rune_kit::TimeValue::hm(18, 0).unwrap()));
+        assert_eq!(s.settings.notifications.workday_start, "18:00");
+        s.mcp_on_disconnect();
+        assert!(!s.settings.notifications_loaded);
+        assert_eq!(s.settings.notifications.workday_start, "09:00");
+        let time = s.settings.notifications_ui.workday.value().unwrap();
+        assert_eq!((time.hour(), time.minute()), (9, 0));
+        assert!(s.settings.notifications_ui.error.is_none());
+    }
+
+    #[test]
+    fn notification_writes_are_pinned_and_old_replies_are_ignored() {
+        let local = HostScope::default();
+        match notifications::notifications_load_command(&local, 7) {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(id, "settings:notifications_load:7#h0");
+                assert_eq!(path, "/api/settings/notifications");
+            }
+            other => panic!("expected GET, got {other:?}"),
+        }
+        let mut paired = HostScope::default();
+        assert!(paired.select(Some("mac-studio".into())));
+        match notifications::notifications_load_command(&paired, 8) {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(id, "settings:notifications_load:8#h1");
+                assert_eq!(path, "/api/settings/notifications?host=mac-studio");
+            }
+            other => panic!("expected GET, got {other:?}"),
+        }
+        match notifications::notifications_save_command(
+            &paired,
+            2,
+            "/api/settings/notifications?host=mac-studio".into(),
+            &NotificationSettings::default(),
+        ) {
+            NetCommand::HttpPut { id, path, body } => {
+                assert_eq!(id, "settings:notifications_save:2#h1");
+                assert_eq!(path, "/api/settings/notifications?host=mac-studio");
+                assert!(body.is_some());
+            }
+            other => panic!("expected PUT, got {other:?}"),
+        }
+        match notifications::notifications_test_command(
+            &paired,
+            3,
+            "/api/notifications/test?host=mac-studio".into(),
+        ) {
+            NetCommand::HttpPost { id, path, .. } => {
+                assert_eq!(id, "settings:notifications_test:3#h1");
+                assert_eq!(path, "/api/notifications/test?host=mac-studio");
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+
+        let mut s = live_connected();
+        s.settings.hosts = AppState::demo().settings.hosts;
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Notifications;
+        s.settings.notifications_loaded = true;
+        s.settings_notifications_set_source("agent_requests", DeliveryLevel::Off);
+        let first = s.settings.notifications_ui.save_seq;
+        s.settings_notifications_set_urgency(NotificationUrgency::High);
+        let second = s.settings.notifications_ui.save_seq;
+        assert!(second > first);
+
+        let mut stale = NotificationSettings::default();
+        stale.toasts = false;
+        let first_id = s
+            .settings
+            .host
+            .fence(&format!("settings:notifications_save:{first}"));
+        s.settings_on_net_reply(
+            &first_id,
+            true,
+            Some(serde_json::to_value(&stale).unwrap()),
+            None,
+        );
+        assert_eq!(
+            s.settings.notifications.sources.agent_requests,
+            DeliveryLevel::Off
+        );
+        assert_eq!(
+            s.settings.notifications.minimum_urgency,
+            NotificationUrgency::High
+        );
+        assert!(s.settings.notifications.toasts, "older save reply ignored");
+
+        let latest = serde_json::to_value(&s.settings.notifications).unwrap();
+        let second_id = s
+            .settings
+            .host
+            .fence(&format!("settings:notifications_save:{second}"));
+        s.settings_on_net_reply(&second_id, true, Some(latest), None);
+        assert_eq!(
+            s.settings.notifications.minimum_urgency,
+            NotificationUrgency::High
+        );
+
+        // Unfenced replies are dropped even with the latest sequence.
+        s.settings_notifications_toggle("toasts");
+        assert!(!s.settings.notifications.toasts);
+        let latest_seq = s.settings.notifications_ui.save_seq;
+        let mut spoof = NotificationSettings::default();
+        spoof.toasts = true;
+        s.settings_on_net_reply(
+            &format!("settings:notifications_save:{latest_seq}"),
+            true,
+            Some(serde_json::to_value(&spoof).unwrap()),
+            None,
+        );
+        assert!(!s.settings.notifications.toasts);
+
+        // An offline paired host refuses before changing the draft or falling back locally.
+        s.settings_choose_host(Some("travel-laptop".into()));
+        s.settings.notifications_loaded = true;
+        s.settings_notifications_toggle("toasts");
+        assert!(s.settings.notifications.toasts);
+        let error = s.settings.notifications_ui.error.as_deref().unwrap_or_default();
+        assert!(error.contains("travel-laptop isn't connected"), "{error}");
+
+        // A write while the first read is still loading is refused and retried.
+        s.settings_choose_host(None);
+        s.settings.notifications_loaded = false;
+        s.settings.notifications_ui.error = None;
+        s.settings_notifications_toggle("toasts");
+        assert!(!s.settings.notifications.toasts, "preserve local choice while loading");
+        let error = s.settings.notifications_ui.error.as_deref().unwrap_or_default();
+        assert!(error.contains("Still loading"), "{error}");
+        assert!(s.settings.notifications_ui.load_pending);
+    }
+
+    #[test]
+    fn notification_test_workday_and_push_state() {
+        use rune_kit::TimeValue;
+
+        use super::notifications::{DevicePlatform, PushPermission, PushSnapshot};
+
+        let mut s = AppState::demo();
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Notifications;
+        s.settings_notifications_workday_changed(Some(TimeValue::hm(17, 30).unwrap()));
+        assert_eq!(s.settings.notifications.workday_start, "17:30");
+        let time = s.settings.notifications_ui.workday.value().unwrap();
+        assert_eq!((time.hour(), time.minute()), (17, 30));
+        s.settings_notifications_workday_changed(None);
+        assert_eq!(s.settings.notifications.workday_start, "17:30");
+        s.settings_notifications_test();
+        assert!(s.settings.notifications_ui.test_sent);
+        assert!(!s.settings.notifications_ui.test_pending);
+
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Notifications;
+        s.settings.notifications_loaded = true;
+        s.settings_notifications_test();
+        assert!(s.settings.notifications_ui.test_pending);
+        let first = s.settings.notifications_ui.test_seq;
+        let first_id = s
+            .settings
+            .host
+            .fence(&format!("settings:notifications_test:{first}"));
+        s.settings_notifications_test();
+        assert_eq!(s.settings.notifications_ui.test_seq, first, "a second press is ignored while pending");
+        s.settings_on_net_reply(&first_id, true, Some(json!({ "raised": true })), None);
+        assert!(s.settings.notifications_ui.test_sent);
+        assert!(!s.settings.notifications_ui.test_pending);
+
+        s.settings_notifications_test();
+        let latest = s.settings.notifications_ui.test_seq;
+        s.settings_on_net_reply(&first_id, false, None, Some("old".into()));
+        assert!(s.settings.notifications_ui.test_pending, "stale test reply ignored");
+        let latest_id = s
+            .settings
+            .host
+            .fence(&format!("settings:notifications_test:{latest}"));
+        s.settings_on_net_reply(&latest_id, false, None, Some("boom".into()));
+        assert!(!s.settings.notifications_ui.test_pending);
+        assert!(!s.settings.notifications_ui.test_sent);
+        assert_eq!(s.settings.notifications_ui.error.as_deref(), Some("boom"));
+
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Notifications;
+        s.settings.notifications_loaded = true;
+        s.settings.hosts = AppState::demo().settings.hosts;
+        {
+            let push = &mut s.settings.notifications_ui.push;
+            push.platform = DevicePlatform::Browser;
+            push.supported = true;
+            push.permission = PushPermission::Default;
+            push.standalone = false;
+            push.apple_mobile = false;
+        }
+        assert!(s.settings.notifications_ui.push.hint().starts_with("Get notifications"));
+        s.settings_notifications_enable_push();
+        assert!(s.settings.notifications_ui.push.busy);
+        let seq = s.settings.notifications_ui.push_seq;
+        let snapshot = PushSnapshot {
+            devices: vec![patterm_protocol::push::PushSubscriptionSummary {
+                id: "push_current".into(),
+                endpoint: "https://push.example/current".into(),
+                label: "Linux · Chrome".into(),
+                created_at: "2026-12-16T10:00:00Z".into(),
+                last_success_at: None,
+                failure_count: 0,
+            }],
+            current_endpoint: Some("https://push.example/current".into()),
+            permission: Some(PushPermission::Granted),
+        };
+        assert!(s.settings_notifications_apply_push_result(seq, Ok(snapshot)));
+        let push = &s.settings.notifications_ui.push;
+        assert!(!push.busy && push.devices_loaded && push.subscribed());
+        assert_eq!(push.permission, PushPermission::Granted);
+        let old_seq = seq;
+        assert!(!s.settings_notifications_apply_push_result(
+            old_seq.wrapping_sub(1),
+            Ok(PushSnapshot::default())
+        ));
+        assert_eq!(s.settings.notifications_ui.push.devices.len(), 1);
+        s.settings_notifications_disable_push();
+        let latest = s.settings.notifications_ui.push_seq;
+        assert!(latest > old_seq);
+        assert!(s.settings_notifications_apply_push_result(
+            latest,
+            Err("push failed".into())
+        ));
+        assert!(!s.settings.notifications_ui.push.busy);
+        assert_eq!(
+            s.settings.notifications_ui.error.as_deref(),
+            Some("push failed")
+        );
+        assert_eq!(s.settings.notifications_ui.push.devices.len(), 1);
+
+        s.settings_choose_host(Some("mac-studio".into()));
+        let push = &s.settings.notifications_ui.push;
+        assert!(push.devices.is_empty());
+        assert!(push.current_endpoint.is_none());
+        assert!(!push.devices_loaded && !push.busy);
+        assert!(!s.settings_notifications_apply_push_result(
+            old_seq,
+            Ok(PushSnapshot::default())
+        ));
+        {
+            let push = &mut s.settings.notifications_ui.push;
+            push.permission = PushPermission::Denied;
+        }
+        assert!(s.settings.notifications_ui.push.hint().contains("blocked"));
+        {
+            let push = &mut s.settings.notifications_ui.push;
+            push.supported = false;
+            push.apple_mobile = true;
+            push.standalone = false;
+        }
+        assert!(s.settings.notifications_ui.push.hint().contains("home screen"));
+        s.settings.notifications_ui.push.standalone = true;
+        assert!(s.settings.notifications_ui.push.hint().contains("does not support"));
     }
 
     #[test]
@@ -4428,5 +5316,3219 @@ mod tests {
                 .reasoning_levels(HarnessId::OpenCode, Some("zen/opus")),
             vec!["low".to_owned(), "high".to_owned()]
         );
+    }
+
+    #[test]
+    fn history_commands_stay_local_and_carry_host_and_session_fences() {
+        let scope = HostScope::default();
+        match history::history_import_status_command(&scope, 2, 5) {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(id, "settings:history_import_status:2:5#h0");
+                assert_eq!(path, "/api/history/import-status");
+            }
+            other => panic!("expected a GET, got {other:?}"),
+        }
+        match history::history_import_command(&scope, 2) {
+            NetCommand::HttpPost { id, path, body } => {
+                assert_eq!(id, "settings:history_import:2#h0");
+                assert_eq!(path, "/api/history/import");
+                assert_eq!(body, Some(json!({ "trigger": "manual" })));
+            }
+            other => panic!("expected a POST, got {other:?}"),
+        }
+        match history::history_reset_imports_command(&scope, 2) {
+            NetCommand::HttpPost { id, path, body } => {
+                assert_eq!(id, "settings:history_reset:2#h0");
+                assert_eq!(path, "/api/history/reset-imports");
+                assert_eq!(body, Some(json!({ "reimport": true })));
+            }
+            other => panic!("expected a POST, got {other:?}"),
+        }
+        match history::history_semantic_read_command(&scope, 2, 5) {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(id, "settings:history_semantic_read:2:5#h0");
+                assert_eq!(path, "/api/settings/semantic-search");
+            }
+            other => panic!("expected a GET, got {other:?}"),
+        }
+        for (command, method, suffix, body) in [
+            (
+                history::history_semantic_install_command(&scope, 2),
+                "POST",
+                "install",
+                json!({}),
+            ),
+            (
+                history::history_semantic_cancel_command(&scope, 2),
+                "POST",
+                "cancel",
+                json!({}),
+            ),
+            (
+                history::history_semantic_rebuild_command(&scope, 2),
+                "POST",
+                "rebuild",
+                json!({}),
+            ),
+            (
+                history::history_semantic_remove_command(&scope, 2),
+                "POST",
+                "remove",
+                json!({ "confirmed": true }),
+            ),
+            (
+                history::history_semantic_update_command(&scope, 2, true),
+                "PUT",
+                "enable",
+                json!({ "enabled": true }),
+            ),
+            (
+                history::history_semantic_update_command(&scope, 2, false),
+                "PUT",
+                "disable",
+                json!({ "enabled": false }),
+            ),
+        ] {
+            let (id, path, actual, got_body) = match command {
+                NetCommand::HttpPost { id, path, body } => (id, path, "POST", body),
+                NetCommand::HttpPut { id, path, body } => (id, path, "PUT", body),
+                other => panic!("expected a POST or PUT, got {other:?}"),
+            };
+            assert_eq!(actual, method);
+            assert_eq!(id, format!("settings:history_semantic_write:2:{suffix}#h0"));
+            let expected_path = if method == "PUT" {
+                "/api/settings/semantic-search".to_owned()
+            } else {
+                format!("/api/settings/semantic-search/{suffix}")
+            };
+            assert_eq!(path, expected_path);
+            assert_eq!(got_body, Some(body));
+        }
+        let mut paired = HostScope::default();
+        paired.select(Some("mac-studio".into()));
+        match history::history_import_command(&paired, 2) {
+            NetCommand::HttpPost { id, path, .. } => {
+                assert_eq!(id, "settings:history_import:2#h1");
+                assert_eq!(path, "/api/history/import", "local-only path has no ?host=");
+            }
+            other => panic!("expected a POST, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn history_imports_semantic_lifecycle_pins_and_resets_work_together() {
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::History;
+        s.settings_history_enter();
+        assert_eq!(s.settings.history.session, 0);
+        assert_eq!(s.settings.history.import_seq, 1);
+        assert_eq!(s.settings.history.semantic_seq, 1);
+
+        s.settings_on_net_reply(
+            "settings:history_import_status:0:1#h0",
+            true,
+            Some(json!({
+                "batches": [{ "id": "b1", "status": "succeeded", "conversationsImported": 4, "errorCount": 0 }],
+                "files": [{ "id": "f1", "status": "imported", "path": "/tmp/session.jsonl" }]
+            })),
+            None,
+        );
+        assert_eq!(s.settings.history.status.batches[0].conversations_imported, 4);
+        assert_eq!(s.settings.history.status.files[0].path, "/tmp/session.jsonl");
+
+        let absent = json!({
+            "enabled": false,
+            "model": {
+                "label": "EmbeddingGemma 2", "quantization": "Q8_0", "bytes": 309855456,
+                "license": "Apache-2.0", "modelCardUrl": "https://example.invalid/card",
+                "dimensions": 512, "install": { "status": "absent" }
+            },
+            "index": { "state": "off", "counts": null, "error": null },
+            "threads": 2
+        });
+        s.settings_on_net_reply(
+            "settings:history_semantic_read:0:1#h0",
+            true,
+            Some(absent),
+            None,
+        );
+        assert_eq!(
+            s.settings.history.model_description(),
+            "Downloads EmbeddingGemma 2 (Q8_0, Apache-2.0) from Hugging Face: 310 MB. Nothing is sent to an external service when you search."
+        );
+        assert!(!s.settings.history.can_toggle());
+
+        s.settings_history_model_action();
+        assert!(s.settings.history.semantic_busy);
+        let downloading = json!({
+            "enabled": false,
+            "model": {
+                "label": "EmbeddingGemma 2", "quantization": "Q8_0", "bytes": 309855456,
+                "license": "Apache-2.0", "modelCardUrl": "https://example.invalid/card",
+                "dimensions": 512,
+                "install": { "status": "downloading", "receivedBytes": 154927728, "totalBytes": 309855456 }
+            },
+            "index": { "state": "off", "counts": null, "error": null },
+            "threads": 2
+        });
+        s.settings_on_net_reply(
+            "settings:history_semantic_write:0:install#h0",
+            true,
+            Some(downloading),
+            None,
+        );
+        assert!(!s.settings.history.semantic_busy);
+        assert_eq!(s.settings.history.percent(), 50);
+        assert!(s.settings.history.model_description().contains("Downloading EmbeddingGemma 2 (Q8_0, Apache-2.0): 155 MB of 310 MB"));
+
+        let mut tx = rune::Tx::default();
+        assert!(!s.history_settings_poll(1.0, &mut tx));
+        assert_eq!(s.settings.history.semantic_seq, 3);
+        let installed_off = json!({
+            "enabled": false,
+            "model": {
+                "label": "EmbeddingGemma 2", "quantization": "Q8_0", "bytes": 309855456,
+                "license": "Apache-2.0", "modelCardUrl": "https://example.invalid/card",
+                "dimensions": 512, "install": { "status": "installed" }
+            },
+            "index": { "state": "off", "counts": null, "error": null },
+            "threads": 2
+        });
+        s.settings_on_net_reply(
+            "settings:history_semantic_read:0:3#h0",
+            true,
+            Some(installed_off),
+            None,
+        );
+        assert!(s.settings.history.installed() && s.settings.history.can_toggle());
+        assert_eq!(
+            s.settings.history.model_description(),
+            "EmbeddingGemma 2 (Q8_0, Apache-2.0), 310 MB on this host."
+        );
+
+        let waiting = json!({
+            "enabled": true,
+            "model": {
+                "label": "EmbeddingGemma 2", "quantization": "Q8_0", "bytes": 309855456,
+                "license": "Apache-2.0", "modelCardUrl": "https://example.invalid/card",
+                "dimensions": 512, "install": { "status": "installed" }
+            },
+            "index": {
+                "state": "waiting",
+                "counts": { "conversations": 12, "indexed": 3, "pending": 9, "failed": 1, "passages": 10, "lastError": null },
+                "error": null
+            },
+            "threads": 2
+        });
+        s.settings_history_toggle_semantic();
+        assert!(s.settings.history.semantic_busy);
+        s.settings_on_net_reply(
+            "settings:history_semantic_write:0:enable#h0",
+            true,
+            Some(waiting.clone()),
+            None,
+        );
+        assert!(!s.settings.history.semantic_busy);
+        assert!(s.settings.history.enabled());
+        assert_eq!(
+            s.settings.history.index_description(),
+            "3 of 12 conversations indexed · 9 queued · 1 failed, retrying later. Waiting for imports to finish."
+        );
+        assert!(s.settings.history.ready_to_rebuild());
+
+        s.settings_ask(SettingsConfirm::RebuildHistoryIndex {
+            pin: s.settings.host.pin(),
+        });
+        s.settings_run_confirm();
+        assert!(s.settings.history.semantic_busy);
+        s.settings_on_net_reply(
+            "settings:history_semantic_write:0:rebuild#h0",
+            true,
+            Some(waiting.clone()),
+            None,
+        );
+        assert!(!s.settings.history.semantic_busy);
+
+        s.settings_ask(SettingsConfirm::RemoveHistoryModel {
+            pin: s.settings.host.pin(),
+        });
+        s.settings_run_confirm();
+        assert!(s.settings.history.semantic_busy);
+        let removed = json!({
+            "enabled": false,
+            "model": {
+                "label": "EmbeddingGemma 2", "quantization": "Q8_0", "bytes": 309855456,
+                "license": "Apache-2.0", "modelCardUrl": "https://example.invalid/card",
+                "dimensions": 512, "install": { "status": "absent" }
+            },
+            "index": { "state": "off", "counts": null, "error": null },
+            "threads": 2
+        });
+        s.settings_on_net_reply(
+            "settings:history_semantic_write:0:remove#h0",
+            true,
+            Some(removed),
+            None,
+        );
+        assert!(!s.settings.history.installed() && !s.settings.history.semantic_busy);
+
+        s.settings_history_import_now();
+        assert!(s.settings.history.import_busy());
+        s.settings_on_net_reply(
+            "settings:history_import:0#h0",
+            true,
+            Some(json!({ "jobId": "j1", "status": "queued", "position": 1, "queue_depth": 1 })),
+            None,
+        );
+        assert_eq!(s.settings.history.import_seq, 2);
+        assert!(s.settings.history.import_busy(), "busy until status reloads");
+        s.settings_on_net_reply(
+            "settings:history_import_status:0:2#h0",
+            true,
+            Some(json!({ "batches": [], "files": [] })),
+            None,
+        );
+        assert!(!s.settings.history.import_busy());
+        assert!(s.settings.history.status.batches.is_empty());
+
+        s.settings_ask(SettingsConfirm::ResetHistoryImports {
+            pin: s.settings.host.pin(),
+        });
+        s.settings_run_confirm();
+        assert!(s.settings.history.import_busy());
+        s.settings_on_net_reply(
+            "settings:history_reset:0#h0",
+            true,
+            Some(json!({ "jobId": "j2", "status": "queued", "position": 1, "queue_depth": 1 })),
+            None,
+        );
+        assert_eq!(s.settings.history.import_seq, 3);
+        s.settings_on_net_reply(
+            "settings:history_import_status:0:3#h0",
+            true,
+            Some(json!({
+                "batches": [{ "id": "b2", "status": "running", "conversationsImported": 0, "errorCount": 0 }],
+                "files": []
+            })),
+            None,
+        );
+        assert!(!s.settings.history.import_busy());
+        assert_eq!(s.settings.history.status.batches[0].id, "b2");
+
+        let local_pin = s.settings.host.pin();
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.history.status.files.is_empty());
+        assert!(s.settings.history.semantic.is_none());
+        s.settings_on_net_reply(
+            "settings:history_semantic_read:0:3#h0",
+            true,
+            Some(waiting),
+            None,
+        );
+        assert!(s.settings.history.semantic.is_none(), "late reply dropped on paired page");
+        s.settings.confirm = Some(SettingsConfirm::ResetHistoryImports { pin: local_pin });
+        s.settings_run_confirm();
+        assert!(
+            s.settings
+                .history
+                .import_error
+                .as_deref()
+                .is_some_and(|error| error.contains("another host")),
+            "a local write refused after host change"
+        );
+
+        s.settings_choose_host(None);
+        s.settings_history_import_now();
+        assert!(s.settings.history.import_busy());
+        let old_session = s.settings.history.session;
+        s.settings_on_connected();
+        assert!(!s.settings.history.import_busy());
+        assert!(s.settings.history.status.files.is_empty());
+        s.settings_on_net_reply(
+            &format!("settings:history_import:{old_session}#h0"),
+            true,
+            Some(json!({})),
+            None,
+        );
+        assert!(!s.settings.history.import_busy());
+        assert!(s.settings.history.status.files.is_empty());
+
+        s.settings_history_import_now();
+        assert!(s.settings.history.import_busy());
+        s.mcp_on_disconnect();
+        assert!(!s.settings.history.import_busy());
+        assert!(s.settings.history.status.files.is_empty());
+    }
+
+    #[test]
+    fn updates_follow_the_chosen_host_and_save_the_real_settings() {
+        use patterm_protocol::updates::{UpdateChannel, UpdateSettingsChange};
+        let state_json = |auto_check: bool, status: &str| {
+            json!({
+                "supported": true,
+                "currentVersion": "1.2.0",
+                "settings": { "autoCheck": auto_check, "channel": "stable" },
+                "status": status,
+                "checkedAt": "2026-12-16T12:00:00Z",
+                "error": null,
+                "latest": {
+                    "version": "1.3.0",
+                    "prerelease": false,
+                    "publishedAt": "2026-12-15T12:00:00Z",
+                    "notesUrl": "https://github.com/hjbdev/patterm/releases/tag/v1.3.0",
+                    "sha256": "a".repeat(64)
+                },
+                "canApply": true,
+                "applyUnavailable": null,
+                "requiresQuit": false,
+                "restartDetail": "The server restarts to install the update."
+            })
+        };
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::About;
+        s.settings.hosts = AppState::demo().settings.hosts.clone();
+
+        match updates::updates_read_command(&HostScope::default(), 0, 1) {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(id, "settings:updates:0:read:1#h0");
+                assert_eq!(path, "/api/settings/updates");
+            }
+            other => panic!("expected GET, got {other:?}"),
+        }
+        s.settings_refresh_updates();
+        assert!(s.settings.updates.loading);
+        s.settings_on_net_reply(
+            "settings:updates:0:read:1#h0",
+            true,
+            Some(state_json(true, "available")),
+            None,
+        );
+        assert!(s.settings.updates.loaded && !s.settings.updates.loading);
+        let state = s.settings.updates.state.as_ref().unwrap();
+        assert_eq!(state.current_version.as_deref(), Some("1.2.0"));
+        assert_eq!(
+            updates::update_status_line(Some(state), None, 0),
+            "Patterm 1.3.0 is available."
+        );
+        assert_eq!(
+            updates::version_text(Some(state), false),
+            "1.2.0"
+        );
+
+        // Saving is optimistic and sends the whole update settings record.
+        s.settings_update_toggle_auto_check();
+        assert!(!s.settings.updates.state.as_ref().unwrap().settings.auto_check);
+        assert!(!s.settings.updates.loading);
+        let change = UpdateSettingsChange {
+            auto_check: Some(false),
+            channel: Some(UpdateChannel::Stable),
+        };
+        match updates::updates_settings_command(
+            &s.settings.host,
+            0,
+            "/api/settings/updates".into(),
+            &change,
+        ) {
+            NetCommand::HttpPut { id, path, body } => {
+                assert_eq!(id, "settings:updates:0:settings#h0");
+                assert_eq!(path, "/api/settings/updates");
+                assert_eq!(
+                    body,
+                    Some(json!({ "autoCheck": false, "channel": "stable" }))
+                );
+            }
+            other => panic!("expected PUT, got {other:?}"),
+        }
+        s.settings_on_net_reply(
+            "settings:updates:0:settings#h0",
+            true,
+            Some(state_json(false, "up_to_date")),
+            None,
+        );
+        assert!(!s.settings.updates.state.as_ref().unwrap().settings.auto_check);
+        assert_eq!(
+            s.settings.updates.state.as_ref().unwrap().status,
+            patterm_protocol::updates::UpdateStatus::UpToDate
+        );
+
+        // Channel changes are optimistic too; changing host drops the old host's state and
+        // reads the paired host's status there.
+        s.settings_update_set_prerelease(true);
+        assert_eq!(
+            s.settings.updates.state.as_ref().unwrap().settings.channel,
+            UpdateChannel::Prerelease
+        );
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.updates.state.is_none() && !s.settings.updates.loaded);
+        s.settings_on_net_reply(
+            "settings:updates:0:read:2#h1",
+            true,
+            Some(state_json(true, "available")),
+            None,
+        );
+        assert!(s.settings.updates.state.is_none(), "pre-switch reply dropped");
+        s.settings_on_net_reply(
+            "settings:updates:1:read:1#h1",
+            true,
+            Some(state_json(true, "available")),
+            None,
+        );
+        assert_eq!(
+            s.settings.updates
+                .state
+                .as_ref()
+                .unwrap()
+                .latest
+                .as_ref()
+                .unwrap()
+                .version,
+            "1.3.0"
+        );
+
+        // A paired host whose desktop install needs a quit cannot start the install from
+        // here; a self-restarting paired host applies on its own host with its own pin.
+        let state = s.settings.updates.state.as_mut().unwrap();
+        state.requires_quit = true;
+        assert!(!updates::can_apply_here(state, Some("mac-studio")));
+        assert!(updates::can_apply_here(state, None));
+        assert!(
+            updates::update_status_line(Some(state), Some("mac-studio"), 0)
+                .contains("Update Patterm directly on mac-studio.")
+        );
+        s.settings_update_open_confirm();
+        assert!(s.settings.updates.confirm.is_none());
+        s.settings.updates.state.as_mut().unwrap().requires_quit = false;
+        s.settings_update_open_confirm();
+        let confirm = s.settings.updates.confirm.as_ref().unwrap();
+        assert_eq!(confirm.version, "1.3.0");
+        assert_eq!(confirm.pin.host.as_deref(), Some("mac-studio"));
+        s.settings_update_apply();
+        assert!(s.settings.updates.confirm.as_ref().unwrap().applying);
+
+        // Signing in again or losing the connection drops the open confirmation and update
+        // state, and a reply fenced to the previous connection never lands.
+        s.mcp_on_disconnect();
+        assert!(s.settings.updates.confirm.is_none());
+        assert!(s.settings.updates.state.is_none());
+        s.settings_on_net_reply(
+            "settings:updates:1:read:1#h1",
+            true,
+            Some(state_json(true, "available")),
+            None,
+        );
+        assert!(s.settings.updates.state.is_none());
+
+        // An offline paired host refuses Check now without falling back to this host.
+        s.settings_choose_host(Some("travel-laptop".into()));
+        s.settings_update_check();
+        assert!(!s.settings.updates.checking);
+        let error = s.settings.updates.error.as_deref().unwrap_or_default();
+        assert!(error.contains("travel-laptop isn't connected"), "{error}");
+    }
+
+    #[test]
+    fn update_check_and_apply_pin_the_confirmed_release_and_host() {
+        use patterm_protocol::updates::{UpdateApply, UpdateStatus};
+        let available = |version: &str, sha: &str| {
+            json!({
+                "supported": true,
+                "currentVersion": "1.2.0",
+                "settings": { "autoCheck": true, "channel": "stable" },
+                "status": "available",
+                "checkedAt": "2026-12-16T12:00:00Z",
+                "error": null,
+                "latest": {
+                    "version": version,
+                    "prerelease": false,
+                    "publishedAt": "2026-12-15T12:00:00Z",
+                    "notesUrl": format!("https://github.com/hjbdev/patterm/releases/tag/v{version}"),
+                    "sha256": sha.repeat(64)
+                },
+                "canApply": true,
+                "applyUnavailable": null,
+                "requiresQuit": false,
+                "restartDetail": "The server restarts to install the update."
+            })
+        };
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::About;
+        s.settings.hosts = AppState::demo().settings.hosts.clone();
+        s.settings_refresh_updates();
+        s.settings_on_net_reply(
+            "settings:updates:0:read:1#h0",
+            true,
+            Some(available("1.3.0", "a")),
+            None,
+        );
+        match updates::updates_check_command(
+            &s.settings.host,
+            0,
+            "/api/updates/check".into(),
+        ) {
+            NetCommand::HttpPost { id, path, body } => {
+                assert_eq!(id, "settings:updates:0:check#h0");
+                assert_eq!(path, "/api/updates/check");
+                assert_eq!(body, None);
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        s.settings_update_open_confirm();
+        s.settings_update_refresh_confirm();
+        let confirm = s.settings.updates.confirm.as_ref().unwrap();
+        assert_eq!(confirm.version, "1.3.0");
+        assert_eq!(confirm.sha256, "a".repeat(64));
+        assert_eq!(confirm.pin.host, None);
+        assert!(!updates::confirmation_stale(
+            confirm,
+            s.settings.updates.state.as_ref()
+        ));
+
+        // A newer release or reissued package disables apply until reviewed again.
+        s.settings.updates.state.as_mut().unwrap().latest.as_mut().unwrap().version =
+            "1.4.0".into();
+        let confirm = s.settings.updates.confirm.as_ref().unwrap();
+        assert!(updates::confirmation_stale(
+            confirm,
+            s.settings.updates.state.as_ref()
+        ));
+        assert_eq!(
+            updates::confirmation_message(confirm, s.settings.updates.state.as_ref()),
+            "Patterm 1.4.0 is now the latest release."
+        );
+        s.settings_update_apply();
+        assert!(!s.settings.updates.confirm.as_ref().unwrap().applying);
+        s.settings_update_refresh_confirm();
+        let confirm = s.settings.updates.confirm.as_ref().unwrap();
+        assert_eq!(confirm.version, "1.4.0");
+        assert_eq!(confirm.sha256, "a".repeat(64));
+        s.settings.updates.state.as_mut().unwrap().latest.as_mut().unwrap().sha256 =
+            Some("b".repeat(64));
+        let confirm = s.settings.updates.confirm.as_ref().unwrap();
+        assert!(updates::confirmation_stale(
+            confirm,
+            s.settings.updates.state.as_ref()
+        ));
+        assert_eq!(
+            updates::confirmation_message(confirm, s.settings.updates.state.as_ref()),
+            "A new package for Patterm 1.4.0 is available."
+        );
+        s.settings_update_refresh_confirm();
+        let confirm = s.settings.updates.confirm.as_ref().unwrap();
+        let apply = UpdateApply {
+            confirmed: true,
+            version: confirm.version.clone(),
+            sha256: confirm.sha256.clone(),
+        };
+        match updates::updates_apply_command(
+            &s.settings.host,
+            0,
+            "/api/updates/apply".into(),
+            &apply,
+        ) {
+            NetCommand::HttpPost { id, path, body } => {
+                assert_eq!(id, "settings:updates:0:apply#h0");
+                assert_eq!(path, "/api/updates/apply");
+                assert_eq!(
+                    body,
+                    Some(json!({
+                        "confirmed": true,
+                        "version": "1.4.0",
+                        "sha256": "b".repeat(64)
+                    }))
+                );
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        s.settings_update_apply();
+        assert!(s.settings.updates.confirm.as_ref().unwrap().applying);
+        s.settings_update_apply();
+        assert!(s.settings.updates.confirm.as_ref().unwrap().applying);
+        s.settings_on_net_reply(
+            "settings:updates:0:apply#h0",
+            false,
+            None,
+            Some("Could not install Patterm 1.4.0: download failed".into()),
+        );
+        let confirm = s.settings.updates.confirm.as_ref().unwrap();
+        assert!(!confirm.applying);
+        assert_eq!(
+            confirm.error.as_deref(),
+            Some("Could not install Patterm 1.4.0: download failed")
+        );
+        s.settings_on_net_reply(
+            "settings:updates:0:apply#h0",
+            true,
+            Some(json!({
+                "quit": false,
+                "state": {
+                    "supported": true,
+                    "currentVersion": "1.2.0",
+                    "settings": { "autoCheck": true, "channel": "stable" },
+                    "status": "installing",
+                    "checkedAt": "2026-12-16T12:00:00Z",
+                    "error": null,
+                    "latest": {
+                        "version": "1.4.0",
+                        "prerelease": false,
+                        "publishedAt": "2026-12-15T12:00:00Z",
+                        "notesUrl": "https://github.com/hjbdev/patterm/releases/tag/v1.4.0",
+                        "sha256": "b".repeat(64)
+                    },
+                    "canApply": false,
+                    "applyUnavailable": null,
+                    "requiresQuit": false,
+                    "restartDetail": "The server restarts to install the update."
+                }
+            })),
+            None,
+        );
+        assert!(s.settings.updates.confirm.is_none());
+        assert_eq!(
+            s.settings.updates.state.as_ref().unwrap().status,
+            UpdateStatus::Installing
+        );
+
+        // A host change drops an open confirmation; a reconnect resets update state so an
+        // earlier reply cannot land or replay a write.
+        s.settings.updates.state.as_mut().unwrap().status = UpdateStatus::Available;
+        s.settings_update_open_confirm();
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.updates.confirm.is_none());
+        assert!(s.settings.updates.state.is_none());
+        s.settings_on_connected();
+        assert!(s.settings.updates.confirm.is_none());
+        assert!(s.settings.updates.state.is_none());
+        assert!(!s.settings.updates.checking);
+    }
+
+    #[test]
+    fn telemetry_loads_saves_in_order_and_drops_secrets_on_host_and_auth_changes() {
+        use patterm_protocol::telemetry::{
+            Sentiment, TelemetryFeedback, TelemetryHost, TelemetrySettingsUpdate,
+        };
+        let saved = |enabled: bool, key: &str, host: &str| {
+            json!({
+                "enabled": enabled,
+                "apiKey": key,
+                "host": host,
+                "epoch": (enabled && !key.is_empty()).then_some("11111111-1111-4111-8111-111111111111")
+            })
+        };
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings_select(SettingsSection::Telemetry);
+        assert!(s.settings.telemetry.loading);
+        match telemetry::telemetry_read_command(&HostScope::default(), 0) {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(id, "settings:telemetry:0:read#h0");
+                assert_eq!(path, "/api/settings/telemetry");
+            }
+            other => panic!("expected GET, got {other:?}"),
+        }
+        s.settings_on_net_reply(
+            "settings:telemetry:0:read#h0",
+            true,
+            Some(saved(true, "phc_saved", "eu")),
+            None,
+        );
+        assert!(s.settings.telemetry.loaded && !s.settings.telemetry.loading);
+        assert!(s.settings.telemetry.enabled);
+        assert_eq!(s.settings.telemetry.host, TelemetryHost::Eu);
+        assert_eq!(s.settings.telemetry.api_key.text, "phc_saved");
+
+        // A region change saves optimistically; a newer edit made while that save is in
+        // flight waits and is sent next without being overwritten by the first reply.
+        s.settings_telemetry_set_host(TelemetryHost::Us);
+        assert_eq!(s.settings.telemetry.host, TelemetryHost::Us);
+        assert!(s.settings.telemetry.saving);
+        let save = TelemetrySettingsUpdate {
+            enabled: true,
+            api_key: "phc_new".into(),
+            host: TelemetryHost::Us,
+        };
+        match telemetry::telemetry_save_command(
+            &s.settings.host,
+            0,
+            "/api/settings/telemetry".into(),
+            &save,
+        ) {
+            NetCommand::HttpPut { id, path, body } => {
+                assert_eq!(id, "settings:telemetry:0:save#h0");
+                assert_eq!(path, "/api/settings/telemetry");
+                assert_eq!(
+                    body,
+                    Some(json!({
+                        "enabled": true,
+                        "apiKey": "phc_new",
+                        "host": "us"
+                    }))
+                );
+            }
+            other => panic!("expected PUT, got {other:?}"),
+        }
+        s.settings.telemetry.api_key = TextEdit::new("  phc_new  ");
+        s.settings_telemetry_key_changed();
+        s.settings_telemetry_apply_key();
+        assert!(s.settings.telemetry.saving && s.settings.telemetry.queued);
+        s.settings_on_net_reply(
+            "settings:telemetry:0:save#h0",
+            true,
+            Some(saved(true, "phc_saved", "us")),
+            None,
+        );
+        assert_eq!(s.settings.telemetry.saved.host, TelemetryHost::Us);
+        assert_eq!(s.settings.telemetry.api_key.text, "  phc_new  ");
+        assert!(s.settings.telemetry.saving && !s.settings.telemetry.queued);
+        s.settings_on_net_reply(
+            "settings:telemetry:0:save#h0",
+            true,
+            Some(saved(true, "phc_new", "us")),
+            None,
+        );
+        assert!(!s.settings.telemetry.saving);
+        assert_eq!(s.settings.telemetry.api_key.text, "phc_new");
+
+        // A refused save restores the last server settings and shows the error.
+        s.settings_telemetry_set_host(TelemetryHost::Eu);
+        assert!(s.settings.telemetry.saving);
+        s.settings_on_net_reply(
+            "settings:telemetry:0:save#h0",
+            false,
+            None,
+            Some("The project API key format is invalid.".into()),
+        );
+        assert!(!s.settings.telemetry.saving);
+        assert_eq!(s.settings.telemetry.host, TelemetryHost::Us);
+        assert_eq!(
+            s.settings.telemetry.error.as_deref(),
+            Some("The project API key format is invalid.")
+        );
+        assert!(s.settings.telemetry.api_key.text == "phc_new");
+
+        // Feedback only sends the sentiment and note, never the project key.
+        let feedback = TelemetryFeedback {
+            sentiment: Sentiment::Like,
+            feature: None,
+            note: "It helps".into(),
+        };
+        match telemetry::telemetry_feedback_command(
+            &s.settings.host,
+            0,
+            "/api/telemetry/feedback".into(),
+            &feedback,
+        ) {
+            NetCommand::HttpPost { id, path, body } => {
+                assert_eq!(id, "settings:telemetry:0:feedback#h0");
+                assert_eq!(path, "/api/telemetry/feedback");
+                let body = body.unwrap();
+                assert_eq!(body, json!({ "sentiment": "like", "note": "It helps" }));
+                assert!(!body.to_string().contains("phc_"));
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+
+        // Switching hosts resets the draft and saved key, and ignores the old host's reply.
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(!s.settings.telemetry.loaded);
+        assert!(s.settings.telemetry.api_key.text.is_empty());
+        assert!(s.settings.telemetry.saved.api_key.is_empty());
+        assert!(!s.settings.telemetry.saving && !s.settings.telemetry.queued);
+        s.settings_on_net_reply(
+            "settings:telemetry:0:read#h1",
+            true,
+            Some(saved(true, "phc_old_host", "us")),
+            None,
+        );
+        assert!(s.settings.telemetry.api_key.text.is_empty());
+
+        // Reconnecting/auth reset clears secrets and pending work; nothing is resent.
+        s.settings.telemetry.api_key = TextEdit::new("phc_secret");
+        s.settings.telemetry.saved.api_key = "phc_secret".into();
+        s.settings.telemetry.saving = true;
+        s.settings_on_connected();
+        assert!(s.settings.telemetry.api_key.text.is_empty());
+        assert!(s.settings.telemetry.saved.api_key.is_empty());
+        assert!(!s.settings.telemetry.saving && !s.settings.telemetry.queued);
+        let old_epoch = s.settings.telemetry.epoch.wrapping_sub(1);
+        s.settings_telemetry_on_reply(
+            &format!("telemetry:{old_epoch}:read"),
+            true,
+            Some(saved(true, "phc_secret", "us")),
+            None,
+        );
+        assert!(s.settings.telemetry.api_key.text.is_empty());
+
+        // Leaving Settings drops a local draft's key as well, and an auth/disconnect reset
+        // clears it even if the tab changed without `open_tab`.
+        s.settings.telemetry.api_key = TextEdit::new("phc_local_secret");
+        s.settings.telemetry.saved.api_key = "phc_local_secret".into();
+        s.settings_on_leave();
+        assert!(s.settings.telemetry.api_key.text.is_empty());
+        assert!(s.settings.telemetry.saved.api_key.is_empty());
+        s.settings.telemetry.api_key = TextEdit::new("phc_direct_secret");
+        s.tab = Tab::Conversation;
+        assert!(s.settings_left_behind());
+        assert!(s.settings.telemetry.api_key.text.is_empty());
+        s.settings.telemetry.api_key = TextEdit::new("phc_auth_secret");
+        s.settings.telemetry.saved.api_key = "phc_auth_secret".into();
+        s.mcp_on_disconnect();
+        assert!(s.settings.telemetry.api_key.text.is_empty());
+        assert!(s.settings.telemetry.saved.api_key.is_empty());
+        assert!(!s.settings.telemetry.saved.enabled);
+    }
+
+    #[test]
+    fn telemetry_feedback_tracks_accepted_and_off_without_dropping_errors() {
+        use patterm_protocol::telemetry::Sentiment;
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings_select(SettingsSection::Telemetry);
+        s.settings_on_net_reply(
+            "settings:telemetry:0:read#h0",
+            true,
+            Some(json!({
+                "enabled": true,
+                "apiKey": "phc_saved",
+                "host": "us",
+                "epoch": "11111111-1111-4111-8111-111111111111"
+            })),
+            None,
+        );
+        s.settings.telemetry.note = TextEdit::new("Clear and useful");
+        s.settings_send_telemetry_feedback(Sentiment::Like);
+        assert!(s.settings.telemetry.sending_feedback);
+        s.settings_send_telemetry_feedback(Sentiment::Dislike);
+        assert!(s.settings.telemetry.sending_feedback);
+        s.settings_on_net_reply(
+            "settings:telemetry:0:feedback#h0",
+            true,
+            Some(json!({ "accepted": true })),
+            None,
+        );
+        assert!(!s.settings.telemetry.sending_feedback);
+        assert_eq!(
+            s.settings.telemetry.feedback_status.as_deref(),
+            Some("Sent.")
+        );
+        assert!(s.settings.telemetry.note.text.is_empty());
+
+        s.settings.telemetry.note = TextEdit::new("Sent after opting out");
+        s.settings_send_telemetry_feedback(Sentiment::Dislike);
+        s.settings_on_net_reply(
+            "settings:telemetry:0:feedback#h0",
+            true,
+            Some(json!({ "accepted": false })),
+            None,
+        );
+        assert_eq!(
+            s.settings.telemetry.feedback_status.as_deref(),
+            Some("Telemetry is off.")
+        );
+        assert!(s.settings.telemetry.note.text.is_empty());
+
+        s.settings.telemetry.note = TextEdit::new("Keep on failure");
+        s.settings_send_telemetry_feedback(Sentiment::Like);
+        s.settings_on_net_reply(
+            "settings:telemetry:0:feedback#h0",
+            false,
+            None,
+            Some("The note must be at most 2000 characters".into()),
+        );
+        assert!(!s.settings.telemetry.sending_feedback);
+        assert_eq!(
+            s.settings.telemetry.feedback_status.as_deref(),
+            Some("The note must be at most 2000 characters")
+        );
+        assert_eq!(s.settings.telemetry.note.text, "Keep on failure");
+    }
+
+    #[test]
+    fn usage_plan_settings_follow_the_host_and_save_only_pinned_drafts() {
+        use patterm_protocol::usage::UsagePlanSettings;
+        use super::usage::{usage_read_command, usage_save_command};
+
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Usage;
+        s.settings.usage.reset();
+        s.settings.error = None;
+
+        // Local read: no ?host=, fenced to this host choice.
+        match usage_read_command(&s.settings.host) {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(id, "settings:usage_plans#h0");
+                assert_eq!(path, "/api/settings/usage-plans");
+            }
+            other => panic!("expected GET, got {other:?}"),
+        }
+        s.settings_read_usage_plans();
+        s.settings_on_net_reply(
+            "settings:usage_plans#h0",
+            true,
+            Some(json!({
+                "currency": "gbp",
+                "usdRate": 0.764,
+                "plans": { "claude": 90.0, "codex": null, "agy": 12.5 },
+                "runawayAlerts": false
+            })),
+            None,
+        );
+        let u = &s.settings.usage;
+        assert!(u.loaded && !u.runaway_alerts);
+        assert_eq!((u.currency.text.as_str(), u.usd_rate.text.as_str()), ("GBP", "0.764"));
+        assert_eq!(
+            (u.claude.text.as_str(), u.codex.text.as_str(), u.agy.text.as_str()),
+            ("90", "", "12.5")
+        );
+        let body = u.draft().expect("valid loaded draft");
+        assert_eq!(body.currency, "GBP");
+        assert_eq!(body.plans.claude, Some(90.0));
+        assert_eq!(body.plans.agy, Some(12.5));
+        match usage_save_command(
+            &s.settings.host,
+            "/api/settings/usage-plans".into(),
+            &body,
+        ) {
+            NetCommand::HttpPut { id, path, body: Some(v) } => {
+                assert_eq!(id, "settings:usage_plans_save#h0");
+                assert_eq!(path, "/api/settings/usage-plans");
+                assert_eq!(v["currency"], json!("GBP"));
+                assert_eq!(v["plans"]["claude"], json!(90.0));
+                assert_eq!(v["runawayAlerts"], json!(false));
+            }
+            other => panic!("expected PUT, got {other:?}"),
+        }
+
+        // A valid edit debounces and blurs flush; a newer edit while the save is
+        // in flight waits for its reply and is then sent, never replayed on error.
+        s.settings.usage.claude = TextEdit::new("95");
+        s.settings_usage_edited_at(10.0);
+        assert!(s.settings.usage.has_unsaved_edits());
+        s.settings_usage_flush_typing();
+        assert!(s.settings.usage.has_unsaved_edits(), "first save in flight");
+        s.settings.usage.currency = TextEdit::new("eur");
+        s.settings_usage_edited_at(11.0);
+        assert_eq!(s.settings.usage.draft().unwrap().currency, "EUR");
+        s.usage.loaded_days = Some(30);
+        s.settings_on_net_reply(
+            "settings:usage_plans_save#h0",
+            true,
+            Some(json!(UsagePlanSettings::default())),
+            None,
+        );
+        assert_eq!(s.usage.loaded_days, None, "plan settings invalidate usage");
+        assert_eq!(
+            s.shell.feedback.as_ref().map(|(f, _)| matches!(f, crate::state::shell::Feedback::Saved)),
+            Some(true)
+        );
+        assert!(s.settings.usage.has_unsaved_edits(), "newer draft waits");
+        s.settings_usage_flush_typing();
+        s.settings_on_net_reply(
+            "settings:usage_plans_save#h0",
+            false,
+            None,
+            Some("Invalid plan price".into()),
+        );
+        assert!(!s.settings.usage.has_unsaved_edits(), "failure is not retried");
+        assert_eq!(s.settings.error.as_deref(), Some("Invalid plan price"));
+
+        // A pending edit is dropped with the page on a host switch; stale replies
+        // from the old host never land, and Usage follows the chosen peer.
+        s.settings.error = None;
+        s.settings.usage.claude = TextEdit::new("100");
+        s.settings_usage_edited_at(12.0);
+        let old_read = s.settings.host.fence("settings:usage_plans");
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert_eq!(s.settings.section, SettingsSection::Usage);
+        assert!(!s.settings.usage.loaded && !s.settings.usage.has_unsaved_edits());
+        assert!(s.settings.usage.currency.text.is_empty());
+        s.settings_on_net_reply(
+            &old_read,
+            true,
+            Some(json!(UsagePlanSettings::default())),
+            None,
+        );
+        assert!(!s.settings.usage.loaded, "old host's read is dropped");
+        let remote_read = s.settings.host.fence("settings:usage_plans");
+        assert_eq!(remote_read, "settings:usage_plans#h1");
+        s.settings_on_net_reply(
+            &remote_read,
+            true,
+            Some(json!({
+                "currency": "EUR",
+                "usdRate": 1.25,
+                "plans": { "claude": 120.0, "codex": null, "agy": null },
+                "runawayAlerts": true
+            })),
+            None,
+        );
+        assert_eq!(s.settings.usage.currency.text, "EUR");
+        assert_eq!(s.settings.usage.usd_rate.text, "1.25");
+        let pin = s.settings.host.pin();
+        let path = s
+            .host_write_path(
+                HostList::Connected,
+                &s.settings.host,
+                &pin,
+                "/api/settings/usage-plans",
+            )
+            .expect("connected peer write path");
+        assert_eq!(path, "/api/settings/usage-plans?host=mac-studio");
+        match usage_save_command(
+            &s.settings.host,
+            path,
+            &s.settings.usage.draft().unwrap(),
+        ) {
+            NetCommand::HttpPut { id, path, .. } => {
+                assert_eq!(id, "settings:usage_plans_save#h1");
+                assert_eq!(path, "/api/settings/usage-plans?host=mac-studio");
+            }
+            other => panic!("expected paired PUT, got {other:?}"),
+        }
+        s.settings.usage.codex = TextEdit::new("200");
+        s.settings_usage_edited_at(13.0);
+        s.settings_usage_flush_typing();
+        let old_save = s.settings.host.fence("settings:usage_plans_save");
+        s.settings_choose_host(None);
+        assert!(!s.settings.usage.loaded && !s.settings.usage.has_unsaved_edits());
+        s.settings_on_net_reply(
+            &old_save,
+            true,
+            Some(json!(UsagePlanSettings::default())),
+            None,
+        );
+        assert!(!s.settings.usage.has_unsaved_edits(), "old host save dropped");
+
+        // An offline paired host refuses the alert toggle without falling back
+        // here; a reconnect resets drafts and drops the old read.
+        s.settings_choose_host(Some("travel-laptop".into()));
+        let off_read = s.settings.host.fence("settings:usage_plans");
+        s.settings_on_net_reply(
+            &off_read,
+            true,
+            Some(json!(UsagePlanSettings::default())),
+            None,
+        );
+        let before = s.settings.usage.runaway_alerts;
+        s.settings_usage_toggle_alerts();
+        assert_eq!(s.settings.usage.runaway_alerts, before);
+        let error = s.settings.error.as_deref().unwrap_or_default();
+        assert!(error.contains("travel-laptop isn't connected"), "{error}");
+
+        s.settings.error = None;
+        s.settings.usage.claude = TextEdit::new("130");
+        s.settings_usage_edited_at(30.0);
+        s.settings_on_connected();
+        assert!(!s.settings.usage.loaded && !s.settings.usage.has_unsaved_edits());
+        assert_eq!(s.settings.host.selected(), Some("travel-laptop"));
+        s.settings_on_net_reply(
+            "settings:usage_plans#h3",
+            true,
+            Some(json!(UsagePlanSettings::default())),
+            None,
+        );
+        assert!(!s.settings.usage.loaded, "reply from before reconnect dropped");
+
+        // Draft guards match the protocol: currency uppercased/trimmed, prices
+        // empty or 0..=100000, rate positive.
+        let mut u = usage::UsagePlanUiState::default();
+        let defaults = UsagePlanSettings::default();
+        u.loaded_from(&defaults);
+        u.currency = TextEdit::new(" eur ");
+        u.claude = TextEdit::new("");
+        u.usd_rate = TextEdit::new("1.1");
+        let draft = u.draft().expect("valid partial plans");
+        assert_eq!(draft.currency, "EUR");
+        assert_eq!(draft.plans.claude, None);
+        u.claude = TextEdit::new("100001");
+        assert!(u.draft().is_none());
+        u.claude = TextEdit::new("90");
+        u.usd_rate = TextEdit::new("0");
+        assert!(u.draft().is_none());
+        u.usd_rate = TextEdit::new("1.1");
+        u.currency = TextEdit::new("EU");
+        assert!(u.draft().is_none());
+    }
+
+    #[test]
+    fn hosts_access_commands_and_workflows_are_fenced_pinned_and_reset() {
+        use crate::state::settings::access::{self, AccessOp};
+
+        match access::rename_command("settings:access:1#h0".into(), "desk") {
+            NetCommand::HttpPut { id, path, body } => {
+                assert_eq!(id, "settings:access:1#h0");
+                assert_eq!(path, "/api/hosts/name");
+                assert_eq!(body, Some(json!({ "name": "desk" })));
+            }
+            other => panic!("expected PUT, got {other:?}"),
+        }
+        match access::pair_command("id".into(), "https://other.ts.net", "ABCD-EFGH") {
+            NetCommand::HttpPost { path, body, .. } => {
+                assert_eq!(path, "/api/hosts/pair");
+                assert_eq!(body, Some(json!({ "url": "https://other.ts.net", "code": "ABCD-EFGH" })));
+            }
+            other => panic!("expected pair POST, got {other:?}"),
+        }
+        match access::create_code_command("id".into()) {
+            NetCommand::HttpPost { path, body, .. } => {
+                assert_eq!(path, "/api/hosts/pairing-code");
+                assert_eq!(body, None);
+            }
+            other => panic!("expected code POST, got {other:?}"),
+        }
+        match access::cancel_code_command("id".into()) {
+            NetCommand::HttpDelete { path, .. } => assert_eq!(path, "/api/hosts/pairing-code"),
+            other => panic!("expected code DELETE, got {other:?}"),
+        }
+        match access::load_session_command("id".into()) {
+            NetCommand::HttpGet { path, .. } => assert_eq!(path, "/api/session"),
+            other => panic!("expected session GET, got {other:?}"),
+        }
+        match access::load_remote_command("id".into()) {
+            NetCommand::HttpGet { path, .. } => assert_eq!(path, "/api/access/remote"),
+            other => panic!("expected remote GET, got {other:?}"),
+        }
+
+        let mut s = live_connected();
+        let demo = AppState::demo();
+        s.settings = demo.settings;
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Hosts;
+        s.settings.access.host_name = TextEdit::new("desk");
+        s.access_save_name();
+        assert_eq!(s.settings.access.pending.len(), 1);
+        let (seq, pending) = s.settings.access.pending.iter().next().unwrap();
+        assert!(matches!(pending.op, AccessOp::RenameHost));
+        assert!(pending.pin.host.is_none());
+        let first_id = s.settings.host.fence(&format!("settings:access:{seq}"));
+
+        // A host switch drops the pending edit and its late rename reply.
+        let mut renamed = s.settings.hosts.clone().unwrap();
+        renamed.identity.name = "desk".into();
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.access.pending.is_empty());
+        assert!(s.settings.access.host_name.text.is_empty());
+        s.settings_on_net_reply(&first_id, true, Some(serde_json::to_value(&renamed).unwrap()), None);
+        assert_eq!(s.settings.hosts.as_ref().unwrap().identity.name, "workstation");
+
+        // A fresh edit on this host applies by host_id, then a failed edit stays typed.
+        s.settings_choose_host(None);
+        s.settings.access.host_name = TextEdit::new("desk");
+        s.access_save_name();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&id, true, Some(serde_json::to_value(&renamed).unwrap()), None);
+        assert!(s.settings.access.pending.is_empty());
+        assert_eq!(s.settings.hosts.as_ref().unwrap().identity.name, "desk");
+        assert_eq!(s.settings.access.host_name.text, "desk");
+
+        s.settings.access.host_name = TextEdit::new("Bad Name");
+        s.access_save_name();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&id, false, None, Some("Host names use 1–32 lowercase letters".into()));
+        assert!(s.settings.access.host_name_error.as_deref().unwrap().contains("Host names"));
+        assert_eq!(s.settings.access.host_name.text, "Bad Name");
+
+        // An offline app never queues a write, and auth/disconnect clears every typed secret.
+        s.conn = ConnState::Disconnected;
+        s.settings.access.host_name = TextEdit::new("another");
+        s.access_save_name();
+        assert!(s.settings.access.pending.is_empty());
+        assert!(s.settings.access.host_name_error.is_some());
+        s.settings.access.editing_password = true;
+        s.settings.access.current_password = TextEdit::new("secret-current");
+        s.settings.access.new_password = TextEdit::new("secret-new");
+        s.settings.access.pair_url = TextEdit::new("https://secret.example");
+        s.mcp_on_disconnect();
+        assert!(s.settings.remote.is_none());
+        assert!(s.settings.access.host_name.text.is_empty());
+        assert!(!s.settings.access.editing_password);
+        assert!(s.settings.access.current_password.text.is_empty());
+        assert!(s.settings.access.new_password.text.is_empty());
+        assert!(s.settings.access.pair_url.text.is_empty());
+
+        // The same stale reply cannot revive the edit in a live connection.
+        s.conn = ConnState::Live;
+        let mut stale = renamed.clone();
+        stale.identity.name = "stale".into();
+        s.settings_on_net_reply(&id, true, Some(serde_json::to_value(&stale).unwrap()), None);
+        assert_eq!(s.settings.hosts.as_ref().unwrap().identity.name, "desk");
+        assert!(s.settings.access.host_name.text.is_empty());
+    }
+
+    #[test]
+    fn hosts_pairing_code_pair_and_local_assistant_are_fenced() {
+        use crate::state::settings::access;
+        use patterm_protocol::hosts::{PeerDirection, PeerLinkState, PeerLinkStatus, PeerHost};
+        let mut s = live_connected();
+        let demo = AppState::demo();
+        s.settings = demo.settings;
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::Hosts;
+
+        s.access_show_pairing_code();
+        assert!(s.settings.access.code_pending);
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        let expires = jiff::Timestamp::now().as_millisecond() + 600_000;
+        let expires_at = jiff::Timestamp::from_millisecond(expires).unwrap().to_string();
+        s.settings_on_net_reply(
+            &id,
+            true,
+            Some(json!({ "code": "WXYZ-2345", "expires_at": expires_at })),
+            None,
+        );
+        assert!(!s.settings.access.code_pending);
+        assert!(s.settings.access.pending.is_empty());
+        let code = s.settings.access.code.clone().expect("pairing code");
+        assert_eq!(code.code, "WXYZ-2345");
+        assert!(access::minutes_left(&code, code.expires_ms) >= 1);
+        assert_eq!(access::minutes_left(&code, code.expires_ms + 10), 1);
+        s.access_hide_code();
+        assert!(s.settings.access.code.is_none());
+        assert!(s.settings.access.pending.is_empty());
+
+        // Pair failure stays in the form and can be retried; a later success closes it.
+        s.access_open_pairing();
+        s.settings.access.pair_url = TextEdit::new("https://other.ts.net");
+        s.settings.access.pair_code = TextEdit::new("ABCD-EFGH");
+        s.access_pair();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let first = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&first, false, None, Some("The pairing code is incorrect.".into()));
+        assert_eq!(s.settings.access.pair_error.as_deref(), Some("The pairing code is incorrect."));
+        assert!(s.settings.access.pairing_open);
+        assert!(s.settings.access.pending.is_empty());
+
+        s.settings.access.code = Some(access::PairingCodeState {
+            code: "ABCD-EFGH".into(),
+            expires_at: expires_at.clone(),
+            expires_ms: expires,
+        });
+        s.settings.access.pair_error = None;
+        s.settings.access.pair_url = TextEdit::new("https://other.ts.net");
+        s.settings.access.pair_code = TextEdit::new("ABCD-EFGH");
+        s.access_pair();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let second = s.settings.host.fence(&format!("settings:access:{seq}"));
+        let mut paired = s.settings.hosts.clone().unwrap();
+        paired.peers.push(PeerHost {
+            host_id: "host_new".into(),
+            name: "new-box".into(),
+            direction: PeerDirection::Outbound,
+            url: Some("https://other.ts.net".into()),
+            grant_id: None,
+            show_agents: true,
+            created_at: "2026-12-16T00:00:00Z".into(),
+            last_connected_at: None,
+            last_error: None,
+            link: PeerLinkStatus { state: PeerLinkState::Connecting, error: None, since: "2026-12-16T00:00:00Z".into() },
+            projects: Vec::new(),
+        });
+        s.settings_on_net_reply(&second, true, Some(serde_json::to_value(&paired).unwrap()), None);
+        assert!(!s.settings.access.pairing_pending && !s.settings.access.pairing_open);
+        assert!(s.settings.access.pair_url.text.is_empty() && s.settings.access.pair_code.text.is_empty());
+        assert!(s.settings.access.pair_error.is_none() && s.settings.access.pending.is_empty());
+        assert!(s.settings.access.code.is_none(), "a new paired host hides the code");
+        assert!(s.settings.hosts.as_ref().unwrap().peers.iter().any(|peer| peer.host_id == "host_new"));
+
+        // Local assistant optimistically saves the full bot list and reverts on failure.
+        let assistant = |s: &AppState| {
+            s.settings.bots.iter().find(|bot| bot.id == ASSISTANT_BOT_ID).unwrap().enabled
+        };
+        let before = assistant(&s);
+        s.access_toggle_local_assistant();
+        assert_eq!(assistant(&s), !before);
+        assert!(s.settings.access.assistant_pending);
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&id, false, None, Some("Revision conflict".into()));
+        assert_eq!(assistant(&s), before);
+        assert_eq!(s.settings.access.assistant_error.as_deref(), Some("Revision conflict"));
+        assert!(!s.settings.access.assistant_pending && s.settings.access.pending.is_empty());
+
+        s.access_toggle_local_assistant();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        let saved = json!({
+            "bots": s.settings.bots,
+            "userName": null,
+            "revision": "rev2",
+        });
+        s.settings_on_net_reply(&id, true, Some(saved), None);
+        assert_eq!(s.settings.bots_revision.as_deref(), Some("rev2"));
+        assert_eq!(assistant(&s), !before);
+        assert!(!s.settings.access.assistant_pending && s.settings.access.assistant_error.is_none());
+
+        // Switching host forgets a pending assistant save and ignores its late reply.
+        s.access_toggle_local_assistant();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let late = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.access.pending.is_empty() && !s.settings.access.assistant_pending);
+        assert!(s.settings.bots.is_empty(), "local bots cleared on host switch");
+        s.settings_on_net_reply(&late, true, Some(json!({ "bots": [], "userName": null, "revision": "old" })), None);
+        assert!(s.settings.bots.is_empty());
+        assert_ne!(s.settings.bots_revision.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn remote_access_draft_apply_password_and_signout_are_pinned() {
+        use crate::state::settings::access::{
+            self, AccessOp, RemoteDraft, SessionState, draft_changed, leaves_host,
+        };
+        use patterm_protocol::remote::RemoteAccess;
+        use patterm_protocol::session::PasswordChange;
+
+        let mut s = live_connected();
+        let demo = AppState::demo();
+        s.settings = demo.settings;
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::RemoteAccess;
+        let original = s.settings.remote.clone().unwrap();
+        assert!(!draft_changed(&original, &RemoteDraft::from_view(&original)));
+        assert_eq!(s.settings.access.session.as_ref().unwrap().password_set, true);
+        assert_eq!(s.settings.access.nav_hint(Some(&original)), Some("Tailscale"));
+
+        let tailscale = RemoteDraft {
+            mode: patterm_protocol::remote::RemoteAccessMode::Tailscale,
+            bind: None,
+            owner_login: None,
+        };
+        assert!(leaves_host("desk.example", &tailscale) && !leaves_host("box.ts.net", &tailscale));
+
+        // Draft changes and network applicability follow the server view and session.
+        let view = s.settings.remote.clone().unwrap();
+        s.access_set_remote_mode(patterm_protocol::remote::RemoteAccessMode::Network);
+        let draft = &s.settings.access.draft;
+        assert!(draft_changed(&view, draft));
+        assert!(!draft_changed(&view, &RemoteDraft::from_view(&view)));
+        assert_eq!(draft.mode, patterm_protocol::remote::RemoteAccessMode::Network);
+        assert!(!s.settings.access.remote_applicable(Some(&view)));
+        s.access_pick_remote_bind("192.0.2.1");
+        assert!(s.settings.access.draft.bind.is_none(), "unknown address ignored");
+        s.access_pick_remote_bind("100.64.0.7");
+        assert_eq!(s.settings.access.draft.bind.as_deref(), Some("100.64.0.7"));
+        assert!(s.settings.access.remote_applicable(Some(&view)));
+        s.settings.access.session.as_mut().unwrap().password_set = false;
+        assert!(!s.settings.access.remote_applicable(Some(&view)), "network needs a password");
+        s.settings.access.session.as_mut().unwrap().password_set = true;
+        let with_bind = s.settings.access.draft.clone();
+        assert!(leaves_host("192.0.2.4", &with_bind));
+        assert!(!leaves_host("100.64.0.7", &with_bind));
+        let mut other_net = with_bind;
+        other_net.bind = Some("192.0.2.4".into());
+        assert!(leaves_host("192.0.2.5", &other_net));
+
+        // Apply failure keeps the draft; success resets it and shows the restart notice.
+        s.access_apply_remote();
+        assert!(s.settings.access.applying_remote);
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let first = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&first, false, None, Some("Choose one of this machine's addresses".into()));
+        assert_eq!(s.settings.access.remote_error.as_deref(), Some("Choose one of this machine's addresses"));
+        assert!(!s.settings.access.applying_remote && s.settings.access.pending.is_empty());
+        assert_eq!(s.settings.access.draft.bind.as_deref(), Some("100.64.0.7"));
+
+        s.access_apply_remote();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let second = s.settings.host.fence(&format!("settings:access:{seq}"));
+        let mut saved_view = view.clone();
+        saved_view.saved = Some(RemoteAccess {
+            mode: patterm_protocol::remote::RemoteAccessMode::Network,
+            bind: Some("100.64.0.7".into()),
+            owner_login: None,
+        });
+        let mut saved_json = serde_json::to_value(&saved_view).unwrap();
+        saved_json["restarting"] = json!(true);
+        s.settings_on_net_reply(&second, true, Some(saved_json), None);
+        assert!(s.settings.access.applying_remote == false && s.settings.access.pending.is_empty());
+        assert!(s.settings.access.remote_error.is_none());
+        assert!(s.settings.access.remote_notice.as_deref().unwrap().contains("Restarting"));
+        assert_eq!(s.settings.access.draft.mode, patterm_protocol::remote::RemoteAccessMode::Network);
+        assert_eq!(s.settings.remote.as_ref().unwrap().saved.as_ref().unwrap().bind.as_deref(), Some("100.64.0.7"));
+
+        // A background remote refresh keeps a dirty mode draft.
+        s.access_set_remote_mode(patterm_protocol::remote::RemoteAccessMode::Local);
+        s.access_reload_remote();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let refresh = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&refresh, true, Some(serde_json::to_value(&view).unwrap()), None);
+        assert_eq!(s.settings.access.draft.mode, patterm_protocol::remote::RemoteAccessMode::Local);
+
+        // A host switch clears pending apply and remote editor state.
+        s.access_apply_remote();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let stale = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.access.pending.is_empty() && !s.settings.access.applying_remote);
+        assert!(s.settings.access.session.is_none() && s.settings.access.remote_notice.is_none());
+        assert!(s.settings.remote.is_none(), "a host switch drops the local access view");
+        let mut late_view = view.clone();
+        late_view.saved = Some(RemoteAccess {
+            mode: patterm_protocol::remote::RemoteAccessMode::Local,
+            bind: None,
+            owner_login: None,
+        });
+        s.settings_on_net_reply(&stale, true, Some(serde_json::to_value(&late_view).unwrap()), None);
+        assert!(s.settings.remote.is_none());
+        s.settings_choose_host(None);
+        s.settings.remote = Some(view.clone());
+        s.settings.access.session = Some(SessionState { password_set: true, signed_in: true, tailnet: true });
+
+        // Password mismatch is caught locally; the request id never carries a secret.
+        match access::change_password_command(
+            "settings:access:9#h0".into(),
+            &PasswordChange { current: Some("old-secret".into()), password: None },
+        ) {
+            NetCommand::HttpPost { path, body, .. } => {
+                assert_eq!(path, "/api/access/password");
+                assert_eq!(body, Some(json!({ "current": "old-secret", "password": null })));
+            }
+            other => panic!("expected password POST, got {other:?}"),
+        }
+        s.access_start_password_edit();
+        s.settings.access.new_password = TextEdit::new("first-password");
+        s.settings.access.repeat_password = TextEdit::new("second-password");
+        s.access_save_password();
+        assert_eq!(s.settings.access.password_error.as_deref(), Some("The new passwords are different"));
+        assert!(s.settings.access.pending.is_empty());
+
+        s.settings.access.current_password = TextEdit::new("old-secret");
+        s.settings.access.repeat_password = TextEdit::new("first-password");
+        s.access_save_password();
+        assert!(s.settings.access.password_pending);
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        assert!(!id.contains("old-secret") && !id.contains("first-password"));
+        let pending = &s.settings.access.pending[&seq];
+        assert_eq!(pending.op, AccessOp::ChangePassword);
+        assert!(pending.pin.host.is_none());
+        s.settings_on_net_reply(&id, false, None, Some("The current password is wrong".into()));
+        assert_eq!(s.settings.access.password_error.as_deref(), Some("The current password is wrong"));
+        assert!(s.settings.access.editing_password && !s.settings.access.password_pending);
+        assert_eq!(s.settings.access.current_password.text, "old-secret");
+
+        s.access_save_password();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&id, true, Some(json!({ "password_set": true })), None);
+        assert!(!s.settings.access.editing_password && s.settings.access.password_error.is_none());
+        assert!(s.settings.access.current_password.text.is_empty());
+        assert!(s.settings.access.new_password.text.is_empty());
+        assert!(s.settings.access.repeat_password.text.is_empty());
+        assert!(s.settings.access.password_set());
+        assert!(s.settings.remote.as_ref().unwrap().password_set);
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        assert!(matches!(s.settings.access.pending[&seq].op, AccessOp::LoadSession));
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&id, true, Some(json!({ "password_set": true, "signed_in": true, "tailnet": true })), None);
+        assert!(s.settings.access.pending.is_empty());
+
+        // Removing needs the current password and signs out the browser.
+        s.access_start_password_remove();
+        s.settings.access.current_password = TextEdit::new("first-password");
+        s.access_save_password();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        let body = match access::change_password_command("id".into(), &PasswordChange {
+            current: Some("first-password".into()),
+            password: None,
+        }) {
+            NetCommand::HttpPost { body, .. } => body,
+            other => panic!("expected password POST, got {other:?}"),
+        };
+        assert_eq!(body, Some(json!({ "current": "first-password", "password": null })));
+        s.settings_on_net_reply(&id, true, Some(json!({ "password_set": false })), None);
+        assert!(!s.settings.access.password_set());
+        assert!(!s.settings.remote.as_ref().unwrap().password_set);
+        assert!(s.settings.access.current_password.text.is_empty());
+
+        // Switching host or leaving while editing clears typed secrets and pending replies.
+        s.access_start_password_edit();
+        s.settings.access.new_password = TextEdit::new("typed-secret");
+        s.access_save_password();
+        assert!(!s.settings.access.pending.is_empty());
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.access.pending.is_empty());
+        assert!(s.settings.access.new_password.text.is_empty() && !s.settings.access.editing_password);
+
+        // Signing out clears every secret/editor and returns to the sign-in gate.
+        s.settings_choose_host(None);
+        s.settings.access.session = Some(SessionState { password_set: true, signed_in: true, tailnet: true });
+        s.access_start_password_edit();
+        s.settings.access.new_password = TextEdit::new("another-secret");
+        s.access_sign_out();
+        assert!(s.settings.access.signing_out);
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&id, true, Some(json!({ "signed_in": false })), None);
+        assert!(s.show_sign_in() && s.conn == ConnState::AuthRequired);
+        assert!(s.settings.access.session.is_none() && s.settings.remote.is_none());
+        assert!(!s.settings.access.editing_password);
+        assert!(s.settings.access.new_password.text.is_empty());
+        assert!(s.settings.access.pending.is_empty());
+        assert!(!s.settings.loaded);
+    }
+
+    #[test]
+    fn remote_access_loads_are_fenced_and_dirty_drafts_survive_background_refresh() {
+        use crate::state::settings::access::{AccessOp, RemoteDraft};
+        use patterm_protocol::remote::{RemoteAccess, RemoteAccessMode};
+        let mut s = live_connected();
+        let demo = AppState::demo();
+        s.settings = demo.settings;
+        s.settings.loaded = false;
+        s.tab = Tab::Conversation;
+        s.open_settings(SettingsSection::RemoteAccess);
+        let ops: Vec<AccessOp> = s.settings.access.pending.values().map(|p| p.op.clone()).collect();
+        assert_eq!(ops.iter().filter(|op| matches!(op, AccessOp::LoadSession)).count(), 1);
+        assert_eq!(ops.iter().filter(|op| matches!(op, AccessOp::LoadRemote { .. })).count(), 1);
+        assert_eq!(ops.len(), 2);
+
+        let mut view = s.settings.remote.clone().unwrap();
+        view.saved = Some(RemoteAccess {
+            mode: RemoteAccessMode::Local,
+            bind: None,
+            owner_login: None,
+        });
+        let seq = *s
+            .settings
+            .access
+            .pending
+            .iter()
+            .find_map(|(seq, pending)| matches!(pending.op, AccessOp::LoadRemote { .. }).then_some(seq))
+            .unwrap();
+        let remote_id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        let seq = *s
+            .settings
+            .access
+            .pending
+            .iter()
+            .find_map(|(seq, pending)| matches!(pending.op, AccessOp::LoadSession).then_some(seq))
+            .unwrap();
+        let session_id = s.settings.host.fence(&format!("settings:access:{seq}"));
+
+        s.settings_on_net_reply(&remote_id, true, Some(serde_json::to_value(&view).unwrap()), None);
+        assert_eq!(s.settings.access.draft.mode, RemoteAccessMode::Local);
+        assert!(s.settings.access.session.is_none());
+
+        // A host switch (or leaving Settings) drops the session load so no first-session
+        // password state can paint a later page.
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.access.pending.is_empty());
+        s.tab = Tab::Conversation;
+        s.settings_left_behind();
+        s.settings_on_net_reply(&session_id, true, Some(json!({ "password_set": true, "signed_in": true, "tailnet": true })), None);
+        assert!(s.settings.access.session.is_none());
+
+        // Settle the initial reads on entering Remote access.
+        s.open_settings(SettingsSection::RemoteAccess);
+        let pending: Vec<(u64, AccessOp)> = s
+            .settings
+            .access
+            .pending
+            .iter()
+            .map(|(seq, pending)| (*seq, pending.op.clone()))
+            .collect();
+        assert_eq!(pending.len(), 2);
+        for (seq, op) in pending {
+            let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+            let result = match op {
+                AccessOp::LoadRemote { .. } => serde_json::to_value(&view).unwrap(),
+                AccessOp::LoadSession => json!({ "password_set": true, "signed_in": true, "tailnet": true }),
+                other => panic!("unexpected access load {other:?}"),
+            };
+            s.settings_on_net_reply(&id, true, Some(result), None);
+        }
+        assert_eq!(s.settings.access.draft.mode, RemoteAccessMode::Local);
+        assert!(s.settings.access.session.is_some());
+
+        // Background remote refresh keeps a dirty draft; a clean draft follows the server.
+        s.settings.access.draft = RemoteDraft {
+            mode: RemoteAccessMode::Network,
+            bind: Some("100.64.0.7".into()),
+            owner_login: None,
+        };
+        s.access_reload_remote();
+        let seq = *s.settings.access.pending.keys().next().unwrap();
+        let id = s.settings.host.fence(&format!("settings:access:{seq}"));
+        s.settings_on_net_reply(&id, true, Some(serde_json::to_value(&view).unwrap()), None);
+        assert_eq!(s.settings.access.draft.mode, RemoteAccessMode::Network);
+        assert_eq!(s.settings.access.draft.bind.as_deref(), Some("100.64.0.7"));
+
+        // Leaving Settings clears typed passwords and the dirty draft/reset state.
+        s.settings.access.session = Some(crate::state::settings::access::SessionState {
+            password_set: true,
+            signed_in: true,
+            tailnet: true,
+        });
+        s.access_start_password_edit();
+        s.settings.access.current_password = TextEdit::new("secret");
+        s.settings.access.new_password = TextEdit::new("newsecret");
+        s.tab = Tab::Conversation;
+        assert!(s.settings_left_behind());
+        assert!(s.settings.access.current_password.text.is_empty());
+        assert!(s.settings.access.new_password.text.is_empty());
+        assert!(s.settings.access.draft == s.settings.access.baseline);
+        assert!(s.settings.access.pending.is_empty());
+    }
+
+    #[test]
+    fn bots_editor_validates_every_field_offline_and_queues_no_secret() {
+        let mut s = AppState::demo();
+        s.open_settings(SettingsSection::Bots);
+        assert_eq!(s.settings.section, SettingsSection::Bots);
+
+        // Add bot dialog: name/harness validation, default profile, all fields.
+        s.settings_add_bot();
+        assert!(s.settings.bots_ui.add.is_some());
+        s.settings_bot_create();
+        assert_eq!(
+            s.settings.bots_ui.add.as_ref().unwrap().error.as_deref(),
+            Some("Give the bot a name.")
+        );
+        s.settings.bots_ui.add.as_mut().unwrap().name = TextEdit::new("Scout");
+        s.settings_bot_create();
+        assert_eq!(
+            s.settings.bots_ui.add.as_ref().unwrap().error.as_deref(),
+            Some("A bot named 'Scout' already exists.")
+        );
+        s.settings.bots_ui.add.as_mut().unwrap().name = TextEdit::new("Nova");
+        s.settings_add_bot_choose_harness(HarnessId::Claude);
+        s.settings_bot_create();
+        assert!(s.settings.bots_ui.add.is_none());
+        assert_eq!(s.settings.bots.len(), 4);
+        let nova = s.settings.bots.last().unwrap().clone();
+        assert!(nova.id.starts_with("bot_"));
+        assert_eq!(nova.name, "Nova");
+        assert_eq!(nova.harness, HarnessId::Claude);
+        assert_eq!(nova.model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(nova.reasoning.as_deref(), Some("high"));
+        assert_eq!(nova.purview, BotPurview::None);
+        assert!(nova.enabled && nova.memory);
+        assert_eq!(nova.memory_budget_tokens, 4000);
+        assert!(!nova.voice.enabled && nova.voice.voice.is_none());
+        assert_eq!(nova.voice.profile, Default::default());
+        assert_eq!(nova.voice.acknowledgements, Default::default());
+        assert!(!nova.discord.enabled && nova.discord.allowed_user_ids.is_empty());
+        assert!(!nova.digests && !nova.focus && !nova.requests && !nova.pinned);
+        assert_eq!(s.settings.bot_editor.as_ref().unwrap().bot_id, nova.id);
+
+        // Profile: name/about/pin validation and save.
+        s.settings.bot_editor.as_mut().unwrap().name = TextEdit::new("   ");
+        s.settings_bot_save_name();
+        assert_eq!(
+            s.settings.bot_editor.as_ref().unwrap().name_error.as_deref(),
+            Some("Give the bot a name.")
+        );
+        s.settings.bot_editor.as_mut().unwrap().name = TextEdit::new("Nova Prime");
+        s.settings_bot_save_name();
+        assert!(s.settings.bot_editor.as_ref().unwrap().name_error.is_none());
+        let id = nova.id.clone();
+        assert_eq!(s.settings.bots.iter().find(|b| b.id == id).unwrap().name, "Nova Prime");
+        s.settings.bot_editor.as_mut().unwrap().about = TextEdit::new("Looks after deploys.");
+        s.settings_bot_save_about();
+        assert_eq!(
+            s.settings.bots.iter().find(|b| b.id == id).unwrap().instructions,
+            "Looks after deploys."
+        );
+        s.settings_bot_toggle_pinned(&id);
+        assert!(s.settings.bots.iter().find(|b| b.id == id).unwrap().pinned);
+
+        // Avatar: kinds, palette emoji, custom emoji validation, picture and look.
+        s.settings_bot_choose_avatar_kind(BotAvatarKind::Emoji);
+        let bot = |s: &AppState| s.settings.bots.iter().find(|b| b.id == id).unwrap().clone();
+        assert_eq!(bot(&s).avatar.kind, BotAvatarKind::Emoji);
+        assert_eq!(bot(&s).avatar.emoji.as_deref(), Some("🦊"));
+        s.settings_bot_pick_avatar_emoji("🦉");
+        assert_eq!(bot(&s).avatar.emoji.as_deref(), Some("🦉"));
+        s.settings.bot_editor.as_mut().unwrap().custom_emoji = TextEdit::new("not emoji");
+        s.settings_bot_custom_emoji_changed();
+        assert_eq!(bot(&s).avatar.emoji.as_deref(), Some("🦉"));
+        s.settings.bot_editor.as_mut().unwrap().custom_emoji = TextEdit::new("👩‍👩‍👧‍👦");
+        s.settings_bot_custom_emoji_changed();
+        assert_eq!(bot(&s).avatar.emoji.as_deref(), Some("👩‍👩‍👧‍👦"));
+        s.settings_bot_choose_avatar_kind(BotAvatarKind::Picture);
+        assert_eq!(
+            bot(&s).avatar.kind,
+            BotAvatarKind::Emoji,
+            "choosing Picture without a picture waits to save"
+        );
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+        s.settings_bot_set_picture(Some("not-an-image".into()));
+        assert!(s.settings.bot_editor.as_ref().unwrap().avatar_error.is_some());
+        s.settings_bot_set_picture(Some(png.into()));
+        assert_eq!(bot(&s).avatar.kind, BotAvatarKind::Picture);
+        assert_eq!(bot(&s).avatar.picture.as_deref(), Some(png));
+        assert!(s.settings.bot_editor.as_ref().unwrap().avatar_error.is_none());
+        s.settings_bot_choose_avatar_kind(BotAvatarKind::Face);
+        assert_eq!(bot(&s).avatar.kind, BotAvatarKind::Face);
+        s.settings_bot_update_look(|look| look.color = patterm_protocol::harnesses::FaceColor::Violet);
+        assert_eq!(
+            bot(&s).avatar.look.color,
+            patterm_protocol::harnesses::FaceColor::Violet
+        );
+        s.settings_bot_set_avatar_part(super::bots::FacePart::Hat);
+        assert_eq!(
+            s.settings.bot_editor.as_ref().unwrap().avatar_part,
+            super::bots::FacePart::Hat
+        );
+        s.settings_bot_choose_avatar_kind(BotAvatarKind::Mark);
+        assert_eq!(bot(&s).avatar.kind, BotAvatarKind::Mark);
+
+        // Model: harness, catalog choice, custom ID, reasoning, speed and profile copy.
+        s.settings_bot_choose_harness(HarnessId::Codex);
+        assert_eq!(bot(&s).harness, HarnessId::Codex);
+        assert_eq!(bot(&s).model, None);
+        assert_eq!(bot(&s).reasoning, None);
+        assert_eq!(
+            s.settings.bots_ui.restarts.get(&id).map(|r| r.need),
+            Some(super::bots::RestartNeed::Harness)
+        );
+        s.settings_bot_restart_now(&id, false);
+        assert!(
+            s.settings.bots_ui.restart(&id).is_none(),
+            "the offline demo dismisses a restart without a live process"
+        );
+        s.settings_bot_dismiss_restart(&id);
+        s.settings_bot_choose_model("gpt-5.4");
+        assert_eq!(bot(&s).model.as_deref(), Some("gpt-5.4"));
+        s.settings_bot_choose_reasoning("low");
+        assert_eq!(bot(&s).reasoning.as_deref(), Some("low"));
+        s.settings_bot_choose_speed("priority");
+        assert_eq!(bot(&s).service_tier.as_deref(), Some("priority"));
+        s.settings_bot_choose_model(super::bots::CUSTOM_MODEL);
+        assert_eq!(
+            s.settings.bot_editor.as_ref().unwrap().model_error.as_deref(),
+            Some("Enter a custom model ID.")
+        );
+        assert_eq!(bot(&s).model.as_deref(), Some("gpt-5.4"));
+        s.settings.bot_editor.as_mut().unwrap().model.custom_model = TextEdit::new("my-model");
+        s.settings_bot_save_custom_model();
+        assert_eq!(bot(&s).model.as_deref(), Some("my-model"));
+        s.settings_bot_choose_model(super::bots::DEFAULT_MODEL);
+        assert_eq!(bot(&s).model, None);
+        assert_eq!(bot(&s).reasoning, None);
+        s.settings_bot_copy_profile("preset_opus_high");
+        assert_eq!(bot(&s).harness, HarnessId::Claude);
+        assert_eq!(bot(&s).model.as_deref(), Some("claude-opus-4-6"));
+        assert_eq!(bot(&s).reasoning.as_deref(), Some("high"));
+        assert_eq!(bot(&s).service_tier, None);
+
+        // Projects: named selection waits for one project, then saves.
+        s.settings_bot_choose_purview(super::bots::BotPurviewDraft::Named);
+        assert_eq!(bot(&s).purview, BotPurview::None);
+        s.settings_bot_toggle_project("proj_patterm", true);
+        assert_eq!(
+            bot(&s).purview,
+            BotPurview::Projects {
+                project_ids: vec!["proj_patterm".into()]
+            }
+        );
+        s.settings_bot_toggle_project("proj_rune", true);
+        s.settings_bot_toggle_project("proj_patterm", false);
+        assert_eq!(
+            bot(&s).purview,
+            BotPurview::Projects {
+                project_ids: vec!["proj_rune".into()]
+            }
+        );
+        s.settings_bot_choose_purview(super::bots::BotPurviewDraft::All);
+        assert_eq!(bot(&s).purview, BotPurview::All);
+        s.settings_bot_choose_purview(super::bots::BotPurviewDraft::Named);
+        assert_eq!(
+            bot(&s).purview,
+            BotPurview::Projects {
+                project_ids: vec!["proj_rune".into()]
+            },
+            "previous named choices return when Chosen is picked again"
+        );
+        s.settings_bot_choose_purview(super::bots::BotPurviewDraft::None);
+        assert_eq!(bot(&s).purview, BotPurview::None);
+
+        // Behaviour and voice.
+        s.settings_bot_set_memory_budget("8000");
+        assert_eq!(bot(&s).memory_budget_tokens, 8000);
+        s.settings_bot_set_memory_budget("3000");
+        assert_eq!(bot(&s).memory_budget_tokens, 8000);
+        s.settings_bot_set_memory(false);
+        assert!(!bot(&s).memory);
+        s.settings_bot_set_digests(true);
+        s.settings_bot_set_focus(true);
+        s.settings_bot_set_requests(true);
+        assert!(bot(&s).digests && bot(&s).focus && bot(&s).requests);
+        s.settings_bot_set_voice_enabled(true);
+        assert!(bot(&s).voice.enabled);
+        s.settings_bot_choose_voice("cove");
+        assert_eq!(bot(&s).voice.voice, Some(patterm_protocol::bots::BotVoiceName::Cove));
+        s.settings_bot_choose_voice("missing");
+        assert_eq!(bot(&s).voice.voice, Some(patterm_protocol::bots::BotVoiceName::Cove));
+        s.settings_bot_set_voice_profile(patterm_protocol::bots::BotVoiceProfile::Patterm);
+        s.settings_bot_set_voice_acknowledgements(
+            patterm_protocol::bots::BotVoiceAcknowledgements::On,
+        );
+        assert_eq!(bot(&s).voice.profile, patterm_protocol::bots::BotVoiceProfile::Patterm);
+        assert_eq!(
+            bot(&s).voice.acknowledgements,
+            patterm_protocol::bots::BotVoiceAcknowledgements::On
+        );
+
+        // Discord: ids validation/dedupe, token draft clearing and remove confirmation.
+        s.settings_bot_set_discord_enabled(true);
+        assert!(bot(&s).discord.enabled);
+        s.settings.bot_editor.as_mut().unwrap().discord_ids =
+            TextEdit::new("123456789012345678, 234567890123456789 123456789012345678");
+        s.settings_bot_save_discord_users();
+        assert_eq!(
+            bot(&s).discord.allowed_user_ids,
+            vec!["123456789012345678", "234567890123456789"]
+        );
+        s.settings.bot_editor.as_mut().unwrap().discord_ids = TextEdit::new("12345");
+        s.settings_bot_save_discord_users();
+        assert!(
+            s.settings
+                .bot_editor
+                .as_ref()
+                .unwrap()
+                .discord_error
+                .as_deref()
+                .is_some_and(|e| e.contains("Copy User ID"))
+        );
+        assert_eq!(
+            bot(&s).discord.allowed_user_ids,
+            vec!["123456789012345678", "234567890123456789"]
+        );
+        s.settings.bot_editor.as_mut().unwrap().token = TextEdit::new("super-secret-token");
+        assert!(
+            !format!("{:?}", s.settings.bot_editor)
+                .contains("super-secret-token"),
+            "the token draft is redacted from debug output"
+        );
+        s.settings_bot_save_discord_token();
+        let ed = s.settings.bot_editor.as_ref().unwrap();
+        assert!(ed.token.text.is_empty(), "the token draft is cleared once sent");
+        assert!(ed.discord_status.as_ref().is_some_and(|st| st.token_saved));
+        assert!(!ed.discord_token_busy);
+        s.settings_bot_request_remove_discord_token();
+        assert!(s.settings.bots_ui.confirm.is_some());
+        s.settings_bot_run_confirm();
+        assert!(
+            !s.settings
+                .bot_editor
+                .as_ref()
+                .unwrap()
+                .discord_status
+                .as_ref()
+                .unwrap()
+                .token_saved
+        );
+        s.settings_bot_cancel_confirm();
+
+        // The assistant cannot be deleted or change its project reach.
+        s.settings_edit_bot("assistant");
+        s.settings_bot_request_delete("assistant");
+        assert!(s.settings.bots_ui.confirm.is_none());
+        s.settings_bot_choose_purview(super::bots::BotPurviewDraft::Named);
+        assert_eq!(
+            s.settings.bots.iter().find(|b| b.id == "assistant").unwrap().purview,
+            BotPurview::All
+        );
+        s.settings_bot_request_delete(&id);
+        assert!(s.settings.bots_ui.confirm.is_some());
+        s.settings_bot_run_confirm();
+        assert!(s.settings.bots.iter().all(|b| b.id != id));
+        assert_eq!(s.settings.bot_editor.as_ref().map(|e| e.bot_id.as_str()), Some("assistant"));
+    }
+
+    #[test]
+    fn bots_live_saves_coalesce_keep_revision_and_drop_stale_replies() {
+        let demo = AppState::demo();
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.bots_loaded = true;
+        s.settings.presets = demo.settings.presets.clone();
+        s.settings.catalog = demo.settings.catalog.clone();
+        s.settings.harnesses = demo.settings.harnesses.clone();
+        s.settings.bots = demo.settings.bots.clone();
+        s.settings.bots_revision = Some("r1".into());
+        s.settings_edit_bot("bot_scout");
+
+        // Two changes while the first full-list save is in flight.
+        s.settings_bot_toggle_pinned("bot_scout");
+        s.settings_bot_set_digests(true);
+        let scout = |s: &AppState| s.settings.bots.iter().find(|b| b.id == "bot_scout").unwrap().clone();
+        assert!(scout(&s).pinned && scout(&s).digests);
+
+        // First save answer is older than the queued second change: it supplies the
+        // new revision but never overwrites the newer local fields.
+        let first_server = s.settings.bots.iter().map(|b| {
+            let mut b = b.clone();
+            if b.id == "bot_scout" {
+                b.pinned = false;
+                b.digests = false;
+            }
+            b
+        }).collect::<Vec<_>>();
+        s.settings_on_net_reply(
+            "settings:bots_save",
+            true,
+            Some(json!({ "bots": first_server, "revision": "r2", "userName": null })),
+            None,
+        );
+        assert!(scout(&s).pinned && scout(&s).digests);
+        assert_eq!(s.settings.bots_revision.as_deref(), Some("r2"));
+
+        // Second answer lands authoritatively when no newer draft is waiting.
+        let mut second_server = s.settings.bots.clone();
+        second_server.iter_mut().find(|b| b.id == "bot_scout").unwrap().name = "Scout saved".into();
+        s.settings_on_net_reply(
+            "settings:bots_save",
+            true,
+            Some(json!({ "bots": second_server, "revision": "r3", "userName": "Harry" })),
+            None,
+        );
+        assert_eq!(scout(&s).name, "Scout saved");
+        assert_eq!(s.settings.bots_revision.as_deref(), Some("r3"));
+        assert_eq!(s.settings.bot_user_name.as_deref(), Some("Harry"));
+
+        // A late duplicate answer after the queue is empty is ignored.
+        s.settings_on_net_reply(
+            "settings:bots_save",
+            true,
+            Some(json!({ "bots": [], "revision": "stale", "userName": null })),
+            None,
+        );
+        assert_eq!(s.settings.bots.len(), 3);
+        assert_eq!(s.settings.bots_revision.as_deref(), Some("r3"));
+    }
+
+    #[test]
+    fn bots_remote_editor_uses_host_projects_and_drops_stale_pinned_replies() {
+        let demo = AppState::demo();
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.hosts = demo.settings.hosts.clone();
+        s.settings.presets = demo.settings.presets.clone();
+        s.settings.catalog = demo.settings.catalog.clone();
+        s.settings.harnesses = demo.settings.harnesses.clone();
+        s.settings_choose_host(Some("mac-studio".into()));
+        s.settings.section = SettingsSection::Bots;
+        s.settings.bots_loaded = true;
+        s.settings.bots = demo.settings.bots.clone();
+        s.settings
+            .bots
+            .iter_mut()
+            .find(|b| b.id == "bot_scout")
+            .unwrap()
+            .purview = BotPurview::None;
+        s.settings.bots_revision = Some("r1".into());
+        s.settings_edit_bot("bot_scout");
+        let ed = s.settings.bot_editor.as_ref().expect("editor");
+        assert_eq!(ed.pin.host.as_deref(), Some("mac-studio"));
+        assert_eq!(ed.discord_status, None, "Discord status is local only");
+        assert!(!s.settings.bots_ui.projects.iter().any(|p| p.id == "proj_patterm"));
+
+        // Stale host fence is dropped; the current host reply supplies its projects.
+        s.settings_on_net_reply(
+            "settings:bots_projects:1#h0",
+            true,
+            Some(json!([{ "id": "local_fake", "name": "Local fake", "kind": "workspace" }])),
+            None,
+        );
+        assert!(s.settings_bot_project_choices().is_empty());
+        s.settings_on_net_reply(
+            "settings:bots_projects:1#h1",
+            true,
+            Some(json!([
+                { "id": "remote_docs", "name": "Docs", "kind": "workspace" },
+                { "id": "remote_app", "name": "App", "kind": "personal" },
+                { "id": "remote_bot", "name": "Hidden bots", "kind": "bots" }
+            ])),
+            None,
+        );
+        let choices = s.settings_bot_project_choices();
+        assert_eq!(
+            choices,
+            vec![
+                super::bots::BotProject { id: "remote_docs".into(), name: "Docs".into() },
+                super::bots::BotProject { id: "remote_app".into(), name: "App".into() }
+            ]
+        );
+        assert!(
+            choices.iter().all(|p| p.id != "proj_patterm" && p.id != "proj_rune"),
+            "the local workbench projects are never used for a peer"
+        );
+        s.settings_bot_choose_purview(super::bots::BotPurviewDraft::Named);
+        assert_eq!(
+            s.settings.bots.iter().find(|b| b.id == "bot_scout").unwrap().purview,
+            BotPurview::None,
+            "choosing Chosen without a project waits to save"
+        );
+        s.settings_bot_toggle_project("remote_docs", true);
+        assert_eq!(
+            s.settings.bots.iter().find(|b| b.id == "bot_scout").unwrap().purview,
+            BotPurview::Projects { project_ids: vec!["remote_docs".into()] }
+        );
+
+        // Host switch resets the page, projects, drafts and pending requests.
+        s.settings_choose_host(None);
+        assert!(s.settings.bot_editor.is_none());
+        assert!(s.settings.bots.is_empty());
+        assert!(s.settings.bots_ui.projects.is_empty());
+    }
+
+    #[test]
+    fn bots_discord_status_tokens_are_sequenced_cleared_and_host_reset() {
+        let demo = AppState::demo();
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.bots_loaded = true;
+        s.settings.presets = demo.settings.presets.clone();
+        s.settings.catalog = demo.settings.catalog.clone();
+        s.settings.harnesses = demo.settings.harnesses.clone();
+        s.settings.bots = demo.settings.bots.clone();
+        s.settings.bots_revision = Some("r1".into());
+        s.settings_edit_bot("bot_scout"); // discord status request seq 1
+        s.settings_edit_bot("assistant"); // seq 2, previous request cancelled
+        s.settings_on_net_reply(
+            "settings:bot_discord:1#h0",
+            true,
+            Some(json!({
+                "bot_id": "bot_scout", "enabled": true, "token_saved": true,
+                "state": "connected", "user": { "id": "1", "username": "stale" }
+            })),
+            None,
+        );
+        assert!(s.settings.bot_editor.as_ref().unwrap().discord_status.is_none());
+        s.settings_on_net_reply(
+            "settings:bot_discord:2#h0",
+            true,
+            Some(json!({
+                "bot_id": "assistant", "enabled": false, "token_saved": false,
+                "state": "connecting"
+            })),
+            None,
+        );
+        let ed = s.settings.bot_editor.as_ref().unwrap();
+        assert_eq!(
+            ed.discord_status.as_ref().unwrap().state,
+            patterm_protocol::bots::DiscordState::Connecting
+        );
+
+        // A token draft clears as soon as it is sent, and its reply is host-fenced.
+        s.settings.bot_editor.as_mut().unwrap().token = TextEdit::new("secret-token");
+        s.settings_bot_save_discord_token();
+        let ed = s.settings.bot_editor.as_ref().unwrap();
+        assert!(ed.token.text.is_empty());
+        assert!(ed.discord_token_busy);
+        s.settings.hosts = demo.settings.hosts.clone();
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.bot_editor.is_none());
+        s.settings_on_net_reply(
+            "settings:bot_discord_token:3#h0",
+            true,
+            Some(json!({
+                "bot_id": "assistant", "enabled": true, "token_saved": true,
+                "state": "connected"
+            })),
+            None,
+        );
+        assert!(s.settings.bot_editor.is_none());
+        assert!(s.settings.bots.is_empty());
+    }
+
+    #[test]
+    fn bots_restart_probe_and_control_flow_clean_up_without_replaying() {
+        let demo = AppState::demo();
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.bots_loaded = true;
+        s.settings.presets = demo.settings.presets.clone();
+        s.settings.catalog = demo.settings.catalog.clone();
+        s.settings.harnesses = demo.settings.harnesses.clone();
+        s.settings.bots = demo.settings.bots.clone();
+        s.settings.bots_revision = Some("r1".into());
+        s.settings_edit_bot("bot_scout"); // discord status seq 1
+        s.settings.bot_editor.as_mut().unwrap().about = TextEdit::new("Watches CI.");
+        s.settings_bot_save_about();
+        let saved = s.settings.bots.clone();
+        s.settings_on_net_reply(
+            "settings:bots_save",
+            true,
+            Some(json!({ "bots": saved, "revision": "r2", "userName": null })),
+            None,
+        );
+        // Restart probe seq 2 asks the connected host for the bot's live process.
+        s.settings_on_net_reply(
+            "settings:bot_state:2#h0",
+            true,
+            Some(json!({ "bot_id": "bot_scout", "process_id": "proc_scout", "session_id": null })),
+            None,
+        );
+        let offer = s.settings.bots_ui.restart("bot_scout").expect("restart offer").clone();
+        assert_eq!(offer.process_id, "proc_scout");
+        assert_eq!(offer.need, super::bots::RestartNeed::Settings);
+
+        // Subscribe without control, take control, then restart; each reply advances one step.
+        s.settings_bot_restart_now("bot_scout", false); // flow token seq 3
+        assert!(s.settings.bots_ui.restart("bot_scout").unwrap().busy);
+        // A different host, an unfenced reply and a later step cannot advance this flow.
+        for id in [
+            "settings:bot_restart:3:sub#h1",
+            "settings:bot_restart:3:sub",
+            "settings:bot_restart:3:claim#h0",
+            "settings:bot_restart:3:go#h0",
+        ] {
+            s.settings_on_net_reply(id, false, None, Some("stale".into()));
+            assert!(s.settings.bots_ui.restart("bot_scout").unwrap().busy);
+        }
+        s.settings_on_net_reply(
+            "settings:bot_restart:3:sub#h0",
+            true,
+            Some(json!({ "ok": true, "controlling": false })),
+            None,
+        );
+        assert!(s.settings.bots_ui.restart("bot_scout").unwrap().busy);
+        s.settings_on_net_reply(
+            "settings:bot_restart:3:claim#h0",
+            true,
+            Some(json!({ "ok": true })),
+            None,
+        );
+        s.settings_on_net_reply(
+            "settings:bot_restart:3:go#h0",
+            true,
+            Some(json!({ "bot_id": "bot_scout", "process_id": "proc_scout", "session_id": null })),
+            None,
+        );
+        assert!(s.settings.bots_ui.restart("bot_scout").is_none());
+
+        // A refused claim leaves the banner with the error and busy cleared.
+        s.settings.bot_editor.as_mut().unwrap().about = TextEdit::new("Watches deploys.");
+        s.settings_bot_save_about();
+        let saved = s.settings.bots.clone();
+        s.settings_on_net_reply(
+            "settings:bots_save",
+            true,
+            Some(json!({ "bots": saved, "revision": "r3", "userName": null })),
+            None,
+        );
+        s.settings_on_net_reply(
+            "settings:bot_state:4#h0",
+            true,
+            Some(json!({ "bot_id": "bot_scout", "process_id": "proc_scout", "session_id": null })),
+            None,
+        );
+        s.settings_bot_restart_now("bot_scout", true); // token seq 5
+        s.settings_on_net_reply(
+            "settings:bot_restart:5:sub#h0",
+            true,
+            Some(json!({ "ok": true, "controlling": false })),
+            None,
+        );
+        s.settings_on_net_reply(
+            "settings:bot_restart:5:claim#h0",
+            false,
+            None,
+            Some("Take control failed".into()),
+        );
+        let offer = s.settings.bots_ui.restart("bot_scout").expect("offer remains");
+        assert_eq!(offer.error.as_deref(), Some("Take control failed"));
+        assert!(!offer.busy);
+
+        // Disconnect clears every bot draft, token, confirmation and pending request.
+        s.settings.bot_editor.as_mut().unwrap().token = TextEdit::new("secret-again");
+        s.settings_bot_request_remove_discord_token();
+        assert!(s.settings.bots_ui.confirm.is_some());
+        s.mcp_on_disconnect();
+        assert!(s.settings.bot_editor.is_none());
+        assert!(s.settings.bots.is_empty());
+        assert!(s.settings.bots_ui.confirm.is_none());
+        assert!(s.settings.bots_ui.restart("bot_scout").is_none());
+        s.settings_on_net_reply(
+            "settings:bots_save",
+            true,
+            Some(json!({ "bots": s.settings.bots, "revision": "late" })),
+            None,
+        );
+        assert!(s.settings.bots.is_empty());
+        assert_eq!(s.settings.bots_revision, None);
+    }
+
+    #[test]
+    fn usage_telemetry_requires_fresh_local_consent_and_reports_safely() {
+        use crate::state::telemetry as usage_telemetry;
+        use patterm_protocol::telemetry::{TelemetryHost, TelemetrySettings};
+        use rune::{Key, KeyEvent, Mods, Tx};
+        let epoch1 = "11111111-1111-4111-8111-111111111111";
+        let epoch2 = "22222222-2222-4222-8222-222222222222";
+        let saved = |enabled: bool, epoch: Option<&str>| {
+            json!({
+                "enabled": enabled,
+                "apiKey": if enabled { "phc_local" } else { "" },
+                "host": "us",
+                "epoch": epoch,
+            })
+        };
+
+        let mut s = live_connected();
+        // Nothing counts before the local server has confirmed consent.
+        s.usage_telemetry
+            .observe_click("root-desktop/settings-root/x", Some("settings-nav"), "settings");
+        s.usage_telemetry.observe_key(&KeyEvent {
+            key: Key::Text("k".into()),
+            mods: Mods { ctrl: true, cmd: true, ..Mods::default() },
+        });
+        assert!(s.usage_telemetry.clicks.is_empty());
+
+        s.settings_on_connected();
+        let first = s.usage_telemetry.read_generation;
+        assert!(first > 0);
+        // Stale, disabled and failed reads leave telemetry off.
+        s.usage_telemetry_on_reply(
+            &format!("usage_telemetry:read:{}", first.wrapping_sub(1)),
+            true,
+            Some(saved(true, Some(epoch1))),
+            None,
+        );
+        assert!(!s.usage_telemetry.active());
+        s.usage_telemetry_on_reply(
+            &format!("usage_telemetry:read:{first}"),
+            true,
+            Some(saved(false, None)),
+            None,
+        );
+        assert!(!s.usage_telemetry.active());
+        s.usage_telemetry_refresh();
+        let second = s.usage_telemetry.read_generation;
+        assert!(second > first);
+        s.usage_telemetry_on_reply(
+            &format!("usage_telemetry:read:{second}"),
+            false,
+            None,
+            Some("offline".into()),
+        );
+        assert!(!s.usage_telemetry.active());
+        s.usage_telemetry_refresh();
+        let third = s.usage_telemetry.read_generation;
+        s.usage_telemetry_on_reply(
+            &format!("usage_telemetry:read:{third}"),
+            true,
+            Some(saved(true, Some(epoch1))),
+            None,
+        );
+        assert!(s.usage_telemetry.active());
+        assert_eq!(s.usage_telemetry.epoch.as_deref(), Some(epoch1));
+
+        assert_eq!(usage_telemetry::command_kind("spawn:agent:private-name"), "spawn:agent");
+        assert_eq!(usage_telemetry::command_kind("custom:private-name"), "unknown");
+        // Page view, page time, clicks, shortcuts and commands count only safe identifiers.
+        s.tab = Tab::Conversation;
+        s.selected_project_id = Some("proj_secret".into());
+        s.selected_session_id = Some("sess_secret".into());
+        let mut tx = Tx::default();
+        s.usage_telemetry_poll(100.0, &mut tx);
+        assert_eq!(s.usage_telemetry.views.get("agent"), Some(&1));
+        s.usage_telemetry.observe_click(
+            "root-desktop/conv-pane/conv-composer-bar/conv-send-btn",
+            Some("conv-send-btn"),
+            "agent",
+        );
+        s.usage_telemetry.observe_click(
+            "root-desktop/settings-root/secret-user-title",
+            Some("secret-user-name"),
+            "settings",
+        );
+        assert_eq!(s.usage_telemetry.clicks.get("Composer:button"), Some(&1));
+        assert_eq!(
+            s.usage_telemetry.clicks.get("SettingsPage:control"),
+            Some(&1)
+        );
+        usage_telemetry::observe_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Text("K".into()),
+                mods: Mods { shift: true, ctrl: true, cmd: true, ..Mods::default() },
+            },
+        );
+        assert_eq!(
+            s.usage_telemetry.clicks.get("key:ctrl+shift+k"),
+            Some(&1)
+        );
+        usage_telemetry::observe_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Command('p'),
+                mods: Mods { shift: true, logo: true, ..Mods::default() },
+            },
+        );
+        assert_eq!(
+            s.usage_telemetry.clicks.get("key:meta+shift+p"),
+            Some(&1)
+        );
+        usage_telemetry::observe_key(
+            &mut s,
+            &KeyEvent { key: Key::Text("x".into()), mods: Mods::default() },
+        );
+        assert!(!s.usage_telemetry.clicks.contains_key("key:x"));
+        s.usage_telemetry
+            .record_command("navigate:agent:proj_secret:sess_secret");
+        s.usage_telemetry.record_command("spawn:agent:claude");
+        assert_eq!(s.usage_telemetry.commands.get("navigate:agent"), Some(&1));
+        assert_eq!(
+            s.usage_telemetry.commands.get("spawn:agent:claude"),
+            Some(&1)
+        );
+
+        let report = s.usage_telemetry.take_report(110.0, true).expect("report");
+        let (report_id, body) = match report {
+            NetCommand::HttpPost { id, path, body } => {
+                assert_eq!(path, "/api/telemetry/record");
+                assert!(!path.contains("host="));
+                (id, body.expect("record body"))
+            }
+            other => panic!("expected record POST, got {other:?}"),
+        };
+        assert!(report_id.starts_with("usage_telemetry:record:"));
+        assert_eq!(body["epoch"], json!(epoch1));
+        assert_eq!(body["views"]["agent"], json!(1));
+        assert_eq!(body["seconds"]["agent"], json!(10.0));
+        assert_eq!(body["clicks"]["Composer:button"], json!(1));
+        assert_eq!(body["clicks"]["key:ctrl+shift+k"], json!(1));
+        assert_eq!(body["commands"]["navigate:agent"], json!(1));
+        let components = body["components"].as_array().expect("inventory");
+        assert!(!components.is_empty() && components.len() <= 2000);
+        let raw = body.to_string();
+        for secret in [
+            "secret-user-name",
+            "secret-user-title",
+            "proj_secret",
+            "sess_secret",
+            "phc_",
+        ] {
+            assert!(!raw.contains(secret), "record leaked {secret}: {raw}");
+        }
+        for map in ["clicks", "commands", "views", "seconds"] {
+            for key in body[map].as_object().expect("map").keys() {
+                assert!(
+                    (1..=120).contains(&key.len())
+                        && key
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_.:/+-".contains(&b)),
+                    "{map} key is not an identifier: {key:?}"
+                );
+            }
+        }
+        assert!(s.usage_telemetry.clicks.is_empty());
+        assert!(s.usage_telemetry.seconds.is_empty());
+
+        // Accepted reply marks the inventory sent; the next report has no components.
+        s.usage_telemetry_on_reply(
+            &report_id,
+            true,
+            Some(json!({ "accepted": true })),
+            None,
+        );
+        assert!(s.usage_telemetry.inventory_sent);
+        let next = s.usage_telemetry.take_report(140.0, true).expect("next");
+        let next_body = match next {
+            NetCommand::HttpPost { body, .. } => body.expect("body"),
+            other => panic!("expected POST, got {other:?}"),
+        };
+        assert!(next_body.get("components").is_none());
+        assert_eq!(next_body["seconds"]["agent"], json!(30.0));
+        assert_eq!(next_body["clicks"], json!({}));
+
+        // Opt-out clears counts and stops reports without replaying anything.
+        s.usage_telemetry_apply_local(&TelemetrySettings {
+            enabled: false,
+            api_key: "phc_local".into(),
+            host: TelemetryHost::Us,
+            epoch: Some(epoch1.into()),
+        });
+        assert!(!s.usage_telemetry.active());
+        assert!(s.usage_telemetry.clicks.is_empty());
+        assert!(s.usage_telemetry.seconds.is_empty());
+        assert!(s.usage_telemetry.take_report(200.0, true).is_none());
+        let (polled, wake) = s.usage_telemetry.poll("agent", true, 200.0);
+        assert!(polled.is_none() && wake.is_none());
+
+        // A new epoch starts fresh and ignores replies from the old consent.
+        s.usage_telemetry_apply_local(&TelemetrySettings {
+            enabled: true,
+            api_key: "phc_local".into(),
+            host: TelemetryHost::Us,
+            epoch: Some(epoch2.into()),
+        });
+        assert!(!s.usage_telemetry.inventory_sent);
+        s.usage_telemetry.record_command("renderer:quit");
+        let old = s.usage_telemetry.take_report(201.0, true).expect("report");
+        let old_id = match old {
+            NetCommand::HttpPost { id, .. } => id,
+            other => panic!("expected POST, got {other:?}"),
+        };
+        s.usage_telemetry_apply_local(&TelemetrySettings {
+            enabled: true,
+            api_key: "phc_local".into(),
+            host: TelemetryHost::Us,
+            epoch: Some(epoch1.into()),
+        });
+        let read_before = s.usage_telemetry.read_generation;
+        s.usage_telemetry_on_reply(
+            &old_id,
+            true,
+            Some(json!({ "accepted": true })),
+            None,
+        );
+        assert_eq!(s.usage_telemetry.read_generation, read_before);
+        assert!(!s.usage_telemetry.inventory_sent);
+
+        // Failed sends are dropped, never retried; a refusal refreshes local consent.
+        s.usage_telemetry.record_command("navigate:todos");
+        let report = s.usage_telemetry.take_report(202.0, true).expect("report");
+        let refused_id = match report {
+            NetCommand::HttpPost { id, body, .. } => {
+                assert_eq!(body.unwrap()["commands"]["navigate:todos"], json!(1));
+                id
+            }
+            other => panic!("expected POST, got {other:?}"),
+        };
+        let read_before = s.usage_telemetry.read_generation;
+        s.usage_telemetry_on_reply(&refused_id, false, None, Some("offline".into()));
+        assert_eq!(s.usage_telemetry.read_generation, read_before);
+        assert!(s.usage_telemetry.commands.is_empty());
+        s.usage_telemetry_on_reply(
+            &refused_id,
+            true,
+            Some(json!({ "accepted": false })),
+            None,
+        );
+        assert!(s.usage_telemetry.read_generation > read_before);
+    }
+
+    #[test]
+    fn usage_telemetry_follows_local_save_and_resets_on_disconnect() {
+        use patterm_protocol::telemetry::{TelemetryHost, TelemetrySettings};
+        let epoch = "33333333-3333-4333-8333-333333333333";
+        let saved = |enabled: bool| {
+            json!({
+                "enabled": enabled,
+                "apiKey": "phc_local",
+                "host": "us",
+                "epoch": if enabled { Some(epoch) } else { None },
+            })
+        };
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings_select(SettingsSection::Telemetry);
+        let read = telemetry::telemetry_read_command(
+            &s.settings.host,
+            s.settings.telemetry.epoch,
+        );
+        let read_id = match read {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(path, "/api/settings/telemetry");
+                assert!(!path.contains("host="));
+                id
+            }
+            other => panic!("expected GET, got {other:?}"),
+        };
+        // Loading the local Settings page alone does not activate instrumentation.
+        s.settings_on_net_reply(&read_id, true, Some(saved(true)), None);
+        assert!(s.settings.telemetry.loaded);
+        assert!(!s.usage_telemetry.active());
+
+        // A local save answer applies immediately to instrumentation.
+        s.usage_telemetry_apply_local(&TelemetrySettings {
+            enabled: true,
+            api_key: "phc_local".into(),
+            host: TelemetryHost::Us,
+            epoch: Some(epoch.into()),
+        });
+        s.usage_telemetry.record_command("renderer:settings");
+        s.settings_telemetry_set_enabled(false);
+        let save = telemetry::telemetry_save_command(
+            &s.settings.host,
+            s.settings.telemetry.epoch,
+            "/api/settings/telemetry".into(),
+            &patterm_protocol::telemetry::TelemetrySettingsUpdate {
+                enabled: false,
+                api_key: "phc_local".into(),
+                host: TelemetryHost::Us,
+            },
+        );
+        let save_id = match save {
+            NetCommand::HttpPut { id, .. } => id,
+            other => panic!("expected PUT, got {other:?}"),
+        };
+        s.settings_on_net_reply(&save_id, true, Some(saved(false)), None);
+        assert!(!s.usage_telemetry.active());
+        assert!(s.usage_telemetry.commands.is_empty());
+        assert!(!s.usage_telemetry.inventory_sent);
+
+        // A paired host's read or save answer never enables this window's local telemetry.
+        s.settings_choose_host(Some("mac-studio".into()));
+        s.settings_select(SettingsSection::Telemetry);
+        let remote_read = telemetry::telemetry_read_command(
+            &s.settings.host,
+            s.settings.telemetry.epoch,
+        );
+        let remote_read_id = match remote_read {
+            NetCommand::HttpGet { id, path } => {
+                assert!(path.contains("host=mac-studio"));
+                id
+            }
+            other => panic!("expected GET, got {other:?}"),
+        };
+        s.settings_on_net_reply(&remote_read_id, true, Some(saved(true)), None);
+        assert!(s.settings.telemetry.loaded);
+        assert!(!s.usage_telemetry.active());
+        let ui_epoch = s.settings.telemetry.epoch;
+        s.settings_telemetry_on_reply(
+            &format!("telemetry:{ui_epoch}:save"),
+            true,
+            Some(saved(true)),
+            None,
+        );
+        assert!(!s.usage_telemetry.active());
+
+        // A settings change event refreshes the local server's consent even off Settings.
+        s.settings_choose_host(None);
+        s.tab = Tab::Conversation;
+        let read_before = s.usage_telemetry.read_generation;
+        s.settings_on_data_changed(&json!({ "topics": ["settings"] }));
+        assert!(s.usage_telemetry.read_generation > read_before);
+
+        // Disconnect clears consent, counts and pending fences; reconnect rereads.
+        s.usage_telemetry_apply_local(&TelemetrySettings {
+            enabled: true,
+            api_key: "phc_local".into(),
+            host: TelemetryHost::Us,
+            epoch: Some(epoch.into()),
+        });
+        s.usage_telemetry.record_command("renderer:settings");
+        let stale_read = s.usage_telemetry.read_generation;
+        s.mcp_on_disconnect();
+        assert!(!s.usage_telemetry.active());
+        assert!(s.usage_telemetry.commands.is_empty());
+        assert!(s.usage_telemetry.read_generation > stale_read);
+        s.usage_telemetry_on_reply(
+            &format!("usage_telemetry:read:{stale_read}"),
+            true,
+            Some(saved(true)),
+            None,
+        );
+        assert!(!s.usage_telemetry.active());
+        s.settings_on_connected();
+        let fresh_read = s.usage_telemetry.read_generation;
+        assert!(fresh_read > stale_read);
+        s.usage_telemetry_on_reply(
+            &format!("usage_telemetry:read:{fresh_read}"),
+            true,
+            Some(saved(true)),
+            None,
+        );
+        assert!(s.usage_telemetry.active());
+    }
+
+    #[test]
+    fn usage_telemetry_observes_root_and_modal_clicks() {
+        use patterm_protocol::telemetry::{TelemetryHost, TelemetrySettings};
+        let mut state = AppState::demo();
+        state.usage_telemetry_apply_local(&TelemetrySettings {
+            enabled: true,
+            api_key: "phc_demo".into(),
+            host: TelemetryHost::Us,
+            epoch: Some("44444444-4444-4444-8444-444444444444".into()),
+        });
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::views::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        let settle = |rt: &mut rune::Runtime<AppState>| {
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
+        };
+        settle(&mut rt);
+        let click = |rt: &mut rune::Runtime<AppState>, key: &str| {
+            let el = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .unwrap_or_else(|| panic!("{key} not mounted"));
+            let [x, y, w, h] = el.target;
+            rt.pointer_move(x + w * 0.5, y + h * 0.5);
+            settle(rt);
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            settle(rt);
+        };
+        click(&mut rt, "rail-search");
+        assert_eq!(
+            rt.state.usage_telemetry.clicks.get("ModeRail:button"),
+            Some(&1),
+            "root click was not classified: {:?}",
+            rt.state.usage_telemetry.clicks
+        );
+        assert!(rt.state.nav.palette.open);
+        // The palette is modal, so its inner observer must count clicks on the panel.
+        rt.update(|s, _| s.usage_telemetry.clicks.clear());
+        settle(&mut rt);
+        click(&mut rt, "palette-input");
+        assert_eq!(
+            rt.state.usage_telemetry.clicks.get("CommandPalette:input"),
+            Some(&1),
+            "modal click was not classified: {:?}",
+            rt.state.usage_telemetry.clicks
+        );
+        let raw: Vec<&String> = rt.state.usage_telemetry.clicks.keys().collect();
+        assert!(raw.iter().all(|key| !key.contains("palette-input")));
+    }
+
+    #[test]
+    fn bots_picture_picker_is_async_sequenced_and_clears_on_close_or_reopen() {
+        use base64::Engine as _;
+
+        let demo = AppState::demo();
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.bots_loaded = true;
+        s.settings.presets = demo.settings.presets.clone();
+        s.settings.catalog = demo.settings.catalog.clone();
+        s.settings.harnesses = demo.settings.harnesses.clone();
+        s.settings.bots = demo.settings.bots.clone();
+        s.settings.bots_revision = Some("r1".into());
+        s.settings_edit_bot("bot_scout");
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let png_bytes = base64::engine::general_purpose::STANDARD
+            .decode(png.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        let pick = |_session: u64, bytes: Vec<u8>, name: &str, mime: Option<&str>|
+            -> Result<Option<Vec<rune::FileHandle>>, rune::FileDialogError> {
+            let mut file = rune::FileHandle::from_bytes(name, bytes);
+            if let Some(mime) = mime {
+                file = file.with_mime(mime);
+            }
+            Ok(Some(vec![file]))
+        };
+        let ed = s.settings.bot_editor.as_ref().unwrap();
+        let session1 = ed.session;
+        let pin = ed.pin.clone();
+        // The picker hands the file to the bounded worker; nothing is read on
+        // the UI thread and the editor is busy until its reply arrives.
+        s.settings_bot_picture_picked(
+            session1,
+            "bot_scout".into(),
+            pin.clone(),
+            pick(session1, png_bytes.clone(), "photo.png", Some("image/png")),
+        );
+        let ed = s.settings.bot_editor.as_ref().unwrap();
+        assert!(ed.picture_busy);
+        let seq1 = s.settings.bots_ui.picture_request_seq().unwrap();
+        // A second picker request is ignored while one is preparing.
+        s.settings_bot_picture_picked(
+            session1,
+            "bot_scout".into(),
+            pin.clone(),
+            pick(session1, png_bytes.clone(), "other.png", Some("image/png")),
+        );
+        assert_eq!(s.settings.bots_ui.picture_request_seq(), Some(seq1));
+
+        // Closing and reopening the same bot gets a fresh editor session; the
+        // old request and any late result cannot land on the reopened page.
+        s.settings_close_bot_editor();
+        assert!(s.settings.bots_ui.picture_request_seq().is_none());
+        s.settings_edit_bot("bot_scout");
+        let session2 = s.settings.bot_editor.as_ref().unwrap().session;
+        assert_ne!(session1, session2);
+        s.settings_bot_picture_picked(
+            session1,
+            "bot_scout".into(),
+            pin.clone(),
+            pick(session1, png_bytes.clone(), "stale.png", Some("image/png")),
+        );
+        assert!(s.settings.bots_ui.picture_request_seq().is_none());
+        let before = s
+            .settings
+            .bots
+            .iter()
+            .find(|b| b.id == "bot_scout")
+            .unwrap()
+            .avatar
+            .picture
+            .clone();
+        s.settings_on_net_reply(
+            &format!("settings:bot_picture:{seq1}"),
+            true,
+            Some(json!(png)),
+            None,
+        );
+        assert_eq!(
+            s.settings
+                .bots
+                .iter()
+                .find(|b| b.id == "bot_scout")
+                .unwrap()
+                .avatar
+                .picture,
+            before
+        );
+        assert!(!s.settings.bot_editor.as_ref().unwrap().picture_busy);
+
+        // The reopened editor can pick, and its sequenced reply saves the picture.
+        let pin = s.settings.bot_editor.as_ref().unwrap().pin.clone();
+        s.settings_bot_picture_picked(
+            session2,
+            "bot_scout".into(),
+            pin.clone(),
+            pick(session2, png_bytes.clone(), "photo.png", None),
+        );
+        let seq2 = s.settings.bots_ui.picture_request_seq().unwrap();
+        assert_ne!(seq1, seq2);
+        s.settings_on_net_reply(
+            &format!("settings:bot_picture:{seq2}"),
+            true,
+            Some(json!(png)),
+            None,
+        );
+        let bot = s
+            .settings
+            .bots
+            .iter()
+            .find(|b| b.id == "bot_scout")
+            .unwrap();
+        assert_eq!(bot.avatar.kind, BotAvatarKind::Picture);
+        assert_eq!(bot.avatar.picture.as_deref(), Some(png));
+        let ed = s.settings.bot_editor.as_ref().unwrap();
+        assert!(!ed.picture_busy);
+        assert!(ed.avatar_error.is_none());
+
+        // Unsupported files fail locally without starting a worker request.
+        s.settings_bot_picture_picked(
+            session2,
+            "bot_scout".into(),
+            pin.clone(),
+            pick(session2, b"not an image".to_vec(), "notes.txt", Some("text/plain")),
+        );
+        let ed = s.settings.bot_editor.as_ref().unwrap();
+        assert!(ed.avatar_error.is_some());
+        assert!(!ed.picture_busy);
+        assert!(s.settings.bots_ui.picture_request_seq().is_none());
+        s.settings.bot_editor.as_mut().unwrap().avatar_error = None;
+
+        // A failed worker reply shows the picture error on the same editor.
+        s.settings_bot_picture_picked(
+            session2,
+            "bot_scout".into(),
+            pin,
+            pick(session2, png_bytes, "broken.png", Some("image/png")),
+        );
+        let seq3 = s.settings.bots_ui.picture_request_seq().unwrap();
+        s.settings_on_net_reply(
+            &format!("settings:bot_picture:{seq3}"),
+            false,
+            None,
+            None,
+        );
+        let ed = s.settings.bot_editor.as_ref().unwrap();
+        assert!(!ed.picture_busy);
+        assert_eq!(ed.avatar_error.as_deref(), Some("That picture could not be read."));
+    }
+
+    #[test]
+    fn summary_saves_send_partial_patches_and_keep_edits_made_in_flight() {
+        let before = AutoSummarySettings::default();
+        let mut after = before.clone();
+        after.models.claude = "sonnet".into();
+        after.reasoning.codex = None;
+        after.titles = false;
+        assert_eq!(
+            super::summaries::auto_summary_patch(&before, &after),
+            json!({
+                "models": { "claude": "sonnet" },
+                "reasoning": { "codex": null },
+                "titles": false
+            })
+        );
+        assert_eq!(super::summaries::auto_summary_patch(&before, &before), json!({}));
+
+        let mut s = live_connected();
+        s.settings_on_net_reply(
+            "settings:auto_summaries",
+            true,
+            Some(json!({
+                "settings": { "enabled": false, "provider": "claude" },
+                "providers": [
+                    { "provider": "claude", "available": true, "reason": null },
+                    { "provider": "codex", "available": true, "reason": null },
+                    { "provider": "opencode", "available": false, "reason": "OpenCode was not discovered." }
+                ],
+                "inFlight": 0,
+                "lastError": null,
+                "lastErrorAt": null
+            })),
+            None,
+        );
+        assert_eq!(s.settings.summary_ui.saved.as_ref().unwrap().models.claude, "haiku");
+
+        s.settings_toggle_summary_titles();
+        assert!(!s.settings.auto_summaries.titles && s.settings.summary_ui.saving);
+        let sent = s.settings.summary_ui.sent.clone().unwrap();
+        assert!(!sent.titles);
+        s.settings_toggle_auto_summaries();
+        assert!(s.settings.auto_summaries.enabled);
+
+        // The first reply only carries the first field; the edit made while it was in flight
+        // survives and goes out as the next partial patch.
+        let mut first_server = before.clone();
+        first_server.titles = false;
+        s.settings_on_net_reply(
+            "settings:auto_summaries_save:1#h0",
+            true,
+            Some(serde_json::to_value(&first_server).unwrap()),
+            None,
+        );
+        assert!(s.settings.auto_summaries.enabled && !s.settings.auto_summaries.titles);
+        assert!(s.settings.summary_ui.saving);
+        let queued = s.settings.summary_ui.sent.clone().unwrap();
+        assert_eq!(
+            super::summaries::auto_summary_patch(&first_server, &queued),
+            json!({ "enabled": true })
+        );
+        let mut second_server = first_server.clone();
+        second_server.enabled = true;
+        s.settings_on_net_reply(
+            "settings:auto_summaries_save:1#h0",
+            false,
+            None,
+            Some("late first reply".into()),
+        );
+        assert!(s.settings.summary_ui.saving && s.settings.auto_summaries.enabled);
+        s.settings_on_net_reply(
+            "settings:auto_summaries_save:2#h0",
+            true,
+            Some(serde_json::to_value(&second_server).unwrap()),
+            None,
+        );
+        assert!(!s.settings.summary_ui.saving);
+        assert_eq!(s.settings.summary_ui.saved.as_ref().unwrap().enabled, true);
+
+        // A new host fences old replies and drops pending summary state.
+        let stale = s.settings.host.fence("settings:auto_summaries_save:2");
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(!s.settings.summary_ui.saving && s.settings.summary_ui.saved.is_none());
+        assert!(!s.settings.auto_summaries.enabled);
+        s.settings_on_net_reply(
+            &stale,
+            true,
+            Some(serde_json::to_value(&second_server).unwrap()),
+            None,
+        );
+        assert!(!s.settings.auto_summaries.enabled);
+    }
+
+    #[test]
+    fn summary_availability_catalogue_reasoning_and_connection_test() {
+        let mut s = AppState::demo();
+        s.settings.auto_summaries.enabled = false;
+        s.settings.auto_summaries.provider = SummaryProvider::Opencode;
+        assert!(!s.summary_selected_available());
+        assert!(s.summary_enable_disabled());
+        assert_eq!(
+            s.summary_provider_state(SummaryProvider::Opencode)
+                .and_then(|state| state.reason.as_deref()),
+            Some("OpenCode isn't signed in to a provider.")
+        );
+        s.settings_toggle_auto_summaries();
+        assert!(!s.settings.auto_summaries.enabled);
+        s.settings_test_summaries();
+        assert!(!s.settings.summary_ui.test_passed);
+
+        // Claude's catalogue drives model and reasoning choices; a missing level clears.
+        let mut catalog = HarnessModelCatalog::default();
+        catalog.providers.claude = Some(demo_provider(
+            HarnessId::Claude,
+            CatalogSource::Cli,
+            vec![
+                demo_model("model-a", "Model A", &["low", "high"], Some("high"), None, None),
+                demo_model("model-b", "Model B", &["low"], Some("low"), None, None),
+            ],
+        ));
+        catalog.providers.opencode = Some(demo_provider(
+            HarnessId::OpenCode,
+            CatalogSource::Api,
+            vec![
+                demo_model("openai/gpt-x", "GPT X", &[], None, Some("OpenAI"), None),
+                demo_model("openai/gpt-x", "GPT X again", &[], None, Some("OpenAI"), None),
+                demo_model("anthropic/claude", "Claude", &[], None, Some("Anthropic"), None),
+                demo_model("openai/gpt-y", "GPT Y", &[], None, Some("OpenAI"), None),
+            ],
+        ));
+        catalog.providers.claude.as_mut().unwrap().error = None;
+        s.settings.catalog = catalog;
+        s.settings.auto_summaries.provider = SummaryProvider::Claude;
+        s.settings.auto_summaries.models.claude = "model-a".into();
+        s.settings.auto_summaries.reasoning.claude = Some("high".into());
+        assert_eq!(
+            s.summary_reasoning_choices()
+                .into_iter()
+                .map(|choice| choice.id)
+                .collect::<Vec<_>>(),
+            vec!["", "low", "high"]
+        );
+        s.settings_set_summary_model("model-b");
+        assert_eq!(s.settings.auto_summaries.models.claude, "model-b");
+        assert_eq!(s.settings.auto_summaries.reasoning.claude, None);
+
+        s.settings_set_summary_provider(SummaryProvider::Opencode);
+        assert_eq!(
+            s.summary_models()
+                .into_iter()
+                .map(|model| model.id)
+                .collect::<Vec<_>>(),
+            vec!["gpt-x".to_owned(), "gpt-y".to_owned()]
+        );
+        assert_eq!(s.summary_reasoning_value(), None);
+        s.settings.catalog.providers.claude.as_mut().unwrap().error = Some("refresh failed".into());
+        s.settings.auto_summaries.provider = SummaryProvider::Claude;
+        assert_eq!(
+            s.summary_catalog_error().as_deref(),
+            Some("Model list may be out of date: refresh failed")
+        );
+
+        // The connection test posts the draft setting, ignores stale results and leaves the
+        // page error alone when the provider refuses.
+        let mut live = live_connected();
+        live.settings_on_net_reply(
+            "settings:auto_summaries",
+            true,
+            Some(json!({
+                "settings": { "enabled": false, "provider": "claude" },
+                "providers": [{ "provider": "claude", "available": true, "reason": null }],
+                "inFlight": 0,
+                "lastError": null,
+                "lastErrorAt": null
+            })),
+            None,
+        );
+        live.settings_test_summaries();
+        assert!(live.settings.summary_ui.test_running);
+        let token = live.settings.summary_ui.test_token.clone().unwrap();
+        live.settings_on_net_reply(
+            &format!("settings:auto_summaries_test:{token}#h0"),
+            false,
+            None,
+            Some("summariser offline".into()),
+        );
+        assert!(!live.settings.summary_ui.test_running);
+        assert_eq!(
+            live.settings.summary_ui.test_error.as_deref(),
+            Some("summariser offline")
+        );
+        assert!(live.settings.error.is_none(), "test errors stay with their row");
+        live.settings_test_summaries();
+        let token = live.settings.summary_ui.test_token.clone().unwrap();
+        live.settings_on_net_reply(
+            &format!("settings:auto_summaries_test:{token}#h0"),
+            true,
+            Some(json!({ "ok": true })),
+            None,
+        );
+        assert!(live.settings.summary_ui.test_passed);
+        assert_eq!(live.settings.summary_ui.test_error, None);
+        live.settings_on_net_reply(
+            "settings:auto_summaries_test:stale#h0",
+            false,
+            None,
+            Some("stale".into()),
+        );
+        assert!(live.settings.summary_ui.test_passed);
+
+        // A reconnect clears pending tests and reconnect fences old replies.
+        live.settings_test_summaries();
+        let before_reconnect = live.settings.host.fence("settings:auto_summaries_test");
+        live.settings_on_connected();
+        assert!(!live.settings.summary_ui.test_running);
+        assert!(live.settings.summary_ui.test_token.is_none());
+        assert!(live.settings.summary_ui.saved.is_none());
+        live.settings_on_net_reply(&before_reconnect, true, Some(json!({ "ok": true })), None);
+        assert!(!live.settings.summary_ui.test_passed);
+
+        // An offline paired host refuses changes and tests instead of falling back.
+        live.settings_choose_host(Some("travel-laptop".into()));
+        live.settings.summary_providers = vec![SummaryProviderState {
+            provider: SummaryProvider::Claude,
+            available: true,
+            reason: None,
+        }];
+        live.settings.auto_summaries_loaded = true;
+        live.settings.summary_ui.saved = Some(live.settings.auto_summaries.clone());
+        live.settings_toggle_summary_titles();
+        assert!(live.settings.auto_summaries.titles);
+        assert!(
+            live.settings
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("travel-laptop isn't connected")
+        );
+        live.settings_test_summaries();
+        assert!(!live.settings.summary_ui.test_running);
+    }
+
+    #[test]
+    fn harness_presets_add_when_empty_clear_defaults_and_show_installed_info() {
+        let mut s = AppState::demo();
+        let claude = s.settings.harness_status_line(HarnessId::Claude);
+        assert_eq!(claude.text, "Version 2.4.1 · Models updated 10 Dec 2026");
+        assert!(!claude.warning);
+        let agy = s.settings.harness_status_line(HarnessId::Agy);
+        assert_eq!(agy.text, "Not discovered");
+        assert!(agy.warning);
+        assert!(s.settings.harness_supports_service_tier(HarnessId::Codex));
+        assert!(!s.settings.harness_supports_service_tier(HarnessId::Claude));
+
+        s.settings_edit_preset("preset_opus_high");
+        assert!(s.settings.preset_editor.as_ref().unwrap().make_default);
+        s.settings.preset_editor.as_mut().unwrap().make_default = false;
+        s.settings_apply_preset_editor();
+        assert_eq!(
+            s.settings
+                .presets
+                .default_preset_id_by_harness
+                .get(HarnessId::Claude),
+            None,
+            "unchecking Default clears the harness default"
+        );
+
+        s.settings.presets.presets.clear();
+        s.settings.presets.default_preset_id_by_harness = Default::default();
+        s.settings_add_preset(HarnessId::Claude);
+        assert!(s.settings.preset_editor.as_ref().unwrap().make_default);
+        s.settings.preset_editor.as_mut().unwrap().name = TextEdit::new("Solo");
+        s.settings_apply_preset_editor();
+        let solo = s.settings.presets.presets.iter().find(|p| p.name == "Solo").unwrap();
+        assert_eq!(
+            s.settings
+                .presets
+                .default_preset_id_by_harness
+                .get(HarnessId::Claude),
+            Some(solo.id.as_str())
+        );
+
+        s.settings.catalog.providers.claude.as_mut().unwrap().error = Some("boom".into());
+        assert_eq!(
+            s.settings.harness_catalog_error(HarnessId::Claude).as_deref(),
+            Some("boom")
+        );
+    }
+
+    #[test]
+    fn preset_saves_are_pinned_to_their_host_and_drop_stale_revisions() {
+        let mut s = AppState::demo();
+        s.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        s.settings_choose_host(Some("mac-studio".into()));
+        s.settings.presets = HarnessPresetSettings::seeded();
+        s.settings.presets_loaded = true;
+
+        s.settings_edit_preset("preset_default_claude");
+        let editor = s.settings.preset_editor.clone().unwrap();
+        assert_eq!(editor.pin.host.as_deref(), Some("mac-studio"));
+        let peer = s.settings.presets.clone();
+        s.settings_choose_host(None);
+        let before = s.settings.presets.clone();
+        assert_ne!(before, peer, "local profiles are restored");
+        assert!(s.settings.preset_editor.is_none(), "a host change closes it");
+
+        // A restored stale dialog refuses to write and leaves the presets untouched.
+        s.settings.preset_editor = Some(editor);
+        s.settings_preset_model_chosen(CUSTOM_MODEL);
+        if let Some(ed) = s.settings.preset_editor.as_mut() {
+            ed.name = TextEdit::new("Stale");
+            ed.custom_model = TextEdit::new("late-model");
+        }
+        s.settings_apply_preset_editor();
+        assert_eq!(s.settings.presets, before);
+        assert!(s.settings.preset_editor.as_ref().unwrap().error.is_some());
+        let error = s.settings.error.clone();
+        assert!(
+            error.as_deref().unwrap_or_default().contains("another host"),
+            "unexpected preset error: {error:?}, editor: {:?}",
+            s.settings.preset_editor.as_ref().and_then(|ed| ed.error.clone())
+        );
+        s.settings_close_preset_editor();
+        s.settings.error = None;
+
+        // An offline host refuses immediate preset writes and catalogue refresh.
+        s.settings_choose_host(Some("travel-laptop".into()));
+        s.settings.presets = HarnessPresetSettings::seeded();
+        s.settings.presets_loaded = true;
+        s.settings
+            .presets
+            .default_preset_id_by_harness
+            .set(HarnessId::Codex, None);
+        let codex_id = "preset_default_codex";
+        s.settings_delete_preset(codex_id);
+        assert!(s.settings.presets.presets.iter().any(|p| p.id == codex_id));
+        assert!(
+            s.settings
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("travel-laptop isn't connected")
+        );
+        s.settings_refresh_models();
+        assert!(!s.settings.models_refreshing);
+        s.settings.error = None;
+        s.settings_choose_host(None);
+        s.settings.presets = HarnessPresetSettings::seeded();
+        s.settings.presets_loaded = true;
+
+        // Only the newest revision's reply lands; older replies and old fences are dropped.
+        s.settings_make_default_preset("preset_default_claude");
+        let first = s.settings.preset_ui.revision;
+        s.settings_make_default_preset(codex_id);
+        let second = s.settings.preset_ui.revision;
+        assert!(second > first);
+        let stale_id = s
+            .settings
+            .host
+            .fence(&format!("settings:presets_save:{first}"));
+        let mut older = HarnessPresetSettings::seeded();
+        older.presets.retain(|p| p.id != codex_id);
+        s.settings_on_net_reply(
+            &stale_id,
+            true,
+            Some(serde_json::to_value(&older).unwrap()),
+            None,
+        );
+        assert!(s.settings.presets.presets.iter().any(|p| p.id == codex_id));
+        let current_id = s
+            .settings
+            .host
+            .fence(&format!("settings:presets_save:{second}"));
+        let mut current = HarnessPresetSettings::seeded();
+        current.presets[0].name = "Peer patched".into();
+        s.settings_on_net_reply(
+            &current_id,
+            true,
+            Some(serde_json::to_value(&current).unwrap()),
+            None,
+        );
+        assert_eq!(s.settings.presets.presets[0].name, "Peer patched");
     }
 }

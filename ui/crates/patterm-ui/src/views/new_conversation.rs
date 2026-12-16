@@ -164,7 +164,7 @@ fn round_icon_button(
 /// A `LaunchTargetPickers` / `IntegratedControlPicker` ghost trigger: `h-8 max-w-56 gap-1.5
 /// px-2 text-xs font-medium text-muted-foreground hover:text-foreground`, its leading glyph and
 /// a `ChevronsUpDown` at 60%.
-fn picker_trigger(label: String, lead: Option<El>, open: bool) -> El {
+fn picker_trigger(label: String, lead: Option<El>, badge: Option<El>, open: bool) -> El {
     let c = ds::c();
     row()
         .role("button")
@@ -192,6 +192,7 @@ fn picker_trigger(label: String, lead: Option<El>, open: bool) -> El {
                 .min_w(0.0)
                 .truncate(),
         )
+        .children(badge)
         .child(icon(&icons::CHEVRONS_UP_DOWN, 12.0).color(c.text_muted.alpha(0.60)))
 }
 
@@ -238,7 +239,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
                 "Search profiles…",
                 menu_w,
                 Placement::Bottom,
-                Some(picker_trigger(label, None, open)),
+                Some(picker_trigger(label, None, None, open)),
                 None,
                 choose,
                 k,
@@ -256,7 +257,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
                 "Search profiles…",
                 menu_w,
                 Placement::Bottom,
-                Some(picker_trigger(label, None, open)),
+                Some(picker_trigger(label, None, None, open)),
                 None,
                 choose,
                 k,
@@ -299,7 +300,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             "Search models…",
             menu_w,
             Placement::Bottom,
-            Some(picker_trigger(label, None, launcher.model_combo.is_open())),
+            Some(picker_trigger(label, None, None, launcher.model_combo.is_open())),
             None,
             choose_model,
             k,
@@ -317,7 +318,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             "Search models…",
             menu_w,
             Placement::Bottom,
-            Some(picker_trigger(label, None, launcher.model_combo.is_open())),
+            Some(picker_trigger(label, None, None, launcher.model_combo.is_open())),
             None,
             choose_model,
             k,
@@ -357,7 +358,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
                     "Search thinking levels…",
                     menu_w,
                     Placement::Bottom,
-                    Some(picker_trigger(label, None, launcher.reasoning_combo.is_open())),
+                    Some(picker_trigger(label, None, None, launcher.reasoning_combo.is_open())),
                     None,
                     choose_thinking,
                     k,
@@ -375,7 +376,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
                     "Search thinking levels…",
                     menu_w,
                     Placement::Bottom,
-                    Some(picker_trigger(label, None, launcher.reasoning_combo.is_open())),
+                    Some(picker_trigger(label, None, None, launcher.reasoning_combo.is_open())),
                     None,
                     choose_thinking,
                     k,
@@ -385,29 +386,44 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
         }
     }
 
-    // Project — leads with its logo; `showProjectPicker` hides it with only one target.
-    if let Some(project) = s.active_project().filter(|_| s.projects.len() > 1) {
-        let options: Vec<ComboboxOption> = s
-            .projects
+    // Target — the project and the machine it launches on (`LaunchTargetPickers`), leading
+    // with its logo and showing the paired host badge. One local target hides the picker.
+    let targets = s.all_launch_targets();
+    let active = s.active_project();
+    let show_target = active.is_some()
+        && (s.projects.len() > 1
+            || targets.len() > 1
+            || s.launch_target_host().is_some());
+    if show_target && let Some(project) = active {
+        let options: Vec<ComboboxOption> = targets
             .iter()
-            .map(|p| {
-                let mut o = ComboboxOption::new(p.id.clone(), s.display_project_name(p).to_owned());
-                if let Some(host) = &p.host {
-                    o = o.detail(format!("on {host}"));
-                }
-                o
+            .filter_map(|target| {
+                let owner = s.projects.iter().find(|p| p.id == target.project_id)?;
+                let detail = match &target.host {
+                    Some(host) => format!("on {host}"),
+                    None => "This computer".into(),
+                };
+                Some(
+                    ComboboxOption::new(
+                        target.target_project_id.clone(),
+                        s.display_project_name(owner).to_owned(),
+                    )
+                    .detail(detail),
+                )
             })
             .collect();
+        let current_id = s.selected_launch_target_id().unwrap_or_default();
+        let host = s.launch_target_host();
         let open = s.nav.launcher.project_combo.is_open();
         let trigger = picker_trigger(
             s.display_project_name(project).to_owned(),
             Some(components::project_logo(s, project, 13.0)),
+            host.as_deref().map(components::host_badge),
             open,
         );
-        let choose_project = |st: &mut AppState, id: &str, tx: &mut rune::Tx| {
+        let choose_target = |st: &mut AppState, id: &str, tx: &mut rune::Tx| {
             tx.instant();
-            st.select_project(id);
-            st.open_new_conversation();
+            st.choose_launch_target(id);
         };
         items.push(if mobile {
             components::searchable_select_mobile(
@@ -415,14 +431,14 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
                 &s.nav.launcher.project_combo,
                 &options,
                 |st: &mut AppState| &mut st.nav.launcher.project_combo,
-                Some(project.id.as_str()),
+                Some(current_id.as_str()),
                 "Project",
-                "Search projects…",
+                "Search launch targets…",
                 menu_w,
                 Placement::Bottom,
                 Some(trigger),
                 None,
-                choose_project,
+                choose_target,
                 k,
                 layer,
                 s.sheet_bottom_inset(),
@@ -433,27 +449,22 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
                 &s.nav.launcher.project_combo,
                 &options,
                 |st: &mut AppState| &mut st.nav.launcher.project_combo,
-                Some(project.id.as_str()),
+                Some(current_id.as_str()),
                 "Project",
-                "Search projects…",
+                "Search launch targets…",
                 menu_w,
                 Placement::Bottom,
                 Some(trigger),
                 None,
-                choose_project,
+                choose_target,
                 k,
                 layer,
             )
         });
     }
 
-    // Worktree — "Project checkout" or one of the project's worktrees.
-    let project_id = s.selected_project_id.as_deref();
-    let worktrees: Vec<_> = s
-        .worktrees
-        .iter()
-        .filter(|w| project_id.is_none_or(|pid| w.project_id == pid))
-        .collect();
+    // Worktree — "Project checkout" or one of the target host's worktrees.
+    let worktrees = s.launch_worktrees();
     if !worktrees.is_empty() {
         let mut options = vec![ComboboxOption::new("", "Project checkout")];
         options.extend(
@@ -472,6 +483,7 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
         let trigger = picker_trigger(
             label,
             Some(icon(&icons::GIT_BRANCH, 12.0).color(c.text_muted)),
+            None,
             open,
         );
         let choose_worktree = |st: &mut AppState, v: &str, _: &mut rune::Tx| {
@@ -527,7 +539,12 @@ fn target_pickers(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> E
             if i == 0 {
                 item
             } else {
-                row().gap(2.0).center_y().child(dot_separator()).child(item)
+                row()
+                    .key(format!("hero-picker-slot-{i}"))
+                    .gap(2.0)
+                    .center_y()
+                    .child(dot_separator())
+                    .child(item)
             }
         }))
 }
@@ -566,10 +583,14 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             ));
         form = form.child(body);
     } else if harnesses.is_empty() {
+        let none = match s.launch_target_host() {
+            Some(host) => format!("No agent CLIs found on {host}."),
+            None => "No installed agent CLIs were found on PATH.".into(),
+        };
         form = form
             .child(
                 row().w_full().center().child(
-                    text("No installed agent CLIs were found on PATH.")
+                    text(none)
                         .font(ty::ui_row())
                         .color(c.text_muted)
                         .wrap(),
@@ -607,6 +628,9 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .on_key_preview(|st: &mut AppState, ev, _| st.handle_composer_mention_key(ev))
             .on_submit(|st: &mut AppState, _| st.launch_from_hero())
             .on_input_paste(|st: &mut AppState, content, _| {
+                if st.mcp_intercept_callback_paste(content.text()) {
+                    return true;
+                }
                 !st.shell.launch_pending && st.paste_attachments(content)
             })
             .build(ds::kit::hero_composer_kit())

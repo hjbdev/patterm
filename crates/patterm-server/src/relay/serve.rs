@@ -6,7 +6,9 @@
 //!   host's socket client for its link generation, through the same control
 //!   gate as a browser's request. That client hears its terminals' frames
 //!   and events, which go back over the link.
-//! - `client.upload` saves a file for one of this host's agents.
+//! - `client.upload` saves a file for one of this host's agents; streamed
+//!   uploads use `client.upload.begin`, `.chunk`, `.finish` and `.abort`
+//!   within bounded temporary sessions.
 //!
 //! Nothing here routes onward: a request that names another host's record,
 //! or a host, gets 400.
@@ -63,6 +65,33 @@ struct SocketRequest {
 struct UploadRequest {
     name: String,
     data: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadBeginRequest {
+    name: String,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadChunkRequest {
+    id: String,
+    data: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadFinishRequest {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadAbortRequest {
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -451,13 +480,14 @@ fn encode_frame(damage: &Bytes) -> Option<Bytes> {
 
 /// `client.upload {name, data}`: saves a file a paired host's browser
 /// attached for one of this host's agents, and returns its path here.
+/// The old method for hosts before streamed uploads, at most 10 MiB.
 pub async fn upload(app: &App, params: Value) -> AppResult<Value> {
     let request: UploadRequest = parse(params)?;
     if request.name.is_empty() || request.name.encode_utf16().count() > 255 {
         return Err(bad_request("name must be 1 to 255 characters"));
     }
-    // Base64 of the largest upload, with room for padding.
-    if request.data.len() > (crate::uploads::MAX_UPLOAD_BYTES / 3 + 1) * 4 {
+    // Base64 of the legacy upload limit, with room for padding.
+    if request.data.len() > (crate::uploads::MAX_LEGACY_UPLOAD_BYTES / 3 + 1) * 4 {
         return Err(AppError::http(
             StatusCode::PAYLOAD_TOO_LARGE,
             "Request body is too large",
@@ -466,7 +496,7 @@ pub async fn upload(app: &App, params: Value) -> AppResult<Value> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(request.data.as_bytes())
         .map_err(|_| bad_request("data must be base64"))?;
-    if bytes.len() > crate::uploads::MAX_UPLOAD_BYTES {
+    if bytes.len() > crate::uploads::MAX_LEGACY_UPLOAD_BYTES {
         return Err(AppError::http(
             StatusCode::PAYLOAD_TOO_LARGE,
             "Request body is too large",
@@ -476,11 +506,99 @@ pub async fn upload(app: &App, params: Value) -> AppResult<Value> {
         .uploads
         .save(&request.name, &bytes)
         .await
-        .map_err(|error| match error {
-            crate::uploads::UploadError::Io(error) => AppError::from(error),
-            refused => AppError::http(StatusCode::UNPROCESSABLE_ENTITY, refused.to_string()),
-        })?;
+        .map_err(crate::uploads::UploadError::into_app_error)?;
     Ok(Value::String(path.to_string_lossy().into_owned()))
+}
+
+fn upload_id(request: &UploadChunkRequest) -> AppResult<&str> {
+    if request.id.is_empty() || request.id.len() > 64 {
+        return Err(AppError::http(
+            StatusCode::NOT_FOUND,
+            crate::uploads::UploadError::Unknown.to_string(),
+        ));
+    }
+    Ok(&request.id)
+}
+
+/// `client.upload.begin {name, size?}`: starts a streamed upload on this
+/// host owned by the calling peer and returns its session ID.
+pub async fn upload_begin(
+    app: &App,
+    caller: &PeerCaller,
+    params: Value,
+) -> AppResult<Value> {
+    let request: UploadBeginRequest = parse(params)?;
+    if request.name.is_empty() || request.name.encode_utf16().count() > 255 {
+        return Err(bad_request("name must be 1 to 255 characters"));
+    }
+    let id = app
+        .uploads
+        .begin_upload_for_peer(&request.name, request.size, &caller.host_id)
+        .await
+        .map_err(crate::uploads::UploadError::into_app_error)?;
+    Ok(Value::String(id))
+}
+
+/// `client.upload.chunk {id, data}`: appends one bounded base64 chunk.
+pub async fn upload_chunk(
+    app: &App,
+    caller: &PeerCaller,
+    params: Value,
+) -> AppResult<Value> {
+    let request: UploadChunkRequest = parse(params)?;
+    let id = upload_id(&request)?;
+    let max_encoded = crate::uploads::MAX_UPLOAD_CHUNK_BYTES.div_ceil(3) * 4;
+    if request.data.len() > max_encoded {
+        return Err(crate::uploads::UploadError::ChunkTooLarge.into_app_error());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(request.data.as_bytes())
+        .map_err(|_| bad_request("data must be base64"))?;
+    if bytes.len() > crate::uploads::MAX_UPLOAD_CHUNK_BYTES {
+        return Err(crate::uploads::UploadError::ChunkTooLarge.into_app_error());
+    }
+    app.uploads
+        .append_upload_for_peer(id, &bytes, &caller.host_id)
+        .await
+        .map_err(crate::uploads::UploadError::into_app_error)?;
+    Ok(Value::Null)
+}
+
+/// `client.upload.finish {id}`: commits a peer-owned streamed upload and
+/// returns its path on this host.
+pub async fn upload_finish(
+    app: &App,
+    caller: &PeerCaller,
+    params: Value,
+) -> AppResult<Value> {
+    let request: UploadFinishRequest = parse(params)?;
+    if request.id.is_empty() || request.id.len() > 64 {
+        return Err(crate::uploads::UploadError::Unknown.into_app_error());
+    }
+    let path = app
+        .uploads
+        .finish_upload_for_peer(&request.id, &caller.host_id)
+        .await
+        .map_err(crate::uploads::UploadError::into_app_error)?;
+    Ok(Value::String(path.to_string_lossy().into_owned()))
+}
+
+/// `client.upload.abort {id}`: ends a peer-owned streamed upload without
+/// storing it. Idempotent for a missing session; another peer's session is
+/// never touched.
+pub async fn upload_abort(
+    app: &App,
+    caller: &PeerCaller,
+    params: Value,
+) -> AppResult<Value> {
+    let request: UploadAbortRequest = parse(params)?;
+    if !request.id.is_empty() && request.id.len() <= 64 {
+        app.uploads
+            .abort_upload_for_peer(&request.id, &caller.host_id)
+            .await
+            .map_err(crate::uploads::UploadError::into_app_error)?;
+    }
+    Ok(Value::Null)
 }
 
 /// `bots.read`: who this host's turned-on bots are and where they work.
@@ -662,5 +780,465 @@ mod tests {
             .expect_err("onward IDs are refused");
             assert!(error.to_string().contains(ONWARD), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn streamed_upload_round_trips_and_bounds() {
+        let (data, app) = test_app().await;
+        let mut batch = Vec::new();
+        for _ in 0..4 {
+            batch.push(app.uploads.begin_upload("batch.zip", None).await.unwrap());
+        }
+        let fifth = app.uploads.begin_upload("fifth.zip", None);
+        tokio::pin!(fifth);
+        assert!(futures_util::poll!(&mut fifth).is_pending());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+        let mut sending = Vec::new();
+        for _ in 0..4 {
+            sending.push(app.uploads.outbound_slot(deadline).await.unwrap());
+        }
+        let outbound = app.uploads.outbound_slot(deadline);
+        tokio::pin!(outbound);
+        assert!(futures_util::poll!(&mut outbound).is_pending());
+        sending.pop();
+        drop(outbound.await.unwrap());
+        drop(sending);
+        app.uploads.abort_upload(&batch.pop().unwrap()).await;
+        batch.push(fifth.await.unwrap());
+        for id in batch {
+            app.uploads.abort_upload(&id).await;
+        }
+        let encoded = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let caller_a = caller();
+        let caller_b = PeerCaller {
+            host_id: "host_b".to_owned(),
+            name: "other".to_owned(),
+            generation: 1,
+        };
+        let id = upload_begin(
+            &app,
+            &caller_a,
+            json!({ "name": "Bundle.zip", "size": 5 }),
+        )
+        .await
+        .expect("begin")
+        .as_str()
+        .expect("id")
+        .to_owned();
+        upload_chunk(
+            &app,
+            &caller_a,
+            json!({ "id": id, "data": encoded(b"hello") }),
+        )
+        .await
+        .expect("chunk");
+        let path = upload_finish(&app, &caller_a, json!({ "id": id }))
+            .await
+            .expect("finish")
+            .as_str()
+            .expect("path")
+            .to_owned();
+        assert_eq!(std::fs::read(&path).expect("stored"), b"hello");
+        assert!(
+            path.starts_with(data.path().join("uploads").to_str().expect("UTF-8")),
+            "{path}"
+        );
+        let error = upload_finish(&app, &caller_a, json!({ "id": id }))
+            .await
+            .expect_err("finished session is gone");
+        assert_eq!(error.status_code().as_u16(), 404);
+
+        let id = upload_begin(&app, &caller_a, json!({ "name": "aborted.bin" }))
+            .await
+            .expect("begin")
+            .as_str()
+            .expect("id")
+            .to_owned();
+        upload_chunk(
+            &app,
+            &caller_a,
+            json!({ "id": id, "data": encoded(b"part") }),
+        )
+        .await
+        .expect("chunk");
+        upload_abort(&app, &caller_a, json!({ "id": id }))
+            .await
+            .expect("abort");
+        assert!(upload_finish(&app, &caller_a, json!({ "id": id }))
+            .await
+            .is_err());
+
+        let error = upload_begin(
+            &app,
+            &caller_a,
+            json!({ "name": "big.bin", "size": crate::uploads::MAX_UPLOAD_BYTES as u64 + 1 }),
+        )
+        .await
+        .expect_err("declared size is bounded");
+        assert_eq!(error.status_code().as_u16(), 413);
+        let big_chunk = vec![0_u8; crate::uploads::MAX_UPLOAD_CHUNK_BYTES + 1];
+        let error = upload_chunk(
+            &app,
+            &caller_a,
+            json!({ "id": "missing", "data": encoded(&big_chunk) }),
+        )
+        .await
+        .expect_err("chunk size is bounded");
+        assert_eq!(error.status_code().as_u16(), 413);
+        let legacy = upload(
+            &app,
+            json!({ "name": "legacy.txt", "data": encoded(b"legacy") }),
+        )
+        .await
+        .expect("legacy upload")
+        .as_str()
+        .expect("path")
+        .to_owned();
+        assert_eq!(std::fs::read(&legacy).expect("stored"), b"legacy");
+
+        // A declared length mismatch is refused both over and under.
+        let id = upload_begin(
+            &app,
+            &caller_a,
+            json!({ "name": "over.bin", "size": 5 }),
+        )
+        .await
+        .expect("begin")
+        .as_str()
+        .expect("id")
+        .to_owned();
+        let error = upload_chunk(
+            &app,
+            &caller_a,
+            json!({ "id": id, "data": encoded(b"hello!") }),
+        )
+        .await
+        .expect_err("over declared size");
+        assert_eq!(error.status_code().as_u16(), 400);
+        upload_abort(&app, &caller_a, json!({ "id": id }))
+            .await
+            .expect("abort over");
+        let id = upload_begin(
+            &app,
+            &caller_a,
+            json!({ "name": "under.bin", "size": 5 }),
+        )
+        .await
+        .expect("begin")
+        .as_str()
+        .expect("id")
+        .to_owned();
+        upload_chunk(
+            &app,
+            &caller_a,
+            json!({ "id": id, "data": encoded(b"hell") }),
+        )
+        .await
+        .expect("under declared size");
+        let error = upload_finish(&app, &caller_a, json!({ "id": id }))
+            .await
+            .expect_err("under declared size refused");
+        assert_eq!(error.status_code().as_u16(), 400);
+        let error = upload_finish(&app, &caller_a, json!({ "id": id }))
+            .await
+            .expect_err("mismatch session removed");
+        assert_eq!(error.status_code().as_u16(), 404);
+
+        // Another peer cannot append, finish or abort this peer's session.
+        let id = upload_begin(
+            &app,
+            &caller_a,
+            json!({ "name": "owned.bin", "size": 5 }),
+        )
+        .await
+        .expect("begin")
+        .as_str()
+        .expect("id")
+        .to_owned();
+        for error in [
+            upload_chunk(
+                &app,
+                &caller_b,
+                json!({ "id": id, "data": encoded(b"hello") }),
+            )
+            .await
+            .expect_err("other peer cannot append"),
+            upload_finish(&app, &caller_b, json!({ "id": id }))
+                .await
+                .expect_err("other peer cannot finish"),
+            upload_abort(&app, &caller_b, json!({ "id": id }))
+                .await
+                .expect_err("other peer cannot abort"),
+        ] {
+            assert_eq!(error.status_code().as_u16(), 404);
+        }
+        upload_chunk(
+            &app,
+            &caller_a,
+            json!({ "id": id, "data": encoded(b"hello") }),
+        )
+        .await
+        .expect("owner can still append");
+        let path = upload_finish(&app, &caller_a, json!({ "id": id }))
+            .await
+            .expect("owner can still finish")
+            .as_str()
+            .expect("path")
+            .to_owned();
+        assert_eq!(std::fs::read(&path).expect("stored"), b"hello");
+
+        // A local HTTP upload session is not visible to any peer either.
+        let id = app
+            .uploads
+            .begin_upload("local.bin", None)
+            .await
+            .expect("local begin");
+        let error = upload_chunk(
+            &app,
+            &caller_a,
+            json!({ "id": id, "data": encoded(b"x") }),
+        )
+        .await
+        .expect_err("peer cannot touch local session");
+        assert_eq!(error.status_code().as_u16(), 404);
+        app.uploads
+            .append_upload(&id, b"local")
+            .await
+            .expect("local append");
+        let path = app
+            .uploads
+            .finish_upload(&id)
+            .await
+            .expect("local finish");
+        assert_eq!(std::fs::read(path).expect("stored"), b"local");
+
+        // Local HTTP uploads enforce a declared Content-Length too.
+        for declared in [4, 6] {
+            let error = app
+                .uploads
+                .save_stream("local-mismatch.bin", Some(declared), Body::from("hello"))
+                .await
+                .expect_err("local declared mismatch");
+            assert_eq!(error.into_app_error().status_code().as_u16(), 400);
+        }
+    }
+
+    #[tokio::test]
+    async fn paired_upload_streams_exact_bytes_between_isolated_hosts() {
+        use crate::relay::client::{UploadTarget, upload_stream, upload_target};
+        use tokio::time::Duration;
+
+        let boot = move || async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            let origin = format!("http://127.0.0.1:{port}");
+            let data = tempfile::tempdir().expect("data directory");
+            let config = crate::config::ServerConfig {
+                data_dir: data.path().to_path_buf(),
+                port,
+                public_origin: origin.clone(),
+                owner_login: None,
+                renderer_dir: data.path().join("renderer"),
+                app_root: data.path().join("app"),
+                browser_idle_retire: None,
+                service_data_dir: false,
+                listen: vec![[127, 0, 0, 1].into()],
+                host_binary: data.path().join("patterm-host"),
+                mcp_binary: data.path().join("patterm-mcp"),
+                origin_from_env: false,
+                supervised: false,
+                history_home: crate::history::HistoryHome::Isolated(
+                    data.path().join("history-home"),
+                ),
+            };
+            let access = crate::access::ServerAccess::load(data.path()).expect("access");
+            let app = crate::app::AppState::build(
+                config,
+                access,
+                crate::app::AppOverrides::default(),
+            )
+            .await
+            .expect("app");
+            app.db.migrate().await.expect("migrate");
+            let routes = app.clone().into_router();
+            crate::relay::start(&app.peers, app.sockets.clone(), routes.clone());
+            app.peers.start(&app).await.expect("peers start");
+            let server = tokio::spawn(async move {
+                axum::serve(
+                    listener,
+                    routes.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+                )
+                .await
+                .expect("serve");
+            });
+            (data, app, port, origin, server)
+        };
+
+        let (data_a, app_a, _port_a, origin_a, server_a) = boot().await;
+        let (data_b, app_b, _port_b, origin_b, server_b) = boot().await;
+        crate::pairing::actions::rename(&app_a, "laptop")
+            .await
+            .expect("rename laptop");
+        crate::pairing::actions::rename(&app_b, "workstation")
+            .await
+            .expect("rename workstation");
+        let host_b_id = crate::pairing::hosts::identity(&app_b.db)
+            .await
+            .expect("identity")
+            .host_id;
+        let code = crate::pairing::actions::create_pairing_code(&app_b)
+            .await
+            .expect("pairing code")
+            .code;
+        crate::pairing::actions::pair(
+            &app_a,
+            patterm_protocol::hosts::PairHost {
+                url: origin_b.clone(),
+                code,
+            },
+        )
+        .await
+        .expect("pair");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !app_a.peers.connected(&host_b_id) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("peer link connected");
+
+        let peer = match upload_target(&app_a, None, Some("workstation"))
+            .await
+            .expect("target")
+        {
+            UploadTarget::Peer(peer) => peer,
+            UploadTarget::Local => panic!("expected paired target"),
+        };
+        let uploads_b = data_b.path().join("uploads");
+        let part_dir = uploads_b.join(".partial");
+        let count_files = |dir: &std::path::Path| {
+            std::fs::read_dir(dir)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+                        .count()
+                })
+                .unwrap_or(0)
+        };
+
+        // Many small HTTP frames coalesce over the real paired link, and
+        // the bytes on the agent host match exactly.
+        use std::io::{Cursor, Write as _};
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        archive.start_file(
+            "source.bin",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        ).unwrap();
+        for n in 0..177 {
+            archive.write_all(&[n; 64 * 1024]).unwrap();
+        }
+        let synthetic = archive.finish().unwrap().into_inner();
+        assert!(synthetic.len() > crate::uploads::MAX_INLINE_BYTES);
+        let chunks: Vec<Result<Bytes, std::io::Error>> = synthetic
+            .chunks(8 * 1024)
+            .map(|chunk| Ok(Bytes::copy_from_slice(chunk)))
+            .collect();
+        let response = reqwest::Client::builder().no_proxy().build().unwrap()
+            .post(format!("{origin_a}/api/upload?name=Bundle.zip&process_id=workstation%3Anew-conversation"))
+            .header("Origin", &origin_a)
+            .header("Content-Type", "application/octet-stream")
+            .body(reqwest::Body::wrap_stream(futures_util::stream::iter(chunks)))
+            .send().await.unwrap();
+        let status = response.status();
+        let reply = response.text().await.unwrap();
+        assert!(status.is_success(), "{status} {reply}");
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        let path = reply["path"].as_str().unwrap();
+        let file = app_b.uploads.describe(path, Some("Bundle.zip")).await.unwrap();
+        assert_eq!(file.mime, "application/zip");
+        assert_eq!(file.size, synthetic.len() as u64);
+        assert!(
+            path.starts_with(uploads_b.to_str().expect("UTF-8")),
+            "{path}"
+        );
+        assert_eq!(std::fs::read(&path).expect("stored"), synthetic);
+        assert!(!data_a.path().join("uploads").exists());
+        assert_eq!(count_files(&part_dir), 0);
+
+        // A partial coalesced chunk flushes before a slow body finishes.
+        let first = Bytes::from_static(b"first flushed chunk");
+        let rest = Bytes::from(vec![b'r'; 4096]);
+        let all: Vec<u8> = first
+            .iter()
+            .chain(rest.iter())
+            .copied()
+            .collect();
+        let first_len = first.len() as u64;
+        use futures_util::StreamExt as _;
+        let (resume, paused) = tokio::sync::oneshot::channel::<()>();
+        let stream = futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) })
+            .chain(futures_util::stream::once(async move {
+                paused.await.unwrap();
+                Ok(rest)
+            }));
+        let slow_peer = peer.clone();
+        let slow_app = app_a.clone();
+        let slow_total = all.len() as u64;
+        let task = tokio::spawn(async move {
+            upload_stream(
+                &slow_app,
+                &slow_peer,
+                "slow.bin",
+                Some(slow_total),
+                Body::from_stream(stream),
+            )
+            .await
+        });
+        let flushed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if std::fs::read_dir(&part_dir).is_ok_and(|entries| {
+                    entries.flatten().any(|entry| {
+                        std::fs::metadata(entry.path())
+                            .is_ok_and(|metadata| metadata.len() >= first_len)
+                    })
+                }) {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(flushed, "partial chunk should flush before the slow body ends");
+        resume.send(()).unwrap();
+        let path = task
+            .await
+            .expect("join slow upload")
+            .expect("slow upload");
+        assert_eq!(std::fs::read(&path).expect("stored"), all);
+
+        // Declared length mismatches fail over the pair and leave no file.
+        let before = count_files(&uploads_b);
+        for declared in [4, 6] {
+            let error = upload_stream(
+                &app_a,
+                &peer,
+                "mismatch.bin",
+                Some(declared),
+                Body::from("hello"),
+            )
+            .await
+            .expect_err("declared mismatch");
+            assert_eq!(error.status_code().as_u16(), 400);
+        }
+        assert_eq!(count_files(&uploads_b), before);
+        assert_eq!(count_files(&part_dir), 0);
+
+        server_a.abort();
+        server_b.abort();
     }
 }

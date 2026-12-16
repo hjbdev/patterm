@@ -90,10 +90,16 @@ async fn task_output(
     ))
 }
 
+#[derive(serde::Deserialize)]
+struct LaunchQuery {
+    figures: Option<String>,
+}
+
 /// Launches an installed harness for the user, as an orchestrator in the
 /// project, and registers its session.
 async fn launch(
     State(app): State<App>,
+    ApiQuery(query): ApiQuery<LaunchQuery>,
     ApiJson(input): ApiJson<LaunchAgent>,
 ) -> AppResult<Json<LaunchedAgent>> {
     let preset = trimmed("preset", input.preset, 160)?;
@@ -135,7 +141,7 @@ async fn launch(
             )));
         }
     }
-    let launched = start::start(
+    let launched = start::start_with_display(
         &app,
         Request {
             harness: input.harness,
@@ -151,6 +157,7 @@ async fn launch(
             initial_attachments: input.initial_attachments,
             ..Request::default()
         },
+        query.figures.as_deref() == Some("rune"),
     )
     .await?;
     Ok(Json(LaunchedAgent {

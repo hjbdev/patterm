@@ -8,7 +8,8 @@
 //!   ([`socket`]), in the browser's own lane. A controller-gated operation
 //!   is sent only by the browser here that controls the process; the other
 //!   host checks its own control again.
-//! - Uploads go as `client.upload` ([`upload`]).
+//! - Uploads go as chunked `client.upload.*` calls ([`upload_stream`]); an
+//!   older host gets the legacy `client.upload` for files up to 10 MiB.
 //!
 //! IDs are unqualified for the other host and its reply's are qualified
 //! again (`ids`). Failures follow PEER-V3's status mapping.
@@ -19,10 +20,12 @@ use axum::http::StatusCode;
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine as _;
+use futures_util::StreamExt as _;
 use patterm_protocol::agents::{
     AgentConversation, AgentSubscribe, AgentSubscribed, ConversationSync,
 };
 use serde_json::{Map, Value, json};
+use tokio::time::Instant;
 
 use super::allowlist;
 use super::ids::{self, View};
@@ -35,9 +38,22 @@ use crate::app::App;
 use crate::error::{AppError, AppResult};
 use crate::pairing::{PeerError, Peers};
 use crate::socket::{Caller, RemoteGrant};
+use crate::uploads::{
+    MAX_UPLOAD_CHUNK_BYTES, UPLOAD_IDLE_TIMEOUT, UPLOAD_TOTAL_TIMEOUT, UploadError,
+};
 
 /// A request body the typed API reads: at most 1 MiB, as `ApiJson`.
 const MAX_BODY: usize = 1024 * 1024;
+/// Begin may wait for a free slot, finish commits under the store lock.
+const UPLOAD_COMMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// Best-effort abort after a failed or cancelled upload.
+const UPLOAD_ABORT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Small HTTP body frames coalesce into ~1 MiB relayed chunks, bounded by
+/// the peer method's 2 MiB maximum.
+const RELAY_CHUNK_BYTES: usize = MAX_UPLOAD_CHUNK_BYTES / 2;
+/// Flush a partial chunk promptly on a slow uplink, well before a peer
+/// upload session's idle timeout.
+const RELAY_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The paired host a request names, if any: by its records' qualified IDs
 /// or by `host`. A request naming two hosts is refused.
@@ -78,6 +94,16 @@ fn target<'n>(
         pick(name)?;
     }
     Ok(chosen)
+}
+
+fn client_reply(view: &View, path: &str, reply: Value) -> Value {
+    // Native pages and their examples contain arbitrary, schema-validated
+    // JSON. Even fields named project_id or sha256 belong to the figure.
+    match path {
+        "/api/native-figures/{sha256}" | "/api/native-figure-templates/page"
+        | "/api/native-figure-templates/example" | "/api/settings/native-figure-templates" => reply,
+        _ => view.qualify(reply),
+    }
 }
 
 /// Runs an allowed typed route on the paired host it names. Others pass.
@@ -159,6 +185,9 @@ pub async fn routes(State(app): State<App>, request: Request, next: Next) -> App
             .map(|(_, value)| value.as_str())?;
         Some(match param {
             "project" => view.unqualify_project(value),
+            // Content hashes may be raw (with `?host=` naming the owning host)
+            // or qualified with a host prefix. Never add this host's prefix.
+            "sha256" if !value.contains(':') => value.to_owned(),
             param if is_record_segment(param) => view.unqualify_id(value),
             _ => value.to_owned(),
         })
@@ -178,7 +207,7 @@ pub async fn routes(State(app): State<App>, request: Request, next: Next) -> App
         .request(host_id, "client.api", Some(params), RELAY_TIMEOUT)
         .await
         .map_err(|error| error.for_owner(name))?;
-    let mut response = axum::Json(view.qualify(reply)).into_response();
+    let mut response = axum::Json(client_reply(&view, route.path, reply)).into_response();
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
         axum::http::HeaderValue::from_static("no-store"),
@@ -756,55 +785,401 @@ fn fault(error: &AppError) -> String {
     "Server Error".to_owned()
 }
 
-/// Saves an attachment on the paired host that runs the agent it's for,
-/// so the path the agent gets is on its own machine. `None` when the
-/// process is this host's.
-pub async fn upload(
+/// Where an upload is stored: this host, or a connected paired host.
+#[derive(Clone, Debug)]
+pub enum UploadTarget {
+    Local,
+    Peer(UploadPeer),
+}
+
+#[derive(Clone, Debug)]
+pub struct UploadPeer {
+    pub name: String,
+    pub host_id: String,
+    pub generation: u64,
+}
+
+/// Resolves `/api/upload`'s target from `process_id` or `host`. An explicit
+/// `host` names a unique paired host when no process exists yet; unknown,
+/// ambiguous or offline hosts are refused and never fall back to local.
+pub async fn upload_target(
     app: &App,
-    process_id: &str,
+    process_id: Option<&str>,
+    host: Option<&str>,
+) -> AppResult<UploadTarget> {
+    let process_id = process_id.filter(|id| !id.is_empty());
+    let has_host = host.is_some();
+    if has_host && process_id.is_some() {
+        return Err(AppError::http(
+            StatusCode::BAD_REQUEST,
+            "Specify either process_id or host, not both.",
+        ));
+    }
+    if let Some(host) = host {
+        let name = host.trim();
+        let names = names(app).await?;
+        return peer_named(app, &names, name).await;
+    }
+    if let Some((host, _)) = process_id.and_then(|id| id.split_once(':')) {
+        let names = names(app).await?;
+        return peer_named(app, &names, host).await;
+    }
+    Ok(UploadTarget::Local)
+}
+
+async fn peer_named(app: &App, names: &Names, host: &str) -> AppResult<UploadTarget> {
+    if host.is_empty() {
+        return Err(AppError::http(
+            StatusCode::BAD_REQUEST,
+            "host must not be empty.",
+        ));
+    }
+    let local = host == names.me;
+    let mut matched = names.peers.iter().filter(|(name, _, _)| name == host);
+    let first = matched.next();
+    let ambiguous = matched.next().is_some() || (local && first.is_some());
+    if ambiguous {
+        return Err(AppError::http(
+            StatusCode::BAD_REQUEST,
+            format!("More than one host is called {host}."),
+        ));
+    }
+    if local {
+        return Ok(UploadTarget::Local);
+    }
+    let Some((name, host_id, _)) = first else {
+        return Err(AppError::http(
+            StatusCode::BAD_REQUEST,
+            format!("No paired host is called {host}."),
+        ));
+    };
+    let Some(generation) = app.peers.generation(host_id) else {
+        return Err(PeerError::NotConnected.for_owner(name));
+    };
+    Ok(UploadTarget::Peer(UploadPeer {
+        name: name.clone(),
+        host_id: host_id.clone(),
+        generation,
+    }))
+}
+
+/// Streams an upload to `peer`, saving it on that host.
+pub async fn upload_stream(
+    app: &App,
+    peer: &UploadPeer,
     name: &str,
+    declared_size: Option<u64>,
+    body: Body,
+) -> AppResult<String> {
+    let deadline = Instant::now() + UPLOAD_TOTAL_TIMEOUT;
+    let _slot = app
+        .uploads
+        .outbound_slot(deadline)
+        .await
+        .map_err(UploadError::into_app_error)?;
+    let mut params = json!({ "name": name });
+    if let Some(size) = declared_size {
+        params["size"] = json!(size);
+    }
+    let begin = app
+        .peers
+        .request_via(
+            &peer.host_id,
+            peer.generation,
+            "client.upload.begin",
+            Some(params),
+            UPLOAD_COMMIT_TIMEOUT,
+        )
+        .await;
+    let id = match begin {
+        Ok(Value::String(id)) => id,
+        Ok(_) => return Err(bad_gateway(peer)),
+        Err(error) if peer_lacks_upload_method(&error) => {
+            return upload_legacy_stream(app, peer, name, declared_size, body, deadline).await;
+        }
+        Err(error) => return Err(error.for_owner(&peer.name)),
+    };
+    let mut guard = RemoteUploadGuard {
+        peers: app.peers.clone(),
+        host_id: peer.host_id.clone(),
+        generation: peer.generation,
+        id: id.clone(),
+        armed: true,
+    };
+    if let Err(error) = forward_upload_body(app, peer, &id, body, deadline).await {
+        abort_remote(app, peer, &id).await;
+        guard.armed = false;
+        return Err(error);
+    }
+    match app
+        .peers
+        .request_via(
+            &peer.host_id,
+            peer.generation,
+            "client.upload.finish",
+            Some(json!({ "id": id })),
+            UPLOAD_COMMIT_TIMEOUT,
+        )
+        .await
+    {
+        Ok(Value::String(path)) => {
+            guard.armed = false;
+            Ok(path)
+        }
+        Ok(_) => {
+            abort_remote(app, peer, &id).await;
+            guard.armed = false;
+            Err(bad_gateway(peer))
+        }
+        Err(error) => {
+            abort_remote(app, peer, &id).await;
+            guard.armed = false;
+            Err(error.for_owner(&peer.name))
+        }
+    }
+}
+
+fn peer_lacks_upload_method(error: &PeerError) -> bool {
+    matches!(
+        error,
+        PeerError::Remote { status, message }
+            if matches!(*status, 403 | 404 | 405) && message.contains("Unknown peer method")
+    )
+}
+
+async fn send_relay_chunk(
+    app: &App,
+    peer: &UploadPeer,
+    id: &str,
     bytes: &[u8],
-) -> AppResult<Option<String>> {
-    let Some((host, _)) = process_id.split_once(':') else {
-        return Ok(None);
-    };
-    let names = names(app).await?;
-    let Some((host_name, host_id)) = target(&names, &[host.to_owned()], None)? else {
-        return Ok(None);
-    };
-    // The peer link carries at most 10 MiB, so a larger video stays here
-    // with a reason rather than failing on the way.
-    if bytes.len() > crate::uploads::MAX_UPLOAD_BYTES {
+) -> AppResult<()> {
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    app.peers
+        .request_via(
+            &peer.host_id,
+            peer.generation,
+            "client.upload.chunk",
+            Some(json!({ "id": id, "data": data })),
+            UPLOAD_TIMEOUT,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|error| error.for_owner(&peer.name))
+}
+
+/// One round trip per full block rather than per incoming HTTP frame.
+/// Flush a partial block after a second, even if the next frame is delayed.
+async fn forward_upload_body(
+    app: &App,
+    peer: &UploadPeer,
+    id: &str,
+    body: Body,
+    total_deadline: Instant,
+) -> AppResult<()> {
+    let mut stream = body.into_data_stream();
+    let mut pending = Vec::with_capacity(RELAY_CHUNK_BYTES);
+    let mut idle_deadline = Instant::now() + UPLOAD_IDLE_TIMEOUT;
+    let mut flush_at = total_deadline;
+    loop {
+        let deadline = idle_deadline.min(total_deadline);
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(timeout_error());
+        }
+        if now >= flush_at {
+            send_relay_chunk(app, peer, id, &pending).await?;
+            pending.clear();
+            flush_at = total_deadline;
+            continue;
+        }
+        let mut frame = match tokio::time::timeout_at(deadline.min(flush_at), stream.next()).await {
+            Err(_) => continue, // Check which deadline expired above.
+            Ok(None) => break,
+            Ok(Some(Err(_))) => {
+                return Err(AppError::http(
+                    StatusCode::BAD_REQUEST,
+                    "The upload was interrupted.",
+                ));
+            }
+            Ok(Some(Ok(frame))) => frame,
+        };
+        while !frame.is_empty() {
+            if pending.is_empty() {
+                flush_at = Instant::now() + RELAY_FLUSH_INTERVAL;
+            }
+            let take = (RELAY_CHUNK_BYTES - pending.len()).min(frame.len());
+            pending.extend_from_slice(&frame.split_to(take));
+            if pending.len() == RELAY_CHUNK_BYTES {
+                send_relay_chunk(app, peer, id, &pending).await?;
+                pending.clear();
+                flush_at = total_deadline;
+            }
+        }
+        idle_deadline = Instant::now() + UPLOAD_IDLE_TIMEOUT;
+    }
+    if !pending.is_empty() {
+        send_relay_chunk(app, peer, id, &pending).await?;
+    }
+    Ok(())
+}
+
+/// A paired host from before streamed uploads takes only a small legacy
+/// base64 call. Keep that working without buffering a large file: anything
+/// over its 10 MiB limit is refused instead of stored here.
+async fn upload_legacy_stream(
+    app: &App,
+    peer: &UploadPeer,
+    name: &str,
+    declared_size: Option<u64>,
+    body: Body,
+    deadline: Instant,
+) -> AppResult<String> {
+    if declared_size.is_some_and(|size| size > crate::uploads::MAX_LEGACY_UPLOAD_BYTES as u64) {
         return Err(AppError::http(
             StatusCode::PAYLOAD_TOO_LARGE,
             format!(
-                "Files sent to an agent on {host_name} must be at most 10 MiB, videos included"
+                "Files sent to an agent on {} must be at most 10 MiB until {} is updated",
+                peer.name, peer.name
             ),
         ));
     }
-    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut stream = body.into_data_stream();
+    let mut bytes = Vec::new();
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(timeout_error());
+        }
+        let wait = UPLOAD_IDLE_TIMEOUT.min(deadline - now);
+        let next = match tokio::time::timeout(wait, stream.next()).await {
+            Err(_) => return Err(timeout_error()),
+            Ok(None) => break,
+            Ok(Some(Ok(chunk))) => chunk,
+            Ok(Some(Err(_))) => {
+                return Err(AppError::http(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Request body is too large",
+                ));
+            }
+        };
+        if let Some(declared) = declared_size
+            && bytes.len() as u64 + next.len() as u64 > declared
+        {
+            return Err(UploadError::SizeMismatch.into_app_error());
+        }
+        if bytes.len() + next.len() > crate::uploads::MAX_LEGACY_UPLOAD_BYTES {
+            return Err(AppError::http(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "Files sent to an agent on {} must be at most 10 MiB until {} is updated",
+                    peer.name, peer.name
+                ),
+            ));
+        }
+        bytes.extend_from_slice(&next);
+    }
+    if let Some(declared) = declared_size
+        && bytes.len() as u64 != declared
+    {
+        return Err(UploadError::SizeMismatch.into_app_error());
+    }
+    let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
     let reply = app
         .peers
-        .request(
-            host_id,
+        .request_via(
+            &peer.host_id,
+            peer.generation,
             "client.upload",
             Some(json!({ "name": name, "data": data })),
             UPLOAD_TIMEOUT,
         )
         .await
-        .map_err(|error| error.for_owner(host_name))?;
+        .map_err(|error| error.for_owner(&peer.name))?;
     match reply {
-        Value::String(path) => Ok(Some(path)),
-        _ => Err(AppError::http(
-            StatusCode::BAD_GATEWAY,
-            format!("The request failed on {host_name}."),
-        )),
+        Value::String(path) => Ok(path),
+        _ => Err(bad_gateway(peer)),
+    }
+}
+
+fn bad_gateway(peer: &UploadPeer) -> AppError {
+    AppError::http(
+        StatusCode::BAD_GATEWAY,
+        format!("The request failed on {}.", peer.name),
+    )
+}
+
+fn timeout_error() -> AppError {
+    AppError::http(StatusCode::REQUEST_TIMEOUT, "The upload timed out.")
+}
+
+async fn abort_remote(app: &App, peer: &UploadPeer, id: &str) {
+    let _ = app
+        .peers
+        .request_via(
+            &peer.host_id,
+            peer.generation,
+            "client.upload.abort",
+            Some(json!({ "id": id })),
+            UPLOAD_ABORT_TIMEOUT,
+        )
+        .await;
+}
+
+/// Aborts the remote session if this request is cancelled mid-upload.
+struct RemoteUploadGuard {
+    peers: Peers,
+    host_id: String,
+    generation: u64,
+    id: String,
+    armed: bool,
+}
+
+impl Drop for RemoteUploadGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let peers = self.peers.clone();
+        let host_id = std::mem::take(&mut self.host_id);
+        let generation = self.generation;
+        let id = std::mem::take(&mut self.id);
+        handle.spawn(async move {
+            let _ = peers
+                .request_via(
+                    &host_id,
+                    generation,
+                    "client.upload.abort",
+                    Some(json!({ "id": id })),
+                    UPLOAD_ABORT_TIMEOUT,
+                )
+                .await;
+        });
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_figure_data_is_opaque_to_record_qualification() {
+        let view = View {
+            peer: "peer".into(), me: "here".into(),
+            links: vec![("project_local".into(), "project_remote".into())],
+        };
+        let page = json!({"sha256": "a".repeat(64), "data": {
+            "project_id": "project_remote", "session_id": "session_1"
+        }});
+        for path in ["/api/native-figures/{sha256}", "/api/native-figure-templates/example"] {
+            assert_eq!(client_reply(&view, path, page.clone()), page);
+        }
+        let ordinary = client_reply(&view, "/api/projects", page);
+        assert_eq!(ordinary["data"]["project_id"], "project_local");
+        assert_eq!(ordinary["data"]["session_id"], "peer:session_1");
+    }
 
     #[test]
     fn ids_on_two_hosts_are_refused() {
@@ -823,5 +1198,22 @@ mod tests {
     fn a_paired_bot_path_names_its_host() {
         assert!(is_record_segment("bot"));
         assert!(!is_record_segment("bots"));
+    }
+
+    #[test]
+    fn only_an_unknown_peer_method_falls_back_to_legacy_upload() {
+        assert!(peer_lacks_upload_method(&PeerError::Remote {
+            status: 403,
+            message: "Unknown peer method: client.upload.begin".to_owned(),
+        }));
+        assert!(peer_lacks_upload_method(&PeerError::Remote {
+            status: 404,
+            message: "Unknown peer method: client.upload.begin".to_owned(),
+        }));
+        assert!(!peer_lacks_upload_method(&PeerError::Remote {
+            status: 403,
+            message: "That request cannot reach another host.".to_owned(),
+        }));
+        assert!(!peer_lacks_upload_method(&PeerError::NotConnected));
     }
 }

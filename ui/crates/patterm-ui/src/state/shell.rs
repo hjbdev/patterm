@@ -487,6 +487,8 @@ struct PendingProjectRename {
 
 /// `Project logo`: pick a file already in the project, or go back to the monogram.
 pub struct ProjectLogoUi {
+    host: Option<String>,
+    host_id: Option<String>,
     pub project_id: String,
     pub project_name: String,
     pub candidates: Vec<LogoCandidate>,
@@ -520,6 +522,8 @@ pub enum Feedback {
     Copied(String),
     LinkCopied,
     Saved,
+    /// A short confirmation such as a completed MCP callback paste.
+    Notice(String),
     /// A pasted image over the desktop shell's limit (`shell_clipboard`).
     PasteTooLarge,
     /// A conversation history import that failed (`import_notices`).
@@ -533,6 +537,7 @@ impl Feedback {
     pub fn seconds(&self) -> f64 {
         match self {
             Self::ImportFailed(_) | Self::ActionFailed(_) => 8.0,
+            Self::Notice(_) => 4.0,
             _ => 1.3,
         }
     }
@@ -572,6 +577,9 @@ pub struct ShellUiState {
     pub launch_preset: usize,
     pub launch_worktree: Option<String>,
     pub launch_worktree_combo: ComboboxState,
+    /// Explicit launch target choice (local or a linked paired host's project).
+    pub launch_target: Option<super::types::LaunchTargetPin>,
+    pub launch_target_combo: ComboboxState,
     pub launch_prompt: TextEdit,
     pub launch_error: Option<String>,
     pub launch_pending: bool,
@@ -654,6 +662,8 @@ impl ShellUiState {
             launch_preset: 0,
             launch_worktree: None,
             launch_worktree_combo: ComboboxState::default(),
+            launch_target: None,
+            launch_target_combo: ComboboxState::default(),
             launch_prompt: TextEdit::new(""),
             launch_error: None,
             launch_pending: false,
@@ -792,6 +802,8 @@ impl ShellUiState {
             launch_preset: 0,
             launch_worktree: None,
             launch_worktree_combo: ComboboxState::default(),
+            launch_target: None,
+            launch_target_combo: ComboboxState::default(),
             launch_prompt: TextEdit::new(""),
             launch_error: None,
             launch_pending: false,
@@ -838,6 +850,8 @@ impl ShellUiState {
         self.bot_picker_open = false;
         self.new_agent_open = false;
         self.launch_worktree_combo.close();
+        self.launch_target_combo.close();
+        self.launch_target = None;
         self.launch_prompt = TextEdit::new("");
         self.launch_error = None;
         self.launch_pending = false;
@@ -1220,19 +1234,27 @@ impl AppState {
     pub fn open_new_agent(&mut self) {
         self.shell.new_agent_open = true;
         self.shell.launch_error = None;
+        self.shell.launch_target = None;
+        self.shell.launch_target_combo.close();
         self.ensure_launch_host_data();
         self.normalise_launch_harness();
         self.shell.launch_preset = 0;
         self.shell.launch_worktree = self
             .selected_worktree_id
             .clone()
-            .filter(|id| self.worktrees.iter().any(|w| &w.id == id));
+            .filter(|id| {
+                self.launch_worktrees()
+                    .iter()
+                    .any(|worktree| &worktree.id == id)
+            });
         self.shell.launch_prompt = TextEdit::new("");
+        self.reroute_launch_attachments(false);
     }
 
     pub fn close_new_agent(&mut self) {
         self.shell.new_agent_open = false;
         self.shell.launch_worktree_combo.close();
+        self.shell.launch_target_combo.close();
         self.shell.launch_error = None;
     }
 
@@ -1249,27 +1271,47 @@ impl AppState {
             && self.tab == Tab::NewConversation
             && !self.shell.new_agent_open;
         if hero {
-            if self.shell.launch_prompt.text.trim().is_empty()
-                || self.attachments_block_send().is_some()
-            {
+            if self.shell.launch_prompt.text.trim().is_empty() {
                 return;
             }
+            if let Some(blocked) = self.attachments_block_send() {
+                self.shell.launch_error = Some(blocked);
+                return;
+            }
+        }
+        if self.shell.launch_pending {
+            return;
+        }
+        if self.active_project().is_none() {
+            self.shell.launch_error = Some("Choose a project first.".into());
+            return;
+        }
+        if let Some(error) = self.launch_target_error() {
+            self.shell.launch_error = Some(error);
+            return;
+        }
+        let Some(target) = self.current_launch_target() else {
+            self.shell.launch_error =
+                Some("The launch target is no longer available. Choose another.".into());
+            return;
+        };
+        let worktree_id = self.shell.launch_worktree.clone();
+        if let Some(id) = worktree_id.as_deref()
+            && !self
+                .launch_worktrees()
+                .iter()
+                .any(|worktree| worktree.id == id)
+        {
+            self.shell.launch_error = Some(
+                "The chosen worktree is no longer available on this machine. Choose another or launch in the project directory."
+                    .into(),
+            );
+            return;
         }
         if !self.launch_harnesses().contains(&self.shell.launch_harness) {
             self.shell.launch_error = Some("Select an available harness before launching.".into());
             return;
         }
-        if self.shell.launch_pending {
-            return;
-        }
-        let Some(project_id) = self
-            .active_project()
-            .map(|p| p.id.clone())
-            .or_else(|| self.selected_project_id.clone())
-        else {
-            self.shell.launch_error = Some("Choose a project first.".into());
-            return;
-        };
         let harness = self.shell.launch_harness;
         let selection = self.launch_selection();
         let model = selection.model.clone();
@@ -1278,7 +1320,6 @@ impl AppState {
             Some(text) => text.trim().to_owned(),
             None => super::conversation::outgoing_text(&self.shell.launch_prompt),
         };
-        let worktree_id = self.shell.launch_worktree.clone();
 
         if self.conn == ConnState::Live {
             let Some(net) = self.net.clone() else {
@@ -1287,7 +1328,7 @@ impl AppState {
             };
             self.shell.launch_origin = hero.then(|| {
                 (
-                    project_id.clone(),
+                    target.project_id.clone(),
                     self.shell.launch_prompt.text.clone(),
                     self.composer_files()
                         .iter()
@@ -1299,16 +1340,17 @@ impl AppState {
             let payload = launch_agent_payload(
                 harness,
                 selection,
-                project_id.clone(),
+                target.target_project_id.clone(),
                 worktree_id.clone(),
                 prompt,
                 hero,
                 files,
             );
             let body = serde_json::to_value(&payload).unwrap_or(Value::Null);
+            let path = self.launch_agents_path(target.host.as_deref());
             net.send(NetCommand::HttpPost {
                 id: "launch_agent".into(),
-                path: "/api/agents".into(),
+                path,
                 body: Some(body),
             });
             self.shell.launch_error = None;
@@ -1320,7 +1362,10 @@ impl AppState {
         let short = super::uuid::new_v4();
         let short = &short[..8];
         let id = format!("sess_{short}");
-        let process_id = format!("agent_{short}");
+        let process_id = match &target.host {
+            Some(host) => format!("{host}:agent_{short}"),
+            None => format!("agent_{short}"),
+        };
         let title = prompt
             .lines()
             .next()
@@ -1328,7 +1373,7 @@ impl AppState {
             .filter(|line| !line.is_empty())
             .map(|line| truncate_label(line, 52))
             .unwrap_or_else(|| format!("New {} agent", harness_label(harness)));
-        let project = self.projects.iter().find(|p| p.id == project_id).cloned();
+        let project_id = target.project_id.clone();
         self.sessions.insert(
             0,
             SessionEntry {
@@ -1340,7 +1385,7 @@ impl AppState {
                 activity: "working".into(),
                 harness: harness.as_str().to_owned(),
                 model,
-                host: project.and_then(|p| p.host),
+                host: target.host,
                 status_label: None,
                 asking: None,
                 close_request: None,
@@ -1422,6 +1467,8 @@ impl AppState {
             path,
             kind: patterm_protocol::projects::ProjectKind::Workspace,
             host: None,
+            host_id: None,
+            remotes: Vec::new(),
             logo: None,
         });
         self.select_project(&id);
@@ -1455,6 +1502,8 @@ impl AppState {
             return;
         };
         let form = ProjectLogoUi {
+            host: project.host.clone(),
+            host_id: self.host_id_for(project.host.as_deref()),
             project_id: project_id.to_owned(),
             project_name: project.name.clone(),
             candidates: Vec::new(),
@@ -1685,7 +1734,6 @@ impl AppState {
         self.submit_project_logo(Some(data));
     }
 
-    #[cfg(target_arch = "wasm32")]
     pub fn pick_project_logo(&mut self, tx: &mut rune::Tx) {
         let dialog = self.shell.project_dialog_id.clone();
         let options = rune::FileDialogOptions {
@@ -1693,11 +1741,30 @@ impl AppState {
             ..Default::default()
         };
         tx.pick_files(options, move |st: &mut AppState, files, _| {
-            if st.shell.project_dialog_id == dialog
-                && let Ok(Some(files)) = files
-                && let Some(file) = files.into_iter().next()
+            if st.shell.project_dialog_id != dialog || !st.can_mutate() {
+                return;
+            }
+            let file = match files {
+                Ok(Some(files)) => files.into_iter().next(),
+                Ok(None) => return,
+                Err(_) => {
+                    if let Some(ProjectAction::Logo(form)) = st.shell.project_action.as_mut() {
+                        form.error = Some("Could not open the file picker.".into());
+                    }
+                    return;
+                }
+            };
+            let Some(file) = file else { return };
+            #[cfg(target_arch = "wasm32")]
+            st.prepare_logo(crate::net::LogoSource::Upload(file));
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(ProjectAction::Logo(form)) = st.shell.project_action.as_mut()
+                && !form.busy && !form.loading
+                && let Some(net) = &st.net
             {
-                st.prepare_logo(crate::net::LogoSource::Upload(file));
+                form.error = None;
+                form.busy = true;
+                net.prepare_logo(format!("project_raster:{dialog}"), file);
             }
         });
     }
@@ -1725,6 +1792,15 @@ impl AppState {
 
     pub fn submit_project_logo(&mut self, logo: Option<String>) {
         if !self.can_mutate() {
+            return;
+        }
+        let Some(ProjectAction::Logo(target)) = self.shell.project_action.as_ref() else { return };
+        if !self.host_identity_matches(target.host.as_deref(), target.host_id.as_deref())
+            || !self.projects.iter().any(|p| p.id == target.project_id && p.host == target.host)
+        {
+            if let Some(ProjectAction::Logo(form)) = self.shell.project_action.as_mut() {
+                form.error = Some("The project or its host changed. Reopen the logo picker.".into());
+            }
             return;
         }
         let Some(ProjectAction::Logo(form)) = self.shell.project_action.as_mut() else {
@@ -1804,7 +1880,7 @@ impl AppState {
 
     pub fn snooze_project_next_workday(&mut self) {
         self.snooze_project_until(next_workday_start(
-            &self.settings.notifications.workday_start,
+            &self.settings.local_notifications().workday_start,
         ));
     }
 
@@ -3366,6 +3442,7 @@ impl AppState {
         feed.blur_at = None;
         feed.viewed = None;
         feed.in_view = None;
+        self.settings_notifications_desktop_clear();
     }
 
     /// A tray row: read it, close the tray and open its page (`open` in
@@ -3620,10 +3697,14 @@ impl AppState {
 
     /// Each frame's notification upkeep, called from `poll`.
     pub fn notifications_poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
-        if let Some(delay) = self.notifications_attention(now, tx.window_visible()) {
+        let changed = self.settings_notifications_poll_push();
+        let visible = tx.window_visible();
+        if let Some(delay) = self.notifications_attention(now, visible) {
             tx.wake_after(std::time::Duration::from_secs_f64(delay.max(0.05)));
         }
-        false
+        let focused = visible && self.shell.notif.window_focus.unwrap_or_else(window_focused);
+        self.settings_notifications_desktop_poll(now, focused, tx);
+        changed
     }
 
     /// Presence on change and every 30 s while focused (`reportPresence`), and the focused
@@ -4096,6 +4177,8 @@ impl AppState {
                                     path: project.path.clone(),
                                     kind: project.kind,
                                     host: project.host.clone(),
+                                    host_id: None,
+                                    remotes: Vec::new(),
                                     logo: project.logo.clone(),
                                 });
                             }
@@ -4398,6 +4481,7 @@ impl AppState {
         }
         match serde_json::from_value::<NotificationChange>(payload) {
             Ok(change) => {
+                self.settings_notifications_on_change(&change);
                 // A new record about the page in view is read at once (`inView`).
                 if let NotificationChange::Raised { notification } = &change
                     && notification.read_at.is_none()
@@ -4571,6 +4655,8 @@ mod project_tests {
             path: "/srv/rune".into(),
             kind: patterm_protocol::projects::ProjectKind::Workspace,
             host: None,
+            host_id: None,
+            remotes: Vec::new(),
             logo: None,
         });
         state.selected_project_id = Some("proj_rune".into());
@@ -4644,6 +4730,8 @@ mod project_tests {
             path: "/srv/rune".into(),
             kind: patterm_protocol::projects::ProjectKind::Workspace,
             host: None,
+            host_id: None,
+            remotes: Vec::new(),
             logo: None,
         });
         state.selected_project_id = Some("proj_rune".into());
@@ -4727,6 +4815,139 @@ mod project_tests {
         assert!(state.project_snoozed("proj_rune"));
         assert!(!state.shell.waking.contains_key("proj_rune"));
         assert!(state.shell.project_action.is_none());
+    }
+
+    #[test]
+    fn desktop_notifications_respect_preferences_focus_and_changes() {
+        let mut state = AppState::live();
+        state.conn = ConnState::Live;
+        let record = |id: &str,
+                      delivery: &str,
+                      held: bool,
+                      urgency: &str,
+                      source: &str,
+                      title: &str,
+                      audience: &str,
+                      read: bool,
+                      host: Option<&str>| {
+            let read_at = if read { json!("2026-12-14T10:01:00Z") } else { Value::Null };
+            json!({
+                "id": id, "project_id": "proj_p", "process_id": "proc_p", "session_id": null,
+                "source": source, "kind": "attention", "urgency": urgency,
+                "delivery": delivery, "held": held, "audience": audience,
+                "routed_to_process_id": null, "title": title, "body": "Body", "occurrences": 1,
+                "created_at": "2026-12-14T10:00:00Z", "updated_at": "2026-12-14T10:00:00Z",
+                "read_at": read_at, "resolved_at": null, "url": "/projects/proj_p/agents/s",
+                "project_name": "p", "process_name": null, "host": host,
+            })
+        };
+        let raised = |state: &mut AppState, value: Value| {
+            state.apply_shell_push(
+                "notifications-changed",
+                json!({ "type": "raised", "notification": value }),
+            );
+        };
+
+        raised(
+            &mut state,
+            record("id1", "all", false, "normal", "integrated", "Hello", "user", false, Some("work")),
+        );
+        assert!(state.settings_notifications_take_desktop_due(4.9, false).is_empty());
+        let due = state.settings_notifications_take_desktop_due(5.0, false);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, "id1");
+        assert_eq!(due[0].title, "Hello on work");
+        assert_eq!(due[0].body, "Body");
+        assert_eq!(due[0].urgency, NotificationUrgency::Normal);
+
+        // A focused window swallows a due notice instead of showing it later.
+        raised(
+            &mut state,
+            record("id2", "all", false, "normal", "integrated", "Focused", "user", false, None),
+        );
+        assert!(state.settings_notifications_take_desktop_due(10.0, true).is_empty());
+        assert!(state.settings_notifications_take_desktop_due(20.0, false).is_empty());
+
+        // High urgency is immediate, except the test notice that waits five seconds.
+        raised(
+            &mut state,
+            record("id3", "all", false, "high", "runtime", "Failure", "user", false, None),
+        );
+        let due = state.settings_notifications_take_desktop_due(20.0, false);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].urgency, NotificationUrgency::High);
+        raised(
+            &mut state,
+            record("id4", "all", false, "high", "system", "Test notification", "user", false, None),
+        );
+        assert!(state.settings_notifications_take_desktop_due(24.9, false).is_empty());
+        let due = state.settings_notifications_take_desktop_due(25.0, false);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].title, "Test notification");
+
+        // In-app, held, read, parent-only and low urgency rules.
+        raised(
+            &mut state,
+            record("in_app", "in_app", false, "normal", "integrated", "In app", "user", false, None),
+        );
+        raised(
+            &mut state,
+            record("held", "all", true, "normal", "integrated", "Held", "user", false, None),
+        );
+        raised(
+            &mut state,
+            record("read", "all", false, "normal", "integrated", "Read", "user", true, None),
+        );
+        raised(
+            &mut state,
+            record("parent", "all", false, "normal", "integrated", "Parent", "parent", false, None),
+        );
+        assert!(state.settings_notifications_take_desktop_due(100.0, false).is_empty());
+        raised(
+            &mut state,
+            record("low", "all", false, "low", "terminal", "Bell", "user", false, None),
+        );
+        let due = state.settings_notifications_take_desktop_due(105.0, false);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].urgency, NotificationUrgency::Low);
+
+        // Read, resolved and held updates cancel pending notices.
+        raised(
+            &mut state,
+            record("id7", "all", false, "normal", "integrated", "Cancel", "user", false, None),
+        );
+        state.apply_shell_push(
+            "notifications-changed",
+            json!({ "type": "read", "ids": ["id7"] }),
+        );
+        assert!(state.settings_notifications_take_desktop_due(120.0, false).is_empty());
+        raised(
+            &mut state,
+            record("id8", "all", false, "normal", "integrated", "Holding", "user", false, None),
+        );
+        state.apply_shell_push(
+            "notifications-changed",
+            json!({
+                "type": "updated",
+                "notification": record("id8", "all", true, "normal", "integrated", "Holding", "user", false, None),
+            }),
+        );
+        assert!(state.settings_notifications_take_desktop_due(130.0, false).is_empty());
+
+        // Disconnect/auth and reset clear pending notices; nothing is replayed.
+        raised(
+            &mut state,
+            record("id9", "all", false, "normal", "integrated", "Disconnect", "user", false, None),
+        );
+        state.notifications_on_disconnect();
+        assert!(state.settings_notifications_take_desktop_due(140.0, false).is_empty());
+        state.conn = ConnState::Live;
+        raised(
+            &mut state,
+            record("id10", "all", false, "normal", "integrated", "Reset", "user", false, None),
+        );
+        state.apply_shell_push("notifications-changed", json!({ "type": "reset" }));
+        assert!(state.settings_notifications_take_desktop_due(150.0, false).is_empty());
     }
 
     #[test]

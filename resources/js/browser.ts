@@ -299,8 +299,9 @@ function createBrowserApi(): Window['patterm'] {
     uploadFile: async (file, processId) => {
       // The server applies 10 MiB to anything but an MP4, QuickTime or WebM video.
       if (file.size > 100 * 1024 * 1024) throw new Error('Files must be at most 10 MiB, or 100 MiB for an MP4, QuickTime or WebM video');
-      // A minute, plus time for a large video on a slow phone uplink (about 1 Mbit/s).
-      const timeout = 60_000 + Math.ceil(file.size / (128 * 1024)) * 1000;
+      // Small files can queue behind large ones. Match Rune's 45 minutes for
+      // queuing and transfer, two for paired storage and one for the reply.
+      const timeout = (45 + 2 + 1) * 60_000;
       const response = await fetch(`/api/upload?name=${encodeURIComponent(file.name)}${processId ? `&process_id=${encodeURIComponent(processId)}` : ''}`, { method: 'POST', body: file, signal: AbortSignal.timeout(timeout) });
       const result = await response.json() as { path: string; message?: string; error?: string };
       if (!response.ok) throw new Error(result.message ?? result.error ?? 'Upload failed');

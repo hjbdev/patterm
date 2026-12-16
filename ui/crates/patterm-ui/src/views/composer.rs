@@ -210,8 +210,12 @@ fn composer_card(
                 || st.handle_composer_goal_key(ev)
         })
         .on_submit(|st: &mut AppState, _| st.send_chat_message())
-        // Pasted files attach as Attach adds them, under the same conditions.
+        // Pasted MCP callbacks complete locally and never enter the draft; pasted files attach
+        // as Attach adds them, under the same conditions.
         .on_input_paste(move |st: &mut AppState, content, _| {
+            if st.mcp_intercept_callback_paste(content.text()) {
+                return true;
+            }
             !attach_disabled && st.paste_attachments(content)
         })
         .build(ds::kit::composer_kit())
@@ -423,17 +427,17 @@ fn composer_card(
         );
     } else {
         let title = if goal_mode {
-            "Set goal"
+            "Set goal".to_owned()
         } else if pending {
-            "Resolve the pending delivery before sending again"
+            "Resolve the pending delivery before sending again".to_owned()
         } else if sending {
-            "Sending"
+            "Sending".to_owned()
         } else if let Some(blocked) = s.attachments_block_send() {
             blocked
         } else if busy {
-            "The agent is working: this joins its queue"
+            "The agent is working: this joins its queue".to_owned()
         } else {
-            "Send message"
+            "Send message".to_owned()
         };
         let mut send = row()
             .key("conv-send-btn")
@@ -860,7 +864,7 @@ pub(super) fn attachment_strip(s: &AppState) -> El {
         .children(
             s.composer_files()
                 .iter()
-                .map(|attachment| attachment_chip(attachment, attachment.remote(active))),
+                .map(|attachment| attachment_chip(attachment, attachment.remote(active.as_deref()))),
         )
 }
 
@@ -1649,6 +1653,88 @@ mod tests {
         // A space ends the command token.
         draft(&mut rt, "/compact now");
         assert!(rt.state.active_slash_query().is_none());
+    }
+
+    #[test]
+    fn mcp_callback_paste_does_not_enter_the_hero_composer() {
+        let mut state = AppState::demo();
+        state.tab = Tab::NewConversation;
+        state.mobile_screen = MobileScreen::Detail;
+        state.conn = crate::state::ConnState::Live;
+        state.shell.launch_prompt = rune::TextEdit::new("");
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        let field = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("hero-input") && !e.exiting)
+            .expect("hero composer");
+        let [x, y, w, h] = field.target;
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+        settle(&mut rt);
+        let callback = "http://[::1]:54321/callback?state=state-2&error=access_denied";
+        rt.paste_content(rune::ClipboardContent::new(callback));
+        settle(&mut rt);
+        assert_eq!(rt.state.shell.launch_prompt.text, "");
+        assert_eq!(rt.state.settings.mcp.pending_callback_pastes.len(), 1);
+        rt.paste("ordinary hero paste");
+        settle(&mut rt);
+        assert_eq!(rt.state.shell.launch_prompt.text, "ordinary hero paste");
+    }
+
+    #[test]
+    fn mcp_callback_paste_is_consumed_and_ordinary_paste_still_enters() {
+        let mut rt = desk();
+        rt.update(|s, _| {
+            s.conn = crate::state::ConnState::Live;
+            s.settings.host.select(None);
+        });
+        draft(&mut rt, "keep this draft");
+        let callback = "http://127.0.0.1:51234/callback?code=secret-code&state=state-1";
+        rt.paste_content(rune::ClipboardContent::new(callback));
+        settle(&mut rt);
+        assert_eq!(rt.state.composer.text, "keep this draft");
+        assert_eq!(rt.state.settings.mcp.pending_callback_pastes.len(), 1);
+        assert!(rt.state.conversation.attachments.is_empty());
+
+        // A late unhandled reply never falls back into the current (or another) draft.
+        draft(&mut rt, "other thread draft");
+        let token = rt
+            .state
+            .settings
+            .mcp
+            .pending_callback_pastes
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        let reply = rt
+            .state
+            .settings
+            .host
+            .fence(&format!("settings:mcp:callback_paste:{token}"));
+        rt.update(move |s, _| {
+            s.settings_on_net_reply(
+                &reply,
+                true,
+                Some(serde_json::json!({ "handled": false, "name": null })),
+                None,
+            );
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.composer.text, "other thread draft");
+        assert!(matches!(
+            &rt.state.shell.feedback,
+            Some((crate::state::shell::Feedback::ActionFailed(message), _))
+                if message.contains("sign-in field")
+        ));
+
+        rt.paste(" + ordinary");
+        settle(&mut rt);
+        assert_eq!(rt.state.composer.text, "other thread draft + ordinary");
+        assert!(rt.state.settings.mcp.pending_callback_pastes.is_empty());
     }
 
     #[test]
@@ -2532,6 +2618,39 @@ mod tests {
             }),
             "the sent bubble shows named pills"
         );
+    }
+
+    #[test]
+    fn enter_keeps_the_preset_harness_in_the_draft_and_sent_message() {
+        use crate::state::conversation::{MentionKind, outgoing_text};
+        use patterm_protocol::harnesses::HarnessId;
+        let mut rt = desk();
+        let mut workhorse = rt.state.settings.presets.presets[0].clone();
+        workhorse.id = "workhorse".into();
+        workhorse.name = "Workhorse".into();
+        workhorse.harness = HarnessId::OpenCode;
+        rt.state.settings.presets.presets.push(workhorse.clone());
+        draft(&mut rt, "@work");
+        let choice = rt.state.mention_candidates().remove(0);
+        assert_eq!(choice.kind, MentionKind::Preset("opencode".into()));
+        press(&mut rt, Key::Enter);
+        settle(&mut rt);
+        let token = "[patterm_preset:Workhorse]";
+        assert_eq!(outgoing_text(&rt.state.composer), token);
+        assert_eq!(rt.state.mention_chip(token).unwrap().harness.as_deref(), Some("opencode"));
+        rt.click("conv-send-btn");
+        settle(&mut rt);
+        let message = &rt.state.messages.last().unwrap().text;
+        assert_eq!(message, token);
+        let sent = rt.state.mention_display(message);
+        assert_eq!(sent.chips[0].1.harness.as_deref(), Some("opencode"));
+
+        workhorse.harness = HarnessId::Agy;
+        workhorse.name = "workhorse".into();
+        rt.state.settings.presets.presets.push(workhorse);
+        assert!(rt.state.mention_chip(token).unwrap().harness.is_none());
+        let qualified = rt.state.mention_chip("[patterm_preset:opencode/Workhorse]").unwrap();
+        assert_eq!(qualified.harness.as_deref(), Some("opencode"));
     }
 
     #[test]

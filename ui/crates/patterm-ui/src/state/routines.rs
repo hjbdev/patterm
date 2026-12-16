@@ -540,7 +540,8 @@ impl AppState {
     /// The editor's models for `harness` from the page's host's catalogue.
     pub fn routine_models(&self, harness: HarnessId) -> &[patterm_protocol::harnesses::HarnessModel] {
         if self.routines.host.selected().is_none() {
-            return self.settings.models_for(harness);
+            return self.settings.local_catalog().providers.get(harness)
+                .map(|p| p.models.as_slice()).unwrap_or_default();
         }
         self.routines
             .host_models
@@ -2473,6 +2474,8 @@ mod tests {
             path: "/srv/w".into(),
             kind: patterm_protocol::projects::ProjectKind::Workspace,
             host: Some("work".into()),
+            host_id: None,
+            remotes: Vec::new(),
             logo: None,
         });
         assert!(s.host_options(ROUTINE_HOSTS, None).len() == 2, "This host and work");

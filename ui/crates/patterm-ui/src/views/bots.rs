@@ -1671,6 +1671,7 @@ fn work_log_drawer(s: &AppState, k: &Kit, bot: &BotItem, mobile: bool) -> El {
         TranscriptHooks {
             copied_key: s.shell.copied_key(),
             media: None,
+            cx: None,
             key_prefix: "bot-",
             show_working_dot: false,
             bot_bubbles: false,
@@ -1898,6 +1899,9 @@ fn composer(s: &AppState, bot: &BotItem, mobile: bool, live: bool) -> El {
         .label(placeholder)
         .width(None)
         .auto_grow(1, 8);
+    editor = editor.on_input_paste(|st: &mut AppState, content, _| {
+        st.mcp_intercept_callback_paste(content.text())
+    });
     if live {
         editor = editor
             .on_edit(|st: &mut AppState| &mut st.bots.composer)
@@ -2934,6 +2938,26 @@ mod tests {
         assert!(!live_key(&rt, "bot-voice-pane"));
         assert!(rt.state.bots.voice.is_none());
         assert!(live_key(&rt, "bot-composer-input"), "chat returns");
+    }
+
+    #[test]
+    fn mcp_callback_paste_does_not_enter_the_bot_composer() {
+        let mut rt = bots_rt();
+        rt.update(|s, _| {
+            s.conn = ConnState::Live;
+            s.settings.host.select(None);
+            s.bots.composer = rune::TextEdit::new("");
+        });
+        settle(&mut rt);
+        click(&mut rt, "bot-composer-input");
+        let callback = "http://localhost:43210/callback?code=bot-secret&state=state-1";
+        rt.paste_content(rune::ClipboardContent::new(callback));
+        settle(&mut rt);
+        assert_eq!(rt.state.bots.composer.text, "");
+        assert_eq!(rt.state.settings.mcp.pending_callback_pastes.len(), 1);
+        rt.paste("ordinary bot paste");
+        settle(&mut rt);
+        assert_eq!(rt.state.bots.composer.text, "ordinary bot paste");
     }
 
     #[test]
