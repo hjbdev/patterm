@@ -339,6 +339,7 @@ pub(super) struct Outbox(Arc<OutboxState>);
 struct OutboxState {
     frames: mpsc::UnboundedSender<Vec<u8>>,
     queued: AtomicUsize,
+    oversized: AtomicBool,
     closed: AtomicBool,
     overflow: Notify,
 }
@@ -349,6 +350,7 @@ impl Outbox {
         let state = OutboxState {
             frames,
             queued: AtomicUsize::new(0),
+            oversized: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             overflow: Notify::new(),
         };
@@ -407,10 +409,14 @@ impl Outbox {
         frame.push(kind);
         frame.extend_from_slice(payload);
         let size = frame.len();
-        let before = self.0.queued.fetch_add(size, Ordering::SeqCst);
-        // One frame always goes, however large: a big snapshot isn't a
-        // controller falling behind.
-        if before > 0 && before + size > MAX_QUEUED_BYTES {
+        // A single large snapshot can be in flight alongside the bounded
+        // event queue. A concurrent status event must not evict the controller.
+        let full = if size > MAX_QUEUED_BYTES {
+            self.0.oversized.swap(true, Ordering::SeqCst)
+        } else {
+            self.0.queued.fetch_add(size, Ordering::SeqCst) + size > MAX_QUEUED_BYTES
+        };
+        if full {
             self.close();
             self.0.overflow.notify_one();
             return;
@@ -421,7 +427,11 @@ impl Outbox {
     }
 
     fn sent(&self, size: usize) {
-        self.0.queued.fetch_sub(size, Ordering::SeqCst);
+        if size > MAX_QUEUED_BYTES {
+            self.0.oversized.store(false, Ordering::SeqCst);
+        } else {
+            self.0.queued.fetch_sub(size, Ordering::SeqCst);
+        }
     }
 
     fn close(&self) {
@@ -430,7 +440,7 @@ impl Outbox {
 
     /// Frames are still waiting to be written.
     pub fn pending(&self) -> bool {
-        self.0.queued.load(Ordering::SeqCst) > 0
+        self.0.queued.load(Ordering::SeqCst) > 0 || self.0.oversized.load(Ordering::SeqCst)
     }
 
     async fn overflowed(&self) {
@@ -488,6 +498,27 @@ fn incarnation() -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_snapshot_can_overlap_events_without_unbounding_the_queue() {
+        let (out, mut frames) = Outbox::new();
+        let snapshot = vec![0; MAX_QUEUED_BYTES];
+        out.push(FRAME_EVENTS, b"before");
+        out.push(FRAME_CONTROL, &snapshot);
+        out.push(FRAME_EVENTS, b"after");
+        for kind in [FRAME_EVENTS, FRAME_CONTROL, FRAME_EVENTS] {
+            assert!(out.pending());
+            let frame = frames.try_recv().expect("queued frame");
+            assert_eq!(frame[4], kind);
+            out.sent(frame.len());
+        }
+        assert!(!out.pending());
+        out.push(FRAME_CONTROL, &snapshot);
+        assert!(out.pending());
+        out.push(FRAME_CONTROL, &snapshot);
+        assert!(out.0.closed.load(Ordering::SeqCst));
+        assert_eq!(frames.len(), 1);
+    }
 
     #[test]
     fn a_focus_prompt_is_an_ordered_prompt() {

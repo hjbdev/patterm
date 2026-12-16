@@ -528,10 +528,6 @@ async fn serve() -> anyhow::Result<u8> {
             tracing::error!("a terminal host connection ended; restarting to reconnect");
             RESTART_EXIT_CODE
         }
-        () = app.harnesses.lost() => {
-            tracing::error!("a harness host connection ended; restarting to reconnect");
-            RESTART_EXIT_CODE
-        }
         signal = stop_signal() => {
             signal?;
             0

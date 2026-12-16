@@ -122,6 +122,13 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
             let id = request["id"].as_u64();
             let method = request["method"].as_str().unwrap_or_default();
             let result = match method {
+                "host.handshake" => Ok(json!({
+                    "protocol_version":1,"role":"harness","host_id":"fake","incarnation":"a","pid":1
+                })),
+                "harness.list" => Ok(json!({"sessions":[{
+                    "session_id":"session_assistant","harness":"codex","native_id":"thread",
+                    "epoch":"epoch","status":"idle","ended":false
+                }]})),
                 "harness.start" => {
                     script.log.lock().expect("log").push("start".to_owned());
                     if request["params"]["launch"]["context"]
@@ -146,6 +153,9 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                 "harness.snapshot" => {
                     let known = request["params"]["known"].as_str().expect("receipt");
                     let mut log = script.log.lock().expect("log");
+                    if log.last().is_some_and(|entry| entry == "disconnect") {
+                        break;
+                    }
                     log.push(known.to_owned());
                     Ok(match log.len() {
                         1 => json!({"epoch":"one","snapshot":snapshot(),"receipt":"cached"}),
@@ -275,6 +285,73 @@ async fn test_app() -> (App, tempfile::TempDir, Arc<Script>) {
     )
     .await;
     (app, data, script)
+}
+
+#[tokio::test]
+async fn harness_eof_renews_only_the_subscription_without_restarting_the_server() {
+    let (app, data, script) = test_app().await;
+    seed_wake(&app).await.expect("seed");
+    app.agents.end_hibernation(&app.db, "process_assistant").await.expect("awake");
+    let generation = crate::hosts::Generation {
+        role: crate::hosts::Role::Harness,
+        id: "fake".into(),
+        dir: data.path().to_owned(),
+    };
+    fake_host(&generation.socket(), script.clone()).await;
+    let frames = app.harnesses.take_frames().expect("frames");
+    let runner = tokio::spawn(crate::agents::Agents::run(app.clone(), frames));
+    app.harnesses
+        .recover(&app.supervisor, generation.clone())
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while app.agents.epoch_of("process_assistant").as_deref() != Some("epoch") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("initial subscription");
+    std::fs::rename(generation.socket(), data.path().join("old.sock")).expect("rotate");
+    fake_host(&generation.socket(), script.clone()).await;
+    script.log.lock().expect("log").push("disconnect".into());
+    assert!(app.harnesses.snapshot("session_assistant").await.is_err());
+    tokio::select! {
+        () = tokio::time::sleep(Duration::from_secs(4)) => panic!("no recovery"),
+        () = async {
+            while script.log.lock().expect("log").len() < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } => {}
+    }
+    assert_eq!(
+        *script.log.lock().expect("log"),
+        ["subscribe", "disconnect", "subscribe"]
+    );
+    app.harnesses
+        .snapshot("session_assistant")
+        .await
+        .expect("new controller");
+    attach_host(
+        &app,
+        &data.path().join("unaffected.sock"),
+        "other",
+        "session_other",
+        Arc::new(Script::default()),
+    )
+    .await;
+    app.harnesses.retire_stopped(&generation).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while app.agents.session_of("process_assistant").is_some() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("stopped host reconciled");
+    app.harnesses.snapshot("session_other").await.expect("other host still serving");
+    runner.abort();
+    assert!(matches!(
+        app.harnesses.snapshot("session_assistant").await,
+        Err(crate::hosts::HostError::Refused(_))
+    ));
 }
 
 #[tokio::test]

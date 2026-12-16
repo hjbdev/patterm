@@ -5,8 +5,8 @@
 //! The current generation starts with the first session. At boot the
 //! server reconnects to every generation still running and tells the older
 //! ones to drain: they keep their sessions, take no new ones, and exit with
-//! the last. As with terminals, losing a host connection restarts the
-//! server, which reconnects and resubscribes; nothing is replayed.
+//! the last. A lost controller reconnects to its own generation and
+//! renews subscriptions without replaying commands.
 //!
 //! Part 2's integrated session service owns what sessions exist, their
 //! launch specs and resume; this module only moves them to and from hosts.
@@ -26,13 +26,15 @@ use patterm_protocol::harness_host::{
 };
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::mpsc;
 
 use crate::util::lock;
 
 pub use stream::Stream;
 
-use crate::hosts::{Frame, HostConnection, HostError, Role, Supervisor, child_environment};
+use crate::hosts::{
+    Frame, Generation, HostConnection, HostError, Role, Supervisor, child_environment,
+};
 
 /// Starting an agent can mean starting its CLI, a daemon, and MCP servers.
 const START_TIMEOUT: Duration = Duration::from_secs(120);
@@ -57,6 +59,20 @@ pub enum Update {
     },
     /// A session ended or failed by itself.
     Session(SessionInfo),
+}
+
+/// Keep disconnects ordered behind all frames from the old controller.
+pub enum Incoming {
+    Frame(Frame),
+    Disconnected(Generation),
+    Resume(SessionInfo),
+    Missing(String),
+}
+
+impl From<Frame> for Incoming {
+    fn from(frame: Frame) -> Self {
+        Self::Frame(frame)
+    }
 }
 
 type Routes = Arc<Mutex<HashMap<String, String>>>;
@@ -85,17 +101,9 @@ pub struct Harnesses {
     routes: Routes,
     streams: Mutex<HashMap<String, Stream>>,
     snapshots: Mutex<VecDeque<Arc<SnapshotBase>>>,
-    frames: mpsc::Sender<Frame>,
-    received: Mutex<Option<mpsc::Receiver<Frame>>>,
+    frames: mpsc::Sender<Incoming>,
+    received: Mutex<Option<mpsc::Receiver<Incoming>>>,
     stopping: AtomicBool,
-    lost: Arc<Loss>,
-}
-
-/// Whether a host connection has ended, and a wake-up when one does.
-#[derive(Default)]
-struct Loss {
-    happened: AtomicBool,
-    changed: Notify,
 }
 
 impl Default for Harnesses {
@@ -109,7 +117,6 @@ impl Default for Harnesses {
             frames,
             received: Mutex::new(Some(received)),
             stopping: AtomicBool::new(false),
-            lost: Arc::default(),
         }
     }
 }
@@ -167,7 +174,7 @@ impl Harnesses {
 
     /// The frames every connected host sends. Taken once, by the consumer
     /// that passes them to [`Harnesses::accept`].
-    pub fn take_frames(&self) -> Option<mpsc::Receiver<Frame>> {
+    pub fn take_frames(&self) -> Option<mpsc::Receiver<Incoming>> {
         lock(&self.received).take()
     }
 
@@ -449,17 +456,6 @@ impl Harnesses {
         }
     }
 
-    /// Resolves when a host connection ends while the server isn't stopping.
-    pub async fn lost(&self) {
-        loop {
-            let changed = self.lost.changed.notified();
-            if self.lost.happened.load(Ordering::SeqCst) && !self.stopping() {
-                return;
-            }
-            changed.await;
-        }
-    }
-
     pub fn stopping(&self) -> bool {
         self.stopping.load(Ordering::Relaxed)
     }
@@ -469,11 +465,9 @@ impl Harnesses {
         self.stopping.store(true, Ordering::Relaxed);
     }
 
-    /// A Quit that failed: takes sessions and prompts again. A host
-    /// connection lost meanwhile restarts the server, as it would have.
+    /// A failed Quit allows recovery, sessions and prompts again.
     pub fn end_stopping(&self) {
         self.stopping.store(false, Ordering::Relaxed);
-        self.lost.changed.notify_waiters();
     }
 
     async fn current(
@@ -510,10 +504,114 @@ impl Harnesses {
         tokio::spawn(forward(
             frames,
             self.frames.clone(),
-            self.lost.clone(),
+            generation.clone(),
             retired,
         ));
         Ok(Arc::new(connection))
+    }
+
+    /// One worker per disconnected generation. Only a successful handover
+    /// starts another reader, so repeated EOFs cannot fork recovery loops.
+    pub async fn recover(&self, supervisor: &Supervisor, generation: Generation) {
+        let mut delay = Duration::from_millis(500);
+        loop {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(10));
+            if self.stopping() {
+                continue;
+            }
+            match self.reattach(supervisor, &generation).await {
+                Ok(()) => return,
+                Err(error) => {
+                    tracing::warn!(%error, generation = %generation.id, "could not reattach harness controller")
+                }
+            }
+            if matches!(supervisor.is_active(&generation).await, Ok(false)) && !self.stopping() {
+                self.retire_stopped(&generation).await;
+                return;
+            }
+        }
+    }
+
+    /// Only after the supervisor confirms the process is gone. The next
+    /// explicit launch may start a fresh current generation as usual.
+    pub(crate) async fn retire_stopped(&self, generation: &Generation) {
+        let missing = {
+            let mut state = self.state.lock().await;
+            state.hosts.remove(&generation.id);
+            if state.current.as_ref() == Some(&generation.id) {
+                state.current = None;
+            }
+            self.reconcile_routes(generation, HashMap::new())
+        };
+        tracing::warn!(generation = %generation.id, sessions = missing.len(), "harness host stopped");
+        for update in missing {
+            if self.frames.send(update).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    fn reconcile_routes(
+        &self,
+        generation: &Generation,
+        mut held: HashMap<String, SessionInfo>,
+    ) -> Vec<Incoming> {
+        let mut routes = lock(&self.routes);
+        let mut updates = Vec::new();
+        lock(&self.snapshots).retain(|base| routes.get(&base.session_id) != Some(&generation.id));
+        lock(&self.streams).retain(|session, _| routes.get(session) != Some(&generation.id));
+        routes.retain(|session, owner| {
+            if *owner != generation.id {
+                return true;
+            }
+            if let Some(info) = held.remove(session) {
+                updates.push(Incoming::Resume(info));
+                true
+            } else {
+                updates.push(Incoming::Missing(session.clone()));
+                false
+            }
+        });
+        updates
+    }
+
+    async fn reattach(
+        &self,
+        supervisor: &Supervisor,
+        generation: &Generation,
+    ) -> Result<(), HostError> {
+        let (connection, frames) = supervisor.connect(generation).await?;
+        let listed: Sessions = decode(connection.request("harness.list", json!({})).await?)?;
+        let held: HashMap<_, _> = listed
+            .sessions
+            .into_iter()
+            .map(|info| (info.session_id.clone(), info))
+            .collect();
+        let (draining, updates) = {
+            let mut state = self.state.lock().await;
+            let draining = state.current.as_ref() != Some(&generation.id);
+            let Some(host) = state.hosts.get_mut(&generation.id) else {
+                return Ok(());
+            };
+            let updates = self.reconcile_routes(generation, held);
+            host.connection = Arc::new(connection);
+            (draining, updates)
+        };
+        tracing::info!(generation = %generation.id, sessions = updates.len(), "reattached harness controller");
+        for update in updates {
+            if self.frames.send(update).await.is_err() {
+                return Ok(());
+            }
+        }
+        let retired = draining.then(|| (self.routes.clone(), generation.id.clone()));
+        tokio::spawn(forward(
+            frames,
+            self.frames.clone(),
+            generation.clone(),
+            retired,
+        ));
+        Ok(())
     }
 
     async fn route(&self, session_id: &str) -> Result<Arc<HostConnection>, HostError> {
@@ -552,12 +650,12 @@ impl Harnesses {
 /// none leads to it, its exit is the drain finishing, not a lost host.
 async fn forward(
     mut from: mpsc::Receiver<Frame>,
-    to: mpsc::Sender<Frame>,
-    lost: Arc<Loss>,
+    to: mpsc::Sender<Incoming>,
+    generation: Generation,
     retired: Option<(Routes, String)>,
 ) {
     while let Some(frame) = from.recv().await {
-        if to.send(frame).await.is_err() {
+        if to.send(Incoming::Frame(frame)).await.is_err() {
             return;
         }
     }
@@ -567,8 +665,8 @@ async fn forward(
         tracing::info!(generation, "a drained harness host finished");
         return;
     }
-    lost.happened.store(true, Ordering::SeqCst);
-    lost.changed.notify_waiters();
+    tracing::warn!(generation = %generation.id, "harness controller disconnected; reconnecting in place");
+    let _ = to.send(Incoming::Disconnected(generation)).await;
 }
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T, HostError> {

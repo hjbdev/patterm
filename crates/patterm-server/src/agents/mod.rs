@@ -43,8 +43,8 @@ use crate::app::App;
 use crate::conversations::archive;
 use crate::error::{AppError, AppResult};
 use crate::events::{self, ActivityChanged, PendingChanged};
-use crate::harness::Update;
-use crate::hosts::{Frame, HostError};
+use crate::harness::{Incoming, Update};
+use crate::hosts::HostError;
 use crate::time::now_iso;
 use crate::util::lock;
 /// One live session the server follows.
@@ -80,11 +80,43 @@ pub struct Agents {
 
 impl Agents {
     /// Reads the hosts' frames until the server stops. Run once, at start.
-    pub async fn run(app: App, mut frames: mpsc::Receiver<Frame>) {
+    pub async fn run(app: App, mut frames: mpsc::Receiver<impl Into<Incoming>>) {
         while let Some(frame) = frames.recv().await {
-            let Some(update) = app.harnesses.accept(&frame) else {
-                continue;
+            let update = match frame.into() {
+                Incoming::Frame(frame) => app.harnesses.accept(&frame),
+                Incoming::Disconnected(generation) => {
+                    let app = app.clone();
+                    tokio::spawn(async move {
+                        app.harnesses.recover(&app.supervisor, generation).await;
+                    });
+                    None
+                }
+                Incoming::Resume(info) => {
+                    if app.agents.process_of(&info.session_id).is_none() {
+                        continue;
+                    }
+                    if info.ended || info.failure.is_some() {
+                        Some(Update::Session(info))
+                    } else {
+                        Some(Update::Resync {
+                            session_id: info.session_id,
+                        })
+                    }
+                }
+                Incoming::Missing(session_id) => {
+                    if let Some(process_id) = app.agents.process_of(&session_id)
+                        && !app.agents.is_hibernated(&process_id)
+                        && let Err(error) = app
+                            .agents
+                            .exited(&app, &session_id, &process_id, "exited", None)
+                            .await
+                    {
+                        tracing::warn!(%error, "could not reconcile a missing session");
+                    }
+                    None
+                }
             };
+            let Some(update) = update else { continue };
             let result = match update {
                 Update::Events { session_id, events } => {
                     app.agents.events(&app, &session_id, events).await
