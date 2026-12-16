@@ -40,6 +40,9 @@ use rune_kit::{ComboboxOption, ComboboxState};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+mod presets;
+mod summaries;
+
 use super::hosts::{HostList, HostPin, HostScope};
 use super::{AppState, ConnState, Tab, url_encode_component, uuid};
 
@@ -406,6 +409,8 @@ pub struct PresetEditor {
     pub service_tier_combo: ComboboxState,
     pub make_default: bool,
     pub error: Option<String>,
+    /// The host the dialog was opened for; its save goes there or nowhere.
+    pub pin: HostPin,
 }
 
 /// A destructive action waiting on the owner's confirmation.
@@ -666,6 +671,8 @@ pub struct SettingsUiState {
     pub summary_providers: Vec<SummaryProviderState>,
     pub summary_last_error: Option<String>,
     pub summary_model: TextEdit,
+    pub summary_ui: summaries::SummaryUiState,
+    pub preset_ui: presets::PresetUiState,
 
     // Idle compaction
     pub idle_compaction: IdleCompactionSettings,
@@ -741,6 +748,8 @@ impl SettingsUiState {
             summary_providers: Vec::new(),
             summary_last_error: None,
             summary_model: TextEdit::new(""),
+            summary_ui: summaries::SummaryUiState::default(),
+            preset_ui: presets::PresetUiState::default(),
             idle_compaction: IdleCompactionSettings::default(),
             idle_minutes: None,
             remote: None,
@@ -1094,6 +1103,7 @@ impl SettingsUiState {
                     .then(|| "OpenCode isn't signed in to a provider.".into()),
             })
             .collect();
+        st.summary_ui.saved = Some(st.auto_summaries.clone());
         st.idle_compaction.codex = false;
         st.idle_minutes = Some(IdleMinutes {
             claude: 55,
@@ -1577,6 +1587,8 @@ impl AppState {
 
     /// Forget what the chosen host's pages hold, secrets included, and close their dialogs.
     fn settings_drop_host_data(&mut self) {
+        self.settings_summary_drop_host();
+        self.settings_presets_reset_pending();
         self.settings.updates.reset();
         self.settings.telemetry.reset();
         let pending_callback = !self.settings.mcp.pending_callback_pastes.is_empty();
@@ -1609,6 +1621,8 @@ impl AppState {
         self.settings_usage_on_leave();
         self.access_on_leave();
         self.settings.figures.close_example();
+        self.settings_summary_reset_pending();
+        self.settings_presets_reset_pending();
         if self.settings.host.selected().is_some() {
             self.settings.host.select(None);
             self.settings_drop_host_data();
@@ -1814,6 +1828,8 @@ impl AppState {
         self.settings_bots_on_connected();
         self.settings.host.refence();
         self.settings_usage_on_connected();
+        self.settings_summary_reset_pending();
+        self.settings_presets_reset_pending();
         self.host_edit_on_connected();
         self.settings.updates.reset();
         self.settings.telemetry.reset();
@@ -1979,6 +1995,12 @@ impl AppState {
         if self.settings_bots_on_net_reply(kind, ok, result.as_ref(), error.as_deref()) {
             return;
         }
+        if self.settings_summary_on_reply(kind, fenced, ok, result.as_ref(), error.as_deref()) {
+            return;
+        }
+        if self.settings_presets_on_reply(kind, fenced, ok, result.as_ref(), error.as_deref()) {
+            return;
+        }
         let mut reload = false;
         let kind = if let Some((op @ ("appearance" | "appearance_save"), generation)) =
             kind.split_once(':')
@@ -2034,9 +2056,6 @@ impl AppState {
                 "appearance_save" => self.read_appearance(),
                 "notifications_save" => {
                     self.settings_get("notifications", "/api/settings/notifications")
-                }
-                "auto_summaries_save" => {
-                    self.settings_get("auto_summaries", "/api/settings/auto-summaries")
                 }
                 "idle_compaction_save" => {
                     self.settings_get("idle_compaction", "/api/settings/idle-compaction")
@@ -2133,25 +2152,6 @@ impl AppState {
                 if let Ok(n) = serde_json::from_value::<NotificationSettings>(val) {
                     st.notifications = n;
                     st.notifications_loaded = true;
-                }
-            }
-            "auto_summaries" => {
-                if let Ok(read) = serde_json::from_value::<AutoSummariesRead>(val) {
-                    st.summary_model =
-                        TextEdit::new(read.settings.models.of(read.settings.provider));
-                    st.auto_summaries = read.settings;
-                    st.summary_providers = read.providers;
-                    st.summary_last_error = read.last_error;
-                    st.auto_summaries_loaded = true;
-                }
-            }
-            "auto_summaries_save" => {
-                if let Ok(a) = serde_json::from_value::<AutoSummarySettings>(val) {
-                    if !st.summary_model.focused {
-                        st.summary_model = TextEdit::new(a.models.of(a.provider));
-                    }
-                    st.auto_summaries = a;
-                    st.auto_summaries_loaded = true;
                 }
             }
             "idle_compaction" => {
@@ -2351,63 +2351,6 @@ impl AppState {
         self.settings_save_appearance();
     }
 
-    // ── Auto-summaries ─────────────────────────────────────────────────────
-
-    fn settings_save_auto_summaries(&mut self) {
-        if self.settings_live() && !self.settings.auto_summaries_loaded {
-            self.settings.error =
-                Some("Still loading auto-summary settings — retrying from server".into());
-            self.settings_get("auto_summaries", "/api/settings/auto-summaries");
-            return;
-        }
-        // The whole setting reads as a patch.
-        let body = serde_json::to_value(&self.settings.auto_summaries).ok();
-        self.settings_send(NetCommand::HttpPut {
-            id: "settings:auto_summaries_save".into(),
-            path: "/api/settings/auto-summaries".into(),
-            body,
-        });
-    }
-
-    pub fn settings_toggle_auto_summaries(&mut self) {
-        let a = &mut self.settings.auto_summaries;
-        a.enabled = !a.enabled;
-        self.settings_save_auto_summaries();
-    }
-
-    pub fn settings_toggle_summary_titles(&mut self) {
-        let a = &mut self.settings.auto_summaries;
-        a.titles = !a.titles;
-        self.settings_save_auto_summaries();
-    }
-
-    pub fn settings_set_summary_provider(&mut self, provider: SummaryProvider) {
-        let a = &mut self.settings.auto_summaries;
-        a.provider = provider;
-        self.settings.summary_model = TextEdit::new(a.models.of(provider));
-        self.settings_save_auto_summaries();
-    }
-
-    pub fn settings_set_summary_interval(&mut self, seconds: u16) {
-        self.settings.auto_summaries.interval_seconds = seconds;
-        self.settings_save_auto_summaries();
-    }
-
-    /// Saves the typed model for the selected provider; an empty field keeps the old one.
-    pub fn settings_apply_summary_model(&mut self) {
-        let model = self.settings.summary_model.text.trim().to_owned();
-        let a = &mut self.settings.auto_summaries;
-        if model.is_empty() || model == a.models.of(a.provider) {
-            return;
-        }
-        match a.provider {
-            SummaryProvider::Claude => a.models.claude = model,
-            SummaryProvider::Codex => a.models.codex = model,
-            SummaryProvider::Opencode => a.models.opencode = model,
-        }
-        self.settings_save_auto_summaries();
-    }
-
     // ── Idle compaction ────────────────────────────────────────────────────
 
     pub fn settings_toggle_idle_compaction(&mut self, harness: &str) {
@@ -2538,25 +2481,6 @@ impl AppState {
         });
     }
 
-    // ── Harnesses & presets ────────────────────────────────────────────────
-
-    /// Settings › Harnesses › Discover models: asks every installed CLI for its
-    /// current list (`POST /api/harnesses/models/refresh`).
-    pub fn settings_refresh_models(&mut self) {
-        if self.settings.models_refreshing {
-            return;
-        }
-        self.settings.error = None;
-        if !self.settings_live() {
-            return;
-        }
-        self.settings.models_refreshing = true;
-        self.settings_send(NetCommand::HttpPost {
-            id: "settings:models_refresh".into(),
-            path: "/api/harnesses/models/refresh".into(),
-            body: None,
-        });
-    }
 
     /// The presets the launch menu offers for one harness on the active project's host,
     /// default first. A paired host never borrows this host's presets.
@@ -2725,308 +2649,6 @@ impl AppState {
             chosen.service_tier = None;
         }
         self.nav.launcher.overrides = Some(chosen);
-    }
-
-    fn settings_save_presets(&mut self) {
-        if self.settings_live() && !self.settings.presets_loaded {
-            self.settings.error =
-                Some("Still loading harness presets — retrying from server".into());
-            self.settings_get("presets", "/api/settings/harness-presets");
-            return;
-        }
-        let body = serde_json::to_value(&self.settings.presets).ok();
-        self.settings_send(NetCommand::HttpPut {
-            id: "settings:presets_save".into(),
-            path: "/api/settings/harness-presets".into(),
-            body,
-        });
-    }
-
-    pub fn settings_make_default_preset(&mut self, id: &str) {
-        let Some(harness) = self
-            .settings
-            .presets
-            .presets
-            .iter()
-            .find(|p| p.id == id)
-            .map(|p| p.harness)
-        else {
-            return;
-        };
-        self.settings
-            .presets
-            .default_preset_id_by_harness
-            .set(harness, Some(id.to_owned()));
-        self.settings_save_presets();
-    }
-
-    pub fn settings_add_preset(&mut self, harness: HarnessId) {
-        // Vue starts a new profile on the first catalogued model, or on the
-        // CLI's own when nothing is listed, and makes the first one default.
-        let model_choice = self
-            .settings
-            .models_for(harness)
-            .first()
-            .map(|model| model.id.clone())
-            .unwrap_or_default();
-        let first = !self
-            .settings
-            .presets
-            .presets
-            .iter()
-            .any(|preset| preset.harness == harness);
-        self.settings.preset_editor = Some(PresetEditor {
-            id: None,
-            harness,
-            name: TextEdit::new(""),
-            model_choice,
-            model_combo: ComboboxState::default(),
-            custom_model: TextEdit::new(""),
-            reasoning: String::new(),
-            reasoning_combo: ComboboxState::default(),
-            service_tier: String::new(),
-            service_tier_combo: ComboboxState::default(),
-            make_default: first,
-            error: None,
-        });
-    }
-
-    pub fn settings_edit_preset(&mut self, id: &str) {
-        let (harness, name, model, reasoning, service_tier) = {
-            let Some(preset) = self
-                .settings
-                .presets
-                .presets
-                .iter()
-                .find(|preset| preset.id == id)
-            else {
-                return;
-            };
-            (
-                preset.harness,
-                preset.name.clone(),
-                preset.model.clone(),
-                preset.reasoning.clone().unwrap_or_default(),
-                preset.service_tier.clone().unwrap_or_default(),
-            )
-        };
-        let is_default = self
-            .settings
-            .presets
-            .default_preset_id_by_harness
-            .get(harness)
-            == Some(id);
-        // A model the cache no longer lists stays editable as a custom ID.
-        let known = model.as_deref().is_some_and(|id| {
-            self.settings
-                .models_for(harness)
-                .iter()
-                .any(|model| model.id == id)
-        });
-        let (model_choice, custom_model) = match model {
-            None => (String::new(), String::new()),
-            Some(id) if known => (id, String::new()),
-            Some(id) => (CUSTOM_MODEL.to_owned(), id),
-        };
-        self.settings.preset_editor = Some(PresetEditor {
-            id: Some(id.to_owned()),
-            harness,
-            name: TextEdit::new(name),
-            model_choice,
-            model_combo: ComboboxState::default(),
-            custom_model: TextEdit::new(custom_model),
-            reasoning,
-            reasoning_combo: ComboboxState::default(),
-            service_tier,
-            service_tier_combo: ComboboxState::default(),
-            make_default: is_default,
-            error: None,
-        });
-    }
-
-    /// A new preset switches harness: start on that CLI's first catalogued model.
-    pub fn settings_preset_harness_chosen(&mut self, harness: HarnessId) {
-        let model = self
-            .settings
-            .models_for(harness)
-            .first()
-            .map(|entry| entry.id.clone())
-            .unwrap_or_default();
-        if let Some(ed) = self.settings.preset_editor.as_mut() {
-            ed.harness = harness;
-            ed.model_choice = model;
-            ed.custom_model = TextEdit::new("");
-            ed.reasoning.clear();
-            ed.service_tier.clear();
-            ed.error = None;
-        }
-    }
-
-    pub fn settings_preset_model_chosen(&mut self, value: &str) {
-        let Some(ed) = self.settings.preset_editor.as_ref() else {
-            return;
-        };
-        let harness = ed.harness;
-        let model = (value != CUSTOM_MODEL && !value.is_empty()).then_some(value);
-        let offered = self.settings.reasoning_levels(harness, model);
-        let Some(ed) = self.settings.preset_editor.as_mut() else {
-            return;
-        };
-        ed.model_choice = value.to_owned();
-        ed.error = None;
-        if value.is_empty() {
-            ed.reasoning.clear();
-            ed.service_tier.clear();
-        } else if !ed.reasoning.is_empty() && !offered.iter().any(|level| level == &ed.reasoning) {
-            ed.reasoning.clear();
-        }
-    }
-
-    pub fn settings_preset_reasoning_chosen(&mut self, value: &str) {
-        if let Some(ed) = self.settings.preset_editor.as_mut() {
-            ed.reasoning = value.to_owned();
-            ed.error = None;
-        }
-    }
-
-    pub fn settings_preset_service_tier_chosen(&mut self, value: &str) {
-        if let Some(ed) = self.settings.preset_editor.as_mut() {
-            ed.service_tier = value.to_owned();
-            ed.error = None;
-        }
-    }
-
-    pub fn settings_close_preset_editor(&mut self) {
-        self.settings.preset_editor = None;
-    }
-
-    pub fn settings_apply_preset_editor(&mut self) {
-        let Some(ed) = self.settings.preset_editor.as_ref() else {
-            return;
-        };
-        // Copy the draft out so the validations can report through `&mut self`.
-        let (id, harness, make_default) = (ed.id.clone(), ed.harness, ed.make_default);
-        let (raw_name, model_choice) = (ed.name.text.clone(), ed.model_choice.clone());
-        let custom_model = ed.custom_model.text.clone();
-        let raw_reasoning = ed.reasoning.clone();
-        let raw_service_tier = ed.service_tier.clone();
-        let name = raw_name.trim().to_owned();
-        if name.is_empty() {
-            return self.preset_editor_error("Give the preset a name.".into());
-        }
-        let model = match model_choice.as_str() {
-            "" => None,
-            CUSTOM_MODEL => {
-                let custom = custom_model.trim().to_owned();
-                if custom.is_empty() {
-                    return self.preset_editor_error("Enter a custom model ID.".into());
-                }
-                Some(custom)
-            }
-            id => Some(id.to_owned()),
-        };
-        let reasoning = Some(raw_reasoning.trim().to_owned()).filter(|level| !level.is_empty());
-        if reasoning.is_some() && model.is_none() {
-            return self.preset_editor_error("Reasoning needs a model.".into());
-        }
-        if let (Some(model_id), Some(level)) = (model.as_deref(), reasoning.as_deref()) {
-            let offered = self.settings.reasoning_levels(harness, Some(model_id));
-            if !offered.is_empty() && !offered.iter().any(|entry| entry == level) {
-                return self.preset_editor_error(format!(
-                    "{} doesn't offer {level} reasoning.",
-                    self.settings.model_display(harness, Some(model_id))
-                ));
-            }
-        }
-        let service_tier = if harness.supports_service_tier() {
-            Some(raw_service_tier.trim().to_owned()).filter(|tier| !tier.is_empty())
-        } else {
-            None
-        };
-        if self.settings.presets.presets.iter().any(|preset| {
-            preset.harness == harness
-                && Some(&preset.id) != id.as_ref()
-                && preset.name.to_lowercase() == name.to_lowercase()
-        }) {
-            return self.preset_editor_error(format!(
-                "{} already has a preset called {name}.",
-                harness_label(harness)
-            ));
-        }
-        self.settings.preset_editor = None;
-        let id = match id {
-            Some(id) => {
-                if let Some(preset) = self
-                    .settings
-                    .presets
-                    .presets
-                    .iter_mut()
-                    .find(|preset| preset.id == id)
-                {
-                    preset.name = name;
-                    preset.model = model;
-                    preset.reasoning = reasoning;
-                    preset.service_tier = service_tier;
-                }
-                id
-            }
-            None => {
-                let id = format!("preset_{}", uuid::new_v4());
-                self.settings.presets.presets.push(HarnessPreset {
-                    id: id.clone(),
-                    harness,
-                    name,
-                    model,
-                    reasoning,
-                    service_tier,
-                    look: None,
-                });
-                id
-            }
-        };
-        if make_default {
-            self.settings
-                .presets
-                .default_preset_id_by_harness
-                .set(harness, Some(id));
-        }
-        self.settings_save_presets();
-    }
-
-    fn preset_editor_error(&mut self, error: String) {
-        if let Some(ed) = self.settings.preset_editor.as_mut() {
-            ed.error = Some(error);
-        }
-    }
-
-    fn settings_delete_preset(&mut self, id: &str) {
-        let Some(harness) = self
-            .settings
-            .presets
-            .presets
-            .iter()
-            .find(|p| p.id == id)
-            .map(|p| p.harness)
-        else {
-            return;
-        };
-        self.settings.presets.presets.retain(|p| p.id != id);
-        self.settings.preset_editor = None;
-        let defaults = &mut self.settings.presets.default_preset_id_by_harness;
-        if defaults.get(harness) == Some(id) {
-            let next = self
-                .settings
-                .presets
-                .presets
-                .iter()
-                .find(|p| p.harness == harness)
-                .map(|p| p.id.clone());
-            self.settings
-                .presets
-                .default_preset_id_by_harness
-                .set(harness, next);
-        }
-        self.settings_save_presets();
     }
 
     // ── Hosts & confirmations ──────────────────────────────────────────────
@@ -8511,4 +8133,384 @@ mod tests {
         assert_eq!(ed.avatar_error.as_deref(), Some("That picture could not be read."));
     }
 
+    #[test]
+    fn summary_saves_send_partial_patches_and_keep_edits_made_in_flight() {
+        let before = AutoSummarySettings::default();
+        let mut after = before.clone();
+        after.models.claude = "sonnet".into();
+        after.reasoning.codex = None;
+        after.titles = false;
+        assert_eq!(
+            super::summaries::auto_summary_patch(&before, &after),
+            json!({
+                "models": { "claude": "sonnet" },
+                "reasoning": { "codex": null },
+                "titles": false
+            })
+        );
+        assert_eq!(super::summaries::auto_summary_patch(&before, &before), json!({}));
+
+        let mut s = live_connected();
+        s.settings_on_net_reply(
+            "settings:auto_summaries",
+            true,
+            Some(json!({
+                "settings": { "enabled": false, "provider": "claude" },
+                "providers": [
+                    { "provider": "claude", "available": true, "reason": null },
+                    { "provider": "codex", "available": true, "reason": null },
+                    { "provider": "opencode", "available": false, "reason": "OpenCode was not discovered." }
+                ],
+                "inFlight": 0,
+                "lastError": null,
+                "lastErrorAt": null
+            })),
+            None,
+        );
+        assert_eq!(s.settings.summary_ui.saved.as_ref().unwrap().models.claude, "haiku");
+
+        s.settings_toggle_summary_titles();
+        assert!(!s.settings.auto_summaries.titles && s.settings.summary_ui.saving);
+        let sent = s.settings.summary_ui.sent.clone().unwrap();
+        assert!(!sent.titles);
+        s.settings_toggle_auto_summaries();
+        assert!(s.settings.auto_summaries.enabled);
+
+        // The first reply only carries the first field; the edit made while it was in flight
+        // survives and goes out as the next partial patch.
+        let mut first_server = before.clone();
+        first_server.titles = false;
+        s.settings_on_net_reply(
+            "settings:auto_summaries_save#h0",
+            true,
+            Some(serde_json::to_value(&first_server).unwrap()),
+            None,
+        );
+        assert!(s.settings.auto_summaries.enabled && !s.settings.auto_summaries.titles);
+        assert!(s.settings.summary_ui.saving);
+        let queued = s.settings.summary_ui.sent.clone().unwrap();
+        assert_eq!(
+            super::summaries::auto_summary_patch(&first_server, &queued),
+            json!({ "enabled": true })
+        );
+        let mut second_server = first_server.clone();
+        second_server.enabled = true;
+        s.settings_on_net_reply(
+            "settings:auto_summaries_save#h0",
+            true,
+            Some(serde_json::to_value(&second_server).unwrap()),
+            None,
+        );
+        assert!(!s.settings.summary_ui.saving);
+        assert_eq!(s.settings.summary_ui.saved.as_ref().unwrap().enabled, true);
+
+        // A new host fences old replies and drops pending summary state.
+        let stale = s.settings.host.fence("settings:auto_summaries_save");
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(!s.settings.summary_ui.saving && s.settings.summary_ui.saved.is_none());
+        assert!(!s.settings.auto_summaries.enabled);
+        s.settings_on_net_reply(
+            &stale,
+            true,
+            Some(serde_json::to_value(&second_server).unwrap()),
+            None,
+        );
+        assert!(!s.settings.auto_summaries.enabled);
+    }
+
+    #[test]
+    fn summary_availability_catalogue_reasoning_and_connection_test() {
+        let mut s = AppState::demo();
+        s.settings.auto_summaries.enabled = false;
+        s.settings.auto_summaries.provider = SummaryProvider::Opencode;
+        assert!(!s.summary_selected_available());
+        assert!(s.summary_enable_disabled());
+        assert_eq!(
+            s.summary_provider_state(SummaryProvider::Opencode)
+                .and_then(|state| state.reason.as_deref()),
+            Some("OpenCode isn't signed in to a provider.")
+        );
+        s.settings_toggle_auto_summaries();
+        assert!(!s.settings.auto_summaries.enabled);
+        s.settings_test_summaries();
+        assert!(!s.settings.summary_ui.test_passed);
+
+        // Claude's catalogue drives model and reasoning choices; a missing level clears.
+        let mut catalog = HarnessModelCatalog::default();
+        catalog.providers.claude = Some(demo_provider(
+            HarnessId::Claude,
+            CatalogSource::Cli,
+            vec![
+                demo_model("model-a", "Model A", &["low", "high"], Some("high"), None, None),
+                demo_model("model-b", "Model B", &["low"], Some("low"), None, None),
+            ],
+        ));
+        catalog.providers.opencode = Some(demo_provider(
+            HarnessId::OpenCode,
+            CatalogSource::Api,
+            vec![
+                demo_model("openai/gpt-x", "GPT X", &[], None, Some("OpenAI"), None),
+                demo_model("openai/gpt-x", "GPT X again", &[], None, Some("OpenAI"), None),
+                demo_model("anthropic/claude", "Claude", &[], None, Some("Anthropic"), None),
+                demo_model("openai/gpt-y", "GPT Y", &[], None, Some("OpenAI"), None),
+            ],
+        ));
+        catalog.providers.claude.as_mut().unwrap().error = None;
+        s.settings.catalog = catalog;
+        s.settings.auto_summaries.provider = SummaryProvider::Claude;
+        s.settings.auto_summaries.models.claude = "model-a".into();
+        s.settings.auto_summaries.reasoning.claude = Some("high".into());
+        assert_eq!(
+            s.summary_reasoning_choices()
+                .into_iter()
+                .map(|choice| choice.id)
+                .collect::<Vec<_>>(),
+            vec!["", "low", "high"]
+        );
+        s.settings_set_summary_model("model-b");
+        assert_eq!(s.settings.auto_summaries.models.claude, "model-b");
+        assert_eq!(s.settings.auto_summaries.reasoning.claude, None);
+
+        s.settings_set_summary_provider(SummaryProvider::Opencode);
+        assert_eq!(
+            s.summary_models()
+                .into_iter()
+                .map(|model| model.id)
+                .collect::<Vec<_>>(),
+            vec!["gpt-x".to_owned(), "gpt-y".to_owned()]
+        );
+        assert_eq!(s.summary_reasoning_value(), None);
+        s.settings.catalog.providers.claude.as_mut().unwrap().error = Some("refresh failed".into());
+        s.settings.auto_summaries.provider = SummaryProvider::Claude;
+        assert_eq!(
+            s.summary_catalog_error().as_deref(),
+            Some("Model list may be out of date: refresh failed")
+        );
+
+        // The connection test posts the draft setting, ignores stale results and leaves the
+        // page error alone when the provider refuses.
+        let mut live = live_connected();
+        live.settings_on_net_reply(
+            "settings:auto_summaries",
+            true,
+            Some(json!({
+                "settings": { "enabled": false, "provider": "claude" },
+                "providers": [{ "provider": "claude", "available": true, "reason": null }],
+                "inFlight": 0,
+                "lastError": null,
+                "lastErrorAt": null
+            })),
+            None,
+        );
+        live.settings_test_summaries();
+        assert!(live.settings.summary_ui.test_running);
+        let token = live.settings.summary_ui.test_token.clone().unwrap();
+        live.settings_on_net_reply(
+            &format!("settings:auto_summaries_test:{token}#h0"),
+            false,
+            None,
+            Some("summariser offline".into()),
+        );
+        assert!(!live.settings.summary_ui.test_running);
+        assert_eq!(
+            live.settings.summary_ui.test_error.as_deref(),
+            Some("summariser offline")
+        );
+        assert!(live.settings.error.is_none(), "test errors stay with their row");
+        live.settings_test_summaries();
+        let token = live.settings.summary_ui.test_token.clone().unwrap();
+        live.settings_on_net_reply(
+            &format!("settings:auto_summaries_test:{token}#h0"),
+            true,
+            Some(json!({ "ok": true })),
+            None,
+        );
+        assert!(live.settings.summary_ui.test_passed);
+        assert_eq!(live.settings.summary_ui.test_error, None);
+        live.settings_on_net_reply(
+            "settings:auto_summaries_test:stale#h0",
+            false,
+            None,
+            Some("stale".into()),
+        );
+        assert!(live.settings.summary_ui.test_passed);
+
+        // A reconnect clears pending tests and reconnect fences old replies.
+        live.settings_test_summaries();
+        let before_reconnect = live.settings.host.fence("settings:auto_summaries_test");
+        live.settings_on_connected();
+        assert!(!live.settings.summary_ui.test_running);
+        assert!(live.settings.summary_ui.test_token.is_none());
+        assert!(live.settings.summary_ui.saved.is_none());
+        live.settings_on_net_reply(&before_reconnect, true, Some(json!({ "ok": true })), None);
+        assert!(!live.settings.summary_ui.test_passed);
+
+        // An offline paired host refuses changes and tests instead of falling back.
+        live.settings_choose_host(Some("travel-laptop".into()));
+        live.settings.summary_providers = vec![SummaryProviderState {
+            provider: SummaryProvider::Claude,
+            available: true,
+            reason: None,
+        }];
+        live.settings.auto_summaries_loaded = true;
+        live.settings.summary_ui.saved = Some(live.settings.auto_summaries.clone());
+        live.settings_toggle_summary_titles();
+        assert!(live.settings.auto_summaries.titles);
+        assert!(
+            live.settings
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("travel-laptop isn't connected")
+        );
+        live.settings_test_summaries();
+        assert!(!live.settings.summary_ui.test_running);
+    }
+
+    #[test]
+    fn harness_presets_add_when_empty_clear_defaults_and_show_installed_info() {
+        let mut s = AppState::demo();
+        let claude = s.settings.harness_status_line(HarnessId::Claude);
+        assert_eq!(claude.text, "Version 2.4.1 · Models updated 10 Dec 2026");
+        assert!(!claude.warning);
+        let agy = s.settings.harness_status_line(HarnessId::Agy);
+        assert_eq!(agy.text, "Not discovered");
+        assert!(agy.warning);
+        assert!(s.settings.harness_supports_service_tier(HarnessId::Codex));
+        assert!(!s.settings.harness_supports_service_tier(HarnessId::Claude));
+
+        s.settings_edit_preset("preset_opus_high");
+        assert!(s.settings.preset_editor.as_ref().unwrap().make_default);
+        s.settings.preset_editor.as_mut().unwrap().make_default = false;
+        s.settings_apply_preset_editor();
+        assert_eq!(
+            s.settings
+                .presets
+                .default_preset_id_by_harness
+                .get(HarnessId::Claude),
+            None,
+            "unchecking Default clears the harness default"
+        );
+
+        s.settings.presets.presets.clear();
+        s.settings.presets.default_preset_id_by_harness = Default::default();
+        s.settings_add_preset(HarnessId::Claude);
+        assert!(s.settings.preset_editor.as_ref().unwrap().make_default);
+        s.settings.preset_editor.as_mut().unwrap().name = TextEdit::new("Solo");
+        s.settings_apply_preset_editor();
+        let solo = s.settings.presets.presets.iter().find(|p| p.name == "Solo").unwrap();
+        assert_eq!(
+            s.settings
+                .presets
+                .default_preset_id_by_harness
+                .get(HarnessId::Claude),
+            Some(solo.id.as_str())
+        );
+
+        s.settings.catalog.providers.claude.as_mut().unwrap().error = Some("boom".into());
+        assert_eq!(
+            s.settings.harness_catalog_error(HarnessId::Claude).as_deref(),
+            Some("boom")
+        );
+    }
+
+    #[test]
+    fn preset_saves_are_pinned_to_their_host_and_drop_stale_revisions() {
+        let mut s = AppState::demo();
+        s.attach_net(crate::net::NetClient::connect(
+            "http://127.0.0.1:9".into(),
+            std::sync::Arc::new(|_| {}),
+        ));
+        s.conn = ConnState::Live;
+        s.tab = Tab::Settings;
+        s.settings_choose_host(Some("mac-studio".into()));
+        s.settings.presets = HarnessPresetSettings::seeded();
+        s.settings.presets_loaded = true;
+
+        s.settings_edit_preset("preset_default_claude");
+        let editor = s.settings.preset_editor.clone().unwrap();
+        assert_eq!(editor.pin.host.as_deref(), Some("mac-studio"));
+        let peer = s.settings.presets.clone();
+        s.settings_choose_host(None);
+        let before = s.settings.presets.clone();
+        assert_ne!(before, peer, "local profiles are restored");
+        assert!(s.settings.preset_editor.is_none(), "a host change closes it");
+
+        // A restored stale dialog refuses to write and leaves the presets untouched.
+        s.settings.preset_editor = Some(editor);
+        s.settings_preset_model_chosen(CUSTOM_MODEL);
+        if let Some(ed) = s.settings.preset_editor.as_mut() {
+            ed.name = TextEdit::new("Stale");
+            ed.custom_model = TextEdit::new("late-model");
+        }
+        s.settings_apply_preset_editor();
+        assert_eq!(s.settings.presets, before);
+        assert!(s.settings.preset_editor.as_ref().unwrap().error.is_some());
+        let error = s.settings.error.clone();
+        assert!(
+            error.as_deref().unwrap_or_default().contains("another host"),
+            "unexpected preset error: {error:?}, editor: {:?}",
+            s.settings.preset_editor.as_ref().and_then(|ed| ed.error.clone())
+        );
+        s.settings_close_preset_editor();
+        s.settings.error = None;
+
+        // An offline host refuses immediate preset writes and catalogue refresh.
+        s.settings_choose_host(Some("travel-laptop".into()));
+        s.settings.presets = HarnessPresetSettings::seeded();
+        s.settings.presets_loaded = true;
+        s.settings
+            .presets
+            .default_preset_id_by_harness
+            .set(HarnessId::Codex, None);
+        let codex_id = "preset_default_codex";
+        s.settings_delete_preset(codex_id);
+        assert!(s.settings.presets.presets.iter().any(|p| p.id == codex_id));
+        assert!(
+            s.settings
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("travel-laptop isn't connected")
+        );
+        s.settings_refresh_models();
+        assert!(!s.settings.models_refreshing);
+        s.settings.error = None;
+        s.settings_choose_host(None);
+        s.settings.presets = HarnessPresetSettings::seeded();
+        s.settings.presets_loaded = true;
+
+        // Only the newest revision's reply lands; older replies and old fences are dropped.
+        s.settings_make_default_preset("preset_default_claude");
+        let first = s.settings.preset_ui.revision;
+        s.settings_make_default_preset(codex_id);
+        let second = s.settings.preset_ui.revision;
+        assert!(second > first);
+        let stale_id = s
+            .settings
+            .host
+            .fence(&format!("settings:presets_save:{first}"));
+        let mut older = HarnessPresetSettings::seeded();
+        older.presets.retain(|p| p.id != codex_id);
+        s.settings_on_net_reply(
+            &stale_id,
+            true,
+            Some(serde_json::to_value(&older).unwrap()),
+            None,
+        );
+        assert!(s.settings.presets.presets.iter().any(|p| p.id == codex_id));
+        let current_id = s
+            .settings
+            .host
+            .fence(&format!("settings:presets_save:{second}"));
+        let mut current = HarnessPresetSettings::seeded();
+        current.presets[0].name = "Peer patched".into();
+        s.settings_on_net_reply(
+            &current_id,
+            true,
+            Some(serde_json::to_value(&current).unwrap()),
+            None,
+        );
+        assert_eq!(s.settings.presets.presets[0].name, "Peer patched");
+    }
 }

@@ -12,7 +12,7 @@ mod usage;
 pub mod figures;
 
 
-use patterm_protocol::harnesses::{HarnessId, HarnessStatus};
+use patterm_protocol::harnesses::HarnessId;
 use patterm_protocol::notifications::{DeliveryLevel, NotificationUrgency};
 use patterm_protocol::settings::{DiffViewer, TerminalFontPreset, UiFontPreset};
 use patterm_protocol::status_labels::StatusLabelColor;
@@ -22,12 +22,11 @@ use rune_kit::{Badge, BadgeVariant, ComboboxOption, Kit, Placement, TextArea, Te
 
 use crate::components::{self, forms};
 use crate::ds::{self, faces, icons, r, status_label_palette, sz, ty};
-use patterm_protocol::auto_summaries::{SUMMARY_INTERVALS, SummaryProvider};
 use rune::{Key, KeyEvent, Tx};
 
 use crate::state::hosts::HostList;
 use crate::state::settings::{
-    CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, CUSTOM_MODEL, IDLE_COMPACTION_HARNESSES,
+    CONVERSATION_BREAKOUTS, CONVERSATION_WIDTHS, IDLE_COMPACTION_HARNESSES,
     LICENCE_TEXT, NOTIFICATION_SOURCES, STATUS_LABEL_LIMIT, SettingsConfirm,
     SettingsSection, TERMINAL_FONTS, UI_FONTS, bounded_value, harness_label, idle_compaction_on,
     idle_minutes_for, sections_for_host, source_level,
@@ -41,6 +40,8 @@ mod notifications;
 mod access;
 mod mcp;
 mod bots;
+mod presets;
+mod summaries;
 
 /// Desktop section rail width (`sm:w-56`, including its `pr-5` and right border).
 const NAV_W: f32 = 224.0;
@@ -619,7 +620,7 @@ fn panel(s: &AppState, section: SettingsSection, cx: &Cx<AppState>, k: &Kit, fit
             "Auto-summaries",
             "Conversation recaps that retain earlier goals and decisions, without interrupting the agent.",
             None,
-            summary_sections(s, k, fit),
+            summaries::summary_sections(s, k, fit, layer),
         ),
         SettingsSection::IdleCompaction => (
             "Idle compaction",
@@ -661,7 +662,7 @@ fn panel(s: &AppState, section: SettingsSection, cx: &Cx<AppState>, k: &Kit, fit
                 )
                 .key("settings-models-refresh"),
             ),
-            harness_sections(s, k, fit),
+            presets::harness_sections(s, k, fit),
         ),
         SettingsSection::McpServers => (
             "MCP servers",
@@ -1717,279 +1718,6 @@ fn label_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     )]
 }
 
-// ── Harnesses & presets ───────────────────────────────────────────────────
-
-fn harness_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
-    let c = ds::c();
-    let st = &s.settings;
-    let installed: Vec<El> = st
-        .harnesses
-        .iter()
-        .map(|h| {
-            let (status, tone) = match h.status {
-                HarnessStatus::Available => ("Available", c.success),
-                HarnessStatus::Missing => ("Not found", c.text_muted),
-                HarnessStatus::Broken => ("Won't run", c.danger),
-            };
-            let title = row()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(icon(icons::harness_icon(h.harness.as_str()), 14.0).color(c.text_soft))
-                .child(item_title(harness_label(h.harness).to_owned()))
-                .children(h.version.clone().map(|v| {
-                    text(v)
-                        .font(ty::mono_xs())
-                        .color(c.text_muted)
-                        .single_line()
-                }));
-            let status_el = row()
-                .gap(6.0)
-                .center_y()
-                .child(el().w(6.0).h(6.0).radius(3.0).fill(tone))
-                .child(
-                    text(status)
-                        .font(ty::caption())
-                        .color(c.text_muted)
-                        .single_line(),
-                );
-            settings_item(
-                format!("settings-harness-{}", h.harness.as_str()),
-                title,
-                Some(if h.executable_path.is_empty() {
-                    "Not on PATH".into()
-                } else {
-                    h.executable_path.clone()
-                }),
-                Vec::new(),
-                Some(status_el),
-                fit,
-            )
-        })
-        .collect();
-
-    let mut out = vec![settings_section(
-        "installed",
-        "Installed",
-        Some("Found by scanning PATH when Patterm starts."),
-        None,
-        settings_list("harnesses", installed, "No harnesses found yet."),
-        fit,
-    )];
-
-    for harness in HarnessId::ALL {
-        let default_id = st.presets.default_preset_id_by_harness.get(harness);
-        let items: Vec<El> = st
-            .presets
-            .presets
-            .iter()
-            .filter(|p| p.harness == harness)
-            .map(|p| {
-                let is_default = default_id == Some(p.id.as_str());
-                let title = row()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(item_title(p.name.clone()))
-                    .children(is_default.then(|| subtle_badge("Default", k)));
-                let meta = st.preset_summary(p);
-                let name = p.name.clone();
-                let (edit_id, def_id, del_id) = (p.id.clone(), p.id.clone(), p.id.clone());
-                let mut actions = vec![forms::xs_ghost_button(
-                    "Edit",
-                    move |st: &mut AppState| st.settings_edit_preset(&edit_id),
-                    k,
-                )];
-                if !is_default {
-                    actions.push(forms::xs_ghost_button(
-                        "Make default",
-                        move |st: &mut AppState| st.settings_make_default_preset(&def_id),
-                        k,
-                    ));
-                }
-                actions.push(forms::xs_ghost_danger_button(
-                    "Delete",
-                    move |st: &mut AppState| st.settings_ask(SettingsConfirm::DeletePreset {
-                        id: del_id.clone(), name: name.clone(),
-                    }),
-                ));
-                settings_item(
-                    format!("settings-preset-{}", p.id),
-                    title,
-                    Some(meta),
-                    actions,
-                    None,
-                    fit,
-                )
-            })
-            .collect();
-        if items.is_empty() && st.presets.presets.is_empty() {
-            continue;
-        }
-        let add = forms::xs_secondary_button(
-            "Add preset",
-            false,
-            move |st: &mut AppState| st.settings_add_preset(harness),
-            k,
-        );
-        let description = format!(
-            "Model presets the launch menu offers. {}",
-            st.catalog_line(harness)
-        );
-        out.push(settings_section(
-            harness.as_str(),
-            harness_label(harness),
-            Some(description.as_str()),
-            Some(add),
-            settings_list(
-                &format!("presets-{}", harness.as_str()),
-                items,
-                "No presets. Agents launch with the CLI's own settings.",
-            ),
-            fit,
-        ));
-    }
-    out
-}
-
-
-
-// ── Auto-summaries ────────────────────────────────────────────────────────
-
-fn summary_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
-    let c = ds::c();
-    let st = &s.settings;
-    let a = &st.auto_summaries;
-    let selected = st
-        .summary_providers
-        .iter()
-        .find(|p| p.provider == a.provider);
-    let general = col()
-        .w_full()
-        .gap(20.0)
-        .child(
-            text("Enabling this sends conversation prose and a compact recap to the selected provider and consumes its usage allowance. Tools and reasoning are excluded from agent recaps.")
-                .w_full()
-                .px(14.0)
-                .py(12.0)
-                .radius(r::LG)
-                .border(1.0, c.warning.alpha(0.20))
-                .fill(c.warning.alpha(0.04))
-                .font(ty::caption())
-                .color(c.text_muted)
-                .wrap(),
-        )
-        .child(settings_row(
-            "Enable auto-summaries",
-            None,
-            forms::switch_only(
-                a.enabled,
-                "Enable auto-summaries",
-                |st: &mut AppState| st.settings_toggle_auto_summaries(),
-                k,
-            )
-            .key("settings-summary-enabled"),
-            true,
-            fit,
-        ))
-        .child(settings_row(
-            "Generate titles",
-            Some("Names agents you haven't named from the same request. Names you or an agent choose always win.".into()),
-            forms::switch_only(
-                a.titles,
-                "Generate titles",
-                |st: &mut AppState| st.settings_toggle_summary_titles(),
-                k,
-            ),
-            true,
-            fit,
-        ));
-    let provider_labels: Vec<&str> = SummaryProvider::ALL.iter().map(|p| p.label()).collect();
-    let provider_idx = SummaryProvider::ALL.iter().position(|p| *p == a.provider);
-    let interval_labels: Vec<String> = SUMMARY_INTERVALS.iter().map(|s| format!("{s}s")).collect();
-    let interval_idx = SUMMARY_INTERVALS
-        .iter()
-        .position(|s| *s == a.interval_seconds);
-    let summariser = col()
-        .w_full()
-        .gap(20.0)
-        .child(settings_row(
-            "Provider",
-            selected.and_then(|p| p.reason.clone()),
-            forms::segmented(
-                &provider_labels,
-                None,
-                provider_idx,
-                "Summary provider",
-                |st: &mut AppState, i, _| {
-                    if let Some(p) = SummaryProvider::ALL.get(i) {
-                        st.settings_set_summary_provider(*p);
-                    }
-                },
-                k,
-            )
-            .key("settings-summary-provider"),
-            false,
-            fit,
-        ))
-        .child(settings_row(
-            "Model",
-            Some("Press Enter to save.".into()),
-            input(&st.summary_model, a.models.of(a.provider), "Summary model")
-                .on_edit(|st: &mut AppState| &mut st.settings.summary_model)
-                .on_submit(|st: &mut AppState, _| st.settings_apply_summary_model())
-                .build(k)
-                .key("settings-summary-model")
-                .w(224.0),
-            false,
-            fit,
-        ))
-        .child(settings_row(
-            "Minimum interval",
-            Some("The shortest time between two summaries of one agent.".into()),
-            forms::segmented(
-                &interval_labels,
-                None,
-                interval_idx,
-                "Minimum interval",
-                |st: &mut AppState, i, _| {
-                    if let Some(sec) = SUMMARY_INTERVALS.get(i) {
-                        st.settings_set_summary_interval(*sec);
-                    }
-                },
-                k,
-            ),
-            false,
-            fit,
-        ))
-        .children(st.summary_last_error.clone().map(|e| {
-            text(format!("Last background error: {e}"))
-                .font(ty::caption())
-                .color(c.text_muted)
-                .wrap()
-        }));
-    vec![
-        settings_section(
-            "summaries-general",
-            "General",
-            Some("Summaries begin after you message a top-level agent. Child agents are skipped."),
-            None,
-            general,
-            fit,
-        ),
-        settings_section(
-            "summariser",
-            "Summariser",
-            Some(
-                "Uses the selected CLI's native login and model, without automatic fallback. Summaries have no tools or MCP access.",
-            ),
-            None,
-            summariser,
-            fit,
-        ),
-    ]
-}
-
 // ── Idle compaction ───────────────────────────────────────────────────────
 
 fn idle_compaction_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
@@ -2302,7 +2030,7 @@ pub fn mount_modals(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
     }
     label_dialog(s, k, mobile, layer);
     bots::mount_modals(s, k, mobile, layer);
-    preset_dialog(s, k, mobile, layer);
+    presets::preset_dialog(s, k, mobile, layer);
     mcp::mount_dialogs(s, k, mobile, layer);
     updates::mount_dialog(s, k, mobile, layer);
     confirm(s, k, mobile, layer);
@@ -2510,302 +2238,6 @@ fn harness_picker(
         },
         k,
     )
-}
-
-fn preset_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
-    let Some(ed) = s.settings.preset_editor.as_ref() else {
-        return;
-    };
-    let harness = ed.harness;
-    let catalog_model = (ed.model_choice != CUSTOM_MODEL && !ed.model_choice.is_empty())
-        .then_some(ed.model_choice.as_str());
-    let model_options = s.settings.model_choices(harness);
-    let mut picker_layer = Vec::new();
-    let choose_model =
-        |st: &mut AppState, value: &str, _: &mut Tx| st.settings_preset_model_chosen(value);
-    let model_select = if mobile {
-        components::searchable_select_mobile(
-            "preset-model-select",
-            &ed.model_combo,
-            &model_options,
-            |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .model_combo
-            },
-            Some(ed.model_choice.as_str()),
-            "Model",
-            "Search models…",
-            300.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_model,
-            k,
-            &mut picker_layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "preset-model-select",
-            &ed.model_combo,
-            &model_options,
-            |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .model_combo
-            },
-            Some(ed.model_choice.as_str()),
-            "Model",
-            "Search models…",
-            360.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_model,
-            k,
-            &mut picker_layer,
-        )
-    };
-
-    let levels = s.settings.reasoning_levels(harness, catalog_model);
-    let mut reasoning_options = vec![ComboboxOption::new("", "Model default")];
-    reasoning_options.extend(
-        levels
-            .iter()
-            .map(|level| ComboboxOption::new(level.clone(), level.clone())),
-    );
-    if !ed.reasoning.is_empty() && !levels.contains(&ed.reasoning) {
-        reasoning_options.push(ComboboxOption::new(
-            ed.reasoning.clone(),
-            ed.reasoning.clone(),
-        ));
-    }
-    let choose_reasoning =
-        |st: &mut AppState, value: &str, _: &mut Tx| st.settings_preset_reasoning_chosen(value);
-    let reasoning_select = if mobile {
-        components::searchable_select_mobile(
-            "preset-reasoning-select",
-            &ed.reasoning_combo,
-            &reasoning_options,
-            |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .reasoning_combo
-            },
-            Some(ed.reasoning.as_str()),
-            "Reasoning",
-            "Search levels…",
-            300.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_reasoning,
-            k,
-            &mut picker_layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "preset-reasoning-select",
-            &ed.reasoning_combo,
-            &reasoning_options,
-            |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .reasoning_combo
-            },
-            Some(ed.reasoning.as_str()),
-            "Reasoning",
-            "Search levels…",
-            360.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_reasoning,
-            k,
-            &mut picker_layer,
-        )
-    };
-
-    let mut speed_options = vec![
-        ComboboxOption::new("", "Harness default"),
-        ComboboxOption::new("default", "Standard"),
-    ];
-    let tiers = s.settings.service_tiers_for(harness, catalog_model);
-    speed_options.extend(
-        tiers
-            .iter()
-            .map(|tier| ComboboxOption::new(tier.id.clone(), tier.label.clone())),
-    );
-    if !ed.service_tier.is_empty()
-        && ed.service_tier != "default"
-        && !tiers.iter().any(|tier| tier.id == ed.service_tier)
-    {
-        speed_options.push(ComboboxOption::new(
-            ed.service_tier.clone(),
-            ed.service_tier.clone(),
-        ));
-    }
-    let choose_speed =
-        |st: &mut AppState, value: &str, _: &mut Tx| st.settings_preset_service_tier_chosen(value);
-    let speed_select = if mobile {
-        components::searchable_select_mobile(
-            "preset-speed-select",
-            &ed.service_tier_combo,
-            &speed_options,
-            |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .service_tier_combo
-            },
-            Some(ed.service_tier.as_str()),
-            "Speed",
-            "Search speeds…",
-            300.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_speed,
-            k,
-            &mut picker_layer,
-            s.sheet_bottom_inset(),
-        )
-    } else {
-        components::searchable_select(
-            "preset-speed-select",
-            &ed.service_tier_combo,
-            &speed_options,
-            |st: &mut AppState| {
-                &mut st
-                    .settings
-                    .preset_editor
-                    .as_mut()
-                    .expect("preset editor")
-                    .service_tier_combo
-            },
-            Some(ed.service_tier.as_str()),
-            "Speed",
-            "Search speeds…",
-            360.0,
-            Placement::BottomStart,
-            None,
-            None,
-            choose_speed,
-            k,
-            &mut picker_layer,
-        )
-    };
-
-    let mut body = col().key("preset-editor").w_full().gap(14.0);
-    if ed.id.is_none() {
-        body = body.child(field(
-            "Harness",
-            harness_picker(ed.harness, |st, h| st.settings_preset_harness_chosen(h), k),
-        ));
-    }
-    body = body
-        .child(field(
-            "Name",
-            TextInput::new(&ed.name)
-                .placeholder("Fast")
-                .label("Preset name")
-                .width(None)
-                .height(32.0)
-                .autofocus()
-                .on_edit(|st: &mut AppState| {
-                    &mut st
-                        .settings
-                        .preset_editor
-                        .as_mut()
-                        .expect("preset editor")
-                        .name
-                })
-                .on_submit(|st: &mut AppState, _| st.settings_apply_preset_editor())
-                .build(k),
-        ))
-        .child(field("Model", model_select));
-    if ed.model_choice == CUSTOM_MODEL {
-        body = body.child(field(
-            "Custom ID",
-            TextInput::new(&ed.custom_model)
-                .placeholder("claude-opus-4-8")
-                .label("Custom model ID")
-                .width(None)
-                .height(32.0)
-                .on_edit(|st: &mut AppState| {
-                    &mut st
-                        .settings
-                        .preset_editor
-                        .as_mut()
-                        .expect("preset editor")
-                        .custom_model
-                })
-                .on_submit(|st: &mut AppState, _| st.settings_apply_preset_editor())
-                .build(k)
-                .key("preset-custom-model"),
-        ));
-    }
-    if catalog_model.is_some() {
-        body = body.child(field("Reasoning", reasoning_select));
-    }
-    if harness.supports_service_tier() {
-        body = body.child(field("Speed", speed_select));
-    }
-    body = body
-        .child(forms::checkbox(
-            ed.make_default,
-            format!("Default for {}", harness_label(ed.harness)),
-            None,
-            |st: &mut AppState| {
-                if let Some(ed) = st.settings.preset_editor.as_mut() {
-                    ed.make_default = !ed.make_default;
-                }
-            },
-            k,
-        ))
-        .children(error_line(&ed.error));
-    components::modal_dialog(
-        "preset-dialog",
-        if ed.id.is_some() {
-            "Edit preset"
-        } else {
-            "Add preset"
-        },
-        Some("A model and reasoning level the launch menu offers.".into()),
-        true,
-        dialog_width(mobile),
-        body,
-        Some(dialog_footer(
-            |st| st.settings_close_preset_editor(),
-            if ed.id.is_some() {
-                "Save"
-            } else {
-                "Add preset"
-            },
-            |st| st.settings_apply_preset_editor(),
-            k,
-        )),
-        |st: &mut AppState| st.settings_close_preset_editor(),
-        k,
-        layer,
-    );
-    layer.extend(picker_layer);
 }
 
 fn confirm(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
@@ -3524,6 +2956,101 @@ mod verification {
             escape(&mut rt);
             assert!(find(&rt, "mcp-server-auth-sheet").is_none());
             assert!(find(&rt, "mcp-server-auth-content").is_none());
+            for (trigger, prefix) in [
+                ("settings-summary-model-select-trigger", "settings-summary-model-select"),
+                ("settings-summary-reasoning-select-trigger", "settings-summary-reasoning-select"),
+            ] {
+                let mut s = settings_state(SettingsSection::AutoSummaries);
+                s.settings.mobile_list_open = false;
+                s.settings.auto_summaries.models.claude = "claude-opus-4-6".into();
+                s.settings.auto_summaries.reasoning.claude = Some("high".into());
+                s.settings.summary_ui.saved = Some(s.settings.auto_summaries.clone());
+                let summary_vh = if mobile { 1100.0 } else { vh };
+                let mut rt = Runtime::new(s, crate::views::view, (vw, summary_vh), Env::new(true, 1.0));
+                for &font in rune_theme_opencode::FONTS {
+                    rt.add_font(font);
+                }
+                let (sans, mono) = rune_theme_opencode::FAMILIES;
+                rt.set_font_families(sans, mono);
+                rt.on_key = Some(crate::app_on_key);
+                settle(&mut rt);
+                within(&rt, trigger, vw, summary_vh);
+                tap(&mut rt, trigger);
+                let (sheet, content) = (format!("{prefix}-sheet"), format!("{prefix}-content"));
+                if mobile {
+                    within(&rt, &sheet, vw, summary_vh);
+                    assert!(find(&rt, &content).is_none());
+                } else {
+                    within(&rt, &content, vw, summary_vh);
+                    assert!(find(&rt, &sheet).is_none());
+                }
+                escape(&mut rt);
+                assert!(find(&rt, &sheet).is_none() && find(&rt, &content).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn summaries_show_availability_catalogue_reasoning_and_test_state() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::AutoSummaries);
+            s.settings.auto_summaries.models.claude = "claude-opus-4-6".into();
+            s.settings.auto_summaries.reasoning.claude = Some("high".into());
+            s.settings.summary_ui.test_passed = true;
+            s.settings.summary_ui.test_error = Some("Provider refused".into());
+            s.settings.catalog.providers.claude.as_mut().unwrap().error =
+                Some("stale cache".into());
+            s.settings.summary_last_error = Some("Earlier failure".into());
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            for key in [
+                "settings-summary-enabled",
+                "settings-summary-provider",
+                "settings-summary-model",
+                "settings-summary-reasoning",
+                "settings-summary-interval",
+                "settings-summary-test",
+                "settings-summary-test-passed",
+                "settings-summary-test-error",
+                "settings-summary-catalog-error",
+                "settings-summary-last-error",
+            ] {
+                within(&rt, key, vw, vh);
+            }
+
+            // An unavailable provider explains itself and hides reasoning on OpenCode.
+            rt.update(|st, _| {
+                st.settings.auto_summaries.provider = patterm_protocol::auto_summaries::SummaryProvider::Opencode
+            });
+            settle(&mut rt);
+            within(&rt, "settings-summary-provider-reason", vw, vh);
+            assert!(find(&rt, "settings-summary-reasoning").is_none());
+        }
+    }
+
+    #[test]
+    fn harnesses_show_installed_info_and_allow_add_when_all_presets_are_cleared() {
+        for (vw, vh) in [(1280.0, 800.0), (390.0, 844.0)] {
+            let mut s = settings_state(SettingsSection::Harnesses);
+            s.settings.presets.presets.clear();
+            s.settings.presets.default_preset_id_by_harness = Default::default();
+            let mut rt = Runtime::new(s, crate::views::view, (vw, vh), Env::new(true, 1.0));
+            settle(&mut rt);
+            for harness in ["claude", "codex", "opencode", "agy"] {
+                within(&rt, &format!("settings-section-{harness}"), vw, vh);
+                within(&rt, &format!("settings-preset-add-{harness}"), vw, vh);
+                within(&rt, &format!("settings-harness-info-{harness}"), vw, vh);
+            }
+            within(&rt, "settings-section-installed", vw, vh);
+            rt.update(|st, _| st.settings_add_preset(patterm_protocol::harnesses::HarnessId::Claude));
+            settle(&mut rt);
+            assert!(
+                rt.state.settings.preset_editor.is_some(),
+                "Add profile opens the preset editor at {vw}x{vh}"
+            );
+            within(&rt, "preset-editor", vw, vh);
+            within(&rt, "preset-make-default", vw, vh);
+            assert!(rt.state.settings.preset_editor.as_ref().unwrap().make_default);
         }
     }
 
