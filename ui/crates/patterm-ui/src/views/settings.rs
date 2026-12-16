@@ -1124,6 +1124,7 @@ fn look_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Vec<El
                 )
                 .on_edit(|st: &mut AppState| &mut st.settings.ui_font_custom)
                 .on_submit(|st: &mut AppState, _| st.settings_sync_custom_fonts(true))
+                .on_blur(|st: &mut AppState, _| st.settings_sync_custom_fonts(true))
                 .build(k)
                 .key("settings-ui-font-custom")
                 .max_w(384.0),
@@ -1308,6 +1309,7 @@ fn terminal_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Ve
                 )
                 .on_edit(|st: &mut AppState| &mut st.settings.terminal_font_custom)
                 .on_submit(|st: &mut AppState, _| st.settings_sync_custom_fonts(true))
+                .on_blur(|st: &mut AppState, _| st.settings_sync_custom_fonts(true))
                 .build(k)
                 .key("settings-terminal-font-custom")
                 .max_w(384.0),
@@ -1393,6 +1395,24 @@ fn terminal_sections(s: &AppState, k: &Kit, fit: Fit, layer: &mut Vec<El>) -> Ve
 
 // ── Conversations ─────────────────────────────────────────────────────────
 
+fn conversation_preview(s: &AppState, fit: Fit) -> El {
+    let c = ds::c();
+    let size = s.conversation_size(fit.mobile);
+    let scale = if fit.roomy { 0.4 } else { 0.3 };
+    let width = s.conversation_width();
+    let media = s.conversation_breakout_width().unwrap_or(width);
+    col()
+        .key("settings-conversation-preview")
+        .w_full().items_center().padding(12.0).gap(8.0).radius(r::LG).fill(c.row_hover)
+        .child(col().w_full().max_w(width.min(1600.0) * scale)
+            .child(text("The tests passed. Here’s the change in response time.")
+                .font(rune::TextStyle::new(size, 400.0).lh(size * 1.5)).color(c.primary).wrap()))
+        .child(row().w_full().max_w(media.min(1600.0) * scale)
+            .padding(8.0).gap(12.0).radius(r::LG).fill(c.surface)
+            .child(text("Before   84 ms").font(ty::mono_xs()).color(c.text_muted))
+            .child(text("After   32 ms").font(ty::mono_xs()).color(c.primary)))
+}
+
 fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
     let a = &s.settings.appearance;
     let phone = fit.mobile;
@@ -1438,11 +1458,14 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
             fit,
         ));
     }
-    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
     {
         sizes = sizes.child(settings_row(
             "Prefetch conversations",
-            Some(if cfg!(target_os = "android") { "Automatic reads ahead on unmetered connections. Never disables read-ahead. Recently opened threads still keep an encrypted preview for up to 24 hours." } else { "Read ahead on focus or when idle. Never also clears this tab’s saved text previews." }.into()),
+            Some(if cfg!(target_os = "android") { "Automatic reads ahead on unmetered connections. Never disables read-ahead. Recently opened threads still keep an encrypted preview for up to 24 hours." } else if cfg!(target_arch = "wasm32") {
+                "Read ahead on focus or when idle. Never also clears this tab’s saved text previews."
+            } else {
+                "Automatic reads ahead on a local server. Always also allows remote servers. Never clears prefetched previews and stops read-ahead."
+            }.into()),
             forms::segmented(
                 &["Automatic", "Always", "Never"],
                 None,
@@ -1539,6 +1562,7 @@ fn conversation_sections(s: &AppState, k: &Kit, fit: Fit) -> Vec<El> {
                 true,
                 fit,
             ))
+            .child(conversation_preview(s, fit))
             .child(settings_row(
                 "Import notices",
                 Some("Show a notice when Patterm can’t import a conversation from an agent CLI.".into()),

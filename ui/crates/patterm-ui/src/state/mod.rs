@@ -24,7 +24,6 @@ pub mod types;
 pub mod usage;
 pub mod uuid;
 mod video_notes;
-#[cfg(any(target_arch = "wasm32", target_os = "android"))]
 mod warm;
 mod wire;
 #[cfg(target_arch = "wasm32")]
@@ -175,8 +174,9 @@ pub struct PhoneStartup {
 }
 
 pub struct AppState {
-    #[cfg(any(target_arch = "wasm32", target_os = "android"))]
     warm: warm::Warm,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    desktop_prefetch: usize,
     pub startup: PhoneStartup,
     pub link_menu: Option<String>,
     /// Safe-area bottom plus keyboard inset for mobile bottom sheets (set by `views::view`).
@@ -380,8 +380,9 @@ impl AppState {
             conn_detail: "Connecting...".into(),
             auth_error: None,
             tab: Tab::Conversation,
-            #[cfg(any(target_arch = "wasm32", target_os = "android"))]
             warm: warm::Warm::default(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            desktop_prefetch: 0,
             location_ready: false,
             mobile_screen: MobileScreen::Home,
             drawer_open: false,
@@ -670,8 +671,9 @@ impl AppState {
             conn_detail: "Offline Demo".into(),
             auth_error: None,
             tab: Tab::Conversation,
-            #[cfg(any(target_arch = "wasm32", target_os = "android"))]
             warm: warm::Warm::default(),
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            desktop_prefetch: 0,
             location_ready: false,
             mobile_screen: MobileScreen::Home,
             drawer_open: false,
@@ -794,7 +796,6 @@ impl AppState {
     pub fn poll(&mut self, now: f64, tx: &mut rune::Tx) -> bool {
         #[cfg(target_arch = "wasm32")]
         self.poll_intent(tx);
-        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
         if tx.window_visible() { self.warm_poll(tx); } else { self.warm.suspend(); }
         let mut changed = self.figure.poll(now, tx);
         changed |= self.notifications_poll(now, tx);
@@ -1380,7 +1381,6 @@ impl AppState {
                 self.location_ready = false;
                 self.notifications_on_disconnect();
                 self.import_notices_on_disconnect();
-                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
                 { self.warm = Default::default(); }
                 self.end_bot_voice();
                 self.close_project_action();
@@ -1449,7 +1449,6 @@ impl AppState {
                 self.invalidate_attachment_picker();
                 self.clear_pending_closes();
                 self.notifications_on_disconnect();
-                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
                 self.warm.suspend();
                 self.link_menu = None;
                 #[cfg(target_os = "android")]
@@ -1524,7 +1523,6 @@ impl AppState {
                 if self.import_notices_on_reply(&id, ok, result.as_ref()) {
                     return;
                 }
-                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
                 if id.starts_with("preview:warm:") {
                     self.warm_reply(&id, result.filter(|_| ok));
                     return;
@@ -2315,6 +2313,22 @@ mod tests {
         });
         assert_eq!(app.context.todo_draft.text, "not submitted");
         assert_eq!(app.context.history_query.text, "private filter");
+    }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[test]
+    fn desktop_read_ahead_obeys_the_device_choice() {
+        let mut app = AppState::demo();
+        app.server_url = "http://127.0.0.1:8787".into();
+        assert!(app.can_warm());
+        app.server_url = "https://example.invalid".into();
+        assert!(!app.can_warm());
+        app.set_prefetch_choice(1);
+        assert!(app.can_warm());
+        app.set_prefetch_choice(2);
+        assert!(!app.can_warm());
+        app.server_url = "http://localhost:8787".into();
+        assert!(!app.can_warm());
     }
 
     #[test]

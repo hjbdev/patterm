@@ -42,7 +42,6 @@ impl AppState {
     fn remember_transcript(&mut self) {
         let Some(session) = self.selected_session_id.as_ref() else { return };
         let Some(process) = self.conversation.snapshot_owner.take() else { return };
-        #[cfg(any(target_arch = "wasm32", target_os = "android"))]
         self.warm.visited(session);
         self.previews.retain(|p| p.session != *session);
         if self.conn != ConnState::Live

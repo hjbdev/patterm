@@ -556,10 +556,18 @@ pub fn run_native() {
         }
         desktop::name_window();
     }
-    let init = if demo_mode {
+    let init: fn() -> AppState = if demo_mode {
         AppState::demo
     } else {
-        AppState::live
+        || {
+            #[cfg(not(target_os = "android"))]
+            if !rune::is_headless() {
+                let mut state = AppState::live();
+                state.load_prefetch_choice();
+                return state;
+            }
+            AppState::live()
+        }
     };
     let app = App::new(app_spec(init))
         .compositor(TerminalCompositor::new())

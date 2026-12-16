@@ -2364,10 +2364,15 @@ impl AppState {
         }
     }
 
-    /// Applies the custom font fields as typed; saves on Enter.
+    /// Applies the custom font fields as typed; saves on Enter or blur.
     pub fn settings_sync_custom_fonts(&mut self, save: bool) {
         let ui = font_family(&self.settings.ui_font_custom.text);
         let term = font_family(&self.settings.terminal_font_custom.text);
+        if self.settings.appearance.ui_font.custom_family == ui
+            && self.settings.appearance.terminal_font.custom_family == term
+        {
+            return;
+        }
         self.settings.appearance.ui_font.custom_family = ui;
         self.settings.appearance.terminal_font.custom_family = term;
         if save {
