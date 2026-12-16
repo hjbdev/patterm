@@ -46,6 +46,7 @@ pub struct Plan {
     pub actor_id: Option<String>,
     pub parent_process_id: Option<String>,
     pub session_role: String,
+    pub rune_figures: bool,
     pub bot_id: Option<String>,
     /// The name the user or agent gave it.
     pub name: Option<String>,
@@ -100,7 +101,12 @@ async fn context_of(app: &App, plan: &Plan, figures: bool) -> AppResult<(String,
         }
         "routine" => Ok((context::routine(), None)),
         _ => {
-            let text = context::project(&plan.project_id, figures, uses_code_mode(&plan.harness));
+            let text = context::project(
+                &plan.project_id,
+                figures,
+                uses_code_mode(&plan.harness),
+                plan.rune_figures,
+            );
             Ok((with_memory(&app.db, plan, text).await?, None))
         }
     }
@@ -301,6 +307,7 @@ pub async fn wake(app: &App, session_id: &str) -> AppResult<()> {
         actor_id: None,
         parent_process_id: row.parent_process_id,
         session_role: row.session_role,
+        rune_figures: false,
         bot_id: row.bot_id,
         name: row.display_name,
         resume: Some(Resume {

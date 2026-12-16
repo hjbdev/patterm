@@ -3529,9 +3529,7 @@ impl AppState {
         self.shell.launch_target_combo.close();
         self.shell.launch_preset = 0;
         self.shell.launch_worktree = self.selected_worktree_id.clone().filter(|id| {
-            self.worktrees
-                .iter()
-                .any(|w| &w.id == id && Some(&w.project_id) == self.selected_project_id.as_ref())
+            self.launch_worktrees().iter().any(|w| &w.id == id)
         });
         self.nav.launcher = LauncherState::default();
         self.reroute_launch_attachments(false);

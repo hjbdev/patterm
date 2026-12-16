@@ -289,12 +289,15 @@ impl Uploads {
             return Err(UploadError::TooLarge);
         }
         self.expire_sessions().await;
-        let slot = self
-            .state
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| UploadError::Busy)?;
+        // Backpressure a burst of attachments before reading their bodies.
+        // Leave time for the response inside the peer's 60-second RPC deadline.
+        let slot = tokio::time::timeout(
+            Duration::from_secs(30),
+            self.state.slots.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| UploadError::Busy)?
+        .map_err(|_| UploadError::Busy)?;
         tokio::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)

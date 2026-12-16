@@ -1261,3 +1261,18 @@ fn path_only_files_never_reach_the_harness_as_inline_attachments() {
     assert_eq!(prompt.attachments[0].name, "inline.pdf");
     assert_eq!(prompt.attachments[1].name, "clip.mp4");
 }
+
+#[test]
+fn launch_instructions_follow_the_display_client_and_figure_switch() {
+    use crate::agents::context::project;
+    for code_mode in [true, false] {
+        let browser = project("project", true, code_mode, false);
+        assert!(browser.contains("html_render") && !browser.contains("figure_render"));
+        let rune = project("project", true, code_mode, true);
+        assert!(rune.contains("figure_render"));
+        for native in [true, false] {
+            let disabled = project("project", false, code_mode, native);
+            assert!(!disabled.contains("figure_render") && !disabled.contains("html_render"));
+        }
+    }
+}

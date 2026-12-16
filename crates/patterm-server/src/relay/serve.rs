@@ -785,6 +785,18 @@ mod tests {
     #[tokio::test]
     async fn streamed_upload_round_trips_and_bounds() {
         let (data, app) = test_app().await;
+        let mut batch = Vec::new();
+        for _ in 0..4 {
+            batch.push(app.uploads.begin_upload("batch.zip", None).await.unwrap());
+        }
+        let fifth = app.uploads.begin_upload("fifth.zip", None);
+        tokio::pin!(fifth);
+        assert!(futures_util::poll!(&mut fifth).is_pending());
+        app.uploads.abort_upload(&batch.pop().unwrap()).await;
+        batch.push(fifth.await.unwrap());
+        for id in batch {
+            app.uploads.abort_upload(&id).await;
+        }
         let encoded = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
         let caller_a = caller();
         let caller_b = PeerCaller {

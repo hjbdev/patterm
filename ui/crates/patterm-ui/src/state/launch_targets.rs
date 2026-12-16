@@ -354,7 +354,7 @@ impl AppState {
 
     /// The `/api/agents` request path for a target host (relayed through `?host=`).
     pub(crate) fn launch_agents_path(&self, host: Option<&str>) -> String {
-        on_host("/api/agents", host)
+        on_host("/api/agents?figures=rune", host)
     }
 
     /// The paired host a live upload may go to for the new-conversation composer: the target
@@ -410,7 +410,11 @@ mod tests {
             path: "/srv/remote".into(),
             host: Some("mac-studio".into()),
         });
+        s.worktrees.retain(|w| w.host.is_some());
+        s.selected_worktree_id = Some("mac-studio:wt_remote".into());
         s.open_new_conversation();
+        assert!(s.launch_worktrees().is_empty());
+        assert!(s.shell.launch_worktree.is_none());
         assert_eq!(s.active_launch_targets().len(), 3);
         assert_eq!(
             s.current_launch_target().unwrap().target_project_id,
@@ -442,8 +446,8 @@ mod tests {
             upload_path("notes.txt", s.launch_upload_route().as_deref()),
             "/api/upload?name=notes.txt&process_id=mac-studio%3Anew-conversation"
         );
-        assert_eq!(s.launch_agents_path(Some("mac-studio")), "/api/agents?host=mac-studio");
-        assert_eq!(s.launch_agents_path(None), "/api/agents");
+        assert_eq!(s.launch_agents_path(Some("mac-studio")), "/api/agents?figures=rune&host=mac-studio");
+        assert_eq!(s.launch_agents_path(None), "/api/agents?figures=rune");
         let worktrees = s.launch_worktrees();
         assert_eq!(worktrees.len(), 1);
         assert_eq!(worktrees[0].id, "mac-studio:wt_remote");

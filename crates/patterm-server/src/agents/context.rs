@@ -7,7 +7,7 @@ use crate::util::js_trim;
 
 /// The project agent's context. `code_mode` harnesses reach peripheral
 /// tools through `help` and `execute`; `figures` is whether native and HTML figures are enabled.
-pub fn project(project_id: &str, figures: bool, code_mode: bool) -> String {
+pub fn project(project_id: &str, figures: bool, code_mode: bool, rune: bool) -> String {
     let tool_line = if code_mode {
         "- Orient with get_project_status. Core orchestration tools are declared directly; use help to inspect peripheral Patterm tools and external MCP servers, and execute to run them in plain JavaScript (patterm.<tool>(args) or <server>.<tool>(args))."
     } else {
@@ -15,6 +15,10 @@ pub fn project(project_id: &str, figures: bool, code_mode: bool) -> String {
     };
     let figure_line = if !figures {
         String::new()
+    } else if !rune && code_mode {
+        format!("\n- {HTML_INSTRUCTION_CODEMODE}")
+    } else if !rune {
+        format!("\n- {HTML_INSTRUCTION_DIRECT}")
     } else if code_mode {
         format!("\n- {FIGURE_INSTRUCTION_CODEMODE}")
     } else {
@@ -274,6 +278,8 @@ const BOT_DELEGATION_INSTRUCTION: &str = "Delegate substantial implementation, i
 const BOT_PROACTIVE_INSTRUCTION: &str = "Follow through on delegated work instead of leaving loops dangling. Use activity, waiting_for, turn_started_at, and updated_at as liveness clues (pass a task-sized max_wait_seconds on unattended report timers). If a helper stalls, exits, or finishes without reporting, read get_conversation_output (latest_answer or first page) before following up, closing, or escalating; include the concrete next step when reporting.";
 const BOT_NOTIFICATION_INSTRUCTION: &str = "Your regular assistant output stays in your private work session and is NOT shown in Patterm's main bot chat UI. Every turn must resolve explicitly: call send_chat_message to talk to the user in Patterm chat (keep replies clear and direct), call discord_reply for [Discord message <id> ...] turns, or call stay_quiet on background wakeups (notifications, helper reports, agent messages, automations, or Focus digests) when there is no useful update or user action. Never ask the user whether to send a message or announce that you are staying quiet. Keep notification delivery enabled, and use Psychoscript automations (automation_create/list/update/delete via help and execute) for scheduled or delayed background checks rather than polling the model on idle ticks.";
 const MEMORY_BY_TOOL: &str = "Before handling each new user request or incoming Patterm message, call assistant_memory_read to check whether saved memory is enabled and refresh it. This is required even if it was disabled at launch: the user can change it during this conversation. Use since_revision only for a fully applied enabled snapshot; after a disabled result or native context compaction, read a full snapshot. When enabled, follow its recording instructions before replying. When disabled, do not use saved notes or call memory search/write; check again on the next request.";
+const HTML_INSTRUCTION_CODEMODE: &str = "Patterm shows HTML pages in your replies. When the user asks for a chart, graph, table, diagram, or mockup, or one would explain better than prose, write a self-contained page, check it with html_preview when available, then call html_render (directly or via execute as patterm.html_render) and put the [patterm_figure:id] it returns on its own line. Use it instead of artifacts, image files, or ASCII charts.";
+const HTML_INSTRUCTION_DIRECT: &str = "Patterm shows HTML pages in your replies. When the user asks for a chart, graph, table, diagram, or mockup, or one would explain better than prose, write a self-contained page, check it with html_preview when available, then call html_render and put the [patterm_figure:id] it returns on its own line. Use it instead of artifacts, image files, or ASCII charts.";
 const FIGURE_INSTRUCTION_CODEMODE: &str = "For charts, graphs, tables, diagrams, mockups and interactive explanations, prefer a native @rune/ui figure with figure_render (directly or via execute as patterm.figure_render). Use HTML only for a browser-specific request or an existing HTML template. In that case check the self-contained page with html_preview when available, then call patterm.html_render. Put the returned [patterm_figure:id] on its own line. Use figures instead of artifacts, image files or ASCII charts.";
 const FIGURE_INSTRUCTION_DIRECT: &str = "For charts, graphs, tables, diagrams, mockups and interactive explanations, prefer a native @rune/ui figure with figure_render. Use HTML only for a browser-specific request or an existing HTML template. In that case check the self-contained page with html_preview when available, then call html_render. Put the returned [patterm_figure:id] on its own line. Use figures instead of artifacts, image files or ASCII charts.";
 const PUSHED_MEMORY_INSTRUCTION: &str = "Patterm keeps your saved memory current in this conversation: the whole memory arrives as context with your first message, then each change, including the user turning memory on or off. Follow the latest state, and its recording instructions before replying. While memory is off, do not use saved notes or call memory search/write. Call assistant_memory_read only if you think you missed an update.";
