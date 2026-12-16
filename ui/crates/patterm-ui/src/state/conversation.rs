@@ -319,8 +319,16 @@ enum RestartWake {
     Requested,
 }
 
+/// Presentation only. Never put an unavailable agent back in the live session list.
+pub(crate) struct MissingPeer {
+    pub host: String,
+    pub host_id: String,
+    pub title: String,
+}
+
 #[derive(Default)]
 pub struct ConversationUiState {
+    pub(crate) missing_peer: Option<MissingPeer>,
     pub(crate) older: OlderRows,
     pub snapshot: Option<Snapshot>,
     pub(super) snapshot_owner: Option<String>,
@@ -2105,7 +2113,9 @@ impl AppState {
 
     /// This client may write to the agent (Vue `controlling`).
     pub fn conversation_controlling(&self) -> bool {
-        matches!(self.conn, ConnState::Live | ConnState::Demo) && !self.conversation.observing
+        matches!(self.conn, ConnState::Live | ConnState::Demo)
+            && self.conversation.missing_peer.is_none()
+            && !self.conversation.observing
     }
 
     /// Take control of the agent from another client.

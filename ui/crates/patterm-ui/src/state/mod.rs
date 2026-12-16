@@ -914,7 +914,7 @@ impl AppState {
             return;
         }
         if self.passive_library() {
-            self.release_library_agent();
+            self.release_visible_agent();
         } else if self.conn == ConnState::Live
             && self.startup.ready
             && self.tab == Tab::Conversation
@@ -936,7 +936,7 @@ impl AppState {
             && (self.mobile_screen == MobileScreen::Home || self.tab == Tab::Bots)
     }
 
-    fn release_library_agent(&mut self) {
+    fn release_visible_agent(&mut self) {
         #[cfg(target_os = "android")]
         self.checkpoint();
         self.unsubscribe_agent();
@@ -950,7 +950,7 @@ impl AppState {
     pub(crate) fn show_mobile_library(&mut self) {
         self.mobile_screen = MobileScreen::Home;
         if self.passive_library() && self.subscribed_agent_process.is_some() {
-            self.release_library_agent();
+            self.release_visible_agent();
         }
     }
 
@@ -980,7 +980,7 @@ impl AppState {
         });
         self.mobile_screen = location.screen;
         if self.passive_library() {
-            self.release_library_agent();
+            self.release_visible_agent();
         }
         if self.tab != Tab::Conversation {
             self.invalidate_attachment_picker();
@@ -1301,7 +1301,13 @@ impl AppState {
         self.selected_project_id
             .as_ref()
             .and_then(|id| self.projects.iter().find(|p| &p.id == id))
-            .or_else(|| self.projects.first())
+            .or_else(|| {
+                if self.conversation.missing_peer.is_some() {
+                    None
+                } else {
+                    self.projects.first()
+                }
+            })
     }
 
     pub fn project_snoozed(&self, id: &str) -> bool {
@@ -1313,6 +1319,9 @@ impl AppState {
     }
 
     pub fn active_session(&self) -> Option<&SessionEntry> {
+        if self.conversation.missing_peer.is_some() {
+            return None;
+        }
         let id = self.selected_session_id.as_ref()?;
         self.sessions
             .iter()
@@ -2033,7 +2042,20 @@ impl AppState {
 
         let (projects, sessions, processes, worktrees) =
             workbench::project_snapshot(&held.snapshot);
-        self.peers = workbench::peer_ids(&held.snapshot);
+        let peers = workbench::peer_ids(&held.snapshot);
+        // A dropped link removes every project and session for a peer. That is
+        // not an authoritative close. Pin only the open thread, never a new choice.
+        let missing = self.active_session().and_then(|session| {
+            let host = session.host.as_ref()?;
+            let host_id = self.peers.get(host)?;
+            (self.tab == Tab::Conversation && peers.get(host) != Some(host_id))
+                .then(|| conversation::MissingPeer {
+                    host: host.clone(),
+                    host_id: host_id.clone(),
+                    title: session.title.clone(),
+                })
+        });
+        self.peers = peers;
         let bot_sessions = workbench::project_bot_sessions(&held.snapshot);
         let shell_bots = workbench::project_bots(&held.snapshot);
         self.shell.project_snoozes = held
@@ -2045,6 +2067,18 @@ impl AppState {
                 Some((project.id.clone(), project.snoozed_until.clone()?))
             })
             .collect();
+        if let Some(peer) = missing {
+            self.release_visible_agent();
+            self.invalidate_attachment_picker();
+            self.conversation.older.pending = None;
+            self.conversation.missing_peer = Some(peer);
+        }
+        if let Some(peer) = &self.conversation.missing_peer
+            && self.peers.get(&peer.host) == Some(&peer.host_id)
+        {
+            self.conversation.missing_peer = None;
+        }
+        let waiting_for_peer = self.conversation.missing_peer.is_some();
         self.projects = projects;
         self.sessions = sessions;
         self.reconcile_pending_closes();
@@ -2079,7 +2113,7 @@ impl AppState {
         // Avatars and every bot's face come from bot settings, which every sidebar mode shows.
         self.ensure_bots_loaded();
 
-        if self
+        if !waiting_for_peer && self
             .selected_project_id
             .as_ref()
             .is_none_or(|id| !self.projects.iter().any(|p| &p.id == id))
@@ -2094,7 +2128,7 @@ impl AppState {
             }
             self.selected_project_id = self.projects.first().map(|p| p.id.clone());
         }
-        if self.selected_session_id.as_ref().is_none_or(|id| {
+        if !waiting_for_peer && self.selected_session_id.as_ref().is_none_or(|id| {
             !self
                 .sessions
                 .iter()
@@ -2206,7 +2240,7 @@ impl AppState {
         }
         // Hydrate the header's session chips for the active conversation; keyed, so repeat
         // workbench syncs do not refetch.
-        if self.tab == Tab::Conversation && self.selected_session_id.is_some()
+        if self.tab == Tab::Conversation && self.active_session().is_some()
             && !self.passive_library()
         {
             self.ensure_session_context_loaded();
@@ -2298,6 +2332,102 @@ mod tests {
         app.select_session(&sess);
         assert!(app.context.session_key.is_some());
         assert!(!app.context.session_worktrees.is_empty());
+    }
+
+    #[test]
+    fn missing_peer_keeps_the_open_thread_until_the_owner_returns_or_the_user_moves() {
+        let local = serde_json::json!({
+            "project":{"id":"p","name":"Project","path":"/p","kind":"workspace","contextRevision":0},
+            "projectSessions":[{
+                "id":"a","processId":"proc_a","processStatus":"running","sessionRole":"agent",
+                "resumeStatus":"resumable","activity":"idle","backgroundTasks":0,
+                "startedAt":"2026-12-14T09:00:00Z","title":"Local"
+            }],
+            "processes":[], "worktrees":[], "timers":[]
+        });
+        let mut linked = local.clone();
+        linked["project"]["remotes"] = serde_json::json!([{
+            "host":"desk","hostId":"original","projectId":"desk:q","contextRevision":0
+        }]);
+        let mut remote = local["projectSessions"][0].clone();
+        remote["host"] = "desk".into();
+        remote["id"] = "desk:b".into();
+        remote["processId"] = "desk:proc_b".into();
+        linked["projectSessions"].as_array_mut().unwrap().push(remote);
+        let mut app = AppState::live();
+        app.tab = Tab::Conversation;
+        app.conn = ConnState::Live;
+        app.held_workbench = Some(HeldWorkbench {
+            epoch: "e".into(),
+            version: 1,
+            snapshot: patterm_protocol::workbench::WorkbenchSnapshot {
+                projects: vec![serde_json::from_value(linked.clone()).unwrap()],
+                harnesses: vec![], sidebar_state: Default::default(), terminal_available: false,
+            },
+        });
+        app.sync_from_held_workbench();
+        app.select_session("desk:b");
+        assert_eq!(app.active_agent_process_id(), Some("desk:proc_b"));
+        app.composer = TextEdit::new("remote draft");
+        app.messages.push(ChatRow { text: "remote reply".into(), ..Default::default() });
+        app.conversation.observing = false;
+        app.subscribed_agent_process = Some("desk:proc_b".into());
+        let mut replacement = linked.clone();
+        replacement["project"]["remotes"][0]["hostId"] = "different".into();
+        for update in [&local, &local, &replacement] {
+            app.held_workbench.as_mut().unwrap().snapshot.projects[0] =
+                serde_json::from_value(update.clone()).unwrap();
+            app.sync_from_held_workbench();
+            assert_eq!(app.selected_session_id.as_deref(), Some("desk:b"));
+            assert!(app.active_agent_process_id().is_none());
+            assert!(app.subscribed_agent_process.is_none());
+            assert!(!app.conversation_controlling());
+            assert_eq!(app.messages[0].text, "remote reply");
+            assert_eq!(app.composer.text, "remote draft");
+        }
+        app.held_workbench.as_mut().unwrap().snapshot.projects[0] =
+            serde_json::from_value(linked.clone()).unwrap();
+        app.sync_from_held_workbench();
+        assert_eq!(app.active_agent_process_id(), Some("desk:proc_b"));
+        assert!(!app.conversation_controlling());
+        assert_eq!(app.composer.text, "remote draft");
+        app.held_workbench.as_mut().unwrap().snapshot.projects[0] =
+            serde_json::from_value(local).unwrap();
+        app.sync_from_held_workbench();
+        app.select_session("a");
+        app.held_workbench.as_mut().unwrap().snapshot.projects[0] =
+            serde_json::from_value(linked).unwrap();
+        app.sync_from_held_workbench();
+        assert_eq!(app.active_agent_process_id(), Some("proc_a"));
+        assert!(app.composer.text.is_empty());
+
+        // A standalone remote project disappears too. A real close on a
+        // connected peer must still allow the usual selection fallback.
+        let mut standalone = serde_json::json!({
+            "project":{"id":"desk:q","host":"desk","hostId":"original","name":"Remote",
+                "path":"/q","kind":"workspace","contextRevision":0},
+            "projectSessions":[], "processes":[], "worktrees":[], "timers":[]
+        });
+        let projects = &mut app.held_workbench.as_mut().unwrap().snapshot.projects;
+        standalone["projectSessions"] = serde_json::to_value(
+            projects[0].project_sessions.pop().into_iter().collect::<Vec<_>>()
+        ).unwrap();
+        projects[0].project.remotes.clear();
+        projects.push(serde_json::from_value(standalone).unwrap());
+        app.sync_from_held_workbench();
+        app.select_session("desk:b");
+        let remote = app.held_workbench.as_mut().unwrap().snapshot.projects.pop().unwrap();
+        app.sync_from_held_workbench();
+        assert_eq!(app.selected_project_id.as_deref(), Some("desk:q"));
+        assert!(app.active_project().is_none());
+        assert_eq!(app.selected_session_id.as_deref(), Some("desk:b"));
+        app.held_workbench.as_mut().unwrap().snapshot.projects.push(remote);
+        app.sync_from_held_workbench();
+        assert_eq!(app.active_agent_process_id(), Some("desk:proc_b"));
+        app.held_workbench.as_mut().unwrap().snapshot.projects[1].project_sessions.clear();
+        app.sync_from_held_workbench();
+        assert!(app.selected_session_id.is_none());
+        assert!(app.conversation.missing_peer.is_none());
     }
 
     #[test]

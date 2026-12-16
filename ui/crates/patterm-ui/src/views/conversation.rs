@@ -263,7 +263,7 @@ pub fn view(
     // `IntegratedConversation.vue`: the task drawer covers the transcript and composer
     // (`absolute inset-0`), below the context header, and leaves them `inert` meanwhile.
     let drawer = super::task_drawer::view(s, k, mobile);
-    let (transcript, composer_region) = if drawer.is_some() {
+    let (transcript, composer_region) = if drawer.is_some() || s.conversation.missing_peer.is_some() {
         (transcript.inert(), composer_region.inert())
     } else {
         (transcript, composer_region)
@@ -358,6 +358,8 @@ fn header(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
     let session = s.active_session();
     let title = session
         .map(|it| it.title.clone())
+        .or_else(|| s.conversation.missing_peer.as_ref()
+            .map(|peer| format!("{} unavailable · Read only · {}", peer.host, peer.title)))
         .unwrap_or_else(|| "Conversation".into());
     // A host the project already names stays off the title.
     let project_host = s.active_project().and_then(|p| p.host.clone());

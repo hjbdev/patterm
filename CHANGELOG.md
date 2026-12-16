@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Rune keeps the open conversation and draft visible when a paired host drops out. It resumes the thread when the same host returns unless you have switched threads.
+- A paired workspace stays visible during a full refresh. Delayed heartbeat checks no longer run back to back after a stall.
+
 ## [0.9.0-beta.9] - 2026-12-16
 
 ### Fixed
