@@ -113,6 +113,7 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
         let (read, mut write) = stream.into_split();
         let mut reader = BufReader::new(read);
         let mut line = String::new();
+        let mut held = false;
         loop {
             line.clear();
             if reader.read_line(&mut line).await.expect("request") == 0 {
@@ -122,14 +123,19 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
             let id = request["id"].as_u64();
             let method = request["method"].as_str().unwrap_or_default();
             let result = match method {
-                "host.handshake" => Ok(json!({
-                    "protocol_version":1,"role":"harness","host_id":"fake","incarnation":"a","pid":1
-                })),
+                "host.handshake" => {
+                    held = true;
+                    Ok(json!({
+                        "protocol_version":1,"role":"harness","host_id":"fake","incarnation":"a","pid":1
+                    }))
+                }
+                "harness.list" if !held => Ok(json!({"sessions":[]})),
                 "harness.list" => Ok(json!({"sessions":[{
                     "session_id":"session_assistant","harness":"codex","native_id":"thread",
                     "epoch":"epoch","status":"idle","ended":false
                 }]})),
                 "harness.start" => {
+                    held = true;
                     script.log.lock().expect("log").push("start".to_owned());
                     if request["params"]["launch"]["context"]
                         .as_str()
@@ -165,6 +171,11 @@ async fn fake_host(path: &Path, script: Arc<Script>) {
                     })
                 }
                 "harness.subscribe" => {
+                    if script.log.lock().expect("log").last().is_some_and(|entry| entry == "disconnect") {
+                        script.log.lock().expect("log").push("transient".into());
+                        write_response(&mut write, id, Err("temporary snapshot error".into())).await;
+                        continue;
+                    }
                     script.log.lock().expect("log").push("subscribe".to_owned());
                     Ok(json!({
                         "epoch": "epoch",
@@ -317,14 +328,14 @@ async fn harness_eof_renews_only_the_subscription_without_restarting_the_server(
     tokio::select! {
         () = tokio::time::sleep(Duration::from_secs(4)) => panic!("no recovery"),
         () = async {
-            while script.log.lock().expect("log").len() < 3 {
+            while script.log.lock().expect("log").len() < 4 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         } => {}
     }
     assert_eq!(
         *script.log.lock().expect("log"),
-        ["subscribe", "disconnect", "subscribe"]
+        ["subscribe", "disconnect", "transient", "subscribe"]
     );
     app.harnesses
         .snapshot("session_assistant")
@@ -1379,5 +1390,8 @@ async fn waking_a_rune_project_keeps_native_figures_after_a_settings_checkpoint(
         .await
         .unwrap();
     crate::agents::launch::wake(&app, "session_assistant").await.unwrap();
+    // A second explicit wake after a lost acknowledgement must adopt the live CLI.
+    crate::agents::launch::wake(&app, "session_assistant").await.unwrap();
+    assert_eq!(count_op(&script, "start"), 1);
     assert_eq!(count_op(&script, "native figures"), 1);
 }

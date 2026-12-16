@@ -2483,7 +2483,7 @@ impl AppState {
     }
 
     pub(crate) fn fetch_and_subscribe_agent(&mut self, net: NetClient, proc_id: &str) {
-        if self.passive_library() {
+        if self.workbench_retrying() || self.passive_library() {
             return;
         }
         if self.subscribed_agent_process.as_deref() == Some(proc_id) {

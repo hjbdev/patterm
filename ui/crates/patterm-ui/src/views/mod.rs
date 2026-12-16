@@ -3180,6 +3180,19 @@ mod verification {
         assert!(find_live(&rt, "connection-status").is_none());
         assert_eq!(rt.scroll_offset_f64(scroll).unwrap().1, offset);
         assert!(find_live(&rt, "conv-transcript-col").is_some());
+        rt.update(|s, _| {
+            s.conn = crate::state::ConnState::Live;
+            s.conversation.missing_peer = Some(crate::state::conversation::MissingPeer {
+                host: "desk".into(), host_id: "original".into(), title: "remote".into(),
+            });
+        });
+        settle(&mut rt);
+        rt.click("conv-composer-input-wrap");
+        rt.paste("peer draft");
+        settle(&mut rt);
+        assert!(rt.state.composer.text.contains("peer draft"));
+        assert!(!rt.state.conversation_controlling());
+        rt.update(|s, _| s.conversation.missing_peer = None);
         rt.update(|s, tx| s.on_net_event(NetEvent::AuthRequired { detail: String::new() }, tx));
         settle(&mut rt);
         assert!(find_live(&rt, "conv-transcript-col").is_none());

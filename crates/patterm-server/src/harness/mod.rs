@@ -65,7 +65,7 @@ pub enum Update {
 pub enum Incoming {
     Frame(Frame),
     Disconnected(Generation),
-    Resume(SessionInfo),
+    Resume(Arc<HostConnection>, Vec<SessionInfo>),
     Missing(String),
 }
 
@@ -176,6 +176,39 @@ impl Harnesses {
     /// that passes them to [`Harnesses::accept`].
     pub fn take_frames(&self) -> Option<mpsc::Receiver<Incoming>> {
         lock(&self.received).take()
+    }
+
+    /// A controller can disappear after the host accepted a wake but
+    /// before the reply. Adopt that exact CLI on the next explicit wake.
+    pub async fn wake(
+        &self,
+        supervisor: &Supervisor,
+        start: Start,
+    ) -> Result<SessionInfo, HostError> {
+        let (generation, connection) = self.current(supervisor).await?;
+        let listed: Sessions = decode(connection.request("harness.list", json!({})).await?)?;
+        if let Some(info) = listed.sessions.into_iter().find(|info| {
+            info.session_id == start.session_id
+                && info.harness == start.launch.harness()
+                && !info.ended
+                && info.failure.is_none()
+        }) {
+            lock(&self.routes).insert(info.session_id.clone(), generation);
+            return Ok(info);
+        }
+        self.start(supervisor, start).await
+    }
+
+    pub(crate) async fn still_serves(
+        &self,
+        session: &str,
+        connection: &Arc<HostConnection>,
+    ) -> bool {
+        !self.stopping()
+            && self
+                .route(session)
+                .await
+                .is_ok_and(|current| Arc::ptr_eq(&current, connection))
     }
 
     /// Starts a session on the current generation, starting that first if
@@ -542,7 +575,7 @@ impl Harnesses {
             if state.current.as_ref() == Some(&generation.id) {
                 state.current = None;
             }
-            self.reconcile_routes(generation, HashMap::new())
+            self.reconcile_routes(generation, HashMap::new(), None)
         };
         tracing::warn!(generation = %generation.id, sessions = missing.len(), "harness host stopped");
         for update in missing {
@@ -556,9 +589,11 @@ impl Harnesses {
         &self,
         generation: &Generation,
         mut held: HashMap<String, SessionInfo>,
+        connection: Option<Arc<HostConnection>>,
     ) -> Vec<Incoming> {
         let mut routes = lock(&self.routes);
         let mut updates = Vec::new();
+        let mut resume = Vec::new();
         lock(&self.snapshots).retain(|base| routes.get(&base.session_id) != Some(&generation.id));
         lock(&self.streams).retain(|session, _| routes.get(session) != Some(&generation.id));
         routes.retain(|session, owner| {
@@ -566,13 +601,16 @@ impl Harnesses {
                 return true;
             }
             if let Some(info) = held.remove(session) {
-                updates.push(Incoming::Resume(info));
+                resume.push(info);
                 true
             } else {
                 updates.push(Incoming::Missing(session.clone()));
                 false
             }
         });
+        if let Some(connection) = connection {
+            updates.push(Incoming::Resume(connection, resume));
+        }
         updates
     }
 
@@ -594,11 +632,11 @@ impl Harnesses {
             let Some(host) = state.hosts.get_mut(&generation.id) else {
                 return Ok(());
             };
-            let updates = self.reconcile_routes(generation, held);
             host.connection = Arc::new(connection);
+            let updates = self.reconcile_routes(generation, held, Some(host.connection.clone()));
             (draining, updates)
         };
-        tracing::info!(generation = %generation.id, sessions = updates.len(), "reattached harness controller");
+        tracing::info!(generation = %generation.id, "reattached harness controller");
         for update in updates {
             if self.frames.send(update).await.is_err() {
                 return Ok(());

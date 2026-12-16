@@ -91,17 +91,45 @@ impl Agents {
                     });
                     None
                 }
-                Incoming::Resume(info) => {
-                    if app.agents.process_of(&info.session_id).is_none() {
-                        continue;
-                    }
-                    if info.ended || info.failure.is_some() {
-                        Some(Update::Session(info))
-                    } else {
-                        Some(Update::Resync {
-                            session_id: info.session_id,
-                        })
-                    }
+                Incoming::Resume(connection, sessions) => {
+                    // Serialise snapshots on this socket only. Retry failed
+                    // reads after the rest, never the command that lost its reply.
+                    let app = app.clone();
+                    tokio::spawn(async move {
+                        let mut pending = sessions;
+                        let mut delay = std::time::Duration::from_millis(500);
+                        while !pending.is_empty() {
+                            let mut retry = Vec::new();
+                            for info in pending {
+                                let id = &info.session_id;
+                                let Some(process) = app.agents.process_of(id) else {
+                                    continue;
+                                };
+                                if !app.harnesses.still_serves(id, &connection).await {
+                                    continue;
+                                }
+                                if info.ended || info.failure.is_some() {
+                                    if let Err(error) = app.agents.session_changed(&app, info).await
+                                    {
+                                        tracing::warn!(%error, "could not reconcile ended session");
+                                    }
+                                    continue;
+                                }
+                                crate::notifications::triage::resync(&process);
+                                if let Err(error) = app.agents.follow(&app, id).await {
+                                    tracing::warn!(%error, "could not renew harness subscription");
+                                    retry.push(info);
+                                }
+                            }
+                            if retry.is_empty() {
+                                break;
+                            }
+                            pending = retry;
+                            tokio::time::sleep(delay).await;
+                            delay = (delay * 2).min(std::time::Duration::from_secs(10));
+                        }
+                    });
+                    None
                 }
                 Incoming::Missing(session_id) => {
                     if let Some(process_id) = app.agents.process_of(&session_id)

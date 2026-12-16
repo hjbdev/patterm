@@ -1747,6 +1747,7 @@ impl AppState {
                         }
                         return;
                     }
+                    self.workbench_rebind |= self.workbench_failures > 0;
                     if let Some(net) = &self.net { net.block_writes(false); }
                     self.workbench_failures = 0;
                     self.retry_at = None;
@@ -3287,6 +3288,18 @@ mod tests {
             std::sync::Arc::new(|_| {}),
         ));
         s.conn = ConnState::Live;
+        s.workbench_failures = 1;
+        s.tab = Tab::Terminal;
+        s.selected_pty_id = Some("term".into());
+        s.ensure_terminal_subscribed();
+        assert!(s.subscribed_pty_process.is_none());
+        s.workbench_failures = 0;
+        s.workbench_rebind = true;
+        s.finish_workbench_rebind();
+        assert_eq!(s.subscribed_pty_process.as_deref(), Some("term"));
+        s.release_terminal();
+        s.tab = Tab::Conversation;
+        s.release_visible_agent();
         s.startup.ready = true;
         s.startup.phone.set(Some(true));
         s.apply_layout_change();
