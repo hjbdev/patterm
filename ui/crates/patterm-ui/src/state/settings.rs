@@ -47,6 +47,9 @@ use super::hosts::{HostList, HostPin, HostScope};
 use super::{AppState, ConnState, Tab, url_encode_component, uuid};
 use crate::net::NetCommand;
 
+pub mod telemetry;
+pub mod updates;
+
 /// Most labels the server keeps (`STATUS_LABEL_LIMIT`).
 pub const STATUS_LABEL_LIMIT: usize = 30;
 
@@ -95,10 +98,11 @@ pub enum SettingsSection {
     Hosts,
     RemoteAccess,
     About,
+    Telemetry,
 }
 
 impl SettingsSection {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::LookAndFeel,
         Self::Conversations,
         Self::Terminal,
@@ -113,6 +117,7 @@ impl SettingsSection {
         Self::Hosts,
         Self::RemoteAccess,
         Self::About,
+        Self::Telemetry,
     ];
 
     pub fn label(self) -> &'static str {
@@ -131,6 +136,7 @@ impl SettingsSection {
             Self::Hosts => "Hosts",
             Self::RemoteAccess => "Remote access",
             Self::About => "About",
+            Self::Telemetry => "Usage telemetry",
         }
     }
 
@@ -145,7 +151,7 @@ impl SettingsSection {
             | Self::StatusLabels => "Agents",
             Self::Notifications | Self::History => "Activity",
             Self::McpServers | Self::Hosts | Self::RemoteAccess => "Connections",
-            Self::About => "System",
+            Self::About | Self::Telemetry => "System",
         }
     }
 
@@ -165,6 +171,7 @@ impl SettingsSection {
             Self::Hosts => "hosts",
             Self::RemoteAccess => "access",
             Self::About => "about",
+            Self::Telemetry => "telemetry",
         }
     }
 
@@ -205,7 +212,10 @@ impl SettingsSection {
             Self::RemoteAccess => {
                 "remote access tailscale password browser phone network address url origin"
             }
-            Self::About => "updates version licence license notices mit",
+            Self::About => {
+                "updates version licence license notices mit check automatically prerelease pre-release restart apply"
+            }
+            Self::Telemetry => "posthog usage analytics opt in opt out feedback project api key region",
         }
     }
 
@@ -214,7 +224,7 @@ impl SettingsSection {
     /// wired to the host yet would show, and write, this host's records under its name).
     pub fn follows_host(self) -> bool {
         matches!(self, Self::McpServers | Self::Harnesses | Self::Bots | Self::StatusLabels
-            | Self::Notifications | Self::AutoSummaries | Self::IdleCompaction | Self::History)
+            | Self::Notifications | Self::AutoSummaries | Self::IdleCompaction | Self::History | Self::About | Self::Telemetry)
     }
 
     /// Whether every search term appears in the page's title, group or keywords.
@@ -748,6 +758,10 @@ pub struct SettingsUiState {
     // About
     pub licence_open: bool,
     pub notices_page: Option<usize>,
+    pub updates: updates::UpdatesUiState,
+
+    // Usage telemetry
+    pub telemetry: telemetry::TelemetryUiState,
 
     pub confirm: Option<SettingsConfirm>,
 }
@@ -810,6 +824,8 @@ impl SettingsUiState {
             remote: None,
             licence_open: false,
             notices_page: None,
+            updates: updates::UpdatesUiState::live(),
+            telemetry: telemetry::TelemetryUiState::live(),
             confirm: None,
         }
     }
@@ -873,6 +889,7 @@ impl SettingsUiState {
             || self.preset_editor.is_some()
             || self.mcp_editor.is_some()
             || self.confirm.is_some()
+            || self.updates.confirm.is_some()
             || self.peer_edit.confirm_unlink.is_some()
     }
 
@@ -1220,6 +1237,8 @@ impl SettingsUiState {
             },
             can_restart: true,
         });
+        st.updates = updates::UpdatesUiState::demo();
+        st.telemetry = telemetry::TelemetryUiState::demo();
         st
     }
 
@@ -1732,23 +1751,35 @@ impl AppState {
         self.settings_send(mcp_read_command(&self.settings.host));
     }
 
-    /// Where an MCP write opened for `pin` goes, or `None` after refusing it: the page moved to
-    /// another host since, or the pinned paired host (or this connection) is down. A refused
-    /// write never falls back to this host and leaves what the page shows untouched.
-    fn settings_mcp_write_path(&mut self, pin: &HostPin, path: &str) -> Option<String> {
+    /// Where a write opened for `pin` goes, or why it is refused: the page moved to another
+    /// host since, or the pinned paired host (or this connection) is down. A refused write
+    /// never falls back to this host and leaves what the page shows untouched.
+    pub(super) fn settings_host_write_path(
+        &self,
+        pin: &HostPin,
+        path: &str,
+    ) -> Result<String, String> {
         let remote_down = pin.host.is_some() && !self.settings_live();
-        let target = self
-            .host_write_path(HostList::Connected, &self.settings.host, pin, path)
-            .filter(|_| !remote_down);
-        if target.is_none() {
-            self.settings.error = Some(match pin.host.as_deref() {
+        self.host_write_path(HostList::Connected, &self.settings.host, pin, path)
+            .filter(|_| !remote_down)
+            .ok_or_else(|| match pin.host.as_deref() {
                 Some(h) if self.settings.host.holds(pin) => {
                     format!("{h} isn't connected, so nothing was changed.")
                 }
                 _ => "Settings moved to another host, so nothing was changed.".into(),
-            });
+            })
+    }
+
+    /// Where an MCP write opened for `pin` goes, or `None` after refusing it. A refused write
+    /// sets the page's error and leaves what the page shows untouched.
+    fn settings_mcp_write_path(&mut self, pin: &HostPin, path: &str) -> Option<String> {
+        match self.settings_host_write_path(pin, path) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                self.settings.error = Some(error);
+                None
+            }
         }
-        target
     }
 
     /// Choose the host Settings shows (`SettingsPage.vue` `selectHost`). A change drops the
@@ -1775,6 +1806,7 @@ impl AppState {
         }
         self.settings_read_owner();
         self.settings_read_mcp();
+        self.settings_ensure_scoped_data();
     }
 
     fn settings_observe_peer(&mut self, peers: &[PeerHost]) -> bool {
@@ -1789,8 +1821,46 @@ impl AppState {
         false
     }
 
-    /// Forget what the chosen host's pages hold, MCP secrets included, and close their dialogs.
+    /// Read the host-scoped settings page currently shown, if any.
+    fn settings_ensure_scoped_data(&mut self) {
+        if !self.settings_live() {
+            return;
+        }
+        let query = self.settings.search.text.clone();
+        let searching = self.settings.searching();
+        if self.settings.section == SettingsSection::About
+            || (searching
+                && SettingsSection::About.matches(&query)
+                && !self.settings.updates.loaded)
+        {
+            self.settings_refresh_updates();
+        }
+        if self.settings.section == SettingsSection::Telemetry
+            || (searching && SettingsSection::Telemetry.matches(&query))
+        {
+            self.settings_ensure_telemetry();
+        }
+    }
+
+    /// Load host-scoped pages a search result brings on screen, without reloading on every
+    /// keystroke once they are loaded.
+    pub fn settings_search_changed(&mut self) {
+        if !self.settings_live() || !self.settings.searching() {
+            return;
+        }
+        let query = self.settings.search.text.clone();
+        if SettingsSection::About.matches(&query) && !self.settings.updates.loaded {
+            self.settings_refresh_updates();
+        }
+        if SettingsSection::Telemetry.matches(&query) {
+            self.settings_ensure_telemetry();
+        }
+    }
+
+    /// Forget what the chosen host's pages hold, secrets included, and close their dialogs.
     fn settings_drop_host_data(&mut self) {
+        self.settings.updates.reset();
+        self.settings.telemetry.reset();
         let st = &mut self.settings;
         st.reset_owner();
         st.mcp_servers.clear();
@@ -1803,11 +1873,14 @@ impl AppState {
         self.history_settings_reset();
     }
 
-    /// Leaving Settings returns it to this host, as Vue's page does when unmounted, and drops a
-    /// paired host's MCP servers; the next visit reads this host's settings again.
+    /// Leaving Settings returns it to this host, as Vue's page does when unmounted, forgets
+    /// host-scoped state, and drops a paired host's MCP servers; the next visit reads this host's
+    /// settings again.
     pub(crate) fn settings_on_leave(&mut self) {
         self.host_edit_cancel_unlink();
         self.settings_close_mcp_editor();
+        self.settings.updates.reset();
+        self.settings.telemetry.reset();
         if self.settings.host.selected().is_some() {
             self.settings.host.select(None);
             self.settings_drop_host_data();
@@ -1821,10 +1894,28 @@ impl AppState {
     }
 
     /// Some navigation sets `tab` without `open_tab`; each poll drops a paired host's MCP
-    /// servers and dialogs once Settings isn't showing, whatever moved away from it.
+    /// servers and dialogs once Settings isn't showing, whatever moved away from it. On this
+    /// host, host-scoped About/telemetry state and secrets are forgotten too.
     pub(crate) fn settings_left_behind(&mut self) -> bool {
-        if self.tab == Tab::Settings || self.settings.host.selected().is_none() {
+        if self.tab == Tab::Settings {
             return false;
+        }
+        if self.settings.host.selected().is_none() {
+            let scoped = self.settings.updates.state.is_some()
+                || self.settings.updates.confirm.is_some()
+                || self.settings.updates.loaded
+                || self.settings.updates.loading
+                || self.settings.telemetry.loaded
+                || self.settings.telemetry.loading
+                || self.settings.telemetry.saving
+                || !self.settings.telemetry.api_key.text.is_empty()
+                || !self.settings.telemetry.saved.api_key.is_empty()
+                || !self.settings.telemetry.note.text.is_empty();
+            if scoped {
+                self.settings.updates.reset();
+                self.settings.telemetry.reset();
+            }
+            return scoped;
         }
         self.settings_on_leave();
         true
@@ -1858,6 +1949,15 @@ impl AppState {
         if previous == SettingsSection::History && section != SettingsSection::History {
             self.history_settings_reset();
         }
+        if section != SettingsSection::About {
+            self.settings.updates.confirm = None;
+            self.settings.updates.poll_at = None;
+        }
+        if self.settings.section == SettingsSection::Telemetry
+            && section != SettingsSection::Telemetry
+        {
+            self.settings.telemetry.reset();
+        }
         self.settings.section = section;
         self.settings.mobile_list_open = false;
         self.settings.confirm = None;
@@ -1869,6 +1969,11 @@ impl AppState {
         }
         if section == SettingsSection::History && previous != SettingsSection::History {
             self.settings_history_enter();
+        }
+        if section == SettingsSection::About {
+            self.settings_refresh_updates();
+        } else if section == SettingsSection::Telemetry {
+            self.settings_ensure_telemetry();
         }
     }
 
@@ -1891,6 +1996,8 @@ impl AppState {
             || st.ui_font_custom.focused
             || st.terminal_font_custom.focused
             || st.summary_model.focused
+            || st.telemetry.api_key.focused
+            || st.telemetry.note.focused
             || st.peer_edit.peers.values().any(|ui| {
                 ui.link_form.as_ref().is_some_and(|form| {
                     form.local_combo.is_open() || form.remote_combo.is_open()
@@ -1903,10 +2010,14 @@ impl AppState {
         if self.settings.section == SettingsSection::Hosts {
             self.host_edit_sync_overview();
         }
+        if !self.settings_live() {
+            return;
+        }
+        self.settings_ensure_scoped_data();
         if self.settings.section == SettingsSection::History {
             self.settings_history_enter();
         }
-        if self.settings.loaded || !self.settings_live() {
+        if self.settings.loaded {
             return;
         }
         self.settings.loaded = true;
@@ -1936,6 +2047,8 @@ impl AppState {
         self.settings.host.refence();
         self.settings_close_mcp_editor();
         self.host_edit_on_connected();
+        self.settings.updates.reset();
+        self.settings.telemetry.reset();
         if self.settings.host.selected().is_some() {
             self.settings_drop_host_data();
         }
@@ -1985,7 +2098,8 @@ impl AppState {
         let settings_changed = topics.contains(&ChangeTopic::Settings);
         let mcp_changed = topics.contains(&ChangeTopic::McpServers);
         let semantic_changed = topics.contains(&ChangeTopic::SemanticSearch);
-        if !settings_changed && !mcp_changed && !semantic_changed {
+        let updates_changed = topics.contains(&ChangeTopic::Updates);
+        if !updates_changed && !settings_changed && !mcp_changed && !semantic_changed {
             return;
         }
         if self.tab != Tab::Settings {
@@ -2008,7 +2122,7 @@ impl AppState {
             self.settings_get("hosts", "/api/hosts");
             self.settings_get("remote", "/api/access/remote");
         }
-        // This host's change event says nothing about a paired host's servers.
+        // This host's change event says nothing about a paired host's records.
         if mcp_changed && self.settings.host.selected().is_none() {
             self.settings_read_mcp();
         }
@@ -2017,6 +2131,14 @@ impl AppState {
             && self.settings.host.selected().is_none()
         {
             self.settings_history_on_semantic_changed();
+        }
+        if updates_changed
+            && self.settings.host.selected().is_none()
+            && (self.settings.section == SettingsSection::About
+                || (self.settings.searching()
+                    && SettingsSection::About.matches(&self.settings.search.text)))
+        {
+            self.settings_refresh_updates();
         }
     }
 
@@ -2039,12 +2161,21 @@ impl AppState {
                 Some(base) => base,
                 None => return,
             }
-        } else if kind.starts_with("mcp") || kind.starts_with("history_") || (self.settings.host.selected().is_some() && scoped_setting(kind)) {
+        } else if kind.starts_with("mcp") || kind.starts_with("history_")
+            || kind.starts_with("telemetry:") || kind.starts_with("updates:") || (self.settings.host.selected().is_some() && scoped_setting(kind)) {
             return;
         } else {
             kind
         };
         if self.settings_history_on_reply(kind, ok, result.as_ref(), error.as_deref()) {
+            return;
+        }
+        if kind.starts_with("updates:") {
+            self.settings_updates_on_reply(kind, ok, result, error);
+            return;
+        }
+        if kind.starts_with("telemetry:") {
+            self.settings_telemetry_on_reply(kind, ok, result, error);
             return;
         }
         let mut reload = false;
@@ -2253,6 +2384,7 @@ impl AppState {
                     let peers_changed = self.settings_observe_peer(&h.peers);
                     self.settings.hosts = Some(h);
                     if peers_changed && self.tab == Tab::Settings {
+                        self.settings_ensure_scoped_data();
                         self.settings_read_owner();
                         self.settings_read_mcp();
                     }
@@ -4007,6 +4139,8 @@ mod tests {
         assert!(live.ui_font_custom.text.is_empty());
         assert!(live.remote.is_none() && live.idle_minutes.is_none());
         assert!(live.summary_providers.is_empty() && live.search.text.is_empty());
+        assert!(live.updates.state.is_none() && !live.updates.loaded);
+        assert!(!live.telemetry.loaded && live.telemetry.api_key.text.is_empty());
 
         let demo = SettingsUiState::demo();
         assert_eq!(demo.labels.len(), 3);
@@ -4017,12 +4151,20 @@ mod tests {
         );
         assert!(!demo.bots.is_empty() && !demo.mcp_servers.is_empty());
         assert!(demo.hosts.as_ref().is_some_and(|h| !h.peers.is_empty()));
+        assert!(
+            demo.updates
+                .state
+                .as_ref()
+                .is_some_and(|state| state.status == patterm_protocol::updates::UpdateStatus::Available)
+        );
+        assert!(demo.telemetry.loaded && demo.telemetry.saved.enabled);
 
         let mut reset = SettingsUiState::demo();
         reset.section = SettingsSection::Bots;
         reset.reset_for_live();
         assert!(reset.labels.is_empty() && reset.bots.is_empty() && reset.hosts.is_none());
         assert!(reset.remote.is_none() && reset.summary_providers.is_empty());
+        assert!(reset.updates.state.is_none() && !reset.telemetry.loaded);
         assert_eq!(reset.section, SettingsSection::Bots);
     }
 
@@ -4112,6 +4254,9 @@ mod tests {
         assert_eq!(shown("Remote"), vec![SettingsSection::RemoteAccess]);
         // Group names match, and every word must.
         assert!(shown("connections").contains(&SettingsSection::McpServers));
+        assert!(shown("system").contains(&SettingsSection::Telemetry));
+        assert_eq!(shown("posthog analytics"), vec![SettingsSection::Telemetry]);
+        assert_eq!(shown("pre-release restart"), vec![SettingsSection::About]);
         assert_eq!(shown("terminal frame"), vec![SettingsSection::Terminal]);
         assert!(shown("zzz-nothing").is_empty());
     }
@@ -4149,7 +4294,9 @@ mod tests {
             group("Connections"),
             vec![S::McpServers, S::Hosts, S::RemoteAccess]
         );
-        assert_eq!(group("System"), vec![S::About]);
+        assert_eq!(group("System"), vec![S::About, S::Telemetry]);
+        assert_eq!(S::Telemetry.label(), "Usage telemetry");
+        assert_eq!(S::Telemetry.slug(), "telemetry");
         assert_eq!(S::Hosts.label(), "Hosts");
     }
 
@@ -5162,5 +5309,589 @@ mod tests {
         s.mcp_on_disconnect();
         assert!(!s.settings.history.import_busy());
         assert!(s.settings.history.status.files.is_empty());
+    }
+
+    #[test]
+    fn updates_follow_the_chosen_host_and_save_the_real_settings() {
+        use patterm_protocol::updates::{UpdateChannel, UpdateSettingsChange};
+        let state_json = |auto_check: bool, status: &str| {
+            json!({
+                "supported": true,
+                "currentVersion": "1.2.0",
+                "settings": { "autoCheck": auto_check, "channel": "stable" },
+                "status": status,
+                "checkedAt": "2026-12-16T12:00:00Z",
+                "error": null,
+                "latest": {
+                    "version": "1.3.0",
+                    "prerelease": false,
+                    "publishedAt": "2026-12-15T12:00:00Z",
+                    "notesUrl": "https://github.com/hjbdev/patterm/releases/tag/v1.3.0",
+                    "sha256": "a".repeat(64)
+                },
+                "canApply": true,
+                "applyUnavailable": null,
+                "requiresQuit": false,
+                "restartDetail": "The server restarts to install the update."
+            })
+        };
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::About;
+        s.settings.hosts = AppState::demo().settings.hosts.clone();
+
+        match updates::updates_read_command(&HostScope::default(), 0, 1) {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(id, "settings:updates:0:read:1#h0");
+                assert_eq!(path, "/api/settings/updates");
+            }
+            other => panic!("expected GET, got {other:?}"),
+        }
+        s.settings_refresh_updates();
+        assert!(s.settings.updates.loading);
+        s.settings_on_net_reply(
+            "settings:updates:0:read:1#h0",
+            true,
+            Some(state_json(true, "available")),
+            None,
+        );
+        assert!(s.settings.updates.loaded && !s.settings.updates.loading);
+        let state = s.settings.updates.state.as_ref().unwrap();
+        assert_eq!(state.current_version.as_deref(), Some("1.2.0"));
+        assert_eq!(
+            updates::update_status_line(Some(state), None, 0),
+            "Patterm 1.3.0 is available."
+        );
+        assert_eq!(
+            updates::version_text(Some(state), false),
+            "1.2.0"
+        );
+
+        // Saving is optimistic and sends the whole update settings record.
+        s.settings_update_toggle_auto_check();
+        assert!(!s.settings.updates.state.as_ref().unwrap().settings.auto_check);
+        assert!(!s.settings.updates.loading);
+        let change = UpdateSettingsChange {
+            auto_check: Some(false),
+            channel: Some(UpdateChannel::Stable),
+        };
+        match updates::updates_settings_command(
+            &s.settings.host,
+            0,
+            "/api/settings/updates".into(),
+            &change,
+        ) {
+            NetCommand::HttpPut { id, path, body } => {
+                assert_eq!(id, "settings:updates:0:settings#h0");
+                assert_eq!(path, "/api/settings/updates");
+                assert_eq!(
+                    body,
+                    Some(json!({ "autoCheck": false, "channel": "stable" }))
+                );
+            }
+            other => panic!("expected PUT, got {other:?}"),
+        }
+        s.settings_on_net_reply(
+            "settings:updates:0:settings#h0",
+            true,
+            Some(state_json(false, "up_to_date")),
+            None,
+        );
+        assert!(!s.settings.updates.state.as_ref().unwrap().settings.auto_check);
+        assert_eq!(
+            s.settings.updates.state.as_ref().unwrap().status,
+            patterm_protocol::updates::UpdateStatus::UpToDate
+        );
+
+        // Channel changes are optimistic too; changing host drops the old host's state and
+        // reads the paired host's status there.
+        s.settings_update_set_prerelease(true);
+        assert_eq!(
+            s.settings.updates.state.as_ref().unwrap().settings.channel,
+            UpdateChannel::Prerelease
+        );
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.updates.state.is_none() && !s.settings.updates.loaded);
+        s.settings_on_net_reply(
+            "settings:updates:0:read:2#h1",
+            true,
+            Some(state_json(true, "available")),
+            None,
+        );
+        assert!(s.settings.updates.state.is_none(), "pre-switch reply dropped");
+        s.settings_on_net_reply(
+            "settings:updates:1:read:1#h1",
+            true,
+            Some(state_json(true, "available")),
+            None,
+        );
+        assert_eq!(
+            s.settings.updates
+                .state
+                .as_ref()
+                .unwrap()
+                .latest
+                .as_ref()
+                .unwrap()
+                .version,
+            "1.3.0"
+        );
+
+        // A paired host whose desktop install needs a quit cannot start the install from
+        // here; a self-restarting paired host applies on its own host with its own pin.
+        let state = s.settings.updates.state.as_mut().unwrap();
+        state.requires_quit = true;
+        assert!(!updates::can_apply_here(state, Some("mac-studio")));
+        assert!(updates::can_apply_here(state, None));
+        assert!(
+            updates::update_status_line(Some(state), Some("mac-studio"), 0)
+                .contains("Update Patterm directly on mac-studio.")
+        );
+        s.settings_update_open_confirm();
+        assert!(s.settings.updates.confirm.is_none());
+        s.settings.updates.state.as_mut().unwrap().requires_quit = false;
+        s.settings_update_open_confirm();
+        let confirm = s.settings.updates.confirm.as_ref().unwrap();
+        assert_eq!(confirm.version, "1.3.0");
+        assert_eq!(confirm.pin.host.as_deref(), Some("mac-studio"));
+        s.settings_update_apply();
+        assert!(s.settings.updates.confirm.as_ref().unwrap().applying);
+
+        // Signing in again or losing the connection drops the open confirmation and update
+        // state, and a reply fenced to the previous connection never lands.
+        s.mcp_on_disconnect();
+        assert!(s.settings.updates.confirm.is_none());
+        assert!(s.settings.updates.state.is_none());
+        s.settings_on_net_reply(
+            "settings:updates:1:read:1#h1",
+            true,
+            Some(state_json(true, "available")),
+            None,
+        );
+        assert!(s.settings.updates.state.is_none());
+
+        // An offline paired host refuses Check now without falling back to this host.
+        s.settings_choose_host(Some("travel-laptop".into()));
+        s.settings_update_check();
+        assert!(!s.settings.updates.checking);
+        let error = s.settings.updates.error.as_deref().unwrap_or_default();
+        assert!(error.contains("travel-laptop isn't connected"), "{error}");
+    }
+
+    #[test]
+    fn update_check_and_apply_pin_the_confirmed_release_and_host() {
+        use patterm_protocol::updates::{UpdateApply, UpdateStatus};
+        let available = |version: &str, sha: &str| {
+            json!({
+                "supported": true,
+                "currentVersion": "1.2.0",
+                "settings": { "autoCheck": true, "channel": "stable" },
+                "status": "available",
+                "checkedAt": "2026-12-16T12:00:00Z",
+                "error": null,
+                "latest": {
+                    "version": version,
+                    "prerelease": false,
+                    "publishedAt": "2026-12-15T12:00:00Z",
+                    "notesUrl": format!("https://github.com/hjbdev/patterm/releases/tag/v{version}"),
+                    "sha256": sha.repeat(64)
+                },
+                "canApply": true,
+                "applyUnavailable": null,
+                "requiresQuit": false,
+                "restartDetail": "The server restarts to install the update."
+            })
+        };
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings.section = SettingsSection::About;
+        s.settings.hosts = AppState::demo().settings.hosts.clone();
+        s.settings_refresh_updates();
+        s.settings_on_net_reply(
+            "settings:updates:0:read:1#h0",
+            true,
+            Some(available("1.3.0", "a")),
+            None,
+        );
+        match updates::updates_check_command(
+            &s.settings.host,
+            0,
+            "/api/updates/check".into(),
+        ) {
+            NetCommand::HttpPost { id, path, body } => {
+                assert_eq!(id, "settings:updates:0:check#h0");
+                assert_eq!(path, "/api/updates/check");
+                assert_eq!(body, None);
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        s.settings_update_open_confirm();
+        s.settings_update_refresh_confirm();
+        let confirm = s.settings.updates.confirm.as_ref().unwrap();
+        assert_eq!(confirm.version, "1.3.0");
+        assert_eq!(confirm.sha256, "a".repeat(64));
+        assert_eq!(confirm.pin.host, None);
+        assert!(!updates::confirmation_stale(
+            confirm,
+            s.settings.updates.state.as_ref()
+        ));
+
+        // A newer release or reissued package disables apply until reviewed again.
+        s.settings.updates.state.as_mut().unwrap().latest.as_mut().unwrap().version =
+            "1.4.0".into();
+        let confirm = s.settings.updates.confirm.as_ref().unwrap();
+        assert!(updates::confirmation_stale(
+            confirm,
+            s.settings.updates.state.as_ref()
+        ));
+        assert_eq!(
+            updates::confirmation_message(confirm, s.settings.updates.state.as_ref()),
+            "Patterm 1.4.0 is now the latest release."
+        );
+        s.settings_update_apply();
+        assert!(!s.settings.updates.confirm.as_ref().unwrap().applying);
+        s.settings_update_refresh_confirm();
+        let confirm = s.settings.updates.confirm.as_ref().unwrap();
+        assert_eq!(confirm.version, "1.4.0");
+        assert_eq!(confirm.sha256, "a".repeat(64));
+        s.settings.updates.state.as_mut().unwrap().latest.as_mut().unwrap().sha256 =
+            Some("b".repeat(64));
+        let confirm = s.settings.updates.confirm.as_ref().unwrap();
+        assert!(updates::confirmation_stale(
+            confirm,
+            s.settings.updates.state.as_ref()
+        ));
+        assert_eq!(
+            updates::confirmation_message(confirm, s.settings.updates.state.as_ref()),
+            "A new package for Patterm 1.4.0 is available."
+        );
+        s.settings_update_refresh_confirm();
+        let confirm = s.settings.updates.confirm.as_ref().unwrap();
+        let apply = UpdateApply {
+            confirmed: true,
+            version: confirm.version.clone(),
+            sha256: confirm.sha256.clone(),
+        };
+        match updates::updates_apply_command(
+            &s.settings.host,
+            0,
+            "/api/updates/apply".into(),
+            &apply,
+        ) {
+            NetCommand::HttpPost { id, path, body } => {
+                assert_eq!(id, "settings:updates:0:apply#h0");
+                assert_eq!(path, "/api/updates/apply");
+                assert_eq!(
+                    body,
+                    Some(json!({
+                        "confirmed": true,
+                        "version": "1.4.0",
+                        "sha256": "b".repeat(64)
+                    }))
+                );
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+        s.settings_update_apply();
+        assert!(s.settings.updates.confirm.as_ref().unwrap().applying);
+        s.settings_update_apply();
+        assert!(s.settings.updates.confirm.as_ref().unwrap().applying);
+        s.settings_on_net_reply(
+            "settings:updates:0:apply#h0",
+            false,
+            None,
+            Some("Could not install Patterm 1.4.0: download failed".into()),
+        );
+        let confirm = s.settings.updates.confirm.as_ref().unwrap();
+        assert!(!confirm.applying);
+        assert_eq!(
+            confirm.error.as_deref(),
+            Some("Could not install Patterm 1.4.0: download failed")
+        );
+        s.settings_on_net_reply(
+            "settings:updates:0:apply#h0",
+            true,
+            Some(json!({
+                "quit": false,
+                "state": {
+                    "supported": true,
+                    "currentVersion": "1.2.0",
+                    "settings": { "autoCheck": true, "channel": "stable" },
+                    "status": "installing",
+                    "checkedAt": "2026-12-16T12:00:00Z",
+                    "error": null,
+                    "latest": {
+                        "version": "1.4.0",
+                        "prerelease": false,
+                        "publishedAt": "2026-12-15T12:00:00Z",
+                        "notesUrl": "https://github.com/hjbdev/patterm/releases/tag/v1.4.0",
+                        "sha256": "b".repeat(64)
+                    },
+                    "canApply": false,
+                    "applyUnavailable": null,
+                    "requiresQuit": false,
+                    "restartDetail": "The server restarts to install the update."
+                }
+            })),
+            None,
+        );
+        assert!(s.settings.updates.confirm.is_none());
+        assert_eq!(
+            s.settings.updates.state.as_ref().unwrap().status,
+            UpdateStatus::Installing
+        );
+
+        // A host change drops an open confirmation; a reconnect resets update state so an
+        // earlier reply cannot land or replay a write.
+        s.settings.updates.state.as_mut().unwrap().status = UpdateStatus::Available;
+        s.settings_update_open_confirm();
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.updates.confirm.is_none());
+        assert!(s.settings.updates.state.is_none());
+        s.settings_on_connected();
+        assert!(s.settings.updates.confirm.is_none());
+        assert!(s.settings.updates.state.is_none());
+        assert!(!s.settings.updates.checking);
+    }
+
+    #[test]
+    fn telemetry_loads_saves_in_order_and_drops_secrets_on_host_and_auth_changes() {
+        use patterm_protocol::telemetry::{
+            Sentiment, TelemetryFeedback, TelemetryHost, TelemetrySettingsUpdate,
+        };
+        let saved = |enabled: bool, key: &str, host: &str| {
+            json!({
+                "enabled": enabled,
+                "apiKey": key,
+                "host": host,
+                "epoch": (enabled && !key.is_empty()).then_some("11111111-1111-4111-8111-111111111111")
+            })
+        };
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings_select(SettingsSection::Telemetry);
+        assert!(s.settings.telemetry.loading);
+        match telemetry::telemetry_read_command(&HostScope::default(), 0) {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(id, "settings:telemetry:0:read#h0");
+                assert_eq!(path, "/api/settings/telemetry");
+            }
+            other => panic!("expected GET, got {other:?}"),
+        }
+        s.settings_on_net_reply(
+            "settings:telemetry:0:read#h0",
+            true,
+            Some(saved(true, "phc_saved", "eu")),
+            None,
+        );
+        assert!(s.settings.telemetry.loaded && !s.settings.telemetry.loading);
+        assert!(s.settings.telemetry.enabled);
+        assert_eq!(s.settings.telemetry.host, TelemetryHost::Eu);
+        assert_eq!(s.settings.telemetry.api_key.text, "phc_saved");
+
+        // A region change saves optimistically; a newer edit made while that save is in
+        // flight waits and is sent next without being overwritten by the first reply.
+        s.settings_telemetry_set_host(TelemetryHost::Us);
+        assert_eq!(s.settings.telemetry.host, TelemetryHost::Us);
+        assert!(s.settings.telemetry.saving);
+        let save = TelemetrySettingsUpdate {
+            enabled: true,
+            api_key: "phc_new".into(),
+            host: TelemetryHost::Us,
+        };
+        match telemetry::telemetry_save_command(
+            &s.settings.host,
+            0,
+            "/api/settings/telemetry".into(),
+            &save,
+        ) {
+            NetCommand::HttpPut { id, path, body } => {
+                assert_eq!(id, "settings:telemetry:0:save#h0");
+                assert_eq!(path, "/api/settings/telemetry");
+                assert_eq!(
+                    body,
+                    Some(json!({
+                        "enabled": true,
+                        "apiKey": "phc_new",
+                        "host": "us"
+                    }))
+                );
+            }
+            other => panic!("expected PUT, got {other:?}"),
+        }
+        s.settings.telemetry.api_key = TextEdit::new("  phc_new  ");
+        s.settings_telemetry_key_changed();
+        s.settings_telemetry_apply_key();
+        assert!(s.settings.telemetry.saving && s.settings.telemetry.queued);
+        s.settings_on_net_reply(
+            "settings:telemetry:0:save#h0",
+            true,
+            Some(saved(true, "phc_saved", "us")),
+            None,
+        );
+        assert_eq!(s.settings.telemetry.saved.host, TelemetryHost::Us);
+        assert_eq!(s.settings.telemetry.api_key.text, "  phc_new  ");
+        assert!(s.settings.telemetry.saving && !s.settings.telemetry.queued);
+        s.settings_on_net_reply(
+            "settings:telemetry:0:save#h0",
+            true,
+            Some(saved(true, "phc_new", "us")),
+            None,
+        );
+        assert!(!s.settings.telemetry.saving);
+        assert_eq!(s.settings.telemetry.api_key.text, "phc_new");
+
+        // A refused save restores the last server settings and shows the error.
+        s.settings_telemetry_set_host(TelemetryHost::Eu);
+        assert!(s.settings.telemetry.saving);
+        s.settings_on_net_reply(
+            "settings:telemetry:0:save#h0",
+            false,
+            None,
+            Some("The project API key format is invalid.".into()),
+        );
+        assert!(!s.settings.telemetry.saving);
+        assert_eq!(s.settings.telemetry.host, TelemetryHost::Us);
+        assert_eq!(
+            s.settings.telemetry.error.as_deref(),
+            Some("The project API key format is invalid.")
+        );
+        assert!(s.settings.telemetry.api_key.text == "phc_new");
+
+        // Feedback only sends the sentiment and note, never the project key.
+        let feedback = TelemetryFeedback {
+            sentiment: Sentiment::Like,
+            feature: None,
+            note: "It helps".into(),
+        };
+        match telemetry::telemetry_feedback_command(
+            &s.settings.host,
+            0,
+            "/api/telemetry/feedback".into(),
+            &feedback,
+        ) {
+            NetCommand::HttpPost { id, path, body } => {
+                assert_eq!(id, "settings:telemetry:0:feedback#h0");
+                assert_eq!(path, "/api/telemetry/feedback");
+                let body = body.unwrap();
+                assert_eq!(body, json!({ "sentiment": "like", "note": "It helps" }));
+                assert!(!body.to_string().contains("phc_"));
+            }
+            other => panic!("expected POST, got {other:?}"),
+        }
+
+        // Switching hosts resets the draft and saved key, and ignores the old host's reply.
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(!s.settings.telemetry.loaded);
+        assert!(s.settings.telemetry.api_key.text.is_empty());
+        assert!(s.settings.telemetry.saved.api_key.is_empty());
+        assert!(!s.settings.telemetry.saving && !s.settings.telemetry.queued);
+        s.settings_on_net_reply(
+            "settings:telemetry:0:read#h1",
+            true,
+            Some(saved(true, "phc_old_host", "us")),
+            None,
+        );
+        assert!(s.settings.telemetry.api_key.text.is_empty());
+
+        // Reconnecting/auth reset clears secrets and pending work; nothing is resent.
+        s.settings.telemetry.api_key = TextEdit::new("phc_secret");
+        s.settings.telemetry.saved.api_key = "phc_secret".into();
+        s.settings.telemetry.saving = true;
+        s.settings_on_connected();
+        assert!(s.settings.telemetry.api_key.text.is_empty());
+        assert!(s.settings.telemetry.saved.api_key.is_empty());
+        assert!(!s.settings.telemetry.saving && !s.settings.telemetry.queued);
+        let old_epoch = s.settings.telemetry.epoch.wrapping_sub(1);
+        s.settings_telemetry_on_reply(
+            &format!("telemetry:{old_epoch}:read"),
+            true,
+            Some(saved(true, "phc_secret", "us")),
+            None,
+        );
+        assert!(s.settings.telemetry.api_key.text.is_empty());
+
+        // Leaving Settings drops a local draft's key as well, and an auth/disconnect reset
+        // clears it even if the tab changed without `open_tab`.
+        s.settings.telemetry.api_key = TextEdit::new("phc_local_secret");
+        s.settings.telemetry.saved.api_key = "phc_local_secret".into();
+        s.settings_on_leave();
+        assert!(s.settings.telemetry.api_key.text.is_empty());
+        assert!(s.settings.telemetry.saved.api_key.is_empty());
+        s.settings.telemetry.api_key = TextEdit::new("phc_direct_secret");
+        s.tab = Tab::Conversation;
+        assert!(s.settings_left_behind());
+        assert!(s.settings.telemetry.api_key.text.is_empty());
+        s.settings.telemetry.api_key = TextEdit::new("phc_auth_secret");
+        s.settings.telemetry.saved.api_key = "phc_auth_secret".into();
+        s.mcp_on_disconnect();
+        assert!(s.settings.telemetry.api_key.text.is_empty());
+        assert!(s.settings.telemetry.saved.api_key.is_empty());
+        assert!(!s.settings.telemetry.saved.enabled);
+    }
+
+    #[test]
+    fn telemetry_feedback_tracks_accepted_and_off_without_dropping_errors() {
+        use patterm_protocol::telemetry::Sentiment;
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings_select(SettingsSection::Telemetry);
+        s.settings_on_net_reply(
+            "settings:telemetry:0:read#h0",
+            true,
+            Some(json!({
+                "enabled": true,
+                "apiKey": "phc_saved",
+                "host": "us",
+                "epoch": "11111111-1111-4111-8111-111111111111"
+            })),
+            None,
+        );
+        s.settings.telemetry.note = TextEdit::new("Clear and useful");
+        s.settings_send_telemetry_feedback(Sentiment::Like);
+        assert!(s.settings.telemetry.sending_feedback);
+        s.settings_send_telemetry_feedback(Sentiment::Dislike);
+        assert!(s.settings.telemetry.sending_feedback);
+        s.settings_on_net_reply(
+            "settings:telemetry:0:feedback#h0",
+            true,
+            Some(json!({ "accepted": true })),
+            None,
+        );
+        assert!(!s.settings.telemetry.sending_feedback);
+        assert_eq!(
+            s.settings.telemetry.feedback_status.as_deref(),
+            Some("Sent.")
+        );
+        assert!(s.settings.telemetry.note.text.is_empty());
+
+        s.settings.telemetry.note = TextEdit::new("Sent after opting out");
+        s.settings_send_telemetry_feedback(Sentiment::Dislike);
+        s.settings_on_net_reply(
+            "settings:telemetry:0:feedback#h0",
+            true,
+            Some(json!({ "accepted": false })),
+            None,
+        );
+        assert_eq!(
+            s.settings.telemetry.feedback_status.as_deref(),
+            Some("Telemetry is off.")
+        );
+        assert!(s.settings.telemetry.note.text.is_empty());
+
+        s.settings.telemetry.note = TextEdit::new("Keep on failure");
+        s.settings_send_telemetry_feedback(Sentiment::Like);
+        s.settings_on_net_reply(
+            "settings:telemetry:0:feedback#h0",
+            false,
+            None,
+            Some("The note must be at most 2000 characters".into()),
+        );
+        assert!(!s.settings.telemetry.sending_feedback);
+        assert_eq!(
+            s.settings.telemetry.feedback_status.as_deref(),
+            Some("The note must be at most 2000 characters")
+        );
+        assert_eq!(s.settings.telemetry.note.text, "Keep on failure");
     }
 }
