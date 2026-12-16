@@ -22,6 +22,7 @@ use rune_kit::{
 
 use crate::components;
 use crate::ds::{self, icons, r, sz, ty};
+use crate::state::telemetry::UsageTelemetryHost;
 
 /// Searchable combobox result lists stop at Vue's `CommandList max-h-72` (288px); the search
 /// field sits above them.
@@ -71,7 +72,7 @@ pub fn inline_trigger(label: impl Into<String>, open: bool, tooltip: impl Into<S
 /// Used identically for Model, Reasoning, Agent, Project, Worktree, and Mode selectors so
 /// every picker shares the exact same `w-80` (320px), `#1C1C1C`, `1px #27272A`, `r=10.8` chrome.
 #[allow(clippy::too_many_arguments)]
-pub fn searchable_select<S: 'static>(
+pub fn searchable_select<S: UsageTelemetryHost>(
     key: impl Into<String>,
     state: &ComboboxState,
     options: &[ComboboxOption],
@@ -138,7 +139,7 @@ pub fn searchable_select<S: 'static>(
 
 /// Compact keyboard-navigable form select (`SelectTrigger.vue` + `SelectContent.vue` — no search).
 #[allow(clippy::too_many_arguments)]
-pub fn inline_select<S: 'static>(
+pub fn inline_select<S: UsageTelemetryHost>(
     key: impl Into<String>,
     state: &SelectState,
     options: &[SelectOption],
@@ -211,7 +212,7 @@ pub fn host_picker(
 /// as the composer card less its `inset-x-2`. Focus stays in the text field while open; rows
 /// are `rounded-md`.
 #[allow(clippy::too_many_arguments)]
-pub fn mention_popup<S: 'static>(
+pub fn mention_popup<S: UsageTelemetryHost>(
     key: impl Into<String>,
     anchor: impl Into<String>,
     width: f32,
@@ -249,7 +250,7 @@ pub fn mention_popup<S: 'static>(
 /// Shared mobile sheet for a simple list of choices backed by `rune_kit::SelectOption`.
 /// Keeps the desktop listbox contract: Up/Down/Home/End move focus, Enter/Space choose, Escape
 /// or the backdrop dismisses, and focus returns to the opener through the modal stack.
-pub fn choice_sheet<S: 'static>(
+pub fn choice_sheet<S: UsageTelemetryHost>(
     key_prefix: &str,
     title: &str,
     bottom_pad: f32,
@@ -428,7 +429,7 @@ pub fn choice_sheet<S: 'static>(
 /// bottom sheet with a pinned search field, the same filtered rows, keyboard contract and focus
 /// return as the desktop combobox.
 #[allow(clippy::too_many_arguments)]
-pub fn searchable_select_mobile<S: 'static>(
+pub fn searchable_select_mobile<S: UsageTelemetryHost>(
     key: impl Into<String>,
     state: &ComboboxState,
     options: &[ComboboxOption],
@@ -501,7 +502,7 @@ pub fn searchable_select_mobile<S: 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mobile_combobox_sheet<S: 'static>(
+fn mobile_combobox_sheet<S: UsageTelemetryHost>(
     key: &str,
     state: &ComboboxState,
     options: &[ComboboxOption],
@@ -686,7 +687,7 @@ fn mobile_combobox_sheet<S: 'static>(
 /// `inline_select` on a phone: same inline trigger and listbox semantics, with the options in a
 /// bottom sheet instead of an anchored popover.
 #[allow(clippy::too_many_arguments)]
-pub fn inline_select_mobile<S: 'static>(
+pub fn inline_select_mobile<S: UsageTelemetryHost>(
     key: impl Into<String>,
     state: &SelectState,
     options: &[SelectOption],
@@ -775,7 +776,7 @@ pub fn host_picker_mobile(
 /// Mobile composer `@` / `/` menu: a non-modal bottom drawer that keeps focus and typing in the
 /// composer, keeps the same rows and keyboard contract, and dismisses on outside press/Escape.
 #[allow(clippy::too_many_arguments)]
-pub fn mention_popup_mobile<S: 'static>(
+pub fn mention_popup_mobile<S: UsageTelemetryHost>(
     key: impl Into<String>,
     open: bool,
     items: Vec<PopupItem>,

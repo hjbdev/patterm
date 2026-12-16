@@ -420,6 +420,12 @@ fn app_spec(init: fn() -> AppState) -> AppSpec<AppState> {
     }
 }
 
+/// Window-wide shortcut observer for opt-in usage telemetry. Never consumes the key.
+fn app_on_key_capture(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+    crate::state::telemetry::observe_key(s, ev);
+    false
+}
+
 /// Window keys unhandled by the focused control: the palette (`Cmd+K`, and its keys while
 /// open) first, then Escape dismissal of shell overlays, then diff review keys.
 pub(crate) fn app_on_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -574,7 +580,8 @@ pub fn run_native() {
     };
     let app = App::new(app_spec(init))
         .compositor(TerminalCompositor::new())
-        .on_focus(|s: &mut AppState, focused, tx| s.notifications_on_focus(focused, tx));
+        .on_focus(|s: &mut AppState, focused, tx| s.notifications_on_focus(focused, tx))
+        .on_key_capture(app_on_key_capture);
     // On desktop Linux a touchpad follows the fingers without Rune's synthesized coast or edge
     // rubber-band. Touchscreens keep their momentum. Wheel notches keep Rune's glide, since a
     // 120 pt notch landing in one frame reads as stutter, but ease out only: the default
@@ -609,6 +616,7 @@ pub fn start() {
     let app = App::new(app_spec(AppState::live))
         .compositor(TerminalCompositor::new())
         .on_focus(|s: &mut AppState, focused, tx| s.notifications_on_focus(focused, tx))
+        .on_key_capture(app_on_key_capture)
         .full_viewport();
     let handle = app.handle();
     let pop_handle = handle.clone();

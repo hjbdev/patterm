@@ -1470,6 +1470,7 @@ impl AppState {
         self.settings_drop_host_data();
         self.settings.notifications_ui.desktop_clear();
         self.settings.loaded = false;
+        self.usage_telemetry_reset();
     }
 
     /// Where a write opened for `pin` goes, or why it is refused: the page moved to another
@@ -1817,6 +1818,7 @@ impl AppState {
         self.settings.updates.reset();
         self.settings.telemetry.reset();
         self.access_on_connected();
+        self.usage_telemetry_reset();
         if self.settings.host.selected().is_some() {
             self.settings_drop_host_data();
         }
@@ -1845,6 +1847,7 @@ impl AppState {
             self.ensure_launch_profiles();
             self.settings_read_notifications();
         }
+        self.usage_telemetry_refresh();
     }
 
     /// Read what the launch menu needs unless it is already here. Cheap to call
@@ -1879,6 +1882,7 @@ impl AppState {
             if self.tab == Tab::Usage {
                 self.ensure_usage_loaded();
             }
+            self.usage_telemetry_refresh();
         }
         if self.tab != Tab::Settings {
             if settings_changed && self.settings_live() {
@@ -7924,4 +7928,436 @@ mod tests {
         assert_eq!(s.settings.bots_revision, None);
     }
 
+    #[test]
+    fn usage_telemetry_requires_fresh_local_consent_and_reports_safely() {
+        use crate::state::telemetry as usage_telemetry;
+        use patterm_protocol::telemetry::{TelemetryHost, TelemetrySettings};
+        use rune::{Key, KeyEvent, Mods, Tx};
+        let epoch1 = "11111111-1111-4111-8111-111111111111";
+        let epoch2 = "22222222-2222-4222-8222-222222222222";
+        let saved = |enabled: bool, epoch: Option<&str>| {
+            json!({
+                "enabled": enabled,
+                "apiKey": if enabled { "phc_local" } else { "" },
+                "host": "us",
+                "epoch": epoch,
+            })
+        };
+
+        let mut s = live_connected();
+        // Nothing counts before the local server has confirmed consent.
+        s.usage_telemetry
+            .observe_click("root-desktop/settings-root/x", Some("settings-nav"), "settings");
+        s.usage_telemetry.observe_key(&KeyEvent {
+            key: Key::Text("k".into()),
+            mods: Mods { ctrl: true, cmd: true, ..Mods::default() },
+        });
+        assert!(s.usage_telemetry.clicks.is_empty());
+
+        s.settings_on_connected();
+        let first = s.usage_telemetry.read_generation;
+        assert!(first > 0);
+        // Stale, disabled and failed reads leave telemetry off.
+        s.usage_telemetry_on_reply(
+            &format!("usage_telemetry:read:{}", first.wrapping_sub(1)),
+            true,
+            Some(saved(true, Some(epoch1))),
+            None,
+        );
+        assert!(!s.usage_telemetry.active());
+        s.usage_telemetry_on_reply(
+            &format!("usage_telemetry:read:{first}"),
+            true,
+            Some(saved(false, None)),
+            None,
+        );
+        assert!(!s.usage_telemetry.active());
+        s.usage_telemetry_refresh();
+        let second = s.usage_telemetry.read_generation;
+        assert!(second > first);
+        s.usage_telemetry_on_reply(
+            &format!("usage_telemetry:read:{second}"),
+            false,
+            None,
+            Some("offline".into()),
+        );
+        assert!(!s.usage_telemetry.active());
+        s.usage_telemetry_refresh();
+        let third = s.usage_telemetry.read_generation;
+        s.usage_telemetry_on_reply(
+            &format!("usage_telemetry:read:{third}"),
+            true,
+            Some(saved(true, Some(epoch1))),
+            None,
+        );
+        assert!(s.usage_telemetry.active());
+        assert_eq!(s.usage_telemetry.epoch.as_deref(), Some(epoch1));
+
+        assert_eq!(usage_telemetry::command_kind("spawn:agent:private-name"), "spawn:agent");
+        assert_eq!(usage_telemetry::command_kind("custom:private-name"), "unknown");
+        // Page view, page time, clicks, shortcuts and commands count only safe identifiers.
+        s.tab = Tab::Conversation;
+        s.selected_project_id = Some("proj_secret".into());
+        s.selected_session_id = Some("sess_secret".into());
+        let mut tx = Tx::default();
+        s.usage_telemetry_poll(100.0, &mut tx);
+        assert_eq!(s.usage_telemetry.views.get("agent"), Some(&1));
+        s.usage_telemetry.observe_click(
+            "root-desktop/conv-pane/conv-composer-bar/conv-send-btn",
+            Some("conv-send-btn"),
+            "agent",
+        );
+        s.usage_telemetry.observe_click(
+            "root-desktop/settings-root/secret-user-title",
+            Some("secret-user-name"),
+            "settings",
+        );
+        assert_eq!(s.usage_telemetry.clicks.get("Composer:button"), Some(&1));
+        assert_eq!(
+            s.usage_telemetry.clicks.get("SettingsPage:control"),
+            Some(&1)
+        );
+        usage_telemetry::observe_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Text("K".into()),
+                mods: Mods { shift: true, ctrl: true, cmd: true, ..Mods::default() },
+            },
+        );
+        assert_eq!(
+            s.usage_telemetry.clicks.get("key:ctrl+shift+k"),
+            Some(&1)
+        );
+        usage_telemetry::observe_key(
+            &mut s,
+            &KeyEvent {
+                key: Key::Command('p'),
+                mods: Mods { shift: true, logo: true, ..Mods::default() },
+            },
+        );
+        assert_eq!(
+            s.usage_telemetry.clicks.get("key:meta+shift+p"),
+            Some(&1)
+        );
+        usage_telemetry::observe_key(
+            &mut s,
+            &KeyEvent { key: Key::Text("x".into()), mods: Mods::default() },
+        );
+        assert!(!s.usage_telemetry.clicks.contains_key("key:x"));
+        s.usage_telemetry
+            .record_command("navigate:agent:proj_secret:sess_secret");
+        s.usage_telemetry.record_command("spawn:agent:claude");
+        assert_eq!(s.usage_telemetry.commands.get("navigate:agent"), Some(&1));
+        assert_eq!(
+            s.usage_telemetry.commands.get("spawn:agent:claude"),
+            Some(&1)
+        );
+
+        let report = s.usage_telemetry.take_report(110.0, true).expect("report");
+        let (report_id, body) = match report {
+            NetCommand::HttpPost { id, path, body } => {
+                assert_eq!(path, "/api/telemetry/record");
+                assert!(!path.contains("host="));
+                (id, body.expect("record body"))
+            }
+            other => panic!("expected record POST, got {other:?}"),
+        };
+        assert!(report_id.starts_with("usage_telemetry:record:"));
+        assert_eq!(body["epoch"], json!(epoch1));
+        assert_eq!(body["views"]["agent"], json!(1));
+        assert_eq!(body["seconds"]["agent"], json!(10.0));
+        assert_eq!(body["clicks"]["Composer:button"], json!(1));
+        assert_eq!(body["clicks"]["key:ctrl+shift+k"], json!(1));
+        assert_eq!(body["commands"]["navigate:agent"], json!(1));
+        let components = body["components"].as_array().expect("inventory");
+        assert!(!components.is_empty() && components.len() <= 2000);
+        let raw = body.to_string();
+        for secret in [
+            "secret-user-name",
+            "secret-user-title",
+            "proj_secret",
+            "sess_secret",
+            "phc_",
+        ] {
+            assert!(!raw.contains(secret), "record leaked {secret}: {raw}");
+        }
+        for map in ["clicks", "commands", "views", "seconds"] {
+            for key in body[map].as_object().expect("map").keys() {
+                assert!(
+                    (1..=120).contains(&key.len())
+                        && key
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_.:/+-".contains(&b)),
+                    "{map} key is not an identifier: {key:?}"
+                );
+            }
+        }
+        assert!(s.usage_telemetry.clicks.is_empty());
+        assert!(s.usage_telemetry.seconds.is_empty());
+
+        // Accepted reply marks the inventory sent; the next report has no components.
+        s.usage_telemetry_on_reply(
+            &report_id,
+            true,
+            Some(json!({ "accepted": true })),
+            None,
+        );
+        assert!(s.usage_telemetry.inventory_sent);
+        let next = s.usage_telemetry.take_report(140.0, true).expect("next");
+        let next_body = match next {
+            NetCommand::HttpPost { body, .. } => body.expect("body"),
+            other => panic!("expected POST, got {other:?}"),
+        };
+        assert!(next_body.get("components").is_none());
+        assert_eq!(next_body["seconds"]["agent"], json!(30.0));
+        assert_eq!(next_body["clicks"], json!({}));
+
+        // Opt-out clears counts and stops reports without replaying anything.
+        s.usage_telemetry_apply_local(&TelemetrySettings {
+            enabled: false,
+            api_key: "phc_local".into(),
+            host: TelemetryHost::Us,
+            epoch: Some(epoch1.into()),
+        });
+        assert!(!s.usage_telemetry.active());
+        assert!(s.usage_telemetry.clicks.is_empty());
+        assert!(s.usage_telemetry.seconds.is_empty());
+        assert!(s.usage_telemetry.take_report(200.0, true).is_none());
+        let (polled, wake) = s.usage_telemetry.poll("agent", true, 200.0);
+        assert!(polled.is_none() && wake.is_none());
+
+        // A new epoch starts fresh and ignores replies from the old consent.
+        s.usage_telemetry_apply_local(&TelemetrySettings {
+            enabled: true,
+            api_key: "phc_local".into(),
+            host: TelemetryHost::Us,
+            epoch: Some(epoch2.into()),
+        });
+        assert!(!s.usage_telemetry.inventory_sent);
+        s.usage_telemetry.record_command("renderer:quit");
+        let old = s.usage_telemetry.take_report(201.0, true).expect("report");
+        let old_id = match old {
+            NetCommand::HttpPost { id, .. } => id,
+            other => panic!("expected POST, got {other:?}"),
+        };
+        s.usage_telemetry_apply_local(&TelemetrySettings {
+            enabled: true,
+            api_key: "phc_local".into(),
+            host: TelemetryHost::Us,
+            epoch: Some(epoch1.into()),
+        });
+        let read_before = s.usage_telemetry.read_generation;
+        s.usage_telemetry_on_reply(
+            &old_id,
+            true,
+            Some(json!({ "accepted": true })),
+            None,
+        );
+        assert_eq!(s.usage_telemetry.read_generation, read_before);
+        assert!(!s.usage_telemetry.inventory_sent);
+
+        // Failed sends are dropped, never retried; a refusal refreshes local consent.
+        s.usage_telemetry.record_command("navigate:todos");
+        let report = s.usage_telemetry.take_report(202.0, true).expect("report");
+        let refused_id = match report {
+            NetCommand::HttpPost { id, body, .. } => {
+                assert_eq!(body.unwrap()["commands"]["navigate:todos"], json!(1));
+                id
+            }
+            other => panic!("expected POST, got {other:?}"),
+        };
+        let read_before = s.usage_telemetry.read_generation;
+        s.usage_telemetry_on_reply(&refused_id, false, None, Some("offline".into()));
+        assert_eq!(s.usage_telemetry.read_generation, read_before);
+        assert!(s.usage_telemetry.commands.is_empty());
+        s.usage_telemetry_on_reply(
+            &refused_id,
+            true,
+            Some(json!({ "accepted": false })),
+            None,
+        );
+        assert!(s.usage_telemetry.read_generation > read_before);
+    }
+
+    #[test]
+    fn usage_telemetry_follows_local_save_and_resets_on_disconnect() {
+        use patterm_protocol::telemetry::{TelemetryHost, TelemetrySettings};
+        let epoch = "33333333-3333-4333-8333-333333333333";
+        let saved = |enabled: bool| {
+            json!({
+                "enabled": enabled,
+                "apiKey": "phc_local",
+                "host": "us",
+                "epoch": if enabled { Some(epoch) } else { None },
+            })
+        };
+        let mut s = live_connected();
+        s.tab = Tab::Settings;
+        s.settings_select(SettingsSection::Telemetry);
+        let read = telemetry::telemetry_read_command(
+            &s.settings.host,
+            s.settings.telemetry.epoch,
+        );
+        let read_id = match read {
+            NetCommand::HttpGet { id, path } => {
+                assert_eq!(path, "/api/settings/telemetry");
+                assert!(!path.contains("host="));
+                id
+            }
+            other => panic!("expected GET, got {other:?}"),
+        };
+        // Loading the local Settings page alone does not activate instrumentation.
+        s.settings_on_net_reply(&read_id, true, Some(saved(true)), None);
+        assert!(s.settings.telemetry.loaded);
+        assert!(!s.usage_telemetry.active());
+
+        // A local save answer applies immediately to instrumentation.
+        s.usage_telemetry_apply_local(&TelemetrySettings {
+            enabled: true,
+            api_key: "phc_local".into(),
+            host: TelemetryHost::Us,
+            epoch: Some(epoch.into()),
+        });
+        s.usage_telemetry.record_command("renderer:settings");
+        s.settings_telemetry_set_enabled(false);
+        let save = telemetry::telemetry_save_command(
+            &s.settings.host,
+            s.settings.telemetry.epoch,
+            "/api/settings/telemetry".into(),
+            &patterm_protocol::telemetry::TelemetrySettingsUpdate {
+                enabled: false,
+                api_key: "phc_local".into(),
+                host: TelemetryHost::Us,
+            },
+        );
+        let save_id = match save {
+            NetCommand::HttpPut { id, .. } => id,
+            other => panic!("expected PUT, got {other:?}"),
+        };
+        s.settings_on_net_reply(&save_id, true, Some(saved(false)), None);
+        assert!(!s.usage_telemetry.active());
+        assert!(s.usage_telemetry.commands.is_empty());
+        assert!(!s.usage_telemetry.inventory_sent);
+
+        // A paired host's read or save answer never enables this window's local telemetry.
+        s.settings_choose_host(Some("mac-studio".into()));
+        s.settings_select(SettingsSection::Telemetry);
+        let remote_read = telemetry::telemetry_read_command(
+            &s.settings.host,
+            s.settings.telemetry.epoch,
+        );
+        let remote_read_id = match remote_read {
+            NetCommand::HttpGet { id, path } => {
+                assert!(path.contains("host=mac-studio"));
+                id
+            }
+            other => panic!("expected GET, got {other:?}"),
+        };
+        s.settings_on_net_reply(&remote_read_id, true, Some(saved(true)), None);
+        assert!(s.settings.telemetry.loaded);
+        assert!(!s.usage_telemetry.active());
+        let ui_epoch = s.settings.telemetry.epoch;
+        s.settings_telemetry_on_reply(
+            &format!("telemetry:{ui_epoch}:save"),
+            true,
+            Some(saved(true)),
+            None,
+        );
+        assert!(!s.usage_telemetry.active());
+
+        // A settings change event refreshes the local server's consent even off Settings.
+        s.settings_choose_host(None);
+        s.tab = Tab::Conversation;
+        let read_before = s.usage_telemetry.read_generation;
+        s.settings_on_data_changed(&json!({ "topics": ["settings"] }));
+        assert!(s.usage_telemetry.read_generation > read_before);
+
+        // Disconnect clears consent, counts and pending fences; reconnect rereads.
+        s.usage_telemetry_apply_local(&TelemetrySettings {
+            enabled: true,
+            api_key: "phc_local".into(),
+            host: TelemetryHost::Us,
+            epoch: Some(epoch.into()),
+        });
+        s.usage_telemetry.record_command("renderer:settings");
+        let stale_read = s.usage_telemetry.read_generation;
+        s.mcp_on_disconnect();
+        assert!(!s.usage_telemetry.active());
+        assert!(s.usage_telemetry.commands.is_empty());
+        assert!(s.usage_telemetry.read_generation > stale_read);
+        s.usage_telemetry_on_reply(
+            &format!("usage_telemetry:read:{stale_read}"),
+            true,
+            Some(saved(true)),
+            None,
+        );
+        assert!(!s.usage_telemetry.active());
+        s.settings_on_connected();
+        let fresh_read = s.usage_telemetry.read_generation;
+        assert!(fresh_read > stale_read);
+        s.usage_telemetry_on_reply(
+            &format!("usage_telemetry:read:{fresh_read}"),
+            true,
+            Some(saved(true)),
+            None,
+        );
+        assert!(s.usage_telemetry.active());
+    }
+
+    #[test]
+    fn usage_telemetry_observes_root_and_modal_clicks() {
+        use patterm_protocol::telemetry::{TelemetryHost, TelemetrySettings};
+        let mut state = AppState::demo();
+        state.usage_telemetry_apply_local(&TelemetrySettings {
+            enabled: true,
+            api_key: "phc_demo".into(),
+            host: TelemetryHost::Us,
+            epoch: Some("44444444-4444-4444-8444-444444444444".into()),
+        });
+        let mut rt = rune::Runtime::new(
+            state,
+            crate::views::view,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        let settle = |rt: &mut rune::Runtime<AppState>| {
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(1.0 / 60.0);
+        };
+        settle(&mut rt);
+        let click = |rt: &mut rune::Runtime<AppState>, key: &str| {
+            let el = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+                .unwrap_or_else(|| panic!("{key} not mounted"));
+            let [x, y, w, h] = el.target;
+            rt.pointer_move(x + w * 0.5, y + h * 0.5);
+            settle(rt);
+            rt.pointer_down(x + w * 0.5, y + h * 0.5);
+            rt.pointer_up(x + w * 0.5, y + h * 0.5);
+            settle(rt);
+        };
+        click(&mut rt, "rail-search");
+        assert_eq!(
+            rt.state.usage_telemetry.clicks.get("ModeRail:button"),
+            Some(&1),
+            "root click was not classified: {:?}",
+            rt.state.usage_telemetry.clicks
+        );
+        assert!(rt.state.nav.palette.open);
+        // The palette is modal, so its inner observer must count clicks on the panel.
+        rt.update(|s, _| s.usage_telemetry.clicks.clear());
+        settle(&mut rt);
+        click(&mut rt, "palette-input");
+        assert_eq!(
+            rt.state.usage_telemetry.clicks.get("CommandPalette:input"),
+            Some(&1),
+            "modal click was not classified: {:?}",
+            rt.state.usage_telemetry.clicks
+        );
+        let raw: Vec<&String> = rt.state.usage_telemetry.clicks.keys().collect();
+        assert!(raw.iter().all(|key| !key.contains("palette-input")));
+    }
 }

@@ -19,6 +19,7 @@ pub mod settings;
 pub mod shell;
 pub mod sidebar_width;
 pub mod task_drawer;
+pub mod telemetry;
 pub mod terminal;
 pub mod typefaces;
 pub mod types;
@@ -226,6 +227,8 @@ pub struct AppState {
     pub settings: settings::SettingsUiState,
     pub routines: routines::RoutinesUiState,
     pub usage: usage::UsageUiState,
+    /// Opt-in client usage telemetry for the local server (`state::telemetry`).
+    pub(crate) usage_telemetry: telemetry::UsageTelemetryState,
     /// `/api/hosts` has been asked for a page's host picker (`state::hosts`).
     pub(crate) hosts_requested: bool,
     /// A `settings` change arrived during that read.
@@ -416,6 +419,7 @@ impl AppState {
             settings: settings::SettingsUiState::live(),
             routines: routines::RoutinesUiState::live(),
             usage: usage::UsageUiState::live(),
+            usage_telemetry: telemetry::UsageTelemetryState::live(),
             hosts_requested: false,
             hosts_changed: false,
             import_notices: Default::default(),
@@ -708,6 +712,7 @@ impl AppState {
             settings: settings::SettingsUiState::demo(),
             routines: routines::RoutinesUiState::demo(),
             usage: usage::UsageUiState::demo(),
+            usage_telemetry: telemetry::UsageTelemetryState::live(),
             hosts_requested: false,
             hosts_changed: false,
             import_notices: Default::default(),
@@ -863,6 +868,7 @@ impl AppState {
         changed |= self.settings_usage_poll(now, tx);
         changed |= self.access_poll(tx);
         changed |= self.mcp_poll(now, tx);
+        self.usage_telemetry_poll(now, tx);
         changed |= self.browser_poll(now, tx);
         changed |= self.bots_poll(now, tx);
         changed |= self.settings_bots_poll(now, tx);
@@ -1547,6 +1553,10 @@ impl AppState {
                 result,
                 error,
             } => {
+                if id.starts_with("usage_telemetry:") {
+                    self.usage_telemetry_on_reply(&id, ok, result, error);
+                    return;
+                }
                 if self.import_notices_on_reply(&id, ok, result.as_ref()) {
                     return;
                 }
@@ -1971,6 +1981,7 @@ impl AppState {
         self.settings.reset_for_live();
         self.routines.reset_for_live();
         self.usage.reset_for_live();
+        self.usage_telemetry.reset();
         self.shell.reset_for_live();
         self.nav.reset_for_live();
         self.terminal_grid.clear_for_process("");

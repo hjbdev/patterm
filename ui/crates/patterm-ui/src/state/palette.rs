@@ -2884,6 +2884,7 @@ impl AppState {
         // Renames stay open until the server answers, so a refusal is shown here and can be
         // corrected without losing the page. Demo renames settle locally and close.
         if matches!(row.action, PaletteAction::RenameAgent) {
+            self.usage_telemetry_record_command(&row.id);
             self.palette_rename_agent(&text);
             return;
         }
@@ -2893,9 +2894,29 @@ impl AppState {
             && entry.command.starts_with("process:rename:")
         {
             let command = entry.command.clone();
+            self.usage_telemetry_record_command(&command);
             let previous = entry.value.clone();
             self.palette_rename_process(&command, &text, Some(&previous));
             return;
+        }
+        let command_id = match &row.action {
+            PaletteAction::TimerPreset(_) => None,
+            PaletteAction::SubmitEntry | PaletteAction::SubmitEntryRestart
+                if entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.kind == PaletteEntryKind::Timer) => None,
+            PaletteAction::SubmitEntry | PaletteAction::SubmitEntryRestart => {
+                entry.as_ref().map(|entry| entry.command.clone())
+            }
+            PaletteAction::LaunchAgent => {
+                Some(format!("spawn:agent:{}", self.shell.launch_harness.as_str()))
+            }
+            PaletteAction::Server { id, .. } => Some(id.clone()),
+            PaletteAction::ResumeConversation(id) => Some(format!("history:resume:{id}")),
+            _ => Some(row.id.clone()),
+        };
+        if let Some(id) = command_id {
+            self.usage_telemetry_record_command(&id);
         }
         self.close_palette();
         match row.action {
@@ -3081,6 +3102,9 @@ impl AppState {
         else {
             return;
         };
+        if let Some(entry) = entry {
+            self.usage_telemetry_record_command(&entry.command);
+        }
         let mut body = json!({ "seconds": seconds, "owner_process_id": owner });
         if !message.is_empty() {
             body["label"] = Value::String(message.to_owned());
@@ -5133,5 +5157,64 @@ mod sidebar_view_tests {
         });
         assert_eq!(rt.state.sessions[0].title, "C");
         assert!(rt.state.nav.palette.pending_renames.is_empty());
+    }
+
+    #[test]
+    fn palette_command_execution_counts_safe_kinds_only_after_confirmation() {
+        let mut s = AppState::demo();
+        s.usage_telemetry_apply_local(&patterm_protocol::telemetry::TelemetrySettings {
+            enabled: true,
+            api_key: "phc_demo".into(),
+            host: patterm_protocol::telemetry::TelemetryHost::Us,
+            epoch: Some("55555555-5555-4555-8555-555555555555".into()),
+        });
+        let server = |id: &str, confirmation: Option<&str>| PaletteRow {
+            id: id.into(),
+            label: "Switch to agent".into(),
+            hint: None,
+            hint_below: false,
+            section: PaletteSection::Navigation,
+            glyph: PaletteGlyph::None,
+            drills: false,
+            actions: false,
+            current: false,
+            primary: None,
+            confirmation: confirmation.map(str::to_owned),
+            action: PaletteAction::Server {
+                id: id.into(),
+                confirmation: confirmation.map(str::to_owned),
+            },
+        };
+        // A destructive row counts only once confirmed.
+        s.palette_run(server("navigate:agent:proj_secret:sess_secret", Some("Close?")));
+        assert!(s.usage_telemetry.commands.is_empty());
+        s.palette_run(server("navigate:agent:proj_secret:sess_secret", Some("Close?")));
+        assert_eq!(s.usage_telemetry.commands.get("navigate:agent"), Some(&1));
+        assert!(
+            !s.usage_telemetry
+                .commands
+                .keys()
+                .any(|kind| kind.contains("secret"))
+        );
+
+        // Launch counts spawn:agent:<harness>, never the session or prompt.
+        s.palette_run(PaletteRow {
+            id: "launch:go".into(),
+            label: "Launch".into(),
+            hint: None,
+            hint_below: false,
+            section: PaletteSection::Create,
+            glyph: PaletteGlyph::Rocket,
+            drills: false,
+            actions: false,
+            current: false,
+            primary: None,
+            confirmation: None,
+            action: PaletteAction::LaunchAgent,
+        });
+        assert_eq!(
+            s.usage_telemetry.commands.get("spawn:agent:claude"),
+            Some(&1)
+        );
     }
 }

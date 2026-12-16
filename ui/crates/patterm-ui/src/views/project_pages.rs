@@ -751,6 +751,7 @@ fn todo_dialog(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) {
                 .padding(24.0)
                 .gap(16.0)
                 .scroll(ScrollSpec::default())
+                .on_any_press(crate::state::telemetry::observe_press)
                 .child(body)
                 .child(row().w_full().child(spacer()).child(footer)),
         );

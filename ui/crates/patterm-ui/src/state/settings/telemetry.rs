@@ -404,6 +404,10 @@ impl AppState {
                     }
                     return;
                 };
+                let local = self.settings.host.selected().is_none();
+                if local {
+                    self.usage_telemetry_apply_local(&saved);
+                }
                 let (has_newer, queued) = {
                     let telemetry = &mut self.settings.telemetry;
                     telemetry.saved = saved;

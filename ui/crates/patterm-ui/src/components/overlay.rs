@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use crate::state::telemetry::UsageTelemetryHost;
 use crate::state::AppState;
 use crate::theme::icons;
 use rune::{Color, El, Link, PointerPress, ScrollSpec, Span, Tx, col, el, icon, row, text};
@@ -51,7 +52,7 @@ pub fn popover_card(key: impl Into<String>, children: impl IntoIterator<Item = E
 /// Mobile bottom sheet matching `ResponsiveMenu.vue` & `IntegratedControlDrawer.vue` (Penpot Page 03):
 /// - `bg-background` (`#151515`), full `border-border` (`#27272A`), `rounded-t-2xl` (`16px`),
 /// - centred `48×6` drag handle (`muted-foreground/40`), `18px / 600` title (no Done button).
-pub fn bottom_sheet<S: 'static>(
+pub fn bottom_sheet<S: UsageTelemetryHost>(
     key_prefix: &str,
     title: &str,
     bottom_pad: f32,
@@ -72,7 +73,7 @@ pub fn bottom_sheet<S: 'static>(
 
 /// A modal bottom sheet whose body controls its own layout (for a pinned search field above a
 /// scrolling list, or a listbar that scrolls itself). Dismisses on Escape, the backdrop and Back.
-pub fn bottom_sheet_with_body<S: 'static>(
+pub fn bottom_sheet_with_body<S: UsageTelemetryHost>(
     key_prefix: &str,
     title: &str,
     bottom_pad: f32,
@@ -86,7 +87,7 @@ pub fn bottom_sheet_with_body<S: 'static>(
 /// A non-modal bottom drawer that keeps focus where it is (composer `@` and `/` menus).
 /// Outside presses and Escape still dismiss it, and it never traps or steals keyboard focus.
 /// Its `bottom_pad` sits outside the sheet so the composer beneath stays visible and usable.
-pub fn bottom_sheet_passive<S: 'static>(
+pub fn bottom_sheet_passive<S: UsageTelemetryHost>(
     key_prefix: &str,
     title: &str,
     bottom_pad: f32,
@@ -103,7 +104,7 @@ pub fn bottom_sheet_passive<S: 'static>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sheet_shell<S: 'static>(
+fn sheet_shell<S: UsageTelemetryHost>(
     key_prefix: &str,
     title: &str,
     bottom_pad: f32,
@@ -149,6 +150,13 @@ fn sheet_shell<S: 'static>(
     );
 
     let close: Rc<dyn Fn(&mut S)> = Rc::new(on_close);
+    let sheet = if modal {
+        sheet.on_any_press(|s: &mut S, button, press, tx| {
+            s.observe_usage_press(button, press, tx);
+        })
+    } else {
+        sheet
+    };
     let close_backdrop = close.clone();
     let root = col()
         .key(format!("{key_prefix}-overlay"))

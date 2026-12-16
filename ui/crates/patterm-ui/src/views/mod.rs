@@ -172,6 +172,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             -3.0,
         ));
     }
+    let root = root.on_any_press(crate::state::telemetry::observe_press);
     if let Some(url) = &s.link_menu {
         layer.push(components::overlay::link_sheet(url, s.sheet_bottom_inset()));
         return rune_kit::root(root, layer);
