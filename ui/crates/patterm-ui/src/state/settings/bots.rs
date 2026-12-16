@@ -1058,13 +1058,22 @@ impl AppState {
         }
     }
 
+    pub(super) fn settings_bots_leave_restart(&mut self) {
+        if let Some(flow) = self.settings.bots_ui.restart_flow.take() {
+            self.settings_bots_send_unsubscribe(&flow);
+        }
+    }
+
     fn settings_bots_send_unsubscribe(&self, flow: &RestartFlow) {
-        if self.conn != ConnState::Live {
+        if !self.settings_bots_live() || !self.settings.host.holds(&flow.pin) {
             return;
         }
         if let Some(net) = &self.net {
             net.send(NetCommand::Rpc {
-                id: format!("settings:{}:unsub", flow.token),
+                id: self
+                    .settings
+                    .host
+                    .fence(&format!("settings:{}:unsub", flow.token)),
                 tool: "patterm:terminal:subscribe".into(),
                 arguments: json!({ "process_id": flow.process_id, "subscribed": false }),
             });
@@ -2490,7 +2499,7 @@ impl AppState {
             args["take_control"] = Value::Bool(true);
         }
         net.send(NetCommand::Rpc {
-            id: format!("settings:{token}:sub"),
+            id: self.settings.host.fence(&format!("settings:{token}:sub")),
             tool: "patterm:terminal:subscribe".into(),
             arguments: args,
         });
@@ -2529,19 +2538,19 @@ impl AppState {
             return;
         };
         let token = flow.token.clone();
-        if !self.settings.host.holds(&flow.pin) {
-            if let Some(flow) = self.settings.bots_ui.restart_flow.as_mut() {
-                flow.cancelled = true;
-            }
-        }
-        let Some(op) = id
-            .strip_prefix(&token)
-            .and_then(|rest| rest.strip_prefix(':'))
-        else {
-            return;
+        let expected = match flow.stage {
+            RestartStage::Subscribing => "sub",
+            RestartStage::TakingControl => "claim",
+            RestartStage::Restarting => "go",
         };
-        match op {
-            "sub" => {
+        if !self.settings_bots_live()
+            || !self.settings.host.holds(&flow.pin)
+            || id != format!("{token}:{expected}")
+        {
+            return;
+        }
+        match flow.stage {
+            RestartStage::Subscribing => {
                 let controlling = result
                     .as_ref()
                     .filter(|_| ok)
@@ -2577,7 +2586,7 @@ impl AppState {
                     flow.stage = RestartStage::TakingControl;
                     let process_id = flow.process_id.clone();
                     if let Some(net) = &self.net {
-                        let id = format!("settings:{token}:claim");
+                        let id = self.settings.host.fence(&format!("settings:{token}:claim"));
                         net.send(NetCommand::Rpc {
                             id,
                             tool: "patterm:terminal:take-control".into(),
@@ -2586,7 +2595,7 @@ impl AppState {
                     }
                 }
             }
-            "claim" => {
+            RestartStage::TakingControl => {
                 if !ok {
                     let msg = error.unwrap_or_else(|| "Could not take control of the bot.".into());
                     self.settings_bots_flow_finish(&token, Some(msg));
@@ -2602,7 +2611,7 @@ impl AppState {
                 flow.stage = RestartStage::Restarting;
                 self.settings_bots_send_restart(&token);
             }
-            "go" => {
+            RestartStage::Restarting => {
                 let error = if ok {
                     None
                 } else {
@@ -2610,8 +2619,6 @@ impl AppState {
                 };
                 self.settings_bots_flow_finish(&token, error);
             }
-            "unsub" => {}
-            _ => {}
         }
     }
 
@@ -2619,11 +2626,19 @@ impl AppState {
         let Some(flow) = self.settings.bots_ui.restart_flow.as_ref() else {
             return;
         };
+        if !self.settings_bots_live()
+            || !self.settings.host.holds(&flow.pin)
+            || flow.cancelled
+            || flow.token != token
+            || flow.stage != RestartStage::Restarting
+        {
+            return;
+        }
         let process_id = flow.process_id.clone();
         let fresh = flow.fresh;
         if let Some(net) = &self.net {
             net.send(NetCommand::Rpc {
-                id: format!("settings:{token}:go"),
+                id: self.settings.host.fence(&format!("settings:{token}:go")),
                 tool: "patterm:bot:restart".into(),
                 arguments: json!({ "process_id": process_id, "fresh": fresh }),
             });
@@ -2897,11 +2912,17 @@ impl AppState {
         self.settings.bot_user_name = None;
         self.settings.bots_revision = None;
         self.settings.bots_loaded = false;
-        self.settings.bots_ui = BotsUi::live();
+        let ui = &mut self.settings.bots_ui;
+        *ui = BotsUi {
+            seq: ui.seq,
+            editor_seq: ui.editor_seq,
+            ..BotsUi::live()
+        };
     }
 
     /// Leaving Settings: close drafts and prompts, forget transient state, retain nothing secret.
     pub(crate) fn settings_bots_on_leave(&mut self) {
+        self.settings_bots_leave_restart();
         self.settings_bot_save_user_name();
         self.settings_bots_reset_editor();
         self.settings.bots_ui.confirm = None;

@@ -1509,6 +1509,7 @@ impl AppState {
         let next = host.as_deref().filter(|host| !host.is_empty()).map(str::to_owned);
         let changed = next.as_deref() != self.settings.host.selected();
         if changed {
+            self.settings_bots_leave_restart();
             self.access_on_leave();
         }
         if !self.settings.host.select(host) {
@@ -1959,7 +1960,7 @@ impl AppState {
                 Some(base) => base,
                 None => return,
             }
-        } else if kind.starts_with("mcp") || kind.starts_with("figure") || kind.starts_with("history_") || kind.starts_with("usage_plans")
+        } else if kind.starts_with("bot_restart:") || kind.starts_with("mcp") || kind.starts_with("figure") || kind.starts_with("history_") || kind.starts_with("usage_plans")
             || kind.starts_with("telemetry:") || kind.starts_with("updates:") || (self.settings.host.selected().is_some() && scoped_setting(kind)) {
             return;
         } else {
@@ -7477,21 +7478,31 @@ mod tests {
         // Subscribe without control, take control, then restart; each reply advances one step.
         s.settings_bot_restart_now("bot_scout", false); // flow token seq 3
         assert!(s.settings.bots_ui.restart("bot_scout").unwrap().busy);
-        s.settings_on_net_reply(
+        // A different host, an unfenced reply and a later step cannot advance this flow.
+        for id in [
+            "settings:bot_restart:3:sub#h1",
             "settings:bot_restart:3:sub",
+            "settings:bot_restart:3:claim#h0",
+            "settings:bot_restart:3:go#h0",
+        ] {
+            s.settings_on_net_reply(id, false, None, Some("stale".into()));
+            assert!(s.settings.bots_ui.restart("bot_scout").unwrap().busy);
+        }
+        s.settings_on_net_reply(
+            "settings:bot_restart:3:sub#h0",
             true,
             Some(json!({ "ok": true, "controlling": false })),
             None,
         );
         assert!(s.settings.bots_ui.restart("bot_scout").unwrap().busy);
         s.settings_on_net_reply(
-            "settings:bot_restart:3:claim",
+            "settings:bot_restart:3:claim#h0",
             true,
             Some(json!({ "ok": true })),
             None,
         );
         s.settings_on_net_reply(
-            "settings:bot_restart:3:go",
+            "settings:bot_restart:3:go#h0",
             true,
             Some(json!({ "bot_id": "bot_scout", "process_id": "proc_scout", "session_id": null })),
             None,
@@ -7516,13 +7527,13 @@ mod tests {
         );
         s.settings_bot_restart_now("bot_scout", true); // token seq 5
         s.settings_on_net_reply(
-            "settings:bot_restart:5:sub",
+            "settings:bot_restart:5:sub#h0",
             true,
             Some(json!({ "ok": true, "controlling": false })),
             None,
         );
         s.settings_on_net_reply(
-            "settings:bot_restart:5:claim",
+            "settings:bot_restart:5:claim#h0",
             false,
             None,
             Some("Take control failed".into()),
