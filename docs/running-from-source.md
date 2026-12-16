@@ -197,10 +197,12 @@ Direct development launches without `PATTERM_TERMINAL_SERVICE` retain the
 single-process lifecycle; use the installed user service for persistent terminals.
 
 Browser paths belong to the server. File/image attachments are uploaded to
-`<app-data>/uploads` with generated filenames. Limits are 10 MiB per file,
-256 MiB total, and 1000 retained files. Files older than seven days are removed
-on the next upload, not by a continuous cleanup timer. Remove unused uploads
-manually when storage is full; save lasting artefacts in the project itself.
+`<app-data>/uploads` with generated filenames. Limits are 10 MiB per image,
+256 MiB per other file, 1 GiB total, and 1000 retained files. Uploads stream
+into temporary sessions before they are committed, so large files are never
+buffered whole in memory. Files older than seven days are removed on the next
+upload, not by a continuous cleanup timer. Remove unused uploads manually when
+storage is full; save lasting artefacts in the project itself.
 
 History imports use a dedicated Node child process on the server and an Electron
 utility process on desktop. Imported conversation content lives in `history.db`,

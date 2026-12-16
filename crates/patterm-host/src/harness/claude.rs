@@ -17,7 +17,8 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::common::{
-    Held, VIDEO_DETAIL, attachment_data, is_video, text_with_references, video_note,
+    FILE_DETAIL, Held, VIDEO_DETAIL, attachment_data, file_note, is_video, path_only,
+    text_with_references, video_note,
 };
 use super::sessions::{Boxed, Context, Live, Pumped, Sink, lock, pump};
 
@@ -115,29 +116,33 @@ impl Claude {
             .map_err(|_| "A Claude prompt's ID must be a UUID".to_owned())?;
         let text = text_with_references(&prompt.text, &prompt.references);
         let mut uploads = Vec::with_capacity(prompt.attachments.len());
-        let mut videos = Vec::new();
+        let mut files = Vec::new();
         for attachment in &prompt.attachments {
-            if is_video(attachment) {
-                videos.push(attachment);
+            if path_only(attachment) {
+                files.push(attachment);
             } else {
                 uploads.push((attachment, attachment_data(attachment).await?));
             }
         }
-        if text.is_empty() && uploads.is_empty() && videos.is_empty() {
+        if text.is_empty() && uploads.is_empty() && files.is_empty() {
             return Err("Message is empty".into());
         }
         // Images become image blocks; PDFs and text become documents.
-        // Claude takes no video, so a video goes as its path.
+        // Videos and other path-only files go as their path and a note.
         let mut content = Vec::new();
         if !text.is_empty() {
             content.push(UserContent::Text { text: text.clone() });
         }
-        for video in &videos {
+        for file in &files {
             content.push(UserContent::Text {
-                text: video_note(video, false),
+                text: if is_video(file) {
+                    video_note(file, false)
+                } else {
+                    file_note(file)
+                },
             });
         }
-        let (mut images, mut documents) = (0, videos.len());
+        let (mut images, mut documents) = (0, files.len());
         for (attachment, data) in uploads.iter().filter(|(a, _)| a.mime.starts_with("image/")) {
             images += 1;
             content.push(UserContent::image(attachment.mime.clone(), data.clone()));
@@ -192,12 +197,12 @@ impl Claude {
                 }))
             });
         }
-        for video in &videos {
+        for file in &files {
             attachments.push(descriptor(json!({
                 "type": "file",
-                "name": video.name,
-                "mime": video.mime,
-                "detail": VIDEO_DETAIL,
+                "name": file.name,
+                "mime": file.mime,
+                "detail": if is_video(file) { VIDEO_DETAIL } else { FILE_DETAIL },
             })));
         }
         let driver = self.driver.get()?;

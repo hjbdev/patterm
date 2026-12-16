@@ -190,6 +190,8 @@ impl Resolved {
                     mime: attachment.mime.clone(),
                     size: attachment.size,
                     data: None,
+                    path_only: attachment.size > crate::uploads::MAX_INLINE_BYTES as u64
+                        || !crate::uploads::is_inline_attachment_mime(&attachment.mime),
                 })
                 .collect(),
         }

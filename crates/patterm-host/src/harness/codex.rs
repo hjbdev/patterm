@@ -15,7 +15,8 @@ use serde_json::{Map, Value, json};
 
 use super::StartRefusal;
 use super::common::{
-    Held, contains_plain_path, is_video, quoted_path, replace_reference_token, video_note,
+    Held, contains_plain_path, file_note, is_video, quoted_path, replace_reference_token,
+    video_note,
 };
 use super::sessions::{Boxed, Context, Live, Pumped, Sink, lock, pump};
 
@@ -680,9 +681,13 @@ fn prompt_text(prompt: &harness_host::Prompt) -> String {
         if attachment.mime.starts_with("image/") {
             continue;
         }
-        // Codex takes no video, so it's told where the file is.
+        // Codex takes no video or large file, so it's told where the file is.
         if is_video(attachment) {
             append.push(video_note(attachment, false));
+            continue;
+        }
+        if attachment.path_only {
+            append.push(file_note(attachment));
             continue;
         }
         let path = attachment.path.to_string_lossy();

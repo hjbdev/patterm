@@ -19,7 +19,7 @@ const MAX_ENTRIES: usize = 5_000;
 const MAX_SMALL_PART_BYTES: u64 = 1024 * 1024;
 const MAX_PART_BYTES: u64 = 32 * 1024 * 1024;
 /// As much text as any other text attachment.
-pub const MAX_TEXT_BYTES: usize = super::MAX_UPLOAD_BYTES;
+pub const MAX_TEXT_BYTES: usize = super::MAX_INLINE_BYTES;
 
 /// A document format Patterm reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

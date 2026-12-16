@@ -6,7 +6,9 @@
 //!   host's socket client for its link generation, through the same control
 //!   gate as a browser's request. That client hears its terminals' frames
 //!   and events, which go back over the link.
-//! - `client.upload` saves a file for one of this host's agents.
+//! - `client.upload` saves a file for one of this host's agents; streamed
+//!   uploads use `client.upload.begin`, `.chunk`, `.finish` and `.abort`
+//!   within bounded temporary sessions.
 //!
 //! Nothing here routes onward: a request that names another host's record,
 //! or a host, gets 400.
@@ -63,6 +65,33 @@ struct SocketRequest {
 struct UploadRequest {
     name: String,
     data: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadBeginRequest {
+    name: String,
+    #[serde(default)]
+    size: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadChunkRequest {
+    id: String,
+    data: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadFinishRequest {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UploadAbortRequest {
+    id: String,
 }
 
 #[derive(Deserialize)]
@@ -451,13 +480,14 @@ fn encode_frame(damage: &Bytes) -> Option<Bytes> {
 
 /// `client.upload {name, data}`: saves a file a paired host's browser
 /// attached for one of this host's agents, and returns its path here.
+/// The old method for hosts before streamed uploads, at most 10 MiB.
 pub async fn upload(app: &App, params: Value) -> AppResult<Value> {
     let request: UploadRequest = parse(params)?;
     if request.name.is_empty() || request.name.encode_utf16().count() > 255 {
         return Err(bad_request("name must be 1 to 255 characters"));
     }
-    // Base64 of the largest upload, with room for padding.
-    if request.data.len() > (crate::uploads::MAX_UPLOAD_BYTES / 3 + 1) * 4 {
+    // Base64 of the legacy upload limit, with room for padding.
+    if request.data.len() > (crate::uploads::MAX_LEGACY_UPLOAD_BYTES / 3 + 1) * 4 {
         return Err(AppError::http(
             StatusCode::PAYLOAD_TOO_LARGE,
             "Request body is too large",
@@ -466,7 +496,7 @@ pub async fn upload(app: &App, params: Value) -> AppResult<Value> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(request.data.as_bytes())
         .map_err(|_| bad_request("data must be base64"))?;
-    if bytes.len() > crate::uploads::MAX_UPLOAD_BYTES {
+    if bytes.len() > crate::uploads::MAX_LEGACY_UPLOAD_BYTES {
         return Err(AppError::http(
             StatusCode::PAYLOAD_TOO_LARGE,
             "Request body is too large",
@@ -476,11 +506,79 @@ pub async fn upload(app: &App, params: Value) -> AppResult<Value> {
         .uploads
         .save(&request.name, &bytes)
         .await
-        .map_err(|error| match error {
-            crate::uploads::UploadError::Io(error) => AppError::from(error),
-            refused => AppError::http(StatusCode::UNPROCESSABLE_ENTITY, refused.to_string()),
-        })?;
+        .map_err(crate::uploads::UploadError::into_app_error)?;
     Ok(Value::String(path.to_string_lossy().into_owned()))
+}
+
+fn upload_id(request: &UploadChunkRequest) -> AppResult<&str> {
+    if request.id.is_empty() || request.id.len() > 64 {
+        return Err(AppError::http(
+            StatusCode::NOT_FOUND,
+            crate::uploads::UploadError::Unknown.to_string(),
+        ));
+    }
+    Ok(&request.id)
+}
+
+/// `client.upload.begin {name, size?}`: starts a streamed upload on this
+/// host and returns its session ID.
+pub async fn upload_begin(app: &App, params: Value) -> AppResult<Value> {
+    let request: UploadBeginRequest = parse(params)?;
+    if request.name.is_empty() || request.name.encode_utf16().count() > 255 {
+        return Err(bad_request("name must be 1 to 255 characters"));
+    }
+    let id = app
+        .uploads
+        .begin_upload(&request.name, request.size)
+        .await
+        .map_err(crate::uploads::UploadError::into_app_error)?;
+    Ok(Value::String(id))
+}
+
+/// `client.upload.chunk {id, data}`: appends one bounded base64 chunk.
+pub async fn upload_chunk(app: &App, params: Value) -> AppResult<Value> {
+    let request: UploadChunkRequest = parse(params)?;
+    let id = upload_id(&request)?;
+    let max_encoded = crate::uploads::MAX_UPLOAD_CHUNK_BYTES.div_ceil(3) * 4;
+    if request.data.len() > max_encoded {
+        return Err(crate::uploads::UploadError::ChunkTooLarge.into_app_error());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(request.data.as_bytes())
+        .map_err(|_| bad_request("data must be base64"))?;
+    if bytes.len() > crate::uploads::MAX_UPLOAD_CHUNK_BYTES {
+        return Err(crate::uploads::UploadError::ChunkTooLarge.into_app_error());
+    }
+    app.uploads
+        .append_upload(id, &bytes)
+        .await
+        .map_err(crate::uploads::UploadError::into_app_error)?;
+    Ok(Value::Null)
+}
+
+/// `client.upload.finish {id}`: commits a streamed upload and returns its
+/// path on this host.
+pub async fn upload_finish(app: &App, params: Value) -> AppResult<Value> {
+    let request: UploadFinishRequest = parse(params)?;
+    if request.id.is_empty() || request.id.len() > 64 {
+        return Err(crate::uploads::UploadError::Unknown.into_app_error());
+    }
+    let path = app
+        .uploads
+        .finish_upload(&request.id)
+        .await
+        .map_err(crate::uploads::UploadError::into_app_error)?;
+    Ok(Value::String(path.to_string_lossy().into_owned()))
+}
+
+/// `client.upload.abort {id}`: ends a streamed upload without storing it.
+/// Idempotent, so a late or repeated abort is harmless.
+pub async fn upload_abort(app: &App, params: Value) -> AppResult<Value> {
+    let request: UploadAbortRequest = parse(params)?;
+    if !request.id.is_empty() && request.id.len() <= 64 {
+        app.uploads.abort_upload(&request.id).await;
+    }
+    Ok(Value::Null)
 }
 
 /// `bots.read`: who this host's turned-on bots are and where they work.
@@ -662,5 +760,75 @@ mod tests {
             .expect_err("onward IDs are refused");
             assert!(error.to_string().contains(ONWARD), "{error}");
         }
+    }
+
+    #[tokio::test]
+    async fn streamed_upload_round_trips_and_bounds() {
+        let (data, app) = test_app().await;
+        let encoded = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let id = upload_begin(&app, json!({ "name": "Bundle.zip", "size": 5 }))
+            .await
+            .expect("begin")
+            .as_str()
+            .expect("id")
+            .to_owned();
+        upload_chunk(&app, json!({ "id": id, "data": encoded(b"hello") }))
+            .await
+            .expect("chunk");
+        let path = upload_finish(&app, json!({ "id": id }))
+            .await
+            .expect("finish")
+            .as_str()
+            .expect("path")
+            .to_owned();
+        assert_eq!(std::fs::read(&path).expect("stored"), b"hello");
+        assert!(
+            path.starts_with(data.path().join("uploads").to_str().expect("UTF-8")),
+            "{path}"
+        );
+        let error = upload_finish(&app, json!({ "id": id }))
+            .await
+            .expect_err("finished session is gone");
+        assert_eq!(error.status_code().as_u16(), 404);
+
+        let id = upload_begin(&app, json!({ "name": "aborted.bin" }))
+            .await
+            .expect("begin")
+            .as_str()
+            .expect("id")
+            .to_owned();
+        upload_chunk(&app, json!({ "id": id, "data": encoded(b"part") }))
+            .await
+            .expect("chunk");
+        upload_abort(&app, json!({ "id": id }))
+            .await
+            .expect("abort");
+        assert!(upload_finish(&app, json!({ "id": id })).await.is_err());
+
+        let error = upload_begin(
+            &app,
+            json!({ "name": "big.bin", "size": crate::uploads::MAX_UPLOAD_BYTES as u64 + 1 }),
+        )
+        .await
+        .expect_err("declared size is bounded");
+        assert_eq!(error.status_code().as_u16(), 413);
+        let big_chunk = vec![0_u8; crate::uploads::MAX_UPLOAD_CHUNK_BYTES + 1];
+        let error = upload_chunk(
+            &app,
+            json!({ "id": "missing", "data": encoded(&big_chunk) }),
+        )
+        .await
+        .expect_err("chunk size is bounded");
+        assert_eq!(error.status_code().as_u16(), 413);
+        let legacy = upload(
+            &app,
+            json!({ "name": "legacy.txt", "data": encoded(b"legacy") }),
+        )
+        .await
+        .expect("legacy upload")
+        .as_str()
+        .expect("path")
+        .to_owned();
+        assert_eq!(std::fs::read(&legacy).expect("stored"), b"legacy");
     }
 }

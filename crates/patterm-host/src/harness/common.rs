@@ -142,6 +142,12 @@ pub(super) async fn attachment_data(
     attachment: &patterm_protocol::harness_host::PromptAttachment,
 ) -> Result<String, String> {
     use base64::Engine as _;
+    if path_only(attachment) {
+        return Err(format!(
+            "{} is sent as a file path, not inline",
+            attachment.name
+        ));
+    }
     if let Some(data) = &attachment.data {
         return Ok(data.clone());
     }
@@ -157,9 +163,26 @@ pub(super) fn is_video(attachment: &patterm_protocol::harness_host::PromptAttach
     attachment.mime.starts_with("video/")
 }
 
+/// Whether an upload goes as its path: videos, large files and types no
+/// harness takes inline.
+pub(super) fn path_only(attachment: &patterm_protocol::harness_host::PromptAttachment) -> bool {
+    attachment.path_only || is_video(attachment)
+}
+
 /// Shown under a video in the user's row, so the owner knows the agent got
 /// the file's path rather than the video itself.
 pub(super) const VIDEO_DETAIL: &str = "Video · sent to the agent as a file path";
+
+/// Shown under a non-video file sent as its path.
+pub(super) const FILE_DETAIL: &str = "File · sent to the agent as a file path";
+
+fn attachment_size(size: u64) -> String {
+    if size < 1024 * 1024 {
+        format!("{} KiB", size.div_ceil(1024))
+    } else {
+        format!("{:.1} MiB", size as f64 / (1024.0 * 1024.0))
+    }
+}
 
 /// What an agent reads about a video: where the original is, and that it
 /// has to open the file with its own tools. `linked` when the file also
@@ -168,11 +191,7 @@ pub(super) fn video_note(
     attachment: &patterm_protocol::harness_host::PromptAttachment,
     linked: bool,
 ) -> String {
-    let size = if attachment.size < 1024 * 1024 {
-        format!("{} KiB", attachment.size.div_ceil(1024))
-    } else {
-        format!("{:.1} MiB", attachment.size as f64 / (1024.0 * 1024.0))
-    };
+    let size = attachment_size(attachment.size);
     let how = if linked {
         "If you can't watch it directly, open that file with your own tools"
     } else {
@@ -182,6 +201,18 @@ pub(super) fn video_note(
         "[Attached video \"{}\" ({}, {size}) is saved at {}. {how}, such as ffprobe for its details or ffmpeg to extract frames to look at.]",
         attachment.name,
         attachment.mime,
+        attachment.path.display(),
+    )
+}
+
+/// What an agent reads about a non-video file sent as its path. The exact
+/// wording is the same in every harness so clients can recognise it.
+pub(super) fn file_note(attachment: &patterm_protocol::harness_host::PromptAttachment) -> String {
+    format!(
+        "[Attached file \"{}\" ({}, {}) is saved at {}. Patterm can't pass this file to you directly, so open that file with your own tools.]",
+        attachment.name,
+        attachment.mime,
+        attachment_size(attachment.size),
         attachment.path.display(),
     )
 }

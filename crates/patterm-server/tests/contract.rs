@@ -8344,12 +8344,71 @@ async fn worktrees_diffs_timers_and_uploads_round_trip() {
     );
     assert!(stored.ends_with("-my_notes.txt"), "{stored}");
     assert_eq!(std::fs::read_to_string(stored).expect("upload"), "hello\n");
-    app.post("/api/upload?name=big")
+    // A large non-image upload streams in without a Content-Length and is
+    // stored; images stay capped at 10 MiB.
+    let big: serde_json::Value = app
+        .post("/api/upload?name=big.bin")
         .header("host", HOST)
         .header("origin", ORIGIN)
-        .body(vec![0_u8; 10 * 1024 * 1024 + 1])
+        .body(vec![b'x'; 10 * 1024 * 1024 + 1])
+        .await
+        .assert_ok()
+        .json();
+    let big_path = big["path"].as_str().expect("path");
+    assert_eq!(
+        std::fs::metadata(big_path).expect("stored").len(),
+        (10 * 1024 * 1024 + 1) as u64
+    );
+    let mut image = vec![0_u8; 10 * 1024 * 1024 + 1];
+    image[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    app.post("/api/upload?name=huge.png")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .body(image)
         .await
         .assert_status(413);
+    app.post("/api/upload?name=too-big")
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .header(
+            "content-length",
+            (patterm_server::uploads::MAX_UPLOAD_BYTES + 1).to_string(),
+        )
+        .body("x")
+        .await
+        .assert_status(413);
+
+    // An explicit paired host must be known and connected; it never falls
+    // back to local, and host with process_id is refused.
+    run_sql(
+        &app.db,
+        "insert into paired_hosts
+           (host_id, name, url, credential, show_agents, created_at, updated_at)
+         values
+           ('host_00000000-0000-4000-8000-000000000001', 'offline',
+            'http://127.0.0.1:9', x'00', 1,
+            '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+    )
+    .await
+    .expect("paired host fixture");
+    patterm_server::relay::names_changed(&server.app.peers);
+    for (query, status) in [
+        ("name=x&host=offline", 502),
+        ("name=x&process_id=offline:new-conversation", 502),
+        ("name=x&host=ghost", 400),
+        ("name=x&process_id=ghost:new-conversation", 400),
+        (
+            "name=x&host=offline&process_id=offline:new-conversation",
+            400,
+        ),
+    ] {
+        app.post(&format!("/api/upload?{query}"))
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .body("hello\n")
+            .await
+            .assert_status(status);
+    }
 }
 
 #[tokio::test]
@@ -8670,17 +8729,48 @@ async fn agent_files_search_and_resolve_prompt_files() {
         );
         assert_eq!(std::fs::read(&path).expect("original"), body);
     }
-    for body in [
-        video(mp4, 100 * 1024 * 1024 + 1),
-        vec![b'a'; 10 * 1024 * 1024 + 1],
-    ] {
-        app.post("/api/upload?name=big.mp4")
+    for name in ["big.mp4", "big.bin"] {
+        app.post(&format!("/api/upload?name={name}"))
             .header("host", HOST)
             .header("origin", ORIGIN)
-            .body(body)
+            .header(
+                "content-length",
+                (patterm_server::uploads::MAX_UPLOAD_BYTES + 1).to_string(),
+            )
+            .body("x")
             .await
             .assert_status(413);
     }
+    // A ZIP over 10 MiB is stored and resolved by path with no extraction.
+    let mut large_zip = vec![0_u8; 10 * 1024 * 1024 + 1];
+    large_zip[..4].copy_from_slice(b"PK\x03\x04");
+    let large_zip_path = upload("Bundle.zip", large_zip).await;
+    let (_, attachments) = resolve(
+        app,
+        "process_files",
+        &[],
+        &[AgentAttachment {
+            path: large_zip_path.clone(),
+            name: Some("Bundle.zip".into()),
+            mime: None,
+        }],
+    )
+    .await
+    .expect("large archive resolved");
+    assert_eq!(attachments[0].name, "Bundle.zip");
+    assert_eq!(attachments[0].mime, "application/zip");
+    assert_eq!(attachments[0].size, (10 * 1024 * 1024 + 1) as u64);
+    assert_eq!(
+        attachments[0].path,
+        std::fs::canonicalize(&large_zip_path)
+            .expect("real")
+            .display()
+            .to_string()
+    );
+    assert!(
+        !std::path::Path::new(&format!("{}.txt", attachments[0].path)).exists(),
+        "large ZIPs are not extracted"
+    );
     // Other ISO media and Matroska files are not videos here.
     let audio = upload("song.m4a", video(b"\0\0\0\x1cftypM4A \0\0\x02\0", 64)).await;
     let matroska = upload(
