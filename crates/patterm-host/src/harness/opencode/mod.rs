@@ -17,7 +17,7 @@ use patterm_protocol::harness_host::{self, Command, PromptOutcome, TrackedPrompt
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
-use super::common::{Held, attachment_data, file_note, is_video, path_only, video_note};
+use super::common::{Held, attachment_data, is_video, video_note};
 use super::sessions::{Boxed, Context, Live, Pumped, Sink, lock, pump};
 use shared::Daemon;
 
@@ -174,18 +174,12 @@ impl OpenCode {
                 directory: reference.directory,
             })
             .collect();
-        // Videos, large files and types no harness takes inline are saved
-        // paths OpenCode is told about; everything else travels inline, so
-        // OpenCode never asks for access to Patterm's store.
+        // A video would go to the model as a file part it can't take, so
+        // OpenCode is told where it is instead.
         let mut text = prompt.text;
         for attachment in &prompt.attachments {
-            if path_only(attachment) {
-                let note = if is_video(attachment) {
-                    video_note(attachment, false)
-                } else {
-                    file_note(attachment)
-                };
-                text = [text.trim(), &note]
+            if is_video(attachment) {
+                text = [text.trim(), &video_note(attachment, false)]
                     .into_iter()
                     .filter(|part| !part.is_empty())
                     .collect::<Vec<_>>()

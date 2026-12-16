@@ -8741,36 +8741,45 @@ async fn agent_files_search_and_resolve_prompt_files() {
             .await
             .assert_status(413);
     }
-    // A ZIP over 10 MiB is stored and resolved by path with no extraction.
-    let mut large_zip = vec![0_u8; 10 * 1024 * 1024 + 1];
-    large_zip[..4].copy_from_slice(b"PK\x03\x04");
-    let large_zip_path = upload("Bundle.zip", large_zip).await;
-    let (_, attachments) = resolve(
-        app,
-        "process_files",
-        &[],
-        &[AgentAttachment {
-            path: large_zip_path.clone(),
-            name: Some("Bundle.zip".into()),
-            mime: None,
-        }],
-    )
-    .await
-    .expect("large archive resolved");
-    assert_eq!(attachments[0].name, "Bundle.zip");
-    assert_eq!(attachments[0].mime, "application/zip");
-    assert_eq!(attachments[0].size, (10 * 1024 * 1024 + 1) as u64);
-    assert_eq!(
-        attachments[0].path,
-        std::fs::canonicalize(&large_zip_path)
-            .expect("real")
-            .display()
-            .to_string()
-    );
-    assert!(
-        !std::path::Path::new(&format!("{}.txt", attachments[0].path)).exists(),
-        "large ZIPs are not extracted"
-    );
+    // Send real archives on both sides of the inline limit, then open
+    // the exact managed path returned by prompt resolution.
+    for size in [123, 11 * 1024 * 1024] {
+        use std::io::{Cursor, Read as _, Write as _};
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file(
+            "source.bin",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        let original = vec![0x5a; size];
+        zip.write_all(&original).unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let length = bytes.len() as u64;
+        let path = upload("Bundle.zip", bytes).await;
+        let (_, attachments) = resolve(
+            app,
+            "process_files",
+            &[],
+            &[AgentAttachment {
+                path: path.clone(),
+                name: Some("Bundle.zip".into()),
+                mime: None,
+            }],
+        )
+        .await
+        .expect("archive resolved");
+        let archive = &attachments[0];
+        assert_eq!(archive.name, "Bundle.zip");
+        assert_eq!(archive.mime, "application/zip");
+        assert_eq!(archive.size, length);
+        assert_eq!(archive.path, std::fs::canonicalize(path).unwrap().display().to_string());
+        assert!(!std::path::Path::new(&format!("{}.txt", archive.path)).exists());
+        let mut zip = zip::ZipArchive::new(std::fs::File::open(&archive.path).unwrap()).unwrap();
+        let mut contents = Vec::new();
+        zip.by_name("source.bin").unwrap().read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, original);
+    }
     // Other ISO media and Matroska files are not videos here.
     let audio = upload("song.m4a", video(b"\0\0\0\x1cftypM4A \0\0\x02\0", 64)).await;
     let matroska = upload(

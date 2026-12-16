@@ -89,6 +89,17 @@ the native Rust server and Rune desktop app. Use Settings › About to check for
 updates, choose whether to include prereleases and install an update on the
 selected host. Reopen the Linux app after updating this machine.
 
+In Rune’s new conversation composer, open the project picker to choose
+this machine or a linked host. The New Agent dialog and command palette
+also offer a Target field. Choosing another machine uploads the attachments
+there too. Files already uploaded on the first machine stay there until
+the upload store clears them.
+
+Drop a ZIP on the composer or use the paperclip. Rune accepts up to 256 MiB
+per file and 10 MiB per image. The agent gets a path on its own machine for
+ZIPs, videos and files over 10 MiB. Its usual file permissions still apply.
+For uploads over 10 MiB to a paired machine, update both servers.
+
 On Linux, `patterm` and the Patterm desktop entry open the native Rune app. The
 browser at `http://localhost:8787` still opens Vue. The app needs libxkbcommon
 and either Wayland or X11, and no longer uses WebKitGTK. It opens the server on

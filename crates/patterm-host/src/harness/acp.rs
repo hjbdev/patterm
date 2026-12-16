@@ -14,9 +14,7 @@ use patterm_protocol::harness_host::{self, Command, PromptOutcome};
 use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
-use super::common::{
-    FILE_DETAIL, VIDEO_DETAIL, attachment_data, file_note, is_video, path_only, video_note,
-};
+use super::common::{VIDEO_DETAIL, attachment_data, is_video, video_note};
 use super::sessions::{Boxed, Context, Live, Pumped, Sink, lock, pump};
 
 struct Agy {
@@ -114,33 +112,23 @@ impl Agy {
         }
         for attachment in &prompt.attachments {
             // agy ignores embedded PDFs; a file link reaches its own reader,
-            // with its normal file permissions. Videos, large files and
-            // types no harness takes inline go the same way, with a note
-            // saying where they are.
+            // with its normal file permissions. A video goes the same way,
+            // with a note saying where it is.
             let video = is_video(attachment);
-            let path_only = path_only(attachment);
-            if attachment.mime == "application/pdf" || path_only {
+            if attachment.mime == "application/pdf" || video {
                 let readable = tokio::fs::metadata(&attachment.path)
                     .await
                     .is_ok_and(|metadata| metadata.is_file())
                     && tokio::fs::File::open(&attachment.path).await.is_ok();
                 if !readable {
-                    let kind = if video {
-                        "video"
-                    } else if attachment.mime == "application/pdf" {
-                        "PDF"
-                    } else {
-                        "file"
-                    };
                     return Err(format!(
-                        "Antigravity cannot read “{}” on this host. Attach the {kind} again before sending.",
+                        "Antigravity cannot read “{}” on this host. Attach the {} again before sending.",
                         attachment.name,
+                        if video { "video" } else { "PDF" }
                     ));
                 }
                 if video {
                     blocks.push(json!({ "type": "text", "text": video_note(attachment, true) }));
-                } else if path_only {
-                    blocks.push(json!({ "type": "text", "text": file_note(attachment) }));
                 }
                 blocks.push(json!({
                     "type": "resource_link",
@@ -152,8 +140,6 @@ impl Agy {
                     json!({ "type": "file", "name": attachment.name, "mime": attachment.mime });
                 if video {
                     descriptor["detail"] = VIDEO_DETAIL.into();
-                } else if path_only {
-                    descriptor["detail"] = FILE_DETAIL.into();
                 }
                 attachments.push(descriptor);
                 continue;

@@ -596,6 +596,16 @@ impl Uploads {
                 size: metadata.len(),
             });
         }
+        // Office documents are ZIP containers too. A user attaching a .zip
+        // wants the original archive, even if it happens to contain Office XML.
+        if documents::is_zip(&header) && name.to_ascii_lowercase().ends_with(".zip") {
+            return Ok(StoredUpload {
+                path: real,
+                name,
+                mime: "application/zip",
+                size: metadata.len(),
+            });
+        }
         if is_image_header(&header) {
             if metadata.len() > MAX_IMAGE_BYTES as u64 {
                 return Err(DescribeError::TooLarge);

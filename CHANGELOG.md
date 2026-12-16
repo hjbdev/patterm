@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Choose this machine or a linked host when starting an agent in Rune. Models, worktrees and uploads follow that choice.
 - Choose an auto-summary model and reasoning level, test the connection and create a harness profile even when no profiles remain.
 - Choose a paired machine in Rune Settings to manage its harness presets, bots, summaries, idle compaction, status labels and notifications.
 - Rune on desktop remembers the sidebar width and can read ahead on nearby conversations. Choose Automatic, Always or Never under Conversations.

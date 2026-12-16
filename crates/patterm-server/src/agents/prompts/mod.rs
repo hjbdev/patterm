@@ -168,9 +168,41 @@ impl Resolved {
     }
 
     pub(super) fn prompt(&self, message_id: &str) -> Prompt {
+        // A running harness can predate the server update. Only give it
+        // attachments it already understands, so it cannot inline an archive.
+        // Video already has its own path handling in all four adapters.
+        let mut text = self.text.clone();
+        let mut attachments = Vec::new();
+        for file in &self.attachments {
+            if !file.mime.starts_with("video/")
+                && (file.size > crate::uploads::MAX_INLINE_BYTES as u64
+                    || !crate::uploads::is_inline_attachment_mime(&file.mime))
+            {
+                let size = if file.size < 1024 * 1024 {
+                    format!("{} KiB", file.size.div_ceil(1024))
+                } else {
+                    format!("{:.1} MiB", file.size as f64 / (1024.0 * 1024.0))
+                };
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(&format!(
+                    "[Attached file \"{}\" ({}, {}) is saved at {}. Patterm can't pass this file to you directly, so open that file with your own tools.]",
+                    file.name, file.mime, size, file.path,
+                ));
+            } else {
+                attachments.push(PromptAttachment {
+                    path: file.path.clone().into(),
+                    name: file.name.clone(),
+                    mime: file.mime.clone(),
+                    size: file.size,
+                    data: None,
+                });
+            }
+        }
         Prompt {
             client_message_id: message_id.to_owned(),
-            text: self.text.clone(),
+            text,
             references: self
                 .references
                 .iter()
@@ -181,19 +213,7 @@ impl Resolved {
                     directory: reference.directory,
                 })
                 .collect(),
-            attachments: self
-                .attachments
-                .iter()
-                .map(|attachment| PromptAttachment {
-                    path: attachment.path.clone().into(),
-                    name: attachment.name.clone(),
-                    mime: attachment.mime.clone(),
-                    size: attachment.size,
-                    data: None,
-                    path_only: attachment.size > crate::uploads::MAX_INLINE_BYTES as u64
-                        || !crate::uploads::is_inline_attachment_mime(&attachment.mime),
-                })
-                .collect(),
+            attachments,
         }
     }
 }

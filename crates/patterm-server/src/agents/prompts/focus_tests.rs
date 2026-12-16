@@ -1233,3 +1233,31 @@ async fn restart_preserves_sidebar_activity_until_the_next_turn() {
         .expect("new turn");
     assert!(activity(&app, id).await > created);
 }
+
+#[test]
+fn path_only_files_never_reach_the_harness_as_inline_attachments() {
+    let mut resolved = Resolved {
+        text: "Inspect these".into(),
+        ..Resolved::default()
+    };
+    for (name, mime, size) in [
+        ("small.zip", "application/zip", 499),
+        ("large.pdf", "application/pdf", 11 * 1024 * 1024),
+        ("inline.pdf", "application/pdf", 8192),
+        ("clip.mp4", "video/mp4", 12 * 1024 * 1024),
+    ] {
+        resolved.attachments.push(ResolvedAttachment {
+            name: name.into(),
+            mime: mime.into(),
+            path: format!("/uploads/{name}"),
+            size,
+        });
+    }
+    let prompt = resolved.prompt("m");
+    assert!(prompt.text.starts_with("Inspect these"));
+    assert!(prompt.text.contains("(application/zip, 1 KiB) is saved at /uploads/small.zip."));
+    assert!(prompt.text.contains("(application/pdf, 11.0 MiB) is saved at /uploads/large.pdf."));
+    assert_eq!(prompt.attachments.len(), 2);
+    assert_eq!(prompt.attachments[0].name, "inline.pdf");
+    assert_eq!(prompt.attachments[1].name, "clip.mp4");
+}

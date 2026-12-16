@@ -538,9 +538,7 @@ pub struct PromptReference {
 }
 
 /// An upload. `data` holds the validated bytes, base64, for harnesses that
-/// take content inline, so they send exactly what was checked. `path_only`
-/// marks a file the agent must open from its path: videos, large files and
-/// types no harness takes inline.
+/// take content inline, so they send exactly what was checked.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PromptAttachment {
     pub path: PathBuf,
@@ -548,8 +546,6 @@ pub struct PromptAttachment {
     pub mime: String,
     pub size: u64,
     pub data: Option<String>,
-    #[serde(default)]
-    pub path_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
