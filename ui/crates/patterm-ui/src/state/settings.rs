@@ -1601,6 +1601,7 @@ impl AppState {
     fn settings_drop_host_data(&mut self) {
         self.settings.updates.reset();
         self.settings.telemetry.reset();
+        let pending_callback = !self.settings.mcp.pending_callback_pastes.is_empty();
         let st = &mut self.settings;
         st.reset_owner();
         st.usage.reset();
@@ -1612,6 +1613,9 @@ impl AppState {
         st.notifications_reset_state(st.host.selected().is_some());
         st.error = None;
         self.history_settings_reset();
+        if pending_callback {
+            self.mcp_callback_paste_unconfirmed();
+        }
     }
 
     /// Leaving Settings returns it to this host, as Vue's page does when unmounted, forgets
@@ -3215,8 +3219,8 @@ mod tests {
         McpToolPermissions, McpToolPolicy, McpTransport, SaveMcpTransport,
     };
     use super::mcp::{
-        McpAction, PendingEdit, ServerActionKind, demo_mcp, editor_payload, mcp_list_command,
-        mcp_test_command, mcp_test_path, redact_mcp,
+        McpAction, PendingEdit, ServerActionKind, demo_mcp, editor_payload, is_mcp_callback_paste,
+        mcp_callback_paste_command, mcp_list_command, mcp_test_command, mcp_test_path, redact_mcp,
     };
     use super::*;
 
@@ -4365,6 +4369,202 @@ mod tests {
             }
             other => panic!("expected http, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn mcp_callback_paste_uses_the_local_route_and_never_falls_back() {
+        let callback = "http://127.0.0.1:51234/callback?code=secret-code&state=state-1";
+        for valid in [
+            callback,
+            "http://localhost:80/?error=denied&state=x",
+            "  http://[::1]:9999/cb?state=x&code=y  ",
+        ] {
+            assert!(is_mcp_callback_paste(valid), "{valid}");
+        }
+        let too_long = format!(
+            "http://127.0.0.1:80/cb?code=a&state={}",
+            "x".repeat(8200)
+        );
+        for invalid in [
+            "ordinary pasted text",
+            "https://127.0.0.1:1234/cb?code=a&state=b",
+            "http://127.0.0.2:1234/cb?code=a&state=b",
+            "http://127.0.0.1/cb?code=a&state=b",
+            "http://127.0.0.1:12a/cb?code=a&state=b",
+            "http://127.0.0.1:1234?code=a&state=b",
+            "http://127.0.0.1:1234/cb?code=a",
+            "http://127.0.0.1:1234/cb?state=a",
+            "http://127.0.0.1:1234/cb?code=a&state=b with space",
+            "HTTP://127.0.0.1:1234/cb?code=a&state=b",
+            too_long.as_str(),
+        ] {
+            assert!(!is_mcp_callback_paste(invalid), "accepted {invalid:?}");
+        }
+
+        // Even with a paired host chosen, the callback is offered only to this host's route.
+        let mut scope = HostScope::default();
+        assert!(scope.select(Some("mac-studio".into())));
+        match mcp_callback_paste_command(&scope, "tok", callback) {
+            NetCommand::HttpPost { id, path, body } => {
+                assert_eq!(id, "settings:mcp:callback_paste:tok#h1");
+                assert_eq!(path, "/api/mcp-sign-in/paste");
+                assert_eq!(body, Some(json!({ "url": callback })));
+                assert!(!path.contains("host="));
+            }
+            other => panic!("expected local POST, got {other:?}"),
+        }
+
+        let mut s = AppState::demo();
+        s.conn = ConnState::Live;
+        s.tab = Tab::Conversation;
+        assert!(s.settings.host.select(Some("mac-studio".into())));
+        s.composer = TextEdit::new("draft");
+        assert!(s.mcp_intercept_callback_paste(callback));
+        assert_eq!(s.composer.text, "draft", "a callback never enters the composer");
+        assert_eq!(s.settings.mcp.pending_callback_pastes.len(), 1);
+        let token = s
+            .settings
+            .mcp
+            .pending_callback_pastes
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        let reply = s
+            .settings
+            .host
+            .fence(&format!("settings:mcp:callback_paste:{token}"));
+        s.composer = TextEdit::new("other thread draft");
+        s.settings_on_net_reply(
+            &reply,
+            true,
+            Some(json!({ "handled": false, "name": null })),
+            None,
+        );
+        assert!(s.settings.mcp.pending_callback_pastes.is_empty());
+        assert_eq!(s.composer.text, "other thread draft", "no fallback insert");
+        match &s.shell.feedback {
+            Some((crate::state::shell::Feedback::ActionFailed(message), _)) => {
+                assert!(message.contains("Settings → MCP servers"), "{message}");
+                assert!(message.contains("sign-in field"), "{message}");
+            }
+            other => panic!("expected explanation, got {other:?}"),
+        }
+
+        // Ambiguous failure is consumed and explained, never replayed into a draft or shell.
+        s.shell.feedback = None;
+        assert!(s.mcp_intercept_callback_paste(callback));
+        let token = s
+            .settings
+            .mcp
+            .pending_callback_pastes
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        let reply = s
+            .settings
+            .host
+            .fence(&format!("settings:mcp:callback_paste:{token}"));
+        s.settings_on_net_reply(&reply, false, None, Some("HTTP 502".into()));
+        assert!(s.settings.mcp.pending_callback_pastes.is_empty());
+        assert_eq!(s.composer.text, "other thread draft");
+        match &s.shell.feedback {
+            Some((crate::state::shell::Feedback::ActionFailed(message), _)) => {
+                assert!(message.contains("Couldn't confirm"), "{message}");
+                assert!(message.contains("sign-in field"), "{message}");
+            }
+            other => panic!("expected ambiguous failure explanation, got {other:?}"),
+        }
+
+        // A handled success confirms once and reloads this host's list.
+        s.shell.feedback = None;
+        s.settings.host.select(None);
+        assert!(s.mcp_intercept_callback_paste(callback));
+        let token = s
+            .settings
+            .mcp
+            .pending_callback_pastes
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        let reply = s
+            .settings
+            .host
+            .fence(&format!("settings:mcp:callback_paste:{token}"));
+        s.settings_on_net_reply(
+            &reply,
+            true,
+            Some(json!({ "handled": true, "name": "linear" })),
+            None,
+        );
+        assert!(s.settings.mcp.pending_callback_pastes.is_empty());
+        assert_eq!(s.composer.text, "other thread draft");
+        match &s.shell.feedback {
+            Some((crate::state::shell::Feedback::Notice(message), _)) => {
+                assert_eq!(message, "Signed in to linear");
+            }
+            other => panic!("expected success notice, got {other:?}"),
+        }
+        assert_eq!(s.settings.mcp.list_in_flight, Some(s.settings.mcp.list_seq));
+
+        // A reconnect invalidates an in-flight callback and explains the ambiguity; a late
+        // success from the old connection cannot land or insert text.
+        s.shell.feedback = None;
+        assert!(s.mcp_intercept_callback_paste(callback));
+        let token = s
+            .settings
+            .mcp
+            .pending_callback_pastes
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        let old_reply = s
+            .settings
+            .host
+            .fence(&format!("settings:mcp:callback_paste:{token}"));
+        s.settings_on_connected();
+        assert!(s.settings.mcp.pending_callback_pastes.is_empty());
+        match &s.shell.feedback {
+            Some((crate::state::shell::Feedback::ActionFailed(message), _)) => {
+                assert!(message.contains("Couldn't confirm"), "{message}");
+            }
+            other => panic!("expected reconnect explanation, got {other:?}"),
+        }
+        s.shell.feedback = None;
+        s.settings_on_net_reply(
+            &old_reply,
+            true,
+            Some(json!({ "handled": true, "name": "late" })),
+            None,
+        );
+        assert!(s.shell.feedback.is_none());
+        assert_eq!(s.composer.text, "other thread draft");
+
+        // Switching the Settings host while a callback is in flight also explains it.
+        assert!(s.mcp_intercept_callback_paste(callback));
+        s.settings_choose_host(Some("mac-studio".into()));
+        assert!(s.settings.mcp.pending_callback_pastes.is_empty());
+        assert!(matches!(
+            &s.shell.feedback,
+            Some((crate::state::shell::Feedback::ActionFailed(message), _))
+                if message.contains("sign-in field")
+        ));
+
+        // Offline demo consumes the callback too instead of pasting the code.
+        let mut offline = AppState::demo();
+        offline.composer = TextEdit::new("keep");
+        assert!(offline.mcp_intercept_callback_paste(callback));
+        assert_eq!(offline.composer.text, "keep");
+        assert!(offline.settings.mcp.pending_callback_pastes.is_empty());
+        assert!(matches!(
+            &offline.shell.feedback,
+            Some((crate::state::shell::Feedback::ActionFailed(message), _))
+                if message.contains("live connection") && message.contains("sign-in field")
+        ));
+        assert!(!offline.mcp_intercept_callback_paste("ordinary text"));
     }
 
     #[test]

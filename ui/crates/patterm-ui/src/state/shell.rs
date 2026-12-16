@@ -522,6 +522,8 @@ pub enum Feedback {
     Copied(String),
     LinkCopied,
     Saved,
+    /// A short confirmation such as a completed MCP callback paste.
+    Notice(String),
     /// A pasted image over the desktop shell's limit (`shell_clipboard`).
     PasteTooLarge,
     /// A conversation history import that failed (`import_notices`).
@@ -535,6 +537,7 @@ impl Feedback {
     pub fn seconds(&self) -> f64 {
         match self {
             Self::ImportFailed(_) | Self::ActionFailed(_) => 8.0,
+            Self::Notice(_) => 4.0,
             _ => 1.3,
         }
     }

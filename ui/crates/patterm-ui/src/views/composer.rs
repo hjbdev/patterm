@@ -210,8 +210,12 @@ fn composer_card(
                 || st.handle_composer_goal_key(ev)
         })
         .on_submit(|st: &mut AppState, _| st.send_chat_message())
-        // Pasted files attach as Attach adds them, under the same conditions.
+        // Pasted MCP callbacks complete locally and never enter the draft; pasted files attach
+        // as Attach adds them, under the same conditions.
         .on_input_paste(move |st: &mut AppState, content, _| {
+            if st.mcp_intercept_callback_paste(content.text()) {
+                return true;
+            }
             !attach_disabled && st.paste_attachments(content)
         })
         .build(ds::kit::composer_kit())
@@ -1649,6 +1653,88 @@ mod tests {
         // A space ends the command token.
         draft(&mut rt, "/compact now");
         assert!(rt.state.active_slash_query().is_none());
+    }
+
+    #[test]
+    fn mcp_callback_paste_does_not_enter_the_hero_composer() {
+        let mut state = AppState::demo();
+        state.tab = Tab::NewConversation;
+        state.mobile_screen = MobileScreen::Detail;
+        state.conn = crate::state::ConnState::Live;
+        state.shell.launch_prompt = rune::TextEdit::new("");
+        let mut rt = Runtime::new(state, crate::views::view, (1280.0, 800.0), Env::new(true, 1.0));
+        settle(&mut rt);
+        let field = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("hero-input") && !e.exiting)
+            .expect("hero composer");
+        let [x, y, w, h] = field.target;
+        rt.pointer_move(x + w * 0.5, y + h * 0.5);
+        rt.pointer_down(x + w * 0.5, y + h * 0.5);
+        rt.pointer_up(x + w * 0.5, y + h * 0.5);
+        settle(&mut rt);
+        let callback = "http://[::1]:54321/callback?state=state-2&error=access_denied";
+        rt.paste_content(rune::ClipboardContent::new(callback));
+        settle(&mut rt);
+        assert_eq!(rt.state.shell.launch_prompt.text, "");
+        assert_eq!(rt.state.settings.mcp.pending_callback_pastes.len(), 1);
+        rt.paste("ordinary hero paste");
+        settle(&mut rt);
+        assert_eq!(rt.state.shell.launch_prompt.text, "ordinary hero paste");
+    }
+
+    #[test]
+    fn mcp_callback_paste_is_consumed_and_ordinary_paste_still_enters() {
+        let mut rt = desk();
+        rt.update(|s, _| {
+            s.conn = crate::state::ConnState::Live;
+            s.settings.host.select(None);
+        });
+        draft(&mut rt, "keep this draft");
+        let callback = "http://127.0.0.1:51234/callback?code=secret-code&state=state-1";
+        rt.paste_content(rune::ClipboardContent::new(callback));
+        settle(&mut rt);
+        assert_eq!(rt.state.composer.text, "keep this draft");
+        assert_eq!(rt.state.settings.mcp.pending_callback_pastes.len(), 1);
+        assert!(rt.state.conversation.attachments.is_empty());
+
+        // A late unhandled reply never falls back into the current (or another) draft.
+        draft(&mut rt, "other thread draft");
+        let token = rt
+            .state
+            .settings
+            .mcp
+            .pending_callback_pastes
+            .iter()
+            .next()
+            .unwrap()
+            .clone();
+        let reply = rt
+            .state
+            .settings
+            .host
+            .fence(&format!("settings:mcp:callback_paste:{token}"));
+        rt.update(move |s, _| {
+            s.settings_on_net_reply(
+                &reply,
+                true,
+                Some(serde_json::json!({ "handled": false, "name": null })),
+                None,
+            );
+        });
+        settle(&mut rt);
+        assert_eq!(rt.state.composer.text, "other thread draft");
+        assert!(matches!(
+            &rt.state.shell.feedback,
+            Some((crate::state::shell::Feedback::ActionFailed(message), _))
+                if message.contains("sign-in field")
+        ));
+
+        rt.paste(" + ordinary");
+        settle(&mut rt);
+        assert_eq!(rt.state.composer.text, "other thread draft + ordinary");
+        assert!(rt.state.settings.mcp.pending_callback_pastes.is_empty());
     }
 
     #[test]

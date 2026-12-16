@@ -143,6 +143,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     use crate::state::shell::Feedback;
     let notice = match &s.shell.feedback {
         Some((Feedback::LinkCopied, _)) => Some(("Link copied", &icons::CHECK)),
+        Some((Feedback::Notice(notice), _)) => Some((notice.as_str(), &icons::CHECK)),
         Some((Feedback::ImportFailed(notice), _))
         | Some((Feedback::ActionFailed(notice), _)) => {
             Some((notice.as_str(), &icons::ALERT_TRIANGLE))

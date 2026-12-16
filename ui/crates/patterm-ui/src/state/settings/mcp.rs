@@ -15,10 +15,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use patterm_protocol::mcp_servers::{
-    McpAuth, McpCallbackUrl, McpDelivery, McpImportResult, McpRedirect, McpServerList,
-    McpServerView, McpSignInStart, McpSignInVia, McpSignedIn, McpTestResult, McpToolPermission,
-    McpToolPermissions, McpToolPolicy, McpTransport, SaveMcpServer, SaveMcpTransport,
-    SetMcpToolPermission, StartMcpSignIn,
+    McpAuth, McpCallbackPaste, McpCallbackUrl, McpDelivery, McpImportResult, McpRedirect,
+    McpServerList, McpServerView, McpSignInStart, McpSignInVia, McpSignedIn, McpTestResult,
+    McpToolPermission, McpToolPermissions, McpToolPolicy, McpTransport, SaveMcpServer,
+    SaveMcpTransport, SetMcpToolPermission, StartMcpSignIn,
 };
 use rune::TextEdit;
 use rune_kit::SelectState;
@@ -347,6 +347,7 @@ pub struct McpSettings {
     pub(super) pending_toggles: HashMap<String, PendingToggle>,
     pub(super) pending_edit_save: Option<PendingEditSave>,
     pub(super) pending_perm_sets: Vec<PendingPermSet>,
+    pub(crate) pending_callback_pastes: HashSet<String>,
     pub(super) poll_at: Option<f64>,
     pub(super) actions: Vec<McpAction>,
 }
@@ -372,6 +373,7 @@ impl Default for McpSettings {
             pending_toggles: HashMap::new(),
             pending_edit_save: None,
             pending_perm_sets: Vec::new(),
+            pending_callback_pastes: HashSet::new(),
             poll_at: None,
             actions: Vec::new(),
         }
@@ -455,6 +457,7 @@ impl McpSettings {
         self.pending_toggles.clear();
         self.pending_edit_save = None;
         self.pending_perm_sets.clear();
+        self.pending_callback_pastes.clear();
         self.poll_at = None;
         self.actions.clear();
     }
@@ -508,6 +511,58 @@ pub(super) fn mcp_list_command(scope: &HostScope, seq: u64) -> NetCommand {
     NetCommand::HttpGet {
         id: scope.fence(&format!("settings:mcp:list:{seq}")),
         path: scope.path("/api/mcp-servers"),
+    }
+}
+
+/// Whether clipboard text is a Patterm MCP loopback sign-in callback, matching Vue's
+/// `isMcpCallbackPaste`: a single trimmed HTTP localhost/loopback URL under 8 KiB with
+/// `state=` and a `code=` or `error=` query parameter. The callback address carries an
+/// authorisation code and must never be inserted into a thread or shell by accident.
+fn trim_callback_text(text: &str) -> &str {
+    text.trim_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}')
+}
+
+pub(crate) fn is_mcp_callback_paste(text: &str) -> bool {
+    let trimmed = trim_callback_text(text);
+    if trimmed.is_empty()
+        || trimmed.encode_utf16().count() >= 8192
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch == '\u{feff}')
+        || !trimmed.contains("state=")
+    {
+        return false;
+    }
+    let Some(rest) = trimmed.strip_prefix("http://") else {
+        return false;
+    };
+    let Some((authority, path)) = rest.split_once('/') else {
+        return false;
+    };
+    let Some((host, port)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    if !matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+        || port.is_empty()
+        || !port.chars().all(|ch| ch.is_ascii_digit())
+    {
+        return false;
+    }
+    ["?code=", "&code=", "?error=", "&error="]
+        .iter()
+        .any(|needle| path.contains(needle))
+}
+
+/// The local host-owned callback completion request. Deliberately never carries `?host=`, so
+/// an authorisation code is only offered to this Patterm host and never forwarded to a peer.
+pub(super) fn mcp_callback_paste_command(scope: &HostScope, token: &str, url: &str) -> NetCommand {
+    NetCommand::HttpPost {
+        id: scope.fence(&format!("settings:mcp:callback_paste:{token}")),
+        path: "/api/mcp-sign-in/paste".into(),
+        body: serde_json::to_value(McpCallbackUrl {
+            url: url.to_owned(),
+        })
+        .ok(),
     }
 }
 
@@ -819,7 +874,9 @@ impl AppState {
     /// host choice is refenced by the caller, so replies from the old connection are dropped
     /// and nothing is replayed.
     pub(super) fn mcp_on_connected(&mut self) {
+        let lost_callback = !self.settings.mcp.pending_callback_pastes.is_empty();
         let mcp = &mut self.settings.mcp;
+        mcp.pending_callback_pastes.clear();
         mcp.editor = None;
         mcp.permissions = None;
         mcp.pasted.clear();
@@ -834,6 +891,48 @@ impl AppState {
         mcp.list_in_flight = None;
         mcp.poll_at = None;
         mcp.actions.clear();
+        if lost_callback {
+            self.mcp_callback_paste_unconfirmed();
+        }
+    }
+
+    /// Explain that a pasted callback could not be confirmed, pointing to the explicit field
+    /// without inserting anything into the current session or shell.
+    pub(super) fn mcp_callback_paste_unconfirmed(&mut self) {
+        self.shell.feedback = Some((
+            Feedback::ActionFailed(
+                "Couldn't confirm the pasted MCP sign-in address. Check Settings → MCP servers; if it's still waiting, paste the address into the server's sign-in field there."
+                    .into(),
+            ),
+            None,
+        ));
+    }
+
+    /// Detect and consume a pasted MCP loopback callback. The address is only posted to this
+    /// host's `/api/mcp-sign-in/paste`, never to the paired Settings host or into a thread or
+    /// shell. Ordinary text returns `false` so the caller keeps its normal paste behaviour.
+    pub fn mcp_intercept_callback_paste(&mut self, text: &str) -> bool {
+        if !is_mcp_callback_paste(text) {
+            return false;
+        }
+        let url = trim_callback_text(text);
+        if self.conn != ConnState::Live {
+            self.shell.feedback = Some((
+                Feedback::ActionFailed(
+                    "MCP sign-in needs a live connection to this host. Reconnect, then paste the address into the server's sign-in field in Settings → MCP servers."
+                        .into(),
+                ),
+                None,
+            ));
+            return true;
+        }
+        let token = uuid::new_v4().to_string();
+        self.settings
+            .mcp
+            .pending_callback_pastes
+            .insert(token.clone());
+        self.settings_send(mcp_callback_paste_command(&self.settings.host, &token, url));
+        true
     }
 
     /// Deliver any pending OAuth sign-in page opens through the runtime. Authorization URLs
@@ -1782,6 +1881,60 @@ impl AppState {
         }
         if let Some(token) = rest.strip_prefix("perm_set:") {
             self.mcp_reply_perm_set(token, ok, error);
+            return;
+        }
+        if let Some(token) = rest.strip_prefix("callback_paste:") {
+            self.mcp_reply_callback_paste(token, ok, result, error);
+        }
+    }
+
+    fn mcp_reply_callback_paste(
+        &mut self,
+        token: &str,
+        ok: bool,
+        result: Option<Value>,
+        error: Option<String>,
+    ) {
+        if !self.settings.mcp.pending_callback_pastes.remove(token) {
+            return;
+        }
+        if !ok {
+            let _ = error;
+            self.mcp_callback_paste_unconfirmed();
+            return;
+        }
+        match result.and_then(|value| serde_json::from_value::<McpCallbackPaste>(value).ok()) {
+            Some(McpCallbackPaste {
+                handled: true,
+                name,
+            }) => {
+                let label = match name.filter(|name| !name.is_empty()) {
+                    Some(name) => format!("Signed in to {name}"),
+                    None => "Signed in to the MCP server".into(),
+                };
+                self.shell.feedback = Some((Feedback::Notice(label), None));
+                if self.settings.host.selected().is_none() {
+                    self.mcp_reload_list();
+                }
+            }
+            Some(McpCallbackPaste { handled: false, .. }) => {
+                self.shell.feedback = Some((
+                    Feedback::ActionFailed(
+                        "This host didn't recognise that MCP sign-in address. Open Settings → MCP servers and paste it into the server's sign-in field there."
+                            .into(),
+                    ),
+                    None,
+                ));
+            }
+            None => {
+                self.shell.feedback = Some((
+                    Feedback::ActionFailed(
+                        "Couldn't read the pasted MCP sign-in result. Paste the address into the server's sign-in field in Settings → MCP servers."
+                            .into(),
+                    ),
+                    None,
+                ));
+            }
         }
     }
 

@@ -607,6 +607,9 @@ pub fn view(s: &AppState, k: &Kit, mobile: bool, layer: &mut Vec<El>) -> El {
             .on_key_preview(|st: &mut AppState, ev, _| st.handle_composer_mention_key(ev))
             .on_submit(|st: &mut AppState, _| st.launch_from_hero())
             .on_input_paste(|st: &mut AppState, content, _| {
+                if st.mcp_intercept_callback_paste(content.text()) {
+                    return true;
+                }
                 !st.shell.launch_pending && st.paste_attachments(content)
             })
             .build(ds::kit::hero_composer_kit())
