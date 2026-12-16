@@ -1357,6 +1357,9 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
         .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| "Image".to_owned());
     let max_w = (window_w - if mobile { 40.0 } else { 160.0 }).max(160.0);
+    // Leave room for both 36pt arrows and the two 12pt gaps before
+    // scaling, otherwise a wide photo gets squeezed only horizontally.
+    let image_w = if total > 1 { (max_w - 96.0).max(1.0) } else { max_w };
     let max_h = (window_h * if mobile { 0.66 } else { 0.72 }).max(140.0);
     let image = s.transcript_image(&item.sha256, item.name.as_deref());
     let body = match image {
@@ -1367,7 +1370,7 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
             });
             match natural {
                 Some([w, h]) => {
-                    let scale = (max_w / w).min(max_h / h).min(1.0);
+                    let scale = (image_w / w).min(max_h / h).min(1.0);
                     el().key("conv-media-viewer-image")
                         .w((w * scale).round())
                         .h((h * scale).round())
@@ -1377,14 +1380,14 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
                 }
                 None => el()
                     .key("conv-media-viewer-image")
-                    .w(max_w.min(640.0))
+                    .w(image_w.min(640.0))
                     .h(max_h.min(480.0))
                     .pixels_fit(image.pixels(), SurfaceFit::Fit),
             }
         }
         _ => col()
             .key("conv-media-viewer-missing")
-            .w(max_w.min(360.0))
+            .w(image_w.min(360.0))
             .h(200.0)
             .center()
             .gap(8.0)
@@ -1430,33 +1433,19 @@ fn media_viewer(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, mobile: bool) -> O
         )
         .child(viewer_close_button());
 
-    let mut stage = row()
+    let stage = row()
         .key("conv-media-viewer-stage")
         .w_full()
         .min_w(0.0)
         .gap(12.0)
-        .center_y();
-    if total > 1 {
-        stage = stage.child(viewer_step_button(
-            "conv-media-prev",
-            &icons::CHEVRON_LEFT,
-            "Previous image",
-            -1,
-        ));
-    } else {
-        stage = stage.child(spacer());
-    }
-    stage = stage.child(body);
-    if total > 1 {
-        stage = stage.child(viewer_step_button(
-            "conv-media-next",
-            &icons::CHEVRON_RIGHT,
-            "Next image",
-            1,
-        ));
-    } else {
-        stage = stage.child(spacer());
-    }
+        .center_y()
+        .children((total > 1).then(|| viewer_step_button(
+            "conv-media-prev", &icons::CHEVRON_LEFT, "Previous image", -1,
+        )))
+        .child(row().grow(1.0).min_w(0.0).center().child(body))
+        .children((total > 1).then(|| viewer_step_button(
+            "conv-media-next", &icons::CHEVRON_RIGHT, "Next image", 1,
+        )));
 
     Some(
         crate::motion::apply_backdrop(col())

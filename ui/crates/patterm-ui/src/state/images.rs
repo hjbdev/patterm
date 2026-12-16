@@ -935,6 +935,39 @@ mod tests {
         assert!(s.media.lock().entries.is_empty());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn transcript_lightbox_centres_a_decoded_image_with_and_without_arrows() {
+        use base64::Engine;
+        for (width, height, count, source) in [
+            (1280., 800., 2, 240), (390., 844., 2, 1600),
+            (1280., 800., 1, 1600), (390., 844., 1, 120),
+        ] {
+            let mut png = std::io::Cursor::new(Vec::new());
+            image::RgbaImage::new(source, source / 2)
+                .write_to(&mut png, image::ImageFormat::Png).unwrap();
+            let data = base64::engine::general_purpose::STANDARD.encode(png.into_inner());
+            let mut s = AppState::demo();
+            s.tab = crate::state::Tab::Conversation;
+            s.mobile_screen = crate::state::MobileScreen::Detail;
+            s.shell.sidebar_collapsed = false;
+            s.on_media_reply(IMAGE_SHA, true, Some(&json!({ "mime": "image/png", "data": data })), None);
+            s.transcript_image(IMAGE_SHA, None).unwrap().wait().unwrap();
+            let item = MediaItem {
+                sha256: IMAGE_SHA.into(), name: None, width: None, height: None, caption: None,
+            };
+            s.open_media_viewer(vec![item; count], 0);
+            let mut rt = rune::Runtime::new(s, crate::views::view, (width, height), rune::Env::new(true, 1.));
+            rt.frame(0.);
+            rt.settle_all();
+            rt.frame(1. / 60.);
+            let [x, _, w, h] = rt.elements().into_iter()
+                .find(|e| e.key.as_deref() == Some("conv-media-viewer-image")).unwrap().target;
+            assert!(w > 0. && (w - h * 2.).abs() <= 1., "w={w}, h={h}");
+            assert!((x + w / 2. - width / 2.).abs() <= 1., "width {width}, count {count}, x={x}, w={w}");
+        }
+    }
+
     #[test]
     fn media_reply_decodes_and_reports_a_stored_image() {
         let s = AppState::live();

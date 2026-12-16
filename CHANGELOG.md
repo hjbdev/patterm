@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Transcript images now open centred in Rune’s lightbox, with space for the previous and next buttons.
 - Rune saves custom fonts when you leave the field and previews conversation sizing in Settings.
 - Rune tells you if a link cannot open.
 
